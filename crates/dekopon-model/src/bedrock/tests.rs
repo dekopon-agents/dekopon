@@ -148,6 +148,8 @@ async fn text_reaches_the_observer_before_bedrock_finishes() {
 
 #[tokio::test(start_paused = true)]
 async fn bedrock_retries_before_text_and_skips_unknown_stream_extensions() {
+    use crate::trace_capture::{assert_http_outcome, exported};
+    use opentelemetry::trace::Status;
     let body = [
         event("futureEvent", json!({})),
         event(
@@ -170,10 +172,28 @@ async fn bedrock_retries_before_text_and_skips_unknown_stream_extensions() {
         "serviceUnavailableException",
         json!({}),
     );
-    for failure in [
-        MockResponse::failure(429, json!({})),
-        MockResponse::event_stream([text(""), throttled].concat()),
-        MockResponse::event_stream(unavailable),
+    for (failure, opening, code, word, status) in [
+        (
+            MockResponse::event_stream([text(""), throttled].concat()),
+            200,
+            "429",
+            "over_limit",
+            Status::Unset,
+        ),
+        (
+            MockResponse::event_stream(unavailable),
+            200,
+            "503",
+            "failed",
+            Status::error(""),
+        ),
+        (
+            MockResponse::failure(429, json!({})),
+            429,
+            "429",
+            "over_limit",
+            Status::Unset,
+        ),
     ] {
         let server = MockServer::start(vec![
             failure,
@@ -184,7 +204,43 @@ async fn bedrock_retries_before_text_and_skips_unknown_stream_extensions() {
         assert_eq!(call.text, ["answer"]);
         assert_eq!(call.answered_retries, 1);
         assert_eq!(server.connections(), 2);
+        let [first, retry] = call.attempts.as_slice() else {
+            panic!("expected two model attempts")
+        };
+        assert_http_outcome(first, opening, word, status);
+        assert_eq!(exported(first, "error.type"), [code]);
+        assert_http_outcome(retry, 200, "succeeded", Status::Unset);
     }
+}
+
+#[tokio::test]
+async fn a_bedrock_validation_exception_keeps_the_opening_status() {
+    let invalid = frame(
+        "exception",
+        ":exception-type",
+        "validationException",
+        json!({}),
+    );
+    let server = MockServer::start(vec![MockResponse::event_stream(invalid)]);
+    let mut call = ModelCall::default();
+    let error = call
+        .generate(&client(&server), &control())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, InferenceError::Provider(_)));
+    let [attempt] = call.attempts.as_slice() else {
+        panic!("expected one attempt")
+    };
+    crate::trace_capture::assert_http_outcome(
+        attempt,
+        200,
+        "refused_by_service",
+        opentelemetry::trace::Status::Unset,
+    );
+    assert_eq!(
+        crate::trace_capture::exported(attempt, "error.type"),
+        ["400"]
+    );
 }
 
 #[tokio::test]

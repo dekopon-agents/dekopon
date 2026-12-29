@@ -25,6 +25,14 @@ impl ExitCode {
     }
 
     #[must_use]
+    pub const fn span_outcome(self) -> dekopon_core::SpanOutcome {
+        match self {
+            Self::XargsStopped => dekopon_core::SpanOutcome::ExitedNonzero,
+            Self::Code(code) => dekopon_core::SpanOutcome::from_exit(code),
+        }
+    }
+
+    #[must_use]
     pub const fn get(self) -> u8 {
         match self {
             Self::XargsStopped => Self::TIMEOUT.get(),

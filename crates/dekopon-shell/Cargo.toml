@@ -22,7 +22,7 @@ dekopon-broker-protocol.workspace = true
 dekopon-process = { workspace = true }
 clap.workspace = true
 base64.workspace = true
-dekopon-core = { workspace = true, features = ["spawn-lock"] }
+dekopon-core = { workspace = true, features = ["tracing", "spawn-lock"] }
 dekopon-concurrency.workspace = true
 getrandom.workspace = true
 hifijson.workspace = true

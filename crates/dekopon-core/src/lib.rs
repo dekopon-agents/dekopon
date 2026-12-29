@@ -82,7 +82,7 @@ pub use subject::{
     SubjectScope,
 };
 pub use task::{TaskOutcome, install_panic_hook};
-pub use trace::{TraceId, TraceIdError};
+pub use trace::{SpanOutcome, TraceId, TraceIdError};
 #[cfg(unix)]
 pub use trusted_file::{
     AncestorOwners, AncestorPolicy, FileHygieneError, FileTier, check_trusted_ancestors,

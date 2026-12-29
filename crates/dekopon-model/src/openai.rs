@@ -1086,6 +1086,7 @@ pub(crate) async fn request_body_json(messages: &[ModelMessage]) -> serde_json::
 
 #[cfg(test)]
 mod tests {
+    use crate::trace_capture::exported;
     use serde_json::json;
 
     use std::time::Duration;
@@ -1263,12 +1264,56 @@ mod tests {
 
     #[tokio::test]
     async fn a_buffered_response_one_byte_over_the_existing_ceiling_is_refused() {
+        let (result, span) = crate::trace_capture::exported_model_span(buffered_at_size(
+            crate::http::MAX_BUFFERED_BYTES + 1,
+        ))
+        .await;
+        crate::trace_capture::assert_http_outcome(
+            &span,
+            200,
+            "over_limit",
+            opentelemetry::trace::Status::Unset,
+        );
         assert!(matches!(
-            buffered_at_size(crate::http::MAX_BUFFERED_BYTES + 1).await,
+            result,
             Err(InferenceError::Protocol(
                 crate::error::ProtocolFailure::BufferedTooLarge
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_stream_reports_a_limit_without_a_fault() {
+        let bytes = usize::try_from(crate::sse::MAX_STREAM_BYTES).unwrap();
+        let server = MockServer::start(vec![MockResponse::sse(&format!(":{}", "x".repeat(bytes)))]);
+        let client = OpenAiClient::new(
+            server.base_url(),
+            "fixture",
+            None,
+            Duration::from_secs(5),
+            &[],
+        )
+        .unwrap();
+        let (result, span) = crate::trace_capture::exported_model_span(generate(
+            &client,
+            &[],
+            &[],
+            &CompletionOptions::default(),
+            &mut ignored,
+        ))
+        .await;
+        assert!(matches!(
+            result,
+            Err(InferenceError::Protocol(
+                crate::error::ProtocolFailure::StreamTooLarge
+            ))
+        ));
+        crate::trace_capture::assert_http_outcome(
+            &span,
+            200,
+            "over_limit",
+            opentelemetry::trace::Status::Unset,
+        );
     }
 
     #[tokio::test]
@@ -1601,6 +1646,7 @@ mod tests {
                 .map(|attribute| attribute.value.to_string())
         };
         assert_eq!(attribute("outcome").as_deref(), Some("succeeded"));
+        assert_eq!(span.status, opentelemetry::trace::Status::Unset);
         assert_eq!(attribute("stream.deltas"), Some(DELTAS.to_string()));
         crate::trace_capture::assert_answer(
             &span,
@@ -1639,12 +1685,78 @@ mod tests {
         );
     }
 
-    fn exported(span: &opentelemetry_sdk::trace::SpanData, key: &str) -> Vec<String> {
-        span.attributes
-            .iter()
-            .filter(|attribute| attribute.key.as_str() == key)
-            .map(|attribute| attribute.value.to_string())
-            .collect()
+    #[tokio::test]
+    async fn model_replies_distinguish_refusals_limits_and_faults() {
+        use opentelemetry::trace::Status;
+        for (status, word, expected) in [
+            (402, "over_limit", Status::Unset),
+            (403, "refused_by_service", Status::Unset),
+            (404, "not_found", Status::Unset),
+            (429, "over_limit", Status::Unset),
+            (502, "failed", Status::error("")),
+        ] {
+            let server = MockServer::start(vec![MockResponse::failure(status, json!({}))]);
+            let client = OpenAiClient::new(
+                server.base_url(),
+                "fixture",
+                None,
+                Duration::from_secs(2),
+                &[],
+            )
+            .unwrap();
+            let (result, span) = crate::trace_capture::exported_model_span(generate(
+                &client,
+                &[],
+                &[],
+                &CompletionOptions::default(),
+                &mut ignored,
+            ))
+            .await;
+            assert!(result.is_err());
+            crate::trace_capture::assert_http_outcome(&span, status, word, expected);
+            assert_eq!(exported(&span, "error.type"), [status.to_string()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn errors_inside_successful_responses_keep_the_http_status_and_report_the_limit() {
+        for (error, stream) in [
+            (json!({"code":"rate_limit_exceeded"}), true),
+            (json!({"type":"rate_limit_exceeded"}), false),
+            (json!({"code":429}), false),
+        ] {
+            let body = json!({"error":error});
+            let response = if stream {
+                MockResponse::sse(&format!("data: {body}\n\n"))
+            } else {
+                MockResponse::json(body)
+            };
+            let server = MockServer::start(vec![response]);
+            let client = OpenAiClient::new(
+                server.base_url(),
+                "fixture",
+                None,
+                Duration::from_secs(2),
+                &[],
+            )
+            .unwrap()
+            .with_streaming(stream);
+            let (result, span) = crate::trace_capture::exported_model_span(generate(
+                &client,
+                &[],
+                &[],
+                &CompletionOptions::default(),
+                &mut ignored,
+            ))
+            .await;
+            assert!(matches!(result, Err(InferenceError::Provider(_))));
+            crate::trace_capture::assert_http_outcome(
+                &span,
+                200,
+                "over_limit",
+                opentelemetry::trace::Status::Unset,
+            );
+        }
     }
 
     #[tokio::test]
@@ -1673,7 +1785,7 @@ mod tests {
         .await;
         assert!(matches!(result, Err(InferenceError::Cancelled)));
         assert_eq!(span.status, opentelemetry::trace::Status::Unset);
-        assert_eq!(exported(&span, "outcome"), ["failed"]);
+        assert_eq!(exported(&span, "outcome"), ["cancelled"]);
         assert_eq!(exported(&span, "output.partial"), ["true"]);
         assert_eq!(exported(&span, "model.stream"), ["true"]);
     }
@@ -1708,6 +1820,7 @@ mod tests {
         drop(release);
         assert!(matches!(result, Err(InferenceError::DeadlineExceeded)));
         assert_eq!(span.status, opentelemetry::trace::Status::error(""));
+        assert_eq!(exported(&span, "outcome"), ["timed_out"]);
         assert_eq!(exported(&span, "error.type"), ["deadline-exceeded"]);
     }
 

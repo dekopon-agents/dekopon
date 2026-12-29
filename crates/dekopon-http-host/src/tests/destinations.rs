@@ -101,6 +101,39 @@ fn a_wildcard_cannot_hide_the_exact_logins_reserved_header() {
 }
 
 #[tokio::test]
+async fn a_dns_failure_supersedes_a_404_without_adding_a_sent_request() {
+    use dekopon_core::SpanOutcome;
+    let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
+    let server = LoopbackServer::once(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    let mut limits = grant(server.authority().to_owned(), "GET");
+    limits
+        .allowed_hosts
+        .push("unresolved.example.test".to_owned());
+    let mut client =
+        BufferedHttpClient::authorized(limits, HttpHostCeilings::default(), Duration::from_secs(5))
+            .unwrap();
+    let response = client
+        .send(json_request("GET", &server.url(), b""))
+        .await
+        .unwrap();
+    assert_eq!(response.status, 404);
+    server.join();
+    assert_eq!(client.last_outcome(), Some(SpanOutcome::NotFound));
+    spans.assert_outcome("http.request", "not_found");
+    client.resolver_answer = Some(vec![]);
+    let error = client
+        .send(json_request("GET", "https://unresolved.example.test/", b""))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Dns);
+    spans.assert_outcome("http.request", "failed");
+    assert_eq!(client.last_outcome(), Some(SpanOutcome::Failed));
+    let calls = client.into_evidence();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].status, Some(404));
+}
+
+#[tokio::test]
 async fn a_subdomain_grant_still_refuses_private_dns_answers() {
     let mut client = BufferedHttpClient::authorized(
         grant("*.example.com".into(), "GET"),

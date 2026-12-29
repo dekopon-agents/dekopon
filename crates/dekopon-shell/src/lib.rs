@@ -536,6 +536,13 @@ pub struct SeedOutcome {
     pub output: limits::OutputBuffer,
 }
 
+impl SeedOutcome {
+    #[must_use]
+    pub fn span_outcome(&self) -> dekopon_core::SpanOutcome {
+        self.failed_commands.span_outcome(self.exit_code)
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct ScriptEnd {
     exit: ExitCode,
@@ -564,6 +571,11 @@ pub struct ScriptOutcome {
 
 impl ScriptOutcome {
     #[must_use]
+    pub fn span_outcome(&self) -> dekopon_core::SpanOutcome {
+        self.failed_commands.span_outcome(self.exit_code)
+    }
+
+    #[must_use]
     pub fn refused(limit: dekopon_process::LimitExceeded) -> Self {
         let fatal = builtins::FatalError::Limit(limit);
         Self {
@@ -573,7 +585,7 @@ impl ScriptOutcome {
             capability_calls: 0,
             steps: 0,
             whole: None,
-            failed_commands: Default::default(),
+            failed_commands: ScriptFailures::stopped(&fatal),
         }
     }
 }

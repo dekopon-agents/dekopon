@@ -320,13 +320,15 @@ async fn hidden_text_lost_past_the_retry_limit_ends_the_call_without_announcing_
 
 #[tokio::test(start_paused = true)]
 async fn a_content_filter_error_keeps_its_trace_and_overrides_retryable_statuses() {
-    for status in [429, 503] {
+    let body = json!({"error":{"code":"content_filter","message":"blocked"}});
+    for status in [200, 429, 503] {
+        let response = if status == 200 {
+            MockResponse::sse(&format!("data: {body}\n\n"))
+        } else {
+            MockResponse::failure(status, body.clone())
+        };
         let server = MockServer::start(vec![
-            MockResponse::failure(
-                status,
-                json!({"error":{"code":"content_filter","message":"blocked"}}),
-            )
-            .header("x-request-id", "filtered"),
+            response.header("x-request-id", "filtered"),
             MockResponse::sse(ANSWER),
         ]);
         let mut call = ModelCall::default();
@@ -335,6 +337,12 @@ async fn a_content_filter_error_keeps_its_trace_and_overrides_retryable_statuses
             .await
             .unwrap_err();
         assert_eq!(error.kind(), crate::error::InferenceErrorKind::Declined);
+        crate::trace_capture::assert_http_outcome(
+            &call.attempts[0],
+            status,
+            "refused_by_service",
+            opentelemetry::trace::Status::Unset,
+        );
         assert_eq!(server.connections(), 1);
         assert_eq!(
             call.trace.field("http.response.status_code"),

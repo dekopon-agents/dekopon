@@ -17,12 +17,13 @@ use dekopon_broker_protocol::{
     ERROR_CAPACITY_EXHAUSTED, ERROR_FOREIGN_CAPABILITY, ERROR_INVALID_REQUEST,
     ERROR_STORAGE_ABSENT, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA,
     ERROR_TOOL_LIST_TOO_LONG, ERROR_UNAUTHENTICATED, FrameLimits, Generation, GenerationOutcome,
-    InvocationRequest, ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams,
-    TraceParent, UpcallExit, write_frame,
+    ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams, TraceParent,
+    UpcallExit, write_frame,
 };
 use dekopon_concurrency::{Refuse, Semaphore};
 use dekopon_core::{
-    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, retryable_accept_error,
+    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, SpanOutcome,
+    retryable_accept_error,
 };
 use dekopon_storage_host::{PoolIsolation, RetiredWorkspace};
 use dekopon_telemetry::TraceContextParts;
@@ -431,33 +432,22 @@ async fn refuse_invalid_claim(
 }
 
 fn invocation_span(
-    request: &InvocationRequest,
+    id: &InvocationId,
+    trace_parent: TraceParent,
     attestation: Option<&Attestation>,
 ) -> tracing::Span {
-    match attestation {
-        Some(claim) => tracing::info_span!(
-            "broker.invocation",
-            invocation = %request.id,
-            capability = %request.capability,
-            trace = %request.trace_parent.trace(),
-            subject = %claim.subjects,
-            agent = %claim.agent,
-        ),
-        None => tracing::info_span!(
-            "broker.invocation",
-            invocation = %request.id,
-            capability = %request.capability,
-            trace = %request.trace_parent.trace(),
-        ),
-    }
-}
-
-const fn command_run_outcome(outcome: &CommandRunOutcome) -> &'static str {
-    match outcome {
-        CommandRunOutcome::Proposed { .. } => "proposed",
-        CommandRunOutcome::Rendered { .. } => "rendered",
-        CommandRunOutcome::Failed { .. } => "failed",
-    }
+    let span = tracing::info_span!(
+        "broker.invocation",
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        invocation = %id,
+        capability = tracing::field::Empty,
+        trace = %trace_parent.trace(),
+        subject = attestation.map(|claim| tracing::field::display(&claim.subjects)),
+        agent = attestation.map(|claim| tracing::field::display(&claim.agent)),
+    );
+    adopt_trace_parent(&span, trace_parent);
+    span
 }
 
 fn adopt_trace_parent(span: &tracing::Span, parent: TraceParent) {
@@ -728,26 +718,15 @@ async fn handle(
             if !claim_is_valid(attestation.as_ref(), Some(&invocation)) {
                 return refuse_invalid_claim(&mut stream, limits).await;
             }
-            let span = match attestation.as_ref() {
-                Some(claim) => tracing::info_span!(
-                    "broker.invocation",
-                    invocation = %invocation,
-                    capability = tracing::field::Empty,
-                    trace = %trace_parent.trace(),
-                    subject = %claim.subjects,
-                    agent = %claim.agent,
-                ),
-                None => tracing::info_span!(
-                    "broker.invocation",
-                    invocation = %invocation,
-                    capability = tracing::field::Empty,
-                    trace = %trace_parent.trace(),
-                ),
-            };
-            adopt_trace_parent(&span, trace_parent);
+            let span = invocation_span(&invocation, trace_parent, attestation.as_ref());
             // An alias is recorded, refused and reported as the command it runs.
             let resolved = broker.command_word(&word).unwrap_or(&word);
-            let command_span = tracing::info_span!(parent: &span, "broker.command_run", word = %resolved, outcome = tracing::field::Empty, otel.status_code = tracing::field::Empty);
+            let command_span = tracing::info_span!(
+                parent: &span, "broker.command_run", word = %resolved,
+                error.type = tracing::field::Empty,
+                outcome = tracing::field::Empty,
+                otel.status_code = tracing::field::Empty
+            );
             let argv = argv
                 .into_iter()
                 .map(|argument| match argument {
@@ -758,30 +737,38 @@ async fn handle(
                 })
                 .collect::<Vec<_>>();
             let parsing = broker
-                .run_command(
+                .resolve_command(
                     context,
                     peer.attestor.as_ref(),
                     attestation.as_ref(),
-                    &word,
-                    &argv,
-                    streams
-                        .as_ref()
-                        .is_some_and(|streams| streams.stdin.is_some()),
+                    dekopon_broker::CommandLine {
+                        word: &word,
+                        argv: &argv,
+                        stdin_piped: streams
+                            .as_ref()
+                            .is_some_and(|streams| streams.stdin.is_some()),
+                    },
                 )
                 .instrument(command_span.clone());
-            let parsed = tokio::select! {
+            let (parsed, outcome) = tokio::select! {
                 biased;
                 parsed = parsing => parsed,
-                () = call.spent() => Err(BrokerHostError::BrokerStopping),
+                () = call.spent() => (Err(BrokerHostError::BrokerStopping), SpanOutcome::OutcomeUnknown),
             };
-            match &parsed {
-                Ok(outcome) => {
-                    command_span.record("outcome", command_run_outcome(outcome));
+            let reason = match &parsed {
+                Ok(CommandRunOutcome::Proposed { .. }) => None,
+                Ok(CommandRunOutcome::Rendered { status, .. }) => {
+                    (*status != 0).then_some("rendered")
                 }
-                Err(_) => {
-                    command_span.record("outcome", "error");
-                    command_span.record("otel.status_code", "error");
-                }
+                Ok(CommandRunOutcome::Failed { .. }) => Some("failed"),
+                Err(_) => Some("error"),
+            };
+            if let Some(reason) = reason {
+                command_span.record("error.type", reason);
+            }
+            outcome.record(&command_span);
+            if !matches!(&parsed, Ok(CommandRunOutcome::Proposed { .. })) {
+                outcome.record(&span);
             }
             let (capability, input, secret_use, memory) = match parsed {
                 Ok(CommandRunOutcome::Proposed {
@@ -867,6 +854,7 @@ async fn handle(
                 )
             });
             if let Some(stderr) = refusal {
+                SpanOutcome::RefusedByPolicy.record(&span);
                 return answer_run(
                     &mut stream,
                     limits,
@@ -920,6 +908,10 @@ async fn handle(
             let outcome = upcaller
                 .converse(&mut stream, operation, requests, &cancel)
                 .await;
+            outcome
+                .as_ref()
+                .map_or_else(|error| error.span_outcome(), |invoked| invoked.span_outcome)
+                .record(&span);
             match outcome {
                 Ok(outcome) => {
                     outputs = outcome.assets;
@@ -951,8 +943,12 @@ async fn handle(
             if !claim_is_valid(attestation.as_ref(), Some(&invocation.id)) {
                 return refuse_invalid_claim(&mut stream, limits).await;
             }
-            let span = invocation_span(&invocation, attestation.as_ref());
-            adopt_trace_parent(&span, invocation.trace_parent);
+            let span = invocation_span(
+                &invocation.id,
+                invocation.trace_parent,
+                attestation.as_ref(),
+            );
+            span.record("capability", invocation.capability.as_str());
             let parent = invocation.id.clone();
             let (cancel, signal) = watch::channel(false);
             let (upcalls, requests) = dekopon_concurrency::Queue::backpressure("broker.upcalls", 1);
@@ -982,6 +978,10 @@ async fn handle(
             let outcome = upcaller
                 .converse(&mut stream, operation, requests, &cancel)
                 .await;
+            outcome
+                .as_ref()
+                .map_or_else(|error| error.span_outcome(), |invoked| invoked.span_outcome)
+                .record(&span);
             match outcome {
                 Ok(outcome) => {
                     outputs = outcome.assets;

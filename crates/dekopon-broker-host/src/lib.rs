@@ -24,7 +24,7 @@ use dekopon_capability::{
     AuthorizedInvocation, ChatSlotValues, ExecutionConstraints, StorageInterface,
 };
 use dekopon_concurrency::offload;
-use dekopon_core::{CallUsage, CapabilityId, ProviderId};
+use dekopon_core::{CallUsage, CapabilityId, ProviderId, SpanOutcome};
 use dekopon_provider_sdk::Reuse;
 pub use dekopon_provider_sdk::{
     CapabilityNeed, CommandRunOutcome, ComponentFailure, ProviderApiVersion, ProviderCapability,
@@ -131,33 +131,24 @@ impl HostCallRejection {
         }
     }
 
-    #[must_use]
-    pub const fn is_fault(&self) -> bool {
+    const fn span_outcome(&self) -> SpanOutcome {
         use dekopon_provider_sdk::asset::AssetErrorCode;
         match self {
-            Self::MonotonicOverflow | Self::RandomEntropy => true,
-            Self::Http(violation) => match violation {
-                dekopon_http_host::PolicyViolation::Login(_) => true,
-                dekopon_http_host::PolicyViolation::Denied(_)
-                | dekopon_http_host::PolicyViolation::RedirectRefused
-                | dekopon_http_host::PolicyViolation::HostCallLimit { .. }
-                | dekopon_http_host::PolicyViolation::InvalidHttpRequest
-                | dekopon_http_host::PolicyViolation::ByteLimit(_)
-                | dekopon_http_host::PolicyViolation::WriteResponseTooLarge { .. } => false,
-            },
-            Self::RandomTooLarge => false,
+            Self::MonotonicOverflow | Self::RandomEntropy => SpanOutcome::Failed,
+            Self::Http(violation) => violation.span_outcome(),
+            Self::RandomTooLarge => SpanOutcome::OverLimit,
             Self::AssetCallRejected(rejection) => match rejection.code {
-                AssetErrorCode::Io | AssetErrorCode::Internal => true,
+                AssetErrorCode::Io | AssetErrorCode::Internal => SpanOutcome::Failed,
+                AssetErrorCode::SendsExhausted
+                | AssetErrorCode::TooLarge
+                | AssetErrorCode::OverBudget
+                | AssetErrorCode::TooManyAssets => SpanOutcome::OverLimit,
                 AssetErrorCode::UnknownReference
                 | AssetErrorCode::Denied
-                | AssetErrorCode::SendsExhausted
                 | AssetErrorCode::AlreadySent
                 | AssetErrorCode::NotSeekable
                 | AssetErrorCode::InvalidEncoding
-                | AssetErrorCode::TooLarge
-                | AssetErrorCode::OverBudget
-                | AssetErrorCode::TooManyAssets
-                | AssetErrorCode::Unconfigured => false,
+                | AssetErrorCode::Unconfigured => SpanOutcome::RefusedByPolicy,
             },
         }
     }
@@ -435,6 +426,16 @@ pub struct BrokerInvocationFailure {
     pub http_calls: Vec<HttpCallEvidence>,
     pub storage: Option<StorageEvidence>,
     pub usage: Option<CallUsage>,
+}
+
+#[must_use]
+pub fn invocation_outcome(
+    result: &Result<BrokerInvocationOutput, BrokerInvocationFailure>,
+) -> SpanOutcome {
+    match result {
+        Ok(_) => SpanOutcome::Succeeded,
+        Err(failure) => failure.error.span_outcome(),
+    }
 }
 
 impl From<BrokerHostError> for BrokerInvocationFailure {
@@ -1532,6 +1533,7 @@ impl BrokerWasmProvider {
                 provider: self.manifest.id.clone(),
                 capability: capability.clone(),
                 status,
+                last_http: store.data().http.client.last_outcome(),
                 stderr: std::mem::take(&mut stderr),
             }),
             Err(error) => Err(error),
@@ -2059,6 +2061,8 @@ impl BrokerProviderRegistry {
             })?;
         let span = tracing::info_span!(
             "provider.run_command",
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
             provider = %provider.manifest.id,
             word,
             command.export = command_export_name(&provider.command_export),
@@ -2077,18 +2081,23 @@ impl BrokerProviderRegistry {
             &*dekopon_core::bounded_attribute(&arguments),
         );
         span.record("command.arguments.bytes", arguments.len());
-        let json = provider
+        let mut pending = PendingCommand(&span, SpanOutcome::OutcomeUnknown);
+        let result = provider
             .run_command(&argv, stdin_piped)
             .instrument(span.clone())
-            .await?;
-        span.record("command.output", &*dekopon_core::bounded_attribute(&json));
-        span.record("command.output.bytes", json.len());
-        serde_json::from_str::<CommandRunOutcome>(&json).map_err(|source| {
-            BrokerHostError::InvalidCommandRun {
-                provider: provider.manifest.id.clone(),
-                source,
-            }
-        })
+            .await
+            .and_then(|json| {
+                span.record("command.output", &*dekopon_core::bounded_attribute(&json));
+                span.record("command.output.bytes", json.len());
+                serde_json::from_str::<CommandRunOutcome>(&json).map_err(|source| {
+                    BrokerHostError::InvalidCommandRun {
+                        provider: provider.manifest.id.clone(),
+                        source,
+                    }
+                })
+            });
+        pending.1 = command_outcome(&result);
+        result
     }
 
     pub fn manifests(&self) -> impl ExactSizeIterator<Item = &ProviderManifest> {
@@ -2336,6 +2345,8 @@ impl BrokerProviderRegistry {
         };
         let span = tracing::info_span!(
             "provider.invoke",
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
             capability = %proposal.capability,
             provider = %provider.manifest.id,
             input = tracing::field::Empty,
@@ -2359,7 +2370,7 @@ impl BrokerProviderRegistry {
         if storage_backed {
             span.record("storage", true);
         }
-        provider
+        let result = provider
             .invoke(
                 test_imports,
                 &proposal.capability,
@@ -2374,8 +2385,10 @@ impl BrokerProviderRegistry {
                     .or(self.assets.as_ref())
                     .cloned(),
             )
-            .instrument(span)
-            .await
+            .instrument(span.clone())
+            .await;
+        invocation_outcome(&result).record(&span);
+        result
     }
 }
 
@@ -2885,6 +2898,7 @@ pub enum BrokerHostError {
         provider: ProviderId,
         capability: CapabilityId,
         status: u8,
+        last_http: Option<SpanOutcome>,
         stderr: String,
     },
     #[error("broker could not admit an invocation stream")]
@@ -2894,7 +2908,130 @@ pub enum BrokerHostError {
     },
 }
 
+struct PendingCommand<'a>(&'a tracing::Span, SpanOutcome);
+
+impl Drop for PendingCommand<'_> {
+    fn drop(&mut self) {
+        self.1.record(self.0);
+    }
+}
+
+#[must_use]
+pub fn command_outcome(result: &Result<CommandRunOutcome, BrokerHostError>) -> SpanOutcome {
+    match result {
+        Ok(CommandRunOutcome::Proposed { .. }) => SpanOutcome::Succeeded,
+        Ok(CommandRunOutcome::Rendered { status, .. }) => SpanOutcome::from_exit(*status),
+        Ok(CommandRunOutcome::Failed { .. }) => SpanOutcome::ExitedNonzero,
+        Err(error) => error.span_outcome(),
+    }
+}
+
 impl BrokerHostError {
+    #[must_use]
+    pub fn span_outcome(&self) -> SpanOutcome {
+        use dekopon_storage_host::StorageHostError;
+        match self {
+            Self::ProviderFailure {
+                status, last_http, ..
+            } => {
+                let exit = SpanOutcome::from_exit(*status);
+                if exit == SpanOutcome::ExitedNonzero
+                    && let Some(last) = last_http
+                    && *last != SpanOutcome::Succeeded
+                {
+                    return *last;
+                }
+                exit
+            }
+            Self::UnknownCommandWord { .. } => SpanOutcome::ExitedNonzero,
+            Self::BrokerStopping => SpanOutcome::OutcomeUnknown,
+            Self::HostCallRejected { reason, .. } => reason.span_outcome(),
+            Self::Timeout { .. }
+            | Self::Storage {
+                source: StorageHostError::Timeout,
+            }
+            | Self::StorageCallRejected {
+                reason: StorageRejection::Class(StorageFailureClass::Timeout),
+                ..
+            } => SpanOutcome::TimedOut,
+            Self::InvalidHttpAuthorization
+            | Self::InvalidSecretAuthorization { .. }
+            | Self::SecretAuthorizationExceedsHttp
+            | Self::SecretCredentialMismatch
+            | Self::StorageDisabled
+            | Self::MissingStorageGrant
+            | Self::UnexpectedStorageGrant
+            | Self::StorageGrantMismatch
+            | Self::StorageCallRejected {
+                reason: StorageRejection::Disabled,
+                ..
+            }
+            | Self::HttpConfiguration { .. } => SpanOutcome::RefusedByPolicy,
+            Self::AuthorizationExceedsHostLimit { .. }
+            | Self::AssetOverBudget
+            | Self::MemoryBudgetExhausted { .. }
+            | Self::CommandInputTooLarge { .. }
+            | Self::InputTooLarge { .. }
+            | Self::OutputTooLarge { .. }
+            | Self::Storage {
+                source: StorageHostError::QuotaExceeded | StorageHostError::Limit(_),
+            }
+            | Self::StorageCallRejected {
+                reason:
+                    StorageRejection::Limit { .. } | StorageRejection::Class(StorageFailureClass::Quota),
+                ..
+            } => SpanOutcome::OverLimit,
+            Self::StorageCallRejected {
+                reason:
+                    StorageRejection::Class(
+                        StorageFailureClass::Corrupt
+                        | StorageFailureClass::Denied
+                        | StorageFailureClass::Io,
+                    )
+                    | StorageRejection::Interface,
+                ..
+            }
+            | Self::Storage { .. }
+            | Self::PeerDisconnected
+            | Self::AssetInput { .. }
+            | Self::NoProviders
+            | Self::InvalidLimit { .. }
+            | Self::Engine { .. }
+            | Self::Store { .. }
+            | Self::Linker { .. }
+            | Self::InvalidArtifactSize { .. }
+            | Self::InvalidArtifactDigest
+            | Self::ArtifactTooLarge { .. }
+            | Self::ArtifactSizeMismatch { .. }
+            | Self::ArtifactDigestMismatch { .. }
+            | Self::ProviderIdentityMismatch { .. }
+            | Self::ArtifactMetadata { .. }
+            | Self::CompiledArtifactMissing { .. }
+            | Self::CompiledArtifact { .. }
+            | Self::CacheMaintenance { .. }
+            | Self::PrecompileWorker { .. }
+            | Self::Compile { .. }
+            | Self::Instantiate { .. }
+            | Self::DescribeUsedHostImport { .. }
+            | Self::ConflictingProviders { .. }
+            | Self::InvalidCommandRun { .. }
+            | Self::MissingCommandExport { .. }
+            | Self::CommandExportSignature { .. }
+            | Self::RunCommand { .. }
+            | Self::RunCommandUsedHostImport { .. }
+            | Self::Describe { .. }
+            | Self::InvalidManifest { .. }
+            | Self::Manifest { .. }
+            | Self::UnknownCapability { .. }
+            | Self::AuthorizedProviderMismatch { .. }
+            | Self::ProviderDoesNotImplement { .. }
+            | Self::InputNotObject { .. }
+            | Self::SerializeInput { .. }
+            | Self::Invoke { .. }
+            | Self::StdioAdmission { .. } => SpanOutcome::Failed,
+        }
+    }
+
     #[must_use]
     pub fn is_fuel_exhausted(&self) -> bool {
         matches!(

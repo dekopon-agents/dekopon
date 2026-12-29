@@ -3,6 +3,83 @@ use std::{fmt, str::FromStr};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use thiserror::Error;
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum SpanOutcome {
+    Succeeded,
+    ExitedNonzero,
+    RefusedByPolicy,
+    NotFound,
+    RefusedByService,
+    OverLimit,
+    Cancelled,
+    Failed,
+    TimedOut,
+    OutcomeUnknown,
+}
+
+impl SpanOutcome {
+    #[must_use]
+    pub const fn from_exit(code: u8) -> Self {
+        match code {
+            0 => Self::Succeeded,
+            5 => Self::OutcomeUnknown,
+            75 => Self::OverLimit,
+            124 => Self::TimedOut,
+            126 => Self::RefusedByPolicy,
+            130 | 141 => Self::Cancelled,
+            _ => Self::ExitedNonzero,
+        }
+    }
+
+    #[must_use]
+    pub const fn http_error(status: u16) -> Option<Self> {
+        match status {
+            429 => Some(Self::OverLimit),
+            404 => Some(Self::NotFound),
+            400..=499 => Some(Self::RefusedByService),
+            500..=599 => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::ExitedNonzero => "exited_nonzero",
+            Self::RefusedByPolicy => "refused_by_policy",
+            Self::NotFound => "not_found",
+            Self::RefusedByService => "refused_by_service",
+            Self::OverLimit => "over_limit",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::TimedOut => "timed_out",
+            Self::OutcomeUnknown => "outcome_unknown",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_fault(self) -> bool {
+        match self {
+            Self::Failed | Self::TimedOut | Self::OutcomeUnknown => true,
+            Self::Succeeded
+            | Self::ExitedNonzero
+            | Self::RefusedByPolicy
+            | Self::NotFound
+            | Self::RefusedByService
+            | Self::OverLimit
+            | Self::Cancelled => false,
+        }
+    }
+
+    #[cfg(feature = "tracing")]
+    pub fn record(self, span: &tracing::Span) {
+        span.record("outcome", self.label());
+        if self.is_fault() {
+            span.record("otel.status_code", "error");
+        }
+    }
+}
+
 const TRACE_ID_HEX_DIGITS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

@@ -5,13 +5,39 @@ use dekopon_agent::{
     prompt::{Limit, PromptOutcome},
 };
 use dekopon_broker_protocol::gateway_control::MESSAGE_CAPABILITY;
-use dekopon_core::Effort;
+use dekopon_core::{Effort, SpanOutcome};
 use dekopon_model_token_governor::Retry;
 use dekopon_process::SubagentReport;
 use dekopon_shell::CapabilityInvoker as _;
 
 use super::{ChildRefusal, HelperId, ModelFailure, Subagent};
 use crate::progress::Tally;
+
+pub(crate) fn subagent_span(
+    agent: &dekopon_core::AgentId,
+    task: &str,
+    model: &str,
+    invocation: &dekopon_core::InvocationId,
+) -> tracing::Span {
+    tracing::info_span!(
+        "gateway.subagent",
+        prompt.max_steps = tracing::field::Empty,
+        prompt.max_capability_calls = tracing::field::Empty,
+        gen_ai.agent.name = %agent,
+        gen_ai.operation.name = "invoke_agent",
+        subagent.task = %crate::gateway::stop::task_head(task),
+        subagent.model = %model,
+        subagent.parent_invocation = %invocation,
+        subagent.outcome = tracing::field::Empty,
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        subagent.id = tracing::field::Empty,
+        subagent.effort = tracing::field::Empty,
+        subagent.elapsed_ms = tracing::field::Empty,
+        usage.total_tokens = tracing::field::Empty,
+        usage.cost = tracing::field::Empty,
+    )
+}
 
 pub(super) enum Ending<'a> {
     Completed,
@@ -20,6 +46,8 @@ pub(super) enum Ending<'a> {
     Steps,
     Failed(&'a str),
     Stopped,
+    Busy,
+    Unavailable,
     Refused(&'static str),
 }
 
@@ -41,14 +69,27 @@ impl<'a> Ending<'a> {
                 ModelFailure::Other(reason) => reason,
             }),
             Err(ChildRefusal::Failed(reason)) => Self::Failed(reason),
-            Err(ChildRefusal::Unavailable) => Self::Refused("unavailable"),
+            Err(ChildRefusal::Unavailable) => Self::Unavailable,
             Err(ChildRefusal::RunningForOther(_)) => Self::Refused("running-for-other"),
             Err(ChildRefusal::Finishing) => Self::Refused("finishing"),
             Err(ChildRefusal::AccessChanged) => Self::Refused("access-changed"),
             Err(ChildRefusal::UnknownModel) => Self::Refused("unknown-model"),
             Err(ChildRefusal::UnbudgetedModel) => Self::Refused("unbudgeted-model"),
-            Err(ChildRefusal::Busy) => Self::Refused("busy"),
+            Err(ChildRefusal::Busy) => Self::Busy,
         }
+    }
+
+    pub(super) fn record(&self, span: &tracing::Span) {
+        span.record("subagent.outcome", self.label());
+        match self {
+            Self::Completed => SpanOutcome::Succeeded,
+            Self::Time => SpanOutcome::TimedOut,
+            Self::Tokens(_) | Self::Steps | Self::Busy => SpanOutcome::OverLimit,
+            Self::Stopped => SpanOutcome::Cancelled,
+            Self::Failed(_) | Self::Unavailable => SpanOutcome::Failed,
+            Self::Refused(_) => SpanOutcome::RefusedByPolicy,
+        }
+        .record(span);
     }
 
     pub(super) fn label(&self) -> &'static str {
@@ -59,6 +100,8 @@ impl<'a> Ending<'a> {
             Self::Steps => "out of steps",
             Self::Failed(_) => "failed",
             Self::Stopped => "stopped",
+            Self::Busy => "busy",
+            Self::Unavailable => "unavailable",
             Self::Refused(reason) => reason,
         }
     }
@@ -121,7 +164,12 @@ impl Started {
                     line.push('…');
                 }
             }
-            Ending::Completed | Ending::Steps | Ending::Stopped | Ending::Refused(_) => {}
+            Ending::Completed
+            | Ending::Steps
+            | Ending::Stopped
+            | Ending::Busy
+            | Ending::Unavailable
+            | Ending::Refused(_) => {}
         }
         if outcome
             .as_ref()
@@ -140,6 +188,8 @@ impl Started {
                 | Ending::Tokens(_)
                 | Ending::Steps
                 | Ending::Failed(_)
+                | Ending::Busy
+                | Ending::Unavailable
                 | Ending::Refused(_) => false,
             };
         let tokens = if usage.pending && !pending {
@@ -179,5 +229,41 @@ impl Started {
             }
             None => SubagentReport::Interrupted(line),
         });
+    }
+}
+
+#[test]
+fn helper_refusals_keep_their_reason_and_only_faults_turn_red() {
+    let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
+    for (refusal, reason, word) in [
+        (ChildRefusal::Busy, "busy", "over_limit"),
+        (ChildRefusal::Steps(3), "out of steps", "over_limit"),
+        (
+            ChildRefusal::Deadline(Duration::from_secs(3)),
+            "timed out",
+            "timed_out",
+        ),
+        (ChildRefusal::Cancelled, "stopped", "cancelled"),
+        (
+            ChildRefusal::UnknownModel,
+            "unknown-model",
+            "refused_by_policy",
+        ),
+        (ChildRefusal::Unavailable, "unavailable", "failed"),
+    ] {
+        spans.clear();
+        let result = Err(refusal);
+        Ending::of(&result).record(&subagent_span(
+            &"writer".parse().unwrap(),
+            "read",
+            "model",
+            &"call".parse().unwrap(),
+        ));
+        spans.assert_outcome("gateway.subagent", word);
+        assert!(
+            spans
+                .find("gateway.subagent", &[("subagent.outcome", reason)])
+                .is_some()
+        );
     }
 }

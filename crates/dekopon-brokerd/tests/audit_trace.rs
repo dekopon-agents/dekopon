@@ -34,6 +34,11 @@ use opentelemetry_sdk::trace::SdkTracerProvider;
 use tokio::{net::UnixListener, sync::oneshot, task::JoinHandle};
 use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
+dekopon_test_support::script_worker!();
+
+#[path = "fixture/parked_component.rs"]
+mod parked_component;
+
 const CLIENT_TRACE_ID: [u8; 16] = [
     0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa3, 0xce, 0x92, 0x9d, 0x0e, 0x0e, 0x47, 0x36,
 ];
@@ -78,6 +83,7 @@ struct Ended {
 
 #[derive(Clone, Debug, Default)]
 struct Probe {
+    exported: dekopon_test_support::ExportedSpans,
     audits: Arc<Mutex<Vec<Captured>>>,
     entered: Arc<Mutex<Vec<Entered>>>,
     fields: Arc<Mutex<Vec<(&'static str, String)>>>,
@@ -234,12 +240,15 @@ impl opentelemetry_sdk::trace::SpanProcessor for Probe {
     }
 }
 
+static SEQUENTIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn install() -> Probe {
     static INSTALLED: OnceLock<(Probe, SdkTracerProvider)> = OnceLock::new();
     INSTALLED
         .get_or_init(|| {
             let probe = Probe::default();
             let provider = SdkTracerProvider::builder()
+                .with_span_processor(probe.exported.clone())
                 .with_span_processor(probe.clone())
                 .build();
             tracing_subscriber::registry()
@@ -315,20 +324,47 @@ fn bind_fixture(path: &Path) -> UnixListener {
     listener
 }
 
-async fn broker() -> Arc<Broker> {
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("cli-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("load cli-probe fixture");
+enum Fixture<'a> {
+    Cli,
+    Http(&'a str),
+    Command(&'a Path),
+}
+
+async fn broker(fixture: Fixture<'_>) -> Arc<Broker> {
+    let (path, authority) = match fixture {
+        Fixture::Cli => (provider_fixture("cli-probe-provider.wasm"), None),
+        Fixture::Http(host) => (provider_fixture("http-probe-provider.wasm"), Some(host)),
+        Fixture::Command(path) => (path.to_owned(), None),
+    };
+    let (provider, action) = match authority {
+        None => ("cli-probe", "cli-probe.upper"),
+        Some(_) => ("http-probe", "http-probe.conditional-write"),
+    };
+    let constraints = ExecutionConstraints {
+        http: authority.map(|host| dekopon_capability::HttpConstraints {
+            allowed_hosts: vec![host.to_owned()],
+            allowed_methods: vec!["GET".to_owned()],
+            max_requests: 1,
+            max_request_bytes: 64 * 1024,
+            max_response_bytes: 64 * 1024,
+            allow_plaintext_loopback: true,
+            propagate_trace: false,
+            request_templates: Vec::new(),
+            signed_download: None,
+        }),
+        ..Default::default()
+    };
+    let policy = POLICY
+        .replace("cli-probe.upper", action)
+        .replace("cli-probe", provider);
+    let registry = BrokerProviderRegistry::load([path], BrokerHostLimits::default())
+        .await
+        .expect("load provider fixture");
     let world = PolicyWorld::new(
         [principal("caller"), principal("cpetersen")],
         [(
-            "cli-probe.upper"
-                .parse::<CapabilityId>()
-                .expect("capability"),
-            "cli-probe".parse::<ProviderId>().expect("provider"),
+            action.parse::<CapabilityId>().expect("capability"),
+            provider.parse::<ProviderId>().expect("provider"),
         )],
     )
     .expect("distinct fixtures build a world");
@@ -336,15 +372,13 @@ async fn broker() -> Arc<Broker> {
         Broker::new(
             registry,
             principal("broker-test"),
-            PolicyEngine::new(POLICY, &world).expect("fixture policy validates"),
+            PolicyEngine::new(&policy, &world).expect("fixture policy validates"),
             ConstraintCatalog::new([(
-                "cli-probe.upper"
-                    .parse::<CapabilityId>()
-                    .expect("capability"),
+                action.parse::<CapabilityId>().expect("capability"),
                 ConstraintSet {
                     egress_profile: None,
-                    provider: "cli-probe".parse::<ProviderId>().expect("provider"),
-                    constraints: ExecutionConstraints::default(),
+                    provider: provider.parse::<ProviderId>().expect("provider"),
+                    constraints,
                 },
             )])
             .expect("one capability builds a catalog"),
@@ -369,6 +403,42 @@ struct Served<E> {
 }
 
 impl<E: std::fmt::Debug> Served<E> {
+    async fn run(&self, invocation: &str, argv: &[&str]) -> dekopon_broker_protocol::RunOutcome {
+        use dekopon_broker_protocol::{Arg, InvokeAssets, RunRequest, Streams};
+        let (host, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        let captured = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
+            bytes
+        });
+        let response = self
+            .client
+            .run(
+                Some(session()),
+                RunRequest {
+                    invocation: invocation.parse().unwrap(),
+                    trace_parent: trace_parent(),
+                    word: "probe".to_owned(),
+                    argv: argv
+                        .iter()
+                        .map(|argument| Arg::Text((*argument).to_owned()))
+                        .collect(),
+                },
+                InvokeAssets {
+                    streams: Some(Streams {
+                        stdin: None,
+                        stdout: host.into(),
+                    }),
+                    ..Default::default()
+                },
+                async |_| unreachable!(),
+            )
+            .await
+            .unwrap();
+        captured.join().unwrap();
+        response.outcome
+    }
+
     async fn stop(self) {
         self.shutdown.send(()).expect("signal clean shutdown");
         self.task
@@ -378,7 +448,7 @@ impl<E: std::fmt::Debug> Served<E> {
     }
 }
 
-async fn serve() -> Served<impl std::fmt::Debug> {
+async fn serve(fixture: Fixture<'_>) -> Served<impl std::fmt::Debug> {
     let directory = tempfile::tempdir().expect("create fixture directory");
     std::fs::set_permissions(
         directory.path(),
@@ -389,7 +459,7 @@ async fn serve() -> Served<impl std::fmt::Debug> {
     let listener = bind_fixture(&socket_path);
     let uid = current_uid();
     let server = BrokerServer::new(
-        broker().await,
+        broker(fixture).await,
         BTreeMap::from([(
             uid,
             MappedPeer {
@@ -427,8 +497,9 @@ async fn serve() -> Served<impl std::fmt::Debug> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_audit_record_carries_the_client_s_w3c_trace_id() {
+    let _guard = SEQUENTIAL.lock().await;
     let probe = install();
-    let served = serve().await;
+    let served = serve(Fixture::Cli).await;
     let (host, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
     let captured = std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -492,6 +563,19 @@ async fn every_audit_record_carries_the_client_s_w3c_trace_id() {
 
     served.stop().await;
 
+    for (id, word) in [
+        ("invoke-traced", "succeeded"),
+        ("refused-traced", "refused_by_policy"),
+    ] {
+        let span = probe
+            .exported
+            .find(
+                "broker.invocation",
+                &[("invocation", id), ("outcome", word)],
+            )
+            .expect("direct invocation");
+        assert_eq!(span.status, opentelemetry::trace::Status::Unset);
+    }
     let records = probe.audits();
     for invocation in ["invoke-traced", "refused-traced"] {
         let matching = records
@@ -535,46 +619,28 @@ async fn every_audit_record_carries_the_client_s_w3c_trace_id() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn command_parsing_and_the_grant_check_stay_in_the_invocations_trace() {
-    use dekopon_broker_protocol::{Arg, InvokeAssets, RunOutcome, RunRequest, Streams};
+    use dekopon_broker_protocol::RunOutcome;
+    let _guard = SEQUENTIAL.lock().await;
     let probe = install();
-    let served = serve().await;
+    let served = serve(Fixture::Cli).await;
+    probe.exported.clear();
+    probe.ended.lock().clear();
+    probe.entered.lock().clear();
     let mut outcomes = Vec::new();
-    for (invocation, argv) in [
-        ("run-traced", &["--help"][..]),
-        ("run-granted", &["upper", "--text", "hi"][..]),
+    for (invocation, argv, word) in [
+        ("run-traced", &["--help"][..], "succeeded"),
+        ("run-granted", &["upper", "--text", "hi"][..], "succeeded"),
+        ("run-invalid", &["unknown-option"][..], "exited_nonzero"),
     ] {
-        let (host, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
-        let captured = std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
-            bytes
-        });
-        let response = served
-            .client
-            .run(
-                Some(session()),
-                RunRequest {
-                    invocation: invocation.parse().unwrap(),
-                    trace_parent: trace_parent(),
-                    word: "probe".to_owned(),
-                    argv: argv
-                        .iter()
-                        .map(|argument| Arg::Text((*argument).to_owned()))
-                        .collect(),
-                },
-                InvokeAssets {
-                    streams: Some(Streams {
-                        stdin: None,
-                        stdout: host.into(),
-                    }),
-                    ..Default::default()
-                },
-                async |_| unreachable!(),
-            )
-            .await
-            .unwrap();
-        captured.join().unwrap();
-        outcomes.push(response.outcome);
+        probe.exported.clear();
+        outcomes.push(served.run(invocation, argv).await);
+        for name in [
+            "broker.command_run",
+            "provider.run_command",
+            "broker.invocation",
+        ] {
+            probe.exported.assert_outcome(name, word);
+        }
     }
     served.stop().await;
     assert!(
@@ -605,7 +671,7 @@ async fn command_parsing_and_the_grant_check_stay_in_the_invocations_trace() {
         .clone();
     assert_eq!(invocation.parent_span_id, "00f067aa0ba902b7");
     let parsed = probe.parents_ended("broker.command_run");
-    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed.len(), 3);
     let granted = probe.parents_ended("broker.command_grant");
     assert_eq!(granted.len(), 1, "only the proposal checks its grant");
     assert_eq!(
@@ -616,7 +682,145 @@ async fn command_parsing_and_the_grant_check_stay_in_the_invocations_trace() {
         probe.statuses_ended("broker.command_run"),
         [
             opentelemetry::trace::Status::Unset,
+            opentelemetry::trace::Status::Unset,
             opentelemetry::trace::Status::Unset
         ]
     );
+}
+
+async fn run_http_probe(authority: &str, scheme: &str) {
+    let served = serve(Fixture::Http(authority)).await;
+    let leg = dekopon_agent::BrokerLeg::connect(served.client.clone(), Some(session()))
+        .await
+        .unwrap();
+    let script = format!(
+        "httpprobe conditional-write --uri {scheme}://{authority}/reply --expected-etag missing"
+    );
+    let result = tokio::task::spawn_blocking(move || {
+        dekopon_shell::Interpreter::new(
+            dekopon_process::Limits::default(),
+            dekopon_test_support::shell_threads(),
+        )
+        .run(&script, &leg)
+    })
+    .await
+    .unwrap();
+    served.stop().await;
+    assert_eq!(
+        result.exit_code,
+        dekopon_process::ExitCode::FAILURE,
+        "{}",
+        result.output
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unresolved_destination_explains_a_provider_exit_without_a_sent_request() {
+    let _guard = SEQUENTIAL.lock().await;
+    let spans = install().exported;
+    spans.clear();
+    let host = format!("{}.invalid", "a".repeat(64));
+    run_http_probe(&host, "https").await;
+    assert!(
+        spans
+            .find("http.request", &[("error.code", "Dns")])
+            .is_some()
+    );
+    for name in [
+        "http.request",
+        "provider.invoke",
+        "broker.execute",
+        "broker.invocation",
+    ] {
+        spans.assert_outcome(name, "failed");
+    }
+    spans.assert_outcome("shell.command", "exited_nonzero");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_provider_exit_reports_the_last_http_answer() {
+    use dekopon_test_support::LoopbackServer;
+    let _guard = SEQUENTIAL.lock().await;
+    let spans = install().exported;
+    for (status, word) in [
+        (404, "not_found"),
+        (403, "refused_by_service"),
+        (429, "over_limit"),
+        (502, "failed"),
+        (200, "exited_nonzero"),
+    ] {
+        spans.clear();
+        let server = LoopbackServer::once(
+            format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        );
+        run_http_probe(server.authority(), "http").await;
+        let sent = server.request_text().to_ascii_lowercase();
+        assert!(server.recorded().is_empty());
+        assert!(sent.starts_with("get /reply http/1.1\r\n"));
+        assert!(!sent.contains("authorization:"));
+        server.join();
+        spans.assert_outcome(
+            "http.request",
+            if status == 200 { "succeeded" } else { word },
+        );
+        if status >= 400 {
+            assert!(
+                spans
+                    .find("http.request", &[("error.type", &status.to_string())])
+                    .is_some()
+            );
+        }
+        spans.assert_outcome("provider.invoke", word);
+        spans.assert_outcome("broker.execute", word);
+        spans.assert_outcome("broker.invocation", word);
+        spans.assert_outcome("shell.command", "exited_nonzero");
+        spans.assert_outcome("shell.script", "exited_nonzero");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn command_parsing_reports_rendered_exits_and_broken_guest_answers() {
+    let _guard = SEQUENTIAL.lock().await;
+    let spans = install().exported;
+    for (status, word) in [
+        (Some(0), "succeeded"),
+        (Some(2), "exited_nonzero"),
+        (Some(5), "outcome_unknown"),
+        (Some(75), "over_limit"),
+        (Some(124), "timed_out"),
+        (Some(126), "refused_by_policy"),
+        (Some(141), "cancelled"),
+        (None, "failed"),
+    ] {
+        spans.clear();
+        let component = match status {
+            Some(code) => parked_component::with_command(
+                &serde_json::json!({
+                    "outcome":"rendered","stdout":"","stderr":"","status":code
+                })
+                .to_string(),
+            ),
+            None => parked_component::component(),
+        };
+        let served = serve(Fixture::Command(component.path())).await;
+        let response = served.run("render", &[]).await;
+        served.stop().await;
+        for name in [
+            "provider.run_command",
+            "broker.command_run",
+            "broker.invocation",
+        ] {
+            spans.assert_outcome(name, word);
+        }
+        match status {
+            Some(code) => assert!(
+                matches!(response, dekopon_broker_protocol::RunOutcome::Rendered { status, .. } if status == code)
+            ),
+            None => assert!(matches!(
+                response,
+                dekopon_broker_protocol::RunOutcome::Refused { .. }
+            )),
+        }
+    }
 }

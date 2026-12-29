@@ -401,6 +401,11 @@ fn assert_job_trace(
         Some(starter_trace.to_string())
     );
     assert_eq!(event_field(job, "job.finished", "job.outcome"), outcome);
+    assert_eq!(attribute(job, "outcome").as_deref(), Some(outcome));
+    assert_eq!(
+        matches!(job.status, opentelemetry::trace::Status::Error { .. }),
+        outcome == "failed"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -550,6 +555,80 @@ async fn a_detached_job_records_its_start_root_finish_and_notice() {
     }
 }
 
+fn finished_job_span(
+    script: &str,
+    limits: dekopon_process::Limits,
+) -> opentelemetry_sdk::trace::SpanData {
+    let spans = traced(async {
+        let directory = temporary();
+        let (broker, _observed) =
+            host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let threads = crate::threads::Owner::new(1);
+        let jobs = Arc::new(Jobs::new(1, Arc::clone(&threads)));
+        let inbound = message("start");
+        let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
+        let invoker = ProbeInvoker(JobContext::for_turn(
+            Arc::clone(&jobs),
+            &inbound,
+            anchor,
+            broker,
+            limits,
+        ));
+        let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
+        tokio::task::block_in_place(|| shell.run(script, &invoker));
+        threads.drain().await;
+    });
+    spans
+        .into_iter()
+        .find(|span| span.name == "gateway.job")
+        .unwrap()
+}
+
+#[test]
+fn a_job_past_its_step_limit_is_not_a_fault() {
+    let job = finished_job_span(
+        "while true; do true; done & wait",
+        dekopon_process::Limits {
+            max_steps: 200,
+            ..Default::default()
+        },
+    );
+    assert_eq!(event_field(&job, "job.finished", "job.exit_code"), "2");
+    assert_eq!(attribute(&job, "outcome").as_deref(), Some("over_limit"));
+    assert_eq!(job.status, opentelemetry::trace::Status::Unset);
+}
+
+#[test]
+fn a_crashed_job_worker_is_a_fault() {
+    let job = finished_job_span("jq -n 'def f: f + 1; f' & wait", Default::default());
+    assert_eq!(event_field(&job, "job.finished", "job.exit_code"), "2");
+    assert_eq!(attribute(&job, "outcome").as_deref(), Some("failed"));
+    assert!(matches!(
+        job.status,
+        opentelemetry::trace::Status::Error { .. }
+    ));
+}
+
+#[test]
+fn a_finished_job_reports_its_own_exit() {
+    for (code, word, red) in [
+        (1, "exited_nonzero", false),
+        (2, "exited_nonzero", false),
+        (5, "outcome_unknown", true),
+        (75, "over_limit", false),
+        (124, "timed_out", true),
+        (126, "refused_by_policy", false),
+        (130, "cancelled", false),
+    ] {
+        let job = finished_job_span(&format!("exit {code} & wait"), Default::default());
+        assert_eq!(attribute(&job, "outcome").as_deref(), Some(word));
+        assert_eq!(
+            matches!(job.status, opentelemetry::trace::Status::Error { .. }),
+            red
+        );
+    }
+}
+
 #[test]
 fn a_failed_thread_start_finishes_in_the_announced_job_trace() {
     let kind = std::io::ErrorKind::WouldBlock;
@@ -592,10 +671,28 @@ fn a_failed_thread_start_finishes_in_the_announced_job_trace() {
     assert_job_trace(starter, job, "failed");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_killed_or_stopped_job_sends_nothing_after_its_reply_and_keeps_its_outcome() {
+#[test]
+fn a_killed_or_stopped_job_sends_nothing_after_its_reply_and_keeps_its_outcome() {
+    use tracing_subscriber::prelude::*;
+    let spans = dekopon_test_support::ExportedSpans::default();
+    let capture = dekopon_test_support::CaptureLayer::workspace();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::registry()
+            .with(capture.clone())
+            .with(spans.layer()),
+    );
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    super::message_traces::dispatched_runtime(&dispatch).block_on(kill_and_stop_jobs(&capture));
+    for id in ["1", "2"] {
+        let job = spans
+            .find("gateway.job", &[("job.id", id), ("outcome", "cancelled")])
+            .unwrap();
+        assert_eq!(job.status, opentelemetry::trace::Status::Unset);
+    }
+}
+
+async fn kill_and_stop_jobs(capture: &dekopon_test_support::CaptureLayer) {
     use tracing::instrument::WithSubscriber as _;
-    let (capture, _guard) = capture_spans();
     let directory = temporary();
     let routes = job_routes(directory.path(), Some(3_600_000)).await;
     let (broker, _observed) =
@@ -686,6 +783,7 @@ async fn a_killed_or_stopped_job_sends_nothing_after_its_reply_and_keeps_its_out
     );
     stop.send(()).unwrap();
     service.await.unwrap();
+    runner.thread_owner.drain().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4011,8 +4109,20 @@ async fn ask_in_a_background_job_or_a_turn_without_buttons_suggests_a_text_reply
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn first_probe_jobs_share_the_turn_budget_but_ticks_start_fresh() {
+#[test]
+fn first_probe_jobs_share_the_turn_budget_but_ticks_start_fresh() {
+    let messages = Messages::of(traced(run_first_probe_and_tick()));
+    let jobs = messages.named("gateway.job");
+    let [first, tick] = jobs.as_slice() else {
+        panic!("expected both probe jobs: {jobs:?}")
+    };
+    assert_eq!(attribute(first, "outcome").as_deref(), Some("over_limit"));
+    assert_eq!(first.status, opentelemetry::trace::Status::Unset);
+    assert_eq!(attribute(tick, "outcome").as_deref(), Some("succeeded"));
+    assert_eq!(tick.status, opentelemetry::trace::Status::Unset);
+}
+
+async fn run_first_probe_and_tick() {
     let directory = temporary();
     let routes = job_routes(directory.path(), None).await;
     let (broker, mut observed) = host_stub_broker(

@@ -104,6 +104,7 @@ pub(crate) use pickup::{
 };
 
 mod report;
+pub(crate) use report::subagent_span;
 mod subagent;
 pub(crate) use subagent::{Refused, Subagent};
 
@@ -156,7 +157,7 @@ impl Children {
     ) -> Result<String, ChildRefusal> {
         let outcome = self.execute(parent, model, task).await;
         let ending = report::Ending::of(&outcome);
-        tracing::Span::current().record("subagent.outcome", ending.label());
+        ending.record(&tracing::Span::current());
         outcome.map(|result| bounded(result.answer, ANSWER_LIMIT))
     }
 

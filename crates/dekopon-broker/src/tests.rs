@@ -7,7 +7,7 @@ use dekopon_capability::{
     StorageConstraints, StorageInterface, StorageScope,
 };
 use dekopon_core::{
-    Actor, CapabilityId, InvocationId, PrincipalId, ProviderFailureDetail, ProviderId,
+    Actor, CapabilityId, InvocationId, PrincipalId, ProviderFailureDetail, ProviderId, SpanOutcome,
 };
 
 use super::{
@@ -708,6 +708,30 @@ fn sent(
 }
 
 #[test]
+fn only_the_last_request_explains_an_ordinary_provider_exit() {
+    let error = |status, last_http| BrokerHostError::ProviderFailure {
+        provider: "probe".parse().unwrap(),
+        capability: "probe.fetch".parse().unwrap(),
+        status,
+        last_http,
+        stderr: String::new(),
+    };
+    for (code, last, expected) in [
+        (1, None, SpanOutcome::ExitedNonzero),
+        (1, Some(SpanOutcome::Succeeded), SpanOutcome::ExitedNonzero),
+        (1, Some(SpanOutcome::NotFound), SpanOutcome::NotFound),
+        (1, Some(SpanOutcome::Failed), SpanOutcome::Failed),
+        (
+            124,
+            Some(SpanOutcome::RefusedByService),
+            SpanOutcome::TimedOut,
+        ),
+    ] {
+        assert_eq!(error(code, last).span_outcome(), expected);
+    }
+}
+
+#[test]
 fn a_call_the_broker_ended_names_the_pending_write_only_on_timeout() {
     let timeout = BrokerHostError::Timeout {
         operation: "invoke http-probe.fetch".to_owned(),
@@ -752,7 +776,7 @@ fn a_call_the_broker_ended_names_the_pending_write_only_on_timeout() {
     );
     let read = "The command ran out of time. Its own web requests only read.";
     let mixed = format!("{pending} {one}");
-    assert!(super::host_error_is_fault(&timeout));
+    assert_eq!(timeout.span_outcome(), dekopon_core::SpanOutcome::TimedOut);
     assert_eq!(super::provider_execution_exit_status(&timeout), None);
     for (calls, timed_out, writes, timeout_code, memory_code) in [
         (vec![], read, None, 124, 75),
@@ -3421,6 +3445,55 @@ async fn a_trap_logs_its_cause_only_on_the_execution_record() {
                 .field("error.cause")
                 .is_some_and(|message| message.contains(cause)),
             "{events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn provider_and_execution_spans_classify_exits_without_changing_the_audit_result() {
+    use tracing_subscriber::prelude::*;
+    let capture = dekopon_test_support::CaptureLayer::workspace();
+    let spans = dekopon_test_support::ExportedSpans::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry()
+            .with(capture.clone())
+            .with(spans.layer()),
+    );
+    for (code, word) in [
+        (Some(0), "succeeded"),
+        (Some(1), "exited_nonzero"),
+        (Some(5), "outcome_unknown"),
+        (Some(75), "over_limit"),
+        (Some(124), "timed_out"),
+        (Some(126), "refused_by_policy"),
+        (Some(130), "cancelled"),
+        (None, "failed"),
+    ] {
+        capture.clear();
+        spans.clear();
+        let invoke = match code {
+            Some(0) => "i32.const 16".to_owned(),
+            Some(exit) => format!(
+                "i32.const 16 i32.const {} i32.store16 i32.const 16",
+                1 + 256 * exit
+            ),
+            None => "unreachable".to_owned(),
+        };
+        invoke_stdio_probe(&invoke, BrokerHostLimits::default()).await;
+        spans.assert_outcome("broker.execute", word);
+        spans.assert_outcome("provider.invoke", word);
+        let events = capture.events_where(
+            "dekopon_broker::audit",
+            &[("audit.event", "broker.execution")],
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].field("outcome"),
+            Some(if code == Some(0) {
+                "Succeeded"
+            } else {
+                "Failed"
+            })
         );
     }
 }

@@ -41,7 +41,8 @@ fn batch(turns: impl IntoIterator<Item = AssistantTurn>) -> AssistantTurn {
     AssistantTurn::new(None, calls, None)
 }
 
-fn assert_calls(spans: &ExportedSpans, turns: &[(&AssistantTurn, &[Option<&str>])]) {
+type ExpectedCall<'a> = (Option<&'a str>, &'a str);
+fn assert_calls(spans: &ExportedSpans, turns: &[(&AssistantTurn, &[ExpectedCall<'_>])]) {
     let mut count = 0;
     for (index, (answer, errors)) in turns.iter().enumerate() {
         let number = (index + 1).to_string();
@@ -70,7 +71,14 @@ fn assert_calls(spans: &ExportedSpans, turns: &[(&AssistantTurn, &[Option<&str>]
             assert_eq!(span.span_kind, opentelemetry::trace::SpanKind::Internal);
             assert_eq!(span.parent_span_id, parent.span_context.span_id());
             assert!(parent.start_time <= span.start_time && span.end_time <= parent.end_time);
-            assert_eq!(field(&span, "error.type").as_deref(), *expected, "{call:?}");
+            assert_eq!(
+                field(&span, "error.type").as_deref(),
+                expected.0,
+                "{call:?}"
+            );
+            let word = expected.1;
+            assert_eq!(field(&span, "outcome").as_deref(), Some(word), "{call:?}");
+            assert_eq!(span.status, opentelemetry::trace::Status::Unset);
             count += 1;
         }
     }
@@ -120,7 +128,15 @@ fn every_tool_in_a_mixed_answer_is_a_child_of_the_requesting_turn() {
         &spans,
         &[(
             &calls,
-            &[None, None, None, None, None, None, Some("unknown-tool")],
+            &[
+                (None, "succeeded"),
+                (None, "succeeded"),
+                (None, "succeeded"),
+                (None, "succeeded"),
+                (None, "succeeded"),
+                (None, "succeeded"),
+                (Some("unknown-tool"), "exited_nonzero"),
+            ],
         )],
     );
     assert!(
@@ -164,11 +180,17 @@ fn tool_refusals_keep_the_logged_reason_or_the_argument_error() {
         &[(
             &calls,
             &[
-                Some("refused"),
-                Some("chat-asset:2 is not part of this conversation."),
-                Some("chat-asset:3 cannot be heard here."),
-                Some("missing-asset-id"),
-                Some("invalid-bash"),
+                (Some("refused"), "refused_by_policy"),
+                (
+                    Some("chat-asset:2 is not part of this conversation."),
+                    "refused_by_policy",
+                ),
+                (
+                    Some("chat-asset:3 cannot be heard here."),
+                    "refused_by_policy",
+                ),
+                (Some("missing-asset-id"), "exited_nonzero"),
+                (Some("invalid-bash"), "exited_nonzero"),
             ],
         )],
     );
@@ -198,9 +220,15 @@ fn a_deferred_rejection_belongs_to_the_bad_call_even_when_a_sibling_rescues_it()
     assert_calls(
         &spans,
         &[
-            (&first, &[Some("unknown-tool")]),
-            (&second, &[Some("unknown-tool")]),
-            (&third, &[Some("invalid-bash"), None]),
+            (&first, &[(Some("unknown-tool"), "exited_nonzero")]),
+            (&second, &[(Some("unknown-tool"), "exited_nonzero")]),
+            (
+                &third,
+                &[
+                    (Some("invalid-bash"), "exited_nonzero"),
+                    (None, "succeeded"),
+                ],
+            ),
         ],
     );
 }
@@ -214,13 +242,13 @@ fn a_refused_batch_exports_every_call_before_the_turn_ends() {
         script_call("after", "true"),
     ]);
     for (calls, expected) in [
-        (many, vec![Some("too-many-tool-calls"); 11]),
+        (many, vec![(Some("too-many-tool-calls"), "over_limit"); 11]),
         (
             empty,
             vec![
-                Some("not-dispatched"),
-                Some("empty-tool-call-id"),
-                Some("not-dispatched"),
+                (Some("not-dispatched"), "refused_by_policy"),
+                (Some("empty-tool-call-id"), "exited_nonzero"),
+                (Some("not-dispatched"), "refused_by_policy"),
             ],
         ),
     ] {
@@ -260,13 +288,13 @@ fn a_closing_turn_allows_a_decline_and_labels_each_other_call() {
     assert_calls(
         &spans,
         &[
-            (&first, &[None]),
+            (&first, &[(None, "succeeded")]),
             (
                 &last,
                 &[
-                    Some("turn-closing"),
-                    Some("decline-reply-arguments-not-empty"),
-                    None,
+                    (Some("turn-closing"), "refused_by_policy"),
+                    (Some("decline-reply-arguments-not-empty"), "exited_nonzero"),
+                    (None, "succeeded"),
                 ],
             ),
         ],
@@ -275,13 +303,14 @@ fn a_closing_turn_allows_a_decline_and_labels_each_other_call() {
 
 #[test]
 fn a_decline_skips_its_siblings_but_an_offered_drop_runs() {
-    for (arguments, error) in [
-        (json!({}), Some("reply-required")),
+    for (arguments, error, word) in [
+        (json!({}), Some("reply-required"), "refused_by_policy"),
         (
             json!({"extra":1}),
             Some("decline-reply-arguments-not-empty"),
+            "exited_nonzero",
         ),
-        (json!({}), None),
+        (json!({}), None, "succeeded"),
     ] {
         let calls = batch([
             decline(arguments),
@@ -300,7 +329,17 @@ fn a_decline_skips_its_siblings_but_an_offered_drop_runs() {
             run_prompt_session(&model, &RecordingRuntime::new(0), inputs, &[]).0
         });
         assert_eq!(result.unwrap().script_calls, 0);
-        assert_calls(&spans, &[(&calls, &[error, Some("not-dispatched"), None])]);
+        assert_calls(
+            &spans,
+            &[(
+                &calls,
+                &[
+                    (error, word),
+                    (Some("not-dispatched"), "refused_by_policy"),
+                    (None, "succeeded"),
+                ],
+            )],
+        );
     }
 }
 
@@ -349,8 +388,56 @@ fn stop_marks_only_the_calls_that_did_not_run() {
             &spans,
             &[(
                 &calls,
-                &[error, Some("not-dispatched"), Some("not-dispatched")],
+                &[
+                    (
+                        error,
+                        if error.is_none() {
+                            "succeeded"
+                        } else {
+                            "cancelled"
+                        },
+                    ),
+                    (Some("not-dispatched"), "cancelled"),
+                    (Some("not-dispatched"), "cancelled"),
+                ],
             )],
         );
+    }
+}
+
+#[test]
+fn bash_reports_the_script_ending_including_a_limit_with_exit_two() {
+    struct Runtime(u8);
+    impl super::ScriptRuntime for Runtime {
+        fn capability_calls_used(&self) -> u32 {
+            0
+        }
+        fn run_script(&self, script: &str, _: Option<&str>) -> dekopon_shell::ScriptOutcome {
+            if self.0 == 2 {
+                return dekopon_shell::ScriptOutcome::refused(
+                    dekopon_process::LimitExceeded::Steps { maximum: 1 },
+                );
+            }
+            dekopon_shell::ScriptOutcome {
+                exit_code: self.0.into(),
+                ..RecordingRuntime::new(0).run_script(script, None)
+            }
+        }
+    }
+    for (code, word) in [
+        (0, "succeeded"),
+        (1, "exited_nonzero"),
+        (2, "over_limit"),
+        (5, "outcome_unknown"),
+        (124, "timed_out"),
+        (126, "refused_by_policy"),
+        (130, "cancelled"),
+    ] {
+        let model = ScriptedModel::new([script_call("bash", "probe"), answer("done")]);
+        let (result, spans) = traced(2, || {
+            super::run_prompt(&model, &Runtime(code), "go", None, limits(2, 4))
+        });
+        result.unwrap();
+        spans.assert_outcome("tool.call", word);
     }
 }

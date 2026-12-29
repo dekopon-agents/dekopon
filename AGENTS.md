@@ -375,6 +375,8 @@ The name states the invariant and the primitives are real; one test per behaviou
 
 ### Telemetry
 
+Step spans use `succeeded`, `exited_nonzero`, `refused_by_policy`, `not_found`, `refused_by_service`, `over_limit`, `cancelled`, `failed`, `timed_out` or `outcome_unknown`. Only the last three turn red.
+
 A dashboard should never have to parse a string, and the store makes a column of every name.
 
 - Yes: `http.response.body.size = 12288`; `url.query.keys = ["q", "page"]` beside `url.query.values = ["rust", "[redacted]"]`; the OpenTelemetry semantic-convention name where one exists; linked `job.started` and `job.finished` records (`job.started` names the job’s trace and `gateway.job` names its parent’s trace); a rollup as a log record, which keeps its number types.

@@ -47,8 +47,8 @@ fn check(script: &str, invoker: &dyn CapabilityInvoker) -> ScriptOutcome {
 
 #[test]
 fn a_check_past_its_memory_ends_alone_and_says_why() {
-    let capture = CaptureLayer::new();
-    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let spans = dekopon_test_support::ExportedSpans::default();
+    let subscriber = tracing_subscriber::registry().with(spans.layer());
     let beside = Meeting::default();
     let script = "echo before; meet; echo after";
     let (grown, checked, ran) = thread::scope(|scope| {
@@ -72,6 +72,7 @@ fn a_check_past_its_memory_ends_alone_and_says_why() {
         beside.over.store(true, Ordering::Release);
         (ran.0, checked.join().unwrap(), ran.1)
     });
+    assert_eq!(grown.span_outcome(), dekopon_core::SpanOutcome::OverLimit);
     assert_eq!(grown.output, GREEDY_OUTPUT);
     assert_eq!(grown.exit_code, ExitCode::SYNTAX);
     for outcome in [checked, ran] {
@@ -79,13 +80,14 @@ fn a_check_past_its_memory_ends_alone_and_says_why() {
         assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
     }
     for name in ["shell.script", "shell.command"] {
+        spans.assert_outcome(name, "over_limit");
         assert!(
-            capture.records().iter().any(|record| {
-                matches!(record, Record::Span { name: seen, .. } if *seen == name)
-                    && record.field("outcome") == Some("out-of-memory")
-            }),
-            "{name}: {}",
-            capture.spans_text()
+            spans
+                .find(
+                    name,
+                    &[("outcome", "over_limit"), ("error.type", "out-of-memory")]
+                )
+                .is_some()
         );
     }
 }

@@ -2950,6 +2950,13 @@ fn a_helpers_trace_keeps_its_original_task_head_on_pickup() {
         caller.trace_id()
     );
     assert_eq!(runs[0].parent_span_id.to_bytes(), caller.parent_id());
+    for (span, word, red) in [(runs[0], "failed", true), (runs[1], "succeeded", false)] {
+        assert_eq!(attribute(span, "outcome").as_deref(), Some(word));
+        assert_eq!(
+            matches!(span.status, opentelemetry::trace::Status::Error { .. }),
+            red
+        );
+    }
     let head = crate::gateway::stop::task_head(&task);
     for span in &runs {
         assert_eq!(
@@ -3056,16 +3063,18 @@ async fn stopped_pickup(after: AfterStop) {
         "{log}"
     );
     let pending = snapshot();
-    let run = |messages: &Messages, outcome: &str| {
+    let run = |messages: &Messages, outcome: &str, word: &str| {
         let runs = messages.named("gateway.subagent");
         let mut matching = runs
             .iter()
             .filter(|span| attribute(span, "subagent.outcome").as_deref() == Some(outcome));
         let reader = matching.next().expect("the ended run was exported");
+        assert_eq!(attribute(reader, "outcome").as_deref(), Some(word));
+        assert_eq!(reader.status, opentelemetry::trace::Status::Unset);
         assert!(matching.next().is_none());
         reader.span_context.clone()
     };
-    let original = run(&pending, "stopped");
+    let original = run(&pending, "stopped", "cancelled");
     let sends = pending.sends();
     let send = sends
         .iter()
@@ -3102,7 +3111,7 @@ async fn stopped_pickup(after: AfterStop) {
             assert_eq!(prompts[3].matches("correction").count(), 1);
             assert!(prompts[3].find(DETAIL).unwrap() < prompts[3].find("correction").unwrap());
             let resumed = snapshot();
-            let reader = run(&resumed, "completed");
+            let reader = run(&resumed, "completed", "succeeded");
             assert_eq!(resumed.receipts(send).len(), 1);
             ("read", reader)
         }
