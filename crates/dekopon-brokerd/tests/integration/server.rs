@@ -794,101 +794,87 @@ async fn a_panicking_connection_leaves_the_broker_serving_the_next() {
         .expect("a panicked connection does not fail the drain");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_peer_hangup_during_parked_invoke_still_audits_and_closes_streams() {
-    dekopon_broker_host::enable_test_component_memoization();
-    let component = parked_component::component();
-    let registry = BrokerProviderRegistry::load([component.path()], BrokerHostLimits::default())
-        .await
-        .expect("typed parked provider loads");
-    install_capture();
-    let broker = Arc::new(
-        Broker::new(
-            registry,
-            "broker-parked-peer-hangup".parse().unwrap(),
-            probe_engine(POLICY, ["caller", "cpetersen"]),
-            probe_catalog(),
-            identities(),
-            BrokerLimits::default(),
-        )
-        .expect("broker starts"),
+    use dekopon_broker_protocol::{Arg, InvokeAssets, RunRequest, Streams};
+    use std::io::Write as _;
+    use tokio::time::timeout;
+
+    let spans = dekopon_test_support::ExportedSpans::default();
+    let capture = CaptureLayer::workspace();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry()
+            .with(spans.layer())
+            .with(capture.clone()),
     );
-    let uid = current_uid();
-    let directory = private_directory();
-    let socket_path = directory.path().join("broker.sock");
-    let listener = bind_fixture(&socket_path);
-    let identities = BTreeMap::from([(
-        uid,
-        MappedPeer {
-            context: context("caller"),
-            attestor: Some(attestor_grant()),
-        },
-    )]);
-    let limits = server_limits();
-    let server = BrokerServer::new(broker, identities, limits).expect("server starts");
-    let (shutdown, stop) = oneshot::channel::<()>();
-    let server_task = tokio::spawn(server.serve(listener, shutdown_on(stop)));
-    let client = BrokerClient::new(&socket_path, uid, limits.frame).expect("client starts");
-    let (stdin, _feeder) = std::os::unix::net::UnixStream::pair().unwrap();
-    let (stdout, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
-    reader
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let pending = tokio::spawn(async move {
-        client
-            .invoke(
-                Some(session()),
-                request("invoke-parked-peer-hangup"),
-                dekopon_broker_protocol::InvokeAssets {
-                    streams: Some(dekopon_broker_protocol::Streams {
-                        stdin: Some(stdin.into()),
-                        stdout: stdout.into(),
-                    }),
-                    ..Default::default()
-                },
-                async |_upcall| unreachable!(),
-            )
-            .await
-    });
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while audit_records(("invocation.id", "invoke-parked-peer-hangup")).is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    for (id, command) in [("parked-direct", false), ("parked-command", true)] {
+        let served = RunHarness::start("caller", id).await;
+        spans.clear();
+        let trace_parent = dekopon_broker_protocol::TraceParent::new([1; 16], [2; 8], 1).unwrap();
+        let (stdin, mut feeder) = std::os::unix::net::UnixStream::pair().unwrap();
+        feeder.write_all(b"x").unwrap();
+        let (stdout, mut reader) = UnixStream::pair().unwrap();
+        let assets = InvokeAssets {
+            streams: Some(Streams {
+                stdin: Some(stdin.try_clone().unwrap().into()),
+                stdout: stdout.into_std().unwrap().into(),
+            }),
+            ..Default::default()
+        };
+        let call = async {
+            if command {
+                let request = RunRequest {
+                    invocation: id.parse().unwrap(),
+                    trace_parent,
+                    word: "probe".to_owned(),
+                    argv: vec![Arg::Text("upper".into()), Arg::Text("-".into())],
+                };
+                served
+                    .client
+                    .run(Some(session()), request, assets, async |_| unreachable!())
+                    .await
+                    .map(|_| ())
+            } else {
+                let mut request = request(id);
+                request.trace_parent = trace_parent;
+                request.input = json!({"text": "", "piped": true});
+                served
+                    .client
+                    .invoke(Some(session()), request, assets, async |_| unreachable!())
+                    .await
+                    .map(|_| ())
+            }
+        };
+        let guest_read_input = async {
+            while rustix::io::ioctl_fionread(&stdin).unwrap() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            result = call => panic!("call returned before hangup: {result:?}"),
+            result = timeout(Duration::from_secs(3), guest_read_input) => result.expect("guest consumed stdin"),
         }
-    })
-    .await
-    .expect("decision audited before hangup");
-    pending.abort();
-    assert!(
-        pending
+        let read = timeout(Duration::from_secs(2), reader.read(&mut [0]))
             .await
-            .expect_err("client was aborted")
-            .is_cancelled()
-    );
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while audit_records(("invocation.id", "invoke-parked-peer-hangup")).len() < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            .expect("stdout closes after hangup")
+            .unwrap();
+        assert_eq!(read, 0);
+        served.stop().await;
+
+        assert!(
+            spans
+                .find("provider.invoke", &[("stdin.bytes", "1")])
+                .is_some()
+        );
+        let records = capture.events_where("dekopon_broker::audit", &[("invocation.id", id)]);
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(records[0].field("audit.event"), Some("broker.decision"));
+        assert_eq!(records[1].field("audit.event"), Some("broker.execution"));
+        assert_eq!(records[1].field("error"), Some("peer-disconnected"));
+        for name in ["provider.invoke", "broker.execute", "broker.invocation"] {
+            spans.assert_outcome(name, "cancelled");
         }
-    })
-    .await
-    .expect("terminal execution audit survives peer hangup");
-    assert_eq!(
-        audit_records(("invocation.id", "invoke-parked-peer-hangup"))[1].field("error"),
-        Some("peer-disconnected")
-    );
-    let read = tokio::task::spawn_blocking(move || {
-        use std::io::Read as _;
-        let mut byte = [0_u8; 1];
-        reader.read(&mut byte)
-    })
-    .await
-    .unwrap()
-    .expect("stdout closes after cleanup");
-    assert_eq!(read, 0, "host must release stdout on peer hangup");
-    shutdown.send(()).expect("stop broker");
-    server_task
-        .await
-        .expect("server task")
-        .expect("clean shutdown");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
