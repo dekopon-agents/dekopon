@@ -1,6 +1,6 @@
 use std::{os::unix::fs::PermissionsExt as _, path::Path, sync::Arc};
 
-use dekopon_broker::{SecretResolver as _, TokenTarget};
+use dekopon_broker::{EgressProfileMaterial, SecretResolver as _, TokenTarget};
 use dekopon_core::{
     SecretDrn,
     base64::{Engine as _, URL_SAFE_NO_PAD},
@@ -195,12 +195,11 @@ async fn a_restarted_broker_pushes_the_access_token_from_the_stored_record() {
     for _ in 0..2 {
         let loaded = load_with_bytes(&map, uid()).await.expect("map loads");
         let resolver = loaded.scheduled.resolver.expect("map resolver");
-        let material = resolver
+        let EgressProfileMaterial { tokens } = resolver
             .egress_profile(&drn)
             .await
             .expect("profile resolves");
-        assert!(material.cookies.entries().is_empty());
-        let [token] = &material.tokens[..] else {
+        let [token] = tokens.as_slice() else {
             panic!("one pushed token");
         };
         assert_eq!(token.token.expose(), &record.access);

@@ -72,7 +72,7 @@ async fn the_agent_prompt_gate_is_a_separate_grant() {
 
     assert!(
         broker
-            .capability_surface(
+            .session_surface(
                 &gateway,
                 Some(&grant),
                 Some(&Attestation::for_subject(
@@ -80,6 +80,7 @@ async fn the_agent_prompt_gate_is_a_separate_grant() {
                     agent("some-agent")
                 )),
             )
+            .ok()
             .is_some(),
         "the permitted agent may be driven"
     );
@@ -103,7 +104,8 @@ async fn the_agent_prompt_gate_is_a_separate_grant() {
         },
     );
     let (capabilities, words, help) = broker
-        .capability_surface(&gateway, Some(&grant), Some(&chat))
+        .session_surface(&gateway, Some(&grant), Some(&chat))
+        .ok()
         .expect("legacy subject-only attestor remains compatible with chat operations");
     assert!(!capabilities.is_empty());
     assert_eq!(words, ["probe"]);
@@ -137,7 +139,7 @@ async fn the_agent_prompt_gate_is_a_separate_grant() {
 
     assert!(
         broker
-            .capability_surface(
+            .session_surface(
                 &gateway,
                 Some(&grant),
                 Some(&Attestation::for_subject(
@@ -145,6 +147,7 @@ async fn the_agent_prompt_gate_is_a_separate_grant() {
                     agent("other-agent")
                 )),
             )
+            .ok()
             .is_none(),
         "an agent no policy names is refused exactly like an unhonored attestation"
     );
@@ -183,7 +186,7 @@ async fn an_attestor_without_namespaces_speaks_for_exactly_the_mapped_subjects()
     let grant = AttestorGrant { namespaces: None };
     assert!(
         broker
-            .capability_surface(
+            .session_surface(
                 &gateway,
                 Some(&grant),
                 Some(&Attestation::for_subject(
@@ -191,11 +194,12 @@ async fn an_attestor_without_namespaces_speaks_for_exactly_the_mapped_subjects()
                     agent("some-agent")
                 )),
             )
+            .ok()
             .is_some()
     );
     assert!(
         broker
-            .capability_surface(
+            .session_surface(
                 &gateway,
                 Some(&grant),
                 Some(&Attestation::for_subject(
@@ -206,6 +210,7 @@ async fn an_attestor_without_namespaces_speaks_for_exactly_the_mapped_subjects()
                     agent("some-agent"),
                 )),
             )
+            .ok()
             .is_none()
     );
 }
@@ -241,11 +246,12 @@ async fn a_conversation_the_senders_service_cannot_produce_is_refused() {
     );
     assert!(
         broker
-            .capability_surface(
+            .session_surface(
                 &gateway,
                 Some(&AttestorGrant { namespaces: None }),
                 Some(&discord_claim_for_a_slack_sender),
             )
+            .ok()
             .is_none()
     );
 }
@@ -438,7 +444,8 @@ async fn mapped_channels_and_their_threads_require_both_principals_and_list_the_
             assert!(decision.is_ok());
         }
         let surface = broker
-            .capability_surface(&gateway(), Some(&grant), Some(&claim))
+            .session_surface(&gateway(), Some(&grant), Some(&claim))
+            .ok()
             .expect("session allowed");
         assert_eq!(surface.0.is_empty(), denied);
     }

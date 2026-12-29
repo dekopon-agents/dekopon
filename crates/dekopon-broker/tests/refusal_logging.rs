@@ -307,7 +307,7 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
 
     assert!(
         broker
-            .capability_surface(
+            .session_surface(
                 &gateway(),
                 Some(&grant()),
                 Some(&Attestation::for_subject(
@@ -316,6 +316,7 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
                     agent("some-agent")
                 )),
             )
+            .ok()
             .is_some()
     );
     let allowed = captured.take_events();

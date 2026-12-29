@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use dekopon_broker_host::{BoundCredential, EgressPushHeaders, HttpConfigurationError};
 use dekopon_capability::HttpPathRule;
 use dekopon_core::{
@@ -17,39 +15,6 @@ const MAX_EGRESS_HEADER_BYTES: usize = 16_384;
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct EgressProfile {
     pub drn: SecretDrn,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct CookieEntry {
-    pub host: String,
-    pub name: String,
-    #[serde(serialize_with = "dekopon_core::serialize_exposed")]
-    pub value: Redacted<String>,
-    pub seed: u64,
-    pub rev: u64,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct CookieSet(Vec<CookieEntry>);
-
-impl CookieSet {
-    pub fn new(entries: Vec<CookieEntry>) -> Result<Self, EgressError> {
-        let mut seen = BTreeSet::new();
-        if entries
-            .iter()
-            .all(|entry| seen.insert((entry.host.as_str(), entry.name.as_str())))
-        {
-            Ok(Self(entries))
-        } else {
-            Err(EgressError::DuplicateCookie)
-        }
-    }
-
-    #[must_use]
-    pub fn entries(&self) -> &[CookieEntry] {
-        &self.0
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -83,7 +48,6 @@ pub struct PushedToken {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EgressProfileMaterial {
-    pub cookies: CookieSet,
     pub tokens: Vec<PushedToken>,
 }
 
@@ -91,14 +55,7 @@ impl EgressProfileMaterial {
     fn pushed_secrets(&self) -> Vec<SecretBytes> {
         self.tokens
             .iter()
-            .map(|token| token.token.expose().as_bytes())
-            .chain(
-                self.cookies
-                    .entries()
-                    .iter()
-                    .map(|cookie| cookie.value.expose().as_bytes()),
-            )
-            .map(|bytes| SecretBytes::new(bytes.to_vec()))
+            .map(|token| SecretBytes::new(token.token.expose().as_bytes().to_vec()))
             .collect()
     }
 }
@@ -113,7 +70,7 @@ pub struct EgressPush {
 #[serde(rename_all = "camelCase")]
 struct PushWire<'a> {
     profile: &'a SecretDrn,
-    cookies: &'a [CookieEntry],
+    cookies: [(); 0],
     tokens: &'a [PushedToken],
 }
 
@@ -121,7 +78,7 @@ impl EgressPush {
     pub fn encode(&self) -> Result<EgressHeaderValue, EgressError> {
         let json = serde_json::to_vec(&PushWire {
             profile: &self.profile,
-            cookies: self.material.cookies.entries(),
+            cookies: [],
             tokens: &self.material.tokens,
         })
         .map_err(|_error| EgressError::Encode)?;
@@ -140,54 +97,12 @@ impl EgressPush {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EgressHeaderValue(Redacted<String>);
 
-impl EgressHeaderValue {
-    #[must_use]
-    pub fn expose(&self) -> &str {
-        self.0.expose().as_str()
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum EgressReturn {
-    NotApplied,
-    Applied { rotations: Vec<CookieEntry> },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ReturnWire {
-    applied: bool,
-    #[serde(default)]
-    rotations: Vec<CookieEntry>,
-}
-
-impl EgressReturn {
-    #[must_use]
-    pub fn decode(value: &[u8]) -> Option<Self> {
-        if value.len() > MAX_EGRESS_HEADER_BYTES {
-            return None;
-        }
-        let encoded = value.strip_prefix(WIRE_VERSION.as_bytes())?;
-        let json = URL_SAFE_NO_PAD.decode(encoded).ok()?;
-        let wire: ReturnWire = serde_json::from_slice(&json).ok()?;
-        Some(if wire.applied {
-            Self::Applied {
-                rotations: wire.rotations,
-            }
-        } else {
-            Self::NotApplied
-        })
-    }
-}
-
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum EgressError {
     #[error("the egress push for profile {profile} exceeds the header bound")]
     PushTooLarge { profile: SecretDrn },
     #[error("an egress profile needs a secret-bound runner credential")]
     Unbound,
-    #[error("a cookie set names one cookie twice")]
-    DuplicateCookie,
     #[error("the egress push could not be encoded")]
     Encode,
     #[error("the secret for egress profile {profile} is not one printable ASCII token")]
@@ -213,7 +128,7 @@ impl EgressError {
     pub const fn profile(&self) -> Option<&SecretDrn> {
         match self {
             Self::PushTooLarge { profile } | Self::InvalidToken { profile, .. } => Some(profile),
-            Self::Unbound | Self::DuplicateCookie | Self::Encode => None,
+            Self::Unbound | Self::Encode => None,
         }
     }
 
@@ -222,7 +137,6 @@ impl EgressError {
         match self {
             Self::PushTooLarge { .. } => "egress-push-too-large",
             Self::Unbound => "egress-unbound",
-            Self::DuplicateCookie => "egress-duplicate-cookie",
             Self::Encode => "egress-encode",
             Self::InvalidToken { .. } => "egress-invalid-token",
         }
@@ -341,7 +255,6 @@ impl crate::Broker {
             }
         })?;
         Ok(EgressProfileMaterial {
-            cookies: CookieSet::default(),
             tokens: vec![PushedToken {
                 token: Redacted::new(token.to_owned()),
                 on: binding

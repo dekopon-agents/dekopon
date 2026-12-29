@@ -180,7 +180,8 @@ async fn cedar_fences_probe_commands_and_storage_enforces_the_granted_access() {
 
         for (session, can_write) in [(&claim(), true), (&probe, fence.is_empty())] {
             let (capabilities, _, _) = broker
-                .capability_surface(&gateway(), Some(&attestor_grant()), Some(session))
+                .session_surface(&gateway(), Some(&attestor_grant()), Some(session))
+                .ok()
                 .expect("authorized chat session");
             let listed = |id| {
                 capabilities

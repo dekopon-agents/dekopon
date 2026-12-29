@@ -156,14 +156,6 @@ async fn the_egress_push_rides_each_vm_call_and_its_return_never_reaches_the_gue
             "{request}"
         );
     }
-    let captured = client.take_egress_returns();
-    assert_eq!(
-        captured
-            .iter()
-            .map(|capture| (capture.call, capture.value.expose()))
-            .collect::<Vec<_>>(),
-        [(0, returned.as_bytes()), (1, returned.as_bytes())]
-    );
     server.join();
 }
 

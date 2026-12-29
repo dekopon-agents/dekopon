@@ -51,8 +51,8 @@ pub use credentials::{
 };
 use credentials::{CommandKind, CommandLogin};
 pub use egress::{
-    CookieEntry, CookieSet, EgressError, EgressHeaderValue, EgressProfile, EgressProfileMaterial,
-    EgressPush, EgressReturn, PushedToken, TokenTarget,
+    EgressError, EgressHeaderValue, EgressProfile, EgressProfileMaterial, EgressPush, PushedToken,
+    TokenTarget,
 };
 use logins::{LoginDesk, LoginUse, credential_failure, drns};
 
@@ -2462,21 +2462,6 @@ impl Broker {
             .ok()
             .flatten()
             .cloned()
-    }
-
-    #[must_use]
-    #[allow(clippy::type_complexity, reason = "see capability_view")]
-    pub fn capability_surface(
-        &self,
-        peer: &AuthenticatedContext,
-        grant: Option<&AttestorGrant>,
-        attestation: Option<&Attestation>,
-    ) -> Option<(
-        Vec<AvailableCapability>,
-        Vec<String>,
-        BTreeMap<String, String>,
-    )> {
-        self.session_surface(peer, grant, attestation).ok()
     }
 
     #[allow(clippy::type_complexity, reason = "see capability_view")]
