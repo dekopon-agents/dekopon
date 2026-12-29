@@ -593,6 +593,91 @@ async fn a_reminder_due_during_the_wait_is_posted_and_the_quiet_begins_again() {
     room.stops_quietly_after(ended).await;
 }
 
+async fn held_turn() -> (Room, oneshot::Sender<()>) {
+    let directory = temporary();
+    let (broker, _asked) = stub_broker(directory.path(), listings(2, &["probe.upper"])).await;
+    let config = resolved(directory.path(), &document(directory.path())).await;
+    let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+    let (finish, held) = oneshot::channel();
+    let driver = Arc::new(steering_e2e::HeldReplyDriver {
+        recording: RecordingDriver::default(),
+        entered: tokio::sync::Notify::new(),
+        release: Mutex::new(Some(held)),
+    });
+    let room = Room::serve(
+        directory,
+        runner(broker, ModelScript::new([answer("done")]), 4),
+        Arc::new(routes),
+        "dev",
+        (Some(Arc::clone(&driver) as Arc<dyn ChatDriver>), None),
+    );
+    room.say(message("forever"));
+    yield_until("the turn reaches delivery", || {
+        driver.entered.notified().now_or_never().is_some()
+    })
+    .await;
+    room.running(1).await;
+    (room, finish)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_broker_ends_the_stop_wait_after_a_minute() {
+    let (capture, _guard) = capture_spans();
+    let (room, _never) = held_turn().await;
+    room.signal().await;
+    sleep(Duration::from_secs(10)).await;
+    fs::remove_file(&room.runner.broker.socket_path).unwrap();
+    let gone = Instant::now();
+    let stopped = room.stopped().await;
+    let waited = stopped.connections_closed - gone;
+    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_stop_begun")]);
+    let [begun] = events.as_slice() else {
+        panic!("expected one stop, got {events:?}");
+    };
+    assert_eq!(
+        begun.field("reason"),
+        Some("broker-gone"),
+        "waited {:?} ms, {waited:?} without the broker",
+        begun.field("waited_ms")
+    );
+    assert!((60..=65).contains(&waited.as_secs()), "{waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broker_returning_after_forty_seconds_restarts_the_absence_wait() {
+    let (room, _never) = held_turn().await;
+    let socket = &room.runner.broker.socket_path;
+    let away = socket.with_extension("away");
+    fs::rename(socket, &away).unwrap();
+    room.signal().await;
+    sleep(Duration::from_secs(40)).await;
+    fs::rename(&away, socket).unwrap();
+    sleep(Duration::from_secs(30)).await;
+    assert!(!room.task.is_finished());
+    fs::remove_file(socket).unwrap();
+    let slow = UnixListener::bind(socket).unwrap();
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).unwrap();
+    sleep(Duration::from_secs(70)).await;
+    assert!(!room.task.is_finished());
+    drop(slow);
+    let refusing = Instant::now();
+    let stopped = room.stopped().await;
+    let waited = stopped.connections_closed - refusing;
+    assert!((60..=65).contains(&waited.as_secs()), "{waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_broker_does_not_request_a_stop() {
+    let (room, _never) = held_turn().await;
+    fs::remove_file(&room.runner.broker.socket_path).unwrap();
+    sleep(Duration::from_secs(90)).await;
+    assert!(!room.task.is_finished());
+    let asked = room.signal().await;
+    let stopped = room.stopped().await;
+    let waited = stopped.connections_closed - asked;
+    assert!((60..=65).contains(&waited.as_secs()), "{waited:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_turn_that_never_ends_is_stopped_at_the_longest_wait() {
     let (capture, _guard) = capture_spans();

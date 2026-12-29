@@ -2625,7 +2625,7 @@ impl ClientError {
         clippy::wildcard_enum_match_arm,
         reason = "only the two pre-connect failures name an absent broker"
     )]
-    fn is_absent_broker(&self) -> bool {
+    pub fn is_absent_broker(&self) -> bool {
         match self {
             Self::SocketMetadata { source } => source.kind() == io::ErrorKind::NotFound,
             Self::Connect { source } => matches!(
