@@ -227,6 +227,7 @@ impl Entry<'_> {
             let arrivals = match item {
                 Item::User(_) | Item::Steer(_) => registrations.next(),
                 Item::Instruction(_)
+                | Item::Quote(_)
                 | Item::Assistant(_)
                 | Item::Reasoning(_)
                 | Item::Exchange(_)
@@ -251,6 +252,7 @@ impl Entry<'_> {
             let number = match original {
                 Item::Asset(number) => *number,
                 Item::Instruction(_)
+                | Item::Quote(_)
                 | Item::User(_)
                 | Item::Steer(_)
                 | Item::Assistant(_)

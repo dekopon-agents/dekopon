@@ -29,7 +29,7 @@ use crate::{
     config::WakeBounds,
     gateway::stop,
     jobs::FinishedJob,
-    pr_subscription::{Batch, Ending, PullRequestReport, Subscription, Words},
+    pr_subscription::{Batch, Ending, PendingQuote, PullRequestReport, Subscription, Words},
     store::{
         AnchorRow, CameDue, Change, CheckOutput, CheckState, ConversationKey, Durability,
         DurableStore, JobPhase, JobRow, Owed, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed,
@@ -1159,30 +1159,73 @@ struct State {
     next_id: u32,
 }
 
+#[derive(Clone)]
+pub(crate) struct WaitingQuotes {
+    until: SystemTime,
+    space: bool,
+    pub(crate) id: WakeId,
+    pub(crate) anchor: Anchor,
+    pub(crate) quotes: Vec<PendingQuote>,
+}
+
+fn quote_snapshot(wakes: &[Wake]) -> Vec<WaitingQuotes> {
+    wakes
+        .iter()
+        .filter_map(|wake| {
+            let subscription = wake.subscription()?;
+            (subscription.comments && !subscription.quotes.is_empty()).then(|| WaitingQuotes {
+                until: wake.next_at,
+                space: wake.run_as.is_some(),
+                id: wake.id,
+                anchor: wake.anchor.clone(),
+                quotes: subscription.quotes.clone(),
+            })
+        })
+        .collect()
+}
+
 pub(crate) struct NewsAdmission {
     store: Arc<WakeStore>,
-    id: WakeId,
+    id: Option<WakeId>,
     turn: WakeTurn,
     links: Vec<GithubLink>,
+    pub(crate) offer: crate::session::quotes::Offer,
 }
 
 impl NewsAdmission {
     pub(crate) fn for_message(
         store: &Arc<WakeStore>,
         message: &InboundMessage,
+        offer: crate::session::quotes::Offer,
     ) -> Option<Arc<Self>> {
-        let (id, turn) = message.message_id.subscription_turn()?;
+        let (id, turn, links) = match message.message_id.subscription_turn() {
+            Some((id, turn)) => (
+                Some(id),
+                turn.clone(),
+                message.message_id.wake_origin()?.batch()?.admitted_links(),
+            ),
+            None if offer.keys.is_empty() => return None,
+            None => (None, WakeTurn::default(), Vec::new()),
+        };
         Some(Arc::new(Self {
             store: Arc::clone(store),
             id,
-            turn: turn.clone(),
-            links: message.message_id.wake_origin()?.batch()?.admitted_links(),
+            turn,
+            links,
+            offer,
         }))
     }
 
+    pub(crate) fn admitted(&self) -> bool {
+        self.turn.admitted()
+    }
+
     pub(crate) fn admit(&self) -> Result<(), StoreFailed> {
-        self.turn
-            .admit(|| self.store.admit_news(self.id, &self.turn, &self.links))
+        self.turn.admit(|| {
+            self.store.admit_news(self)?;
+            self.offer.record();
+            Ok(())
+        })
     }
 }
 
@@ -1190,6 +1233,8 @@ pub(crate) struct WakeStore {
     durable: Option<Arc<DurableStore>>,
     bounds: WakeBounds,
     state: Mutex<State>,
+    // Chat must not wait behind an unrelated wake's durable commit.
+    quotes: arc_swap::ArcSwap<Vec<WaitingQuotes>>,
     stop: CancelHandle,
     stopping: CancelSignal,
     me: Weak<Self>,
@@ -1272,6 +1317,7 @@ impl WakeStore {
         let store = Arc::new_cyclic(|me| Self {
             durable: durable.cloned(),
             bounds,
+            quotes: arc_swap::ArcSwap::from_pointee(quote_snapshot(&wakes)),
             state: Mutex::new(
                 "wake.state",
                 State {
@@ -1634,6 +1680,53 @@ impl WakeStore {
         })
     }
 
+    pub(crate) fn quote(
+        &self,
+        comment: &crate::transport::github::VerifiedComment,
+        now: SystemTime,
+    ) -> Result<(), StoreFailed> {
+        self.mutate(Wake::settled_as, |wakes| {
+            for wake in wakes {
+                if wake.follows_on(now).is_some()
+                    && let WakeKind::Subscription(subscription) = &mut wake.kind
+                {
+                    subscription.quote(comment, &wake.anchor.key());
+                }
+            }
+        })
+    }
+
+    pub(crate) fn waiting_quotes(
+        &self,
+        here: &Anchor,
+        scope: crate::session::quotes::Scope<'_>,
+        now: SystemTime,
+    ) -> Vec<WaitingQuotes> {
+        use crate::session::quotes::Scope;
+        self.quotes
+            .load()
+            .iter()
+            .filter(|waiting| {
+                let saved = &waiting.anchor;
+                if waiting.until <= now
+                    || !saved.same_chat(here)
+                    || saved.conversation.thread != here.conversation.thread
+                {
+                    return false;
+                }
+                match scope {
+                    Scope::Personal => saved.same_owner(here),
+                    Scope::Room => saved.room.is_recorded(),
+                    Scope::Space => waiting.space,
+                    Scope::Shared(_) => {
+                        !waiting.space && (!saved.room.is_recorded() || saved.same_owner(here))
+                    }
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn follows(&self, report: &PullRequestReport, now: SystemTime) -> bool {
         let state = self.state.lock();
         state.wakes.iter().any(|wake| wake.hears(report, now))
@@ -1696,26 +1789,34 @@ impl WakeStore {
         })
     }
 
-    fn admit_news(
-        &self,
-        id: WakeId,
-        turn: &WakeTurn,
-        links: &[GithubLink],
-    ) -> Result<(), StoreFailed> {
+    fn admit_news(&self, admission: &NewsAdmission) -> Result<(), StoreFailed> {
         self.mutate(Wake::settled_as, |wakes| {
-            let Some(wake) = wakes.iter_mut().find(|wake| wake.id == id) else {
-                return;
-            };
-            if let WakeKind::Subscription(subscription) = &mut wake.kind
-                && let Some(pending) = &mut wake.pending
-                && pending.turn == *turn
-            {
-                subscription.admit(links);
-                pending.delivery.text.clear();
-                pending.delivery.cut = None;
-                pending.offer = Offer::Consumed;
+            let now = SystemTime::now();
+            let keys = &admission.offer.keys;
+            for (id, key) in keys {
+                let active = wakes.iter().find(|wake| wake.id == *id && wake.next_at > now)
+                    .and_then(Wake::subscription);
+                if !active.is_some_and(|s| s.comments && s.quotes.iter().any(|q| q.key == *key)) {
+                    tracing::info!(event = "gateway_quote_offer_stale", wake.id = %id, "gateway.quote.offer.stale");
+                    return Err(StoreFailed);
+                }
             }
-        })
+            for wake in wakes {
+                if let WakeKind::Subscription(subscription) = &mut wake.kind {
+                    subscription.quotes.retain(|q| !keys.contains(&(wake.id, q.key)));
+                    if Some(wake.id) == admission.id
+                        && let Some(pending) = &mut wake.pending
+                        && pending.turn == admission.turn
+                    {
+                        subscription.admit(&admission.links);
+                        pending.delivery.text.clear();
+                        pending.delivery.cut = None;
+                        pending.offer = Offer::Consumed;
+                    }
+                }
+            }
+            Ok(())
+        })?
     }
 
     pub(crate) const fn bounds(&self) -> WakeBounds {
@@ -2344,6 +2445,7 @@ impl WakeStore {
                     if pending.consumed() {
                         if !state.wakes[index].settled(SystemTime::now()) {
                             state.wakes.remove(index);
+                            self.quotes.store(Arc::new(quote_snapshot(&state.wakes)));
                         }
                     } else {
                         pending.offer = at;
@@ -2393,6 +2495,13 @@ impl WakeStore {
             if !retained.contains(&wake.id) {
                 wake.record_lifecycle(operation(wake));
             }
+        }
+        if !self.quotes.load().is_empty()
+            || wakes
+                .iter()
+                .any(|wake| wake.subscription().is_some_and(|s| !s.quotes.is_empty()))
+        {
+            self.quotes.store(Arc::new(quote_snapshot(&wakes)));
         }
         state.wakes = wakes;
         state.next_id = next_id.0;

@@ -103,6 +103,7 @@ use places::{
     Floor, Next, Seated, Unserved, record_wait, refused_when_full, takes_a_waiting_place,
 };
 pub(crate) use running::{CutTurns, Folder, PickUp, Resumed, Start, TurnFile, tell};
+pub(crate) mod quotes;
 mod slack_history;
 mod slack_messages;
 pub(crate) mod thread_assets;
@@ -4356,7 +4357,8 @@ async fn session_turn(
     let slack_group_dm = message.is_slack_group_dm();
     let room_follow = is_follow && slack_group_dm;
     let subagent_asked = matches!(message.message_id, MessageId::Subagent { .. });
-    let is_space_wake = writer.is_none() && crate::wake::space_wake(message);
+    let space_destination = crate::wake::space_wake(message);
+    let is_space_wake = writer.is_none() && space_destination;
     let repeating_check = match message.message_id.wake_origin() {
         Some(crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready))) => true,
         Some(
@@ -4908,6 +4910,22 @@ async fn session_turn(
             ContinuityPolicy::Relaxed => Audience::Relaxed,
             ContinuityPolicy::Paranoid => Audience::Grant(grant),
         },
+    };
+    let scope = if shared_room {
+        quotes::Scope::Room
+    } else if space_destination || leg.space_grants().is_some() {
+        quotes::Scope::Space
+    } else if shared_state {
+        quotes::Scope::Shared(match &audience {
+            Audience::Grant(required) => Some(required),
+            Audience::Relaxed | Audience::SlackRoom(_) => None,
+        })
+    } else {
+        quotes::Scope::Personal
+    };
+    let mut offer = match quotes::prepare(runner, message, route, scope, &cancellation).await {
+        Ok(offer) => offer,
+        Err(ended) => return *ended,
     };
     let recall = Recall {
         runner,
@@ -6034,10 +6052,24 @@ async fn session_turn(
         .resumed()
         .map(running::Resumed::carried)
         .unwrap_or_default();
+    let has_quotes = !offer.keys.is_empty()
+        || message
+            .message_id
+            .resumed()
+            .is_some_and(running::Resumed::has_quotes)
+        || recalled_journal.as_ref().is_some_and(|snapshot| {
+            snapshot.records.iter().any(|head| {
+                head.header.spans.iter().any(|span| {
+                    matches!(span.field, crate::memory::journal::records::Field::Quote(_))
+                })
+            })
+        })
+        || matches!(&seeded, Window::Owned(history) if history.turns().iter().any(ConversationTurn::has_quotes));
+    offer.file = Some(Arc::clone(&turn));
     let admission = runner
         .wakes
         .as_ref()
-        .and_then(|store| crate::wake::store::NewsAdmission::for_message(store, message));
+        .and_then(|store| crate::wake::store::NewsAdmission::for_message(store, message, offer));
     let run = move || {
         tracing::dispatcher::with_default(&subscriber, || {
             let _entered = blocking_span.enter();
@@ -6077,7 +6109,7 @@ async fn session_turn(
             let mut choice = None;
             let mut native_asset_bytes = 0;
             let mut remembers_root = false;
-            let (prior, commit, replay_source) = match (&seeded, &recalled_journal) {
+            let (mut prior, commit, replay_source) = match (&seeded, &recalled_journal) {
                 (Window::Journal { prior }, Some(snapshot))
                     if let (Some(knobs), Some(window)) = (knobs.as_ref(), window) =>
                 {
@@ -6309,6 +6341,12 @@ async fn session_turn(
             if let Some(memories) = memories {
                 text.push_str(&memories);
             }
+            if has_quotes {
+                prior.push(dekopon_model::model::ModelMessage::user(quotes::REMINDER));
+            }
+            if let Some(admission) = &admission {
+                admission.offer.project(&mut prior);
+            }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_receipt(receipt)
                 .with_earlier(&earlier)
@@ -6440,7 +6478,13 @@ async fn session_turn(
             let client = failover
                 .as_ref()
                 .map_or(model.as_ref(), |model| model as &dyn ChatModel);
-            let (outcome, captured) = run_prompt_session(client, &runtime, inputs, &prior);
+            let (outcome, mut captured) = run_prompt_session(client, &runtime, inputs, &prior);
+            if let Some(admission) = &admission
+                && admission.admitted()
+                && let Some(turn) = &mut captured
+            {
+                admission.offer.capture(&mut turn.original);
+            }
             let step = failover.map_or(0, |model| model.current.into_inner().step);
             let outcome = outcome.map_err(SessionError::from);
             let images = if outcome.is_ok() {
@@ -6723,6 +6767,8 @@ async fn session_turn(
                         slack_history::opening_post(route, message, participant.as_ref())
                 {
                     let mut turn = captured.clone();
+                    turn.original
+                        .retain(|item| !matches!(item, dekopon_agent::memory::Item::Quote(_)));
                     // What preceded this post is a fact about its speaker's grants, not a post.
                     let opening = std::iter::repeat_with(|| None)
                         .take(preceding)
@@ -7449,9 +7495,11 @@ fn retain_completed_work(
                 }
                 original.append(&mut pending);
             }
-            Item::Instruction(_) | Item::User(_) | Item::Steer(_) | Item::Asset(_) => {
-                pending.clear()
-            }
+            Item::Instruction(_)
+            | Item::Quote(_)
+            | Item::User(_)
+            | Item::Steer(_)
+            | Item::Asset(_) => pending.clear(),
         }
         original.push(item);
         boundary = false;

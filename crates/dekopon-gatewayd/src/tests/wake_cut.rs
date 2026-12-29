@@ -239,6 +239,7 @@ async fn cut_before_admission(
             room.store
                 .subscribe(anchor(), watch, now, subscriptions::FOLLOWED)
                 .unwrap();
+            room.store.quote(&subscriptions::visitor(7), now).unwrap();
             room.store.hear(&first, now).unwrap();
             let budget = Budget::new(
                 "reviewer".parse().unwrap(),
@@ -282,6 +283,8 @@ async fn only_the_first_admission_consumes_the_frozen_news_and_only_a_cut_before
     ] {
         let (before, working) = cut_before_admission(first).await;
         let prompt = text(&working.model.prompt(0));
+        let quote = "not registered here]\n\"ferry-7\"";
+        assert_eq!(prompt.contains(quote), marker == "#1 finished", "{prompt}");
         assert!(prompt.contains(marker) && !prompt.contains("#2 finished"));
         let now = SystemTime::now();
         working
@@ -305,6 +308,18 @@ async fn only_the_first_admission_consumes_the_frozen_news_and_only_a_cut_before
                 "{offered}"
             );
             assert_eq!(offered.contains(marker), !saved);
+            let private_writer = marker == "question-42" && !saved;
+            assert_eq!(
+                text(&prompt).matches(quote).count(),
+                usize::from(!private_writer),
+                "{prompt:?}"
+            );
+            assert_eq!(
+                wakes::stored_wakes(&room.store)[0]["kind"]
+                    .get("quotes")
+                    .is_some(),
+                private_writer
+            );
             for run in ["#2 finished", "#3 finished"] {
                 assert_eq!(
                     offered.matches(run).count(),

@@ -2432,7 +2432,8 @@ impl Broker {
                     principal: principal.clone(),
                 }
             }
-            Ok(_) => WriterResolution::Unmapped,
+            Ok(Some(_)) => WriterResolution::Refused,
+            Ok(None) => WriterResolution::Unmapped,
         }
     }
 

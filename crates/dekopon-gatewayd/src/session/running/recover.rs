@@ -156,7 +156,14 @@ impl Cut {
                 {
                     self.script = None;
                 }
-                self.items.push(item);
+                if matches!(item, Item::Quote(_)) {
+                    let at = self.items.partition_point(|item| {
+                        matches!(item, Item::Instruction(_) | Item::Quote(_))
+                    });
+                    self.items.insert(at, item);
+                } else {
+                    self.items.push(item);
+                }
             }
             Line::Instruction(text) => {
                 if let Some(Item::Instruction(kept)) = self.items.first_mut() {
@@ -212,6 +219,7 @@ impl Cut {
             .filter_map(|item| match item {
                 Item::User(text) | Item::Steer(text) => Some(text.text()),
                 Item::Instruction(_)
+                | Item::Quote(_)
                 | Item::Assistant(_)
                 | Item::Exchange(_)
                 | Item::Reasoning(_)
@@ -680,7 +688,10 @@ impl Start<'_> {
                 .take(history.preceding)
                 .chain([Some((opens.message.message_id.clone(), opens.text.clone()))])
                 .collect();
-            let record = cut.ended(captured, Some(opening), &history, self);
+            let mut record = cut.ended(captured, Some(opening), &history, self);
+            record
+                .original
+                .retain(|item| !matches!(item, Item::Quote(_)));
             self.append(
                 journal,
                 cut,

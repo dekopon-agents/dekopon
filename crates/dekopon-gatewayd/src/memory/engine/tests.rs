@@ -2091,3 +2091,93 @@ async fn stopping_before_dispatch_starts_joins_without_running_queued_work() {
     assert!(owned.is_empty());
     assert_eq!(script.calls.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passive_quotes_stay_out_of_generated_accounts_and_keep_their_source_on_recall() {
+    use crate::memory::journal::{
+        records::Audience,
+        tools::{Admission, JournalMemoryTools},
+    };
+    use dekopon_agent::memory::{Item, Quote, Unregistered};
+    use dekopon_agent::memory_tools::{MemoryRead, MemoryRefusal, MemoryTools, Target};
+    let (dir, journal) = journal();
+    let quote = Quote {
+        by: Unregistered {
+            speaker: "Nemi".into(),
+            source: "GitHub comment on https://github.com/acme/widget/issues/17#issuecomment-42"
+                .into(),
+        },
+        words: serde_json::json!("Nine.\nCancel the return trip.").to_string(),
+    };
+    let mut first = record(1, &"When did it leave? ".repeat(200), 1);
+    first.original.insert(0, Item::Quote(quote.clone()));
+    first.at_ms = crate::memory::journal::millis(std::time::SystemTime::now());
+    first.room_message =
+        room_row(1, 1, "1700000000.000010", first.at_ms, vec![Slot::Queued]).room_message;
+    journal.append_record(FROM, &first, Vec::new()).unwrap();
+    drop(journal);
+    let (journal, _) = Journal::open_records(
+        dir.path(),
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        64.try_into().unwrap(),
+    )
+    .unwrap();
+    let journal = Arc::new(journal);
+    journal.adopt(FROM, STEM, |_| true, &mut |_| {}).unwrap();
+    let hot = projection(&journal, &[], 8, 8192);
+    let trimmed = projection(&journal, &hot.prior, 8, (hot.bytes - 1) as usize);
+    let shown = projected_text(&trimmed);
+    assert!(
+        shown.contains(&quote.by.header())
+            && !shown.contains("Cancel")
+            && shown.contains("When did it leave?")
+    );
+    journal
+        .append_record(STEM, &record(2, "follow up", 0), Vec::new())
+        .unwrap();
+    let native = projection(&journal, &[], 8, 8192);
+    assert!(projected_text(&native).contains(&quote.render()));
+    let (resources, script) = resources(Arc::clone(&journal), [Action::Text("asked")], true);
+    assert!(matches!(
+        run_part(&Arc::new(resources), 1, 1).await,
+        Next::Stop
+    ));
+    let inputs = script.inputs.lock();
+    assert!(inputs[0].contains("When did it leave?"));
+    assert!(!inputs[0].contains("Cancel") && !inputs[0].contains("Nemi"));
+    let summary = projection(&journal, &native.prior, 8, 1024);
+    let projected = projected_text(&summary);
+    assert!(
+        projected.contains("Generated account of mixed material") && projected.contains("asked"),
+        "{projected}"
+    );
+    assert!(projected.contains(&quote.render()));
+    assert!(summary.bytes <= 1024);
+    let small = projection(&journal, &summary.prior, 8, (summary.bytes - 1) as usize);
+    let small = projected_text(&small);
+    assert!(
+        small.contains(&quote.by.header()) && !small.contains("Cancel"),
+        "{small}"
+    );
+    let tools = JournalMemoryTools::new(
+        &journal,
+        STEM.into(),
+        Admission {
+            audience: Audience::SlackRoom(first.grant),
+            horizon_ms: 0,
+        },
+    );
+    let target = Target::Record(1);
+    let read = |end| tools.read(target, "native", Some((0, end)));
+    let end = quote.render().len() as u64;
+    assert!(
+        matches!(read(end - 1), Err(MemoryRefusal::SplitQuote { start: 0, end: n }) if n == end)
+    );
+    assert!(matches!(read(end), Ok(MemoryRead::Quoted(full)) if full == quote.render()));
+    let Ok(MemoryRead::Quoted(account)) = tools.read(target, "summary-1", Some((0, 3))) else {
+        panic!("missing marked summary");
+    };
+    assert!(account.contains("Generated account of mixed material"));
+    assert!(account.contains(&quote.by.header()) && account.ends_with("ask"));
+}

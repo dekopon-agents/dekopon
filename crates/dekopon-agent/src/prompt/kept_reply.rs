@@ -184,6 +184,7 @@ fn every_answer_held_back_by_a_message_goes_out_once_and_in_order() {
         .filter_map(|item| match item {
             Item::Assistant(text) => Some(text.text()),
             Item::Instruction(_)
+            | Item::Quote(_)
             | Item::User(_)
             | Item::Steer(_)
             | Item::Reasoning(_)

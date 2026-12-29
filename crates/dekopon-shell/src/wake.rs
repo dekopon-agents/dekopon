@@ -63,7 +63,7 @@ The gateway's time is UTC. If you don't know the person's zone, ask once, and na
 
 /tree/main or /commits/main follows every workflow on exactly that branch, including any slashes in the name. /actions/workflows/ci.yml follows that file on the default branch. Use --where branch=release/1.2 to replace the workflow branch. Both links ignore forks and keep watching until cancellation or expiry.
 
-Pull requests follow the current commit and end on closing. Pull requests, workflows and branches wake on failure, timed_out or startup_failure. Use --where conclusion=success,failure to replace that set. Each filter takes comma-separated values. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Discussions can't be followed yet. With --comments each new conversation comment on an issue or pull request can cost a separate turn as its registered writer. Everyone in the watching chat or thread can read the reply. Inline reviews stay quiet. Omit --comments on renewal to stop taking comments. To change only the note, give the same links and repeat any --comments, --where branch, --where conclusion and --script options you used. Omitted filters return to their defaults. Omit --script to remove it.
+Pull requests follow the current commit and end on closing. Pull requests, workflows and branches wake on failure, timed_out or startup_failure. Use --where conclusion=success,failure to replace that set. Each filter takes comma-separated values. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Discussions can't be followed yet. With --comments each new conversation comment on an issue or pull request can cost a separate turn as its registered writer. Unregistered writers and bots cost no turn. Their comments wait as information for the next authorized turn, which can use its own grants. Everyone in the watching chat or thread can read the reply. Inline reviews stay quiet. Omit --comments on renewal to stop taking comments. To change only the note, give the same links and repeat any --comments, --where branch, --where conclusion and --script options you used. Omitted filters return to their defaults. Omit --script to remove it.
 
 With --script, each matching run (including passes unless --where conclusion narrows it) triggers a read-only check without a model. $PREV is empty. Exit 1 gets one more look a minute later, then the batch is forgotten. Runs arriving meanwhile share the next check. Each exit 0 costs a turn with the events and output, even for identical results from separate late runs. Closing and expiry wake you directly.
 
@@ -792,7 +792,7 @@ impl WatchDetails<'_> {
 
     fn comment_status(&self) -> &'static str {
         if self.comments {
-            "New issue and pull request conversation comments wake separately as their registered writers. Everyone in the watching chat or thread can read replies. Inline reviews stay quiet."
+            "New issue and pull request conversation comments wake separately as their registered writers. Unregistered writers and bots leave information only for the next authorized turn. Everyone in the watching chat or thread can read replies. Inline reviews stay quiet."
         } else {
             "Comments stay quiet."
         }

@@ -68,6 +68,15 @@ pub(crate) struct Comment {
     pub(crate) body: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingQuote {
+    pub(crate) key: CommentKey,
+    pub(crate) link: GithubLink,
+    pub(crate) speaker: String,
+    pub(crate) body: String,
+}
+
 impl News {
     fn remembered(&self) -> Option<Remembered> {
         match self {
@@ -445,6 +454,8 @@ pub(crate) struct Subscription {
     pub(crate) last_heard_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     heard: Vec<Remembered>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) quotes: Vec<PendingQuote>,
     #[serde(default, skip_serializing_if = "zero")]
     omitted: usize,
     #[serde(default, skip_serializing_if = "zero")]
@@ -481,6 +492,7 @@ impl Subscription {
             branches,
             last_heard_ms: None,
             heard: Vec::new(),
+            quotes: Vec::new(),
             omitted: 0,
             later_omitted: 0,
             ended: None,
@@ -494,6 +506,9 @@ impl Subscription {
         branches: Vec<GitRefName>,
         script: Option<String>,
     ) {
+        if !self.comments {
+            self.quotes.clear();
+        }
         self.conclusions = conclusions;
         self.branches = branches;
         let Some(mut check) = self.check.take() else {
@@ -653,10 +668,65 @@ impl Subscription {
     }
 
     pub(crate) fn watches_comments(&self, target: &PullRequestRef) -> bool {
-        self.comments
-            && self.links().iter().any(
-                |link| matches!(link, GithubLink::Pull(pr) | GithubLink::Issue(pr) if pr == target),
-            )
+        self.comment_link(target).is_some()
+    }
+
+    fn comment_link(&self, target: &PullRequestRef) -> Option<&GithubLink> {
+        self.links().iter().find(|link| {
+            self.comments
+                && matches!(link, GithubLink::Pull(pr) | GithubLink::Issue(pr) if pr == target)
+        })
+    }
+
+    fn remembers(&self, key: Remembered) -> bool {
+        self.heard.contains(&key)
+            || self
+                .quotes
+                .iter()
+                .any(|q| Remembered::Comment(q.key) == key)
+            || self
+                .targets
+                .news
+                .iter()
+                .any(|event| event.news.remembered() == Some(key))
+    }
+
+    fn remember(&mut self, key: Remembered) {
+        if self.heard.len() >= REMEMBERED_EVENTS {
+            self.heard.drain(..=self.heard.len() - REMEMBERED_EVENTS);
+        }
+        self.heard.push(key);
+    }
+
+    pub(crate) fn quote(
+        &mut self,
+        comment: &crate::transport::github::VerifiedComment,
+        chat: &crate::store::ConversationKey,
+    ) {
+        use sha2::{Digest, Sha256};
+        let key = Remembered::Comment(comment.key);
+        let Some(link) = self.comment_link(&comment.target).cloned() else {
+            return;
+        };
+        if self.remembers(key) {
+            return;
+        }
+        let Some(id) = comment.subject.id_form() else {
+            return;
+        };
+        let digest = Sha256::digest(format!("{chat}/{}", id.id()));
+        let speaker = format!(
+            "Visitor-{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        );
+        self.remember(key);
+        self.quotes.push(PendingQuote {
+            key: comment.key,
+            link,
+            speaker,
+            body: comment.body.clone(),
+        });
+        self.bound();
     }
 
     fn matches(&self, link: &GithubLink, report: &PullRequestReport) -> bool {
@@ -720,7 +790,7 @@ impl Subscription {
             && !report
                 .news
                 .remembered()
-                .is_some_and(|key| self.heard.contains(&key))
+                .is_some_and(|key| self.remembers(key))
             && self.links().iter().any(|link| self.matches(link, report))
     }
 
@@ -732,9 +802,7 @@ impl Subscription {
             .cloned()
             .collect::<Vec<_>>();
         if let Some(key) = report.news.remembered() {
-            self.heard.push(key);
-            let forgotten = self.heard.len().saturating_sub(REMEMBERED_EVENTS);
-            self.heard.drain(..forgotten);
+            self.remember(key);
         }
         self.last_heard_ms = Some(now_ms);
         let remain = self
@@ -782,6 +850,7 @@ impl Subscription {
     }
 
     pub(crate) fn expire(&mut self) {
+        self.quotes.clear();
         self.check = None;
         self.ended = Some(Ending::Expired);
         self.targets.news.push(Waiting {
@@ -818,6 +887,7 @@ impl Subscription {
         if let Some(check) = &mut self.check {
             check.retain_links(|other, _| other != link);
         }
+        self.quotes.retain(|quote| &quote.link != link);
         self.targets.links.retain(|other| other != link);
         self.targets.admitted.retain(|other| other != link);
         let mut told = self.retained_told();
@@ -851,7 +921,7 @@ impl Subscription {
     pub(crate) fn bound(&mut self) -> bool {
         let told = self.retained_told();
         let news = &mut self.targets.news;
-        let mut total = news.len();
+        let mut total = news.len() + self.quotes.len();
         if let Some(check) = &self.check {
             total += check.current.len() + check.queued.len();
         }
@@ -861,7 +931,10 @@ impl Subscription {
         }
         // A closing has already retired its link, and each verdict needs a run for delivery authorization.
         let ready = news.iter().rposition(|event| event.checked);
-        let mut remaining = excess;
+        let passive = excess.min(self.quotes.len());
+        self.quotes.drain(..passive);
+        self.later_omitted = self.later_omitted.saturating_add(passive);
+        let mut remaining = excess - passive;
         let mut index = 0;
         news.retain(|event| {
             let keep = remaining == 0
@@ -983,7 +1056,11 @@ impl Subscription {
         self.omitted = self.omitted.saturating_sub(told);
         self.collect_omissions();
         self.ended = self.end();
-        self.targets.news.drain(..retained);
+        for event in self.targets.news.drain(..retained) {
+            if matches!(event.news, News::Closed { .. } | News::IssueClosed) {
+                self.quotes.retain(|q| !event.links.contains(&q.link));
+            }
+        }
         self.discard_unmatched_result();
     }
 

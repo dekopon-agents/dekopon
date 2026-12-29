@@ -66,35 +66,19 @@ pub(super) fn unregistered(message: &InboundMessage, cap: usize) -> String {
         "[gateway: {source} from {speaker}{}\n",
         RoomMessage::UNREGISTERED
     );
-    let Some(mut left) = cap.checked_sub(post.len() + 2) else {
-        return String::new();
-    };
     let (text, files) = match &message.slack_room_text {
         Some(SlackRoomText::Authored(text)) => (text, message.assets.as_slice()),
         // Forwarded files share the post's inventory, so only a plain post can name its own.
         Some(SlackRoomText::WithPreview(text)) => (text, &[][..]),
         None => return String::new(),
     };
-    let mut kept = text.as_str();
-    let mut marked_end = None;
-    for (at, c) in text.char_indices() {
-        if left >= INBOUND_TRUNCATION.len() {
-            marked_end = Some(at);
-        }
-        let bytes = match c {
-            '"' | '\\' => 2,
-            '\0'..='\u{1f}' => serde_json::json!(c).to_string().len() - 2,
-            _ => c.len_utf8(),
-        };
-        let Some(rest) = left.checked_sub(bytes) else {
-            let Some(end) = marked_end else {
-                return String::new();
-            };
-            kept = &text[..end];
-            break;
-        };
-        left = rest;
-    }
+    let Some(kept) = quotes::prefix(
+        text,
+        cap.saturating_sub(post.len()),
+        INBOUND_TRUNCATION.len(),
+    ) else {
+        return String::new();
+    };
     post.push_str(&serde_json::json!(kept).to_string());
     if kept.len() < text.len() {
         post.push_str(INBOUND_TRUNCATION);
@@ -272,6 +256,7 @@ impl Previews {
                 }
                 Item::Asset(_) => return false,
                 Item::Instruction(_)
+                | Item::Quote(_)
                 | Item::Assistant(_)
                 | Item::Exchange(_)
                 | Item::Reasoning(_)

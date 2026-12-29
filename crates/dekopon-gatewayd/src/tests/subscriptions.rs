@@ -278,7 +278,9 @@ fn overflow_counts_only_waiting_runs_and_keeps_a_closing() {
         store.hear(&finished(1, 1), now).unwrap();
         let delivery = only(store.take_due(now).unwrap());
         let message = delivery.fired.into_inbound();
-        let admission = crate::wake::store::NewsAdmission::for_message(&store, &message).unwrap();
+        let admission =
+            crate::wake::store::NewsAdmission::for_message(&store, &message, Default::default())
+                .unwrap();
         let MessageId::Wake { turn, .. } = message.message_id else {
             panic!("a wake")
         };
@@ -467,7 +469,7 @@ fn comment_turns_settle_only_the_admitted_prefix_across_kills_and_a_retried_post
         .hear(&report(News::Closed { merged: true }), now)
         .unwrap();
     assert!(!store.follows(&comment(45, "carol"), now));
-    crate::wake::store::NewsAdmission::for_message(&store, &message)
+    crate::wake::store::NewsAdmission::for_message(&store, &message, Default::default())
         .unwrap()
         .admit()
         .unwrap();
@@ -757,7 +759,9 @@ fn an_expired_watch_with_a_pending_post_can_be_found_and_cancelled_after_restart
     let summary = two_pulls(&store, anchor.clone(), now - FOLLOWED);
     let delivery = only(store.take_due(now).unwrap());
     let message = delivery.fired.into_inbound();
-    let admission = crate::wake::store::NewsAdmission::for_message(&store, &message).unwrap();
+    let admission =
+        crate::wake::store::NewsAdmission::for_message(&store, &message, Default::default())
+            .unwrap();
     assert!(message.message_id.starts_its_turn());
     admission.admit().unwrap();
     delivery
@@ -807,7 +811,7 @@ fn admit_two_pulls(
         }),
         HostActionAnswer::Allowed
     );
-    crate::wake::store::NewsAdmission::for_message(store, &message)
+    crate::wake::store::NewsAdmission::for_message(store, &message, Default::default())
         .unwrap()
         .admit()
         .unwrap();
@@ -2281,4 +2285,153 @@ fn overflow_after_script_removal_keeps_the_waiting_verdict() {
         assert_eq!(text.matches(" finished:").count(), 31);
         ticket.settle(HANDLED).unwrap();
     }
+}
+
+pub(super) fn visitor(id: u64) -> crate::transport::github::VerifiedComment {
+    let News::Comment(comment) = comment(id, "nemi").news else {
+        panic!("comment")
+    };
+    crate::transport::github::VerifiedComment {
+        author: crate::transport::github::Author::Person,
+        subject: comment.writer.subject,
+        target: comment.writer.target,
+        key: comment.key,
+        body: format!("ferry-{id}"),
+    }
+}
+
+#[test]
+fn passive_quotes_survive_a_kill_until_one_admission_and_leave_later_arrivals() {
+    use crate::session::quotes::{Offer, Scope};
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let anchor = subscription_anchor();
+    let target = subscription_target("acme/widget", 17);
+    store
+        .subscribe(
+            anchor.clone(),
+            request(target.clone(), "watch".into()),
+            now,
+            FOLLOWED,
+        )
+        .unwrap();
+    store.quote(&visitor(1), now).unwrap();
+    assert!(store.waiting_quotes(&anchor, Scope::Space, now).is_empty());
+    let mut watch = request(target, "watch".into());
+    watch.comments = true;
+    store
+        .subscribe(anchor.clone(), watch, now, FOLLOWED)
+        .unwrap();
+    store.quote(&visitor(1), now).unwrap();
+    assert_eq!(store.next_at(), Some(now + FOLLOWED));
+    let before = temporary();
+    copy_wakes(directory.path(), before.path());
+    let store = wakes::restored_wakes(before.path(), store.bounds());
+    store.quote(&visitor(1), now).unwrap();
+    assert!(!store.follows(&comment(1, "nemi"), now));
+    assert!(
+        store
+            .waiting_quotes(&wakes::anchor(), Scope::Personal, now)
+            .is_empty()
+    );
+    let offers = store.waiting_quotes(&anchor, Scope::Space, now);
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].quotes.len(), 1);
+    let prepare = || {
+        let mut offer = Offer::default();
+        offer.keys.push((offers[0].id, offers[0].quotes[0].key));
+        crate::wake::store::NewsAdmission::for_message(
+            &store,
+            &wakes::slack_message("question"),
+            offer,
+        )
+        .unwrap()
+    };
+    let (a, b) = (prepare(), prepare());
+    store.quote(&visitor(2), now).unwrap();
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| b.admit());
+        let this = a.admit();
+        assert_ne!(this.is_ok(), other.join().unwrap().is_ok());
+        let (winner, stale) = if this.is_ok() { (&a, &b) } else { (&b, &a) };
+        winner.admit().unwrap();
+        assert!(stale.admit().is_err());
+    });
+    let after = temporary();
+    copy_wakes(before.path(), after.path());
+    let store = wakes::restored_wakes(after.path(), store.bounds());
+    assert!(!store.follows(&comment(1, "nemi"), now));
+    let saved = serde_json::json!(wakes::stored_wakes(&store)).to_string();
+    assert!(!saved.contains("ferry-1") && saved.contains("ferry-2"));
+    let offers = store.waiting_quotes(&anchor, Scope::Space, now);
+    assert_eq!(offers[0].quotes.len(), 1);
+    assert_eq!(offers[0].quotes[0].body, "ferry-2");
+}
+
+#[test]
+fn a_full_watch_sheds_old_quotes_before_wakes_and_retires_them_with_the_link() {
+    use crate::session::quotes::Scope;
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let anchor = subscription_anchor();
+    let make_watch = || {
+        let mut watch = request(subscription_target("acme/widget", 17), "watch".into());
+        watch.links.push(dekopon_core::github::GithubLink::Issue(
+            subscription_target("acme/widget", 18),
+        ));
+        watch.comments = true;
+        watch
+    };
+    store
+        .subscribe(anchor.clone(), make_watch(), now, FOLLOWED)
+        .unwrap();
+    store.hear(&finished(1, 1), now).unwrap();
+    for id in 1..=34 {
+        store.quote(&visitor(id), now).unwrap();
+    }
+    let waiting = store.waiting_quotes(&anchor, Scope::Space, now);
+    let first = &waiting[0];
+    assert_eq!(first.quotes.len(), 31);
+    assert_eq!(first.quotes[0].body, "ferry-4");
+    let row = &wakes::stored_wakes(&store)[0]["kind"];
+    assert_eq!(row["news"][0]["run"]["id"], 1);
+    assert_eq!(row["laterOmitted"], 3);
+    store
+        .cancel_subscription(
+            &anchor,
+            Some(&anchor),
+            first.id,
+            Some(&make_watch().links[0]),
+        )
+        .unwrap();
+    assert!(
+        !serde_json::json!(wakes::stored_wakes(&store))
+            .to_string()
+            .contains("ferry-")
+    );
+    let mut next = visitor(35);
+    next.target.number = 18_u64.try_into().unwrap();
+    store.quote(&next, now).unwrap();
+    assert_eq!(
+        store.waiting_quotes(&anchor, Scope::Space, now)[0]
+            .quotes
+            .len(),
+        1
+    );
+    store
+        .cancel_subscription(&anchor, Some(&anchor), first.id, None)
+        .unwrap();
+    assert!(wakes::stored_wakes(&store).is_empty());
+    store
+        .subscribe(anchor.clone(), make_watch(), now, FOLLOWED)
+        .unwrap();
+    store.quote(&visitor(36), now).unwrap();
+    drop(store.take_due(now + FOLLOWED).unwrap());
+    assert!(
+        !serde_json::json!(wakes::stored_wakes(&store))
+            .to_string()
+            .contains("ferry-")
+    );
 }

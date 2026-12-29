@@ -981,3 +981,61 @@ async fn a_route_timeout_covers_the_job_that_joined_the_request() {
         assert_eq!(room.chat.posted(), [timeout.as_str(), "checked"]);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passive_quotes_wait_for_a_members_first_budget_admission() {
+    let (mut room, models) = room_with([Ok(answer("nine")), Ok(answer("no memory"))]);
+    let refill = empty_budget(&mut room);
+    let mut watch = subscriptions::request(
+        subscriptions::subscription_target("acme/widget", 17),
+        "watch".into(),
+    );
+    watch.comments = true;
+    let now = SystemTime::now();
+    room.store.subscribe(anchor(), watch, now, DAY).unwrap();
+    room.store.quote(&subscriptions::visitor(7), now).unwrap();
+    let pending = || {
+        serde_json::json!(wakes::stored_wakes(&room.store))
+            .to_string()
+            .contains("ferry-7")
+    };
+    let one_shot = || route(model_config());
+    run_on(
+        &room,
+        vec![(wakes::slack_message("time?"), None)],
+        one_shot(),
+    )
+    .await;
+    assert_eq!(models.requests(), 0);
+    assert!(pending());
+    refill();
+    run_on(
+        &room,
+        vec![(wakes::slack_message("time now?"), None)],
+        one_shot(),
+    )
+    .await;
+    assert_eq!(models.requests(), 1);
+    let input = models.prompt(0);
+    assert_eq!(
+        input
+            .iter()
+            .filter(|(_, s)| s.contains("not registered here]\n\"ferry-7\""))
+            .count(),
+        1,
+        "{input:?}"
+    );
+    assert!(!pending());
+    run_on(
+        &room,
+        vec![(wakes::slack_message("repeat?"), None)],
+        one_shot(),
+    )
+    .await;
+    assert!(
+        !models
+            .prompt(1)
+            .iter()
+            .any(|(_, s)| s.contains("ferry-7") || s.contains("Use and attribute facts."))
+    );
+}

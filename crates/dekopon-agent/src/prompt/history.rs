@@ -52,6 +52,7 @@ pub enum ThreadRoot {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConversationTurn {
     user: String,
+    quotes: Vec<crate::memory::Quote>,
     answer: Option<RawAnswer>,
     thread_root: ThreadRoot,
 }
@@ -61,6 +62,7 @@ impl ConversationTurn {
     pub fn completed(user: impl Into<String>, answer: impl Into<RawAnswer>) -> Self {
         Self {
             user: user.into(),
+            quotes: Vec::new(),
             thread_root: ThreadRoot::Absent,
             answer: Some(answer.into()),
         }
@@ -70,6 +72,7 @@ impl ConversationTurn {
     pub fn unanswered(user: impl Into<String>) -> Self {
         Self {
             user: user.into(),
+            quotes: Vec::new(),
             thread_root: ThreadRoot::Absent,
             answer: None,
         }
@@ -78,8 +81,13 @@ impl ConversationTurn {
     #[must_use]
     pub fn from_captured(captured: &CapturedTurn, answer: Option<&str>) -> Self {
         let mut user = String::new();
+        let mut quotes = Vec::new();
         for item in &captured.original {
             let text = match item {
+                Item::Quote(source) => {
+                    quotes.push(source.clone());
+                    continue;
+                }
                 Item::User(text) | Item::Steer(text) => text.text(),
                 Item::Instruction(_)
                 | Item::Assistant(_)
@@ -97,6 +105,7 @@ impl ConversationTurn {
         }
         Self {
             user,
+            quotes,
             answer: answer.map(RawAnswer::from),
             thread_root: ThreadRoot::Absent,
         }
@@ -122,6 +131,14 @@ impl ConversationTurn {
     #[must_use]
     pub fn clipped(mut self, max_bytes: usize) -> Self {
         const MARKER: &str = "[…]";
+        if self.bytes() > max_bytes {
+            for quote in &mut self.quotes {
+                quote.words.clear();
+            }
+            if self.bytes() > max_bytes {
+                self.quotes.clear();
+            }
+        }
         if self.bytes() > max_bytes
             && let Some(prefix_bytes) = max_bytes
                 .checked_sub(self.answer.as_ref().map_or(0, |answer| answer.0.len()))
@@ -132,6 +149,11 @@ impl ConversationTurn {
             self.user.push_str(MARKER);
         }
         self
+    }
+
+    #[must_use]
+    pub fn has_quotes(&self) -> bool {
+        !self.quotes.is_empty()
     }
 
     #[must_use]
@@ -153,10 +175,21 @@ impl ConversationTurn {
     pub fn bytes(&self) -> usize {
         self.user
             .len()
+            .saturating_add(
+                self.quotes
+                    .iter()
+                    .map(|q| q.by.header().len() + 1 + q.words.len())
+                    .sum::<usize>(),
+            )
             .saturating_add(self.answer.as_ref().map_or(0, |answer| answer.0.len()))
     }
 
     fn replay_into(&self, messages: &mut Vec<ModelMessage>) {
+        messages.extend(
+            self.quotes
+                .iter()
+                .map(|quote| ModelMessage::user(quote.render())),
+        );
         messages.push(ModelMessage::user(&self.user));
         if let Some(answer) = &self.answer {
             messages.push(assistant_message(&AssistantTurn::new(
