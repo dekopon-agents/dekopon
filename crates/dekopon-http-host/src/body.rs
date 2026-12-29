@@ -100,6 +100,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_ninth_byte_fits_in_a_nine_byte_budget() {
+        let (mut body, reserved) = body(100, 9);
+        body.append(b"12345678").unwrap();
+        body.append(b"9").unwrap();
+        assert_eq!(body.as_slice(), b"123456789");
+        assert_eq!(reserved.load(Ordering::Relaxed), 9);
+    }
+
+    #[test]
     fn a_chunk_that_does_not_fit_is_refused_before_it_is_added() {
         let (mut body, reserved) = body(100, 8);
         body.append(b"12345678").unwrap();

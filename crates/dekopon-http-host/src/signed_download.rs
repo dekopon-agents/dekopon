@@ -1311,6 +1311,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_storage_range_that_starts_late_or_ends_early_is_incomplete() {
+        for (range, body) in [("1-3/4", "ata"), ("0-2/4", "dat")] {
+            let wire = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{body}"
+            );
+            let server = LoopbackServer::once(wire.as_bytes());
+            let mut parent = BufferedHttpClient::authorized(
+                grant(server.authority()),
+                HttpHostCeilings::default(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let mut target = destination(&server, &parent).await;
+            let root = tempfile::tempdir().unwrap();
+            let fetched = parent
+                .fetch_storage(
+                    &mut target,
+                    Coverage {
+                        start: 0,
+                        end_exclusive: 4,
+                        total: 4,
+                    },
+                    &mut DownloadScan::default(),
+                    &AssetDirectory::new(root.path().to_owned(), 65536),
+                )
+                .await;
+            assert_eq!(fetched.err(), Some(DownloadError::Incomplete), "{range}");
+            assert!(
+                server
+                    .request_text()
+                    .to_ascii_lowercase()
+                    .contains("\r\nrange: bytes=0-3\r\n")
+            );
+            server.join();
+        }
+    }
+
+    #[tokio::test]
     async fn a_storage_5xx_marks_its_request_and_a_404_does_not() {
         for (status, word) in [
             (503, "failed"),

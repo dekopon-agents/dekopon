@@ -2174,7 +2174,7 @@ mod tests {
 
     fn encoded(encoding: &str, body: &[u8]) -> Vec<u8> {
         let mut response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Encoding: {encoding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Encoding: {encoding}\r\nContent-Length: {}\r\nLink: </next>; rel=next\r\nConnection: close\r\n\r\n",
             body.len()
         )
         .into_bytes();
@@ -2296,6 +2296,9 @@ mod tests {
             ] {
                 let result = fetch(path, "POST", &response, 1024, None).await;
                 if let Ok((headers, _)) = &result {
+                    assert!(headers.iter().any(|header| {
+                        header.name == "link" && header.value == b"</next>; rel=next"
+                    }));
                     let codings = headers
                         .iter()
                         .filter(|header| header.name == "content-encoding")
