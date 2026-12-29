@@ -5,7 +5,7 @@ use tokio::{
     time::Instant,
 };
 
-use super::policy::Finalizing;
+use super::{answer::Finalizing, trace};
 use crate::session::SessionCancellation;
 use crate::transport::{
     LivenessTarget, MessageRef, OutboundReply, StreamedText, TransportError,
@@ -13,8 +13,10 @@ use crate::transport::{
     slack::{Removal, SlackReplier, StreamFailure},
 };
 
-pub(super) const OPENS_AT_CHARS: NonZeroUsize =
-    NonZeroUsize::new(200).expect("an answer opens at a positive length");
+pub(super) const OPENS_AT_CHARS: NonZeroUsize = match NonZeroUsize::new(200) {
+    Some(chars) => chars,
+    None => NonZeroUsize::MIN,
+};
 // Slack allows one app about 100 appends a minute, shared by every chat it is writing in.
 const APPEND_EVERY: Duration = Duration::from_secs(2);
 
@@ -75,7 +77,7 @@ enum Withdrawn {
     StoppedByReader(StoppedStream),
 }
 
-pub(super) struct LiveAnswer {
+pub(super) struct SlackAnswer {
     cancellation: SessionCancellation,
     stop_through: Option<Instant>,
     text: watch::Receiver<StreamedText>,
@@ -86,7 +88,7 @@ pub(super) struct LiveAnswer {
     next: Option<Instant>,
 }
 
-impl LiveAnswer {
+impl SlackAnswer {
     pub(super) fn new(
         text: watch::Receiver<StreamedText>,
         cancellation: SessionCancellation,
@@ -140,12 +142,7 @@ impl LiveAnswer {
                     Ok(()) => self.schedule(),
                     Err(_closed) => return std::future::pending().await,
                 },
-                () = async {
-                    match next {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => return,
+                () = super::chat::due(next) => return,
             }
         }
     }
@@ -293,7 +290,7 @@ impl LiveAnswer {
     }
 
     // The text of a turn that broke off stays above the reason, even in a message Slack closed.
-    pub(super) async fn finish_in_place(
+    pub(super) async fn end_in_place(
         &mut self,
         slack: &SlackReplier,
         reply: &OutboundReply,
@@ -435,13 +432,7 @@ fn opens(text: &str) -> bool {
 }
 
 fn rendered(outcome: &'static str, category: Option<&'static str>) {
-    tracing::debug!(
-        event = "gateway_progress_rendered",
-        primitive = "live-answer",
-        outcome,
-        category,
-        "gateway.progress.rendered"
-    );
+    trace::rendered(None, "live-answer", None, outcome, category);
 }
 
 #[cfg(test)]

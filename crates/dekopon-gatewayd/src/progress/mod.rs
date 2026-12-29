@@ -14,15 +14,20 @@ use crate::session::{
 };
 
 mod adapter;
+mod answer;
 mod card;
+mod chat;
 mod cost;
 mod delivery;
 mod footer;
+mod light;
 mod line;
-mod live_answer;
-mod policy;
+mod posts;
+mod slack_answer;
 mod template;
 mod text;
+mod trace;
+mod turn;
 
 #[cfg(test)]
 mod tests;
@@ -30,15 +35,31 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::{note_event, producer_events};
 
+use crate::{
+    config::{LivenessSettings, ProgressSurface},
+    session::{SessionCancellation, TurnFile},
+    transport::{
+        ChatDriver, LivenessTarget, OutboundReply, ReplyTarget, StreamedText,
+        slack::card::{CardStart, Steps},
+    },
+};
 pub(crate) use adapter::ProgressAdapter;
+use adapter::{CallLines, EVENT_QUEUE, Notes, ProgressCounters};
+pub(crate) use answer::live_text;
+use chat::Chat;
+pub(crate) use chat::{CallFailure, bounded};
 pub(crate) use cost::Tally;
 pub(crate) use delivery::{Delivery, Words};
 pub(crate) use footer::Footer;
+pub(crate) use light::{ShownSign, SignInputs, WaitingSign};
 pub(crate) use line::{CustomFooter, FooterFields, TurnTiming};
-pub(crate) use policy::{
-    CallFailure, ProgressInputs, ProgressPolicy, Shown as ShownSign, SignInputs, Terminal,
-    Visibility, WaitingSign, bounded, live_text,
+use std::sync::{Arc, atomic::Ordering};
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinSet,
 };
+use tracing::Instrument as _;
+
 pub(crate) use template::{
     FooterTemplate, FooterTemplates, TemplateSlot, TemplateView, takes_template,
 };
@@ -250,5 +271,268 @@ impl StopCause {
             Self::SessionTask => "the gateway lost its task".to_owned(),
         };
         dekopon_agent::arrival::PreviousTurn::Stopped { reason }
+    }
+}
+#[derive(Debug)]
+pub(crate) enum Terminal {
+    Answered(OutboundReply),
+    Question(Box<crate::transport::slack::question::Pending>),
+    Failed(String),
+    Stopped(StopCause),
+    Silent,
+}
+
+impl Terminal {
+    fn failure(&self) -> Option<String> {
+        match self {
+            Self::Failed(line) => Some(line.clone()),
+            Self::Stopped(
+                StopCause::Cancelled(CancelSource::User { .. }) | StopCause::Restarted(_),
+            )
+            | Self::Answered(_)
+            | Self::Question(_)
+            | Self::Silent => None,
+            Self::Stopped(cause) => Some(cause.line()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Visibility {
+    Normal,
+    Quiet,
+    FollowActivity,
+    FollowWork,
+    QuietFollowWork,
+    FollowCard,
+    QuietFollowCard,
+}
+
+impl Visibility {
+    fn defers_activity(self) -> bool {
+        match self {
+            Self::FollowActivity
+            | Self::FollowWork
+            | Self::QuietFollowWork
+            | Self::FollowCard
+            | Self::QuietFollowCard => true,
+            Self::Normal | Self::Quiet => false,
+        }
+    }
+
+    fn card_start(self) -> Option<CardStart> {
+        match self {
+            Self::Normal | Self::FollowWork => Some(CardStart::Step),
+            Self::FollowCard | Self::QuietFollowCard => Some(CardStart::Note),
+            Self::Quiet | Self::FollowActivity | Self::QuietFollowWork => None,
+        }
+    }
+
+    fn keeps_partial_on_silent(self) -> bool {
+        match self {
+            Self::Normal => true,
+            Self::Quiet
+            | Self::FollowActivity
+            | Self::FollowWork
+            | Self::QuietFollowWork
+            | Self::FollowCard
+            | Self::QuietFollowCard => false,
+        }
+    }
+
+    fn final_delivery(self, terminal: Terminal) -> Terminal {
+        match (self, terminal) {
+            // Only a turn that a person wrote into has this line.
+            (_, terminal @ Terminal::Stopped(StopCause::Restarted(_))) => terminal,
+            (
+                Self::Quiet | Self::QuietFollowWork | Self::QuietFollowCard,
+                Terminal::Failed(_) | Terminal::Stopped(_),
+            ) => Terminal::Silent,
+            (
+                Self::Quiet
+                | Self::Normal
+                | Self::FollowActivity
+                | Self::FollowWork
+                | Self::QuietFollowWork
+                | Self::FollowCard
+                | Self::QuietFollowCard,
+                terminal @ (Terminal::Answered(_) | Terminal::Question(_) | Terminal::Silent),
+            )
+            | (
+                Self::Normal | Self::FollowActivity | Self::FollowWork | Self::FollowCard,
+                terminal @ (Terminal::Failed(_) | Terminal::Stopped(_)),
+            ) => terminal,
+        }
+    }
+}
+enum Reminder {
+    Absent,
+    Note(String),
+    Line(String),
+    Unposted(String),
+}
+pub(crate) struct ProgressInputs {
+    pub driver: Arc<dyn ChatDriver>,
+    pub target: Option<LivenessTarget>,
+    pub reply: ReplyTarget,
+    pub transport: String,
+    pub detail: ProgressDetail,
+    pub settings: LivenessSettings,
+    pub cancellation: SessionCancellation,
+    pub max_duration: Option<Duration>,
+    pub visibility: Visibility,
+    pub sign: Option<WaitingSign>,
+    pub turn: Arc<TurnFile>,
+}
+
+pub(crate) struct ProgressPolicy {
+    chat: Arc<Chat>,
+    terminal: Option<oneshot::Sender<Terminal>>,
+    worker: JoinSet<Delivery>,
+}
+impl ProgressPolicy {
+    pub(crate) fn start(mut inputs: ProgressInputs) -> (Self, Arc<ProgressAdapter>) {
+        let sign = inputs.sign.take();
+
+        let notes = match inputs.settings.progress {
+            _ if inputs.target.is_none() => Notes::Hidden,
+            ProgressSurface::Card
+                if inputs.detail != ProgressDetail::Off
+                    && inputs.driver.slack().is_some()
+                    && let Some(start) = inputs.visibility.card_start() =>
+            {
+                Notes::Card(watch::channel(Steps::new(inputs.detail, start)).0)
+            }
+            ProgressSurface::Card => Notes::Hidden,
+            ProgressSurface::Off if inputs.driver.slack().is_some() => {
+                Notes::Plan(watch::channel(None).0)
+            }
+            ProgressSurface::Off if inputs.driver.status_text().is_some() => Notes::Line,
+            ProgressSurface::Off => Notes::Hidden,
+        };
+        let live_answer = answer::writes_live_answer(
+            inputs.driver.as_ref(),
+            inputs.settings,
+            inputs.target.as_ref(),
+            &inputs.reply,
+        );
+
+        let counters = Arc::new(ProgressCounters {
+            notes,
+            live_answer,
+            session_renewal: inputs.driver.session_status_renewal(),
+            ..ProgressCounters::default()
+        });
+        let (events_tx, events_rx) =
+            dekopon_concurrency::Queue::refusing("progress.events", EVENT_QUEUE);
+        let card = inputs
+            .driver
+            .stream()
+            .filter(|_| inputs.settings.stream && inputs.target.is_some())
+            .and_then(|stream| stream.live_card(inputs.detail));
+        let (text_tx, text_rx) = watch::channel(StreamedText {
+            card,
+            ..StreamedText::default()
+        });
+        let (terminal_tx, terminal_rx) = oneshot::channel();
+
+        let adapter = Arc::new(ProgressAdapter::new(
+            inputs.transport.clone(),
+            CallLines {
+                driver: Arc::clone(&inputs.driver),
+                reply: inputs.reply.clone(),
+                trace: dekopon_agent::session_trace_parent().trace(),
+            },
+            events_tx,
+            text_tx,
+            Arc::clone(&counters),
+        ));
+
+        let chat = Arc::new(Chat::new(inputs, counters));
+        let mut worker = JoinSet::new();
+        let turn = Arc::clone(&chat);
+        worker.spawn(
+            async move {
+                let delivered = turn::run(&turn, events_rx, text_rx, terminal_rx, sign).await;
+                turn.calls.record_skips();
+                delivered
+            }
+            .in_current_span(),
+        );
+        (
+            Self {
+                chat,
+                terminal: Some(terminal_tx),
+                worker,
+            },
+            adapter,
+        )
+    }
+    pub(crate) fn remind(&self, note: &str) {
+        *self.chat.reminder.lock() = Reminder::Note(note.to_owned());
+    }
+
+    pub(crate) fn fails_with(&self, line: &str) -> Terminal {
+        *self.chat.reminder.lock() = Reminder::Line(line.to_owned());
+        Terminal::Failed(line.to_owned())
+    }
+
+    pub(crate) fn take_unposted_reminder(&self) -> Option<String> {
+        match std::mem::replace(&mut *self.chat.reminder.lock(), Reminder::Absent) {
+            Reminder::Unposted(text) => Some(text),
+            Reminder::Absent | Reminder::Note(_) | Reminder::Line(_) => None,
+        }
+    }
+
+    pub(crate) fn model_answered(&self) -> bool {
+        self.chat.counters.answered.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn seal(&self) {
+        self.chat.seal();
+    }
+    pub(crate) async fn terminal(&mut self, terminal: Terminal) -> Delivery {
+        let Some(sender) = self.terminal.take() else {
+            return Delivery::words(Words::Unsaid);
+        };
+        self.seal();
+        drop(sender.send(terminal));
+        match dekopon_concurrency::wait("progress.terminal", self.worker.join_next()).await {
+            Some(Ok(delivery)) => delivery,
+            failed => {
+                tracing::debug!(
+                    event = "gateway_progress_worker_failed",
+                    ?failed,
+                    "gateway.progress.worker.failed"
+                );
+                Delivery::unconfirmed("progress-worker", "progress-worker".to_owned())
+            }
+        }
+    }
+    pub(crate) fn restart_line(&self) -> Option<PickUp> {
+        self.chat.inputs.turn.restart_line()
+    }
+
+    pub(crate) fn restarted(&self) -> Terminal {
+        self.chat.restarted()
+    }
+
+    pub(crate) fn shown_answer(&self) -> Option<String> {
+        self.chat.accepted.lock().clone()
+    }
+
+    pub(crate) fn accepted_text(&self) -> Option<String> {
+        let answer = self.shown_answer();
+        match (self.posted_text(), answer) {
+            (Some(posts), Some(answer)) => Some(format!("{posts}\n\n{answer}")),
+            (posts, answer) => posts.or(answer),
+        }
+    }
+}
+
+impl Drop for ProgressPolicy {
+    fn drop(&mut self) {
+        self.seal();
+        self.worker.detach_all();
     }
 }

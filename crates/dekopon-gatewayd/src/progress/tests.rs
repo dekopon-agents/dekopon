@@ -21,7 +21,7 @@ use crate::{
         ProgressDetail, ProgressInputs, ProgressPolicy, Terminal,
         adapter::{EVENT_QUEUE, ProgressAdapter, QueuedEvent},
         cancel_label,
-        policy::CALL_DEADLINE,
+        chat::CALL_DEADLINE,
     },
     session::{
         FAILURE_REPLY, MODEL_DECLINED_REPLY, STOPPED_REPLY, SessionCancellation, WALL_CLOCK_REPLY,
@@ -78,6 +78,7 @@ struct Recorder {
     calls: Mutex<Vec<Call>>,
     refuse_progress: AtomicU32,
     refuse_status: AtomicU32,
+    refuse_typing: AtomicU32,
     refuse_status_text: AtomicU32,
     refuse_reaction: AtomicU32,
     hold_progress: AtomicU32,
@@ -106,16 +107,21 @@ impl Recorder {
         self.calls.lock().clone()
     }
 
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "reshaped by the unit that next rewrites this"
-    )]
     fn texts(&self) -> Vec<String> {
         self.calls()
             .into_iter()
             .filter_map(|call| match call {
                 Call::Post(text) | Call::Edit(text) | Call::Stream(text) => Some(text),
-                _ => None,
+                Call::Reaction(_)
+                | Call::Typing
+                | Call::Status(_)
+                | Call::StatusText(_)
+                | Call::ClearStatusText
+                | Call::Delete
+                | Call::StreamFinalize(_)
+                | Call::StreamDiscard
+                | Call::Reply(_)
+                | Call::SlackReply(_) => None,
             })
             .collect()
     }
@@ -165,32 +171,27 @@ impl Recorder {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "reshaped by the unit that next rewrites this"
-)]
-struct Offers {
-    typing: bool,
-    status: bool,
-    status_text: bool,
-    reaction: bool,
-    progress: bool,
-    stream: bool,
-    slack: bool,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Surface {
+    Typing,
+    Status,
+    StatusText,
+    Reaction,
+    Stream,
+    Slack,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct Offers(&'static [Surface]);
 
 impl Default for Offers {
     fn default() -> Self {
-        Self {
-            typing: true,
-            status: true,
-            status_text: false,
-            reaction: true,
-            progress: true,
-            stream: false,
-            slack: false,
-        }
+        Self(&[Surface::Typing, Surface::Status, Surface::Reaction])
+    }
+}
+impl Offers {
+    fn has(self, surface: Surface) -> bool {
+        self.0.contains(&surface)
     }
 }
 
@@ -213,6 +214,9 @@ impl TypingLease for Surfaces {
 
     async fn renew(&self, _target: &LivenessTarget) -> Result<(), TransportError> {
         self.recorder.push(Call::Typing);
+        if self.recorder.counted(&self.recorder.refuse_typing) {
+            return Err(refusal());
+        }
         Ok(())
     }
 }
@@ -397,7 +401,7 @@ impl ChatDriver for TestDriver {
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
         self.recorder.stalled(&self.recorder.stall_reply).await;
-        if !self.offers.slack {
+        if !self.offers.has(Surface::Slack) {
             assert_eq!(target, &crate::tests::pretend_reply(1));
             self.recorder.push(Call::Reply(reply.text));
             return Ok(());
@@ -444,43 +448,41 @@ impl ChatDriver for TestDriver {
 
     fn typing(&self) -> Option<&dyn TypingLease> {
         self.offers
-            .typing
+            .has(Surface::Typing)
             .then_some(&self.surfaces as &dyn TypingLease)
     }
 
     fn status(&self) -> Option<&dyn NativeStatus> {
         self.offers
-            .status
+            .has(Surface::Status)
             .then_some(&self.surfaces as &dyn NativeStatus)
     }
 
     fn session_status_renewal(&self) -> Option<Duration> {
         self.offers
-            .status_text
+            .has(Surface::StatusText)
             .then_some(crate::transport::slack::SESSION_STATUS_RENEWAL)
     }
 
     fn status_text(&self) -> Option<&dyn StatusText> {
         self.offers
-            .status_text
+            .has(Surface::StatusText)
             .then_some(&self.surfaces as &dyn StatusText)
     }
 
     fn progress(&self) -> Option<&dyn ProgressMessage> {
-        self.offers
-            .progress
-            .then_some(&self.surfaces as &dyn ProgressMessage)
+        Some(&self.surfaces)
     }
 
     fn stream(&self) -> Option<&dyn TextStream> {
         self.offers
-            .stream
+            .has(Surface::Stream)
             .then_some(&self.surfaces as &dyn TextStream)
     }
 
     fn reaction(&self) -> Option<&dyn InboundReaction> {
         self.offers
-            .reaction
+            .has(Surface::Reaction)
             .then_some(&self.surfaces as &dyn InboundReaction)
     }
 }
@@ -550,7 +552,7 @@ fn test_driver(
             recorder: Arc::clone(&recorder),
             min_edit_interval,
             min_stream_interval: Duration::from_secs(2),
-            slack: offers.slack,
+            slack: offers.has(Surface::Slack),
         },
         offers,
     });
@@ -723,11 +725,7 @@ async fn notes_expire_only_at_a_keep_alive_tick_without_counting_down() {
 fn status_harness() -> Harness {
     let config = liveness(false);
     start(
-        Offers {
-            typing: false,
-            status_text: true,
-            ..Offers::default()
-        },
+        Offers(&[Surface::Status, Surface::Reaction, Surface::StatusText]),
         ProgressDetail::Plain,
         config,
     )
@@ -828,10 +826,6 @@ async fn every_terminal_clears_status_text_before_delivery_and_native_cleanup() 
 }
 
 #[tokio::test(start_paused = true)]
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "reshaped by the unit that next rewrites this"
-)]
 async fn a_delivered_answers_idle_write_precedes_the_next_runs_working_status() {
     let (recorder, driver) = test_driver(Offers::default(), Duration::from_secs(3));
     let run = || {
@@ -863,7 +857,18 @@ async fn a_delivered_answers_idle_write_precedes_the_next_runs_working_status() 
         .into_iter()
         .filter_map(|call| match call {
             Call::Status(status) => Some(status),
-            _ => None,
+            Call::Reaction(_)
+            | Call::Typing
+            | Call::StatusText(_)
+            | Call::ClearStatusText
+            | Call::Delete
+            | Call::Post(_)
+            | Call::Edit(_)
+            | Call::Stream(_)
+            | Call::StreamFinalize(_)
+            | Call::StreamDiscard
+            | Call::Reply(_)
+            | Call::SlackReply(_) => None,
         })
         .collect();
     assert_eq!(
@@ -1130,9 +1135,15 @@ async fn retry_progress_uses_the_configured_surface_and_shorter_turn_deadline() 
     for status_text in [false, true] {
         let config = liveness(false);
         let mut harness = start_with(
-            Offers {
-                status_text,
-                ..Offers::default()
+            if status_text {
+                Offers(&[
+                    Surface::Typing,
+                    Surface::Status,
+                    Surface::Reaction,
+                    Surface::StatusText,
+                ])
+            } else {
+                Offers::default()
             },
             ProgressDetail::Plain,
             config,
@@ -1155,6 +1166,16 @@ async fn retry_progress_uses_the_configured_surface_and_shorter_turn_deadline() 
                 vec![]
             }
         );
+        advance(Duration::from_secs(14)).await;
+        assert_eq!(harness.recorder.writes().len(), usize::from(status_text));
+        advance(Duration::from_secs(1)).await;
+        if status_text {
+            assert_eq!(harness.recorder.writes().last(),Some(&Call::StatusText(
+                "The model provider is having trouble. Retrying, hang tight. Giving up in 15 seconds.".into()
+            )));
+        } else {
+            assert!(harness.recorder.writes().is_empty());
+        }
         harness.policy.terminal(Terminal::Silent).await;
     }
 }
@@ -1218,10 +1239,7 @@ async fn a_one_turn_answer_posts_no_progress_message() {
 
 async fn pending_reaction() -> Harness {
     let harness = start(
-        Offers {
-            status: false,
-            ..Offers::default()
-        },
+        Offers(&[Surface::Typing, Surface::Reaction]),
         ProgressDetail::Plain,
         additive(liveness(false)),
     );
@@ -1288,10 +1306,12 @@ async fn answer_streaming_is_independent_of_progress_and_detail() {
             .progress = progress;
         let (capture, _guard) = capture();
         let mut harness = start(
-            Offers {
-                stream: true,
-                ..Offers::default()
-            },
+            Offers(&[
+                Surface::Typing,
+                Surface::Status,
+                Surface::Reaction,
+                Surface::Stream,
+            ]),
             detail,
             config,
         );
@@ -1353,10 +1373,12 @@ async fn answer_streaming_is_independent_of_progress_and_detail() {
 #[tokio::test(start_paused = true)]
 async fn steering_clears_pending_text_and_restarts_the_same_numbered_turn() {
     let mut harness = start(
-        Offers {
-            stream: true,
-            ..Offers::default()
-        },
+        Offers(&[
+            Surface::Typing,
+            Surface::Status,
+            Surface::Reaction,
+            Surface::Stream,
+        ]),
         ProgressDetail::Off,
         liveness(true),
     );
@@ -1402,10 +1424,12 @@ async fn steering_clears_pending_text_and_restarts_the_same_numbered_turn() {
 #[tokio::test(start_paused = true)]
 async fn a_silent_terminal_after_steering_never_sends_an_empty_edit() {
     let mut harness = start(
-        Offers {
-            stream: true,
-            ..Offers::default()
-        },
+        Offers(&[
+            Surface::Typing,
+            Surface::Status,
+            Surface::Reaction,
+            Surface::Stream,
+        ]),
         ProgressDetail::Off,
         liveness(true),
     );
@@ -1427,10 +1451,12 @@ async fn a_silent_terminal_after_steering_never_sends_an_empty_edit() {
 
 #[tokio::test(start_paused = true)]
 async fn a_stream_past_the_surface_ceiling_is_cut_and_marked() {
-    let offers = Offers {
-        stream: true,
-        ..Offers::default()
-    };
+    let offers = Offers(&[
+        Surface::Typing,
+        Surface::Status,
+        Surface::Reaction,
+        Surface::Stream,
+    ]);
     let harness = start(offers, ProgressDetail::Plain, liveness(true));
     harness.sink.emit(started());
 
@@ -1475,25 +1501,21 @@ async fn a_steer_after_the_stream_began_discards_it_before_delivering_the_answer
             false,
             vec![
                 streamed.clone(),
-                streamed.clone(),
                 Call::StreamDiscard,
-                reply.clone(),
+                streamed.clone(),
+                Call::StreamFinalize("done".into()),
             ],
         ),
     ] {
         let offers = if in_flight {
-            Offers {
-                stream: true,
-                typing: false,
-                status: false,
-                reaction: false,
-                ..Offers::default()
-            }
+            Offers(&[Surface::Stream])
         } else {
-            Offers {
-                stream: true,
-                ..Offers::default()
-            }
+            Offers(&[
+                Surface::Typing,
+                Surface::Status,
+                Surface::Reaction,
+                Surface::Stream,
+            ])
         };
         let mut harness = start(offers, ProgressDetail::Off, liveness(true));
         if in_flight {
@@ -1529,6 +1551,10 @@ async fn a_steer_after_the_stream_began_discards_it_before_delivering_the_answer
             .filter(|call| !matches!(call, Call::Reaction(_) | Call::Typing | Call::Status(_)))
             .collect();
         assert_eq!(calls, expected, "stream post in flight: {in_flight}");
+        assert_eq!(
+            harness.recorder.posts.load(Ordering::Relaxed),
+            if in_flight { 1 } else { 2 }
+        );
     }
 }
 
@@ -1577,10 +1603,12 @@ async fn failed_edit(
     terminal: Terminal,
 ) -> (super::Delivery, Vec<Call>) {
     let (recorder, driver) = test_driver(
-        Offers {
-            stream: true,
-            ..Offers::default()
-        },
+        Offers(&[
+            Surface::Typing,
+            Surface::Status,
+            Surface::Reaction,
+            Surface::Stream,
+        ]),
         Duration::from_secs(3),
     );
     let mut input = inputs(
@@ -2042,10 +2070,12 @@ async fn only_refused_status_and_reaction_calls_degrade_them() {
 
 #[tokio::test(start_paused = true)]
 async fn a_failed_streamed_session_closes_the_stream_under_the_partial_answer() {
-    let offers = Offers {
-        stream: true,
-        ..Offers::default()
-    };
+    let offers = Offers(&[
+        Surface::Typing,
+        Surface::Status,
+        Surface::Reaction,
+        Surface::Stream,
+    ]);
     let mut harness = start(offers, ProgressDetail::Plain, liveness(true));
     harness.sink.emit(started());
     let delta = recorded_delta();
@@ -2256,10 +2286,12 @@ async fn the_wall_clock_budget_cancels_the_session_from_the_first_started() {
 #[tokio::test(start_paused = true)]
 async fn a_stalled_retry_refresh_cannot_delay_the_turn_deadline() {
     let mut harness = start_with(
-        Offers {
-            status_text: true,
-            ..Offers::default()
-        },
+        Offers(&[
+            Surface::Typing,
+            Surface::Status,
+            Surface::Reaction,
+            Surface::StatusText,
+        ]),
         ProgressDetail::Plain,
         liveness(false),
         Duration::from_secs(3),
@@ -2470,8 +2502,8 @@ fn a_finished_audit_record_carries_a_scoped_structured_model_list() {
     let _guard = tracing_subscriber::registry()
         .with(arrays.clone())
         .set_default();
-    super::adapter::record(&finished());
-    super::adapter::record(&started());
+    super::trace::audit(&finished(), false);
+    super::trace::audit(&started(), false);
     assert_eq!(*arrays.0.lock(), [Some(vec!["model-a".to_owned()]), None]);
 }
 
@@ -2649,11 +2681,7 @@ async fn accepted_follows_renew_working_past_an_hour_until_answer_or_stop() {
         (crate::progress::Visibility::QuietFollowWork, true),
     ] {
         let (recorder, driver) = test_driver(
-            Offers {
-                status_text: true,
-                typing: false,
-                ..Offers::default()
-            },
+            Offers(&[Surface::Status, Surface::Reaction, Surface::StatusText]),
             Duration::from_secs(3),
         );
         let mut input = inputs(
@@ -2716,11 +2744,7 @@ async fn native_working_retires_retry_messages_and_steered_notes() {
     let note = note_event("checking dates", None).await;
     tokio::time::pause();
     let mut harness = start(
-        Offers {
-            status_text: true,
-            typing: false,
-            ..Offers::default()
-        },
+        Offers(&[Surface::Status, Surface::Reaction, Surface::StatusText]),
         ProgressDetail::Plain,
         liveness(false),
     );
@@ -2763,12 +2787,7 @@ async fn native_working_retires_retry_messages_and_steered_notes() {
 async fn a_failed_working_write_retries_during_work_and_delivery() {
     for deliver_now in [false, true] {
         let mut harness = start(
-            Offers {
-                status_text: true,
-                typing: false,
-                reaction: false,
-                ..Offers::default()
-            },
+            Offers(&[Surface::Status, Surface::StatusText]),
             ProgressDetail::Plain,
             liveness(false),
         );
@@ -2800,11 +2819,7 @@ async fn native_working_never_posts_activity_or_edits_a_note_back_to_activity() 
     let note = note_event("checking dates", Some(Duration::from_secs(120))).await;
     tokio::time::pause();
     let mut harness = start(
-        Offers {
-            status_text: true,
-            typing: false,
-            ..Offers::default()
-        },
+        Offers(&[Surface::Status, Surface::Reaction, Surface::StatusText]),
         ProgressDetail::Plain,
         liveness(false),
     );
@@ -2861,10 +2876,12 @@ async fn a_note_gated_follow_only_opens_one_surface_after_acceptance() {
     ] {
         for accepted in [false, true] {
             let (recorder, driver) = test_driver(
-                Offers {
-                    status_text: true,
-                    ..Offers::default()
-                },
+                Offers(&[
+                    Surface::Typing,
+                    Surface::Status,
+                    Surface::Reaction,
+                    Surface::StatusText,
+                ]),
                 Duration::from_millis(20),
             );
             let mut input = inputs(
@@ -2911,15 +2928,17 @@ async fn a_note_gated_follow_only_opens_one_surface_after_acceptance() {
 
 #[tokio::test(start_paused = true)]
 async fn every_cumulative_copy_goes_through_one_counted_site_once_per_render_and_terminal() {
-    let offers = Offers {
-        stream: true,
-        ..Offers::default()
-    };
+    let offers = Offers(&[
+        Surface::Typing,
+        Surface::Status,
+        Surface::Reaction,
+        Surface::Stream,
+    ]);
     let mut harness = start(offers, ProgressDetail::Plain, liveness(true));
     harness.sink.emit(started());
     let byte = recorded_delta().truncated(1);
     assert_eq!(byte.len(), 1, "the fixture has to be one byte per delta");
-    super::policy::CUMULATIVE_COPIES.with(|copies| copies.set(0));
+    super::answer::CUMULATIVE_COPIES.with(|copies| copies.set(0));
     let mut whole = ModelText::default();
     let mut expected = Vec::new();
     for delta in 1..=8192 {
@@ -2963,7 +2982,7 @@ async fn every_cumulative_copy_goes_through_one_counted_site_once_per_render_and
         "the terminal edit carries the whole answer"
     );
     assert_eq!(
-        super::policy::CUMULATIVE_COPIES.with(std::cell::Cell::get),
+        super::answer::CUMULATIVE_COPIES.with(std::cell::Cell::get),
         expected.len() + 1,
         "8,192 observed deltas copy the cumulative text once per render and once at the terminal"
     );
@@ -3062,10 +3081,12 @@ fn slack_target() -> LivenessTarget {
 }
 
 fn start_slack() -> (ProgressPolicy, Arc<ProgressAdapter>, Arc<Recorder>) {
-    let offers = Offers {
-        slack: true,
-        ..Offers::default()
-    };
+    let offers = Offers(&[
+        Surface::Typing,
+        Surface::Status,
+        Surface::Reaction,
+        Surface::Slack,
+    ]);
     let (recorder, driver) = test_driver(offers, Duration::from_secs(3));
     let mut input = inputs(
         driver,
@@ -3534,5 +3555,213 @@ async fn a_template_reads_exact_waits_without_retry_waits_or_double_counted_tool
     assert_eq!(
         adapter.take_footer().unwrap().line(),
         "1.2 7.8 12.5 2.5 7.0 17.2 ? ?"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unaddressed_stops_and_failures_remove_the_partial_answer() {
+    for terminal in [
+        Terminal::Stopped(StopCause::Cancelled(CancelSource::Operator)),
+        Terminal::Failed(FAILURE_REPLY.into()),
+    ] {
+        let (recorder, driver) = test_driver(Offers(&[Surface::Stream]), Duration::from_secs(3));
+        let mut input = inputs(
+            driver,
+            ProgressDetail::Plain,
+            liveness(true),
+            SessionCancellation::new(),
+            None,
+        );
+        input.visibility = super::Visibility::Quiet;
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        let text = recorded_delta();
+        sink.emit(ProgressEvent::TextDelta {
+            turn: 1,
+            cumulative_chars: text.as_str().chars().count(),
+            text: text.clone(),
+        });
+        settle().await;
+        assert_eq!(recorder.calls(), [Call::Stream(text.as_str().to_owned())]);
+        assert_eq!(policy.terminal(terminal).await.words, super::Words::Unsaid);
+        assert_eq!(
+            recorder.calls(),
+            [Call::Stream(text.as_str().to_owned()), Call::StreamDiscard]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_reacts_when_the_native_indicator_is_refused() {
+    for (offers, call) in [
+        (
+            Offers(&[Surface::Status, Surface::Reaction]),
+            Call::Status(Status::Working),
+        ),
+        (Offers(&[Surface::Typing, Surface::Reaction]), Call::Typing),
+    ] {
+        let mut harness = start(offers, ProgressDetail::Plain, liveness(false));
+        harness.recorder.refuse_status.store(1, Ordering::Relaxed);
+        harness.recorder.refuse_typing.store(1, Ordering::Relaxed);
+        harness.sink.emit(started());
+        settle().await;
+        assert_eq!(harness.recorder.calls(), [call, Call::Reaction(true)]);
+        harness.policy.terminal(Terminal::Silent).await;
+        assert_eq!(
+            harness.recorder.calls().last(),
+            Some(&Call::Reaction(false))
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unconfirmed_slack_edit_of_a_partial_answer_does_not_confirm_the_whole_answer() {
+    use crate::transport::ChatTransport as _;
+    use serde_json::json;
+    let started_stream = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&started_stream);
+    let api = crate::tests::spawn_http_mock(move |path, _| {
+        if path.ends_with("chat.startStream") {
+            signal.notify_one();
+        }
+        if path.ends_with("chat.update") {
+            return json!({"ok":false,"error":"internal_error"});
+        }
+        json!({"ok":true,"channel":SLACK_CHANNEL,"ts":"1700000000.000002"})
+    });
+    let mut input = inputs(
+        crate::tests::slack(&api.base).driver(),
+        ProgressDetail::Plain,
+        liveness(true),
+        SessionCancellation::new(),
+        None,
+    );
+    input.target = Some(slack_target());
+    input.reply = ReplyTarget::Slack {
+        channel: SLACK_CHANNEL.to_owned(),
+        thread_ts: Some(SLACK_THREAD.to_owned()),
+    };
+    let (mut policy, sink) = ProgressPolicy::start(input);
+    sink.emit(started());
+    let delta = recorded_delta();
+    let mut text = delta.clone();
+    while text.as_str().len() < 300 {
+        text.push(&delta)
+    }
+    sink.emit(ProgressEvent::TextDelta {
+        turn: 1,
+        cumulative_chars: text.as_str().chars().count(),
+        text,
+    });
+    tokio::time::timeout(Duration::from_secs(5), started_stream.notified())
+        .await
+        .unwrap();
+    let delivered = policy
+        .terminal(Terminal::Answered(OutboundReply::text(
+            "a different answer",
+        )))
+        .await;
+    assert!(
+        matches!(
+            delivered.words,
+            super::Words::Lost {
+                confirmed: 0,
+                answer: super::UndeliveredAnswer {
+                    fate: crate::transport::PostFate::Unconfirmed,
+                    ..
+                },
+                ..
+            }
+        ),
+        "{delivered:?}"
+    );
+    assert_eq!(policy.shown_answer(), None);
+    let calls = api.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(path, _)| path.ends_with("chat.update"))
+            .count(),
+        1
+    );
+    let posts: Vec<_> = calls
+        .iter()
+        .filter(|(path, _)| path.ends_with("chat.postMessage"))
+        .map(|(_, body)| serde_json::from_str::<serde_json::Value>(body).unwrap()["text"].clone())
+        .collect();
+    assert_eq!(posts, [json!("I may not have delivered my answer.")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_turn_wakes_at_most_twice_in_fifteen_seconds() {
+    let (_, driver) = test_driver(
+        Offers(&[Surface::Status, Surface::Reaction]),
+        Duration::ZERO,
+    );
+    let chat = super::Chat::new(
+        inputs(
+            driver,
+            ProgressDetail::Plain,
+            liveness(false),
+            SessionCancellation::new(),
+            None,
+        ),
+        Arc::default(),
+    );
+    let (events, rx) = dekopon_concurrency::Queue::refusing("progress.events", EVENT_QUEUE);
+    let (_text, text_rx) = tokio::sync::watch::channel(StreamedText::default());
+    let (end, done) = tokio::sync::oneshot::channel();
+    assert!(
+        events
+            .try_send(QueuedEvent {
+                event: started(),
+                note_generation: 0
+            })
+            .is_ok()
+    );
+    let polls = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&polls);
+    let worker = tokio::spawn(async move {
+        let run = super::turn::run(&chat, rx, text_rx, done, None);
+        tokio::pin!(run);
+        std::future::poll_fn(|cx| {
+            count.fetch_add(1, Ordering::Relaxed);
+            run.as_mut().poll(cx)
+        })
+        .await
+    });
+    settle().await;
+    assert!(polls.swap(0, Ordering::Relaxed) > 0);
+    for _ in 0..150 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+    }
+    let wakes = polls.load(Ordering::Relaxed);
+    assert!(wakes <= 2, "{wakes} wakeups");
+    assert!(end.send(Terminal::Silent).is_ok());
+    worker.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_working_light_does_not_hold_up_stop() {
+    let mut harness = status_harness();
+    harness.recorder.stall_status.store(1, Ordering::Relaxed);
+    harness.sink.emit(started());
+    settle().await;
+    assert_eq!(harness.recorder.stall_status.load(Ordering::Relaxed), 0);
+    assert!(harness.cancellation.cancel(CancelSource::Operator));
+    settle().await;
+    assert_eq!(
+        harness.recorder.calls(),
+        [Call::Reply(STOPPED_REPLY.into())]
+    );
+    advance(Duration::from_millis(500)).await;
+    harness.policy.terminal(Terminal::Silent).await;
+    assert_eq!(
+        harness.recorder.calls(),
+        [
+            Call::Reply(STOPPED_REPLY.into()),
+            Call::Status(Status::Working),
+            Call::Status(Status::Idle),
+        ]
     );
 }
