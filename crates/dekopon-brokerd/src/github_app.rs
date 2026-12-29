@@ -577,19 +577,48 @@ mod tests {
     async fn github_app_downscope_body_is_sent_only_when_configured() {
         use serde_json::{Value, json};
 
+        let values: Value =
+            serde_yaml::from_str(include_str!("../../../examples/github-app/values.yaml"))
+                .expect("GitHub App values");
+        let map: Value = serde_yaml::from_str(
+            values["broker"]["secretMap"]["inline"]
+                .as_str()
+                .expect("inline secret map"),
+        )
+        .expect("secret map");
+        let widgets = &map["secrets"][0];
+        let manual = &map["secrets"][1];
+        let without = |fields: &[&str]| {
+            let mut entry = widgets.clone();
+            let source = entry["source"].as_object_mut().expect("source");
+            for field in fields {
+                source.remove(*field);
+            }
+            entry
+        };
+        let mut permissions = without(&["repositories"]);
+        permissions["source"]["permissions"] = json!({"issues": "write"});
         let cases = [
-            ("", None),
+            (without(&["repositories", "permissions"]), 2_000_001, None),
             (
-                ", repositories: [dekopon]",
-                Some(json!({"repositories": ["dekopon"]})),
+                without(&["permissions"]),
+                2_000_001,
+                Some(json!({"repositories": ["widgets"]})),
             ),
             (
-                ", permissions: {issues: write}",
+                permissions,
+                2_000_001,
                 Some(json!({"permissions": {"issues": "write"}})),
             ),
             (
-                ", repositories: [dekopon], permissions: {contents: read}",
-                Some(json!({"repositories": ["dekopon"], "permissions": {"contents": "read"}})),
+                widgets.clone(),
+                2_000_001,
+                Some(json!({"repositories": ["widgets"], "permissions": {"contents": "read"}})),
+            ),
+            (
+                manual.clone(),
+                2_000_002,
+                Some(json!({"repositories": ["manual"], "permissions": {"contents": "read"}})),
             ),
         ];
         let server = LoopbackServer::serving(
@@ -598,8 +627,9 @@ mod tests {
         );
         let mut sent = Vec::new();
         let mut expected = Vec::new();
-        for (limits, scope) in cases {
-            let mut app = GithubAppCredential::from_test_map(KEY_PEM, limits).await;
+        for (entry, installation, scope) in cases {
+            let mut app = GithubAppCredential::from_test_map(KEY_PEM, entry).await;
+            assert_eq!(app.app_id.get(), 1_000_001);
             let path = app
                 .endpoint
                 .strip_prefix(super::GITHUB_API_BASE)
@@ -607,6 +637,9 @@ mod tests {
             app.endpoint = format!("{}{path}", server.url());
             app.resolve().await.expect("resolution");
             let request = server.request_text();
+            assert!(request.starts_with(&format!(
+                "POST /app/installations/{installation}/access_tokens HTTP/1.1\r\n"
+            )));
             let content_type = header(&request, "content-type").map(str::to_owned);
             let payload = match body(&request) {
                 "" => None,

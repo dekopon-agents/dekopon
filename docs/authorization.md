@@ -328,9 +328,10 @@ Picks require bindings and explicit permits. As [thread reader](#limit-reads-to-
 Check `--help` for logins requiring a name or [role](security-model.md#test-logins).
 Shared history exposes the speaker's list. Even a DRN can reveal its purpose.
 
-Install the GitHub app per organization. Give each installation a `githubApp` entry.
-They share a host, so make one the default and [select](https://github.com/dekopon-agents/dekopon-provider-gh#readme)
-others with `--secret`.
+Use [gh](https://github.com/dekopon-agents/dekopon-provider-gh#readme) with
+[two GitHub App installations](../examples/github-app/values.yaml).
+Choose [one](deploy.md#one-account) or [two](deploy.md#two-accounts) local accounts.
+[Webhooks](../examples/standalone-gateways/github.yaml) are separate.
 
 ## Message and mail agents
 
