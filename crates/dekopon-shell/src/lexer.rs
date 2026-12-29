@@ -129,6 +129,7 @@ pub enum TokenKind {
     KeyedItem(ListItem),
     Arithmetic(ArithExpr),
     Pipe,
+    PipeBoth,
     Semicolon,
     DoubleSemicolon,
     Newline,
@@ -162,6 +163,7 @@ impl fmt::Display for TokenKind {
             Self::Arithmetic(_) => "arithmetic command `(( ... ))`",
             Self::HereDoc(_) => "here-document",
             Self::Pipe => "|",
+            Self::PipeBoth => "|&",
             Self::Semicolon => ";",
             Self::DoubleSemicolon => ";;",
             Self::Newline => "newline",
@@ -256,6 +258,7 @@ pub(crate) enum LexError {
     DuplicationTarget,
     UnknownDescriptor,
     InputDuplication,
+    ReadWriteRedirect,
     BothDuplication,
     CaseFallthrough,
     UnterminatedDoubleQuoted,
@@ -301,6 +304,7 @@ impl std::fmt::Display for LexError {
             Self::ArithmeticClosingText => formatter.write_str("unexpected text between the closing parentheses of `(( ... ))`"),
             Self::DuplicationTarget => formatter.write_str("a duplication must name a stream: write `>&1` or `>&2`; to write a buffer use `> name`, `2> name`, or `&> name`"),
             Self::UnknownDescriptor => formatter.write_str("only descriptors 1 (the value stream) and 2 (the diagnostic stream) exist in this shell; there is nothing else to redirect"),
+            Self::ReadWriteRedirect => formatter.write_str("read-write redirection `<>` is not supported; use `< NAME` for input or `> NAME` for output"),
             Self::InputDuplication => formatter.write_str("input duplication (`<&`) is not supported: there is no input descriptor to duplicate; pipe a value or `cat` a named buffer instead"),
             Self::BothDuplication => formatter.write_str("`&>&` is not a redirection: `&>` already sends both streams to one buffer, so there is no second stream left to duplicate"),
             Self::CaseFallthrough => formatter.write_str("`;&` and `;;&` are not supported: a `case` clause here runs alone and never falls through to the next; end every clause with `;;`"),
@@ -2040,6 +2044,10 @@ impl<'a> Lexer<'a> {
                 self.chars.next();
                 TokenKind::OrOr
             }
+            ('|', Some('&')) => {
+                self.chars.next();
+                TokenKind::PipeBoth
+            }
             ('|', _) => TokenKind::Pipe,
             ('&', Some('&')) => {
                 self.chars.next();
@@ -2091,6 +2099,9 @@ impl<'a> Lexer<'a> {
                 source,
                 append: false,
             },
+            ('<', Some('>')) if matches!(grammar, Grammar::Command) => {
+                return Err(ParseError::lexical(self.line, LexError::ReadWriteRedirect));
+            }
             ('<', Some('<')) => match grammar {
                 Grammar::Command => {
                     self.chars.next();
@@ -2781,6 +2792,7 @@ mod tests {
             ("cmd >&12", LexError::UnknownDescriptor),
             ("cmd 0< buf", LexError::InputDuplication),
             ("cmd <& 1", LexError::InputDuplication),
+            ("cmd <> buf", LexError::ReadWriteRedirect),
             ("cmd &>& buf", LexError::BothDuplication),
             ("cmd >& buf", LexError::DuplicationTarget),
         ] {

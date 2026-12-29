@@ -13,9 +13,9 @@ pub(crate) use refusal::{ParseError, Refusal};
 use crate::{
     ast::{
         AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithUnaryOp, Assigned, Assignment, Background,
-        CaseClause, CaseStatement, Command, Conditional, ForLoop, FunctionDefinition, HereDocument,
-        IfStatement, ListItem, Pipeline, Place, Program, Redirect, RedirectTarget, SimpleCommand,
-        Statement, Stream, WhileLoop, Word, WordPart, Yields,
+        CaseClause, CaseStatement, Command, Conditional, ForLoop, FunctionDefinition, IfStatement,
+        InputRedirect, ListItem, Pipeline, Place, Program, Redirect, RedirectTarget, Redirects,
+        SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart, Yields,
     },
     lexer::{Lexer, Position, Subscript, Token, TokenKind},
 };
@@ -240,6 +240,7 @@ impl<'a> Parser<'a> {
             | TokenKind::KeyedItem(_)
             | TokenKind::Arithmetic(_)
             | TokenKind::Pipe
+            | TokenKind::PipeBoth
             | TokenKind::Semicolon
             | TokenKind::DoubleSemicolon
             | TokenKind::Newline
@@ -658,12 +659,29 @@ impl<'a> Parser<'a> {
 
     fn parse_pipeline(&mut self) -> Result<Pipeline, ParseError> {
         let negated = self.eat_pipeline_negation();
-        let mut commands = vec![self.parse_command()?];
-        while matches!(self.peek_kind(), Some(TokenKind::Pipe)) {
+        let mut commands = Vec::new();
+        loop {
+            let mut command = self.parse_command()?;
+            if matches!(self.peek_kind(), Some(TokenKind::PipeBoth)) {
+                let redirects = match &mut command {
+                    Command::Simple(simple) => &mut simple.redirects,
+                    Command::Compound { redirects, .. } => redirects,
+                };
+                redirects.output.push(Redirect {
+                    source: Stream::Stderr,
+                    target: RedirectTarget::Stream(Stream::Stdout),
+                });
+            }
+            commands.push(command);
+            if !matches!(
+                self.peek_kind(),
+                Some(TokenKind::Pipe | TokenKind::PipeBoth)
+            ) {
+                break;
+            }
             self.position += 1;
             self.lex_position = Position::Command;
             self.skip_newlines();
-            commands.push(self.parse_command()?);
         }
         Ok(Pipeline { commands, negated })
     }
@@ -701,8 +719,9 @@ impl<'a> Parser<'a> {
         let Some(statement) = compound else {
             return Ok(Command::Simple(self.parse_simple_command()?));
         };
-        let redirects = self.parse_redirects()?;
-        check_duplication_order(&redirects, self.line())?;
+        let mut redirects = Redirects::default();
+        self.parse_redirects(&mut redirects)?;
+        check_duplication_order(&redirects.output, self.line())?;
         Ok(Command::Compound {
             statement: Box::new(statement),
             redirects,
@@ -811,29 +830,57 @@ impl<'a> Parser<'a> {
         Ok(Conditional::Test(words))
     }
 
-    fn parse_redirects(&mut self) -> Result<Vec<Redirect>, ParseError> {
-        let mut redirects = Vec::new();
+    fn redirect_word(&mut self, missing: Refusal) -> Result<Word, ParseError> {
+        let line = self.line();
+        let after = self.lex_position.after_redirect();
+        self.position += 1;
+        self.lex_position = Position::Argument;
+        let Some(TokenKind::Word(word)) = self.peek_kind() else {
+            return Err(ParseError::refused(line, missing));
+        };
+        let word = word.clone();
+        self.refuse_braces(&word)?;
+        self.position += 1;
+        self.lex_position = after;
+        Ok(word)
+    }
+
+    fn parse_redirects(&mut self, redirects: &mut Redirects) -> Result<(), ParseError> {
         let after = self.lex_position.after_redirect();
         loop {
             match self.peek_kind() {
-                Some(TokenKind::Redirect { source, append }) => {
-                    let (source, append) = (*source, *append);
+                Some(TokenKind::Less) => {
+                    if redirects.input.is_some() {
+                        return Err(ParseError::refused(self.line(), Refusal::MultipleInputs));
+                    }
+                    redirects.input = Some(InputRedirect::File(
+                        self.redirect_word(Refusal::ExpectedInputFile)?,
+                    ));
+                }
+                Some(TokenKind::HereDoc(body)) => {
+                    let body = body.clone();
                     let line = self.line();
                     self.position += 1;
-                    self.lex_position = Position::Argument;
-                    let Some(TokenKind::Word(word)) = self.peek_kind() else {
-                        return Err(ParseError::refused(line, Refusal::ExpectedRedirectBuffer));
-                    };
-                    let word = word.clone();
-                    self.refuse_braces(&word)?;
-                    self.position += 1;
                     self.lex_position = after;
-                    redirects.push(Redirect {
+                    match &redirects.input {
+                        None => redirects.input = Some(InputRedirect::HereDoc(body)),
+                        Some(InputRedirect::File(_)) => {
+                            return Err(ParseError::refused(line, Refusal::MultipleInputs));
+                        }
+                        Some(InputRedirect::HereDoc(_)) => {
+                            self.duplicate_here_doc.get_or_insert(ParseError::refused(
+                                line,
+                                Refusal::MultipleHereDocuments,
+                            ));
+                        }
+                    }
+                }
+                Some(TokenKind::Redirect { source, append }) => {
+                    let (source, append) = (*source, *append);
+                    let target = self.redirect_word(Refusal::ExpectedRedirectBuffer)?;
+                    redirects.output.push(Redirect {
                         source,
-                        target: RedirectTarget::Buffer {
-                            append,
-                            target: word,
-                        },
+                        target: RedirectTarget::Buffer { append, target },
                     });
                 }
                 Some(TokenKind::Duplicate { source, target }) => {
@@ -847,7 +894,7 @@ impl<'a> Parser<'a> {
                             Refusal::SelfDuplication { source, target },
                         ));
                     }
-                    redirects.push(Redirect {
+                    redirects.output.push(Redirect {
                         source,
                         target: RedirectTarget::Stream(target),
                     });
@@ -855,7 +902,7 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
-        Ok(redirects)
+        Ok(())
     }
 
     fn eat_pipeline_negation(&mut self) -> bool {
@@ -900,8 +947,7 @@ impl<'a> Parser<'a> {
         let mut assignments = Vec::new();
         let mut words: Vec<Word> = Vec::new();
         let mut declared = Vec::new();
-        let mut redirects: Vec<Redirect> = Vec::new();
-        let mut here_doc: Option<HereDocument> = None;
+        let mut redirects = Redirects::default();
         let mut array_line = None;
 
         loop {
@@ -947,8 +993,13 @@ impl<'a> Parser<'a> {
                         declared.push(assignment);
                     }
                 }
-                Some(TokenKind::Redirect { .. } | TokenKind::Duplicate { .. }) => {
-                    redirects.extend(self.parse_redirects()?);
+                Some(
+                    TokenKind::Redirect { .. }
+                    | TokenKind::Duplicate { .. }
+                    | TokenKind::Less
+                    | TokenKind::HereDoc(_),
+                ) => {
+                    self.parse_redirects(&mut redirects)?;
                 }
                 Some(TokenKind::LeftParen) => {
                     let line = self.line();
@@ -967,30 +1018,19 @@ impl<'a> Parser<'a> {
                     let line = self.line();
                     return Err(ParseError::refused(line, Refusal::UnexpectedRightParen));
                 }
-                Some(TokenKind::HereDoc(body)) => {
-                    let line = self.line();
-                    self.position += 1;
-                    self.lex_position = self.lex_position.after_redirect();
-                    if here_doc.is_none() {
-                        here_doc = Some(body);
-                    } else if self.duplicate_here_doc.is_none() {
-                        self.duplicate_here_doc =
-                            Some(ParseError::refused(line, Refusal::MultipleHereDocuments));
-                    }
-                }
                 Some(TokenKind::LessParen) => {
                     let line = self.line();
                     return Err(ParseError::refused(line, Refusal::ProcessSubstitution));
-                }
-                Some(TokenKind::Less) => {
-                    let line = self.line();
-                    return Err(ParseError::refused(line, Refusal::InputRedirect));
                 }
                 _ => break,
             }
         }
 
-        if words.is_empty() && assignments.is_empty() {
+        let file_substitution = self.substitution
+            && matches!(redirects.input, Some(InputRedirect::File(_)))
+            && redirects.output.is_empty()
+            && matches!(self.peek_kind(), Some(TokenKind::RightParen));
+        if words.is_empty() && assignments.is_empty() && !file_substitution {
             let line = self.line();
             let found = self.peek_kind().cloned();
             return Err(ParseError::refused(
@@ -1006,13 +1046,12 @@ impl<'a> Parser<'a> {
         {
             return Err(ParseError::refused(line, Refusal::ArrayBeforeCommand));
         }
-        check_duplication_order(&redirects, self.line())?;
+        check_duplication_order(&redirects.output, self.line())?;
         Ok(SimpleCommand {
             assignments,
             words,
             declared,
             redirects,
-            here_doc,
         })
     }
 }
@@ -1621,15 +1660,15 @@ mod tests {
             ),
             (
                 "echo $(cat <<A <input; f() { true; })\na\nA\n",
-                Refusal::InputRedirect,
+                Refusal::MultipleInputs,
             ),
             (
                 "echo $(cat <<A <input; echo case x in y)\na\nA\n",
-                Refusal::InputRedirect,
+                Refusal::MultipleInputs,
             ),
             (
                 "echo $(cat <<A <input; [[ ( x ) && case == in ]])`x`\nbody\nA\n",
-                Refusal::InputRedirect,
+                Refusal::MultipleInputs,
             ),
             ("cat <<A <<B <input", Refusal::MultipleHereDocuments),
             ("cat <<A; esac", Refusal::UnmatchedEsac),
@@ -1713,7 +1752,7 @@ mod tests {
                             first: crate::ast::Pipeline {
                                 negated: false,
                                 commands: vec![Command::Compound {
-                                    redirects: vec![],
+                                    redirects: Default::default(),
                                     statement: Box::new(Statement::Case(
                                         crate::ast::CaseStatement {
                                             subject: Word {
@@ -1876,7 +1915,7 @@ mod tests {
     }
 
     fn redirects_of(source: &str) -> Vec<Redirect> {
-        simple_command_of(source).redirects
+        simple_command_of(source).redirects.output
     }
 
     #[test]
@@ -2121,10 +2160,9 @@ mod tests {
             ParseError::lexical(1, LexError::HereString)
         );
         assert_refusal("diff <(a) b", Refusal::ProcessSubstitution);
-        assert_refusal("cat < file", Refusal::InputRedirect);
-        let advice = Refusal::InputRedirect.to_string();
-        assert!(advice.contains("`CMD PATH`"), "{advice}");
-        assert!(advice.contains("`fs cat PATH |`"), "{advice}");
+        assert_refusal("cat <", Refusal::ExpectedInputFile);
+        assert_refusal("cat < a < b", Refusal::MultipleInputs);
+        assert_refusal("cat < a <<B\nb\nB", Refusal::MultipleInputs);
         assert_refusal("select x in a; do echo $x; done", Refusal::Select);
         assert_refusal("function f { echo hi; }", Refusal::FunctionKeyword);
         assert_refusal("esac", Refusal::UnmatchedEsac);
@@ -2206,11 +2244,10 @@ mod tests {
     fn a_here_document_becomes_the_command_input() {
         let command = simple_command_of("jq . <<EOF\n{\"a\": 1}\nEOF\n");
         assert_eq!(command.words.len(), 2);
-        let body = command
-            .here_doc
-            .as_ref()
-            .and_then(crate::ast::HereDocument::body)
-            .expect("a here-document");
+        let Some(crate::ast::InputRedirect::HereDoc(document)) = command.redirects.input else {
+            panic!("expected a here-document");
+        };
+        let body = document.body().expect("a here-document body");
         assert_eq!(body.as_literal(), Some("{\"a\": 1}\n"));
     }
 

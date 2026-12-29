@@ -2023,7 +2023,11 @@ fn subshells_here_strings_and_process_substitution_are_rejected() {
         ("(echo hi)", "subshells"),
         ("cat <<<\"$x\"", "here-string"),
         ("diff <(echo a) b", "process substitution"),
-        ("cat < file", "input redirection"),
+        ("cat < a < b", "only one input"),
+        ("cat <<E < b", "only one input"),
+        ("cat < a <<E\nbody\nE", "only one input"),
+        ("{ cat; } < a < b", "only one input"),
+        ("cat <> f", "read-write redirection"),
         ("case $x in a) echo a;& b) echo b;; esac", "falls through"),
     ] {
         let outcome = run(script);
@@ -3002,6 +3006,63 @@ fn a_fatal_diagnostic_is_never_swallowed_by_a_redirection() {
         },
     );
     assert!(outcome.output.contains("nested deeper"), "{outcome:?}");
+}
+
+#[test]
+fn file_input_is_resolved_before_output_and_overrides_a_pipe() {
+    for (script, expected) in [
+        ("sort < f > f; cat f", "a\nb"),
+        ("{ sort; } > f < f; cat f", "a\nb"),
+        ("echo ignored | cat < f", "b\na"),
+        ("echo ignored | cat < /dev/null", ""),
+        (
+            "name='two words'; echo yes > \"$name\"; cat < \"$name\"",
+            "yes",
+        ),
+        ("cat() { echo shadow; }; echo \"$(< f)\"", "b\na"),
+    ] {
+        assert_eq!(
+            output(&format!("printf 'b\\na\\n' > f; {script}")),
+            expected,
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn a_provider_only_receives_stdin_after_the_redirect_succeeds() {
+    let fixture = Fixture::default();
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    let outcome = shell.run("probe upper --text unused < nope", &fixture);
+    assert_eq!(outcome.exit_code, ExitCode::FAILURE);
+    assert!(
+        outcome.output.starts_with("`< nope` did not run"),
+        "{outcome:?}"
+    );
+    assert!(
+        outcome.output.contains("this agent has no `fs.read`"),
+        "{outcome:?}"
+    );
+    assert!(fixture.calls.lock().is_empty());
+
+    let outcome = shell.run("printf 'one\\ntwo' > f; probe upper - < f", &fixture);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(
+        *fixture.calls.lock(),
+        [("cli-probe.upper".to_owned(), json!({"text": "one\ntwo"}))]
+    );
+}
+
+#[test]
+fn a_file_redirect_requires_one_name_after_expansion() {
+    for name in ["", "one two"] {
+        let outcome = run(&format!("name='{name}'; cat < $name"));
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+        assert!(
+            outcome.output.contains("exactly one file or buffer name"),
+            "{outcome:?}"
+        );
+    }
 }
 
 #[test]
