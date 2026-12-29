@@ -504,7 +504,7 @@ pub(crate) struct ProgressPolicy {
     coordination: Arc<Coordination>,
     counters: Arc<ProgressCounters>,
     terminal: Option<oneshot::Sender<TerminalRequest>>,
-    worker: Option<tokio::task::JoinHandle<()>>,
+    worker: tokio::task::JoinHandle<()>,
     turn: Arc<TurnFile>,
 }
 
@@ -601,7 +601,7 @@ impl ProgressPolicy {
                 coordination,
                 counters: answers,
                 terminal: Some(terminal_tx),
-                worker: Some(worker),
+                worker,
                 turn,
             },
             adapter,
@@ -647,11 +647,10 @@ impl ProgressPolicy {
             Delivery::words(Words::Unsaid)
         };
         // The worker holds the session span; joining it lets that span end at the reply.
-        if let Some(worker) = self.worker.take()
-            && worker.await.is_err()
-        {
+        if let Err(error) = (&mut self.worker).await {
             tracing::debug!(
                 event = "gateway_progress_worker_failed",
+                class = dekopon_core::TaskOutcome::from_join_error(error).category(),
                 "gateway.progress.worker.failed"
             );
             // A worker that died without sending is why nothing was delivered.
@@ -872,6 +871,9 @@ fn post_failure(error: TransportError, target: &ReplyTarget, receipt: &Receipt) 
 
 impl Drop for ProgressPolicy {
     fn drop(&mut self) {
+        if self.turn.shutting_down() {
+            self.worker.abort();
+        }
         self.counters.end_checklist_item();
         self.coordination.finish();
     }

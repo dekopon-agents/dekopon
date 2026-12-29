@@ -47,6 +47,29 @@ pub(crate) mod quiet;
 mod reload;
 pub(crate) mod stop;
 
+pub(crate) struct Exit {
+    outcome: ServeOutcome,
+    store: Option<crate::store::FatalWatch>,
+    deadline: tokio::time::Instant,
+}
+
+impl Exit {
+    pub(crate) async fn finish(self) -> ServeOutcome {
+        if self.outcome.is_clean()
+            && let Some(store) = self.store
+        {
+            match timeout_at(self.deadline, store.released()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(cause)) => return ServeOutcome::StoreFailed(cause),
+                Err(_elapsed) => {
+                    return ServeOutcome::StoreFailed(crate::StoreError::ShutdownTimeout);
+                }
+            }
+        }
+        self.outcome
+    }
+}
+
 pub(crate) struct Gateway {
     runner: Arc<SessionRunner>,
     active: Arc<ArcSwap<ServingGeneration>>,
@@ -749,16 +772,29 @@ impl Gateway {
         ))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn serve(
+        self,
+        receiver: dekopon_concurrency::Receiver<TransportEvent>,
+        shutdown: impl Future<Output = ()> + Send,
+        grace: Duration,
+    ) -> ServeOutcome {
+        self.serve_until_stopped(receiver, shutdown, grace)
+            .await
+            .finish()
+            .await
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one bounded serving select owns all event sources and shutdown"
     )]
-    pub(crate) async fn serve<F>(
+    pub(crate) async fn serve_until_stopped<F>(
         mut self,
         mut receiver: dekopon_concurrency::Receiver<TransportEvent>,
         shutdown: F,
         grace: Duration,
-    ) -> ServeOutcome
+    ) -> Exit
     where
         F: Future<Output = ()> + Send,
     {
@@ -1104,12 +1140,10 @@ impl Gateway {
         if let Some(summaries) = &self.runner.summaries {
             summaries.stop();
         }
-        if timeout_at(
-            deadline + THREAD_EXIT_TIMEOUT,
-            self.runner.thread_owner.shutdown(),
-        )
-        .await
-        .is_err()
+        let deadline = deadline + THREAD_EXIT_TIMEOUT;
+        if timeout_at(deadline, self.runner.thread_owner.shutdown())
+            .await
+            .is_err()
         {
             dekopon_core::warn_event!(event: "gateway_threads_abandoned", class: "shutdown-timeout");
         }
@@ -1118,9 +1152,21 @@ impl Gateway {
             .values()
             .filter_map(|driver| driver.catchup_marks())
         {
-            marks.checkpoint_marks().await;
+            if timeout_at(deadline, marks.checkpoint_marks())
+                .await
+                .is_err()
+            {
+                if outcome.is_clean() {
+                    outcome = ServeOutcome::StoreFailed(crate::StoreError::ShutdownTimeout);
+                }
+                break;
+            }
         }
-        outcome
+        Exit {
+            outcome,
+            store: store_fatal,
+            deadline,
+        }
     }
 
     fn holds_catchup_live(&self) -> bool {

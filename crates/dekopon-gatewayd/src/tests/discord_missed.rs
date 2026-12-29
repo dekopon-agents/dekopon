@@ -217,9 +217,12 @@ async fn discord_http(State(discord): State<Arc<Discord>>, request: Request) -> 
     )
 }
 
+type RunTask = tokio::task::JoinHandle<Result<(), crate::GatewaydError>>;
+
 struct Running {
+    store: std::sync::Weak<crate::store::DurableStore>,
     stop: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<Result<(), crate::GatewaydError>>,
+    task: RunTask,
 }
 
 impl Running {
@@ -377,7 +380,8 @@ impl World {
     async fn start(&mut self) -> Running {
         let path = write_config(self.directory.path(), &self.config);
         let (stop, stopped) = oneshot::channel();
-        let mut task = tokio::spawn(async move {
+        let store = Arc::default();
+        let mut task = tokio::spawn(GATEWAY_STORE.scope(Arc::clone(&store), async move {
             crate::run(
                 &path,
                 futures_util::stream::once(async { stopped.await.unwrap() }),
@@ -385,13 +389,17 @@ impl World {
                 32,
             )
             .await
-        });
+        }));
         let opened = tokio::select! {
             result = &mut task => panic!("gateway stopped before Identify: {result:?}\n{}", self.logs.events_text()),
             opened = self.handshake() => opened,
         };
         assert_eq!(opened["op"], 2);
-        Running { stop, task }
+        Running {
+            stop,
+            task,
+            store: store.get().cloned().unwrap_or_default(),
+        }
     }
 
     fn post(&mut self, channel: &str, text: &str, tagged: bool) -> Value {
@@ -462,6 +470,116 @@ async fn elapse_role_pause(elapsed: Duration) {
     tokio::time::pause();
     tokio::time::advance(elapsed).await;
     tokio::time::resume();
+}
+
+impl World {
+    async fn stop_with_last_user(&mut self) -> (RunTask, Arc<crate::store::DurableStore>) {
+        let first = self.start().await;
+        self.seed(DIRECT).await;
+        let store = first.store.upgrade().unwrap();
+        first.stop.send(()).unwrap();
+        self.until("only the last user remains", || {
+            Arc::strong_count(&store) == 1
+        })
+        .await;
+        assert!(!first.task.is_finished());
+        (first.task, store)
+    }
+}
+
+#[tokio::test]
+async fn discord_shutdown_waits_for_the_last_store_user_before_the_next_identify() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let (first, store) = world.stop_with_last_user().await;
+    store.write_meta("last", || Some(42)).unwrap();
+    let released = Arc::downgrade(&store);
+    drop(store);
+    first.await.unwrap().unwrap();
+    assert!(released.upgrade().is_none());
+    world.post(DIRECT, "while stopped", false);
+    let next = world.start().await;
+    assert_eq!(
+        next.store
+            .upgrade()
+            .unwrap()
+            .read_meta::<u32>("last")
+            .unwrap(),
+        Some(42)
+    );
+    world.answers(2).await;
+    assert!(world.prompts()[1].contains("while stopped"));
+    next.stop().await;
+}
+
+#[tokio::test]
+async fn discord_shutdown_reports_a_store_user_still_alive_after_the_checkpoint() {
+    let mut world = World::new(vec![vec![], vec![]]).await;
+    let (first, store) = world.stop_with_last_user().await;
+    let result = tokio::time::timeout(Duration::from_secs(3), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(crate::GatewaydError::Store(
+            crate::StoreError::ShutdownTimeout
+        ))
+    ));
+    assert!(matches!(
+        crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+            path: world.directory.path().join("state/state.sqlite"),
+            sync: crate::SyncMode::Normal,
+        }),
+        Err(crate::StoreError::Owned { .. })
+    ));
+    drop(store);
+    world.start().await.stop().await;
+}
+
+#[tokio::test]
+async fn discord_shutdown_reports_the_last_writers_failure() {
+    let mut world = World::new(vec![vec![]]).await;
+    let (first, store) = world.stop_with_last_user().await;
+    store
+        .hold_for_test()
+        .execute_batch("PRAGMA query_only = ON")
+        .unwrap();
+    store.write_meta("last", || Some(42)).unwrap_err();
+    assert!(matches!(
+        first.await.unwrap(),
+        Err(crate::GatewaydError::Store(crate::StoreError::Sqlite {
+            code: Some(rusqlite::ffi::SQLITE_READONLY),
+            ..
+        }))
+    ));
+}
+
+#[tokio::test]
+async fn discord_shutdown_is_bounded_when_a_writer_blocks_the_final_checkpoint() {
+    let mut world = World::new(vec![vec![]]).await;
+    let first = world.start().await;
+    world.seed(DIRECT).await;
+    let store = first.store.upgrade().unwrap();
+    let (locked, ready) = oneshot::channel();
+    let (release, held) = oneshot::channel::<()>();
+    let writer = dekopon_concurrency::offload(move || {
+        store.write_meta("last", || {
+            locked.send(()).unwrap();
+            held.blocking_recv().unwrap();
+            Some(42)
+        })
+    });
+    ready.await.unwrap();
+    first.stop.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), first.task).await;
+    release.send(()).unwrap();
+    writer.await.unwrap().unwrap();
+    assert!(matches!(
+        result.unwrap().unwrap(),
+        Err(crate::GatewaydError::Store(
+            crate::StoreError::ShutdownTimeout
+        ))
+    ));
 }
 
 #[tokio::test]
