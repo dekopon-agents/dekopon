@@ -45,7 +45,12 @@ fn proposal(service: &str, region: &str) -> SecretUseProposal {
     }
 }
 
+fn session_token(value: &str) -> String {
+    value.repeat(64)
+}
+
 fn credentials(session: &str) -> String {
+    let session = session_token(session);
     format!(
         r#"<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
     <AssumeRoleWithWebIdentityResult><Credentials>
@@ -129,7 +134,7 @@ impl Service {
         assert!(headers["user-agent"].starts_with("probe dekopon/"));
         assert_eq!(headers["x-amzn-trace-id"], "trace");
         assert_eq!(headers["x-amz-target"], "example.List");
-        assert!(headers["x-amz-security-token"] == session);
+        assert!(headers["x-amz-security-token"] == session_token(session));
         let (key, names) = if service == "s3" {
             assert_eq!(headers["x-amz-content-sha256"], hex(&Sha256::digest(body)));
             (
@@ -202,7 +207,7 @@ async fn the_broker_signs_the_final_s3_request_and_renews_expired_credentials() 
             response("200 OK", "{}"),
             response("200 OK", "{}"),
             redirect.into_bytes(),
-            response("200 OK", TOKEN_B),
+            response("200 OK", &session_token(TOKEN_B)),
         ],
     );
     let expiry =

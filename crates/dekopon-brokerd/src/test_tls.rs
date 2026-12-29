@@ -234,5 +234,6 @@ fn closing_mid_request_reports_only_the_stage_and_cause() -> std::io::Result<()>
 }
 
 pub(crate) fn response(status: &str, body: &str) -> Vec<u8> {
-    format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+    let metadata = "x".repeat(1536);
+    format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Metadata: {metadata}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
 }

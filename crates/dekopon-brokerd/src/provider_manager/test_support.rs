@@ -129,6 +129,7 @@ impl TestRegistry {
             "schemaVersion": 2,
             "mediaType": OCI_MANIFEST_MEDIA_TYPE,
             "artifactType": PROVIDER_ARTIFACT_TYPE,
+            "annotations": {"org.opencontainers.image.description": "description ".repeat(256)},
             "config": {
                 "mediaType": OCI_EMPTY_CONFIG_MEDIA_TYPE,
                 "digest": OCI_EMPTY_CONFIG_DIGEST,
@@ -196,6 +197,10 @@ impl TestRegistry {
     }
 }
 
+fn registry_token() -> String {
+    "t".repeat(2048)
+}
+
 async fn registry_response(
     AxumPath(path): AxumPath<String>,
     State(state): State<RegistryState>,
@@ -205,7 +210,7 @@ async fn registry_response(
     if state.token_status.lock().is_some()
         && headers
             .get(AUTHORIZATION)
-            .is_none_or(|value| value != "Bearer fixture")
+            .is_none_or(|value| value != format!("Bearer {}", registry_token()).as_str())
     {
         let host = headers
             .get(reqwest::header::HOST)
@@ -288,7 +293,9 @@ async fn registry_token_response(State(state): State<RegistryState>) -> Response
         .unwrap_or(StatusCode::UNAUTHORIZED);
     Response::builder()
         .status(status)
-        .body(Body::from(r#"{"token":"fixture"}"#))
+        .body(Body::from(
+            serde_json::json!({"token": registry_token()}).to_string(),
+        ))
         .unwrap()
 }
 

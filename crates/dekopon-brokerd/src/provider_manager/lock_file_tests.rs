@@ -23,7 +23,7 @@ fn a_provider_lock_write_leaves_sibling_locks_named_like_legacy_temporaries() {
 
 #[test]
 fn lock_encoding_is_sorted_stable_and_timestamp_free() {
-    let lock = ProviderLock {
+    let mut lock = ProviderLock {
         api_version: ProviderLockApiVersion::V1Alpha1,
         providers: vec![
             LockedProvider {
@@ -46,6 +46,13 @@ fn lock_encoding_is_sorted_stable_and_timestamp_free() {
             },
         ],
     };
+    for index in 1..=18 {
+        lock.providers.push(LockedProvider {
+            source: format!("ghcr.io/org/plugin-{index}:1.0.0"),
+            provider_id: format!("plugin-{index}").parse().unwrap(),
+            ..lock.providers[0].clone()
+        });
+    }
     let first = encode_lock(&lock).expect("lock encodes");
     let second = encode_lock(&lock).expect("lock encodes identically");
     assert_eq!(first, second);

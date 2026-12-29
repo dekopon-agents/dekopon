@@ -198,6 +198,15 @@ async fn a_named_role_signs_only_the_requested_site_and_never_follows_a_redirect
 async fn check_and_boot_name_every_login_that_cannot_cover_its_hosts() {
     let keys = LoopbackServer::until_stopped(&response("200 OK", &published().1.to_string()));
     let mut deployment = deployment(&TestTls::new(), &keys);
+    let mut exact = deployment.secrets[0].clone();
+    exact["drn"] = json!("drn:secret:shop/single/*");
+    exact["bindings"][0]["id"] = json!("single");
+    exact["source"]["aud"] = json!("https://a.site.example");
+    let sites = json!(["a.site.example", "b.site.example"]);
+    exact["destinations"] = sites.clone();
+    exact["bindings"][0]["allowedHosts"] = sites;
+    deployment.secrets.push(exact);
+
     let hosts = json!([
         "*.example",
         "site.example",
@@ -245,7 +254,10 @@ async fn check_and_boot_name_every_login_that_cannot_cover_its_hosts() {
         else {
             panic!("expected secret map conflicts: {report:?}");
         };
-        assert_eq!(problems.len(), 12, "{problems:?}");
+        assert_eq!(problems.len(), 13, "{problems:?}");
+        assert!(problems.iter().any(|problem| problem ==
+            r#"drn:secret:shop/single/* binding #1: narrow allowedHosts to the signedJwt aud, which excludes "b.site.example""#
+        ), "{problems:?}");
         for host in [
             "*.example",
             "site.example",

@@ -248,9 +248,13 @@ fn store_lifetime_capacity_bounds_orphan_growth() {
     }
     let orphan = store.sha256.join("stale.wasm");
     let file = fs::File::create(&orphan).expect("create sparse orphan");
-    file.set_len(HARD_MAX_PROVIDER_STORE_BYTES)
-        .expect("size sparse orphan");
     fs::set_permissions(&orphan, fs::Permissions::from_mode(0o600)).expect("secure orphan");
+    file.set_len(100 * 1024 * 1024).expect("size sparse orphan");
+    assert!(store.ensure_capacity(1).unwrap().is_some());
+
+    file.set_len(HARD_MAX_PROVIDER_STORE_BYTES)
+        .expect("fill store");
+    let store = ProviderStore::open(&store.root, socket::current_uid(), false).unwrap();
     assert!(matches!(
         store.ensure_capacity(1),
         Err(ProviderManagerError::StoreFull { .. })

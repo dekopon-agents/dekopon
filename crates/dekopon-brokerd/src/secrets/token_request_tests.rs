@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, os::unix::fs::symlink, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    os::unix::fs::{PermissionsExt as _, symlink},
+    path::Path,
+    time::Duration,
+};
 
 use dekopon_broker::SecretResolver as _;
 use dekopon_core::SecretDrn;
@@ -26,6 +31,7 @@ fn issued(token: &str, lifetime: i64) -> Value {
 }
 
 fn projection(root: &Path, generation: &str, token: &str, ca: &[u8]) {
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = root.join(generation);
     std::fs::create_dir(&path).expect("generation");
     std::fs::write(path.join("token"), token).expect("bootstrap fixture");
@@ -92,10 +98,36 @@ async fn resolver(root: &Path, endpoint: &str) -> MapResolver {
 }
 
 #[tokio::test]
+async fn a_world_writable_projection_root_requires_a_read_only_mount() {
+    let directory = tempfile::tempdir().expect("projection root");
+    let root = directory.path();
+    projection(root, "..one", BOOTSTRAP, b"");
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o1777)).unwrap();
+
+    let bytes = super::read_kubernetes_projection(root, "token", |path| {
+        assert_eq!(path, root);
+        Ok(true)
+    })
+    .await
+    .expect("read-only projection");
+    assert_eq!(bytes, BOOTSTRAP.as_bytes());
+    assert!(matches!(
+        super::read_kubernetes_projection(root, "token", |_| Ok(false)).await,
+        Err(SourceError::Insecure)
+    ));
+}
+
+#[tokio::test]
 async fn each_resolution_mints_the_fixed_subject_and_audience_with_the_current_bootstrap() {
     let root = tempfile::tempdir().expect("projection root");
     let tls = TestTls::new();
-    projection(root.path(), "..one", BOOTSTRAP, tls.ca_pem.as_bytes());
+    let first_bootstrap = "b".repeat(2048);
+    projection(
+        root.path(),
+        "..one",
+        &first_bootstrap,
+        tls.ca_pem.as_bytes(),
+    );
     let api = TokenApi::serving(
         &tls,
         vec![
@@ -137,7 +169,7 @@ async fn each_resolution_mints_the_fixed_subject_and_audience_with_the_current_b
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
     .await;
     for bootstrap in [
-        BOOTSTRAP,
+        first_bootstrap.as_str(),
         "bootstrap-private-fixture-two",
         "bootstrap-private-fixture-two",
     ] {
@@ -169,7 +201,7 @@ async fn each_resolution_mints_the_fixed_subject_and_audience_with_the_current_b
     assert_eq!(records.len(), 1, "{records:?}");
     let events = capture.events_text();
     for secret in [
-        BOOTSTRAP,
+        first_bootstrap.as_str(),
         MINTED,
         "bootstrap-private-fixture-two",
         "minted-private-fixture-two",

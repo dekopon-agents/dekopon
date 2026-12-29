@@ -5677,7 +5677,7 @@ impl WorkflowFixture {
                 "timeoutMs": 30_000,
                 "http": {
                     "allowedHosts": ["example.test"], "allowedMethods": ["GET"],
-                    "maxRequests": 1, "maxRequestBytes": 1024, "maxResponseBytes": 1024
+                    "maxRequests": 2, "maxRequestBytes": 1024, "maxResponseBytes": 1024
                 }
             },
             "capabilities": {"http-probe.fetch": {}}
@@ -6010,15 +6010,15 @@ async fn a_step_declaring_more_requests_than_its_capability_allows_is_refused_as
     let fixture = WorkflowFixture::new();
     fixture.write(
         MAPPED_SUBJECT,
-        "    - {step: one, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch, requests: 1}\n    - {step: two, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch, requests: 2}\n",
+        "    - {step: two, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch, requests: 2}\n    - {step: three, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch, requests: 3}\n",
     );
     let refusals = fixture.refusals().await;
     assert_eq!(refusals.len(), 1, "{refusals:?}");
-    assert_eq!(refusals[0].step, "two");
+    assert_eq!(refusals[0].step, "three");
     assert!(
         matches!(
             &refusals[0].refused,
-            Refused::Budget { declared, maximum: 1 } if declared.get() == 2
+            Refused::Budget { declared, maximum: 2 } if declared.get() == 3
         ),
         "{refusals:?}"
     );
