@@ -393,6 +393,155 @@ async fn shared_lists_expose_a_running_helper_but_only_its_owner_can_direct_it()
         .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_comment_writer_can_message_the_running_helper_and_share_a_picture() {
+    use crate::asset::FIRST_ROOM_ASSET_ID;
+    use crate::tests::{asset_ls::Downloads, subscriptions, wakes};
+    use dekopon_model::model::ContentPart;
+
+    let directory = temporary();
+    let policy = format!(
+        r#"{} @id("deliver") permit(principal, action == Dekopon::Action::"gateway-actions.deliver-wake", resource);"#,
+        both_speakers()
+    );
+    let mounted = Mounted::configured(directory.path(), &policy, |config| {
+        config["principals"]["alice"]["subjects"] = json!([SUBJECT, "drn:github:user-id::42"]);
+        config["principals"]["bob"]["subjects"] = json!(["drn:github:user-id::43"]);
+        config["capabilities"]["gateway-actions"]["capabilities"]["gateway-actions.deliver-wake"] =
+            json!({});
+    })
+    .await;
+    let writer = Arc::new(Steps::default());
+    let reviewer = InterruptibleModel::new([
+        script_call("true"),
+        fetch_asset_call(FIRST_ROOM_ASSET_ID),
+        answer("Checked."),
+    ]);
+    let models = Arc::new(Models {
+        writer: Arc::new(Arc::clone(&writer)),
+        reviewer: Arc::new(Arc::clone(&reviewer)),
+    });
+    let mut runner = journaled_runner(
+        mounted.broker.clone(),
+        models,
+        &directory.path().join("journal"),
+    );
+    let store = wakes::wake_store(directory.path());
+    let session = Arc::get_mut(&mut runner).unwrap();
+    session.wakes = Some(Arc::clone(&store));
+    session
+        .asset_fetchers
+        .insert("dev".into(), Arc::new(Downloads::default()));
+    let mut routes = routes().await;
+    Arc::get_mut(&mut routes)
+        .unwrap()
+        .models
+        .insert("local-qwen".into(), Arc::new(image_model()));
+    let mut bound = route(&routes, "writer");
+    bound.memory = MemoryPolicy::Persistent(window());
+    bound.memory_knobs = Some(knobs(window()));
+    bound.limits.max_steps = 10;
+    bound.limits.max_capability_calls = 10;
+    let room = AskingRoom::serve(
+        mounted,
+        runner,
+        routes,
+        Arc::default(),
+        post(&bound, "u9xyz", 1),
+    );
+    let anchor = crate::wake::Anchor::from_inbound(&room.inbound, &bound).unwrap();
+    let target = subscriptions::subscription_target("acme/widget", 17);
+    let mut watch = subscriptions::request(target.clone(), "Review".into());
+    watch.links = vec![dekopon_core::github::GithubLink::Issue(target)];
+    watch.comments = true;
+    store
+        .subscribe(anchor, watch, SystemTime::now(), subscriptions::FOLLOWED)
+        .unwrap();
+    let comment = |id, login| {
+        let now = SystemTime::now();
+        store.hear(&subscriptions::comment(id, login), now).unwrap();
+        store.take_due(now).unwrap().fired.pop().unwrap()
+    };
+    writer
+        .then(|_| script_call("dekopon agent spawn --model local-qwen review &"))
+        .then({
+            let reviewer = Arc::clone(&reviewer);
+            move |_| {
+                wait_for("the running helper", || reviewer.requests() == 1);
+                script_call("dekopon agent list")
+            }
+        })
+        .then(|prompt| {
+            script_call(&format!(
+                "dekopon agent message {} --asset chat-asset:{FIRST_ROOM_ASSET_ID} 'Check the picture'",
+                running(prompt)
+            ))
+        })
+        .then(|_| answer("Sent."));
+    let first = comment(42, "alice");
+    let mut inbound = first.fired.into_inbound();
+    inbound.assets.push(pending("one.png", "image/png", 8));
+    room.turn(&bound, inbound).await;
+    first
+        .ticket
+        .settle(crate::wake::DeliveryDisposition::Handled)
+        .unwrap();
+    let id = running(&writer.prompt(2)).to_owned();
+    let second = comment(43, "bob");
+    for (inbound, steer) in [
+        (second.fired.into_inbound(), ""),
+        (post(&bound, "u9xyz", 3), " --steer"),
+    ] {
+        let command = format!("dekopon agent message {id} rejected{steer}");
+        writer
+            .then(move |_| script_call(&command))
+            .then(|_| answer("Done."));
+        let start = writer.asked();
+        room.turn(&bound, inbound).await;
+        let reply = writer.last(start + 1);
+        assert!(
+            reply.contains(&format!("{id} is running for somebody else in this chat")),
+            "{reply}"
+        );
+    }
+    second
+        .ticket
+        .settle(crate::wake::DeliveryDisposition::Handled)
+        .unwrap();
+    reviewer.release();
+    room.runner.thread_owner.drain().await;
+    let send = format!("{MESSAGE_PATH}/{id}");
+    let sent = writer.last(3);
+    assert!(sent.contains("accepted the message"), "{sent}");
+    room.serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", LOGS_PATH),
+            ("POST", &send),
+            ("POST", &send),
+            ("POST", &send),
+        ])
+        .await;
+    let prompt = reviewer.prompt(1);
+    assert!(
+        prompt
+            .iter()
+            .any(|(_, text)| text.contains("Check the picture")),
+        "{prompt:?}"
+    );
+    assert!(!prompt.iter().any(|(_, text)| text.contains("rejected")));
+    let pictures = reviewer.prompts.lock()[2]
+        .iter()
+        .filter_map(ModelMessage::parts)
+        .flatten()
+        .filter_map(|part| match part {
+            ContentPart::Image { data, .. } => Some(data.read().unwrap()),
+            ContentPart::Text(_) | ContentPart::File { .. } | ContentPart::Audio { .. } => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(pictures, [b"\x89PNG\r\n\x1a\n".to_vec()]);
+}
+
 async fn check_mixed_grants_after_restart(
     root: &Path,
     reviewer: &Arc<Steps>,

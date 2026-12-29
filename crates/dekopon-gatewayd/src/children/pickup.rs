@@ -462,7 +462,7 @@ impl Opening {
 
 pub(crate) enum Destination {
     AccessChanged,
-    Live(Arc<Spawn>),
+    Live(Arc<Spawn>, StateOwner),
     Ended(Arc<Spawn>),
     Changed(String),
 }
@@ -791,7 +791,7 @@ impl Histories {
         }
         let spawn = Arc::clone(&record.identity.spawn);
         Some(match record.phase {
-            Phase::Live { .. } => Destination::Live(spawn),
+            Phase::Live { .. } => Destination::Live(spawn, viewer.owner.into_owned().subject),
             Phase::Ended(_) => Destination::Ended(spawn),
             Phase::Lost { .. } => return None,
         })
@@ -813,7 +813,7 @@ impl Histories {
         if !record.accepts(leg) {
             return Err(Undelivered::AccessChanged);
         }
-        if record.identity.owner.subject != StateOwner::new(&message.who.person, None) {
+        if record.identity.owner.subject != message.owner {
             return Err(Undelivered::RunningForOther(spawn.id));
         }
         match &record.phase {
