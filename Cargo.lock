@@ -1631,6 +1631,7 @@ dependencies = [
  "dekopon-telemetry",
  "dekopon-test-support",
  "flate2",
+ "futures-util",
  "h2",
  "http",
  "http-body",

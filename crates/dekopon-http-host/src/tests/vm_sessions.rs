@@ -345,3 +345,26 @@ async fn a_bad_scope_or_expired_login_cannot_fall_through_to_a_bare_exec() {
         }
     }
 }
+
+#[test]
+fn an_egress_push_cannot_use_a_site_bearers_wildcard() {
+    let mut secret = secret_grant("*.site.example", SecretSinkKind::HttpBearer, None, "/");
+    secret.allowed_hosts.push("runner.example".into());
+    let credential = BoundCredential::site_bearer(
+        &secret,
+        std::sync::Arc::new(|_| panic!("matching must precede signing")),
+    )
+    .unwrap();
+    assert!(credential.matches("a.site.example", 443, "https"));
+    let pushed = credential
+        .with_egress_push(
+            EgressPushHeaders {
+                every: Redacted::new(generated("v1.every")),
+                exec: Redacted::new(generated("v1.exec")),
+            },
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(pushed.matches("runner.example", 443, "https"));
+    assert!(!pushed.matches("a.site.example", 443, "https"));
+}

@@ -3,7 +3,7 @@ use std::{
     fmt,
 };
 
-use dekopon_capability::EffectKind;
+use dekopon_capability::{EffectKind, is_destination_scope};
 use dekopon_core::{
     Actor, AgentId, CapabilityId, ProviderId, SecretDrn, SecretSinkKind, SecretUse, SecretUseForm,
 };
@@ -154,6 +154,14 @@ pub enum CredentialProblem {
         "capabilities.{provider}.capabilities.{capability}.egressProfile names {secret}, which no agent lists under credentials.{provider}.egress"
     )]
     UnlistedEgressProfile {
+        provider: ProviderId,
+        capability: CapabilityId,
+        secret: SecretDrn,
+    },
+    #[error(
+        "capabilities.{provider}.capabilities.{capability}.egressProfile requires exact allowedHosts on the httpBearer binding for {secret}"
+    )]
+    WildcardEgressBearer {
         provider: ProviderId,
         capability: CapabilityId,
         secret: SecretDrn,
@@ -605,16 +613,32 @@ impl SecretCatalog {
             }));
         }
         for (capability, set) in constraints.iter() {
-            if let Some(profile) = &set.egress_profile
-                && !constraints.lists().any(|(_, provider, list)| {
-                    provider == &set.provider && list.egress.contains(&profile.drn)
-                })
-            {
+            let Some(profile) = &set.egress_profile else {
+                continue;
+            };
+            if !constraints.lists().any(|(_, provider, list)| {
+                provider == &set.provider && list.egress.contains(&profile.drn)
+            }) {
                 problems.push(CredentialProblem::UnlistedEgressProfile {
                     provider: set.provider.clone(),
                     capability: capability.clone(),
                     secret: profile.drn.clone(),
                 });
+            }
+            for binding in &self.bindings {
+                if binding.sink == SecretSinkKind::HttpBearer
+                    && binding.capabilities.contains(capability)
+                    && !binding
+                        .allowed_hosts
+                        .iter()
+                        .all(|host| is_destination_scope(host))
+                {
+                    problems.push(CredentialProblem::WildcardEgressBearer {
+                        provider: set.provider.clone(),
+                        capability: capability.clone(),
+                        secret: binding.secret.clone(),
+                    });
+                }
             }
         }
         problems
@@ -756,11 +780,13 @@ impl Broker {
         capability: &CapabilityId,
         secret_use: &SecretUse,
     ) -> Option<SelectedSecret<'_>> {
-        let binding = self
-            .secrets
-            .bindings
-            .iter()
-            .find(|binding| binding.matches(capability, secret_use))?;
+        let entry = self.secrets.entry(&secret_use.secret)?;
+        let binding = self.secrets.bindings.iter().find(|binding| {
+            &binding.secret == entry
+                && binding.capabilities.contains(capability)
+                && binding.sink == secret_use.sink()
+                && binding.basic_username.as_deref() == secret_use.username()
+        })?;
         self.select_binding(actor, capability, binding)
     }
 

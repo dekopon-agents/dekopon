@@ -53,7 +53,10 @@ fn among(sentence: &str, open: &[&SecretDrn]) -> String {
     if open.is_empty() {
         return sentence.to_owned();
     }
-    let open = open.iter().map(|secret| secret.as_str());
+    let open = open.iter().map(|secret| match secret.family_prefix() {
+        Some(prefix) => format!("{prefix}/ROLE"),
+        None => secret.to_string(),
+    });
     format!("{sentence}: {}", open.collect::<Vec<_>>().join(", "))
 }
 
@@ -246,7 +249,7 @@ pub(crate) fn credential_failure(
                 secret = %secret,
                 invocation = %invocation
             );
-            ("secret-resolution", Some(source.failure.detail()))
+            return source.failure.into();
         }
         CredentialFailure::Binding => ("secret-authorization", None),
         CredentialFailure::Stopping => ("broker-stopping", Some(broker_stopping())),
@@ -350,7 +353,7 @@ impl Broker {
             .collect::<Vec<_>>();
         match open.as_slice() {
             [] => listed,
-            [only] => CommandLogin::LonePick(only),
+            [only] if only.secret.family_prefix().is_none() => CommandLogin::LonePick(only),
             [_, ..] => CommandLogin::NeedsName {
                 listed: &list.pick,
                 open: open.iter().map(|binding| &binding.secret).collect(),
