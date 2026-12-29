@@ -458,7 +458,7 @@ when { context has event && context.event has number && context.event.number == 
         assert!(
             fixture
                 .tool_result("ineligible")
-                .contains("--comments needs an issue or pull request")
+                .contains("--comments needs an issue, pull request or discussion")
         );
         assert!(stored(fixture.shutdown().await.path()).is_empty());
     }
@@ -1612,6 +1612,7 @@ async fn ask_watch(chat: &Fauxlack, reply: &str) -> Posted {
 }
 
 const PR: &str = "https://github.com/acme/widget/pull/781";
+const DISCUSSION: &str = "https://github.com/acme/widget/discussions/42";
 const ISSUE: &str = "https://github.com/acme/other/issues/42";
 const RUN: &str = "https://github.com/acme/widget/actions/runs/981/attempts/2";
 
@@ -2477,6 +2478,232 @@ async fn a_run_named_by_two_links_is_told_once_and_an_issue_alias_ends_on_merge(
     assert!(stored(fixture.shutdown().await.path()).is_empty());
 }
 
+fn discussion(action: &str, number: u64) -> Value {
+    let mut body = merged();
+    body.as_object_mut().unwrap().remove("pull_request");
+    body.as_object_mut().unwrap().remove("number");
+    body["action"] = json!(action);
+    body["discussion"] = json!({
+        "number":number, "author_association":"MEMBER",
+        "state":if action == "closed" { "closed" } else { "open" }
+    });
+    body
+}
+
+fn discussion_comment() -> Value {
+    let mut body = discussion("created", 42);
+    body["comment"] = json!({"id":501, "author_association":"MEMBER",
+        "user":{"login":"renamed","type":"User","id":42424242},
+        "body":"How does this work?"});
+    body
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_keeps_the_discussion_and_closing_it_leaves_the_issue_and_pull_request() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.receives = Some(
+        json!({"acme":["discussion","discussion_comment","issues","pull_request","workflow_run"]}),
+    );
+    let address = settings.address;
+    let issue = "https://github.com/acme/widget/issues/42";
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "watch",
+                &format!("wake on {DISCUSSION}#discussioncomment-501 {issue} {PR} report --asked"),
+            ),
+            final_answer("Watching."),
+            final_answer("Answered."),
+            bash_tool_call("remaining", "wake subscriptions"),
+            final_answer("Closed."),
+            final_answer("Issue closed."),
+            final_answer("Merged."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    let root = ask_watch(&chat, "Watching.").await;
+    let result = fixture.tool_result("watch");
+    assert!(
+        result.contains(&format!("{DISCUSSION}: a chosen answer"))
+            && result.contains("Comments stay quiet."),
+        "{result}"
+    );
+    let mut elsewhere = discussion("answered", 42);
+    set_repository(&mut elsewhere, "other");
+    for (delivery, body) in [
+        ("other", elsewhere),
+        ("another", discussion("answered", 43)),
+        ("edited", discussion("edited", 42)),
+    ] {
+        deliver(address, "discussion", body, delivery).await;
+    }
+    deliver(address, "discussion_comment", discussion_comment(), "quiet").await;
+    deliver(address, "discussion", discussion("answered", 42), "answer").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Answered."
+    );
+    let answer = fixture.prompt(2).pop().unwrap().1;
+    assert!(
+        answer.contains(&format!("{DISCUSSION}: An answer was chosen.")),
+        "{answer}"
+    );
+    assert_eq!(answer.matches("An answer was chosen.").count(), 1);
+    deliver(address, "discussion", discussion("closed", 42), "close").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Closed."
+    );
+    let closing = fixture.prompt(3).pop().unwrap().1;
+    assert!(
+        closing.contains(&format!(
+            "{DISCUSSION}: It was closed, so you no longer follow it."
+        )),
+        "{closing}"
+    );
+    let listing = fixture.tool_result("remaining");
+    assert!(
+        listing.contains(issue) && listing.contains(PR) && !listing.contains(DISCUSSION),
+        "{listing}"
+    );
+    deliver(address, "discussion", discussion("answered", 42), "late").await;
+    for (event, body, reply, index, line) in [
+        (
+            "issues",
+            closed_issue("widget", 42),
+            "Issue closed.",
+            5,
+            format!("{issue}: It was closed"),
+        ),
+        (
+            "pull_request",
+            merged(),
+            "Merged.",
+            6,
+            format!("{PR}: It was merged"),
+        ),
+    ] {
+        deliver(address, event, body, event).await;
+        assert_eq!(root.thread().next_from("udekopon", WAIT).await.text, reply);
+        let prompt = fixture.prompt(index).pop().unwrap().1;
+        assert!(prompt.contains(&line), "{prompt}");
+    }
+    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 7);
+    assert!(stored(fixture.shutdown().await.path()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_registered_discussion_writer_starts_a_comment_turn_after_restart() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.receives = Some(json!({"acme":["discussion","discussion_comment"]}));
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "watch",
+                &format!("wake on {DISCUSSION} --comments report --asked"),
+            ),
+            final_answer("Watching."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    let root = ask_watch(&chat, "Watching.").await;
+    let result = fixture.tool_result("watch");
+    assert!(
+        result.contains(DISCUSSION) && result.contains("registered writers"),
+        "{result}"
+    );
+    let directory = fixture.shutdown().await;
+    let mut settings = Settings::resumed();
+    settings.deliver = r#"principal == Dekopon::Principal::"team" && context has event && context.event has number && context.event.number == 42"#;
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        directory,
+        vec![
+            bash_tool_call("read", "probe upper --text reading"),
+            final_answer("Replied."),
+            final_answer("Ended."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    let mut unknown = discussion_comment();
+    unknown["comment"]["user"] = json!({"login":"unknown","type":"User","id":999});
+    unknown["comment"]["body"] = json!("unmapped");
+    deliver(address, "discussion_comment", unknown, "unmapped").await;
+    let mut issue = comment_body();
+    issue["issue"]["number"] = json!(42);
+    deliver(address, "issue_comment", issue, "issue").await;
+    let mut edit = discussion_comment();
+    edit["action"] = json!("edited");
+    edit["comment"]["body"] = json!("edited");
+    deliver(address, "discussion_comment", edit, "edited").await;
+    deliver(
+        address,
+        "discussion_comment",
+        discussion_comment(),
+        "mapped",
+    )
+    .await;
+    deliver(address, "discussion_comment", discussion_comment(), "again").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Replied."
+    );
+    let prompt = fixture.prompt(0).pop().unwrap().1;
+    assert!(
+        prompt.contains(&format!("@renamed on {DISCUSSION}"))
+            && prompt.contains("Writer's request:]\nHow does this work?"),
+        "{prompt}"
+    );
+    for capability in [
+        "gateway-actions.follow",
+        "gateway-actions.follow-comments",
+        "cli-probe.upper",
+    ] {
+        let decisions = audit.capture.events_where(
+            "dekopon_broker",
+            &[
+                ("audit.event", "broker.decision"),
+                ("capability.id", capability),
+                ("decision.point", "invocation"),
+            ],
+        );
+        assert_eq!(decisions.len(), 1, "{capability}");
+        if capability == "cli-probe.upper" {
+            assert_eq!(decisions[0].field("principal"), Some("bob"));
+        }
+    }
+    deliver(address, "discussion", discussion("closed", 42), "close").await;
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Ended."
+    );
+    assert!(
+        fixture
+            .prompt(2)
+            .pop()
+            .unwrap()
+            .1
+            .contains("This watch has ended")
+    );
+    assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 3);
+    assert!(stored(fixture.shutdown().await.path()).is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unavailable_link_refuses_the_whole_watch_before_consent() {
     let _audit = Audit::unread().await;
@@ -2486,7 +2713,7 @@ async fn an_unavailable_link_refuses_the_whole_watch_before_consent() {
         let mut settings = Settings::new(vec![]);
         if configured {
             settings.receives = Some(sent_events());
-            settings.follow = r#"context has event && !(context.event has number)"#;
+            settings.follow = r#"context has event && context.event.repo == "widget""#;
         }
         let fixture = boot_subscriptions(
             &chat,
@@ -2513,7 +2740,7 @@ async fn an_unavailable_link_refuses_the_whole_watch_before_consent() {
         );
         let result = fixture.tool_result("discussion");
         let reason = if configured {
-            "discussions can't be followed yet"
+            "GitHub doesn't send discussion comments for acme here"
         } else {
             "GitHub doesn't send discussions for acme here"
         };

@@ -1779,7 +1779,7 @@ impl Gateway {
             self.runner
                 .wakes
                 .as_ref()
-                .is_some_and(|store| store.watches_comments(&comment.target, SystemTime::now()))
+                .is_some_and(|store| store.watches_comments(comment.target(), SystemTime::now()))
         });
         let refused = ticket.refused().or_else(|| match &message.message_id {
             MessageId::Github(batch)

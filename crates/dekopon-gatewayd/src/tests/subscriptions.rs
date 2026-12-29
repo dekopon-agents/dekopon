@@ -398,6 +398,7 @@ pub(super) fn comment(id: u64, login: &str) -> PullRequestReport {
     use crate::pr_subscription::{Comment, CommentKey, Writer};
     report(News::Comment(Box::new(Comment {
         key: CommentKey {
+            kind: dekopon_core::github::CommentKind::Issue,
             repository_id: 123_u64.try_into().unwrap(),
             comment_id: id.try_into().unwrap(),
         },
@@ -430,6 +431,32 @@ fn the_watch_remembers_comment_ids_per_repository_in_the_run_window() {
         comment.key.repository_id = 456_u64.try_into().unwrap();
     }
     assert!(restored.hears(&moved));
+}
+
+#[test]
+fn discussion_and_issue_comments_with_the_same_id_are_distinct_after_restart() {
+    use crate::pr_subscription::Subscription;
+    use dekopon_core::github::{CommentKind, GithubLink};
+    let target = subscription_target("acme/widget", 17);
+    let issue = GithubLink::Issue(target.clone());
+    let discussion = GithubLink::Discussion(target);
+    let mut watch = Subscription::new(
+        vec![issue.clone(), discussion.clone()],
+        vec![],
+        vec![],
+        None,
+    );
+    watch.comments = true;
+    let mut event = comment(1, "alice");
+    assert_eq!(watch.hear(&event, 0), [issue]);
+    let saved = serde_json::to_string(&watch).unwrap();
+    let mut restored: Subscription = serde_json::from_str(&saved).unwrap();
+    if let News::Comment(comment) = &mut event.news {
+        comment.key.kind = CommentKind::Discussion;
+    }
+    assert!(restored.hears(&event));
+    assert_eq!(restored.hear(&event, 1), [discussion]);
+    assert!(!restored.hears(&event));
 }
 
 #[test]

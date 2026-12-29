@@ -1,7 +1,7 @@
 use dekopon_agent::wake::WakeId;
 use dekopon_core::github::{
-    GitRefName, GithubId, GithubLink, GithubNumber, GithubWord, PullRequestRef, RepoFullName, Sha,
-    WorkflowFile,
+    CommentKind, GitRefName, GithubId, GithubLink, GithubNumber, GithubWord, PullRequestRef,
+    RepoFullName, Sha, WorkflowFile,
 };
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap as _};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,12 +35,16 @@ pub(crate) enum News {
     RunFinished(FinishedRun),
     Closed { merged: bool },
     IssueClosed,
+    DiscussionAnswered,
+    DiscussionClosed,
     Expired,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct CommentKey {
+    #[serde(default)]
+    pub(crate) kind: CommentKind,
     pub(crate) repository_id: GithubId,
     pub(crate) comment_id: GithubId,
 }
@@ -69,11 +73,37 @@ pub(crate) struct Comment {
 }
 
 impl News {
+    fn writer(&self) -> Option<&Writer> {
+        match self {
+            Self::Comment(comment) => Some(&comment.writer),
+            Self::RunFinished(_)
+            | Self::Closed { .. }
+            | Self::IssueClosed
+            | Self::DiscussionAnswered
+            | Self::DiscussionClosed
+            | Self::Expired => None,
+        }
+    }
+
+    fn ending(&self) -> Option<Ending> {
+        match self {
+            Self::Closed { .. } | Self::IssueClosed | Self::DiscussionClosed => {
+                Some(Ending::Closed)
+            }
+            Self::Expired => Some(Ending::Expired),
+            Self::RunFinished(_) | Self::Comment(_) | Self::DiscussionAnswered => None,
+        }
+    }
+
     fn remembered(&self) -> Option<Remembered> {
         match self {
             Self::Comment(comment) => Some(Remembered::Comment(comment.key)),
             Self::RunFinished(run) => Some(Remembered::Run(run.run)),
-            Self::Closed { .. } | Self::IssueClosed | Self::Expired => None,
+            Self::Closed { .. }
+            | Self::IssueClosed
+            | Self::DiscussionAnswered
+            | Self::DiscussionClosed
+            | Self::Expired => None,
         }
     }
 
@@ -103,7 +133,10 @@ impl News {
             Self::Closed { merged: false } => {
                 "It was closed without merging, so you no longer follow it.".to_owned()
             }
-            Self::IssueClosed => "It was closed, so you no longer follow it.".to_owned(),
+            Self::DiscussionAnswered => "An answer was chosen.".to_owned(),
+            Self::IssueClosed | Self::DiscussionClosed => {
+                "It was closed, so you no longer follow it.".to_owned()
+            }
             Self::Expired => "Time ran out, so you no longer follow it.".to_owned(),
         }
     }
@@ -226,11 +259,8 @@ pub(crate) struct Batch {
 
 impl Batch {
     pub(crate) fn writer(&self) -> Option<&Writer> {
-        match self.events.first().map(|event| &event.news) {
-            Some(News::Comment(comment)) => Some(&comment.writer),
-            Some(
-                News::RunFinished(_) | News::Closed { .. } | News::IssueClosed | News::Expired,
-            ) => None,
+        match self.events.first() {
+            Some(event) => event.news.writer(),
             None => self.admitted_writer.as_deref(),
         }
     }
@@ -311,13 +341,18 @@ impl Batch {
     pub(crate) fn text(&self, id: WakeId, note: &str) -> String {
         if let Some(Waiting {
             news: News::Comment(comment),
+            links,
             ..
         }) = self.events.first()
         {
+            let target = match links.as_slice() {
+                [link @ GithubLink::Discussion(_)] => link.to_string(),
+                _ => comment.writer.target.to_string(),
+            };
             return format!(
                 "{NEWS}GitHub subscription {id}.{SETTER_NOTE}{note}\n[gateway: GitHub comment from @{} on {}. Answer in this chat. Writer's request:]\n{}",
                 comment.writer.subject.name().id(),
-                comment.writer.target,
+                target,
                 comment.body
             );
         }
@@ -635,11 +670,7 @@ impl Subscription {
             if !last.links.is_empty() {
                 return None;
             }
-            match last.news {
-                News::Closed { .. } | News::IssueClosed => Some(Ending::Closed),
-                News::Expired => Some(Ending::Expired),
-                News::RunFinished(_) | News::Comment(_) => None,
-            }
+            last.news.ending()
         })
     }
 
@@ -648,18 +679,44 @@ impl Subscription {
             News::RunFinished(run) => {
                 self.conclusions.is_empty() || self.conclusions.contains(&run.conclusion)
             }
-            News::Comment(_) | News::Closed { .. } | News::IssueClosed | News::Expired => false,
+            News::Comment(_)
+            | News::Closed { .. }
+            | News::IssueClosed
+            | News::DiscussionAnswered
+            | News::DiscussionClosed
+            | News::Expired => false,
         }
     }
 
-    pub(crate) fn watches_comments(&self, target: &PullRequestRef) -> bool {
+    pub(crate) fn watches_comments(&self, target: (CommentKind, &PullRequestRef)) -> bool {
         self.comments
-            && self.links().iter().any(
-                |link| matches!(link, GithubLink::Pull(pr) | GithubLink::Issue(pr) if pr == target),
-            )
+            && self
+                .links()
+                .iter()
+                .any(|link| link.comment_target() == Some(target))
     }
 
     fn matches(&self, link: &GithubLink, report: &PullRequestReport) -> bool {
+        let numbered = |target: &PullRequestRef| {
+            target.repository == report.repository && report.numbers.contains(&target.number)
+        };
+        let run = match &report.news {
+            News::Comment(comment) => {
+                return self.comments
+                    && link.comment_target() == Some((comment.key.kind, &comment.writer.target));
+            }
+            News::DiscussionAnswered | News::DiscussionClosed => {
+                return matches!(link, GithubLink::Discussion(target) if numbered(target));
+            }
+            News::IssueClosed => {
+                return matches!(link, GithubLink::Issue(target) if numbered(target));
+            }
+            News::Closed { .. } => {
+                return matches!(link, GithubLink::Pull(target) | GithubLink::Issue(target) if numbered(target));
+            }
+            News::Expired => return false,
+            News::RunFinished(run) => run,
+        };
         let accepted_run = self.accepts_run(&report.news);
         match link {
             GithubLink::Workflow { repository, file } => {
@@ -682,36 +739,17 @@ impl Subscription {
                         .as_ref()
                         .is_some_and(|local| &local.branch == branch)
             }
-            GithubLink::Pull(target) => {
-                target.repository == report.repository
-                    && report.numbers.contains(&target.number)
-                    && match report.news {
-                        News::RunFinished(_) => accepted_run,
-                        News::Closed { .. } => true,
-                        News::IssueClosed | News::Expired => false,
-                        News::Comment(_) => self.comments,
-                    }
-            }
-            GithubLink::Issue(target) => {
-                target.repository == report.repository
-                    && report.numbers.contains(&target.number)
-                    && (matches!(report.news, News::Closed { .. } | News::IssueClosed)
-                        || self.comments && matches!(report.news, News::Comment(_)))
-            }
+            GithubLink::Pull(target) => accepted_run && numbered(target),
+            GithubLink::Issue(_) | GithubLink::Discussion(_) => false,
             GithubLink::Run {
                 repository,
                 id,
                 attempt,
-            } => match &report.news {
-                News::RunFinished(run) => {
-                    repository == &report.repository
-                        && *id == run.run.id
-                        && attempt
-                            .is_none_or(|n| u64::try_from(run.run.attempt) == Ok(u64::from(n)))
-                }
-                News::Comment(_) | News::Closed { .. } | News::IssueClosed | News::Expired => false,
-            },
-            GithubLink::Discussion(_) => false,
+            } => {
+                repository == &report.repository
+                    && *id == run.run.id
+                    && attempt.is_none_or(|n| u64::try_from(run.run.attempt) == Ok(u64::from(n)))
+            }
         }
     }
 
@@ -742,20 +780,7 @@ impl Subscription {
             .iter()
             .filter(|link| {
                 !links.contains(link)
-                    || matches!(report.news, News::Comment(_))
-                    || match link {
-                        GithubLink::Workflow { .. } | GithubLink::Branch { .. } => true,
-                        GithubLink::Pull(_) => match report.news {
-                            News::RunFinished(_) => true,
-                            News::Comment(_)
-                            | News::Closed { .. }
-                            | News::IssueClosed
-                            | News::Expired => false,
-                        },
-                        GithubLink::Run { .. }
-                        | GithubLink::Issue(_)
-                        | GithubLink::Discussion(_) => false,
-                    }
+                    || (report.news.ending().is_none() && !matches!(link, GithubLink::Run { .. }))
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -771,11 +796,16 @@ impl Subscription {
         };
         match (&mut self.check, &report.news) {
             (Some(check), News::RunFinished(_)) => check.queued.push(event),
-            (Some(check), News::Closed { .. } | News::IssueClosed | News::Expired) => {
+            (
+                Some(check),
+                News::Closed { .. } | News::IssueClosed | News::DiscussionClosed | News::Expired,
+            ) => {
                 check.retain_links(|link, _| !links.contains(link));
                 self.targets.news.push(event);
             }
-            (Some(_), News::Comment(_)) | (None, _) => self.targets.news.push(event),
+            (Some(_), News::Comment(_) | News::DiscussionAnswered) | (None, _) => {
+                self.targets.news.push(event)
+            }
         }
         self.bound();
         links
@@ -866,11 +896,8 @@ impl Subscription {
         news.retain(|event| {
             let keep = remaining == 0
                 || Some(index) == ready
-                || match event.news {
-                    News::Comment(_) => index < told,
-                    News::RunFinished(_) => false,
-                    News::Closed { .. } | News::IssueClosed | News::Expired => true,
-                };
+                || event.news.ending().is_some()
+                || (index < told && event.news.writer().is_some());
             if !keep {
                 remaining -= 1;
                 if index < told {
@@ -921,10 +948,7 @@ impl Subscription {
 
     fn leading(&self) -> &[Waiting] {
         let news = &self.targets.news;
-        match news
-            .iter()
-            .position(|event| matches!(event.news, News::Comment(_)))
-        {
+        match news.iter().position(|event| event.news.writer().is_some()) {
             Some(0) => &news[..1],
             Some(index) => &news[..index],
             None => news,
@@ -956,16 +980,10 @@ impl Subscription {
             .targets
             .news
             .first()
-            .and_then(|event| match &event.news {
-                News::Comment(comment) if self.retained_told() > 0 => {
-                    Some(Box::new(comment.writer.clone()))
-                }
-                News::Comment(_)
-                | News::RunFinished(_)
-                | News::Closed { .. }
-                | News::IssueClosed
-                | News::Expired => None,
-            });
+            .filter(|_| self.retained_told() > 0)
+            .and_then(|event| event.news.writer())
+            .cloned()
+            .map(Box::new);
         self.settle_told();
         self.admitted_writer = writer;
         self.targets.admitted = admitted;

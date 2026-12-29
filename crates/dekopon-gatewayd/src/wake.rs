@@ -1012,7 +1012,7 @@ impl SessionWakes {
         comments: bool,
     ) -> Result<(), WakeRefusal> {
         use crate::config::GithubEvent;
-        use dekopon_core::github::GithubLink;
+        use dekopon_core::github::{CommentKind, GithubLink};
         let target = link.event();
         let repo = target.repository();
         let needs = |event, kind| {
@@ -1031,7 +1031,7 @@ impl SessionWakes {
                 owner,
             })
         };
-        if comments && link.accepts_comments() {
+        if comments && let Some((CommentKind::Issue, _)) = link.comment_target() {
             needs(GithubEvent::IssueComment, "issue comments")?;
         }
         match link {
@@ -1047,7 +1047,7 @@ impl SessionWakes {
             }
             GithubLink::Discussion(_) => {
                 needs(GithubEvent::Discussion, "discussions")?;
-                Err(WakeRefusal::Discussion(link.clone()))
+                needs(GithubEvent::DiscussionComment, "discussion comments")
             }
         }
     }
