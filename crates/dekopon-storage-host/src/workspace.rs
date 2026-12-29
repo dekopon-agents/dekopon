@@ -34,6 +34,7 @@ pub use reclaim::RetiredWorkspace;
 
 pub const MAX_LIST_ENTRIES: u32 = 1_024;
 const BLOCK: u64 = 4_096;
+const COUNTS: &str = "counts";
 const SPOOL_DIR: &str = "spool";
 const SPOOL_RECORDS: &str = "spools";
 const SPOOL_COPY_CHUNK: usize = 64 * 1024;
@@ -281,36 +282,22 @@ impl Workspace {
             trees.push((tree, Ok((0, 0))));
             Ok::<_, StorageHostError>(())
         });
-        let workers = trees.len().min(8);
-        let pending = Mutex::new("workspace.recount", trees.iter_mut());
-        let next = || pending.lock().next();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "owner: workspace boot; bound: at most eight workers joined by the scope"
-        )]
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            let started = (0..workers).try_for_each(|_| {
-                std::thread::Builder::new()
-                    .name("workspace-count".into())
-                    .spawn_scoped(scope, || {
-                        while let Some((tree, count)) = next() {
-                            *count = recount(tree, fs::Metadata::len);
-                            if count.is_err() {
-                                *pending.lock() = Default::default();
-                                break;
-                            }
-                        }
-                    })
-                    .map(|handle| handles.push(handle))
-            });
-            for handle in handles {
-                if let Err(panic) = handle.join() {
-                    std::panic::resume_unwind(panic);
-                }
+        let path = root.join(COUNTS);
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path);
+        let saved = match fs::remove_file(&path) {
+            Ok(()) => {
+                dekopon_core::private_file::sync_directory(root).map_err(io_error(root))?;
+                file.and_then(|file| restore_counts(file, &found, &mut trees))
             }
-            started.map_err(io_error(&pools_root))
-        })?;
+            Err(error) if error.kind() == io::ErrorKind::NotFound || path.is_dir() => Err(error),
+            Err(error) => return Err(io_error(&path)(error)),
+        };
+        if saved.is_err() {
+            Self::recount_trees(&mut trees).map_err(io_error(&pools_root))?;
+        }
         let mut counted = Vec::with_capacity(trees.len());
         let mut total = 0_u64;
         let mut entries = 0_u64;
@@ -337,6 +324,8 @@ impl Workspace {
             .collect::<Result<HashMap<_, _>, StorageHostError>>()?;
         tracing::info!(
             event = "storage_fs_boot",
+            storage.fs.count_source = if saved.is_ok() { "saved" } else { "counted" },
+            storage.fs.recount_reason = saved.as_ref().err().map(tracing::field::display),
             storage.fs.pools = pools.len(),
             storage.fs.used_bytes = total,
             storage.fs.entries = entries,
@@ -371,6 +360,39 @@ impl Workspace {
             activity: Mutex::new("workspace.activity", activity),
             carrying: Mutex::new("workspace.carry", ()),
         }))
+    }
+
+    fn recount_trees(trees: &mut [TreeCount]) -> io::Result<()> {
+        let workers = trees.len().min(8);
+        let pending = Mutex::new("workspace.recount", trees.iter_mut());
+        let next = || pending.lock().next();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owner: workspace boot; bound: at most eight workers joined by the scope"
+        )]
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let started = (0..workers).try_for_each(|_| {
+                std::thread::Builder::new()
+                    .name("workspace-count".into())
+                    .spawn_scoped(scope, || {
+                        while let Some((tree, count)) = next() {
+                            *count = recount(tree, fs::Metadata::len);
+                            if count.is_err() {
+                                *pending.lock() = Default::default();
+                                break;
+                            }
+                        }
+                    })
+                    .map(|handle| handles.push(handle))
+            });
+            for handle in handles {
+                if let Err(panic) = handle.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+            started
+        })
     }
 
     pub(crate) fn pool(
@@ -569,10 +591,31 @@ impl Workspace {
         self.shared.ledger.used()
     }
 
-    // Publishes never sync, so this flushes workspace file data as well as the renames.
-    pub(crate) fn flush(&self) {
+    pub(crate) fn save_counts(&mut self) -> io::Result<()> {
         if !self.pools_root.is_dir() {
-            return;
+            return Ok(());
+        }
+        let counts = self
+            .pools
+            .get_mut()
+            .iter()
+            .map(|(id, pool)| (id.token(), (pool.ledger.used(), pool.ledger.files())))
+            .collect();
+        dekopon_core::private_file::replace_private_file_with(
+            &self.pools_root.with_file_name(COUNTS),
+            |file| {
+                let mut writer = io::BufWriter::new(file);
+                serde_json::to_writer(&mut writer, &SavedCounts::V1(counts))?;
+                writer.flush()
+            },
+        )
+        .map_err(|error| error.source)
+    }
+
+    // Publishes never sync, so this flushes workspace file data as well as the renames.
+    pub(crate) fn flush(&self) -> io::Result<()> {
+        if !self.pools_root.is_dir() {
+            return Ok(());
         }
         #[cfg(target_os = "linux")]
         let flushed = File::open(&self.pools_root)
@@ -582,22 +625,43 @@ impl Workspace {
             rustix::fs::sync();
             Ok(())
         };
-        let used = self.used_bytes();
-        match flushed {
-            Ok(()) => tracing::info!(
-                event = "storage_fs_flushed",
-                storage.fs.used_bytes = used,
-                storage.fs.max_total_bytes = self.config.max_total_bytes,
-                "storage.fs.flushed"
-            ),
-            Err(error) => dekopon_core::warn_event!(
-                event: "storage_fs_flush_failed",
-                class: "flush",
-                error: &error,
-                storage.fs.used_bytes = used
-            ),
-        }
+        flushed?;
+        tracing::info!(
+            event = "storage_fs_flushed",
+            storage.fs.used_bytes = self.used_bytes(),
+            storage.fs.max_total_bytes = self.config.max_total_bytes,
+            "storage.fs.flushed"
+        );
+        Ok(())
     }
+}
+
+type TreeCount = (PathBuf, io::Result<(u64, u64)>);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum SavedCounts {
+    V1(Vec<(String, (u64, u64))>),
+}
+
+fn restore_counts(
+    file: File,
+    found: &[(PoolIdentity, PathBuf)],
+    trees: &mut [TreeCount],
+) -> io::Result<()> {
+    // Each row has a 64-byte pool token and two decimal u64s.
+    if file.metadata()?.len() > 128 * (found.len() as u64 + 1) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let SavedCounts::V1(rows) = serde_json::from_reader(io::BufReader::new(file))?;
+    let mismatch = || io::Error::new(io::ErrorKind::InvalidData, "workspace set changed");
+    if rows.len() != found.len() {
+        return Err(mismatch());
+    }
+    let mut usage: HashMap<_, _> = rows.into_iter().collect();
+    for ((id, _), (_, count)) in found.iter().zip(trees) {
+        *count = Ok(usage.remove(&id.token()).ok_or_else(mismatch)?);
+    }
+    Ok(())
 }
 
 fn discover(
@@ -2246,21 +2310,32 @@ mod tests {
         let _subscriber = tracing_subscriber::registry()
             .with(capture.clone())
             .set_default();
-        let workspace =
-            Workspace::boot(root.path(), &StorageLimits::default(), writer_lock()).unwrap();
         let bytes = expected.values().map(|(bytes, _)| bytes).sum::<u64>();
         let entries = expected.values().map(|(_, files)| files).sum::<u64>();
-        assert_eq!(workspace.used_bytes(), bytes);
-        let boot = capture.events_where("dekopon_storage_host", &[("event", "storage_fs_boot")]);
-        assert_eq!(
-            boot[0].field("storage.fs.entries").unwrap(),
-            entries.to_string()
-        );
-        let pools = workspace.pools.lock();
-        assert_eq!(pools.len(), expected.len());
-        for (identity, count) in expected {
-            let ledger = &pools[&identity].ledger;
-            assert_eq!((ledger.used(), ledger.files()), count);
+        for source in ["counted", "saved"] {
+            let mut workspace =
+                Workspace::boot(root.path(), &StorageLimits::default(), writer_lock()).unwrap();
+            assert_eq!(workspace.used_bytes(), bytes);
+            let boot = capture.events_where(
+                "dekopon_storage_host",
+                &[("storage.fs.count_source", source)],
+            );
+            assert_eq!(
+                boot[0].field("storage.fs.entries").unwrap(),
+                entries.to_string()
+            );
+            assert_eq!(
+                boot[0].field("storage.fs.recount_reason").is_some(),
+                source == "counted"
+            );
+            let pools = workspace.pools.lock();
+            assert_eq!(pools.len(), expected.len());
+            for (identity, count) in &expected {
+                let ledger = &pools[identity].ledger;
+                assert_eq!((ledger.used(), ledger.files()), *count);
+            }
+            drop(pools);
+            Arc::get_mut(&mut workspace).unwrap().save_counts().unwrap();
         }
     }
 
@@ -2476,12 +2551,19 @@ mod tests {
             panic!("missing interruption");
         }
         let root = tempfile::tempdir().unwrap();
+        let mut workspace =
+            Workspace::boot(root.path(), &StorageLimits::default(), writer_lock()).unwrap();
+        drop(pool(&workspace));
+        Arc::get_mut(&mut workspace).unwrap().save_counts().unwrap();
+        drop(workspace);
+        assert!(root.path().join(COUNTS).is_file());
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "workspace::tests::a_process_exit_between_steps_leaves_whole_trees_and_boot_discards_staging"])
             .env(ROOT, root.path())
             .output()
             .unwrap();
         assert_eq!(child.status.code(), Some(86), "{child:?}");
+        assert!(!root.path().join(COUNTS).exists());
         for _ in 0..2 {
             let workspace =
                 Workspace::boot(root.path(), &StorageLimits::default(), writer_lock()).unwrap();

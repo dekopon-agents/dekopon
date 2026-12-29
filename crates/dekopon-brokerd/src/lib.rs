@@ -203,12 +203,10 @@ where
         deadline.clone(),
     )
     .await;
-    if let Some(workspace) = workspace {
-        drop(dekopon_concurrency::offload(move || workspace.flush_workspace()).await);
-    }
     let drained = self_reload::drain_bounded(&deadline, limits.shutdown_grace, &mut reload).await;
 
     coordination.drain_credentials().await;
+    drop(coordination);
 
     // Checking result before cleanup here is deliberate: propagating cleanup's error first would
     // mask the real failure and skip logging broker_stopped.
@@ -221,6 +219,29 @@ where
         );
     }
 
+    if let Some(workspace) = workspace {
+        let clean = match drained {
+            self_reload::Drained::Clean => result.is_ok() && cleanup.is_ok() && reload_stop.is_ok(),
+            self_reload::Drained::Failed(_) | self_reload::Drained::Elapsed => false,
+        };
+        let used = workspace.workspace_used_bytes();
+        let flushed = dekopon_concurrency::offload(move || {
+            workspace.flush_workspace()?;
+            if clean {
+                workspace.save_workspace_counts()?;
+            }
+            Ok::<_, std::io::Error>(())
+        })
+        .await;
+        if let Err(error) = flushed.map_err(std::io::Error::other).flatten() {
+            dekopon_core::warn_event!(
+                event: "storage_fs_flush_failed",
+                class: error.kind(),
+                error: &error,
+                storage.fs.used_bytes = used
+            );
+        }
+    }
     if result.is_ok() {
         tracing::info!(event = "broker_stopped", "broker.stopped");
     }
