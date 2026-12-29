@@ -2094,6 +2094,14 @@ impl BrokerProviderRegistry {
         self.providers.iter().map(|provider| &provider.manifest)
     }
 
+    #[must_use]
+    pub fn artifact_sha256(&self, id: &ProviderId) -> Option<&str> {
+        self.providers
+            .iter()
+            .find(|provider| &provider.manifest.id == id)
+            .map(|provider| provider.artifact_sha256.as_str())
+    }
+
     pub fn loaded_provider_metadata(
         &self,
     ) -> impl ExactSizeIterator<Item = LoadedProviderMetadata> + '_ {

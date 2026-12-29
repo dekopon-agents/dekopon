@@ -3499,11 +3499,6 @@ impl Broker {
         reason: &'static str,
         detail: Option<ProviderFailureDetail>,
     ) -> InvocationResult {
-        let artifact = self
-            .registry
-            .loaded_provider_metadata()
-            .find(|metadata| metadata.manifest.id == set.provider)
-            .map(|metadata| metadata.artifact_sha256);
         let event = execution_event(
             context,
             invocation,
@@ -3511,7 +3506,7 @@ impl Broker {
             decision_id,
             policy_ids,
             &self.policy_digest,
-            artifact.as_deref(),
+            self.registry.artifact_sha256(&set.provider),
             &self.broker_principal,
             set,
             InvocationOutcome::Failed,
@@ -3800,11 +3795,7 @@ impl Broker {
                 return Ok(result);
             }
         };
-        let provider_artifact_sha256 = self
-            .registry
-            .loaded_provider_metadata()
-            .find(|metadata| metadata.manifest.id == set.provider)
-            .map(|metadata| metadata.artifact_sha256);
+        let provider_artifact_sha256 = self.registry.artifact_sha256(&set.provider);
         let (logins, desk) = match &login {
             CommandLogin::ByHost { bindings, listed } => {
                 let (logins, requests) = HostLogins::queue(
@@ -3864,7 +3855,7 @@ impl Broker {
                     &decision_id,
                     &policy_ids,
                     &self.policy_digest,
-                    provider_artifact_sha256.as_deref(),
+                    provider_artifact_sha256,
                     &self.broker_principal,
                     &set,
                     InvocationOutcome::Succeeded,
@@ -3948,7 +3939,7 @@ impl Broker {
                     &decision_id,
                     &policy_ids,
                     &self.policy_digest,
-                    provider_artifact_sha256.as_deref(),
+                    provider_artifact_sha256,
                     &self.broker_principal,
                     &set,
                     outcome,
