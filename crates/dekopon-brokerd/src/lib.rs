@@ -2115,9 +2115,7 @@ impl StartupWarning {
             | Self::IdentitiesRequired
             | Self::Skipped { .. }
             | Self::RelaxedVerification { .. }
-            | Self::ScopeKinds { .. }
-            | Self::AccessWithoutPreviousLock
-            | Self::AccessComparisonFailed { .. } => {}
+            | Self::ScopeKinds { .. } => {}
         }
     }
 
