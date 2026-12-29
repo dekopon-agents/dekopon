@@ -39,6 +39,52 @@ async fn an_oversized_request_names_max_request_bytes_and_its_least_size() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_later_read_keeps_the_target_of_the_write_whose_reply_was_too_large() {
+    let wire = format!(
+        "HTTP/1.1 200 OK\r\nx-pad: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "p".repeat(256)
+    );
+    let write = LoopbackServer::once(wire.as_bytes());
+    let read =
+        LoopbackServer::once(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let mut limited = grant(write.authority().to_owned(), "POST");
+    limited.allowed_hosts.push(read.authority().to_owned());
+    limited.allowed_methods.push("GET".into());
+    limited.max_response_bytes = 128;
+    let mut client = BufferedHttpClient::authorized(
+        limited,
+        HttpHostCeilings::default(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let request = |method: &str, server: &LoopbackServer| Request {
+        method: method.to_owned(),
+        uri: format!("http://{}/items", server.authority()),
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    let error = client.send(request("POST", &write)).await.unwrap_err();
+    client.send(request("GET", &read)).await.unwrap();
+    assert_eq!(
+        client.policy_violation(),
+        Some(&PolicyViolation::WriteResponseTooLarge {
+            exceeded: error.byte_limit.unwrap(),
+            target: format!("POST to {}", write.authority()),
+        })
+    );
+    for (method, server) in [("POST", write), ("GET", read)] {
+        let wire = server.request_text();
+        assert_eq!(
+            wire.lines().next().unwrap(),
+            format!("{method} /items HTTP/1.1")
+        );
+        assert!(!wire.to_ascii_lowercase().contains("authorization:"));
+        assert!(server.recorded().is_empty());
+        server.join();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn response_headers_over_max_response_bytes_name_the_key() {
     let wire = format!(
         "HTTP/1.1 200 OK\r\nx-pad: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

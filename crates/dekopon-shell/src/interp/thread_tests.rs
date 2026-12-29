@@ -119,6 +119,21 @@ fn a_provider_call_past_the_thread_cap_is_refused_before_it_is_charged() {
 }
 
 #[test]
+fn a_busy_shell_reports_a_temporary_shortage_even_for_an_unresolved_word() {
+    let threads = test_threads_up_to(2);
+    let _held = threads.reserve::<2>().unwrap();
+    let shell = crate::in_place::Interpreter::new(Limits::default(), threads);
+    for word in ["probe", "unknown"] {
+        let outcome = shell.run(word, &Probe::default());
+        assert_eq!(outcome.exit_code.get(), 75, "{word}");
+        assert_eq!(
+            outcome.output,
+            "dekopon-shell: all 2 shell threads this process allows are busy; run fewer pipeline stages or provider calls at once, or retry later"
+        );
+    }
+}
+
+#[test]
 fn a_jq_takes_no_thread_beyond_its_stage() {
     let threads = test_threads_up_to(1);
     assert_eq!(

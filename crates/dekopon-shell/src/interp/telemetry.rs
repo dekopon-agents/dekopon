@@ -305,12 +305,12 @@ pub(crate) fn outcome_label(status: ExitCode) -> &'static str {
 pub(crate) fn fatal_exit_code(fatal: &FatalError) -> ExitCode {
     match fatal {
         FatalError::Asked => ExitCode::SUCCESS,
+        FatalError::Limit(LimitExceeded::ShellThreads { .. }) => ExitCode::TEMPORARY,
         FatalError::Limit(LimitExceeded::Deadline { .. }) => ExitCode::TIMEOUT,
         FatalError::Limit(LimitExceeded::Cancelled) => ExitCode::CANCELLED,
         FatalError::Limit(LimitExceeded::Steps { .. })
         | FatalError::Limit(LimitExceeded::RecursionDepth { .. })
         | FatalError::Limit(LimitExceeded::CapabilityCalls { .. })
-        | FatalError::Limit(LimitExceeded::ShellThreads { .. })
         | FatalError::OutOfMemory
         | FatalError::Process(_)
         | FatalError::Unsupported(_) => ExitCode::SYNTAX,

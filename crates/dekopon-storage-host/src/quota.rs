@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use dekopon_concurrency::Mutex;
 
-use crate::{StorageHostError, StorageLimits};
+use crate::{StorageHostError, StorageLimit, StorageLimits};
 
 #[derive(Debug)]
 pub(crate) struct QuotaLedger {
@@ -42,8 +42,13 @@ impl QuotaLedger {
             .root_used
             .checked_add(growth)
             .ok_or(StorageHostError::Arithmetic)?;
-        if namespace_after > self.max_namespace_bytes || root_after > self.max_root_bytes {
-            return Err(StorageHostError::QuotaExceeded);
+        if namespace_after > self.max_namespace_bytes {
+            return Err(StorageHostError::Limit(StorageLimit::NamespaceBytes(
+                self.max_namespace_bytes,
+            )));
+        }
+        if root_after > self.max_root_bytes {
+            return Err(StorageHostError::Limit(StorageLimit::RootBytes));
         }
         state.root_used = root_after;
         Ok(())
@@ -62,7 +67,7 @@ impl QuotaLedger {
     pub(crate) fn acquire_handle(&self) -> Result<(), StorageHostError> {
         let mut state = self.state.lock();
         if state.open_handles >= self.max_open_handles {
-            return Err(StorageHostError::QuotaExceeded);
+            return Err(StorageHostError::Limit(StorageLimit::OpenFiles));
         }
         state.open_handles += 1;
         Ok(())

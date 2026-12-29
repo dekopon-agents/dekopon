@@ -205,12 +205,17 @@ impl CapabilityInvoker for Provider {
                 let path = call.argv.last().unwrap().to_string();
                 if path == "busy.md" {
                     return RunResult::NotRun(CapabilityCallResult::Exited {
-                        status: std::num::NonZeroU8::MIN,
+                        status: std::num::NonZeroU8::new(75).unwrap(),
                         stderr: "out of memory".to_owned(),
                     });
                 }
-                if path == "held.md" || path == "lost.md" {
-                    while path == "held.md" && tree.check_active().is_ok() {
+                if path == "lost.md" {
+                    return RunResult::Uncertain(CapabilityCallResult::Unanswered {
+                        reason: "it may have completed".to_owned(),
+                    });
+                }
+                if path == "held.md" {
+                    while tree.check_active().is_ok() {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     return RunResult::Uncertain(CapabilityCallResult::Denied {
@@ -447,7 +452,7 @@ fn a_stop_ends_the_check_and_names_the_command_it_cut_off() {
     assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
     assert_eq!(
         outcome.output,
-        "said\nprobe.upper: denied: stopped while running; it may have completed\ndekopon-shell: script cancelled"
+        "said\nprobe.upper: stopped while running; it may have completed\ndekopon-shell: script cancelled"
     );
 }
 
@@ -477,7 +482,7 @@ fn a_file_read_cut_off_while_running_is_traced_as_stopped_and_not_as_denied() {
     );
     assert_eq!(
         traced_read("lost.md", whole, &Provider::default()),
-        read("denied")
+        ("failed".to_owned(), "5".to_owned())
     );
 
     let (stop, signal) = CancelSignal::pair();
@@ -600,7 +605,7 @@ fn a_command_the_gateway_cannot_start_stops_the_check_before_a_later_stage_answe
             &Provider::default(),
         );
         drop(held);
-        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{outcome:?}");
+        assert_eq!(outcome.exit_code, ExitCode::TEMPORARY, "{outcome:?}");
         assert!(
             outcome.output.starts_with("said\ndekopon-shell: all "),
             "{outcome:?}"
@@ -873,7 +878,7 @@ fn a_process_that_ignores_a_stop_is_killed_and_the_gateway_says_the_script_ended
         });
         assert_eq!(
             outcome.output,
-            "said\nprobe.upper: denied: stopped while running; it may have completed\ndekopon-shell: script cancelled"
+            "said\nprobe.upper: stopped while running; it may have completed\ndekopon-shell: script cancelled"
         );
         assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
         assert!(took >= Duration::from_secs(1), "{took:?}");
@@ -941,9 +946,9 @@ fn job_of(script: &str) -> (Provider, StartedSeed, TreeContext) {
 fn check_last_call(script: &'static str, expected: &str) {
     for (first, exit, used) in [
         ("upper first", ExitCode::SUCCESS, 1),
-        ("cat lost.md", ExitCode::DENIED, 1),
+        ("cat lost.md", ExitCode::UNCERTAIN, 1),
         ("usage", ExitCode::SYNTAX, 0),
-        ("cat busy.md", ExitCode::FAILURE, 0),
+        ("cat busy.md", ExitCode::TEMPORARY, 0),
     ] {
         let limits = Limits::default();
         let tree = TreeContext::new(limits, CallBudget::new(1), shell_threads());
@@ -1016,6 +1021,14 @@ fn a_job_and_its_providers_script_are_one_process_killed_if_it_ignores_a_stop() 
 }
 
 #[test]
+fn a_job_reports_an_unanswered_command_and_its_status() {
+    let (provider, job, tree) = job_of("cat lost.md");
+    let outcome = job.run(&provider, &tree);
+    assert_eq!(outcome.exit_code.get(), 5);
+    assert_eq!(outcome.output.render(), "cat: fs: it may have completed");
+}
+
+#[test]
 fn an_append_in_a_jobs_own_process_starts_from_the_workspace_files_text() {
     let (provider, job, tree) = job_of("{ echo new >> notes.md; cat notes.md; }");
     let outcome = job.run(&provider, &tree);
@@ -1078,7 +1091,7 @@ fn an_append_in_a_scripts_own_process_stops_when_its_read_never_ran() {
     );
     assert_eq!(
         outcome.output,
-        "`>> busy.md` did not run: out of memory; a name that isn't in the workspace starts empty\n1\ncat: out of memory"
+        "`>> busy.md` did not run: out of memory; a name that isn't in the workspace starts empty\n75\ncat: out of memory"
     );
     assert_eq!(outcome.capability_calls, 0, "{outcome:?}");
 }

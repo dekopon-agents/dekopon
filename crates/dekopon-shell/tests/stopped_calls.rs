@@ -121,10 +121,7 @@ fn a_call_that_ends_as_the_script_is_stopped_says_how_it_ended() {
         ("gh exited", "gh.issues.comment: exited 1: HTTP 422: locked"),
         ("gh failed", "gh.issues.comment: failed: provider trapped"),
         ("gh refused", "gh.issues.comment: denied: policy"),
-        (
-            "gh unanswered",
-            "gh.issues.comment: denied: script-cancelled",
-        ),
+        ("gh unanswered", "gh.issues.comment: script-cancelled"),
         ("gh warned", "gh.issues.comment: completed: rate limit near"),
         ("gh post", "gh.issues.comment: completed"),
         (

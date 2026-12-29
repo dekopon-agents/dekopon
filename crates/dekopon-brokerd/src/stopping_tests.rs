@@ -160,6 +160,7 @@ fn outcomes(capture: &CaptureLayer, id: &str) -> Vec<Option<String>> {
 
 fn assert_ended(capture: &CaptureLayer, id: &str, result: &InvocationResult) {
     assert_eq!(result.outcome, InvocationOutcome::Failed);
+    assert_eq!(result.exit_status.map(std::num::NonZeroU8::get), Some(5));
     assert_eq!(result.error.as_deref(), Some("broker-stopping"));
     assert_eq!(
         result.detail.as_ref().unwrap().message,
