@@ -247,6 +247,27 @@ impl Deployment {
         }));
     }
 
+    fn enable_egress(&mut self) {
+        self.secrets.push(json!({
+            "drn": PUSHED,
+            "source": {"kind": "secureFile", "path": self.root.path().join("pushed")},
+            "destinations": ["model.example"],
+            "bindings": [{
+                "id": "pushed", "capabilities": [FETCH], "sink": "vmEgressProfile",
+                "allowedHosts": ["model.example"], "allowedMethods": ["POST"],
+                "allowedPaths": [{"match": "exact", "path": "/v1/messages"}]
+            }]
+        }));
+        self.document["agents"]["reader"]["credentials"]["http-probe"]["egress"] = json!([PUSHED]);
+        self.document["capabilities"]["http-probe"]["capabilities"][FETCH] =
+            json!({"egressProfile": {"drn": PUSHED}});
+        self.policies.push_str(&format!(
+            r#"@id("push") permit(principal == Dekopon::Principal::"alice",
+                action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"{PUSHED}")
+                when {{ context.selection == "egress" }};"#
+        ));
+    }
+
     fn list(&mut self, provider: &str, logins: Value) {
         self.document["agents"]["reader"]["credentials"][provider] = logins;
     }
@@ -873,27 +894,11 @@ async fn an_egress_push_rides_whichever_login_the_host_picks_and_never_an_empty_
     let hosts = [&a, &b, &c].map(|service| service.authority.as_str());
     let mut deployment = Deployment::two_logins(&tls, &hosts);
     deployment.needs_none(&[FETCH], &hosts[2..]);
-    deployment.secrets.push(json!({
-        "drn": PUSHED,
-        "source": {"kind": "secureFile", "path": deployment.root.path().join("pushed")},
-        "destinations": ["model.example"],
-        "bindings": [{
-            "id": "pushed", "capabilities": [FETCH], "sink": "vmEgressProfile",
-            "allowedHosts": ["model.example"], "allowedMethods": ["POST"],
-            "allowedPaths": [{"match": "exact", "path": "/v1/messages"}]
-        }]
-    }));
     deployment.list(
         "http-probe",
-        json!({"default": [LOGIN_A, LOGIN_B, NO_LOGIN], "egress": [PUSHED]}),
+        json!({"default": [LOGIN_A, LOGIN_B, NO_LOGIN]}),
     );
-    deployment.document["capabilities"]["http-probe"]["capabilities"][FETCH] =
-        json!({"egressProfile": {"drn": PUSHED}});
-    deployment.policies.push_str(&format!(
-        r#"@id("push") permit(principal == Dekopon::Principal::"alice",
-            action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"{PUSHED}")
-            when {{ context.selection == "egress" }};"#
-    ));
+    deployment.enable_egress();
     let broker = deployment.serving().await;
 
     for (service, token) in [(&a, TOKEN_A), (&b, TOKEN_B)] {

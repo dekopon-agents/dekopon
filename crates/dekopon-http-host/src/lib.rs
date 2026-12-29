@@ -1060,8 +1060,10 @@ impl BoundCredential {
 
     fn matches(&self, host: &str, port: u16, scheme: &str) -> bool {
         let matches = match self.assertion.as_ref().map(|assertion| &assertion.issuer) {
-            Some(BearerIssuer::Site(_)) => authority_matches,
-            Some(BearerIssuer::Control { .. }) | None => exact_authority_matches,
+            Some(BearerIssuer::Site(_)) if !self.pushes_egress() => authority_matches,
+            Some(BearerIssuer::Site(_) | BearerIssuer::Control { .. }) | None => {
+                exact_authority_matches
+            }
         };
         self.destinations
             .iter()

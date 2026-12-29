@@ -269,3 +269,49 @@ async fn check_and_boot_name_every_login_that_cannot_cover_its_hosts() {
         }
     }
 }
+
+#[tokio::test]
+async fn an_egress_push_requires_exact_hosts_for_named_and_host_selected_bearers() {
+    let keys = LoopbackServer::until_stopped(&response("200 OK", &published().1.to_string()));
+    let mut deployment = deployment(&TestTls::new(), &keys);
+    let mut fixed = deployment.secrets[0].clone();
+    fixed["drn"] = json!(LOGIN_A);
+    fixed["bindings"][0]["id"] = json!("fixed");
+    fixed["source"].as_object_mut().unwrap().remove("menu");
+    fixed["source"]["claims"] = json!({
+        "sub": "buyer", "org": "shop", "role": "buyer", "email": "buyer@example.test"
+    });
+    deployment.secrets.push(fixed);
+    deployment.list(
+        "http-probe",
+        json!({"default":[LOGIN_A, NO_LOGIN],"pick":[ROLES]}),
+    );
+    deployment.secrets[1]["destinations"] = json!(["outside.example"]);
+    deployment.secrets[1]["bindings"][0]["allowedHosts"] = json!(["outside.example"]);
+    let broker = deployment.serving().await;
+    deployment.enable_egress();
+    deployment.write();
+    let path = deployment.config();
+    for report in [
+        crate::check(&path, None, None).await,
+        candidate_or_refusal(&path, Mode::Boot).await.1,
+    ] {
+        let [BrokerdError::Credentials { problems }] = report.problems.as_slice() else {
+            panic!("expected credential conflicts: {report:?}");
+        };
+        assert_eq!(problems.len(), 2);
+        for secret in [ROLES, LOGIN_A] {
+            let expected = dekopon_broker::CredentialProblem::WildcardEgressBearer {
+                provider: "http-probe".parse().unwrap(),
+                capability: FETCH.parse().unwrap(),
+                secret: dekopon_core::SecretDrn::parse_entry(secret.into()).unwrap(),
+            };
+            assert!(
+                problems
+                    .iter()
+                    .any(|problem| problem.file == path && problem.problem == expected)
+            );
+        }
+    }
+    assert_eq!(reloaded(&broker).await.1, Reload::Refused);
+}
