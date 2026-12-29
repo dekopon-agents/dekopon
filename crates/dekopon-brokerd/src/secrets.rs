@@ -7,10 +7,15 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
+use aws_credential_types::Credentials;
+use aws_sigv4::{
+    http_request::{SignableBody, SignableRequest, SigningSettings, sign},
+    sign::v4,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_broker::{
     AuthenticatedContext, BrokerBuildError, LoginFailure, MAX_SECRET_BINDINGS, SecretCatalog,
@@ -29,7 +34,6 @@ use dekopon_core::{
 };
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use futures_util::StreamExt as _;
-use hmac::{Hmac, KeyInit as _, Mac as _};
 use reqwest::{
     Url,
     header::{self, HeaderName},
@@ -41,11 +45,7 @@ use serde::{
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use time::{
-    OffsetDateTime,
-    format_description::{BorrowedFormatItem, well_known::Rfc3339},
-    macros::format_description,
-};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     fs::OpenOptions,
     io::AsyncReadExt as _,
@@ -119,8 +119,6 @@ impl RefreshError {
         }
     }
 }
-
-type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 enum SecretMapApiVersion {
@@ -1261,11 +1259,8 @@ impl MapResolver {
                 reject_bootstrap_reflection(
                     material,
                     &[
-                        credentials.secret_access_key.expose(),
-                        credentials
-                            .session_token
-                            .as_ref()
-                            .map_or("", |token| token.expose()),
+                        credentials.secret_access_key(),
+                        credentials.session_token().unwrap_or(""),
                     ],
                 )
             }
@@ -1304,11 +1299,8 @@ impl MapResolver {
                             .ok_or(SourceError::Missing)?,
                     )?,
                     &[
-                        credentials.secret_access_key.expose(),
-                        credentials
-                            .session_token
-                            .as_ref()
-                            .map_or("", |token| token.expose()),
+                        credentials.secret_access_key(),
+                        credentials.session_token().unwrap_or(""),
                     ],
                 )
             }
@@ -1490,7 +1482,7 @@ impl MapResolver {
         &self,
         client: &reqwest::Client,
         row: AwsPost<'_>,
-    ) -> Result<(Value, AwsCredentialsFile), SourceError> {
+    ) -> Result<(Value, Credentials), SourceError> {
         let AwsPost {
             endpoint,
             region,
@@ -1500,70 +1492,52 @@ impl MapResolver {
             body,
             timeout_ms,
         } = row;
-        let credentials = read_aws_credentials(credentials_file, self.expected_uid).await?;
+        let file = read_aws_credentials(credentials_file, self.expected_uid).await?;
+        let credentials = Credentials::new(
+            file.access_key_id,
+            file.secret_access_key.into_inner(),
+            file.session_token.map(Redacted::into_inner),
+            None,
+            "credentialsFile",
+        );
         let url = endpoint_url(endpoint, true)?;
-        let host = url.host_str().ok_or(SourceError::Config)?;
-        let authority = url
-            .port()
-            .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
         let body = serde_json::to_vec(&body)
             .map_err(|source| classified(SourceError::Malformed, &source))?;
-        let now = OffsetDateTime::now_utc();
-        const AMZ: &[BorrowedFormatItem<'_>] =
-            format_description!("[year][month][day]T[hour][minute][second]Z");
-        const DAY: &[BorrowedFormatItem<'_>] = format_description!("[year][month][day]");
-        let amz_date = now
-            .format(AMZ)
-            .map_err(|source| classified(SourceError::Internal, &source))?;
-        let date = now
-            .format(DAY)
-            .map_err(|source| classified(SourceError::Internal, &source))?;
-        let payload_hash = hex_sha256(&body);
-        let mut canonical_headers = format!(
-            "content-type:application/x-amz-json-1.1\nhost:{authority}\nx-amz-date:{amz_date}\n"
-        );
-        let mut signed_headers = "content-type;host;x-amz-date".to_owned();
-        if let Some(token) = &credentials.session_token {
-            canonical_headers.push_str(&format!("x-amz-security-token:{}\n", token.expose()));
-            signed_headers.push_str(";x-amz-security-token");
+        let headers = [
+            ("content-type", "application/x-amz-json-1.1"),
+            ("x-amz-target", target),
+        ];
+        let identity = credentials.clone().into();
+        let params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(region)
+            .name(service)
+            .time(SystemTime::now())
+            .settings(SigningSettings::default())
+            .build()
+            .map_err(|source| classified(SourceError::Internal, &source))?
+            .into();
+        let (instructions, _) =
+            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                let request = SignableRequest::new(
+                    "POST",
+                    url.as_str(),
+                    headers.into_iter(),
+                    SignableBody::Bytes(&body),
+                )?;
+                sign(request, &params)
+            })
+            .map_err(|source| classified(SourceError::Internal, &source))?
+            .into_parts();
+        let mut request = client.post(url).body(body);
+        for (name, value) in headers {
+            request = request.header(name, value);
         }
-        canonical_headers.push_str(&format!("x-amz-target:{target}\n"));
-        signed_headers.push_str(";x-amz-target");
-        let canonical_request = format!(
-            "POST\n{}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
-            if url.path().is_empty() {
-                "/"
-            } else {
-                url.path()
-            }
-        );
-        let scope = format!("{date}/{region}/{service}/aws4_request");
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-            hex_sha256(canonical_request.as_bytes())
-        );
-        let date_key = hmac(
-            format!("AWS4{}", credentials.secret_access_key.expose()).as_bytes(),
-            date.as_bytes(),
-        )?;
-        let region_key = hmac(&date_key, region.as_bytes())?;
-        let service_key = hmac(&region_key, service.as_bytes())?;
-        let signing_key = hmac(&service_key, b"aws4_request")?;
-        let signature = hex(&hmac(&signing_key, string_to_sign.as_bytes())?);
-        let authorization = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
-            credentials.access_key_id
-        );
-        let mut request = client
-            .post(url)
-            .header(header::CONTENT_TYPE, "application/x-amz-json-1.1")
-            .header(header::HOST, authority)
-            .header("x-amz-date", amz_date)
-            .header("x-amz-target", target)
-            .header(header::AUTHORIZATION, authorization)
-            .body(body);
-        if let Some(token) = &credentials.session_token {
-            request = request.header("x-amz-security-token", token.expose());
+        for signed in instructions.into_parts().0 {
+            let mut value = header::HeaderValue::from_str(signed.value())
+                .map_err(|source| classified(SourceError::Malformed, &source))?;
+            value.set_sensitive(true);
+            request = request.header(signed.name(), value);
         }
         let value = bounded_json(request, timeout_ms).await?;
         Ok((value, credentials))
@@ -3924,13 +3898,6 @@ fn crc32c(bytes: &[u8]) -> u32 {
         }
     }
     !crc
-}
-
-fn hmac(key: &[u8], value: &[u8]) -> Result<Vec<u8>, SourceError> {
-    let mut mac = HmacSha256::new_from_slice(key)
-        .map_err(|source| classified(SourceError::Internal, &source))?;
-    mac.update(value);
-    Ok(mac.finalize().into_bytes().to_vec())
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
