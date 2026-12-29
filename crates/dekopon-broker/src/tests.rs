@@ -323,6 +323,7 @@ fn policy_http_scope_values_are_bounded() {
         allow_plaintext_loopback: false,
         propagate_trace: false,
         request_templates: Vec::new(),
+        web_socket: None,
         signed_download: None,
     };
     assert!(super::validate_set_constraints(&constrain(valid.clone())).is_ok());
@@ -713,6 +714,7 @@ fn sent(
         vm_session: None,
         credential_injected: false,
         usage: None,
+        web_socket: None,
     }
 }
 
@@ -862,6 +864,7 @@ fn chat_slots_render_the_attested_scope_in_each_transport_s_api_form() {
         max_response_bytes: 1024,
         allow_plaintext_loopback: false,
         propagate_trace: false,
+        web_socket: None,
         signed_download: None,
         request_templates: vec![
             serde_json::from_value::<RequestTemplate>(serde_json::json!({
@@ -921,6 +924,7 @@ fn chat_slots_render_the_attested_scope_in_each_transport_s_api_form() {
     );
     let untemplated = HttpConstraints {
         request_templates: Vec::new(),
+        web_socket: None,
         signed_download: None,
         ..every_slot
     };
@@ -1601,6 +1605,7 @@ fn http_probe_set() -> ConstraintSet {
                 allow_plaintext_loopback: true,
                 propagate_trace: false,
                 request_templates: Vec::new(),
+                web_socket: None,
                 signed_download: None,
             }),
             ..ExecutionConstraints::default()
@@ -3757,4 +3762,26 @@ async fn only_an_attested_chat_with_shared_workspace_read_can_open_a_pool_by_spo
         "spool/next"
     );
     assert!(other.stat(&path).unwrap().is_none());
+}
+
+#[test]
+fn a_timed_out_call_that_opened_a_stream_says_it_may_have_gone_through() {
+    let mut call = sent("GET", "api.example:443", Some(101));
+    call.web_socket = Some(
+        serde_json::from_value(serde_json::json!({
+            "openMs": 100, "sentBytes": 1, "receivedBytes": 0, "end": "callEnded"
+        }))
+        .unwrap(),
+    );
+    let timeout = BrokerHostError::Timeout {
+        operation: "exchange".to_owned(),
+        timeout_ms: 100,
+    };
+    assert_eq!(
+        provider_failure_detail(&timeout, &[call]),
+        Some(ProviderFailureDetail::new(
+            "provider-timeout",
+            "The WebSocket to api.example was sent and answered, so it may have gone through. Check before trying again."
+        ))
+    );
 }

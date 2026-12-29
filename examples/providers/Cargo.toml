@@ -8,6 +8,7 @@ members = [
     "gateway-control",
     "http-probe",
     "http-raw-probe",
+    "socket-probe",
     "storage-probe",
 ]
 

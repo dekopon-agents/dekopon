@@ -294,26 +294,42 @@ impl WorkClock {
     }
 }
 
-impl StoreState {
+impl ReaderResource {
+    pub(crate) async fn read(
+        &self,
+        stdio: &mut StdioState,
+        spawn: &mut crate::spawn::SpawnState,
+        max: u32,
+    ) -> wasmtime::Result<Vec<u8>> {
+        if max == 0 {
+            return Err(StdioTrap::ZeroRead.into());
+        }
+        let length = usize::try_from(max.min(MAX_READ_BYTES))?;
+        match self {
+            Self::Stdin => stdio.read_stdin(length).await,
+            Self::Child(generation) => spawn.read_child(*generation, length).await,
+        }
+    }
+}
+
+impl StdioState {
     async fn read_stdin(&mut self, length: usize) -> wasmtime::Result<Vec<u8>> {
-        let Some(stream) = self.stdio.stdin.as_mut() else {
+        let Some(stream) = self.stdin.as_mut() else {
             return Ok(Vec::new());
         };
         let mut buffer = vec![0; length];
-        let parked = self.stdio.clock.park();
         let read = stream.read(&mut buffer).await;
-        drop(parked);
         match read {
             Ok(count) => {
                 buffer.truncate(count);
-                self.stdio.stdin_trace.record(&buffer);
+                self.stdin_trace.record(&buffer);
                 if count == 0 {
-                    self.stdio.stdin = None;
+                    self.stdin = None;
                 }
                 Ok(buffer)
             }
             Err(error) => {
-                self.stdio.stdin = None;
+                self.stdin = None;
                 Err(StdioTrap::StdinReadFailed { kind: error.kind() }.into())
             }
         }
@@ -326,15 +342,11 @@ impl wit::HostReader for StoreState {
         resource: Resource<ReaderResource>,
         max: u32,
     ) -> wasmtime::Result<Vec<u8>> {
-        self.table.get(&resource)?;
-        if max == 0 {
-            return Err(StdioTrap::ZeroRead.into());
-        }
-        let length = usize::try_from(max.min(MAX_READ_BYTES))?;
-        match self.table.get(&resource)? {
-            ReaderResource::Stdin => self.read_stdin(length).await,
-            &ReaderResource::Child(generation) => self.read_child(generation, length).await,
-        }
+        let _parked = self.stdio.clock.park();
+        self.table
+            .get(&resource)?
+            .read(&mut self.stdio, &mut self.spawn, max)
+            .await
     }
 
     async fn drop(&mut self, resource: Resource<ReaderResource>) -> wasmtime::Result<()> {

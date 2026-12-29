@@ -41,6 +41,10 @@ Plaintext HTTP reaches only loopback and [listed hosts](../crates/dekopon-broker
 Trust the endpoint. It can log your token or return it re-encoded to the model. Basic authentication
 sends the password. Give each credential the narrowest upstream scope.
 
+For WebSockets the broker checks messages and the close reason together. If a login spans
+messages, the provider has already seen the prefix when the broker stops the call. Inserting
+bytes between the parts defeats this check.
+
 ### VM test logins
 
 Put `drn:secret:shop/login/*` on a `signedJwt` VM login and in the agent’s `pick` list.

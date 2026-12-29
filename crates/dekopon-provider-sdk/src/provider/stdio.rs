@@ -31,6 +31,12 @@ pub fn stdin() -> Option<Stdin> {
 
 impl Stdin {
     #[cfg(target_arch = "wasm32")]
+    pub(crate) fn reader(&self) -> &streams::Reader {
+        let Source::Guest(reader) = &self.0;
+        reader
+    }
+
+    #[cfg(target_arch = "wasm32")]
     pub(crate) const fn from_guest(reader: streams::Reader) -> Self {
         Self(Source::Guest(reader))
     }
@@ -157,7 +163,7 @@ fn write_stderr(text: &str) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn write_stderr(text: &str) {
+pub(crate) fn write_stderr(text: &str) {
     native::append_stderr(text);
 }
 

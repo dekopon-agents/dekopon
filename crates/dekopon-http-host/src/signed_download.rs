@@ -165,7 +165,7 @@ impl Destination {
                     body: vec![],
                 },
                 &grant,
-                None,
+                super::RequestKind::Buffered,
             )
             .await
             .map_err(|error| match error.code {
@@ -583,6 +583,7 @@ impl BufferedHttpClient {
                 vm_session: None,
                 credential_injected: false,
                 usage: None,
+                web_socket: None,
             });
             #[cfg(feature = "native-test")]
             let scripted = self.test_transport.as_ref().map(|transport| {
@@ -1103,6 +1104,7 @@ mod tests {
             allow_plaintext_loopback: true,
             propagate_trace: false,
             request_templates: vec![],
+            web_socket: None,
             signed_download: Some(SignedDownload::GithubActionsLogsV1),
         }
     }

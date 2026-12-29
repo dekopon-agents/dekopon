@@ -57,6 +57,7 @@ impl ResponseCharge {
 struct MemoryCharge {
     budget: Option<Arc<MemoryBudget>>,
     responses: Arc<ResponseCharge>,
+    socket: Arc<ResponseCharge>,
     peak: usize,
     released: Option<(usize, usize)>,
 }
@@ -66,6 +67,7 @@ impl MemoryCharge {
         Self {
             budget,
             responses: Arc::default(),
+            socket: Arc::default(),
             peak: 0,
             released: None,
         }
@@ -97,7 +99,10 @@ impl MemoryCharge {
     fn release(&mut self) {
         if let Some(budget) = self.budget.take() {
             let held = self.responses.held.swap(0, Ordering::Relaxed);
-            let used = budget.used.fetch_sub(self.peak + held, Ordering::Relaxed);
+            let socket = self.socket.held.swap(0, Ordering::Relaxed);
+            let used = budget
+                .used
+                .fetch_sub(self.peak + held + socket, Ordering::Relaxed);
             self.released = Some((budget.maximum, used));
         }
     }
@@ -206,12 +211,32 @@ impl MemoryLimiter {
         Some(Arc::new(move |bytes| responses.grow(&budget, bytes)))
     }
 
+    pub(super) fn socket_reserve(&self) -> Option<BodyReserve> {
+        let budget = Arc::clone(self.charge.budget.as_ref()?);
+        let socket = Arc::clone(&self.charge.socket);
+        Some(Arc::new(move |bytes| socket.grow(&budget, bytes)))
+    }
+
+    pub(super) fn release_socket(&self) {
+        if let Some(budget) = &self.charge.budget {
+            let held = self.charge.socket.held.swap(0, Ordering::Relaxed);
+            budget.used.fetch_sub(held, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn release_responses(&self) {
         self.charge.release_responses();
     }
 
     pub(super) fn check_responses(&mut self) -> Result<(), BudgetRefusal> {
-        match self.charge.responses.refusal.get().copied() {
+        match self
+            .charge
+            .responses
+            .refusal
+            .get()
+            .or_else(|| self.charge.socket.refusal.get())
+            .copied()
+        {
             Some(refusal) => {
                 self.record_refusal(refusal);
                 Err(refusal)

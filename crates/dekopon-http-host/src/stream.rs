@@ -516,7 +516,9 @@ impl BufferedHttpClient {
         lengths: RequestLengths,
         directory: &AssetDirectory,
     ) -> Result<StreamedResponse, HttpError> {
-        let (prepared, grant, index) = self.authorize_request(head, Some(lengths)).await?;
+        let (prepared, grant, index) = self
+            .authorize_request(head, super::RequestKind::Streamed(lengths))
+            .await?;
         let mut spool = directory
             .allocate()
             .await
@@ -935,6 +937,7 @@ mod tests {
                 allow_plaintext_loopback: true,
                 propagate_trace: false,
                 request_templates: Vec::new(),
+                web_socket: None,
                 signed_download: None,
             },
             credential,
@@ -1329,6 +1332,7 @@ mod tests {
                 allow_plaintext_loopback: false,
                 propagate_trace: false,
                 request_templates: Vec::new(),
+                web_socket: None,
                 signed_download: None,
             },
             HttpHostCeilings {
@@ -2198,6 +2202,7 @@ mod tests {
             allow_plaintext_loopback: false,
             propagate_trace: false,
             request_templates: Vec::new(),
+            web_socket: None,
             signed_download: None,
         };
         let mut client = BufferedHttpClient::authorized(
@@ -2453,6 +2458,7 @@ mod tests {
                     allow_plaintext_loopback: false,
                     propagate_trace: false,
                     request_templates: Vec::new(),
+                    web_socket: None,
                     signed_download: None,
                 },
                 HttpHostCeilings {
@@ -2531,6 +2537,7 @@ mod tests {
                 allow_plaintext_loopback: false,
                 propagate_trace: false,
                 request_templates: Vec::new(),
+                web_socket: None,
                 signed_download: None,
             },
             HttpHostCeilings::default(),

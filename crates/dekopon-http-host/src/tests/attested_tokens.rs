@@ -294,7 +294,7 @@ async fn a_request_outside_the_binding_is_refused_before_signing() {
         total: 1,
     };
     let streamed = client()
-        .authorize_request(&mut request, Some(lengths))
+        .authorize_request(&mut request, crate::RequestKind::Streamed(lengths))
         .await;
     assert_eq!(streamed.err().unwrap().code, ErrorCode::Denied);
     assert_eq!(signed.load(Ordering::Relaxed), 0);

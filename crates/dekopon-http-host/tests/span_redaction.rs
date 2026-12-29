@@ -30,6 +30,7 @@ async fn http_span_carries_evidence_fields_and_no_payload() {
             max_response_bytes: 64 * 1024,
             allow_plaintext_loopback: true,
             request_templates: Vec::new(),
+            web_socket: None,
             signed_download: None,
         },
         HttpHostCeilings::default(),
@@ -253,6 +254,7 @@ fn get_grant(hosts: &[&str]) -> HttpConstraints {
         max_response_bytes: 64 * 1024,
         allow_plaintext_loopback: true,
         request_templates: Vec::new(),
+        web_socket: None,
         signed_download: None,
     }
 }

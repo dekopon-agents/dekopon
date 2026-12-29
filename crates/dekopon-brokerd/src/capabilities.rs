@@ -44,6 +44,7 @@ pub struct HttpPatch {
     pub allow_plaintext_loopback: Option<bool>,
     pub propagate_trace: Option<bool>,
     pub request_templates: Option<Vec<RequestTemplate>>,
+    pub web_socket: Option<dekopon_capability::WebSocketLimits>,
     pub signed_download: Option<dekopon_capability::SignedDownload>,
 }
 
@@ -91,6 +92,7 @@ impl ConstraintsPatch {
                             .max_response_bytes
                             .ok_or_else(|| missing("http.maxResponseBytes"))?,
                         signed_download: http.signed_download,
+                        web_socket: http.web_socket,
                         allow_plaintext_loopback: http.allow_plaintext_loopback.unwrap_or(false),
                         propagate_trace: http.propagate_trace.unwrap_or(false),
                         request_templates: http.request_templates.unwrap_or_default(),
@@ -123,6 +125,7 @@ impl HttpPatch {
                 .or(base.allow_plaintext_loopback),
             propagate_trace: self.propagate_trace.or(base.propagate_trace),
             signed_download: self.signed_download.or(base.signed_download),
+            web_socket: self.web_socket,
             request_templates: self
                 .request_templates
                 .clone()
@@ -133,6 +136,8 @@ impl HttpPatch {
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum CapabilityProblem {
+    #[error("capabilities.{provider}.constraints sets http.webSocket, set it on each capability")]
+    ProviderWideWebSocket { provider: ProviderId },
     #[error("capabilities.{provider} names a provider no loaded manifest declares")]
     UnknownProvider { provider: ProviderId },
     #[error(
@@ -154,7 +159,9 @@ impl CapabilityProblem {
     pub const fn is_unloaded_name(&self) -> bool {
         match self {
             Self::UnknownProvider { .. } => true,
-            Self::UnknownCapability { .. } | Self::MissingField { .. } => false,
+            Self::ProviderWideWebSocket { .. }
+            | Self::UnknownCapability { .. }
+            | Self::MissingField { .. } => false,
         }
     }
 }
@@ -175,6 +182,17 @@ pub fn constraint_sets<'a>(
     let mut sets = BTreeMap::new();
     let mut problems = Vec::new();
     for (provider, block) in providers {
+        let mut base = block.constraints.clone().unwrap_or_default();
+        if base
+            .http
+            .as_mut()
+            .and_then(|http| http.web_socket.take())
+            .is_some()
+        {
+            problems.push(CapabilityProblem::ProviderWideWebSocket {
+                provider: provider.clone(),
+            });
+        }
         let Some(declared) = manifest(provider) else {
             problems.push(CapabilityProblem::UnknownProvider {
                 provider: provider.clone(),
@@ -193,7 +211,6 @@ pub fn constraint_sets<'a>(
             let Some(listed) = block.capabilities.get(capability.id) else {
                 continue;
             };
-            let base = block.constraints.clone().unwrap_or_default();
             match listed.constraints.over(&base).complete(capability.id) {
                 Ok(constraints) => {
                     sets.insert(
@@ -424,5 +441,59 @@ absent:
         let absent: HttpPatch = serde_yaml::from_str("allowedHosts: [api.github.com]").unwrap();
         assert_eq!(absent.signed_download, None);
         assert!(serde_yaml::from_str::<HttpPatch>("signedDownload: arbitrary-hosts").is_err());
+    }
+
+    #[test]
+    fn an_empty_web_socket_block_takes_every_default() {
+        let (sets, problems) = resolve(&format!(
+            "{DEFAULTS}  capabilities:\n    gh.issue.comment: {{constraints: {{http: {{webSocket: {{}}}}}}}}"
+        ));
+        assert!(problems.is_empty());
+        let http = sets[&id("gh.issue.comment")]
+            .constraints
+            .http
+            .as_ref()
+            .unwrap();
+        assert_eq!(http.web_socket, Some(Default::default()));
+        assert!(http.validate().is_ok());
+        for invalid in ["webSocket: {maxOpenMs: 0}", "webSocket: {maxSent: 1}"] {
+            assert!(serde_yaml::from_str::<HttpPatch>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn web_socket_without_get_is_refused() {
+        let (sets, _) = resolve(&format!(
+            "{DEFAULTS}  capabilities:\n    gh.issue.comment: {{constraints: {{http: {{webSocket: {{}}, allowedMethods: [POST]}}}}}}"
+        ));
+        assert_eq!(
+            sets[&id("gh.issue.comment")]
+                .constraints
+                .http
+                .as_ref()
+                .unwrap()
+                .validate(),
+            Err(dekopon_capability::HttpConstraintsError::WebSocketNeedsGet)
+        );
+    }
+
+    #[test]
+    fn a_provider_wide_web_socket_is_refused() {
+        let (sets, problems) = resolve(&format!(
+            "{DEFAULTS}      webSocket: {{}}\n  capabilities:\n    gh.repo.read: {{}}"
+        ));
+        assert!(matches!(
+            problems.as_slice(),
+            [CapabilityProblem::ProviderWideWebSocket { .. }]
+        ));
+        assert!(
+            sets[&id("gh.repo.read")]
+                .constraints
+                .http
+                .as_ref()
+                .unwrap()
+                .web_socket
+                .is_none()
+        );
     }
 }

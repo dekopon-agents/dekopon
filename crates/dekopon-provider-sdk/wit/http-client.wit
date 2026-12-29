@@ -6,3 +6,9 @@ world http-client {
     import dekopon:stdio/streams@0.1.0;
     import dekopon:http/client@1.1.0;
 }
+
+world websocket-client {
+    import dekopon:stdio/streams@0.1.0;
+    import dekopon:http/client@1.1.0;
+    import dekopon:http/websocket@1.1.0;
+}

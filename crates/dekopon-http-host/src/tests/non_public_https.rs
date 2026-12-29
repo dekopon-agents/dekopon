@@ -48,7 +48,10 @@ async fn a_host_ca_leaves_public_https_open() {
         BufferedHttpClient::authorized(grant.clone(), ceilings, Duration::from_secs(5)).unwrap();
     client.resolver_answer = Some(vec![address("93.184.216.34", 443)]);
     let mut request = super::support::json_request("GET", "https://public.example/", b"");
-    let prepared = client.prepare(&mut request, &grant, None).await.unwrap();
+    let prepared = client
+        .prepare(&mut request, &grant, crate::RequestKind::Buffered)
+        .await
+        .unwrap();
     client
         .pinned_client(&prepared, Duration::from_secs(5))
         .unwrap();
@@ -224,7 +227,10 @@ async fn a_listed_port_443_opens_a_private_address_on_that_port_only() {
             headers: Vec::new(),
             body: Vec::new(),
         };
-        let error = client.prepare(&mut request, &grant, None).await.err();
+        let error = client
+            .prepare(&mut request, &grant, crate::RequestKind::Buffered)
+            .await
+            .err();
         assert_eq!(error.map(|error| error.code), refused, "{uri}");
     }
 }

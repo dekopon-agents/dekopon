@@ -28,6 +28,7 @@ mod random;
 pub mod signed_download;
 mod spawn;
 mod storage;
+pub mod web_socket;
 
 pub use provider::{
     Alias, Capability, Code, Failure, Needs, Proposal, Provider, SdkFailure, Stdin, Stdout, Usage,

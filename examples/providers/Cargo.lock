@@ -231,6 +231,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dekopon-socket-probe-provider"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "dekopon-provider-sdk",
+ "schemars",
+ "serde",
+]
+
+[[package]]
 name = "dekopon-storage-probe-provider"
 version = "0.1.0"
 dependencies = [

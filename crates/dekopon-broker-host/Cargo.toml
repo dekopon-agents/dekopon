@@ -38,6 +38,8 @@ tokio.workspace = true
 wasmtime = { workspace = true, features = ["async"] }
 
 [dev-dependencies]
+tokio-tungstenite.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
 dekopon-core = { workspace = true, features = ["tls"] }
 wasm-encoder = "=0.262.0"
 # Inline adversarial components exercise post-return traps and fuel cancellation, not guest builds.

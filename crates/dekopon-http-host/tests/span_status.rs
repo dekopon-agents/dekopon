@@ -19,6 +19,7 @@ fn client(authorities: &[&str], max_requests: u32) -> BufferedHttpClient {
             max_response_bytes: 64 * 1024,
             allow_plaintext_loopback: true,
             request_templates: Vec::new(),
+            web_socket: None,
             signed_download: None,
         },
         HttpHostCeilings::default(),

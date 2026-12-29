@@ -719,6 +719,7 @@ async fn a_panicking_connection_leaves_the_broker_serving_the_next() {
         allow_plaintext_loopback: true,
         propagate_trace: false,
         request_templates: Vec::new(),
+        web_socket: None,
         signed_download: None,
     });
     let registry = BrokerProviderRegistry::load(
@@ -1660,16 +1661,22 @@ fn spawn_catalog() -> ConstraintCatalog {
     .expect("both fixture capabilities have constraints")
 }
 
-fn spawn_policy() -> PolicyEngine {
-    let world = PolicyWorld::new(
+fn spawn_world(capabilities: impl IntoIterator<Item = (CapabilityId, ProviderId)>) -> PolicyWorld {
+    PolicyWorld::new(
         ["caller", "cpetersen"]
             .into_iter()
             .map(|name| name.parse().unwrap()),
+        capabilities,
+    )
+    .expect("spawn policy world")
+}
+
+fn spawn_policy() -> PolicyEngine {
+    let world = spawn_world(
         ["cli-probe.upper", "cli-probe.write"]
             .into_iter()
             .map(|name| (name.parse().unwrap(), "cli-probe".parse().unwrap())),
-    )
-    .expect("spawn policy world");
+    );
     PolicyEngine::new(
         &format!(
             "{POLICY}\n@id(\"chat-agent-write\")\npermit(principal == Dekopon::Principal::\"cpetersen\", action == Dekopon::Action::\"cli-probe.write\", resource == Dekopon::Provider::\"cli-probe\") when {{ context.via == \"caller\" && context.agent == \"chat-agent\" && context has trigger && context.trigger == \"message\" }};"
@@ -1721,6 +1728,41 @@ impl SpawnBroker {
         let registry = BrokerProviderRegistry::load([component.path()], host_limits)
             .await
             .expect("spawn fixture loads");
+        Self::with_registry(
+            broker_principal,
+            max_connections,
+            component,
+            registry,
+            policy,
+            catalog,
+        )
+    }
+
+    async fn leg(&self, claim: Attestation) -> (Arc<BrokerLeg>, Arc<ProbeJobs>) {
+        let client = BrokerClient::new(&self.socket, current_uid(), server_limits().frame)
+            .expect("real broker client");
+        let control = Arc::new(ProbeJobs {
+            leg: parking_lot::Mutex::new(None),
+            result: parking_lot::Mutex::new(None),
+        });
+        let leg = Arc::new(
+            BrokerLeg::connect(client, Some(claim))
+                .await
+                .expect("broker-owned probe surface")
+                .with_job_control(Arc::clone(&control) as Arc<dyn JobControl>),
+        );
+        *control.leg.lock() = Some(Arc::downgrade(&leg));
+        (leg, control)
+    }
+
+    fn with_registry(
+        broker_principal: &str,
+        max_connections: usize,
+        component: tempfile::NamedTempFile,
+        registry: BrokerProviderRegistry,
+        policy: PolicyEngine,
+        catalog: ConstraintCatalog,
+    ) -> Self {
         install_capture();
         let broker = Arc::new(
             Broker::new(
@@ -1842,6 +1884,114 @@ impl JobControl for ProbeJobs {
     }
 }
 
+async fn invoke_parent(leg: Arc<BrokerLeg>) -> CapabilityCallResult {
+    let (stdout, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let tree = TreeContext::new(
+                Limits::default(),
+                CallBudget::new(64),
+                dekopon_test_support::shell_threads(),
+            );
+            leg.invoke(
+                CommandProposal::new("cli-probe.upper", json!({}), None),
+                Streams {
+                    stdin: None,
+                    stdout: stdout.into(),
+                },
+                &tree,
+            )
+        }),
+    )
+    .await
+    .expect("gateway child terminates")
+    .expect("blocking worker joins")
+}
+
+#[path = "../../../dekopon-broker-host/tests/fixture/web_socket.rs"]
+mod web_socket;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_call_and_a_job_each_stream_their_piped_input() {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let peer = web_socket::Peer::bind().await;
+    let component = spawn_component::component_for(&format!(
+        "printf nested | socketprobe {0}; printf job | socketprobe {0} & wait $!",
+        peer.uri
+    ));
+    let registry = BrokerProviderRegistry::load_with_options(
+        [
+            component.path(),
+            &provider_fixture("socket-probe-provider.wasm"),
+        ],
+        BrokerHostLimits::default(),
+        None,
+        &BrokerHostOptions {
+            loopback_https_pin: Some(peer.pin.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let socket = ConstraintSet {
+        provider: "socket-probe".parse().unwrap(),
+        effect: EffectKind::ExternalWrite,
+        risk: RiskLevel::High,
+        constraints: peer.constraints.clone(),
+        egress_profile: None,
+    };
+    let capabilities = [
+        ("cli-probe.upper".parse().unwrap(), probe_constraint_set()),
+        ("socket-probe.exchange".parse().unwrap(), socket),
+    ];
+    let world = spawn_world(
+        capabilities
+            .iter()
+            .map(|(id, set): &(CapabilityId, _)| (id.clone(), set.provider.clone())),
+    );
+    let policy = PolicyEngine::new(
+        &format!(
+        r#"{POLICY}
+        @id("stream")
+        permit(principal, action == Dekopon::Action::"socket-probe.exchange", resource == Dekopon::Provider::"socket-probe");"#
+        ),
+        &world,
+    ).unwrap();
+    let broker = SpawnBroker::with_registry(
+        "broker-stream",
+        4,
+        component,
+        registry,
+        policy,
+        ConstraintCatalog::new(capabilities).unwrap(),
+    );
+    let (leg, control) = broker.leg(session()).await;
+    assert!(leg.is_granted("socket-probe.exchange"));
+    let server = async {
+        for input in ["nested", "job"] {
+            let mut socket = peer.accept().await;
+            assert_eq!(
+                socket.next().await.unwrap().unwrap(),
+                Message::binary(input.as_bytes().to_vec())
+            );
+            socket.close(None).await.unwrap();
+        }
+    };
+    let (result, served) = tokio::join!(
+        invoke_parent(leg),
+        tokio::time::timeout(Duration::from_secs(10), server)
+    );
+    assert!(
+        matches!(result, CapabilityCallResult::Succeeded),
+        "{result:?}"
+    );
+    served.unwrap();
+    assert_eq!(control.result.lock().as_ref().unwrap().exit.get(), 0);
+    broker.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn real_broker_probe_child_and_probe_started_job_refuse_write_on_same_leg() {
     for (broker_principal, script) in [
@@ -1868,45 +2018,12 @@ async fn real_broker_probe_child_and_probe_started_job_refuse_write_on_same_leg(
                 trigger: Trigger::Probe,
             },
         );
-        let client = BrokerClient::new(&broker.socket, current_uid(), server_limits().frame)
-            .expect("real broker client");
-        let control = Arc::new(ProbeJobs {
-            leg: parking_lot::Mutex::new(None),
-            result: parking_lot::Mutex::new(None),
-        });
-        let leg = Arc::new(
-            BrokerLeg::connect(client, Some(claim))
-                .await
-                .expect("broker-owned probe surface")
-                .with_job_control(Arc::clone(&control) as Arc<dyn JobControl>),
-        );
-        *control.leg.lock() = Some(Arc::downgrade(&leg));
+        let (leg, control) = broker.leg(claim).await;
         assert!(
             !leg.is_granted("cli-probe.write"),
             "broker withheld write from probe"
         );
-        let (stdout, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::task::spawn_blocking(move || {
-                let tree = TreeContext::new(
-                    Limits::default(),
-                    CallBudget::new(64),
-                    dekopon_test_support::shell_threads(),
-                );
-                leg.invoke(
-                    CommandProposal::new("cli-probe.upper", json!({}), None),
-                    Streams {
-                        stdin: None,
-                        stdout: stdout.into(),
-                    },
-                    &tree,
-                )
-            }),
-        )
-        .await
-        .expect("gateway child terminates")
-        .expect("blocking worker joins");
+        let result = invoke_parent(leg).await;
         assert!(
             matches!(result, CapabilityCallResult::Exited { status, .. } if status.get() == 127),
             "child's write is unavailable at the leg surface: {result:?}"

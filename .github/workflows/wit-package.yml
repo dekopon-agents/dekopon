@@ -132,6 +132,7 @@ jobs:
               gateway-control) expected+=$'\ndekopon:http/client@1.1.0\ndekopon:settings/config@0.1.0' ;;
               http-probe) expected+=$'\ndekopon:asset/asset@0.1.0\ndekopon:asset-send/named@0.1.0\ndekopon:http/client@1.1.0\ndekopon:http/signed-download@0.1.0' ;;
               http-raw-probe) expected+=$'\ndekopon:asset/asset@0.1.0\ndekopon:http/client@1.1.0' ;;
+              socket-probe) expected+=$'\ndekopon:http/websocket@1.1.0' ;;
               storage-probe) expected+=$'\ndekopon:storage/durable-files@0.2.0' ;;
             esac
             imports="target/wit-package/provider-inspection/$provider.core-imports.txt"
@@ -193,6 +194,7 @@ jobs:
             cmp wit/spawn/spawn.wit "$mirror"
           done
           for mirror in \
+            wit/http/deps/stdio.wit \
             wit/spawn/deps/stdio.wit \
             crates/dekopon-provider-sdk/wit/deps/stdio.wit \
             crates/dekopon-broker-host/wit/deps/stdio.wit

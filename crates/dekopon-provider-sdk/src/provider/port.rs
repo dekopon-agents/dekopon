@@ -5,7 +5,21 @@ use crate::storage::workspace::{
     EntryStat, Expect, Listing, Op, PoolUsage, StageFrom, StorageError,
 };
 
+use crate::web_socket::{NativeSocket, OpenError, Opening, denied};
+
+pub(crate) fn open_web_socket(opening: &Opening) -> Result<NativeSocket, OpenError> {
+    CURRENT.with_borrow_mut(|current| {
+        current
+            .as_mut()
+            .ok_or_else(denied)?
+            .open_web_socket(opening)
+    })
+}
+
 pub trait Port {
+    fn open_web_socket(&mut self, _opening: &Opening) -> Result<NativeSocket, OpenError> {
+        Err(denied())
+    }
     fn now_unix_millis(&mut self) -> u64;
     fn now_nanos(&mut self) -> u64;
     fn fill_random(&mut self, out: &mut [u8]);

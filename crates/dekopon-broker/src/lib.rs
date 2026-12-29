@@ -4741,14 +4741,19 @@ fn provider_failure_detail(
 }
 
 fn write_target(call: &HttpCallEvidence) -> Option<String> {
-    if matches!(call.method.as_str(), "GET" | "HEAD") {
+    if call.web_socket.is_none() && matches!(call.method.as_str(), "GET" | "HEAD") {
         return None;
     }
     let host = call
         .authority
         .strip_suffix(":443")
         .unwrap_or(&call.authority);
-    Some(format!("{} to {host}", call.method))
+    let method = if call.web_socket.is_some() {
+        "WebSocket"
+    } else {
+        &call.method
+    };
+    Some(format!("{method} to {host}"))
 }
 
 fn answered_writes(http_calls: &[HttpCallEvidence]) -> Option<String> {

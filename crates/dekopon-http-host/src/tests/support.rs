@@ -15,6 +15,7 @@ pub(super) fn grant(authority: String, method: &str) -> HttpConstraints {
         allow_plaintext_loopback: true,
         propagate_trace: false,
         request_templates: Vec::new(),
+        web_socket: None,
         signed_download: None,
     }
 }
@@ -58,6 +59,7 @@ pub(super) fn credential_for(authority: &str) -> BoundCredential {
 pub(super) fn templated(authority: &str, template: serde_json::Value) -> HttpConstraints {
     HttpConstraints {
         allowed_methods: vec!["GET".to_owned(), "POST".to_owned()],
+        web_socket: None,
         signed_download: None,
         request_templates: vec![
             serde_json::from_value::<RequestTemplate>(template).expect("template fixture"),
@@ -102,6 +104,10 @@ pub(super) struct ListedLoopback {
 
 impl ListedLoopback {
     pub(super) async fn bind(bind: &str) -> Option<Self> {
+        Self::with_protocol(bind, b"h2").await
+    }
+
+    pub(super) async fn with_protocol(bind: &str, protocol: &[u8]) -> Option<Self> {
         let listener = tokio::net::TcpListener::bind(bind).await.ok()?;
         let address = listener.local_addr().unwrap();
         let authority = format!("localhost:{}", address.port());
@@ -116,7 +122,7 @@ impl ListedLoopback {
                     .into(),
             )
             .unwrap();
-        config.alpn_protocols = vec![b"h2".to_vec()];
+        config.alpn_protocols = vec![protocol.to_vec()];
         let ceilings = HttpHostCeilings {
             extra_ca_bundles: std::sync::Arc::new(vec![certified.cert.pem().into_bytes()]),
             non_public_https: std::sync::Arc::new(vec![
@@ -137,14 +143,16 @@ impl ListedLoopback {
         client.resolver_answer = Some(vec![self.address]);
     }
 
+    pub(super) async fn tls(&self) -> tokio_rustls::server::TlsStream<tokio::net::TcpStream> {
+        let (stream, _) = self.listener.accept().await.unwrap();
+        self.acceptor.accept(stream).await.unwrap()
+    }
+
     pub(super) async fn connection(
         &self,
     ) -> h2::server::Connection<tokio_rustls::server::TlsStream<tokio::net::TcpStream>, bytes::Bytes>
     {
-        let (stream, _) = self.listener.accept().await.unwrap();
-        h2::server::handshake(self.acceptor.accept(stream).await.unwrap())
-            .await
-            .unwrap()
+        h2::server::handshake(self.tls().await).await.unwrap()
     }
 
     pub(super) async fn answer_once(self) -> (http::request::Parts, Vec<u8>) {

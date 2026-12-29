@@ -704,6 +704,7 @@ async fn vm_broker_with(
                     propagate_trace: false,
                     allow_plaintext_loopback: false,
                     request_templates: Vec::new(),
+                    web_socket: None,
                     signed_download: None,
                 }),
                 ..ExecutionConstraints::default()

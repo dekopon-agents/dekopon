@@ -4,7 +4,10 @@ use dekopon_broker::{
     AssetInvocationResult, Attestation, CredentialAccess, CredentialWarning, LoginGap,
 };
 use dekopon_broker_host::{Streams, asset::AssetInputs};
-use dekopon_broker_protocol::gateway_control::{RequestBody, Verifier};
+use dekopon_broker_protocol::{
+    InvocationRequest,
+    gateway_control::{RequestBody, Verifier},
+};
 use dekopon_capability::InvocationOutcome::{self, Denied, Failed, Succeeded};
 use dekopon_core::SecretUseProposal;
 use dekopon_test_support::{CaptureLayer, provider_fixture};
@@ -349,22 +352,40 @@ async fn run_as(
     secret: Option<&str>,
     claim: Attestation,
 ) -> (AssetInvocationResult, String) {
-    let peer = &candidate.ready.identities[&crate::current_uid()];
+    run_with_assets(
+        candidate,
+        login_request(capability, input, secret),
+        claim,
+        AssetInputs::default(),
+        None,
+    )
+    .await
+}
+
+fn login_request(capability: &str, input: Value, secret: Option<&str>) -> InvocationRequest {
     let mut request = generation_invocation("login-call", false);
     request.capability = capability.parse().expect("capability");
     request.input = input;
     request.secret_use = secret.map(|secret| SecretUseProposal::HttpBearer {
         secret: secret.parse().expect("DRN"),
     });
+    request
+}
+
+async fn run_with_assets(
+    candidate: &Candidate,
+    request: InvocationRequest,
+    claim: Attestation,
+    mut assets: AssetInputs,
+    stdin: Option<std::os::fd::OwnedFd>,
+) -> (AssetInvocationResult, String) {
+    let peer = &candidate.ready.identities[&crate::current_uid()];
     let claim = claim.bound_to(request.id.clone());
     let (stdout, mut reader) = std::os::unix::net::UnixStream::pair().expect("stdout pair");
-    let assets = AssetInputs {
-        streams: Some(Streams {
-            stdin: None,
-            stdout: stdout.into(),
-        }),
-        ..Default::default()
-    };
+    assets.streams = Some(Streams {
+        stdin,
+        stdout: stdout.into(),
+    });
     let result = candidate
         .ready
         .broker
@@ -1229,3 +1250,4 @@ async fn check_names_every_command_the_broker_would_refuse_and_none_once_fixed()
 
 mod exchange;
 mod tool_lists;
+mod web_socket_tests;

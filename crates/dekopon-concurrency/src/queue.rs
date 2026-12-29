@@ -84,6 +84,13 @@ impl<T, P> Sender<T, P> {
 }
 
 impl<T> Sender<T, Backpressure> {
+    pub async fn reserve(&self) -> Result<Slot<'_, T>, SendError<()>> {
+        self.inner.reserve().await.map(|permit| Slot {
+            permit,
+            primitive: self.primitive,
+        })
+    }
+
     #[track_caller]
     pub fn send(&self, item: T) -> impl Future<Output = Result<(), SendError<T>>> {
         let take = self.primitive.take(async_now);
