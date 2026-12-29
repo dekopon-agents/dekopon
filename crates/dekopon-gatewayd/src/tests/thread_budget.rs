@@ -2,7 +2,7 @@ use super::*;
 use crate::threads::{Failure, Owner, Work};
 use dekopon_process::{LimitExceeded, ShellThreads};
 
-fn with_thread_cap(runner: Arc<SessionRunner>, maximum: u32) -> Arc<SessionRunner> {
+pub(super) fn with_thread_cap(runner: Arc<SessionRunner>, maximum: u32) -> Arc<SessionRunner> {
     let mut runner = Arc::into_inner(runner).expect("fresh runner");
     runner.shell_threads = ShellThreads::new(maximum, tokio::runtime::Handle::current());
     runner.thread_owner = Owner::new(maximum);

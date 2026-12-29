@@ -45,9 +45,8 @@ pub(super) async fn listing(
     let heads = heads(open, BYTES - text.len() - MORE_BYTES);
     let mut room = BYTES - text.len() - MORE_BYTES - heads.iter().map(String::len).sum::<usize>();
     let deadline = Instant::now() + runtime.limits.timeout;
-    let mut allowance = (runtime.calls.maximum() / 4).saturating_sub(runtime.calls.used());
-    // Each shell also needs a thread for its provider call.
-    let parallel = (runtime.threads.maximum() as usize / 2).max(1);
+    let mut allowance = runtime.calls.maximum() / 4;
+    let mut accounted = runtime.calls.used();
     let mut reads = FuturesOrdered::new();
     for (index, head) in heads.iter().enumerate() {
         text.push_str(head);
@@ -55,18 +54,29 @@ pub(super) async fn listing(
         if !has_word || share < KEYS_BYTES {
             continue;
         }
-        // Shares never shrink, so every following name can also show keys.
-        while allowance >= 2 && reads.len() < parallel && index + reads.len() < heads.len() {
-            let memory = &open[index + reads.len()];
-            reads.push_back(newest_keys(runner, &runtime, &memory.name, deadline));
-            allowance -= 2;
+        if reads.is_empty() {
+            // After all refunds settle, charges beyond answers and denials are failed key queries.
+            let charged = runtime.calls.used();
+            allowance = allowance.saturating_sub(charged.saturating_sub(accounted));
+            accounted = charged;
+            let remaining = allowance.saturating_sub(charged);
+            let pairs = runtime.threads.available() / 2;
+            for memory in open[index..heads.len()]
+                .iter()
+                .take(pairs.min(remaining as usize / 2))
+            {
+                reads.push_back(newest_keys(runner, &runtime, &memory.name, deadline));
+            }
         }
-        let Some(Some(rows)) = reads.next().await else {
-            continue;
+        let rows = match reads.next().await {
+            Some(Lookup::Rows(rows)) => rows,
+            Some(Lookup::Denied) => Vec::new(),
+            Some(Lookup::Failed) | None => continue,
         };
-        // Preserve the two-call selection cost except for unwritten memories, which cost one.
-        if rows.is_empty() {
-            allowance += 1;
+        accounted += 1;
+        // A populated memory needs two units for prompt selection but charges just one call.
+        if !rows.is_empty() {
+            allowance -= 1;
         }
         let mut used = 0;
         for key in rows
@@ -133,12 +143,18 @@ fn heads(open: &[OpenMemory], room: usize) -> Vec<String> {
         .collect()
 }
 
+enum Lookup {
+    Rows(Vec<(String,)>),
+    Denied,
+    Failed,
+}
+
 async fn newest_keys(
     runner: &SessionRunner,
     runtime: &ShellRuntime<Arc<BrokerLeg>>,
     memory: &MemoryName,
     deadline: Instant,
-) -> Option<Vec<(String,)>> {
+) -> Lookup {
     let span = tracing::Span::current();
     let memory = memory.clone();
     let mut runtime = ShellRuntime {
@@ -155,7 +171,7 @@ async fn newest_keys(
             move || {
                 runtime.limits.timeout = deadline.saturating_duration_since(Instant::now());
                 if runtime.limits.timeout.is_zero() {
-                    return None;
+                    return Lookup::Failed;
                 }
                 span.in_scope(|| read_keys(&runtime, &memory))
             },
@@ -169,15 +185,12 @@ async fn newest_keys(
                 class: error.category(),
                 error: &error
             );
-            None
+            Lookup::Failed
         }
     }
 }
 
-fn read_keys(
-    runtime: &ShellRuntime<Arc<BrokerLeg>>,
-    memory: &MemoryName,
-) -> Option<Vec<(String,)>> {
+fn read_keys(runtime: &ShellRuntime<Arc<BrokerLeg>>, memory: &MemoryName) -> Lookup {
     // Bounding the text here keeps even JSON-escaped output under the shell's limit, which would drop every key.
     let keys = format!(
         "{WORD} {memory} \"SELECT coalesce(substr(group_concat(replace(substr(key, 1, {KEY_CHARS}), char(10), ' ')
@@ -191,7 +204,7 @@ fn read_keys(
     let error = match parsed {
         Some(Ok(Envelope {
             results: [statement],
-        })) => return Some(statement.rows),
+        })) => return Lookup::Rows(statement.rows),
         Some(Err(error)) => Some(error),
         None => None,
     };
@@ -203,7 +216,11 @@ fn read_keys(
         error = error.as_ref().map(tracing::field::display),
         "gateway.memory.keys.failed"
     );
-    None
+    if result.exit_code == ExitCode::DENIED {
+        Lookup::Denied
+    } else {
+        Lookup::Failed
+    }
 }
 
 #[cfg(test)]

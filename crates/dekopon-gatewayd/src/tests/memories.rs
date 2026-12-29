@@ -10,11 +10,18 @@ const HELP: &str = " `memory --help` shows how to read one.]";
 const FACTS: &str =
     "CREATE TABLE agent_fact(key TEXT PRIMARY KEY, value TEXT, source TEXT, updated TEXT);";
 
+#[derive(Clone, Copy)]
+enum Refusal {
+    Busy,
+    Denied,
+}
+
 struct Stored {
     name: &'static str,
     about: String,
     access: StorageAccess,
     schema: String,
+    refusal: Option<Refusal>,
 }
 
 fn stored(name: &'static str, schema: &str) -> Stored {
@@ -23,6 +30,7 @@ fn stored(name: &'static str, schema: &str) -> Stored {
         about: format!("about {name}"),
         access: StorageAccess::ReadWrite,
         schema: schema.to_owned(),
+        refusal: None,
     }
 }
 
@@ -56,7 +64,8 @@ fn serve(
         .map(|memory| {
             let database = Connection::open_in_memory().unwrap();
             database.execute_batch(&memory.schema).unwrap();
-            (memory.name, (!memory.schema.is_empty()).then_some(database))
+            let database = (!memory.schema.is_empty()).then_some(database);
+            (memory.name, (memory.refusal, database))
         })
         .collect::<HashMap<_, _>>();
     BrokerFixture::scripted(directory, move |request, mut descriptors| {
@@ -83,18 +92,33 @@ fn serve(
         let [Arg::Text(name), Arg::Text(sql)] = argv.as_slice() else {
             panic!("a name and one SQL argument")
         };
-        let rows = databases[name.as_str()]
-            .as_ref()
-            .map_or_else(|| Ok(Vec::new()), |database| learned::rows(database, sql));
-        let result = match rows {
-            Ok(rows) => {
-                print(
-                    fs::File::from(descriptors.pop().unwrap()),
-                    learned::envelope(sql, rows),
-                );
-                record_success()
+        let (refusal, database) = &databases[name.as_str()];
+        let result = match refusal {
+            Some(Refusal::Busy) => {
+                return Some((
+                    ResponseEnvelope::error(
+                        dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED,
+                        "busy",
+                    ),
+                    vec![],
+                ));
             }
-            Err(error) => record_result(InvocationOutcome::Failed, Some(&error.to_string())),
+            Some(Refusal::Denied) => {
+                record_result(InvocationOutcome::Denied, Some("policy refused"))
+            }
+            None => match database
+                .as_ref()
+                .map_or_else(|| Ok(Vec::new()), |database| learned::rows(database, sql))
+            {
+                Ok(rows) => {
+                    print(
+                        fs::File::from(descriptors.pop().unwrap()),
+                        learned::envelope(sql, rows),
+                    );
+                    record_success()
+                }
+                Err(error) => record_result(InvocationOutcome::Failed, Some(&error.to_string())),
+            },
         };
         let response = ResponseEnvelope {
             api_version: request.api_version,
@@ -342,6 +366,57 @@ async fn long_keys_are_listed_whole_or_marked_as_cut() {
     assert!(
         keys.len() > 5 && keys[1..].iter().all(|key| key.len() == 190),
         "{keys:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_lookup_leaves_its_unused_allowance_for_the_next_memory() {
+    let kept = format!("{FACTS} INSERT INTO agent_fact VALUES ('kept', '', '', '2026-12-10');");
+    for (schema, refusal, calls, keys) in [
+        (kept.as_str(), Some(Refusal::Busy), 8, "\n  - kept"),
+        (&kept, Some(Refusal::Denied), 8, ""),
+        (&kept, Some(Refusal::Denied), 12, "\n  - kept"),
+        ("CREATE TABLE agent_fact(key TEXT)", None, 12, ""),
+    ] {
+        let dir = temporary();
+        let mut house = stored("house", schema);
+        house.refusal = refusal;
+        let broker = memories(dir.path(), &["memory"], vec![house, stored("team", &kept)]);
+        let prompts = room_prompts(&broker, &[1], calls).await;
+        assert_eq!(
+            listed(&prompts[0]),
+            format!("{HEADING}{HELP}\n- house: about house\n- team: about team{keys}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_free_thread_pair_lists_both_memories_in_order() {
+    let dir = temporary();
+    let kept = format!("{FACTS} INSERT INTO agent_fact VALUES ('kept', '', '', '2026-12-10');");
+    let broker = memories(
+        dir.path(),
+        &["memory"],
+        vec![stored("house", &kept), stored("team", &kept)],
+    );
+    let models = ModelScript::new([answer("ready")]);
+    let runner = thread_budget::with_thread_cap(
+        runner(learned::endpoint(&broker), Arc::clone(&models), 4),
+        4,
+    );
+    let _held = runner.shell_threads.reserve::<1>().unwrap();
+    let mut route = participants::shared_route();
+    route.limits.max_capability_calls = 16;
+    run_session(
+        runner,
+        route,
+        participants::speaker(1, "hello"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    assert_eq!(
+        listed(&models.prompt(0).last().unwrap().1),
+        format!("{HEADING}{HELP}\n- house: about house\n  - kept\n- team: about team\n  - kept")
     );
 }
 
