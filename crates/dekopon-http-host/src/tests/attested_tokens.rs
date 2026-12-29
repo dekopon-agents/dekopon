@@ -7,7 +7,7 @@ use super::support::{ListedLoopback, address, grant, json_request, secret_grant}
 use crate::{BoundCredential, BufferedHttpClient, ErrorCode, HttpHostCeilings};
 
 #[tokio::test]
-async fn an_attested_body_must_be_a_strict_json_object_before_request_authorization() {
+async fn an_attested_json_body_must_be_a_strict_object_before_request_authorization() {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -46,11 +46,21 @@ async fn an_attested_body_must_be_a_strict_json_object_before_request_authorizat
             }),
             None,
         );
-        for body in [
-            br#"{"set":{"progressDetail":"off"},"set":{}}"#.as_slice(),
-            b"not json",
-            br#"["summarize the thread"]"#,
-            valid,
+        let json = &["application/json"][..];
+        let patch = "application/merge-patch+json";
+        for (types, body) in [
+            (
+                json,
+                br#"{"set":{"progressDetail":"off"},"set":{}}"#.as_slice(),
+            ),
+            (json, b"not json"),
+            (json, br#"["summarize the thread"]"#),
+            (&["Application/JSON; charset=utf-8"], b"[]"),
+            (&[], b"{}"),
+            (&[""], b"{}"),
+            (&[patch, patch], b"{}"),
+            (&["application/json, text/plain"], b"{}"),
+            (json, valid),
         ] {
             let evaluated_by_policy = Arc::clone(&evaluated);
             let mut client = BufferedHttpClient::authorized_with_secret_credential(
@@ -67,14 +77,15 @@ async fn an_attested_body_must_be_a_strict_json_object_before_request_authorizat
                 evaluated_by_policy.fetch_add(1, Ordering::Relaxed);
                 Err(super::RequestRefusal::Forbid)
             }));
-            let error = client
-                .send(json_request(
-                    method,
-                    &format!("https://{authority}{path}"),
-                    body,
-                ))
-                .await
-                .unwrap_err();
+            let mut request = json_request(method, &format!("https://{authority}{path}"), body);
+            request.headers = types
+                .iter()
+                .map(|media| crate::Header {
+                    name: "content-type".into(),
+                    value: media.as_bytes().to_vec(),
+                })
+                .collect();
+            let error = client.send(request).await.unwrap_err();
             assert_eq!(error.code, ErrorCode::Denied);
             assert_eq!(
                 evaluated.load(Ordering::Relaxed),
@@ -92,7 +103,9 @@ fn mixed_client(
     issue: super::AssertionIssuer,
 ) -> BufferedHttpClient {
     let mut secret = secret_grant(authority, SecretSinkKind::HttpBearer, None, "/");
-    secret.allowed_methods.push("POST".to_owned());
+    secret
+        .allowed_methods
+        .extend(["POST", "PATCH"].map(str::to_owned));
     secret.max_injections = 2;
     secret.allowed_paths = vec![HttpPathRule::SegmentPrefix {
         path: "/v1/subagents".to_owned(),
@@ -102,7 +115,7 @@ fn mixed_client(
     BufferedHttpClient::authorized_with_secret_credential(
         HttpConstraints {
             allowed_hosts: vec![authority.to_owned(), "other.example.test".to_owned()],
-            allowed_methods: ["GET", "POST", "PUT"].map(str::to_owned).into(),
+            allowed_methods: ["GET", "POST", "PATCH", "PUT"].map(str::to_owned).into(),
             ..grant(authority.to_owned(), "POST")
         },
         secret,
@@ -119,6 +132,39 @@ fn fixture_bearer() -> super::AssertionIssuer {
 
 #[tokio::test]
 async fn an_attested_post_under_its_prefix_signs_the_digest_of_the_body_it_sends() {
+    assert_signed_body(
+        "POST",
+        "application/json",
+        br#"{"input":"summarize the thread"}"#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn signed_patches_preserve_the_media_type_bytes_and_digest() {
+    for (media, body) in [
+        (
+            "application/apply-patch+yaml",
+            b"spec:\n  replicas: 2\n".as_slice(),
+        ),
+        (
+            "application/merge-patch+json",
+            br#"{ "spec": {"replicas": 3} }"#,
+        ),
+        (
+            "application/strategic-merge-patch+json",
+            br#"{"metadata":{"labels":{"app":"web"}}}"#,
+        ),
+        (
+            "application/json-patch+json",
+            br#"[{"op":"replace","path":"/spec/replicas","value":4}]"#,
+        ),
+    ] {
+        assert_signed_body("PATCH", media, body).await;
+    }
+}
+
+async fn assert_signed_body(method: &str, media: &'static str, body: &[u8]) {
     use sha2::{Digest as _, Sha256};
     use std::sync::{Arc, Mutex};
 
@@ -133,24 +179,34 @@ async fn an_attested_post_under_its_prefix_signs_the_digest_of_the_body_it_sends
             seen.lock().unwrap().push(digest);
             Some(Redacted::new("fixture-attested-bearer".to_owned()))
         }),
-    );
+    )
+    .with_request_authorizer(Arc::new(move |facts| {
+        assert_eq!(facts.content_type.as_deref(), Some(media));
+        assert_eq!(
+            facts.headers,
+            [("content-type".into(), media.as_bytes().to_vec())]
+        );
+        Ok(())
+    }));
     listed.resolving_to_itself(&mut client);
     let server = tokio::spawn(listed.answer_once());
-    let body = br#"{"input":"summarize the thread"}"#;
-
-    let response = client
-        .send(json_request(
-            "POST",
-            &format!("https://{authority}/v1/subagents/kimi-k3.1-pro"),
-            body,
-        ))
-        .await
-        .unwrap();
+    let uri = format!("https://{authority}/v1/subagents/kimi-k3.1-pro");
+    let mut request = json_request(method, &uri, body);
+    request.headers[0].value = media.as_bytes().to_vec();
+    let response = client.send(request).await.unwrap();
 
     assert_eq!(response.status, 200);
     let (parts, received) = server.await.unwrap();
-    assert_eq!(parts.method, http::Method::POST);
-    assert_eq!(parts.uri.path(), "/v1/subagents/kimi-k3.1-pro");
+    assert_eq!(parts.method, method);
+    assert_eq!(parts.uri.to_string(), uri);
+    assert_eq!(
+        parts
+            .headers
+            .get_all("content-type")
+            .iter()
+            .collect::<Vec<_>>(),
+        [media]
+    );
     assert_eq!(
         parts
             .headers
@@ -296,6 +352,10 @@ async fn a_request_outside_the_binding_is_refused_before_signing() {
     let streamed = client()
         .authorize_request(&mut request, Some(lengths))
         .await;
+    assert_eq!(streamed.err().unwrap().code, ErrorCode::Denied);
+    let mut patch = json_request("PATCH", "https://control.example.test/v1/subagents", b"");
+    patch.headers[0].value = b"application/json-patch+json".to_vec();
+    let streamed = client().authorize_request(&mut patch, Some(lengths)).await;
     assert_eq!(streamed.err().unwrap().code, ErrorCode::Denied);
     assert_eq!(signed.load(Ordering::Relaxed), 0);
 }

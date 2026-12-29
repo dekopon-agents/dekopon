@@ -683,6 +683,76 @@ async fn a_signed_login_follows_the_binding_for_named_and_host_selected_requests
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_signed_merge_patch_passes_a_route_fence_but_its_body_is_opaque_to_policy() {
+    use sha2::{Digest as _, Sha256};
+
+    let tls = TestTls::new();
+    let service = Service::ok(&tls, 2);
+    let origin = format!("https://{}", service.authority);
+    let mut deployment = Deployment::new(&tls, &[&service.authority]);
+    deployment.login(LOGIN_A, "service-a", &[FETCH], &service.authority);
+    deployment.list("http-probe", json!({"default":[LOGIN_A]}));
+    let verifier = deployment.sign_first_login(&origin);
+    deployment.secrets[0]["bindings"][0]["allowedMethods"] = json!(["PATCH"]);
+    deployment.document["capabilities"]["http-probe"]["constraints"]["http"]["allowedMethods"] =
+        json!(["GET", "DELETE", "PATCH"]);
+    deployment.policies.push_str(r#"
+        @id("route") forbid(principal, action == Dekopon::Action::"http-probe.fetch", resource)
+        when { context has request }
+        unless { context.request.method == "PATCH" && context.request.url.path == "/api/v1/pods/web" };
+    "#);
+    let broker = deployment.serving().await;
+    let body = r#"{"enabled":true}"#;
+    let patch = json!({
+        "method":"PATCH", "uri":format!("{origin}/api/v1/pods/web"),
+        "headers":[{"name":"content-type","value":"application/merge-patch+json"}],
+        "body":body
+    });
+    let (sent, _) = run(&broker.active(), FETCH, patch.clone(), None).await;
+    assert_eq!(sent.result.outcome, Succeeded);
+    let request = String::from_utf8(service.api.requests.try_recv().unwrap()).unwrap();
+    assert!(request.starts_with("PATCH /api/v1/pods/web HTTP/1.1\r\n"));
+    assert_eq!(request.split_once("\r\n\r\n").unwrap().1, body);
+    let authorization = Heard::parse(&request).authorization.unwrap();
+    let proof = verifier
+        .verify_http(
+            authorization.strip_prefix("Bearer ").unwrap(),
+            "api.access",
+            RequestBody::Sha256,
+        )
+        .await
+        .unwrap();
+    assert_eq!(proof.body_sha256, Some(Sha256::digest(body).into()));
+
+    deployment.policies.push_str(
+        r#"
+        @id("enabled") forbid(principal, action == Dekopon::Action::"http-probe.fetch", resource)
+        when { context has request }
+        unless { context.request.body.enabled };
+    "#,
+    );
+    deployment.reload(&broker).await;
+    let captured = CaptureLayer::new();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+    let (refused, _) = run(&broker.active(), FETCH, patch, None).await;
+    assert_eq!(refused.result.outcome, Denied);
+    assert!(service.api.requests.try_recv().is_err());
+    let decisions = captured.events_where(
+        "dekopon_broker::audit",
+        &[("decision.point", "http.request")],
+    );
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].field("policy.error_ids"), Some("enabled"));
+    let opaque = captured.events_where(
+        "dekopon_broker::audit",
+        &[("audit.event", "policy.request.body_opaque")],
+    );
+    assert_eq!(opaque.len(), 1);
+    assert_eq!(opaque[0].field("request.body.reason"), Some("media-type"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn repeated_signed_gets_in_one_invocation_use_fresh_tokens_up_to_the_limit() {
     let tls = TestTls::new();
     let service = Service::ok(&tls, 8);

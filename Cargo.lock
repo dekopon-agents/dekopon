@@ -1641,6 +1641,7 @@ dependencies = [
  "http-body",
  "humantime",
  "hyper",
+ "mime",
  "opentelemetry",
  "opentelemetry_sdk",
  "parking_lot 0.13.0",
