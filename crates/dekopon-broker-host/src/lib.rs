@@ -380,8 +380,8 @@ impl ProviderSource {
     }
 }
 
-// In the shell benchmark, 50k sped up two Python workers without delaying Slack posts, while 1M delayed them.
-const MAX_FUEL_YIELD_INTERVAL: u64 = 50_000;
+// Fewer pauses speed long computations but make short requests beside busy plugins wait longer.
+const MAX_FUEL_YIELD_INTERVAL: u64 = 300_000;
 
 const fn fuel_yield_interval(fuel: u64) -> u64 {
     if fuel < MAX_FUEL_YIELD_INTERVAL {
