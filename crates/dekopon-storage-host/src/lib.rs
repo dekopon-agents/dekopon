@@ -673,8 +673,15 @@ impl StorageHost {
         self.inner.workspace.used_bytes()
     }
 
-    pub fn flush_workspace(&self) {
-        self.inner.workspace.flush();
+    pub fn flush_workspace(&self) -> std::io::Result<()> {
+        self.inner.workspace.flush()
+    }
+
+    pub fn save_workspace_counts(mut self) -> std::io::Result<()> {
+        Arc::get_mut(&mut self.inner)
+            .and_then(|host| Arc::get_mut(&mut host.workspace))
+            .ok_or(std::io::ErrorKind::ResourceBusy)?
+            .save_counts()
     }
 
     pub fn validate_layout_capacity(

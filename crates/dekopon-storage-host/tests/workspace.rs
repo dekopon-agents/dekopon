@@ -169,7 +169,9 @@ fn refusal(error: WorkspaceError) -> QuotaRefusal {
 }
 
 #[test]
-fn the_path_index_survives_a_restart_and_usage_is_recounted() {
+fn a_clean_restart_restores_usage_without_walking_the_tree_and_keeps_the_path_index() {
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
     let fixture = Fixture::new();
     let host = fixture.open(FsConfig::default());
     let pool = pool_of(&host);
@@ -187,9 +189,12 @@ fn the_path_index_survives_a_restart_and_usage_is_recounted() {
     std::fs::create_dir_all(stage.join("private/child")).unwrap();
     std::fs::write(stage.join("private/child/file"), b"stale").unwrap();
     drop(pool);
-    drop(host);
+    host.save_workspace_counts().unwrap();
 
+    let nested = stage.with_file_name("tree").join("src");
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o000)).unwrap();
     let host = fixture.open(FsConfig::default());
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
     let pool = pool_of(&host);
     assert_eq!(std::fs::read_dir(stage).unwrap().count(), 0);
     assert_eq!(pool.list("/", None, 100).unwrap(), listing);
@@ -216,6 +221,48 @@ fn the_path_index_survives_a_restart_and_usage_is_recounted() {
     let stat = pool.stat("src/Deep Dir").unwrap().unwrap();
     assert_eq!(stat.kind, EntryKind::Directory);
     assert!(pool.stat("missing").unwrap().is_none());
+}
+
+#[test]
+fn unusable_counts_force_a_full_recount_even_for_unchanged_pool_names() {
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    let fixture = Fixture::new();
+    let open = || fixture.open(FsConfig::default());
+    let mut host = open();
+    put(&pool_of(&host), "f", b"a").unwrap();
+    let tree = stage_dir(&fixture).with_file_name("tree");
+    let other = tree.parent().unwrap().with_file_name("other");
+    let counts = tree.with_file_name("stage").join("counts");
+    let different = other.with_file_name("different");
+    for i in 1..=6 {
+        host.save_workspace_counts().unwrap();
+        match i {
+            1 => fs::write(&counts, br#"{"V1":["#).unwrap(),
+            2 => {
+                let saved = fs::read_to_string(&counts).unwrap();
+                fs::write(&counts, saved.replace("V1", "V2")).unwrap();
+            }
+            3 => fs::set_permissions(&counts, fs::Permissions::from_mode(0o000)).unwrap(),
+            4 => fs::create_dir(&other).unwrap(),
+            5 => fs::rename(&other, &different).unwrap(),
+            _ => fs::remove_dir_all(&different).unwrap(),
+        }
+        fs::write(tree.join("f"), vec![0; i + 1]).unwrap();
+        let capture = CaptureLayer::new();
+        let _subscriber = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
+        host = open();
+        let boot = capture.events_where(
+            "dekopon_storage_host",
+            &[("storage.fs.count_source", "counted")],
+        );
+        assert_eq!(boot.len(), 1);
+        assert!(boot[0].field("storage.fs.recount_reason").is_some());
+        assert_eq!(held(&pool_of(&host)), (i as u64 + 1, 1));
+        assert_eq!(host.workspace_used_bytes(), i as u64 + 1);
+    }
 }
 
 #[test]
@@ -2025,20 +2072,29 @@ fn all_step_kinds_land_or_reverse_together_after_a_disk_error() {
 #[test]
 fn the_root_cannot_reopen_while_any_one_holder_survives() {
     let fixture = Fixture::new();
-    for kind in 0..3 {
+    for kind in 0..4 {
         let host = fixture.open(FsConfig::default());
+        let held_host = (kind == 3).then(|| host.clone());
         let call = session(&host, AT);
         put(&call.pool(), "x", b"x").unwrap();
         let held_session = (kind == 0).then(|| session(&host, AT));
         let staged = (kind == 1).then(|| call.stage("y", StageFrom::Empty).unwrap());
         let opened = (kind == 2).then(|| call.open("x").unwrap());
         drop(call);
-        drop(host);
+        if kind == 2 {
+            drop(host);
+        } else {
+            assert_eq!(
+                host.save_workspace_counts().unwrap_err().kind(),
+                std::io::ErrorKind::ResourceBusy
+            );
+            assert!(!stage_dir(&fixture).join("counts").exists());
+        }
         assert!(matches!(
             StorageHost::open(&fixture.root, limits(FsConfig::default())),
             Err(StorageHostError::SecondWriter)
         ));
-        drop((held_session, staged, opened));
+        drop((held_host, held_session, staged, opened));
     }
     drop(fixture.open(FsConfig::default()));
 }
@@ -2380,6 +2436,32 @@ fn the_newest_retirement_of_a_workspace_is_kept_across_restarts_and_names_no_oth
             ..last
         }]
     );
+}
+
+#[test]
+fn a_rollback_that_frees_space_spares_the_idle_workspace_on_upgrade() {
+    let fixture = Fixture::new();
+    let host = fixture.open(budget(10));
+    put(&channel(&host, "idle"), "keep", b"123456789").unwrap();
+    put(&channel(&host, "active"), "remove", b"x").unwrap();
+    host.save_workspace_counts().unwrap();
+
+    // Older brokers empty every stage at boot and unlink published files without saving counts.
+    let files = walk(&fixture.root.join("workspace/pools"));
+    for path in &files {
+        if path.parent().unwrap().ends_with("stage") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    std::fs::remove_file(files.iter().find(|p| p.ends_with("tree/remove")).unwrap()).unwrap();
+
+    let host = fixture.open(budget(10));
+    put(&channel(&host, "active"), "new", b"y").unwrap();
+    assert_eq!(
+        read_all(&channel(&host, "idle"), "keep").unwrap(),
+        b"123456789"
+    );
+    assert_eq!(host.workspace_used_bytes(), 10);
 }
 
 #[test]

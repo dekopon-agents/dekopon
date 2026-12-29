@@ -5602,14 +5602,28 @@ async fn a_stop_signal_closes_admission_at_once_and_a_connected_call_still_finis
 async fn each_distinct_lock_change_drains_once_an_identical_rewrite_never_and_a_lost_lock_fails_closed()
  {
     let broker = ManagedBroker::new();
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(broker.config()).unwrap()).unwrap();
+    document["storage"] =
+        serde_json::to_value(dekopon_storage_host::StorageLimits::default()).unwrap();
+    document["storage"]["rootPath"] = json!("storage");
+    write_config(&broker.config(), &document);
+    let storage = broker.directory.path().join("storage");
+    drop(dekopon_storage_host::StorageHost::open(&storage, Default::default()).unwrap());
+    let pool = storage.join("workspace/pools/example/channel/shared/local/local/channel");
+    fs::create_dir_all(pool.join("tree")).unwrap();
+    fs::write(pool.join("tree/file"), b"stored").unwrap();
+    let counts = pool.join("stage/counts");
     broker.publish_lock('1');
     for next in ['2', '3'] {
         let task = broker.serve(std::future::pending());
         broker.ready(&task).await;
+        assert!(!counts.exists());
         broker.publish_lock(next);
         stopped_within(task)
             .await
             .expect("each distinct change gives one clean drain and exit");
+        assert!(counts.is_file());
         assert!(!broker.socket().exists());
     }
 
@@ -5638,6 +5652,7 @@ async fn each_distinct_lock_change_drains_once_an_identical_rewrite_never_and_a_
         stopped_within(task).await,
         Err(super::BrokerdError::ProviderLockUnsettled)
     ));
+    assert!(!counts.exists());
 }
 
 pub(super) const WORKFLOW_POLICIES: &str = r#"
