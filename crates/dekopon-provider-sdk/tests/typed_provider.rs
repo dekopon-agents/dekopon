@@ -408,6 +408,38 @@ refused_native_import!(
     )
 );
 
+#[test]
+fn optional_imports_stay_in_the_component_but_only_required_interfaces_reach_the_manifest() {
+    use dekopon_provider_sdk::provider::{
+        Capabilities, Http, ImportSet, Optional, Storage, Workspace,
+    };
+
+    refused_native_import!(Mixed, MixedCall, (Optional<Http>, Storage<Workspace>));
+    refused_native_import!(Web, WebCall, (Http, Optional<Storage<Workspace>>));
+    let imports = <<Mixed as Provider>::Capabilities as Capabilities<Mixed>>::IMPORTS;
+    assert!(imports.contains(ImportSet::HTTP));
+    let needs = |manifest: dekopon_provider_sdk::ProviderManifest| {
+        serde_json::to_value(manifest).expect("fixture manifest")["capabilities"][0]["needs"]
+            .clone()
+    };
+    assert_eq!(
+        needs(manifest::<Mixed>().expect("fixture manifest")),
+        json!([{"storage": "workspace"}])
+    );
+    assert_eq!(
+        needs(manifest::<Web>().expect("fixture manifest")),
+        json!(["http"])
+    );
+    assert_eq!(
+        needs(manifest::<DurableFixture>().expect("fixture manifest")),
+        json!([{"storage": "durable-files"}])
+    );
+    assert_eq!(
+        needs(manifest::<HttpAssetsFixture>().expect("fixture manifest")),
+        json!(["http"])
+    );
+}
+
 struct HttpFixture;
 struct HttpCall;
 struct HttpClockFixture;

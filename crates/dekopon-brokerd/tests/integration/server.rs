@@ -1624,14 +1624,7 @@ async fn a_capability_the_owner_did_not_list_gets_no_constraint_set() {
     );
     let providers = serde_json::from_value(probe_capabilities()).expect("capabilities decode");
 
-    let (sets, problems) = capabilities::constraint_sets(&providers, |provider| {
-        let declared = registry
-            .capabilities()
-            .filter(|(owner, _)| *owner == provider)
-            .map(|(_, capability)| &capability.id)
-            .collect::<Vec<_>>();
-        (!declared.is_empty()).then_some(declared)
-    });
+    let (sets, problems) = capabilities::constraint_sets(&providers, registry.manifests());
 
     assert_eq!(problems, []);
     assert_eq!(

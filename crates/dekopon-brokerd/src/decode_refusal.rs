@@ -182,3 +182,79 @@ impl<'de> Deserializer<'de> for &mut StructKeys {
         unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
     }
 }
+
+// YAML exposes key positions only on a decode error, so stop at the exact key in the already validated document.
+pub(crate) fn key_line(bytes: &[u8], path: &[&str]) -> Option<usize> {
+    match yaml::from_slice_seed(bytes, KeyPath(path)) {
+        Err(YamlError::Syntax(error)) => error.location().map(|at| at.line()),
+        Ok(()) => None,
+        Err(error @ YamlError::Expansion { .. }) => {
+            dekopon_core::warn_event!(
+                event: "broker_constraint_location_unavailable",
+                class: "yaml-expansion",
+                error: &error
+            );
+            None
+        }
+    }
+}
+
+struct KeyPath<'a>(&'a [&'a str]);
+
+impl<'de> DeserializeSeed<'de> for KeyPath<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, input: D) -> Result<(), D::Error> {
+        input.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for KeyPath<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a configuration mapping")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let Some((&name, rest)) = self.0.split_first() else {
+            return Ok(());
+        };
+        while let Some(found) = map.next_key_seed(Key {
+            name,
+            last: rest.is_empty(),
+        })? {
+            if found {
+                map.next_value_seed(KeyPath(rest))?;
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Key<'a> {
+    name: &'a str,
+    last: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for Key<'_> {
+    type Value = bool;
+    fn deserialize<D: Deserializer<'de>>(self, input: D) -> Result<bool, D::Error> {
+        input.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for Key<'_> {
+    type Value = bool;
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a configuration key")
+    }
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<bool, E> {
+        if self.last && key == self.name {
+            return Err(E::custom("located setting"));
+        }
+        Ok(key == self.name)
+    }
+}
