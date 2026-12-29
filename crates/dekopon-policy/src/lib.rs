@@ -106,6 +106,7 @@ pub struct PolicyWorld {
     providers: BTreeSet<ProviderId>,
     capabilities: BTreeMap<CapabilityId, ProviderId>,
     read_only: BTreeSet<CapabilityId>,
+    configured_groups: BTreeMap<String, BTreeSet<CapabilityId>>,
     bound_secrets: BTreeSet<SecretDrn>,
     listed_secrets: BTreeSet<SecretDrn>,
     memories: BTreeSet<MemoryName>,
@@ -211,6 +212,55 @@ impl PolicyWorld {
         self
     }
 
+    #[must_use]
+    pub fn with_action_groups(mut self, groups: BTreeMap<String, BTreeSet<CapabilityId>>) -> Self {
+        self.configured_groups = groups;
+        self
+    }
+
+    fn classify_action_groups(
+        &self,
+        handling: Handling,
+    ) -> Result<Vec<UnresolvedName>, PolicyBuildError> {
+        let mut problems = Vec::new();
+        let mut unresolved = Vec::new();
+        for (group, members) in &self.configured_groups {
+            if !group.contains(':')
+                || group.ends_with(PROVIDER_GROUP_SUFFIX)
+                || group.ends_with(READ_ONLY_GROUP_SUFFIX)
+            {
+                problems.push(ActionGroupProblem::Name {
+                    group: group.clone(),
+                });
+            }
+            for member in members {
+                if reserved_action(member.as_str()) {
+                    problems.push(ActionGroupProblem::Reserved {
+                        group: group.clone(),
+                        member: member.clone(),
+                    });
+                } else if !self.capabilities.contains_key(member) {
+                    match handling {
+                        Handling::Refuse => problems.push(ActionGroupProblem::Unknown {
+                            group: group.clone(),
+                            member: member.clone(),
+                        }),
+                        Handling::Tolerate => unresolved.push(UnresolvedName {
+                            policy: format!("actionGroups.{group}"),
+                            name: member.to_string(),
+                            kind: UnresolvedKind::Capability,
+                        }),
+                    }
+                }
+            }
+        }
+        if problems.is_empty() {
+            Ok(unresolved)
+        } else {
+            Err(PolicyBuildError::ActionGroups { problems })
+        }
+    }
+
     fn groups(&self) -> BTreeSet<&GroupId> {
         self.memberships.values().flatten().collect()
     }
@@ -235,6 +285,15 @@ impl PolicyWorld {
             for group in self.action_groups_of(capability, provider) {
                 groups.entry(group).or_default().insert(capability);
             }
+        }
+        for (name, members) in &self.configured_groups {
+            groups.insert(
+                name.clone(),
+                members
+                    .iter()
+                    .filter(|id| self.capabilities.contains_key(*id))
+                    .collect(),
+            );
         }
         for phantom in &self.phantom_action_groups {
             groups.entry(phantom.clone()).or_default();
@@ -371,29 +430,35 @@ impl PolicyWorld {
         let secret_context = context(&["capability", "provider", "sink", "selection"]);
 
         let mut actions = serde_json::Map::new();
-        for (capability, groups, resources) in self
+        let groups = self.action_groups();
+        let mut memberships = BTreeMap::<_, Vec<_>>::new();
+        for (group, members) in &groups {
+            for &member in members {
+                memberships
+                    .entry(member)
+                    .or_default()
+                    .push(json!({ "id": group }));
+            }
+        }
+        for (capability, resources) in self
             .capabilities
-            .iter()
-            .map(|(capability, provider)| {
+            .keys()
+            .map(|capability| {
                 let resources: &[&str] = if self.memory_capabilities.contains(capability) {
                     &["Memory"]
                 } else {
                     &["Provider"]
                 };
-                let groups = self.action_groups_of(capability, provider);
-                (capability, groups, resources)
+                (capability, resources)
             })
             // An unloaded capability's configuration isn't known, so a rule may name either.
             .chain(
                 self.phantom_capabilities
                     .iter()
-                    .map(|capability| (capability, Vec::new(), &["Provider", "Memory"][..])),
+                    .map(|capability| (capability, &["Provider", "Memory"][..])),
             )
         {
-            let member_of = groups
-                .into_iter()
-                .map(|group| json!({ "id": group }))
-                .collect::<Vec<_>>();
+            let member_of = memberships.remove(capability).unwrap_or_default();
             actions.insert(
                 capability.as_str().to_owned(),
                 json!({
@@ -406,7 +471,7 @@ impl PolicyWorld {
                 }),
             );
         }
-        for group in self.action_groups().into_keys() {
+        for group in groups.into_keys() {
             actions.insert(group, json!({}));
         }
         actions.insert(
@@ -1548,7 +1613,7 @@ fn classify_policies(
     resources: &mut BTreeSet<SecretDrn>,
 ) -> Result<(BTreeSet<CapabilityId>, Vec<UnresolvedName>), PolicyBuildError> {
     let mut referenced_capabilities = BTreeSet::new();
-    let mut unresolved = Vec::new();
+    let mut unresolved = world.classify_action_groups(handling)?;
     let action_groups = world.action_groups();
     for policy in policies.policies() {
         let id = policy.id().to_string();
@@ -1644,13 +1709,10 @@ fn classify_policies(
                     }
                 }
                 ACTION_TYPE => {
-                    if reserved_action(&value) {
+                    if reserved_action(&value) || action_groups.contains_key(&value) {
                         continue;
                     }
                     if action_group_provider(&value).is_some() {
-                        if action_groups.contains_key(&value) {
-                            continue;
-                        }
                         if handling == Handling::Refuse {
                             return Err(PolicyBuildError::UnknownAction {
                                 policy: id.clone(),
@@ -1944,7 +2006,21 @@ fn finish_digest(hasher: Sha256) -> String {
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum ActionGroupProblem {
+    #[error(
+        "actionGroups.{group} must contain ':' and cannot end in '{PROVIDER_GROUP_SUFFIX}' or '{READ_ONLY_GROUP_SUFFIX}'"
+    )]
+    Name { group: String },
+    #[error("actionGroups.{group} names reserved action {member}")]
+    Reserved { group: String, member: CapabilityId },
+    #[error("actionGroups.{group} names undeclared action {member}")]
+    Unknown { group: String, member: CapabilityId },
+}
+
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum PolicyBuildError {
+    #[error("invalid action groups: {}", dekopon_core::bounded_problems(.problems.iter().map(ToString::to_string)))]
+    ActionGroups { problems: Vec<ActionGroupProblem> },
     #[error("policy source is {length} bytes; maximum is {maximum}")]
     PolicyTooLarge { length: usize, maximum: usize },
     #[error("policy set contains {count} policies; maximum is {maximum}")]

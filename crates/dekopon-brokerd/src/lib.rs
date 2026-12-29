@@ -672,9 +672,7 @@ impl Coordination {
             Loaded::Candidate(next) => Arc::<Candidate>::from(next),
         };
         for warning in &report.warnings {
-            if let StartupWarning::SecretLint(_) = warning {
-                warning.log();
-            }
+            warning.log_on_reload();
         }
         next.ready
             .scheduled
@@ -966,7 +964,9 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             None,
         )
         .and_then(|world| {
-            let world = world.with_memories(config.memories.keys().cloned(), []);
+            let world = world
+                .with_action_groups(config.action_groups)
+                .with_memories(config.memories.keys().cloned(), []);
             if let Err(error) = tools::check(
                 &config.principals,
                 &config.tool_sets,
@@ -1754,13 +1754,15 @@ async fn prepare(
             Some(&registry),
         )
         .map(|world| {
-            world.with_memories(
-                config.memories.keys().cloned(),
-                constraint_sets
-                    .iter()
-                    .filter(|(_, set)| set.takes_memory())
-                    .map(|(capability, _)| capability.clone()),
-            )
+            world
+                .with_action_groups(config.action_groups)
+                .with_memories(
+                    config.memories.keys().cloned(),
+                    constraint_sets
+                        .iter()
+                        .filter(|(_, set)| set.takes_memory())
+                        .map(|(capability, _)| capability.clone()),
+                )
         })
         .map_err(|source| BrokerdError::Policy { path: None, source }),
     );
@@ -1786,15 +1788,16 @@ async fn prepare(
                 tools::Check::GeneratePermits,
             )
             .map_err(BrokerdError::from),
-        )?;
-        if !generated.is_empty() {
-            snapshot.record_policies(&config.policies, &generated);
+        );
+        let permits = generated.as_deref().unwrap_or_default();
+        if !permits.is_empty() {
+            snapshot.record_policies(&config.policies, permits);
         }
-        keep(
+        let policy = keep(
             &mut problems,
             build_policy(
                 &config.policies,
-                &generated,
+                permits,
                 world,
                 config.strict,
                 secrets_unchecked,
@@ -1804,7 +1807,8 @@ async fn prepare(
                 path: config.policies_path.map(PathBuf::into_boxed_path),
                 source,
             }),
-        )
+        );
+        generated.and(policy)
     });
     report.identity_digest = identity_digest.clone();
     report.policy_digest = policy
@@ -2100,6 +2104,21 @@ pub enum StartupWarning {
 }
 
 impl StartupWarning {
+    fn log_on_reload(&self) {
+        match self {
+            Self::SecretLint(_) | Self::UnresolvedPolicyName { .. } => self.log(),
+            Self::UnloadedCapability(_)
+            | Self::Broker(_)
+            | Self::CredentialsUnchecked
+            | Self::SecretRequired { .. }
+            | Self::RefusedCommand(_)
+            | Self::IdentitiesRequired
+            | Self::Skipped { .. }
+            | Self::RelaxedVerification { .. }
+            | Self::ScopeKinds { .. } => {}
+        }
+    }
+
     fn log(&self) {
         match self {
             Self::UnresolvedPolicyName { policy, kind, name } => dekopon_core::warn_event!(

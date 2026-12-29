@@ -36,12 +36,18 @@ Wakes created there run as the space alone.
 
 ## Tool lists
 
+Define `gh:reads` once for tool lists and Cedar (`action in Dekopon::Action::"gh:reads"`).
+Changing the group changes every rule and login grant that uses it.
+The wildcard `gh:*` includes writes.
+
 Grant `agent.prompt` separately. Lists add Cedar permits. In `team` and its threads,
 `[read]` replaces Alice's list. Bob keeps his. `[]` grants nothing.
 
 ```yaml
+actionGroups:
+  gh:reads: [gh.repo.read, gh.issue.read, gh.issue.list]
 toolSets:
-  read:    {agents: [reviewer], actions: ["gh:read-only"], login: drn:secret:github/public}
+  read:    {agents: [reviewer], actions: ["gh:reads"], login: drn:secret:github/public}
   comment: {agents: [reviewer], actions: [gh.issue.comment]}
 principals:
   alice: {subjects: ["drn:slack:user:t0123abc:ualice"], use: [read, comment]}
@@ -113,10 +119,6 @@ channel and thread, refusing threadless calls. Providers control `limit`, `curso
 permitted headers. The broker rejects other provider query keys (including pinned ones) and GET
 bodies. For [path slots](../crates/dekopon-capability/src/template.rs) like
 `/channels/{conversation.apiChannel}/messages`, the broker replaces the provider's literal placeholder.
-
-| Reads only | All provider actions, including writes |
-|---|---|
-| `action in Dekopon::Action::"http-probe:read-only"` | `action in Dekopon::Action::"http-probe:*"` |
 
 ## Give one agent a login
 

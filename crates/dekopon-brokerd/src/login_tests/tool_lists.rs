@@ -119,6 +119,8 @@ async fn each_turn_uses_the_speakers_list_and_only_their_room_replacements() {
 #[tokio::test]
 async fn a_pick_is_open_only_for_the_sets_person_agent_place_and_member_actions() {
     let mut deployment = deployment();
+    deployment.document["actionGroups"] = json!({"ops:web":[FETCH]});
+    deployment.document["toolSets"]["read"]["actions"] = json!(["ops:web"]);
     deployment.policies.push_str(
         r#"
 @id("manual-web") permit(principal, action in Dekopon::Action::"http-probe:*", resource);"#,
@@ -162,6 +164,131 @@ async fn a_pick_is_open_only_for_the_sets_person_agent_place_and_member_actions(
 }
 
 #[tokio::test]
+async fn action_group_edits_swap_room_and_principal_tools_and_their_login_together() {
+    let mut deployment = deployment();
+    deployment.document["actionGroups"] = json!({"ops:web":[FETCH]});
+    deployment.document["toolSets"]["read"]["actions"] = json!(["ops:web"]);
+    deployment.document["principals"]["alice"]["use"] = json!(["read"]);
+    deployment.document["rooms"]["team"]["use"]["bob"] = json!(["read"]);
+    let owner = deployment.serving().await;
+    let before = owner.active();
+    deployment.document["actionGroups"]["ops:web"] = json!([FETCH, PURGE]);
+    deployment.reload(&owner).await;
+    let after = owner.active();
+    let broker = &after.ready.broker;
+    assert_ne!(before.ready.broker.policy_digest(), broker.policy_digest());
+    let capability = PURGE.parse().unwrap();
+    for (person, room) in [(ALICE, "cother"), (BOB, "cteam")] {
+        let turn = claim(person, room, ConversationKind::Thread);
+        assert_eq!(tools(&before, &turn), [UPPER, FETCH]);
+        assert_eq!(tools(&after, &turn), [UPPER, FETCH, PURGE]);
+        assert!(
+            before
+                .ready
+                .broker
+                .authorize_invocation(&context(&before, &turn), &capability, None)
+                .is_err()
+        );
+        let context = context(&after, &turn);
+        let mut decision = broker
+            .authorize_invocation(&context, &capability, None)
+            .unwrap_or_else(|refusal| panic!("{}", refusal.reason));
+        let pick = SecretUseProposal::HttpBearer {
+            secret: LOGIN_A.parse().unwrap(),
+        };
+        assert!(
+            broker
+                .check_login(&context, &capability, Some(pick), &mut decision)
+                .is_ok()
+        );
+    }
+    assert_eq!(
+        tools(&after, &claim(BOB, "cother", ConversationKind::Thread)),
+        [UPPER, FETCH]
+    );
+    deployment.document["actionGroups"]["ops:web"] = json!(["ops:other"]);
+    deployment.write();
+    assert_eq!(reloaded(&owner).await.1, Reload::Refused);
+    assert_eq!(
+        tools(
+            &owner.active(),
+            &claim(BOB, "cteam", ConversationKind::Thread)
+        ),
+        [UPPER, FETCH, PURGE]
+    );
+}
+
+#[tokio::test]
+async fn reloading_an_unknown_group_member_warns_once_by_group_and_command() {
+    let mut deployment = deployment();
+    deployment.document["actionGroups"] = json!({"ops:web":[FETCH]});
+    deployment.document["toolSets"]["read"]["actions"] = json!(["ops:web"]);
+    let owner = deployment.serving().await;
+    let captured = CaptureLayer::new();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+    deployment.document["actionGroups"]["ops:web"] = json!([FETCH, "http-probe.ftech"]);
+    deployment.reload(&owner).await;
+    assert_eq!(reloaded(&owner).await.1, Reload::Unchanged);
+    let warnings = captured.events_where(
+        "dekopon_brokerd::audit",
+        &[("audit.event", "policy.name.unresolved")],
+    );
+    let [warning] = warnings.as_slice() else {
+        panic!("{}", captured.events_text())
+    };
+    assert_eq!(warning.field("policy.id"), Some("actionGroups.ops:web"));
+    assert_eq!(warning.field("name.kind"), Some("capability"));
+    assert_eq!(warning.field("name"), Some("http-probe.ftech"));
+}
+
+#[tokio::test]
+async fn unknown_action_group_members_warn_by_group_and_grant_nothing_unless_declared() {
+    let mut deployment = deployment();
+    deployment.document["actionGroups"] =
+        json!({"ops:missing":["http-probe.typo"], "ops:mixed":[FETCH,"other.typo"]});
+    deployment.document["toolSets"]["read"]["actions"] = json!(["ops:missing"]);
+    deployment.document["principals"]["alice"]["use"] = json!(["read"]);
+    deployment.policies.push_str(r#"
+@id("mixed") permit(principal == Dekopon::Principal::"bob", action in Dekopon::Action::"ops:mixed", resource);"#);
+    deployment.document["principals"]["bob"]["use"] = json!([]);
+    deployment.write();
+    let report = crate::check(deployment.config(), None, None).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    for (group, member) in [
+        ("ops:missing", "http-probe.typo"),
+        ("ops:mixed", "other.typo"),
+    ] {
+        assert!(
+            report.warnings.iter().any(|issue| matches!(issue,
+                StartupWarning::UnresolvedPolicyName { policy, kind: "capability", name }
+                if policy == &format!("actionGroups.{group}") && name == member
+            )),
+            "{report:?}"
+        );
+    }
+    let owner = deployment.serving().await;
+    for (person, expected) in [(ALICE, vec![UPPER]), (BOB, vec![UPPER, FETCH])] {
+        assert_eq!(
+            tools(
+                &owner.active(),
+                &claim(person, "cother", ConversationKind::Thread)
+            ),
+            expected
+        );
+    }
+    deployment.document["strict"] = json!(true);
+    deployment.write();
+    let report = crate::check(deployment.config(), None, None).await;
+    assert!(
+        matches!(report.problems.as_slice(), [BrokerdError::Policy {
+            source: dekopon_broker::PolicyBuildError::ActionGroups { problems }, ..
+        }] if problems.len() == 2),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
 async fn edits_swap_the_policy_and_a_broken_list_leaves_the_last_grant_in_force() {
     let mut deployment = deployment();
     let owner = deployment.serving().await;
@@ -197,6 +324,7 @@ async fn edits_swap_the_policy_and_a_broken_list_leaves_the_last_grant_in_force(
 async fn check_reports_bad_references_empty_lists_and_duplicate_rooms_together() {
     use crate::tools::ToolProblem;
     let mut deployment = deployment();
+    deployment.document["actionGroups"] = json!({"ops:*":[FETCH]});
     deployment.document["principals"]["alice"]["use"] = json!(["raed", "raed"]);
     deployment.document["rooms"]["other"] =
         json!({"transport":"work","id":"cteam","use":{"alcie":["missing"]}});
@@ -204,7 +332,13 @@ async fn check_reports_bad_references_empty_lists_and_duplicate_rooms_together()
     deployment.document["toolSets"]["unused"] = json!({"actions":["http-probe.ftech","secret.use","agent.prompt","absent:*"],"login":MISSPELLED});
     deployment.write();
     let report = crate::check(deployment.config(), None, None).await;
-    let [BrokerdError::Config(crate::ConfigError::Tools { problems })] = report.problems.as_slice()
+    let [
+        BrokerdError::Config(crate::ConfigError::Tools { problems }),
+        BrokerdError::Policy {
+            source: dekopon_broker::PolicyBuildError::ActionGroups { .. },
+            ..
+        },
+    ] = report.problems.as_slice()
     else {
         panic!("{report:?}")
     };
@@ -244,6 +378,9 @@ async fn check_reports_bad_references_empty_lists_and_duplicate_rooms_together()
 #[tokio::test]
 async fn fragments_compile_the_same_permits_and_never_admit_authored_broker_ids() {
     let mut deployment = deployment();
+    deployment.document["actionGroups"] = json!({"ops:web":[FETCH], "ops:write":[PURGE,COUNT]});
+    deployment.document["toolSets"]["read"]["actions"] = json!(["ops:web"]);
+    deployment.document["toolSets"]["write"]["actions"] = json!(["ops:write"]);
     deployment.write();
     let single = crate::check(deployment.config(), None, None).await;
     assert!(single.problems.is_empty(), "{single:?}");
@@ -264,10 +401,15 @@ async fn fragments_compile_the_same_permits_and_never_admit_authored_broker_ids(
         .unwrap()
         .remove("team")
         .unwrap();
+    let web = doc["actionGroups"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ops:web")
+        .unwrap();
     write_config(&directory.join("host.yaml"), doc);
     write_config(
         &directory.join("extra.yaml"),
-        &json!({"toolSets":{"read":tools},"rooms":{"team":room}}),
+        &json!({"actionGroups":{"ops:web":web},"toolSets":{"read":tools},"rooms":{"team":room}}),
     );
     let policy = directory.join("permissions.cedar");
     write_owner_only(&policy, deployment.policies.as_bytes());
@@ -289,6 +431,25 @@ async fn fragments_compile_the_same_permits_and_never_admit_authored_broker_ids(
         ),
         "{refused:?}"
     );
+    let duplicate = directory.join("more.yaml");
+    write_config(
+        &duplicate,
+        &json!({"actionGroups":{"ops:web":[], "ops:write":[]}}),
+    );
+    let Err(crate::ConfigError::Fragments(dekopon_core::fragments::FragmentError::Conflicts {
+        conflicts,
+    })) = crate::config::load(&directory, crate::current_uid()).await
+    else {
+        panic!("expected duplicate group names");
+    };
+    for (group, file) in [("ops:web", "extra.yaml"), ("ops:write", "host.yaml")] {
+        assert!(
+            conflicts
+                .iter()
+                .any(|issue| issue.key == format!("actionGroups.{group}")
+                    && issue.files == [directory.join(file), duplicate.clone()])
+        );
+    }
 }
 
 #[tokio::test]
@@ -384,6 +545,10 @@ async fn null_wrong_types_and_duplicate_keys_never_become_room_grants_or_revocat
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let file = root.path().join("broker.yaml");
     for invalid in [
+        "actionGroups: null",
+        "actionGroups: {ops:web: [true]}",
+        "actionGroups: {ops:web: [ops:other]}",
+        "actionGroups: {ops:web: [http-probe.fetch], ops:web: []}",
         "rooms: null",
         "toolSets: {read: {agents: [true], actions: [read]}}",
         "toolSets: {read: {agents: [reader], actions: [read], login: null}}",

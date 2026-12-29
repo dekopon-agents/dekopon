@@ -213,6 +213,30 @@ impl Deployment {
     }
 }
 
+#[test]
+fn access_prints_the_same_bytes_for_a_group_and_its_commands() {
+    let report = |actions: &str, config: &str| {
+        let policy = format!(
+            r#"
+@id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+@id("tools") permit(principal, action in {actions}, resource);"#
+        );
+        let output = Deployment::new(&policy, config, SECRET_MAP).check();
+        assert!(output.status.success(), "{output:?}");
+        assert!(stdout(&output).contains("tools=cli-probe.upper, http-probe.fetch"));
+        output.stdout
+    };
+    let grouped = report(
+        r#"Dekopon::Action::"tools:reads""#,
+        &format!("{BROKER}actionGroups:\n  tools:reads: [cli-probe.upper, http-probe.fetch]"),
+    );
+    let explicit = report(
+        r#"[Dekopon::Action::"cli-probe.upper", Dekopon::Action::"http-probe.fetch"]"#,
+        BROKER,
+    );
+    assert_eq!(grouped, explicit);
+}
+
 fn gaps(output: &Output) -> String {
     let report = stdout(output);
     let (_, gaps) = report.split_once("\n\n").expect("gaps follow the listing");

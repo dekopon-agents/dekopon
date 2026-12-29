@@ -82,6 +82,8 @@ pub struct BrokerdConfig {
     #[serde(default)]
     pub principals: BTreeMap<PrincipalId, PrincipalConfig>,
     #[serde(default, deserialize_with = "strict_tools")]
+    pub(crate) action_groups: BTreeMap<String, BTreeSet<CapabilityId>>,
+    #[serde(default, deserialize_with = "strict_tools")]
     pub(crate) tool_sets: BTreeMap<ToolSetName, ToolSet>,
     #[serde(default, deserialize_with = "strict_tools")]
     pub(crate) rooms: BTreeMap<RoomName, Room>,
@@ -529,6 +531,7 @@ impl ConfigSnapshot {
             "strict",
             "identities",
             "principals",
+            "actionGroups",
             "toolSets",
             "rooms",
             "agents",
@@ -810,6 +813,7 @@ pub struct ResolvedConfig {
     pub(crate) credential_files: CredentialFiles,
     pub policies_path: Option<PathBuf>,
     pub policies: String,
+    pub(crate) action_groups: BTreeMap<String, BTreeSet<CapabilityId>>,
     pub(crate) tool_sets: BTreeMap<ToolSetName, ToolSet>,
     pub(crate) rooms: BTreeMap<RoomName, Room>,
     pub capabilities: BTreeMap<ProviderId, ProviderCapabilities>,
@@ -992,6 +996,7 @@ pub async fn load_in(
 const MERGE_RULES: MergeRules = MergeRules {
     merged_by_name: &[
         "principals",
+        "actionGroups",
         "toolSets",
         "rooms",
         "agents",
@@ -1722,6 +1727,7 @@ async fn resolve(
         strict: config.strict,
         identities: config.identities,
         principals: config.principals,
+        action_groups: config.action_groups,
         tool_sets: config.tool_sets,
         rooms: config.rooms,
         agents: config.agents,
