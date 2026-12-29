@@ -2405,6 +2405,48 @@ async fn a_parent_trap_mid_upcall_still_ends_the_conversation() {
     broker.stop().await;
 }
 
+#[tokio::test]
+async fn shutdown_answers_every_session_already_in_the_backlog() {
+    let directory = private_directory();
+    let socket = directory.path().join("broker.sock");
+    let listener = bind_fixture(&socket);
+    let peers = BTreeMap::from([(
+        current_uid(),
+        MappedPeer {
+            context: context("caller"),
+            attestor: Some(attestor_grant()),
+        },
+    )]);
+    let limits = ServerLimits {
+        max_connections: 16,
+        ..server_limits()
+    };
+    let server = BrokerServer::new(broker("broker-backlog").await, peers, limits).unwrap();
+    let request = RequestEnvelope::capabilities(Some(session()), None);
+    let mut clients = Vec::new();
+    for _ in 0..limits.max_connections {
+        let mut client = DescriptorStream::new(UnixStream::connect(&socket).await.unwrap());
+        client
+            .write_frame(&request, &[], limits.frame)
+            .await
+            .unwrap();
+        clients.push(client);
+    }
+
+    server
+        .serve(listener, std::future::ready(()))
+        .await
+        .unwrap();
+
+    for mut client in clients {
+        let (response, _) = read_response(&mut client).await;
+        assert!(
+            matches!(response, BrokerResponse::Capabilities { .. }),
+            "{response:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_outliving_the_shutdown_deadline_fails_the_drain_at_that_deadline() {
     let uid = current_uid();
@@ -2800,7 +2842,7 @@ async fn fs_harness(
     let capability = |id: &str| id.parse::<CapabilityId>().unwrap();
     let provider = "fs".parse::<ProviderId>().unwrap();
     let world = PolicyWorld::new(
-        ["caller", "cpetersen"].map(|name| name.parse::<PrincipalId>().unwrap()),
+        ["dekopon-gatewayd", "cpetersen"].map(|name| name.parse::<PrincipalId>().unwrap()),
         [
             ("fs.list", "fs"),
             ("fs.read", "fs"),
@@ -2814,25 +2856,25 @@ async fn fs_harness(
 permit(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"agent.prompt",
        resource == Dekopon::Agent::"chat-agent")
-when { context.via == "caller" };
+when { context.via == "dekopon-gatewayd" };
 
 @id("chat-agent-read")
 permit(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"fs.read",
        resource == Dekopon::Provider::"fs")
-when { context.via == "caller" };
+when { context.via == "dekopon-gatewayd" };
 
 @id("probe-agent-session")
 permit(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"agent.prompt",
        resource == Dekopon::Agent::"probe-agent")
-when { context.via == "caller" };
+when { context.via == "dekopon-gatewayd" };
 
 @id("probe-agent-upper")
 permit(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"cli-probe.upper",
        resource == Dekopon::Provider::"cli-probe")
-when { context.via == "caller" && context.agent == "probe-agent" };
+when { context.via == "dekopon-gatewayd" && context.agent == "probe-agent" };
 "#;
     let mut set = ConstraintSet {
         provider: provider.clone(),
@@ -2866,7 +2908,7 @@ when { context.via == "caller" && context.agent == "probe-agent" };
     )
     .unwrap();
     RunHarness::serve(
-        "caller",
+        "dekopon-gatewayd",
         "broker-aliased",
         Arc::new(broker),
         directory,
@@ -2918,8 +2960,78 @@ async fn a_tool_list_too_long_to_send_is_named_and_the_next_session_opens() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_moved_group_carries_only_thread_files_present_at_the_move() {
+    use dekopon_storage_host::{AttestedConversation, PoolIdentity, PoolIsolation, StorageHost};
+    use std::{io::Write as _, time::UNIX_EPOCH};
+
+    let directory = private_directory();
+    let root = directory.path().canonicalize().unwrap().join("storage");
+    let storage = StorageHost::open(&root, Default::default()).unwrap();
+    let mut claim = chat_session();
+    let scope = claim.scope.as_mut().unwrap();
+    scope.conversation.kind = ConversationKind::GroupDirectMessage;
+    scope.conversation.id = "g0destination".into();
+    let thread = scope.conversation.thread.clone().unwrap();
+    let from = "g0source";
+    let identity = PoolIdentity::new(
+        claim.agent.as_str(),
+        dekopon_capability::ConversationLevel::Thread,
+        PoolIsolation::Shared,
+        &AttestedConversation {
+            transport_kind: scope.kind.to_string(),
+            transport: scope.transport.to_string(),
+            channel: from.into(),
+            thread: Some(thread.clone()),
+        },
+    );
+    let spools = |group: &str| {
+        root.join("workspace/pools")
+            .join(claim.agent.as_str())
+            .join("thread/shared")
+            .join(scope.kind.to_string())
+            .join(scope.transport.as_str())
+            .join(group)
+            .join(&thread)
+            .join("tree/spool")
+    };
+    let source = spools(from);
+    let destination = spools(&scope.conversation.id);
+    let mut output = tempfile::tempfile().unwrap();
+    output.write_all(b"first").unwrap();
+    storage
+        .spool_output(&identity, "first", &output, 5)
+        .unwrap();
+    let modified = source.join("first").metadata().unwrap().modified().unwrap();
+    let moved_at =
+        u64::try_from(modified.duration_since(UNIX_EPOCH).unwrap().as_micros()).unwrap() + 1;
+    storage
+        .spool_output(&identity, "second", &output, 5)
+        .unwrap();
+    fs::File::open(source.join("second"))
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_micros(moved_at) + Duration::from_secs(1))
+        .unwrap();
+
+    let harness = fs_harness(directory, Some(storage), server_limits()).await;
+    harness
+        .client
+        .carry_workspace(
+            claim,
+            TRACE_PARENT.parse().unwrap(),
+            from.into(),
+            moved_at,
+            vec![thread],
+        )
+        .await
+        .unwrap();
+    assert_eq!(fs::read(destination.join("first")).unwrap(), b"first");
+    assert!(!destination.join("second").try_exists().unwrap());
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn spool_spans_distinguish_writes_from_refusals_and_absent_storage() {
-    use dekopon_broker_protocol::ERROR_STORAGE_ABSENT;
+    use dekopon_broker_protocol::{ERROR_STORAGE_ABSENT, SpoolOperation};
     use std::{io::Write as _, os::fd::AsFd as _};
 
     let directory = private_directory();
@@ -2948,6 +3060,24 @@ async fn spool_spans_distinguish_writes_from_refusals_and_absent_storage() {
         spool(&harness.client, chat_session()).await.unwrap(),
         "spool/result"
     );
+    let list = SpoolOperation::List {
+        before: std::time::SystemTime::now() + Duration::from_secs(1),
+        after: None,
+    };
+    let entries = harness.client.manage_spools(list.clone()).await.unwrap();
+    let [entry] = entries.as_slice() else {
+        panic!("expected one spool, got {entries:?}");
+    };
+    assert_eq!(entry.id, "result");
+    assert_eq!(entry.bytes, 100 * 1024);
+    harness
+        .client
+        .manage_spools(SpoolOperation::Remove {
+            id: entry.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(harness.client.manage_spools(list).await.unwrap().is_empty());
     harness.stop().await;
 
     let absent = RunHarness::start("caller", "broker-no-storage").await;

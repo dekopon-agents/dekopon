@@ -396,6 +396,15 @@ const fn protocol_error_kind(error: &ProtocolError) -> &'static str {
     }
 }
 
+const fn carry_error_code(error: &CarryError) -> &'static str {
+    match error {
+        CarryError::Refused(_) => ERROR_UNAUTHENTICATED,
+        CarryError::Quota(_) => ERROR_STORAGE_QUOTA,
+        failed if failed.may_pass() => ERROR_STORAGE_IO,
+        CarryError::Task(_) | CarryError::Failed(_) => ERROR_STORAGE_CORRUPT,
+    }
+}
+
 fn report_command_run_failure(word: &str, error: &dekopon_broker_host::BrokerHostError) {
     dekopon_core::warn_event!(
         target: "dekopon_brokerd::audit",
@@ -1072,15 +1081,7 @@ async fn handle(
                 .await
             {
                 Ok(_carried) => ResponseEnvelope::carried(),
-                Err(error) => {
-                    let code = match error {
-                        CarryError::Refused(_) => ERROR_UNAUTHENTICATED,
-                        CarryError::Quota(_) => ERROR_STORAGE_QUOTA,
-                        ref failed if failed.may_pass() => ERROR_STORAGE_IO,
-                        CarryError::Task(_) | CarryError::Failed(_) => ERROR_STORAGE_CORRUPT,
-                    };
-                    ResponseEnvelope::error(code, error.to_string())
-                }
+                Err(error) => ResponseEnvelope::error(carry_error_code(&error), error.to_string()),
             }
         }
         BrokerRequest::WouldPass {
@@ -1503,6 +1504,22 @@ impl ReceivedRequest {
             descriptors,
             streams,
         })
+    }
+}
+
+#[test]
+fn only_transient_carry_failures_report_storage_io() {
+    use dekopon_storage_host::Failure;
+
+    for (error, code) in [
+        (CarryError::Failed(Failure::Io), ERROR_STORAGE_IO),
+        (
+            CarryError::Failed(Failure::InvalidPath),
+            ERROR_STORAGE_CORRUPT,
+        ),
+        (CarryError::Refused("not a group DM"), ERROR_UNAUTHENTICATED),
+    ] {
+        assert_eq!(carry_error_code(&error), code, "{error:?}");
     }
 }
 
