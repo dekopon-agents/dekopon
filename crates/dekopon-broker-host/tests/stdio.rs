@@ -233,7 +233,7 @@ async fn a_spinning_guest_yields_to_its_deadline_and_peer_cancellation() {
          (loop $spin br $spin) call $ok",
     );
     let limits = BrokerHostLimits::default();
-    assert_eq!(limits.fuel_yield_interval(), 50_000);
+    assert_eq!(limits.fuel_yield_interval(), 300_000);
     let registry = BrokerProviderRegistry::load([component.path()], limits)
         .await
         .unwrap();
