@@ -184,11 +184,15 @@ pub(crate) async fn scripted_broker(
                 return;
             };
             let mut stream = DescriptorStream::new(stream);
-            let Ok((request, _inputs)) = stream
+            let (request, _inputs) = match stream
                 .read_frame::<RequestEnvelope>(FrameLimits::default())
                 .await
-            else {
-                return;
+            {
+                Ok(frame) => frame,
+                Err(error) => {
+                    tracing::debug!(?error, "stub broker received no complete request");
+                    continue;
+                }
             };
             if matches!(request.request, BrokerRequest::Run { .. })
                 && let Some(hold) = hold.take()
@@ -198,7 +202,19 @@ pub(crate) async fn scripted_broker(
             }
             let authorization = matches!(&request.request, BrokerRequest::Invoke { invocation, .. }
                 if actions.iter().any(|action| action == invocation.capability.as_str()));
-            let (mut response, descriptors) = if authorization {
+            let probe = matches!(request.request, BrokerRequest::ObserveGeneration)
+                && !responses.front().is_some_and(|(next, _)| {
+                    matches!(next.response, BrokerResponse::Generation(_))
+                });
+            let (mut response, descriptors) = if probe {
+                (
+                    ResponseEnvelope::error(
+                        dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED,
+                        "busy",
+                    ),
+                    vec![],
+                )
+            } else if authorization {
                 (
                     ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
                     vec![],
