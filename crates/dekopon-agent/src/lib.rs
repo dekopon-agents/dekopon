@@ -3921,12 +3921,15 @@ mod tests {
                     parent.answer(InvocationOutcome::Succeeded, "").await;
                     child
                 };
-                let (result, (output, exit)) = tokio::join!(invoke_in(leg), broker);
+                let (result, (stdout, exit)) = tokio::join!(invoke_in(leg), broker);
                 assert_eq!(result, CapabilityCallResult::Succeeded);
                 assert_eq!(exit.status, 5);
+                assert!(stdout.is_empty(), "{stdout}");
                 assert!(
-                    output.starts_with("probe: the broker did not say how this ended."),
-                    "{output}"
+                    exit.stderr
+                        .starts_with("probe: the broker did not say how this ended."),
+                    "{}",
+                    exit.stderr
                 );
             }
 
