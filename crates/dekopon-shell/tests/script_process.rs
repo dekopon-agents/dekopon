@@ -512,10 +512,13 @@ fn text_over_the_message_limit_still_goes_through_a_pipe() {
 #[test]
 fn an_answer_over_the_message_limit_says_the_command_ran() {
     let outcome = check("huge");
-    assert_eq!(outcome.exit_code, ExitCode::DENIED);
-    assert!(
-        outcome.output.contains("it ran, but its answer is over"),
-        "{outcome:?}"
+    assert_eq!(outcome.exit_code, ExitCode::UNCERTAIN);
+    assert_eq!(
+        outcome.output,
+        format!(
+            "probe.upper: it ran, but its answer is over the {}-byte limit for one message; do not run it again to see it",
+            dekopon_broker_protocol::DEFAULT_MAX_FRAME_BYTES
+        )
     );
     assert_eq!(outcome.capability_calls, 1);
 }
