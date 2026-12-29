@@ -771,8 +771,33 @@ async fn unsolicited_upcall_is_refused_and_its_descriptor_is_closed() {
 }
 
 #[cfg(unix)]
+#[test]
+fn a_lost_response_or_interrupted_request_may_have_executed() {
+    use super::{
+        ClientError,
+        ExchangePhase::{Request, Response},
+        ProtocolError::{EmptyFrame, Io, Timeout},
+    };
+
+    let broken_pipe = || Io {
+        source: std::io::ErrorKind::BrokenPipe.into(),
+    };
+    for (phase, source, possible) in [
+        (Request, Timeout, true),
+        (Request, broken_pipe(), true),
+        (Request, EmptyFrame, false),
+        (Response, Timeout, true),
+        (Response, broken_pipe(), true),
+        (Response, EmptyFrame, true),
+    ] {
+        let error = ClientError::Protocol { phase, source };
+        assert_eq!(error.may_have_executed(), possible, "{error:?}");
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
-async fn framing_failures_keep_the_executed_or_not_distinction() {
+async fn framing_failures_identify_the_phase_of_the_exchange() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     use tokio::net::UnixListener;
@@ -817,7 +842,6 @@ async fn framing_failures_keep_the_executed_or_not_distinction() {
         ),
         "expected a response-phase failure, got {lost}"
     );
-    assert!(lost.may_have_executed());
 
     let listener = UnixListener::bind(directory.path().join("unread.sock")).expect("bind fixture");
     let unread = directory.path().join("unread.sock");
@@ -848,7 +872,6 @@ async fn framing_failures_keep_the_executed_or_not_distinction() {
         ),
         "expected a request-phase failure, got {oversized}"
     );
-    assert!(!oversized.may_have_executed());
     let rendered = oversized.to_string();
     assert!(rendered.contains("maximum is 64"), "rendered {rendered}");
     assert!(!rendered.contains("unread.sock"), "rendered {rendered}");
@@ -2722,11 +2745,10 @@ async fn a_failure_after_the_connect_is_never_retried() {
             .await
             .is_err()
     });
-    let error = client
+    client
         .capabilities()
         .await
         .expect_err("a lost response fails");
-    assert!(error.may_have_executed());
     assert!(
         server.await.expect("server fixture"),
         "a sent request is never retried on a fresh connection"
