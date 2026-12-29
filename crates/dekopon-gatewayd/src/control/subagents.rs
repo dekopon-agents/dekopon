@@ -699,8 +699,9 @@ impl Sending {
             Destination::AccessChanged => {
                 return Err(Unsent::Undelivered(Undelivered::AccessChanged));
             }
-            Destination::Live(spawn) => {
+            Destination::Live(spawn, owner) => {
                 let arrival = crate::session::FromParent {
+                    owner,
                     selection,
                     who: RunsAs {
                         person: self.scope.subject.clone(),
