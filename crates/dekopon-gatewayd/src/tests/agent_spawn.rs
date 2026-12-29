@@ -1088,10 +1088,7 @@ async fn jobs_lists_live_children_with_or_without_the_brokers_message_grant() {
         let mut requests = vec![("POST", "/v1/subagents/local-qwen")];
         if granted {
             assert!(reviewer.prompt(2).iter().any(|(role, text)| {
-                role == "tool"
-                    && text.contains(
-                        "a subagent has no jobs of its own; send this to parent, the agent that started you",
-                    )
+                role == "tool" && text.contains("with a subagent ID from `jobs`")
             }));
             requests.extend([("POST", path.as_str()), ("POST", "/v1/arrivals/message/1")]);
         }
@@ -1843,14 +1840,7 @@ async fn a_question_sent_while_the_script_waits_for_another_subagent_is_read_aft
                 return answer("Fixes drafted.");
             }
             wait_for("the script waits for the first subagent", || {
-                asked.asked() == 2
-                    && matches!(
-                        jobs.only_the_parent(
-                            dekopon_process::JobId::new(1),
-                            &dekopon_process::CallBudget::new(1),
-                        ),
-                        crate::jobs::MessageRefusal::NoJobs
-                    )
+                asked.asked() == 2 && jobs.waiting_for(dekopon_process::JobId::new(1))
             });
             script_call("dekopon agent message parent 'which release?'")
         }
@@ -3680,6 +3670,107 @@ async fn a_crashed_worker_cannot_offer_to_continue_from_incomplete_history() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_can_message_and_stop_its_background_helper_and_chat_sees_their_jobs() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let mounted = Mounted::with_policy(directory.path(), &asking_policy()).await;
+    let models = Arc::new(Models {
+        writer: Arc::new(Arc::clone(&writer)),
+        reviewer: Arc::new(Arc::clone(&reviewer)),
+    });
+    let mut runner = journaled_runner(
+        mounted.broker.clone(),
+        models,
+        &directory.path().join("journal"),
+    );
+    let session = Arc::get_mut(&mut runner).unwrap();
+    session.jobs = Arc::new(crate::jobs::Jobs::new(3, Arc::clone(&session.thread_owner)));
+    let mut inbound = message_from(SUBJECT, "Review");
+    inbound.conversation = direct("second");
+    let room = AskingRoom::serve(mounted, runner, routes().await, Arc::default(), inbound);
+    let mut notices = room.runner.jobs.take_notices();
+    let jobs = Arc::clone(&room.runner.jobs);
+    writer
+        .then(|_| script_call(&format!("{SPAWN} &")))
+        .then(move |_| {
+            wait_for("the third helper waits on its own job", || {
+                jobs.waiting_for(dekopon_process::JobId::new(3))
+            });
+            script_call("jobs; jobs -p")
+        })
+        .then(|_| script_call("wait 1"))
+        .then(|_| answer("Done."));
+    reviewer
+        .then(|_| script_call("dekopon agent spawn --model local-qwen middle"))
+        .then(|_| script_call("dekopon agent spawn --model local-qwen leaf &"));
+    for _ in 0..2 {
+        let jobs = Arc::clone(&room.runner.jobs);
+        reviewer.then(move |prompt| {
+            if prompt.last().unwrap().1.starts_with("leaf") {
+                assert!(!prompt.last().unwrap().1.contains(OFFER));
+                script_call("dekopon agent message parent question; sleep 60 & wait")
+            } else {
+                wait_for("chat waits for its job", || {
+                    jobs.waiting_for(dekopon_process::JobId::new(1))
+                });
+                script_call("jobs; dekopon agent message 2 hello")
+            }
+        });
+    }
+    reviewer
+        .then(|prompt| {
+            let id = run_id(&prompt.last().unwrap().1);
+            script_call(&format!(
+                "dekopon agent message {id} hello && kill {id}; echo killed=$?; wait 2; sleep 60 & kill 4; wait 4; jobs --result 4 | jq -r .outcome"
+            ))
+        })
+        .then(|_| answer("Stopped."))
+        .then(|_| answer("Checked."));
+    let mut bound = route(&room.routes, "writer");
+    bound.limits.max_steps = 10;
+    bound.limits.max_capability_calls = 16;
+    room.turn(&bound, room.inbound.clone()).await;
+    tokio::time::timeout(Duration::from_secs(10), room.runner.thread_owner.drain())
+        .await
+        .expect("stopping the leaf also stops its sleeping job");
+    let listing = reviewer.last(4);
+    let id = run_id(&listing);
+    assert!(
+        listing.contains("[2] running")
+            && listing.contains(&format!("{id} · job 3 · running"))
+            && listing.contains(&format!("job 2 has {id}")),
+        "{listing}"
+    );
+    let chat = writer.last(2);
+    assert!(
+        chat.contains(" · job 2 · running") && chat.contains(&format!("{id} · job 3 · running")),
+        "{chat}"
+    );
+    assert!(chat.ends_with("1\n[exit code: 0]"), "{chat}");
+    let stopped = reviewer.last(5);
+    assert!(
+        stopped.contains("accepted the message for its next step")
+            && stopped.contains("killed=0")
+            && stopped.contains("stopped")
+            && stopped.lines().any(|line| line == "killed"),
+        "{stopped}"
+    );
+    assert_eq!(room.runner.jobs.free_permits(), 3);
+    assert!(notices.try_recv().is_err());
+    let path = format!("{MESSAGE_PATH}/{id}");
+    room.serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", "/v1/arrivals/message/parent"),
+            ("POST", "/v1/arrivals/message/2"),
+            ("POST", &path),
+        ])
+        .await;
+}
+
 #[tokio::test]
 async fn a_nested_helpers_failed_commands_reach_only_its_parent() {
     let directory = temporary();
@@ -4076,7 +4167,7 @@ async fn restarted_helper_room(
         let step = reviewer.last(2);
         assert!(step.contains(" completed · "), "{step}");
         assert!(
-            step.contains("[failed, script continued: job 1: dekopon exit 126]"),
+            step.contains("[failed, script continued: job 2: dekopon exit 126]"),
             "{step}"
         );
     }

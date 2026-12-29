@@ -1427,7 +1427,7 @@ fn spawn_tick(
     });
     let broker = runner.broker.clone();
     let runtime = tokio::runtime::Handle::current();
-    let run = jobs::ReadOnlyRun::begin(Arc::clone(&runner.jobs));
+    let run = jobs::ScopedRun::begin(Arc::clone(&runner.jobs));
     let job_control = routes.route_for_anchor(tick.anchor()).map(|route| {
         jobs::JobContext::from_probe(
             &run,

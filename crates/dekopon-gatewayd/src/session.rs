@@ -5763,7 +5763,7 @@ async fn session_turn(
     } else {
         None
     };
-    let read_only_run = crate::jobs::ReadOnlyRun::of_turn(&runner.jobs, message);
+    let read_only_run = crate::jobs::ScopedRun::of_turn(&runner.jobs, message);
     if let Some(anchor) = Anchor::for_job(message, route) {
         leg = JobContext::for_turn(
             Arc::clone(&runner.jobs),

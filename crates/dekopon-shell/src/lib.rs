@@ -502,7 +502,7 @@ impl From<&CapabilityCallResult> for ExitCode {
 
 #[derive(Debug)]
 pub struct SeedOutcome {
-    pub failed_commands: FailedCommands,
+    pub failed_commands: ScriptFailures,
     pub assets: Vec<u64>,
     pub exit_code: ExitCode,
     pub output: limits::OutputBuffer,
@@ -770,7 +770,7 @@ pub(crate) mod in_place {
             }
             SeedOutcome {
                 assets: ran.assets,
-                failed_commands: ran.end.failed_commands.continued,
+                failed_commands: ran.end.failed_commands,
                 exit_code: ran.end.exit,
                 output: ran.output,
             }

@@ -1149,7 +1149,7 @@ impl StartedSeed {
         }
         SeedOutcome {
             assets,
-            failed_commands: end.failed_commands.continued,
+            failed_commands: end.failed_commands,
             exit_code: end.exit,
             output,
         }

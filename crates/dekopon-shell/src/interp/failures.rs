@@ -111,8 +111,8 @@ impl Failures {
 
     pub(super) fn finish_job(mut self) -> ScriptFailures {
         self.calls.retain(|_, failure| match failure {
-            Failure::Command(..) => true,
-            Failure::Foreground(_) | Failure::Read(..) | Failure::Exit(..) => false,
+            Failure::Command(..) | Failure::Foreground(_) => true,
+            Failure::Read(..) | Failure::Exit(..) => false,
         });
         self.finish()
     }
@@ -120,7 +120,7 @@ impl Failures {
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct ScriptFailures {
-    pub(crate) continued: FailedCommands,
+    pub continued: FailedCommands,
     pub(super) own: Vec<Entry>,
 }
 

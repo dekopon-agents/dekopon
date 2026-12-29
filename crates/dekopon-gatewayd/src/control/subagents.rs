@@ -25,7 +25,7 @@ use dekopon_broker_protocol::{
     },
 };
 use dekopon_core::strict_json;
-use dekopon_process::{CallBudget, JobId};
+use dekopon_process::JobId;
 use dekopon_shell::CapabilityInvoker as _;
 use sha2::{Digest as _, Sha256};
 use tracing::Instrument as _;
@@ -559,7 +559,7 @@ pub(super) fn logs_openapi() -> serde_json::Value {
 
 struct Sending {
     scope: Scope,
-    caller: Option<(Caller, CallBudget)>,
+    caller: Option<Caller>,
     target: Option<Target>,
     asked_in: Option<TraceParent>,
     span: tracing::Span,
@@ -587,12 +587,12 @@ impl Sending {
                 .as_ref()
                 .map(|call| call.origin.identifiers.trace_parent())
         });
-        let caller = parent.map(|call| (call.origin.caller, call.tree.calls().clone()));
+        let caller = parent.map(|call| call.origin.caller);
         let span = tracing::info_span!(
             "agent.message.send",
             agent.message.id = tracing::field::Empty,
             agent.message.route = "live",
-            agent.message.from = caller.as_ref().and_then(|(caller, _)| sender(*caller)),
+            agent.message.from = caller.and_then(sender),
             agent.message.to = target.map(Target::address),
             agent.message.bytes = tracing::field::Empty,
             agent.message.steer = tracing::field::Empty,
@@ -632,36 +632,30 @@ impl Sending {
         }
         let sent = dekopon_telemetry::span_trace_context(&self.span)
             .map(|context| Sent::new(context, target.address()));
-        match (target, &self.caller) {
-            (Target::Subagent(id), _) => {
+        match target {
+            Target::Subagent(id) => {
                 self.pickup(state, id, message, sent)
                     .instrument(self.span.clone())
                     .await
             }
-            (Target::Parent, _) if !message.assets.is_empty() => Err(Unsent::InvalidAsset),
-            (Target::Parent, _) => {
+            Target::Parent if !message.assets.is_empty() => Err(Unsent::InvalidAsset),
+            Target::Parent => {
                 let landed = self.ask(jobs, message, sent).await?;
                 Ok(Taken {
                     receivers: 1,
                     report: landed.report().to_owned(),
                 })
             }
-            (Target::Zero, _) => Err(Unsent::Zero),
-            (Target::Job(_), Some((Caller::Subagent(Parent::Free(id)), calls))) => {
-                Err(jobs.only_the_parent(id.job(), calls).into())
-            }
-            (Target::Job(_), Some((Caller::Subagent(Parent::Blocked(_)), _))) => {
-                Err(MessageRefusal::NoJobs.into())
-            }
-            (Target::Job(job), Some((Caller::Turn | Caller::Job(_), _))) => {
-                let owner = state
-                    .calls
-                    .parent(&self.scope)
-                    .and_then(|call| JobOwner::from_claim(call.claim.as_ref()?))
+            Target::Zero => Err(Unsent::Zero),
+            Target::Job(job) => {
+                let call = state.calls.parent(&self.scope).ok_or(Unsent::Address)?;
+                let owner = call
+                    .claim
+                    .as_ref()
+                    .and_then(JobOwner::from_claim)
                     .ok_or(Unsent::Address)?;
-                Err(Unsent::Job(jobs.job_hint(&owner, job)))
+                Err(Unsent::Job(jobs.job_hint(owner, call.origin.parent, job)))
             }
-            (Target::Job(_), None) => Err(Unsent::Address),
         }
     }
 
@@ -811,8 +805,7 @@ impl Sending {
         message: Message,
         sent: Option<Sent>,
     ) -> Result<Landed, MessageRefusal> {
-        let caller = self.caller.as_ref().map(|(caller, _)| *caller);
-        let answer = match (caller, message.steer) {
+        let answer = match (self.caller, message.steer) {
             (Some(Caller::Subagent(Parent::Blocked(_))), When::NextStep | When::Interrupt) => {
                 return Err(MessageRefusal::ParentWaiting);
             }
@@ -864,9 +857,7 @@ pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<
 fn refused(reason: &MessageRefusal) -> Response {
     let status = match reason {
         MessageRefusal::NoParent => StatusCode::NOT_FOUND,
-        MessageRefusal::NoJobs | MessageRefusal::ParentOnly | MessageRefusal::InvitationEnded => {
-            StatusCode::FORBIDDEN
-        }
+        MessageRefusal::InvitationEnded => StatusCode::FORBIDDEN,
         MessageRefusal::ParentWaiting => StatusCode::CONFLICT,
         MessageRefusal::ParentBusy => StatusCode::TOO_MANY_REQUESTS,
         MessageRefusal::MissingText | MessageRefusal::SteeredParent => StatusCode::BAD_REQUEST,

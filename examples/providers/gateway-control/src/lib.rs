@@ -24,6 +24,8 @@ const MODELS_HINT: &str =
 
 const LOGS: &str = "[if agent.logs] `dekopon agent list` shows subagents in this chat. `dekopon agent logs s7` shows only runs you started. Each costs one call and returns up to 64 KiB. Pipe through grep or tail to keep less in chat.";
 
+const PARALLEL: &str = "As a subagent, use a & b & wait to run independent work together. Use wait before answering. Your answer stops unfinished jobs and they never start a chat turn.";
+
 const PICKUP: &str = "[if agent.message] If a finished subagent here already looked into this, message its ID whoever started it. It keeps what it read. Find the ID under the answer or in `jobs`. Run `dekopon agent message s7 \"Which test covers it?\"` to steer its next step or continue on the same model with your remaining budget. Use & for a background answer.";
 
 struct Control;
@@ -34,7 +36,7 @@ struct Control;
     version,
     about = Control::DESCRIPTION,
     after_help = format!(
-        "Examples and tips:\n  [if agent.inspect] dekopon agent inspect\n  [if settings.read] dekopon settings show  # what can change here, such as showing your commands, and what a reaction on an answer does\n  {MODELS_HINT}\n  [if agent.spawn] echo '2 + 2 = 5' | dekopon agent spawn --model NAME 'Check this claim.' &\n  [if agent.spawn] dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once\n  [if agent.spawn] For a long task, end the command with & and end your script. You can reply right away, and its answer starts your next turn here. Leave out & or use wait for an answer in this reply.\n  {PICKUP}\n  {LOGS}"
+        "Examples and tips:\n  [if agent.inspect] dekopon agent inspect\n  [if settings.read] dekopon settings show  # what can change here, such as showing your commands, and what a reaction on an answer does\n  {MODELS_HINT}\n  [if agent.spawn] echo '2 + 2 = 5' | dekopon agent spawn --model NAME 'Check this claim.' &\n  [if agent.spawn] dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once\n  [if agent.spawn] In chat, for a long task, end the command with & and end your script. You can reply right away, and its answer starts your next turn here. Leave out & or use wait for an answer in this reply.\n  [if agent.spawn] {PARALLEL}\n  {PICKUP}\n  {LOGS}"
     )
 )]
 struct Command {
@@ -73,7 +75,7 @@ enum AgentOperation {
     Models,
     /// [if agent.spawn] Run a task on another model with optional text from stdin and print its answer
     #[command(after_help = format!(
-        "Examples:\n  dekopon agent spawn --model reviewer --asset chat-asset:1001 'Describe this picture in full.'\n  dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  [if agent.message] Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  {PICKUP}\n  Under the answer you see how the run ended and what it used, for example [s7 completed · reviewer high · 190 s · 41k tokens, 83% cached].\n\n{MODELS_HINT}"
+        "Examples:\n  dekopon agent spawn --model reviewer --asset chat-asset:1001 'Describe this picture in full.'\n  dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\nTips:\n  A task can take minutes. In chat, use & to reply right away. Its answer starts your next turn.\n  {PARALLEL}\n  [if agent.message] In chat, once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  {PICKUP}\n  Under the answer you see how the run ended and what it used, for example [s7 completed · reviewer high · 190 s · 41k tokens, 83% cached].\n\n{MODELS_HINT}"
     ))]
     Spawn(SpawnInput),
     /// [if agent.message] Message a running or ended subagent or ask your parent

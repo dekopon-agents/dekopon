@@ -284,6 +284,25 @@ impl Anchor {
         })
     }
 
+    pub(crate) fn for_helper(claim: &Attestation) -> Option<Self> {
+        let scope = claim.scope.as_ref()?;
+        Some(Self {
+            origin: crate::session::JobOrigin::Restored,
+            transport: scope.transport.clone(),
+            kind: scope.kind,
+            subject: claim.subjects.clone(),
+            comment: claim.comment.clone(),
+            conversation: scope.conversation.clone(),
+            reply: ReplyTarget::Check,
+            agent: claim.agent.clone(),
+            scheduled_in: None,
+            durability: Durability::Memory,
+            level: scope.level,
+            room: SlackRoom::Outside,
+            liveness: None,
+        })
+    }
+
     pub(crate) fn for_job(message: &InboundMessage, route: &BoundRoute) -> Option<Self> {
         Some(Self {
             origin: crate::session::JobOrigin::live(route, message),
@@ -949,7 +968,7 @@ impl SessionWakes {
         let run = self
             .job_control
             .as_ref()
-            .map(|(jobs, limits)| (crate::jobs::ReadOnlyRun::begin(Arc::clone(jobs)), limits));
+            .map(|(jobs, limits)| (crate::jobs::ScopedRun::begin(Arc::clone(jobs)), limits));
         if let Some((run, limits)) = &run {
             leg = leg.with_job_control(Arc::new(
                 crate::jobs::JobContext::from_probe(

@@ -72,7 +72,6 @@ impl Caller {
         }
     }
 
-    // A subagent cannot start jobs, so its own spawn blocks it, as a turn's does.
     pub(crate) fn child(self, id: HelperId) -> Self {
         Self::Subagent(match self {
             Self::Job(job) => Parent::Free(SubagentId::new(job, id.0)),
@@ -135,24 +134,10 @@ enum Running {
     Selected(Arc<ModelConfig>),
 }
 
-pub(crate) struct Watch {
+struct Watch {
     calls: Arc<LiveCalls>,
     origin: Arc<Origin>,
     running: Running,
-}
-
-impl Watch {
-    pub(crate) fn child(
-        calls: Arc<LiveCalls>,
-        origin: Arc<Origin>,
-        model: Arc<ModelConfig>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            calls,
-            origin,
-            running: Running::Selected(model),
-        })
-    }
 }
 
 impl CallWatch for Watch {
@@ -211,6 +196,7 @@ pub(crate) struct TurnCalls {
     routes: Arc<RoutingTable>,
     running: Running,
     caller: Caller,
+    parent: Option<HelperId>,
     tally: Arc<Tally>,
 }
 
@@ -224,7 +210,26 @@ impl TurnCalls {
             turn: Arc::default(),
             running: Running::Configured,
             caller: Caller::Turn,
+            parent: None,
             tally: Arc::default(),
+        }
+    }
+
+    pub(crate) fn for_child(
+        live: Arc<LiveCalls>,
+        origin: &Origin,
+        model: Arc<ModelConfig>,
+    ) -> Self {
+        Self {
+            live,
+            routes: Arc::clone(&origin.routes),
+            assets: origin.assets.clone(),
+            notes: Arc::clone(&origin.notes),
+            turn: Arc::clone(&origin.turn),
+            running: Running::Selected(model),
+            caller: origin.caller,
+            parent: origin.parent,
+            tally: Arc::clone(&origin.tally),
         }
     }
 
@@ -269,7 +274,7 @@ impl TurnCalls {
                 caller: self.caller,
                 notes: Arc::clone(&self.notes),
                 turn: Arc::clone(&self.turn),
-                parent: None,
+                parent: self.parent,
                 identifiers: identifiers.clone(),
                 route: route.clone(),
                 routes: Arc::clone(&self.routes),
