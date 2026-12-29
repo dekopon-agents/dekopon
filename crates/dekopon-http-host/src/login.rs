@@ -320,16 +320,26 @@ pub(super) fn check_attested_body(
     content_type: Option<&str>,
     body: &[u8],
 ) -> Result<(), HttpError> {
-    if assertion.is_some_and(|scope| scope.aws.is_none())
-        && (!body.is_empty() || matches!(*method, Method::POST | Method::PATCH))
-        && (streamed
-            || !content_type.is_some_and(dekopon_core::strict_json::is_json)
-            || dekopon_core::strict_json::object(body).is_err())
+    if assertion.is_none_or(|scope| scope.aws.is_some())
+        || (body.is_empty() && !matches!(*method, Method::POST | Method::PATCH))
     {
-        return Err(http_error(
-            ErrorCode::Denied,
-            "an attested request body must be a strict JSON object",
-        ));
+        return Ok(());
+    }
+    let deny = |message: &str| http_error(ErrorCode::Denied, message);
+    if streamed {
+        return Err(deny("send a buffered body with an attested request"));
+    }
+    let media = content_type
+        .ok_or_else(|| deny("send exactly one content-type with an attested request body"))?
+        .trim()
+        .parse::<mime::Mime>()
+        .map_err(|error| deny(&format!("send a valid content-type: {error}")))?;
+    if dekopon_core::strict_json::is_json(media.essence_str()) {
+        dekopon_core::strict_json::object(body).map_err(|error| {
+            deny(&format!(
+                "send application/json as a strict JSON object: {error}"
+            ))
+        })?;
     }
     Ok(())
 }
