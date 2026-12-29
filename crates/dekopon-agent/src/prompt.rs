@@ -3300,7 +3300,7 @@ loudly and by name: `eval`, backticks, subshells, and `<<<` are errors.
 budget; 124 deadline; 126 refused: the message says what. The same command gets the same answer. 127 not a command here or \
 not granted, do not guess more names.
 - Builtins: `awk`, `jq`, `cap`, `cat`, `echo`, `printf`, `test`/`[`, `true`, `false`, `sleep`, `grep`, \
-`sed`, `cut`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `bash`/`sh`, `source`/`.`, `jobs`, `wait`, `kill`, `wake`, `ask`. \
+`sed`, `cut`, `nl`, `tr`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `command`, `type`, `bash`/`sh`, `source`/`.`, `jobs`, `wait`, `kill`, `wake`, `ask`. \
 Every builtin answers `--help`; there is no separate `help` builtin.
 - Variables and `> NAME` files last one script.";
 

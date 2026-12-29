@@ -83,7 +83,7 @@ impl Position {
         }
     }
 
-    fn reserved(self, text: &str) -> Option<TokenKind> {
+    pub(crate) fn reserved(self, text: &str) -> Option<TokenKind> {
         let reserved = || {
             parser::RESERVED_WORDS
                 .iter()
