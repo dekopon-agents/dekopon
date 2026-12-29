@@ -3752,6 +3752,7 @@ impl OpeningJobs {
 
 #[derive(Default)]
 struct Endings {
+    waited: Option<BTreeSet<dekopon_process::JobId>>,
     opening: OpeningJobs,
     joined: Vec<JoinedEnding>,
 }
@@ -3769,7 +3770,22 @@ impl Endings {
     }
 }
 
-struct SessionSteers {
+impl TurnFile {
+    pub(crate) fn track_waits(&self) {
+        self.endings.lock().waited = Some(BTreeSet::new());
+    }
+
+    pub(crate) fn waiting_for(&self, id: dekopon_process::JobId) -> bool {
+        let mut endings = self.endings.lock();
+        let Some(ids) = &mut endings.waited else {
+            return false;
+        };
+        ids.insert(id);
+        true
+    }
+}
+
+pub(crate) struct SessionSteers {
     calls: CallBudget,
     helper_turn: Option<dekopon_process::SubagentTurn>,
     spools: Arc<crate::spools::Live>,
@@ -3803,6 +3819,13 @@ struct SessionSteers {
 }
 
 impl SessionSteers {
+    pub(crate) fn script_reported(&self) {
+        let waited = self.turn.endings.lock().waited.as_mut().map(std::mem::take);
+        if let Some(ids) = waited {
+            self.jobs.script_reported(&ids);
+        }
+    }
+
     fn posts(&self) -> slack_history::Posts {
         self.room_posts.lock().clone()
     }
@@ -3818,7 +3841,13 @@ impl SessionSteers {
 
 impl ModelUsageObserver for SessionSteers {
     fn observe(&self, _usage: Option<dekopon_model_token_governor::ModelUsage>) {
-        let Endings { opening, joined } = std::mem::take(&mut *self.turn.endings.lock());
+        let (opening, joined) = {
+            let mut endings = self.turn.endings.lock();
+            (
+                std::mem::take(&mut endings.opening),
+                std::mem::take(&mut endings.joined),
+            )
+        };
         self.turn.told_jobs(opening.files());
         for ending in joined {
             self.turn.told_jobs(ending.ticket.files());
@@ -5123,6 +5152,9 @@ async fn session_turn(
     let access = asset_access.clone();
     let trace = OffloadTrace::capture(Some(tracing::Span::current()));
     let journaled = window.is_some() && runner.journal.is_some();
+    if !journaled {
+        turn.track_waits();
+    }
     let listing = if journaled && !shared_room {
         asset::Listing::Arrivals
     } else {
@@ -6082,6 +6114,7 @@ async fn session_turn(
                             &agent_id,
                             config,
                             Some(Reports::Answering {
+                                steers: Arc::clone(&session_steers),
                                 progress: Arc::clone(&adapter),
                                 news: admission.clone(),
                             }),
@@ -6531,6 +6564,9 @@ async fn session_turn(
         Some(_) => WatchNews::Waiting,
         None => WatchNews::None,
     };
+    if !matches!(cancellation.source(), Some(CancelSource::User { .. })) {
+        steers.script_reported();
+    }
     let never_reached_a_model = match &result {
         Ok(turn) => turn.request.is_some(),
         Err(failure) => failure.never_ran(),
@@ -7685,7 +7721,9 @@ fn stop_delivery(
         return DeliveryDisposition::Rejected;
     }
     if let CancelSource::Budget { .. } = by {
-        let Endings { opening, joined } = std::mem::take(&mut *turn.endings.lock());
+        let Endings {
+            opening, joined, ..
+        } = std::mem::take(&mut *turn.endings.lock());
         for job in joined {
             runner.jobs.report_refused(job.id);
         }

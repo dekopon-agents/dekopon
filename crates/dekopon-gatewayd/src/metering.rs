@@ -369,6 +369,7 @@ impl ModelConfig {
 
 pub(crate) enum Reports {
     Answering {
+        steers: Arc<crate::session::SessionSteers>,
         progress: Arc<crate::progress::ProgressAdapter>,
         news: Option<Arc<crate::wake::store::NewsAdmission>>,
     },
@@ -501,6 +502,9 @@ impl ChatModel for ChatProviderGovernor {
                 if let Some(news) = news {
                     news.admit(&selected)
                         .map_err(|StoreFailed| InferenceError::Unsaved(Unsaved))?;
+                }
+                if let Some(Reports::Answering { steers, .. }) = &self.reports {
+                    steers.script_reported();
                 }
                 Ok(())
             },

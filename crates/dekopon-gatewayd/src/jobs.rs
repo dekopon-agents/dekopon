@@ -172,6 +172,7 @@ pub(crate) struct Starter<'a> {
 enum Report {
     NotOwed,
     Owed,
+    WithScript,
     // That turn can still be refused, and then the report is owed again.
     WithTurn,
 }
@@ -180,7 +181,7 @@ impl Report {
     const fn is_owed(self) -> bool {
         match self {
             Self::Owed => true,
-            Self::NotOwed | Self::WithTurn => false,
+            Self::NotOwed | Self::WithScript | Self::WithTurn => false,
         }
     }
 }
@@ -296,6 +297,13 @@ impl Row {
             started_in: access,
         };
         Some((self.id, untold))
+    }
+
+    fn is_running(&self) -> bool {
+        match self.state {
+            RowState::Running { .. } => true,
+            RowState::Finished { .. } => false,
+        }
     }
 
     fn caught_by_stop(&mut self, children: Option<&mut StoppedChildren>) -> Option<Caught> {
@@ -820,15 +828,16 @@ impl Jobs {
                 (
                     Keeper::Conversation,
                     JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Deadline,
-                ) if !waited => Report::Owed,
+                ) => {
+                    if waited {
+                        row.report
+                    } else {
+                        Report::Owed
+                    }
+                }
                 (
                     Keeper::Conversation,
-                    JobOutcome::Succeeded
-                    | JobOutcome::Failed
-                    | JobOutcome::Deadline
-                    | JobOutcome::Cancelled
-                    | JobOutcome::Killed
-                    | JobOutcome::Interrupted,
+                    JobOutcome::Cancelled | JobOutcome::Killed | JobOutcome::Interrupted,
                 )
                 | (Keeper::Run(_), _) => Report::NotOwed,
             };
@@ -935,10 +944,7 @@ impl Jobs {
         let running = table
             .rows
             .iter()
-            .filter(|row| match row.state {
-                RowState::Running { .. } => row.owner.keeper.holds_a_stop(),
-                RowState::Finished { .. } => false,
-            })
+            .filter(|row| row.is_running() && row.owner.keeper.holds_a_stop())
             .count();
         Activity {
             running,
@@ -1025,6 +1031,13 @@ impl Jobs {
             match table.owned(owner, id) {
                 Ok(row) => {
                     row.waiters += 1;
+                    // Stop can see the finished row while the waiter has the table unlocked.
+                    if let Recording::Turn(turn) = recording
+                        && (row.is_running() || row.report.is_owed())
+                        && turn.waiting_for(id)
+                    {
+                        row.report = Report::WithScript;
+                    }
                     held.push(id);
                     answers.push(None);
                 }
@@ -1058,7 +1071,9 @@ impl Jobs {
                             }
                             if row.report != Report::WithTurn {
                                 collected.push(id);
-                                row.report = Report::NotOwed;
+                                if row.report.is_owed() {
+                                    row.report = Report::NotOwed;
+                                }
                             }
                             *answer = Some(Ok(JobWait::Exited(Arc::clone(result))));
                         }
@@ -1154,7 +1169,15 @@ impl Jobs {
             let was_ending = row.stop.is_some();
             let mut children = StoppedChildren::default();
             let show = !was_ending && request.via == dekopon_agent::CancelVia::MainBox;
-            let Some(caught) = row.caught_by_stop(show.then_some(&mut children)) else {
+            let caught = row
+                .caught_by_stop(show.then_some(&mut children))
+                .or_else(|| {
+                    (row.report == Report::WithScript).then(|| {
+                        row.report = Report::NotOwed;
+                        Caught::Unreported
+                    })
+                });
+            let Some(caught) = caught else {
                 continue;
             };
             match caught {
@@ -1209,6 +1232,17 @@ impl Jobs {
             }
         }
         (stopped, untold)
+    }
+
+    pub(crate) fn script_reported(&self, ids: &BTreeSet<JobId>) {
+        if ids.is_empty() {
+            return;
+        }
+        for row in &mut self.table.lock().rows {
+            if row.report == Report::WithScript && ids.contains(&row.id) {
+                row.report = Report::NotOwed;
+            }
+        }
     }
 
     pub(crate) fn report_taken(&self, id: JobId) {
@@ -1858,6 +1892,9 @@ impl Drop for Waiters<'_> {
         for &id in &self.ids {
             if let Ok(row) = self.table.owned(self.owner, id) {
                 row.waiters -= 1;
+                if row.waiters == 0 && row.is_running() {
+                    row.report = Report::NotOwed;
+                }
             }
         }
         self.table.trim_results();
