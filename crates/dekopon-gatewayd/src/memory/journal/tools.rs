@@ -78,6 +78,48 @@ impl<'a> JournalMemoryTools<'a> {
         }
     }
 
+    fn quoted_summary(
+        &self,
+        head: &Head,
+        rung: Rung,
+        text: &str,
+        (start, end): (u64, u64),
+    ) -> Result<MemoryRead, MemoryRefusal> {
+        let mut label = envelope(head, rung);
+        label.push('\n');
+        let reminder = if has_quotes(head) && self.reminder.get().is_none() {
+            REMINDER.len() + 1
+        } else {
+            0
+        };
+        let room = (MAX_READ_BYTES as usize)
+            .checked_sub(label.len() + reminder)
+            .ok_or(MemoryRefusal::SummaryAttributionTooLarge)?;
+        let payload = if text.len() <= room {
+            text
+        } else {
+            let continuation = |next| {
+                format!(
+                    "[gateway: To continue, call read_memory_record with the same target and representationId and range [{next},{end}].]\n"
+                )
+            };
+            let mut cut = text.floor_char_boundary(room.saturating_sub(continuation(start).len()));
+            loop {
+                if cut == 0 {
+                    return Err(MemoryRefusal::SummaryAttributionTooLarge);
+                }
+                let hint = continuation(start + cut as u64);
+                if hint.len() + cut <= room {
+                    label.insert_str(0, &hint);
+                    break &text[..cut];
+                }
+                cut = text.floor_char_boundary(cut - 1);
+            }
+        };
+        label.push_str(payload);
+        Ok(MemoryRead::Quoted(self.marked(head, label)))
+    }
+
     pub(crate) fn with_assets(mut self, assets: MemoryAssets<'a>) -> Self {
         self.assets = Some(assets);
         self
@@ -556,18 +598,17 @@ impl MemoryTools for JournalMemoryTools<'_> {
         };
         let total = text.len() as u64;
         let (start, end) = window(total, range)?;
-        text.get(start as usize..end as usize)
-            .map(|text| {
-                if matches!(rung, Rung::Summary(_)) && mixed(&located.head) {
-                    let label = self.marked(&located.head, envelope(&located.head, rung));
-                    let room = (MAX_READ_BYTES as usize).saturating_sub(label.len() + 1);
-                    let end = text.floor_char_boundary(room.min(text.len()));
-                    MemoryRead::Quoted(format!("{label}\n{}", &text[..end]))
-                } else {
-                    MemoryRead::Replay(text.to_owned())
-                }
-            })
-            .ok_or(MemoryRefusal::Range { len: total })
+        let selected = text
+            .get(start as usize..end as usize)
+            .ok_or(MemoryRefusal::Range { len: total })?;
+        match rung {
+            Rung::Summary(_) if mixed(&located.head) => {
+                self.quoted_summary(&located.head, rung, selected, (start, end))
+            }
+            Rung::Summary(_) | Rung::Metadata | Rung::Native => {
+                Ok(MemoryRead::Replay(selected.to_owned()))
+            }
+        }
     }
 
     fn set_pin(&self, target: Target, representation_id: &str) -> Result<String, MemoryRefusal> {
