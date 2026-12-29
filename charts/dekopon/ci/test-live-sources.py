@@ -292,6 +292,53 @@ def test_only_brokers_mount_the_live_directory_and_chart_peers():
     assert "broker-config-directory" not in mounts(init)
 
 
+def test_broker_check_projects_only_the_selected_configmap_ca():
+    def job(docs):
+        return next(d for d in docs if d["kind"] == "Job" and d["metadata"]["name"].endswith("-config-check"))
+
+    path = "/var/run/dekopon-secrets/api-token"
+    item = {"key": "ca.crt", "path": "ca.crt"}
+    ca = {"name": "kube-root-ca.crt", "items": [item, {"key": "other", "path": "other"}]}
+    sources = [
+        {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}},
+        {"configMap": ca},
+    ]
+    volumes = [
+        {"name": "api", "mountPath": path, "volume": {"projected": {"sources": sources}}},
+        {"name": "other", "mountPath": "/vault", "volume": {"secret": {"secretName": "other"}}},
+    ]
+
+    def runtime():
+        return ("--set-json", "broker.secretSourceVolumes=" + json.dumps(volumes))
+
+    select = ("--set", "configCheck.broker.caSourceVolume=api")
+    check = ("--set", "configCheck.enabled=true", "--set", "configCheck.broker.configMap=candidate")
+    gateway = ("--set", "configCheck.gateway.configMap=gateway", "--set", "configCheck.gateway.catalogConfigMap=agents")
+    for extra, filename in (((), "ca.crt"), (gateway, "trust/cluster.pem")):
+        item["path"] = filename
+        args = ("-f", str(DIRECTORY), *check, *extra)
+        original, deployment, *_ = render(*args, *runtime())
+        assert job(original) == job(render(*args)[0])
+        docs, selected, _, live, _, broker, _ = render(*args, *runtime(), *select)
+        assert selected == deployment
+        assert live["api"]["projected"]["sources"] == sources
+        assert mounts(broker)["api"] == {"name": "api", "mountPath": path, "readOnly": True}
+        actual = job(docs)
+        spec = actual["spec"]["template"]["spec"]
+        assert spec["automountServiceAccountToken"] is False
+        spec["volumes"].remove({"name": "broker-ca", "configMap": {"name": ca["name"], "items": [item]}})
+        check_broker = next(c for c in spec["containers"] if c["name"] == "check-broker")
+        check_broker["volumeMounts"].remove({"name": "broker-ca", "mountPath": path, "readOnly": True})
+        assert actual == job(original)
+
+    for name in ("other", "missing"):
+        assert "configCheck.broker.caSourceVolume" in render_error(
+            *check, *runtime(), "--set", f"configCheck.broker.caSourceVolume={name}",
+        )
+    sources.append({"configMap": {"name": "second"}})
+    assert "only one ConfigMap ca.crt" in render_error(*check, *runtime(), *select)
+
+
 def test_retired_source_names_and_paths_are_not_reserved():
     retired = [
         {"name": "skills-source", "mountPath": "/dekopon-skills-source", "volume": {"secret": {"secretName": "a"}}},
@@ -547,6 +594,7 @@ if __name__ == "__main__":
     test_restart_notice_names_only_copied_sources()
     test_broker_projections_and_init_copies()
     test_only_brokers_mount_the_live_directory_and_chart_peers()
+    test_broker_check_projects_only_the_selected_configmap_ca()
     test_retired_source_names_and_paths_are_not_reserved()
     test_config_check_mounts_gateway_candidates_as_the_deployment_does()
     test_a_config_check_skill_without_items_inherits_the_live_items()

@@ -286,6 +286,9 @@ broker:
   #             audience: <aud>
   #             expirationSeconds: 600
   #             path: token
+  #         - configMap:
+  #             name: kube-root-ca.crt
+  #             items: [{key: ca.crt, path: ca.crt}]
   secretSourceVolumes: []
 
   # Owner-managed bootstrap/session files copied by the existing root init boundary into the
@@ -534,6 +537,10 @@ configCheck:
   broker:
     # Candidate broker.d uses the same keys as broker.configDirectory.
     configMap: ""
+    # For http.hostCABundles, name a broker.secretSourceVolumes projection with one ConfigMap
+    # ca.crt key (e.g. api-token above). The ConfigMap must exist before PreSync. check-broker
+    # mounts only that key read-only at its runtime path, leaving the token out of the Job.
+    caSourceVolume: ""
     # ConfigMap whose providers.yaml key is the candidate provider set, required when broker.d names
     # a providerSet. The resolved store is kept under <paths.stateDir>/config-check between runs, so
     # the default Helm hook then requires state.existingClaim.
