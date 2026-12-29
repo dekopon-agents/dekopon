@@ -1214,6 +1214,10 @@ fn only_noisy_provider_failures_neither_tested_nor_returned_are_named() {
             Some("[failed, script continued: gh exit 1]"),
         ),
         ("gh X; gh X", 3, "error\nerror", gh),
+        ("gh X; gh X || true", 0, "error\nerror", gh),
+        ("x=$(gh X; git X) || true", 0, "error\nerror", gh),
+        ("if gh X | cat; then :; fi", 0, "error", gh),
+        ("! gh X | cat", 1, "error", gh),
         ("gh X; false", 1, "error", gh),
         ("gh X | git X || true", 0, "error\nerror", gh),
         (
@@ -1232,6 +1236,13 @@ fn only_noisy_provider_failures_neither_tested_nor_returned_are_named() {
         ("echo 'gh X' >file; source file || true", 0, "error", None),
         ("echo X | xargs gh || true", 0, "error", None),
         ("echo X | xargs gh; true", 0, "error", gh),
+        (
+            "echo X 4 ok | xargs gh || true",
+            0,
+            "error\nerror\nwarning",
+            gh,
+        ),
+        ("own-script 'gh X; true'", 0, "error", None),
     ] {
         let outcome = interpreter(Limits::default()).run(script, &Provider::default());
         assert_eq!(
@@ -1276,6 +1287,10 @@ fn failures_count_repeats_and_list_eight_distinct_exits_in_completion_order() {
         (
             "{ gh X; echo go; } | { read x; git 1; }; true",
             "gh exit 3, git exit 1",
+        ),
+        (
+            r#"{ awk 'BEGIN { for (i=0;i<100;i++) printf "%01023d\n",i }'; gh X; } | { true | git 1; cat >/dev/null; }"#,
+            "git exit 1, gh exit 3",
         ),
     ] {
         let outcome = interpreter(Limits::default()).run(script, &Provider::default());

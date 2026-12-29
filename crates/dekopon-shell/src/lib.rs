@@ -512,7 +512,7 @@ pub struct SeedOutcome {
     pub output: limits::OutputBuffer,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct ScriptEnd {
     exit: ExitCode,
     failed_commands: FailedCommands,

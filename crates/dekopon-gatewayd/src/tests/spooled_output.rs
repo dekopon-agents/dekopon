@@ -1495,9 +1495,9 @@ async fn a_cut_output_keeps_the_failure_before_the_receipt_under_every_strategy(
         let models = ModelScript::new([script_call(&script), answer("done"), answer("again")]);
         let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), directory.path());
         let mut history = window();
-        history.limits.max_bytes = 1024;
+        history.limits.max_bytes = 1536;
         let mut route = persistent_route(model_config(), history);
-        route.memory_knobs.as_mut().unwrap().capture_max_item_bytes = 1536.try_into().unwrap();
+        route.memory_knobs.as_mut().unwrap().capture_max_item_bytes = 2048.try_into().unwrap();
         route.tool_output = Arc::new(strategy);
         for text in ["first", "again"] {
             run_settled(
@@ -1512,7 +1512,10 @@ async fn a_cut_output_keeps_the_failure_before_the_receipt_under_every_strategy(
         assert_eq!(spool.bytes, big_output().as_bytes());
         let first = tool_message(&models, 1);
         let replay = tool_message(&models, 2);
-        assert!(first.len() > 1536 && replay.len() <= 1024, "{name}");
+        assert!(
+            first.len() > 2048 && replay.len() <= history.limits.max_bytes,
+            "{name}"
+        );
         let (_, receipt) = first.split_once("\n[incomplete: ").unwrap();
         assert!(receipt.contains(&format!("the whole output is in spool/{}", spool.name)));
         assert!(receipt.ends_with("]\n[exit code: 0]"));
