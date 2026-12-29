@@ -3802,7 +3802,7 @@ impl TurnFile {
 
 pub(crate) struct SessionSteers {
     calls: CallBudget,
-    helper_turn: Option<dekopon_process::SubagentTurn>,
+    script_notes: Option<Arc<Mutex<dekopon_agent::prompt::ScriptNotes>>>,
     spools: Arc<crate::spools::Live>,
     tracking: Tracking,
     opening: Option<String>,
@@ -4030,7 +4030,7 @@ impl SessionSteers {
                                 crate::jobs::fit_notice_for(
                                     &mut notice.text,
                                     &receipt.result,
-                                    self.helper_turn,
+                                    self.script_notes.as_deref(),
                                     self.calls
                                         .is_spent()
                                         .then_some(dekopon_process::SubagentLimit::Calls),
@@ -5823,9 +5823,10 @@ async fn session_turn(
             .with_calls(turn_calls.clone().map(|calls| (calls, route.clone())))
         })
         .map(Arc::new);
+    let script_notes = turn_calls.as_ref().map(|calls| Arc::clone(&calls.notes));
     let steers = Arc::new(SessionSteers {
         calls: calls.clone(),
-        helper_turn: turn_calls.as_ref().map(|calls| calls.notes.lock().turn),
+        script_notes: script_notes.clone(),
         listening,
         turn: Arc::clone(&turn),
         runtime: tokio::runtime::Handle::current(),
@@ -5951,7 +5952,6 @@ async fn session_turn(
     let history = turn_calls
         .as_ref()
         .map(|calls| (Arc::clone(&calls.live), Arc::clone(&calls.turn.memory)));
-    let script_notes = turn_calls.as_ref().map(|calls| Arc::clone(&calls.notes));
     let resident_notes = script_notes.clone().filter(|_| runner.journal.is_none());
     if let (Some(notes), Some(window)) = (&resident_notes, window) {
         notes.lock().remember(window.limits);

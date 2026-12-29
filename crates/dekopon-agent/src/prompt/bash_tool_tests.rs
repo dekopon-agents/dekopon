@@ -979,7 +979,13 @@ fn revising_a_steps_helper_report_keeps_each_scripts_own_failures() {
     let first = &exchanges[0].result;
     let receipt = first.receipt.as_ref().unwrap();
     let body = first.text.text();
-    let preview = body.strip_suffix("\n[helper done · cannot continue: your capability calls ran out]\n[failed, script continued: probe exit 126]").unwrap();
+    let preview = body
+        .strip_suffix(concat!(
+            "\n[helper done]",
+            "\n[gateway: You have no capability calls left. You can't message helpers again this turn.]",
+            "\n[failed, script continued: probe exit 126]",
+        ))
+        .unwrap();
     assert!(!preview.is_empty());
     assert_eq!(*outputs.lock(), [preview, ""]);
     assert_eq!(body.matches("[failed, script continued:").count(), 1);
