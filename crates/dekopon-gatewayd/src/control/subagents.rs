@@ -308,6 +308,8 @@ enum Unsent {
     Files(dekopon_agent::attachment::RunRefusal),
     Interrupted,
     Unavailable(HelperId),
+    Lookup(HelperId),
+    TurnEnded,
     Changed(String, &'static str),
     Admitted(StatusCode, String),
     Undelivered(Undelivered),
@@ -333,6 +335,8 @@ impl Unsent {
     const fn name(&self) -> &'static str {
         match self {
             Self::Unavailable(_) => "unavailable",
+            Self::Lookup(_) => "lookup-failed",
+            Self::TurnEnded => "turn-ended",
             Self::Changed(..) => "model-changed",
             Self::Undelivered(Undelivered::RunningForOther(_)) => "running-for-other",
             Self::Undelivered(Undelivered::AccessChanged) => "access-changed",
@@ -362,6 +366,16 @@ impl IntoResponse for Unsent {
                 format!(
                     "no subagent {id} of yours in this chat. Find the ID under the answer or in jobs"
                 ),
+            ),
+            Self::Lookup(id) => text(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "could not check access to subagent {id}, so the message was not sent. Try again"
+                ),
+            ),
+            Self::TurnEnded => text(
+                StatusCode::REQUEST_TIMEOUT,
+                "the turn ended before the message was sent".to_owned(),
             ),
             Self::Changed(name, advice) => text(
                 StatusCode::CONFLICT,
@@ -666,10 +680,12 @@ impl Sending {
             .parent(&self.scope)
             .ok_or(Unsent::Unavailable(id))?;
         let current = current_leg(state, &self.scope, &parent)
-            .await.map_err(|error| {
+            .await
+            .map_err(|error| {
                 dekopon_core::warn_event!(event: "gateway_helper_lookup_failed", class: "broker", error: &error);
-                Unsent::Unavailable(id)
-            })?.ok_or(Unsent::Unavailable(id))?;
+                Unsent::Lookup(id)
+            })?
+            .ok_or(Unsent::TurnEnded)?;
         let selection = select_files(&parent, &message.assets).await?;
         if !selection.files.is_empty() {
             message.text.push_str(&format!(
@@ -709,7 +725,7 @@ impl Sending {
                         .parent(&scope)
                         .is_some_and(|call| Arc::ptr_eq(&call, &parent))
                     {
-                        return Err(Unsent::Unavailable(id));
+                        return Err(Unsent::TurnEnded);
                     }
                     calls
                         .histories
@@ -750,8 +766,8 @@ impl Sending {
         };
         let passes = tokio::select! {
             biased;
-            () = parent.tree.cancelled() => return Err(Unsent::Unavailable(id)),
-            () = tokio::time::sleep(parent.tree.remaining()) => return Err(Unsent::Unavailable(id)),
+            () = parent.tree.cancelled() => return Err(Unsent::TurnEnded),
+            () = tokio::time::sleep(parent.tree.remaining()) => return Err(Unsent::TurnEnded),
             result = check => result.map_err(Unsent::Check)?,
         };
         if passes != [true] {
@@ -762,7 +778,7 @@ impl Sending {
             .parent(&self.scope)
             .is_some_and(|live| Arc::ptr_eq(&live, &parent))
         {
-            return Err(Unsent::Unavailable(id));
+            return Err(Unsent::TurnEnded);
         }
         let receipt = sent.map(|sent| ReadReceipt::offered(sent, &self.span));
         let task =
@@ -970,7 +986,10 @@ async fn run_child(
                 model_advice(state, scope).await
             ),
         ),
-        Err(ChildRefusal::Busy) => (StatusCode::TOO_MANY_REQUESTS, "busy".to_owned()),
+        Err(ChildRefusal::Busy) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "the gateway has no room for another subagent right now, so this one didn't start. `jobs` shows your background work".to_owned(),
+        ),
         Err(ChildRefusal::OverBudget(refusal, Ok(_))) if continuing => (
             StatusCode::BAD_GATEWAY,
             format!("message kept; the model request was refused: {refusal}"),
