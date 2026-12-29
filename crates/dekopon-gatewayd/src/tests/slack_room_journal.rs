@@ -608,7 +608,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     assert_eq!(
         models.prompt(4).last().unwrap().1,
         format!(
-            "Read the entire quoted room post with range [0,{}] to keep its source.",
+            "Read the entire quoted contribution with range [0,{}] to keep its source.",
             quoted.len()
         )
     );

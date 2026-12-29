@@ -446,6 +446,7 @@ pub(super) fn exchanges(captured: &CapturedTurn) -> Vec<&Exchange> {
         .filter_map(|item| match item {
             Item::Exchange(exchange) => Some(exchange),
             Item::Instruction(_)
+            | Item::Quote(_)
             | Item::User(_)
             | Item::Steer(_)
             | Item::Assistant(_)
@@ -472,6 +473,7 @@ pub(super) fn assert_unanswered(captured: &CapturedTurn, user: &str) {
             .iter()
             .filter(|item| match item {
                 Item::User(_) => true,
+                Item::Quote(_) => false,
                 Item::Instruction(_)
                 | Item::Steer(_)
                 | Item::Assistant(_)
@@ -486,6 +488,7 @@ pub(super) fn assert_unanswered(captured: &CapturedTurn, user: &str) {
     assert!(captured.original.iter().all(|item| match item {
         Item::Assistant(_) => false,
         Item::Instruction(_)
+        | Item::Quote(_)
         | Item::User(_)
         | Item::Steer(_)
         | Item::Reasoning(_)

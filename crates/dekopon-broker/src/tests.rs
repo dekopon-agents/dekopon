@@ -2657,7 +2657,8 @@ async fn comment_authority_requires_both_attestations_and_the_same_numeric_perso
     let gateway = gateway_peer();
     let writer = |login, id| AttestedSubject::github_user(login, id).unwrap();
     let resolve = |login, id| broker.resolve_writer(Some(&grant), &writer(login, id));
-    assert_eq!(resolve("oldname", 55), WriterResolution::Unmapped);
+    assert_eq!(resolve("oldname", 55), WriterResolution::Refused);
+    assert_eq!(resolve("visitor", 55), WriterResolution::Unmapped);
     assert_eq!(resolve("other", 42), WriterResolution::Refused);
     assert_eq!(resolve("ghost", 42), WriterResolution::Refused);
     assert!(

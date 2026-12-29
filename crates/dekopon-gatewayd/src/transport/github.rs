@@ -37,6 +37,7 @@ use dekopon_core::github::{
     GithubBatch, GithubEvent as TypedGithubEvent, GithubThread, GithubWord, RepoFullName, Target,
 };
 use facts::parse;
+pub(crate) use facts::{Author, VerifiedComment};
 
 pub(crate) fn repository_conversation(
     repository: &RepoFullName,

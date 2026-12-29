@@ -69,11 +69,17 @@ fn pull_requests(root: &Value, repository: GithubId) -> Option<BoundedVec<Github
     BoundedVec::new(numbers).ok()
 }
 
+pub(crate) enum Author {
+    Person,
+    Bot,
+}
+
 pub(crate) struct VerifiedComment {
+    pub(crate) author: Author,
     pub(crate) subject: dekopon_core::AttestedSubject,
-    target: PullRequestRef,
-    key: crate::pr_subscription::CommentKey,
-    body: String,
+    pub(crate) target: PullRequestRef,
+    pub(crate) key: crate::pr_subscription::CommentKey,
+    pub(crate) body: String,
 }
 
 impl VerifiedComment {
@@ -115,7 +121,16 @@ pub(super) fn verified_comment(
     };
     let user = root.pointer("/comment/user")?;
     let login = user.get("login")?.as_str()?;
-    if user.get("type")? != "User" || login.eq_ignore_ascii_case("ghost") {
+    let (author, login) = match user.get("type")?.as_str()? {
+        "User" => (Author::Person, login),
+        "Bot" => (Author::Bot, login.strip_suffix("[bot]").unwrap_or(login)),
+        _ => return None,
+    };
+    if login.eq_ignore_ascii_case("ghost")
+        || login.starts_with('-')
+        || login.ends_with('-')
+        || login.contains("--")
+    {
         return None;
     }
     let subject = match dekopon_core::AttestedSubject::github_user(login, id(user, "/id")?.into()) {
@@ -134,6 +149,7 @@ pub(super) fn verified_comment(
         }
     };
     Some(Box::new(VerifiedComment {
+        author,
         subject,
         target: PullRequestRef {
             repository: event.repository.full_name.clone(),

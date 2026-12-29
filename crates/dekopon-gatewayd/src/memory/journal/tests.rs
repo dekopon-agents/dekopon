@@ -1036,6 +1036,46 @@ fn pin_ids_map_to_rungs() {
 }
 
 #[test]
+fn a_full_summary_read_reserves_room_for_attribution_and_guidance() {
+    use dekopon_agent::memory::{Item, Quote, Unregistered};
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let mut turn = captured("question", None);
+    let by = Unregistered {
+        source: "GitHub comment on issue 17".into(),
+        speaker: "Nemi".into(),
+    };
+    turn.original.insert(
+        0,
+        Item::Quote(Quote {
+            by: by.clone(),
+            words: json!("Nine").to_string(),
+        }),
+    );
+    let record = append_turn(&journal, STEM, SystemTime::now(), &turn, Some(plan(1)));
+    assert!(
+        journal
+            .write_slot(STEM, slot(record, 1, Slot::Generated("🛳".repeat(4096))))
+            .unwrap()
+    );
+    let tools = tools_for(&journal, grant());
+    let Ok(MemoryRead::Quoted(text)) = tools.read(
+        dekopon_agent::memory_tools::Target::Record(record.0.get()),
+        "summary-1",
+        Some((0, 16384)),
+    ) else {
+        panic!("missing summary")
+    };
+    assert!(
+        text.len() <= 16384
+            && text.contains(&by.header())
+            && text.contains("Use and attribute facts.")
+            && text.contains("Generated account")
+            && text.ends_with('🛳')
+    );
+}
+
+#[test]
 fn a_summary_that_is_not_generated_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let journal = open(dir.path());

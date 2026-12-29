@@ -1018,6 +1018,7 @@ fn input(snapshot: &Snapshot, head: &Head, cap: usize) -> Result<Vec<Text>, Jour
                 | Field::Plain { .. } => text_first,
                 Field::Arguments { .. } | Field::Result { .. } => !text_first,
                 Field::Instruction { .. }
+                | Field::Quote(_)
                 | Field::Opaque { .. }
                 | Field::CallId
                 | Field::RejectedTool
@@ -1053,6 +1054,7 @@ fn input(snapshot: &Snapshot, head: &Head, cap: usize) -> Result<Vec<Text>, Jour
                 }
                 .prefix(left as u64)?,
                 Field::Instruction { .. }
+                | Field::Quote(_)
                 | Field::Opaque { .. }
                 | Field::CallId
                 | Field::RejectedTool

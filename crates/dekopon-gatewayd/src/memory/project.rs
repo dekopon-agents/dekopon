@@ -21,7 +21,7 @@ use super::{
     journal::{
         JournalError,
         records::{Field, Head, NamedTool, Snapshot, Span, Unescaped, escaped_text},
-        tools::envelope,
+        tools::{envelope, memory_label},
     },
     record::{RecordId, Slot, TurnId},
 };
@@ -114,7 +114,7 @@ impl Projected {
         };
         let original_bytes = match span.field {
             Field::Instruction { original_bytes } => original_bytes,
-            Field::User { .. } => return true,
+            Field::User { .. } | Field::Quote(_) => return true,
             Field::Steer { .. }
             | Field::Assistant { .. }
             | Field::Plain { .. }
@@ -217,6 +217,7 @@ fn tool_lines(head: &Head) -> String {
                 lines.push_str(&format!("\n[tool: {}, {outcome}]", tool.name()));
             }
             Field::Instruction { .. }
+            | Field::Quote(_)
             | Field::User { .. }
             | Field::Steer { .. }
             | Field::Assistant { .. }
@@ -241,6 +242,7 @@ fn envelope_text(head: &Head, rung: Rung) -> String {
 }
 
 struct Native {
+    quote_words: std::collections::BTreeMap<usize, u64>,
     receipts: std::collections::BTreeMap<u64, String>,
     messages: Vec<ModelMessage>,
     bytes: u64,
@@ -294,15 +296,26 @@ impl Native {
                 let suffix = self.receipts.get(offset).map_or(0, String::len) as u64;
                 Some((len + suffix).saturating_sub(RESULT_CUT.len() as u64))
             })
+            .chain(self.quote_words.values().copied())
             .sum()
     }
 
     fn trim_results(&mut self, mut excess: u64, strategy: &Strategy) -> Result<u64, JournalError> {
         let before = self.bytes;
         self.cut = excess;
-        for message in self.messages.iter_mut() {
+        for (i, message) in self.messages.iter_mut().enumerate() {
             if excess == 0 {
                 break;
+            }
+            if let Some(len) = self.quote_words.remove(&i)
+                && let ModelMessage::Journal {
+                    message: ReplayMessage::User(parts),
+                } = message
+            {
+                parts.truncate(1);
+                self.bytes -= len;
+                excess = excess.saturating_sub(len);
+                continue;
             }
             let ModelMessage::Journal {
                 message: ReplayMessage::Tool { text, .. },
@@ -477,18 +490,12 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
     let mut out = Vec::new();
     let mut step = Step::default();
     let mut receipts = std::collections::BTreeMap::new();
+    let mut quote_words = std::collections::BTreeMap::new();
     let mut bytes = 0_u64;
     let mut opaque_dropped = 0;
-    let mut index = 0;
     let mut positions = Vec::new();
-    while index < spans.len() {
-        let item = spans[index].item;
-        let end = spans[index..]
-            .iter()
-            .position(|span| span.item != item)
-            .map_or(spans.len(), |count| index + count);
-        let group = &spans[index..end];
-        index = end;
+    let mut groups = spans.chunk_by(|a, b| a.item == b.item).peekable();
+    while let Some(group) = groups.next() {
         let first = &group[0];
         match &first.field {
             Field::Instruction { .. } => {
@@ -499,15 +506,22 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
                 }
             }
             Field::Step => step.flush(&mut out, model),
-            Field::User { .. } | Field::Steer { .. } => {
+            Field::Quote(_) | Field::User { .. } | Field::Steer { .. } => {
                 step.flush(&mut out, model);
                 bytes = bytes.saturating_add(first.len);
-                let text = slice(file, head, first.rel_offset, first.len)?;
+                let mut parts = Vec::new();
+                if let Field::Quote(by) = &first.field {
+                    let header = format!("{}\n", by.header());
+                    quote_words.insert(out.len(), first.len);
+                    bytes = bytes.saturating_add(header.len() as u64);
+                    parts.push(Text::Owned(header));
+                }
+                parts.push(slice(file, head, first.rel_offset, first.len)?);
                 out.push(ModelMessage::Journal {
-                    message: ReplayMessage::User(vec![text]),
+                    message: ReplayMessage::User(parts),
                 });
-                let next_item = spans.get(index).map_or(u32::MAX, |span| span.item);
-                positions.extend(asset_positions(head, item, next_item, out.len()));
+                let next_item = groups.peek().map_or(u32::MAX, |group| group[0].item);
+                positions.extend(asset_positions(head, first.item, next_item, out.len()));
             }
             Field::Assistant { .. } => {
                 if step.started() {
@@ -586,6 +600,7 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
                             result = Some(slice(file, head, span.rel_offset, span.len)?);
                         }
                         Field::Instruction { .. }
+                        | Field::Quote(_)
                         | Field::User { .. }
                         | Field::Steer { .. }
                         | Field::Assistant { .. }
@@ -612,6 +627,7 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
     step.flush(&mut out, model);
     Ok(Native {
         receipts,
+        quote_words,
         messages: out,
         bytes,
         opaque_dropped,
@@ -853,7 +869,12 @@ fn assemble(
     let mut counts = RungCounts::default();
     let mut asset_counts = assets::Counts::default();
     let mut opaque_dropped = 0;
-    let mut bytes = 0;
+    let mut bytes: u64 = input
+        .records
+        .iter()
+        .enumerate()
+        .map(|(i, head)| projected_cost(head, rungs[i], &natives[i], &rows[i]))
+        .sum();
     let hot_from = input.hot_from();
     for (i, ((head, rung), native)) in input.records.iter().zip(&rungs).zip(natives).enumerate() {
         prior.push(PriorRecord {
@@ -873,7 +894,6 @@ fn assemble(
                 })
                 .collect(),
         });
-        bytes += projected_cost(head, *rung, &native, &rows[i]);
         asset_counts.lines += head.asset_lines.len() as u64;
         for asset in &rows[i] {
             asset.count(&mut asset_counts, content_visible(*rung));
@@ -915,10 +935,28 @@ fn assemble(
                 if earlier.is_empty() && earlier_messages.is_empty() {
                     earlier.push(Text::Owned(EARLIER.to_owned()));
                 }
-                let mut text = envelope(head, *rung);
+                let mut text = memory_label(head, *rung);
                 if let Rung::Summary(part) = rung {
                     text.push('\n');
                     text.push_str(&summary_text(head, *part));
+                }
+                for span in &head.header.spans {
+                    if let Field::Quote(by) = &span.field {
+                        text.push('\n');
+                        text.push_str(&by.header());
+                        let extra = span.len + 1;
+                        if matches!(rung, Rung::Summary(_))
+                            && extra <= (input.max_bytes as u64).saturating_sub(bytes)
+                        {
+                            text.push('\n');
+                            text.push_str(&whole(
+                                input.file,
+                                body_offset(head, span.rel_offset)?,
+                                span.len,
+                            )?);
+                            bytes += extra;
+                        }
+                    }
                 }
                 if content_visible(Some(*rung)) {
                     for asset in &rows[i] {

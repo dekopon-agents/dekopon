@@ -485,11 +485,18 @@ impl Resumed {
         note
     }
 
+    pub(super) fn has_quotes(&self) -> bool {
+        self.carried
+            .iter()
+            .any(|item| matches!(item, Item::Quote(_)))
+    }
+
     pub(super) fn carried(&self) -> Vec<ModelMessage> {
         let text = |kept: &Kept| Text::Owned(kept.text().to_owned());
         self.carried
             .iter()
             .flat_map(|item| match item {
+                Item::Quote(quote) => vec![ReplayMessage::User(vec![Text::Owned(quote.render())])],
                 Item::User(said) | Item::Steer(said) => vec![ReplayMessage::User(vec![text(said)])],
                 Item::Assistant(said) => vec![ReplayMessage::Assistant {
                     content: Some(text(said)),

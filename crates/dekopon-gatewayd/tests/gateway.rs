@@ -921,6 +921,12 @@ permit(principal == Dekopon::Principal::"widget", action == Dekopon::Action::"cl
             .as_array_mut()
             .unwrap()
             .extend([json!("drn:github:user::*"), json!("drn:github:user-id::*")]);
+        if settings.register_visitor {
+            broker["principals"]["bob"]["subjects"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("drn:github:user-id::923"));
+        }
         broker["principals"][settings.writer]["use"] = broker["principals"]["bob"]["use"].clone();
         broker["principals"][settings.writer]["subjects"]
             .as_array_mut()

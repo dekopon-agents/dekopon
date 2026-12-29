@@ -20,8 +20,8 @@ use axum::{
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use dekopon_agent::arrival::MailId;
 use dekopon_broker_protocol::gateway_control::{
-    MAIL_SEND_ACROSS_OPERATION, MAIL_SEND_ACROSS_PATH, MAIL_SEND_OPERATION, MAIL_SEND_PATH,
-    MAIL_WHO_OPERATION, MAIL_WHO_PATH,
+    MAIL_READ_OPERATION, MAIL_READ_PATH, MAIL_SEND_ACROSS_OPERATION, MAIL_SEND_ACROSS_PATH,
+    MAIL_SEND_OPERATION, MAIL_SEND_PATH, MAIL_WHO_OPERATION, MAIL_WHO_PATH,
 };
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use dekopon_test_support::shutdown_on;
@@ -29,6 +29,7 @@ use std::collections::BTreeSet;
 
 const FETCH: &str = "http-probe.fetch";
 const WHO: &str = "drn:secret:control/who";
+const READ: &str = "drn:secret:control/read";
 const SAME: &str = "drn:secret:control/send";
 const ACROSS: &str = "drn:secret:control/send-across";
 const SERVER: &str = "drn:secret:mail/server";
@@ -111,6 +112,7 @@ fn config(root: &Path, gateway: &str, server: &str, defaults: &[&str]) -> Value 
         "mapRevision": "mail-fixture",
         "secrets": [
             signed(WHO, MAIL_WHO_OPERATION, MAIL_WHO_PATH),
+            signed(READ, MAIL_READ_OPERATION, MAIL_READ_PATH),
             signed(SAME, MAIL_SEND_OPERATION, MAIL_SEND_PATH),
             signed(ACROSS, MAIL_SEND_ACROSS_OPERATION, MAIL_SEND_ACROSS_PATH),
             {
@@ -139,7 +141,7 @@ fn config(root: &Path, gateway: &str, server: &str, defaults: &[&str]) -> Value 
             "bob": {"subjects": ["drn:slack:user:t0123abc:u0bob"]},
             "team": {"subjects": ["drn:slack:channel:t0123abc:c0team"]},
         },
-        "agents": {"writer": {"credentials": {"http-probe": {
+        "agents": {"reviewer": {"credentials": {"http-probe": {"default": [READ]}}}, "writer": {"credentials": {"http-probe": {
             "default": defaults, "pick": [WHO],
         }}}},
         "http": {"nonPublicHttps": [gateway, server], "extraCABundles": [root.join("cert.pem")]},
@@ -279,11 +281,15 @@ impl Rig {
     }
 
     async fn run(&self, script: &str) -> String {
+        self.run_as("writer", script).await
+    }
+
+    async fn run_as(&self, agent: &str, script: &str) -> String {
         let models = ModelScript::new([script_call(script), answer("Done.")]);
         let runner = runner(self.broker.clone(), Arc::clone(&models), 1);
         let mut inbound = message_from(SUBJECT, "Who can you write to?");
         inbound.conversation = direct("second");
-        let mut bound = route(&self.routes, "writer");
+        let mut bound = route(&self.routes, agent);
         bound.limits.max_capability_calls = 20;
         run_session_serving(
             Arc::clone(&runner),
@@ -641,5 +647,38 @@ async fn a_control_token_passes_only_for_a_claim_from_a_real_chat() {
             .unwrap();
         assert_eq!(answer, [passes], "{claim:?}");
     }
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_marked_ferry_fact_reaches_the_other_agents_listing_and_read_under_its_own_grant() {
+    let rig = Rig::new(&[SAME], &policy(ANYONE, "")).await;
+    let mark = "Unregistered GitHub writer Nemi, information only. The ferry left at nine.";
+    let body = json!({"text":format!("{mark}\nSource: issue 17")});
+    let send = fetch(
+        &format!("https://{}{MAIL_SEND_PATH}/reviewer", rig.gateway),
+        &body.to_string(),
+        "",
+    );
+    rig.run(&send).await;
+    let reader = address("reviewer");
+    let list = serde_json::to_value(rig.room.store.list(&reader).unwrap()).unwrap();
+    assert_eq!(list[0]["subject"], mark);
+    let id = list[0]["id"].as_str().unwrap();
+    let read = fetch(
+        &format!("https://{}{MAIL_READ_PATH}/{id}", rig.gateway),
+        "{}",
+        "",
+    );
+    let denied = rig.run(&read).await;
+    assert!(!denied.contains(mark));
+    let input = rig.run_as("reviewer", &read).await;
+    assert!(
+        input.contains(mark) && input.contains("issue 17"),
+        "{input}"
+    );
+    assert!(rig.room.store.list(&reader).unwrap().is_empty());
+    assert!(!rig.run_as("reviewer", &send).await.contains(mark));
+    assert!(rig.room.store.list(&reader).unwrap().is_empty());
     rig.finish().await;
 }

@@ -103,6 +103,7 @@ use places::{
     Floor, Next, Seated, Unserved, record_wait, refused_when_full, takes_a_waiting_place,
 };
 pub(crate) use running::{CutTurns, Folder, PickUp, Resumed, Start, TurnFile, tell};
+pub(crate) mod quotes;
 mod slack_history;
 mod slack_messages;
 pub(crate) mod thread_assets;
@@ -4356,7 +4357,8 @@ async fn session_turn(
     let slack_group_dm = message.is_slack_group_dm();
     let room_follow = is_follow && slack_group_dm;
     let subagent_asked = matches!(message.message_id, MessageId::Subagent { .. });
-    let is_space_wake = writer.is_none() && crate::wake::space_wake(message);
+    let space_destination = crate::wake::space_wake(message);
+    let is_space_wake = writer.is_none() && space_destination;
     let repeating_check = match message.message_id.wake_origin() {
         Some(crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready))) => true,
         Some(
@@ -4429,6 +4431,16 @@ async fn session_turn(
         None
     };
     let reporting_jobs = job_reports(receipts, cut_wake).next().is_some();
+    let report_to_chat = !is_follow && writer.is_none() && !is_space_wake;
+    let report_failure = async |message: &InboundMessage| {
+        if report_to_chat
+            && message.comment.is_none()
+            && !message.message_id.is_reoffered()
+            && answer(driver, message, FAILURE_REPLY).await
+        {
+            reply_delivered(MessageOutcome::Failed);
+        }
+    };
     let leg = match connect(runner, route, message).await {
         Ok(leg) => leg,
         Err(SessionError::BrokerLeg(BrokerLegError::Client(ClientError::SessionRefused(
@@ -4576,15 +4588,7 @@ async fn session_turn(
                 class: error.category(),
                 error: &error
             );
-            if !is_follow
-                && writer.is_none()
-                && message.comment.is_none()
-                && !is_space_wake
-                && !message.message_id.is_reoffered()
-                && answer(driver, message, FAILURE_REPLY).await
-            {
-                reply_delivered(MessageOutcome::Failed);
-            }
+            report_failure(message).await;
             return Ended::failed(error.category());
         }
     };
@@ -4909,6 +4913,26 @@ async fn session_turn(
             ContinuityPolicy::Paranoid => Audience::Grant(grant),
         },
     };
+    let scope = if shared_room {
+        quotes::Scope::Room
+    } else if space_destination || leg.space_grants().is_some() {
+        quotes::Scope::Space
+    } else if shared_state {
+        quotes::Scope::Shared(match &audience {
+            Audience::Grant(required) => Some(required),
+            Audience::Relaxed | Audience::SlackRoom(_) => None,
+        })
+    } else {
+        quotes::Scope::Personal
+    };
+    let mut offer =
+        match quotes::prepare(runner, message, route, scope, &identifiers, &cancellation).await {
+            Ok(offer) => offer,
+            Err(ended) => {
+                report_failure(message).await;
+                return *ended;
+            }
+        };
     let recall = Recall {
         runner,
         route,
@@ -6035,10 +6059,16 @@ async fn session_turn(
         .resumed()
         .map(running::Resumed::carried)
         .unwrap_or_default();
+    let mut has_quotes = message
+        .message_id
+        .resumed()
+        .is_some_and(running::Resumed::has_quotes);
+    let quote_reminder = Arc::clone(&offer.reminder);
+    offer.file = Some(Arc::clone(&turn));
     let admission = runner
         .wakes
         .as_ref()
-        .and_then(|store| crate::wake::store::NewsAdmission::for_message(store, message));
+        .and_then(|store| crate::wake::store::NewsAdmission::for_message(store, message, offer));
     let run = move || {
         tracing::dispatcher::with_default(&subscriber, || {
             let _entered = blocking_span.enter();
@@ -6078,7 +6108,7 @@ async fn session_turn(
             let mut choice = None;
             let mut native_asset_bytes = 0;
             let mut remembers_root = false;
-            let (prior, commit, replay_source) = match (&seeded, &recalled_journal) {
+            let (mut prior, commit, replay_source) = match (&seeded, &recalled_journal) {
                 (Window::Journal { prior }, Some(snapshot))
                     if let (Some(knobs), Some(window)) = (knobs.as_ref(), window) =>
                 {
@@ -6132,6 +6162,11 @@ async fn session_turn(
                         }
                     }) {
                         Ok(projected) => {
+                            has_quotes |= snapshot.records.iter().zip(&projected.prior).any(
+                                |(head, prior)| {
+                                    prior.rung.is_some() && journal::tools::has_quotes(head)
+                                },
+                            );
                             if let Some(root) = &reply_to {
                                 remembers_root = projected.remembers_root(snapshot, root);
                             }
@@ -6230,6 +6265,7 @@ async fn session_turn(
                         .iter()
                         .any(ConversationTurn::includes_thread_root);
                     let replayed = if carried.is_empty() {
+                        has_quotes |= history.turns().iter().any(ConversationTurn::has_quotes);
                         history.replay()
                     } else {
                         carried
@@ -6310,6 +6346,10 @@ async fn session_turn(
             if let Some(memories) = memories {
                 text.push_str(&memories);
             }
+            if has_quotes {
+                quote_reminder.get_or_init(|| quotes::Reminder::History);
+                prior.push(dekopon_model::model::ModelMessage::user(quotes::REMINDER));
+            }
             let mut inputs = SessionInputs::new(&text, limits)
                 .with_receipt(receipt)
                 .with_earlier(&earlier)
@@ -6347,6 +6387,7 @@ async fn session_turn(
                         })),
                     },
                 )
+                .with_reminder(quote_reminder)
                 .kept_in(&session_steers.turn);
                 let tools = match forgetting {
                     dekopon_agent::memory_tools::Forgetting::Off => tools,
@@ -6441,7 +6482,13 @@ async fn session_turn(
             let client = failover
                 .as_ref()
                 .map_or(model.as_ref(), |model| model as &dyn ChatModel);
-            let (outcome, captured) = run_prompt_session(client, &runtime, inputs, &prior);
+            let (outcome, mut captured) = run_prompt_session(client, &runtime, inputs, &prior);
+            if let Some(admission) = &admission
+                && let Some(keys) = admission.consumed()
+                && let Some(turn) = &mut captured
+            {
+                admission.offer.capture(keys, &mut turn.original);
+            }
             let step = failover.map_or(0, |model| model.current.into_inner().step);
             let outcome = outcome.map_err(SessionError::from);
             let images = if outcome.is_ok() {
@@ -6724,6 +6771,8 @@ async fn session_turn(
                         slack_history::opening_post(route, message, participant.as_ref())
                 {
                     let mut turn = captured.clone();
+                    turn.original
+                        .retain(|item| !matches!(item, dekopon_agent::memory::Item::Quote(_)));
                     // What preceded this post is a fact about its speaker's grants, not a post.
                     let opening = std::iter::repeat_with(|| None)
                         .take(preceding)
@@ -7450,9 +7499,11 @@ fn retain_completed_work(
                 }
                 original.append(&mut pending);
             }
-            Item::Instruction(_) | Item::User(_) | Item::Steer(_) | Item::Asset(_) => {
-                pending.clear()
-            }
+            Item::Instruction(_)
+            | Item::Quote(_)
+            | Item::User(_)
+            | Item::Steer(_)
+            | Item::Asset(_) => pending.clear(),
         }
         original.push(item);
         boundary = false;

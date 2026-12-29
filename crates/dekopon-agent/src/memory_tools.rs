@@ -86,7 +86,7 @@ pub enum MemoryRefusal {
     RepresentationUnavailable { available: Vec<Rung> },
     #[error("range unavailable: select at most 16384 UTF-8 bytes (0..{len})")]
     Range { len: u64 },
-    #[error("Read the entire quoted room post with range [{start},{end}] to keep its source.")]
+    #[error("Read the entire quoted contribution with range [{start},{end}] to keep its source.")]
     SplitQuote { start: u64, end: u64 },
     #[error(
         "nothing was removed: find_memory_records did not list record {} in this turn",

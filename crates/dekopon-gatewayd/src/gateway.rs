@@ -1837,30 +1837,39 @@ impl Gateway {
             sessions.spawn(
                 async move {
                     use dekopon_broker_protocol::WriterResolution;
-                    let report = if let Some(comment) = comment {
+                    use crate::transport::github::Author;
+                    enum Delivery {
+                        Report(Box<crate::pr_subscription::PullRequestReport>),
+                        Quote(Box<transport::github::VerifiedComment>),
+                    }
+                    let delivery = if let Some(comment) = comment {
                         let resolution = async {
                             runner.broker.leg_client()?.resolve_writer(
                                 comment.subject.clone(),
                                 dekopon_agent::current_trace_parent(),
                             ).await
                         }.await;
-                        match resolution {
-                            Ok(WriterResolution::Mapped { principal }) => Some(Box::new(comment.report(principal))),
-                            Ok(WriterResolution::Unmapped | WriterResolution::Refused) => None,
-                            Err(error) => {
+                        match (resolution, &comment.author) {
+                            (Ok(WriterResolution::Mapped { principal }), Author::Person) => Some(Delivery::Report(Box::new(comment.report(principal)))),
+                            (Ok(WriterResolution::Unmapped), _) => Some(Delivery::Quote(comment)),
+                            (Ok(WriterResolution::Mapped { .. }), Author::Bot) | (Ok(WriterResolution::Refused), _) => None,
+                            (Err(error), _) => {
                                 dekopon_core::error_event!(event: "gateway_writer_lookup_failed", class: "broker", error: &error);
                                 ticket.answer(transport::github::Acked::Busy);
                                 return;
                             }
                         }
                     } else {
-                        report
+                        report.map(Delivery::Report)
                     };
-                    if let Some(report) = report {
+                    if let Some(delivery) = delivery {
                         let store_span = tracing::Span::current();
                         // GitHub sends an event once, so it is saved before anything that can be busy.
                         let heard = offload(move || {
-                            store_span.in_scope(|| store.hear(&report, SystemTime::now()))
+                            store_span.in_scope(|| match delivery {
+                                Delivery::Report(report) => store.hear(&report, SystemTime::now()),
+                                Delivery::Quote(comment) => store.quote(&comment, SystemTime::now()),
+                            })
                         })
                         .await;
                         let failed = match heard {
@@ -1874,7 +1883,7 @@ impl Gateway {
                             return;
                         }
                     } else if turn.is_none() {
-                        session::record_admission(&message, "ignored", 0, Some("unregistered-writer"));
+                        session::record_admission(&message, "ignored", 0, Some("writer-refused"));
                         ticket.answer(transport::github::Acked::Ignored);
                         return;
                     }

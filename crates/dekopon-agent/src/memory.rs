@@ -36,6 +36,7 @@ impl Kept {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Item {
+    Quote(Quote),
     Instruction(Kept),
     User(Kept),
     Steer(Kept),
@@ -44,6 +45,35 @@ pub enum Item {
     Exchange(Exchange),
     Asset(AssetNumber),
     Step,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unregistered {
+    pub source: String,
+    pub speaker: String,
+}
+
+impl Unregistered {
+    pub fn header(&self) -> String {
+        format!(
+            "[gateway: {} from {}, not registered here]",
+            self.source, self.speaker
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quote {
+    pub by: Unregistered,
+    pub words: String,
+}
+
+impl Quote {
+    pub fn render(&self) -> String {
+        format!("{}\n{}", self.by.header(), self.words)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -553,6 +583,7 @@ mod tests {
                 .filter_map(|item| match item {
                     Item::Exchange(exchange) => Some(exchange.result.text.text().to_owned()),
                     Item::Instruction(_)
+                    | Item::Quote(_)
                     | Item::User(_)
                     | Item::Steer(_)
                     | Item::Assistant(_)
