@@ -1094,16 +1094,6 @@ impl BoundCredential {
         })
     }
 
-    #[must_use]
-    pub fn destinations(&self) -> &[String] {
-        &self.destinations
-    }
-
-    #[must_use]
-    pub fn covers(&self, allowed_host: &str) -> bool {
-        destinations_cover(&self.destinations, allowed_host)
-    }
-
     fn matches(&self, host: &str, port: u16, scheme: &str) -> bool {
         let matches = match self.assertion.as_ref().map(|assertion| &assertion.issuer) {
             Some(BearerIssuer::Site(_)) if !self.pushes_egress() => authority_matches,
@@ -1267,12 +1257,6 @@ pub fn destinations_cover(destinations: &[String], allowed_host: &str) -> bool {
         .any(|destination| destination.trim().to_ascii_lowercase() == allowed)
 }
 
-#[derive(Clone, Debug)]
-pub struct EgressReturnCapture {
-    pub call: usize,
-    pub value: SecretBytes,
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct HttpCallEvidence {
@@ -1380,7 +1364,6 @@ pub struct BufferedHttpClient {
     // The address a templated request asked for, until its span records that or the rebuilt one.
     asked_url: Option<String>,
     usage_format: Option<UsageFormat>,
-    egress_returns: Vec<EgressReturnCapture>,
     resolved: HashMap<String, Vec<SocketAddr>>,
     pinned_client: Option<PinnedClient>,
     #[cfg(feature = "native-test")]
@@ -1496,7 +1479,6 @@ impl BufferedHttpClient {
             evidence: Vec::new(),
             asked_url: None,
             usage_format: None,
-            egress_returns: Vec::new(),
             resolved: HashMap::new(),
             pinned_client: None,
             #[cfg(feature = "native-test")]
@@ -1555,10 +1537,6 @@ impl BufferedHttpClient {
             denial.advice = denial_text(stderr.trim_end_matches(['\r', '\n']), self.sent_secrets());
         }
         Some(violation)
-    }
-
-    pub fn take_egress_returns(&mut self) -> Vec<EgressReturnCapture> {
-        std::mem::take(&mut self.egress_returns)
     }
 
     pub fn into_evidence(self) -> Vec<HttpCallEvidence> {

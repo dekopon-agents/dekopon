@@ -2862,7 +2862,8 @@ async fn a_proposal_is_granted_exactly_when_the_session_surface_lists_it() {
     let mut surfaces = BTreeMap::new();
     for (name, peer, claim) in &sessions {
         let listed = broker
-            .capability_surface(peer, Some(&grant), claim.as_ref())
+            .session_surface(peer, Some(&grant), claim.as_ref())
+            .ok()
             .map(|(available, ..)| {
                 available
                     .into_iter()
@@ -2945,7 +2946,9 @@ async fn a_granted_proposal_costs_the_same_policy_checks_however_many_capabiliti
         checks.push(CAPABILITY_CHECKS.get());
 
         CAPABILITY_CHECKS.set(0);
-        let surface = broker.capability_surface(&gateway, Some(&grant), Some(&claim));
+        let surface = broker
+            .session_surface(&gateway, Some(&grant), Some(&claim))
+            .ok();
         assert!(surface.is_some());
         assert!(
             CAPABILITY_CHECKS.get() > padding,

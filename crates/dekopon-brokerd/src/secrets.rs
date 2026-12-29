@@ -1009,7 +1009,6 @@ impl SecretResolver for MapResolver {
             }
         })?;
         Ok(dekopon_broker::EgressProfileMaterial {
-            cookies: dekopon_broker::CookieSet::default(),
             tokens: vec![token],
         })
     }

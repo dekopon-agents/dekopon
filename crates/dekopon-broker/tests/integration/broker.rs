@@ -2883,7 +2883,7 @@ async fn a_direct_peer_is_denied_every_capability_and_attested_sessions_follow_p
     assert_eq!(crossed.result.error.as_deref(), Some("policy-denied"));
 
     let visible = broker
-        .capability_surface(
+        .session_surface(
             &gateway,
             Some(&grant),
             Some(&Attestation::for_subject(
@@ -2891,6 +2891,7 @@ async fn a_direct_peer_is_denied_every_capability_and_attested_sessions_follow_p
                 agent("some-agent"),
             )),
         )
+        .ok()
         .expect("the attestation is honored")
         .0;
     assert_eq!(visible.len(), 1);
@@ -3047,7 +3048,8 @@ async fn only_the_literal_smoke_claim_passes_every_ordinary_attestation_entry() 
     let literal = smoke_claim();
     assert_eq!(
         broker
-            .capability_surface(&peer, Some(&grant), Some(&literal))
+            .session_surface(&peer, Some(&grant), Some(&literal))
+            .ok()
             .expect("granted peer may claim smoke")
             .0
             .len(),
@@ -3055,7 +3057,8 @@ async fn only_the_literal_smoke_claim_passes_every_ordinary_attestation_entry() 
     );
     assert!(
         broker
-            .capability_surface(&peer, None, Some(&literal))
+            .session_surface(&peer, None, Some(&literal))
+            .ok()
             .is_none()
     );
     let help = broker
@@ -3099,7 +3102,8 @@ async fn only_the_literal_smoke_claim_passes_every_ordinary_attestation_entry() 
     for (index, claim) in deviations.iter().enumerate() {
         assert!(
             broker
-                .capability_surface(&peer, Some(&grant), Some(claim))
+                .session_surface(&peer, Some(&grant), Some(claim))
+                .ok()
                 .is_none()
         );
         assert!(matches!(
@@ -3171,21 +3175,24 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
     scope.conversation.id = "c0123abc".to_owned();
     scope.conversation.thread = Some("1712345678.000100".to_owned());
     let refused_capabilities = broker
-        .capability_surface(&console, Some(&grant), Some(&real))
+        .session_surface(&console, Some(&grant), Some(&real))
+        .ok()
         .is_none();
     assert!(
         broker
-            .capability_surface(&gateway, Some(&grant), Some(&real))
+            .session_surface(&gateway, Some(&grant), Some(&real))
+            .ok()
             .is_some()
     );
     assert!(
         broker
-            .capability_surface(&console, Some(&grant), Some(&smoke_claim()))
+            .session_surface(&console, Some(&grant), Some(&smoke_claim()))
+            .ok()
             .is_some()
     );
     assert!(
         broker
-            .capability_surface(
+            .session_surface(
                 &console,
                 Some(&grant),
                 Some(&Attestation::for_subject(
@@ -3194,6 +3201,7 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
                     agent("some-agent")
                 ))
             )
+            .ok()
             .is_some()
     );
     assert!(
@@ -3224,7 +3232,8 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
     );
     assert!(
         broker
-            .capability_surface(&console, Some(&grant), Some(&unknown))
+            .session_surface(&console, Some(&grant), Some(&unknown))
+            .ok()
             .is_none()
     );
     let CommandRunOutcome::Rendered {
@@ -3318,7 +3327,7 @@ async fn attested_capabilities_distinguishes_refusal_from_empty() {
 
     assert!(
         broker
-            .capability_surface(
+            .session_surface(
                 &gateway,
                 None,
                 Some(&Attestation::for_subject(
@@ -3326,12 +3335,13 @@ async fn attested_capabilities_distinguishes_refusal_from_empty() {
                     agent("some-agent"),
                 )),
             )
+            .ok()
             .is_none(),
         "a peer with no attestor authority learns nothing at all"
     );
 
     let granted = broker
-        .capability_surface(
+        .session_surface(
             &gateway,
             Some(&grant),
             Some(&Attestation::for_subject(
@@ -3339,13 +3349,14 @@ async fn attested_capabilities_distinguishes_refusal_from_empty() {
                 agent("some-agent"),
             )),
         )
+        .ok()
         .expect("the attestation is honored")
         .0;
     assert_eq!(granted.len(), 1);
     assert_eq!(granted[0].capability.id.as_str(), "cli-probe.upper");
 
     let bare = broker
-        .capability_surface(
+        .session_surface(
             &gateway,
             Some(&grant),
             Some(&Attestation::for_subject(
@@ -3354,6 +3365,7 @@ async fn attested_capabilities_distinguishes_refusal_from_empty() {
                 agent("some-agent"),
             )),
         )
+        .ok()
         .expect("the attestation is honored for every namespace in the grant")
         .0;
     assert!(bare.is_empty());

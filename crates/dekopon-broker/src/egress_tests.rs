@@ -20,10 +20,10 @@ use tracing_subscriber::prelude::*;
 
 use crate::{
     AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerLimits,
-    ConstraintCatalog, ConstraintSet, CookieSet, EgressError, EgressProfile, EgressProfileMaterial,
-    EgressPush, EgressReturn, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
-    PushedToken, SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver,
-    SecretUseBinding, TokenTarget,
+    ConstraintCatalog, ConstraintSet, EgressError, EgressProfile, EgressProfileMaterial,
+    EgressPush, IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld, PushedToken,
+    SecretCatalog, SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding,
+    TokenTarget,
 };
 
 const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
@@ -93,7 +93,6 @@ impl SecretResolver for ProfileResolver {
 
 fn material(token: &str) -> EgressProfileMaterial {
     EgressProfileMaterial {
-        cookies: CookieSet::default(),
         tokens: vec![PushedToken {
             token: Redacted::new(token.to_owned()),
             on: vec![TokenTarget::Bearer {
@@ -321,17 +320,13 @@ fn response(extra: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn encoded_return(applied: bool) -> String {
-    format!(
-        "v1.{}",
-        URL_SAFE_NO_PAD.encode(json!({ "applied": applied }).to_string())
-    )
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_vm_exec_push_leaves_in_the_host_owned_header_and_never_in_provider_memory() {
     let token = generated_token("vm-access");
-    let returned = encoded_return(true);
+    let returned = format!(
+        "v1.{}",
+        URL_SAFE_NO_PAD.encode(json!({ "applied": true }).to_string())
+    );
     let runner = LoopbackServer::once(&response(&format!("{RETURN_HEADER}: {returned}\r\n")));
     let authority = runner.authority().to_owned();
     let resolver = ProfileResolver::new([(PROFILE, token.clone())]);
@@ -660,37 +655,5 @@ async fn a_space_denied_egress_push_keeps_the_space_decision_in_its_record() {
     assert_eq!(
         exported.statuses("broker.execute"),
         [opentelemetry::trace::Status::Unset]
-    );
-}
-
-#[test]
-fn a_return_decodes_only_from_its_versioned_shape() {
-    assert_eq!(
-        EgressReturn::decode(encoded_return(false).as_bytes()),
-        Some(EgressReturn::NotApplied)
-    );
-    assert_eq!(
-        EgressReturn::decode(encoded_return(true).as_bytes()),
-        Some(EgressReturn::Applied {
-            rotations: Vec::new(),
-        })
-    );
-    let unknown = format!(
-        "v1.{}",
-        URL_SAFE_NO_PAD.encode(json!({"applied": true, "extra": 1}).to_string())
-    );
-    assert_eq!(EgressReturn::decode(unknown.as_bytes()), None);
-    assert_eq!(EgressReturn::decode(b"applied"), None);
-}
-
-#[test]
-fn the_return_bound_counts_the_version_prefix() {
-    let mut padded = json!({ "applied": true }).to_string();
-    padded.push_str(&" ".repeat(12_286 - padded.len()));
-    let encoded = URL_SAFE_NO_PAD.encode(padded);
-    assert_eq!(encoded.len(), 16_382);
-    assert_eq!(
-        EgressReturn::decode(format!("v1.{encoded}").as_bytes()),
-        None
     );
 }
