@@ -724,6 +724,15 @@ impl BufferedHttpClient {
         index: usize,
         metadata: super::ResponseMetadata,
     ) -> Result<Head, HttpError> {
+        if response.status() == StatusCode::UNAUTHORIZED
+            && let Some(exchange) = self
+                .credential
+                .as_ref()
+                .and_then(|credential| credential.assertion.as_ref())
+                .and_then(|assertion| assertion.exchange.as_ref())
+        {
+            exchange.unauthorized();
+        }
         let mut codings = response
             .headers()
             .get_all(reqwest::header::CONTENT_ENCODING)
