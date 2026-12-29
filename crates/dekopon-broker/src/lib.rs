@@ -3924,7 +3924,11 @@ impl Broker {
                 } else {
                     (
                         InvocationOutcome::Failed,
-                        provider_failure_detail(&failure.error, &failure.http_calls),
+                        provider_failure_detail(
+                            &failure.error,
+                            &failure.http_calls,
+                            &failure.interrupted_stderr,
+                        ),
                     )
                 };
                 let event = execution_event(
@@ -4761,8 +4765,19 @@ pub fn broker_stopping() -> ProviderFailureDetail {
 fn provider_failure_detail(
     error: &BrokerHostError,
     http_calls: &[HttpCallEvidence],
+    stderr: &str,
 ) -> Option<ProviderFailureDetail> {
+    let interrupted = |mut message: String| {
+        if !stderr.is_empty() {
+            message.push('\n');
+            message.push_str(stderr);
+        }
+        (!message.is_empty())
+            .then(|| ProviderFailureDetail::new(public_host_error(error), &message))
+    };
     match error {
+        BrokerHostError::Invoke { .. } => interrupted(String::new()),
+        error if error.is_fuel_exhausted() => interrupted(String::new()),
         BrokerHostError::MemoryBudgetExhausted { .. } => {
             let mut message = "The broker ran out of memory for this call.".to_owned();
             if http_calls.is_empty() {
@@ -4771,10 +4786,7 @@ fn provider_failure_detail(
                 message.push(' ');
                 message.push_str(&writes);
             }
-            Some(ProviderFailureDetail::new(
-                public_host_error(error),
-                &message,
-            ))
+            interrupted(message)
         }
         BrokerHostError::Timeout { .. } => {
             let pending = http_calls
@@ -4787,12 +4799,9 @@ fn provider_failure_detail(
             let message = match (pending, answered_writes(http_calls)) {
                 (Some(pending), Some(answered)) => format!("{pending} {answered}"),
                 (Some(message), None) | (None, Some(message)) => message,
-                (None, None) => return None,
+                (None, None) => String::new(),
             };
-            Some(ProviderFailureDetail::new(
-                public_host_error(error),
-                &message,
-            ))
+            interrupted(message)
         }
         BrokerHostError::Storage { .. } => error.workspace_failure_detail(),
         BrokerHostError::ProviderFailure { stderr, .. } => {
@@ -4867,7 +4876,7 @@ fn answered_writes(http_calls: &[HttpCallEvidence]) -> Option<String> {
         [write] => Some(format!(
             "The {write} was sent and answered, so it may have gone through. Check before trying again."
         )),
-        // The advice comes before the list, because a long detail is cut at its end.
+        // Keep the advice ahead of a list whose middle may be cut.
         writes => Some(format!(
             "These were sent and answered, so they may have gone through. Check before trying again: {}.",
             writes.join(", ")

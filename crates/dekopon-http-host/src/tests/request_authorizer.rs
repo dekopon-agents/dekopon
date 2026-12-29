@@ -19,14 +19,19 @@ async fn request_denials_bound_the_path_and_advice() {
         (
             "p".repeat(limit),
             String::new(),
-            format!("{prefix}{}…[truncated]", "p".repeat(limit - prefix.len())),
+            format!(
+                "{prefix}{}…[truncated]{}",
+                "p".repeat(limit / 2 - prefix.len()),
+                "p".repeat(limit / 2)
+            ),
         ),
         (
             "list".to_owned(),
             "é".repeat(limit),
             format!(
-                "{prefix}list\n{}…[truncated]",
-                "é".repeat((limit - prefix.len() - "list\n".len()) / 2)
+                "{prefix}list\n{}…[truncated]{}",
+                "é".repeat((limit / 2 - prefix.len() - "list\n".len()) / 2),
+                "é".repeat(limit / 4)
             ),
         ),
     ] {
