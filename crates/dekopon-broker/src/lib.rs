@@ -410,7 +410,7 @@ impl ConstraintCatalog {
         self.validate_storage_namespaces()?;
         let retention = self.retention_policies()?;
         for (capability_id, set) in &self.sets {
-            validate_set_constraints(set)?;
+            validate_set_constraints(capability_id, set)?;
             registry
                 .validate_constraints(&set.constraints)
                 .map_err(|source| BrokerBuildError::HostConstraint { source })?;
@@ -1250,10 +1250,43 @@ fn turn_started_by(context: &AuthenticatedContext) -> Option<TurnStartedBy> {
     })
 }
 
-fn validate_set_constraints(set: &ConstraintSet) -> Result<(), BrokerBuildError> {
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum PolicyConstraintProblem {
+    #[error("timeoutMs must be greater than zero")]
+    ZeroTimeout,
+    #[error("remove secretUse from the constraint set")]
+    SecretUse,
+}
+
+impl PolicyConstraintProblem {
+    pub fn check(
+        timeout_ms: Option<u64>,
+        secret_use: Option<&SecretUseGrant>,
+    ) -> impl Iterator<Item = Self> {
+        [
+            (timeout_ms == Some(0)).then_some(Self::ZeroTimeout),
+            secret_use.map(|_| Self::SecretUse),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+fn validate_set_constraints(
+    capability: &CapabilityId,
+    set: &ConstraintSet,
+) -> Result<(), BrokerBuildError> {
     let constraints = &set.constraints;
-    if constraints.timeout_ms == 0 || constraints.secret_use.is_some() {
-        return Err(BrokerBuildError::InvalidPolicyConstraints);
+    if let Some(problem) = PolicyConstraintProblem::check(
+        Some(constraints.timeout_ms),
+        constraints.secret_use.as_ref(),
+    )
+    .next()
+    {
+        return Err(BrokerBuildError::InvalidPolicyConstraints {
+            capability: capability.clone(),
+            problem,
+        });
     }
     let Some(http) = &constraints.http else {
         return Ok(());
@@ -1338,8 +1371,11 @@ pub enum BrokerBuildError {
         expected: ProviderId,
         actual: ProviderId,
     },
-    #[error("execution constraints are incomplete or overbroad")]
-    InvalidPolicyConstraints,
+    #[error("capability {capability}: {problem}")]
+    InvalidPolicyConstraints {
+        capability: CapabilityId,
+        problem: PolicyConstraintProblem,
+    },
     #[error("storage idle TTL must be a positive whole number of milliseconds fitting in u64")]
     InvalidStorageRetention,
     #[error("workspace storage retention conflicts for {isolation:?} pools")]

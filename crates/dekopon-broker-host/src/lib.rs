@@ -27,7 +27,8 @@ use dekopon_concurrency::offload;
 use dekopon_core::{CallUsage, CapabilityId, ProviderId, SpanOutcome};
 use dekopon_provider_sdk::Reuse;
 pub use dekopon_provider_sdk::{
-    CommandRunOutcome, ComponentFailure, ProviderApiVersion, ProviderCapability, ProviderManifest,
+    CapabilityNeed, CommandRunOutcome, ComponentFailure, ProviderApiVersion, ProviderCapability,
+    ProviderManifest,
 };
 use dekopon_storage_host::{StorageEvidence, StorageFailureClass, StorageGrant, StorageHost};
 pub use host::ProviderConflicts;

@@ -1605,10 +1605,10 @@ impl SessionAssets {
             })
     }
 
-    pub(crate) fn memory_assets(&self) -> MemoryAssets<'_> {
+    pub(crate) fn memory_assets(&self) -> MemoryAssets {
         MemoryAssets {
-            store: &self.store,
-            access: &self.access,
+            store: Arc::clone(&self.store),
+            access: self.access.clone(),
             native_inputs: self.native_inputs,
         }
     }
@@ -2564,14 +2564,13 @@ impl AssetFailure {
 const MAX_RELEASE_TOMBSTONES: usize = 1024;
 type RetentionKey = (AssetStateKey, u64);
 
-#[derive(Clone, Copy)]
-pub(crate) struct MemoryAssets<'a> {
-    pub store: &'a AssetStore,
-    pub access: &'a AssetAccess,
+pub(crate) struct MemoryAssets {
+    pub store: Arc<AssetStore>,
+    pub access: AssetAccess,
     pub native_inputs: NativeInputs,
 }
 
-impl MemoryAssets<'_> {
+impl MemoryAssets {
     pub(crate) fn native_eligible(
         &self,
         number: dekopon_core::AssetNumber,
@@ -2580,7 +2579,7 @@ impl MemoryAssets<'_> {
         self.native_inputs.accepts(kind)
             && self
                 .store
-                .get_access(self.access, number.get(), Instant::now())
+                .get_access(&self.access, number.get(), Instant::now())
                 .is_some_and(|asset| asset.is_fetchable(self.native_inputs))
     }
 }

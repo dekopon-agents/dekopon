@@ -7,10 +7,8 @@ use super::{
     DeclineOffer, FixedAssets, LISTEN_TOOL_NAME, Listener, PromptError, QueuedSteers,
     RecordingRuntime, SCRIPT_TOOL_NAME, SKILL_TOOL_NAME, ScriptedModel, SessionInputs,
     StopsDuringTheTurn, agent_config, agent_config_and_suggestion_tests::suggestion, answer,
-    decline, limits, mounted_skill, run_prompt_session, script_call,
-    skill_and_memory_tests::LocalMemory, text_asset, tool_call,
+    decline, limits, mounted_skill, run_prompt_session, script_call, text_asset, tool_call,
 };
-use crate::memory_tools::Target;
 use serde_json::json;
 
 pub(super) fn traced<T>(turns: usize, run: impl FnOnce() -> T) -> (T, ExportedSpans) {
@@ -107,7 +105,6 @@ fn every_tool_in_a_mixed_answer_is_a_child_of_the_requesting_turn() {
         ),
         tool_call("settings", AGENT_CONFIG_TOOL_NAME, json!({})),
         tool_call("drop", DROP_REPLY_TOOL_NAME, json!({})),
-        tool_call("memory", "clear_memory_pin", json!({})),
         tool_call("file", ASSET_TOOL_NAME, json!({"id":1})),
         suggestion("note", "instructions"),
         tool_call(&"id".repeat(3000), &"Other".repeat(1000), json!({})),
@@ -121,7 +118,6 @@ fn every_tool_in_a_mixed_answer_is_a_child_of_the_requesting_turn() {
                 .with_skills(&[skill])
                 .with_agent_config(&agent_config())
                 .with_assets(&assets)
-                .with_memory_tools(&LocalMemory(Target::Record(7)))
                 .with_steering(&QueuedSteers::default()),
             &[],
         )
@@ -133,7 +129,6 @@ fn every_tool_in_a_mixed_answer_is_a_child_of_the_requesting_turn() {
         &[(
             &calls,
             &[
-                (None, "succeeded"),
                 (None, "succeeded"),
                 (None, "succeeded"),
                 (None, "succeeded"),
@@ -158,11 +153,6 @@ fn every_tool_in_a_mixed_answer_is_a_child_of_the_requesting_turn() {
 fn tool_refusals_keep_the_logged_reason_or_the_argument_error() {
     let calls = batch([
         tool_call("config", AGENT_CONFIG_TOOL_NAME, json!({})),
-        tool_call(
-            "memory",
-            "set_memory_pin",
-            json!({"recordId":7,"representationId":"unavailable"}),
-        ),
         tool_call("file", ASSET_TOOL_NAME, json!({"id":2})),
         tool_call("listen", LISTEN_TOOL_NAME, json!({"id":3})),
         tool_call("missing", ASSET_TOOL_NAME, json!({})),
@@ -179,8 +169,7 @@ fn tool_refusals_keep_the_logged_reason_or_the_argument_error() {
                 .with_listener(Listener {
                     model: &model,
                     options: &Default::default(),
-                })
-                .with_memory_tools(&LocalMemory(Target::Record(7))),
+                }),
             &[],
         )
         .0
@@ -191,7 +180,6 @@ fn tool_refusals_keep_the_logged_reason_or_the_argument_error() {
         &[(
             &calls,
             &[
-                (Some("refused"), "refused_by_policy"),
                 (Some("refused"), "refused_by_policy"),
                 (
                     Some("chat-asset:2 is not part of this conversation."),

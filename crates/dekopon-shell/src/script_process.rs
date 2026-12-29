@@ -170,6 +170,7 @@ enum Message {
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub(crate) enum HostWord {
+    Record,
     Wake,
     Ask,
 }
@@ -730,6 +731,7 @@ impl<'env> Host<'env> {
             failures: &mut Default::default(),
         };
         match word {
+            HostWord::Record => crate::builtins::record(&mut context, argv, None),
             HostWord::Wake => wake::wake(&mut context, argv, None),
             HostWord::Ask => question::ask(&mut context, argv, None),
         }

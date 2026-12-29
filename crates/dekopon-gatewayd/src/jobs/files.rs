@@ -476,6 +476,7 @@ impl Jobs {
                 | TurnLine::Script(_)
                 | TurnLine::Interrupted
                 | TurnLine::Model(_)
+                | TurnLine::RecordRead(_)
                 | TurnLine::Forgot => return,
             };
             file.write(Line::Step(JobPrint::bytes(text.into_bytes())));

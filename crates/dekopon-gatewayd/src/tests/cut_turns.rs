@@ -982,18 +982,9 @@ async fn a_record_the_cut_turn_forgot_does_not_come_back_from_its_file() {
     dekopon_test_support::supply_worker();
     world.see(|chats| {
         chats.scripted.extend([
-            tool_call("find", "find_memory_records", json!({"terms": ["deploy"]})),
-            tool_call(
-                "read",
-                "read_memory_record",
-                json!({"recordId": 1, "representationId": "native"}),
-            ),
-            tool_call(
-                "forget",
-                "forget_memory_records",
-                json!({"topic": "that decision", "recordIds": [1]}),
-            ),
-            script_call(CUT),
+            script_call("record find deploy"),
+            script_call("record read 1 native"),
+            script_call(&format!("record forget --topic 'that decision' 1; {CUT}")),
         ]);
     });
     world.say(&said(
@@ -1002,7 +993,7 @@ async fn a_record_the_cut_turn_forgot_does_not_come_back_from_its_file() {
         ASKER,
         "forget that decision",
     ));
-    world.asleep(5).await;
+    world.asleep(4).await;
     assert!(world.written().contains(DECISION));
     first.end().await;
     let second = world.start().await;

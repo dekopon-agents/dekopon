@@ -1198,13 +1198,7 @@ async fn a_pin_is_appended_by_persist() {
     let directory = temporary();
     let journal_dir = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
-    let pin = |representation: &str| {
-        tool_call(
-            "pin-call",
-            "set_memory_pin",
-            json!({"recordId": 1, "representationId": representation}),
-        )
-    };
+    let pin = |representation: &str| script_call(&format!("record pin 1 {representation}"));
     let models = ModelScript::new([
         answer("remembered"),
         pin("metadata"),
@@ -1974,17 +1968,11 @@ async fn a_text_record_id_explains_how_to_pin_a_conversation_record() {
     let directory = temporary();
     let journal = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
-    let pin = |record| {
-        tool_call(
-            "pin",
-            "set_memory_pin",
-            json!({"recordId": record, "representationId":"metadata"}),
-        )
-    };
+    let pin = |record: &str| script_call(&format!("record pin {record} metadata"));
     let model = ModelScript::new([
         answer("remembered"),
-        pin(json!("first-one")),
-        pin(json!(1)),
+        pin("first-one"),
+        pin("1"),
         answer("pinned"),
     ]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
@@ -2001,7 +1989,7 @@ async fn a_text_record_id_explains_how_to_pin_a_conversation_record() {
     let (role, guidance) = prompt.last().unwrap();
     assert_eq!(role, "tool");
     assert!(
-        guidance.contains("must be a number") && guidance.contains("[memory #N"),
+        guidance.contains("expected a number") && guidance.contains("record --help"),
         "{guidance}"
     );
     let lines = journal_lines(&journal_path(journal.path(), &dev_stem()));
@@ -2244,11 +2232,7 @@ async fn no_journal_write_precedes_delivery() {
     let (broker, _) = stub_broker(directory.path(), stay_responses()).await;
     let models = ModelScript::new([
         script_call("follow stay"),
-        tool_call(
-            "pin-call",
-            "set_memory_pin",
-            json!({"recordId": 1, "representationId": "metadata"}),
-        ),
+        script_call("record pin 1 metadata"),
         answer("invited and pinned"),
     ]);
     let (runner, _table) = followed(broker, Arc::new(Arc::clone(&models)), journal_dir.path());
@@ -3018,8 +3002,9 @@ async fn a_degrade_never_orphans_a_call() {
 fn a_narrowed_grant_stops_admission_past_side_lines() {
     use dekopon_agent::memory_tools::{MemoryRefusal, MemoryTools as _, Rung, Target};
     let journal_dir = temporary();
-    let journal =
-        crate::journal::Journal::open(journal_dir.path(), Duration::from_secs(3600)).unwrap();
+    let journal = Arc::new(
+        crate::journal::Journal::open(journal_dir.path(), Duration::from_secs(3600)).unwrap(),
+    );
     let stem = dev_stem();
     let wide = crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper", "extra.cap"]));
     let narrow = crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"]));
@@ -3110,7 +3095,7 @@ fn a_narrowed_grant_stops_admission_past_side_lines() {
             .read(Target::Record(narrow_record.0.get()), "native", None)
             .is_ok()
     );
-    assert!(narrowed.into_pins().is_empty());
+    assert!(narrowed.take_pins().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -3330,8 +3315,8 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
         },
     )
     .with_assets(MemoryAssets {
-        store: &world.store,
-        access: &world.access,
+        store: Arc::clone(&world.store),
+        access: world.access.clone(),
         native_inputs: crate::asset::NativeInputs::ALL,
     });
     for asset in &header.arrived {
@@ -3339,7 +3324,7 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
             .set_pin(Target::Asset(asset.number), "native")
             .unwrap();
     }
-    for (id, pin) in tools.into_pins() {
+    for (id, pin) in tools.take_pins() {
         assert!(world.journal.write_pin_for(&world.stem, pin, id).unwrap());
     }
     world.arrive(&["application/pdf"], Some(&vec![9; 6 * 1024 * 1024]), 1);
@@ -3356,8 +3341,8 @@ async fn a_native_pin_replays_the_file_and_shares_the_request_bound() {
             max_bytes: 64 * 1024,
             model: &fixture().model,
             assets: Some(MemoryAssets {
-                store: &world.store,
-                access: &world.access,
+                store: Arc::clone(&world.store),
+                access: world.access.clone(),
                 native_inputs: crate::asset::NativeInputs::ALL,
             }),
         })
@@ -4260,14 +4245,7 @@ async fn an_operator_stopped_turn_persists_its_completed_pin() {
     let journal = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let model = InterruptibleModel::at_request(
-        [
-            answer("remembered"),
-            tool_call(
-                "pin-call",
-                "set_memory_pin",
-                json!({"recordId": 1, "representationId": "metadata"}),
-            ),
-        ],
+        [answer("remembered"), script_call("record pin 1 metadata")],
         3,
     );
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());

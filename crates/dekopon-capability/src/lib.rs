@@ -576,12 +576,7 @@ pub enum SecretUseGrantError {
     UnexpectedHeader,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum StorageInterface {
-    DurableFiles,
-    Workspace,
-}
+pub use dekopon_core::StorageInterface;
 
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,

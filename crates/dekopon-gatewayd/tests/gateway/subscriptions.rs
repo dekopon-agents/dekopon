@@ -68,12 +68,7 @@ impl Settings {
         }
         config["transports"].as_array_mut().unwrap().push(transport);
         let mut route = json!({"transport":"github","agent":"triage","conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget","acme.other"]},"memory":{"mode":"oneShot"}});
-        if let Some(events) = self.route_events {
-            route["githubEvents"] = json!(events);
-        } else {
-            route["githubEvents"] = json!(["workflow_run"]);
-            route["githubRunsWithoutPullRequest"] = json!("failed");
-        }
+        route["githubEvents"] = json!(self.route_events.unwrap_or(&["workflow_run"]));
         config["routes"].as_array_mut().unwrap().push(route);
     }
 }

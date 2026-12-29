@@ -439,6 +439,7 @@ mod tests {
                 | Builtin::TestBracket
                 | Builtin::True
                 | Builtin::False
+                | Builtin::Record
                 | Builtin::Ask
                 | Builtin::Wake
                 | Builtin::Progress
@@ -682,6 +683,7 @@ mod tests {
                 | Builtin::TestBracket
                 | Builtin::True
                 | Builtin::False
+                | Builtin::Record
                 | Builtin::Ask
                 | Builtin::Wake
                 | Builtin::Progress

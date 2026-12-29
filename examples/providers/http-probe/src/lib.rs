@@ -1,8 +1,8 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_provider_sdk::clap::{Args, Parser, Subcommand};
 use dekopon_provider_sdk::provider::{
-    Assets, Capability, Code, Failure, Header, Http, HttpBuildError, HttpError, Part, Proposal,
-    Provider, Request, Stdout, StreamedRequest, Usage,
+    Assets, Capability, Code, Failure, Header, Http, HttpBuildError, HttpError, Optional, Part,
+    Proposal, Provider, Request, Stdout, StreamedRequest, Usage,
 };
 use dekopon_provider_sdk::{SecretDrn, SecretUseProposal};
 use schemars::JsonSchema;
@@ -368,11 +368,11 @@ impl Capability for Purge {
     const NAME: &'static str = "purge";
     const DESCRIPTION: &'static str = "Deletes one broker-authorized resource";
     type Input = PurgeInput;
-    type Needs = (Http, Assets);
+    type Needs = (Optional<Http>, Assets);
     type Error = ProbeError;
     fn run(
         input: PurgeInput,
-        (http, assets): (Http, Assets),
+        (Optional(http), assets): Self::Needs,
         out: &mut Stdout,
     ) -> Result<(), ProbeError> {
         let value = (|| -> Result<Value, ProbeError> {
@@ -543,21 +543,22 @@ dekopon_provider_sdk::export!(HttpProbe);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dekopon_provider_sdk::CommandRunOutcome;
     use dekopon_provider_sdk::provider;
+    use dekopon_provider_sdk::{CapabilityNeed, CommandRunOutcome};
     #[test]
     fn typed_manifest_and_command_cover_all_routes() {
         let manifest = provider::manifest::<HttpProbe>().unwrap();
+        let http = &[CapabilityNeed::Http][..];
         assert_eq!(
             manifest
                 .capabilities
                 .iter()
-                .map(|cap| cap.id.as_str())
+                .map(|cap| (cap.id.as_str(), cap.needs.as_slice()))
                 .collect::<Vec<_>>(),
             [
-                "http-probe.fetch",
-                "http-probe.conditional-write",
-                "http-probe.purge"
+                ("http-probe.fetch", http),
+                ("http-probe.conditional-write", http),
+                ("http-probe.purge", &[]),
             ]
         );
         for sub in ["fetch", "conditional-write", "purge"] {

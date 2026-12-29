@@ -1,11 +1,11 @@
-use crate::prompt::PromptError;
 use dekopon_core::AssetNumber;
-use dekopon_model::model::{ModelMessage, ModelTool, ModelToolCall};
-use serde::de::Error as _;
+use dekopon_process::{RecordCommand, RecordFailure};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use std::sync::{Arc, OnceLock};
 use std::{fmt, io, num::NonZeroU8, str::FromStr};
 use thiserror::Error;
+
+pub const MAX_READ_BYTES: u64 = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -27,9 +27,6 @@ impl fmt::Display for Rung {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnknownRung;
-
-pub const FIND_TOOL_NAME: &str = "find_memory_records";
-pub const FORGET_TOOL_NAME: &str = "forget_memory_records";
 
 impl FromStr for Rung {
     type Err = UnknownRung;
@@ -66,8 +63,6 @@ fn numbers(records: &[u64]) -> String {
 
 #[derive(Debug, Error)]
 pub enum MemoryRefusal {
-    #[error("recordId must be a number. Use the N from [memory #N …] in the conversation history.")]
-    RecordNumberRequired,
     #[error("record unavailable: expired, evicted or unknown")]
     RecordUnknown,
     #[error("record unavailable: expired or changed grant")]
@@ -84,14 +79,14 @@ pub enum MemoryRefusal {
         ids(available)
     )]
     RepresentationUnavailable { available: Vec<Rung> },
-    #[error("range unavailable: select at most 16384 UTF-8 bytes (0..{len})")]
+    #[error("range unavailable: select at most {MAX_READ_BYTES} UTF-8 bytes (0..{len})")]
     Range { len: u64 },
-    #[error("Read the entire quoted contribution with range [{start},{end}] to keep its source.")]
+    #[error("Read the entire quoted contribution with --range {start} {end} to keep its source.")]
     SplitQuote { start: u64, end: u64 },
     #[error("No summary character fits with attribution. Try another representation.")]
     SummaryAttributionTooLarge,
     #[error(
-        "nothing was removed: find_memory_records did not list record {} in this turn",
+        "nothing was removed: record find did not list record {} in this turn",
         numbers(records)
     )]
     NotListed { records: Vec<u64> },
@@ -111,51 +106,10 @@ pub enum Forgetting {
     On,
 }
 
-#[derive(Debug, Error)]
-enum Missing {
-    #[error("terms must hold at least one non-empty term")]
-    Terms,
-    #[error("recordIds must name at least one record")]
-    Records,
-    #[error("topic must say what the person asked to forget")]
-    Topic,
-    #[error(
-        "topic must say what the person asked to forget, and recordIds must name at least one record"
-    )]
-    TopicAndRecords,
-}
-
-#[derive(Debug, Error, Eq, PartialEq)]
-enum TargetError {
-    #[error("attachment memory is off")]
-    AttachmentsOff,
-    #[error("select exactly one of recordId and asset")]
-    ExactlyOne,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Target {
     Record(u64),
     Asset(AssetNumber),
-}
-
-impl Target {
-    fn parse(
-        attachments: AttachmentTargets,
-        record: Option<u64>,
-        asset: Option<AssetNumber>,
-    ) -> Result<Option<Self>, TargetError> {
-        match (attachments, asset) {
-            (AttachmentTargets::Off, Some(_)) => return Err(TargetError::AttachmentsOff),
-            (AttachmentTargets::Off, None) | (AttachmentTargets::On, _) => {}
-        }
-        match (record, asset) {
-            (Some(record), None) => Ok(Some(Self::Record(record))),
-            (None, Some(asset)) => Ok(Some(Self::Asset(asset))),
-            (None, None) => Ok(None),
-            (Some(_), Some(_)) => Err(TargetError::ExactlyOne),
-        }
-    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -187,278 +141,211 @@ pub trait MemoryTools: Send + Sync {
     fn find(&self, terms: &[String]) -> Result<String, MemoryRefusal>;
     fn forget(&self, topic: &str, records: &[u64]) -> Result<Forgotten, MemoryRefusal>;
 }
-pub fn tools(attachments: AttachmentTargets, forgetting: Forgetting) -> Vec<ModelTool> {
-    let mut tools = Vec::from(match attachments {
-        AttachmentTargets::Off => record_tools(),
-        AttachmentTargets::On => attachment_tools(),
-    });
-    match forgetting {
-        Forgetting::Off => {}
-        Forgetting::On => tools.extend(forgetting_tools()),
-    }
-    tools
-}
-fn forgetting_tools() -> [ModelTool; 2] {
-    [
-        ModelTool {
-            name: FIND_TOOL_NAME.into(),
-            description: "List every record in this conversation's memory whose original text or any summary part contains one of the terms, ignoring case: its recordId, time and shortest summary or metadata line. Removes nothing.".into(),
-            parameters: json!({"type":"object","properties":{"terms":{"type":"array","items":{"type":"string","minLength":1},"minItems":1}},"required":["terms"],"additionalProperties":false}),
-        },
-        ModelTool {
-            name: FORGET_TOOL_NAME.into(),
-            description: "Only when the person asks you to forget something: remove whole records (original, summaries and pin) from this conversation's memory, for every thread that shares it. topic is what they asked you to forget, in their words. recordIds are records find_memory_records listed in this turn that you judge to be about it. Slack and the trace keep their own copies; say so.".into(),
-            parameters: json!({"type":"object","properties":{"topic":{"type":"string","minLength":1},"recordIds":{"type":"array","items":{"type":"integer"},"minItems":1}},"required":["topic","recordIds"],"additionalProperties":false}),
-        },
-    ]
-}
 
-const READ_RANGE: &str = "Range is a UTF-8 byte interval [start,end). If attribution shortens a summary, use one call per page with the range shown, e.g. [15616,16384]. A summary that was not generated is not available.";
-
-fn attachment_tools() -> [ModelTool; 3] {
-    [
-        ModelTool {
-            name: "read_memory_record".into(),
-            description: format!("Read a retained recordId or asset number (exactly one). An asset offers generated summary-<n> and metadata; read its original with fetch_chat_asset. representationId is `native` (the original turn), `summary-<n>` (generated summary part n) or `metadata` (the record's envelope). {READ_RANGE}"),
-            parameters: json!({"type":"object","properties":{"recordId":{"type":"integer"},"asset":{"type":"integer","minimum":1},"representationId":{"type":"string"},"range":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}},"required":["representationId"],"oneOf":[{"required":["recordId"]},{"required":["asset"]}],"additionalProperties":false}),
-        },
-        ModelTool {
-            name: "set_memory_pin".into(),
-            description: "Pin exactly one recordId or asset number to `native`, `summary-<n>` or `metadata` for future included history; a pin does not force inclusion. An asset native pin requires a live image or binary document that this model can accept; text documents offer summaries and metadata.".into(),
-            parameters: json!({"type":"object","properties":{"recordId":{"type":"integer"},"asset":{"type":"integer","minimum":1},"representationId":{"type":"string"}},"required":["representationId"],"oneOf":[{"required":["recordId"]},{"required":["asset"]}],"additionalProperties":false}),
-        },
-        ModelTool {
-            name: "clear_memory_pin".into(),
-            description: "Clear exactly one recordId or asset number, or omit both to clear every record and asset pin in this conversation.".into(),
-            parameters: json!({"type":"object","properties":{"recordId":{"type":"integer"},"asset":{"type":"integer","minimum":1}},"not":{"required":["recordId","asset"]},"additionalProperties":false}),
-        },
-    ]
-}
-fn record_tools() -> [ModelTool; 3] {
-    [
-        ModelTool {
-            name: "read_memory_record".into(),
-            description: format!("Read a retained record by ID. representationId is `native` (the original turn), `summary-<n>` (generated summary part n) or `metadata` (the record's envelope). {READ_RANGE}"),
-            parameters: json!({"type":"object","properties":{"recordId":{"type":"integer"},"representationId":{"type":"string"},"range":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}},"required":["recordId","representationId"],"additionalProperties":false}),
-        },
-        ModelTool {
-            name: "set_memory_pin".into(),
-            description: "Pin a record to `native`, `summary-<n>` or `metadata` for future included history; a pin does not force inclusion.".into(),
-            parameters: json!({"type":"object","properties":{"recordId":{"type":"integer"},"representationId":{"type":"string"}},"required":["recordId","representationId"],"additionalProperties":false}),
-        },
-        ModelTool {
-            name: "clear_memory_pin".into(),
-            description: "Clear one record's pin, or omit recordId to clear all pins in this conversation.".into(),
-            parameters: json!({"type":"object","properties":{"recordId":{"type":"integer"}},"additionalProperties":false}),
-        },
-    ]
-}
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RecordArgument {
-    Number(u64),
-    Text(String),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct RecordArguments {
-    #[serde(default, deserialize_with = "present")]
-    record_id: Option<RecordArgument>,
-    #[serde(default, deserialize_with = "present")]
-    asset: Option<AssetNumber>,
-    representation_id: String,
-    #[serde(default)]
-    range: Option<(u64, u64)>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FindArguments {
-    terms: Vec<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ForgetArguments {
-    topic: String,
-    record_ids: Vec<u64>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ClearArguments {
-    #[serde(default, deserialize_with = "present")]
-    record_id: Option<RecordArgument>,
-    #[serde(default, deserialize_with = "present")]
-    asset: Option<AssetNumber>,
-}
-pub enum Dispatched {
-    NotMemory,
-    Served,
-    QuotedRead,
-    Removed,
-    Refused,
-}
-
-fn record_number(tool: &str, argument: Option<RecordArgument>) -> Result<Option<u64>, PromptError> {
-    match argument {
-        Some(RecordArgument::Number(id)) => Ok(Some(id)),
-        Some(RecordArgument::Text(_id)) => Err(PromptError::InvalidArguments {
-            tool: tool.to_owned(),
-            source: serde_json::Error::custom(MemoryRefusal::RecordNumberRequired),
-        }),
-        None => Ok(None),
-    }
-}
-
-pub fn dispatch(
-    messages: &mut Vec<ModelMessage>,
-    memory: &dyn MemoryTools,
-    call: &ModelToolCall,
-) -> Result<Dispatched, PromptError> {
-    let name = call.function.name.as_str();
-    let mut served = Dispatched::Served;
-    let result =
-        match name {
-            "read_memory_record" | "set_memory_pin" => {
-                let args: RecordArguments = serde_json::from_str(&call.function.arguments)
-                    .map_err(|source| PromptError::InvalidArguments {
-                        tool: name.to_owned(),
-                        source,
-                    })?;
-                let record = record_number(name, args.record_id)?;
-                let target = Target::parse(memory.attachment_targets(), record, args.asset)
-                    .and_then(|target| target.ok_or(TargetError::ExactlyOne))
-                    .map_err(|source| PromptError::InvalidArguments {
-                        tool: name.to_owned(),
-                        source: serde_json::Error::custom(source),
-                    })?;
-                if name == "read_memory_record" {
-                    memory
-                        .read(target, &args.representation_id, args.range)
-                        .map(|read| match read {
-                            MemoryRead::Replay(text) => text,
-                            MemoryRead::Quoted(text) => {
-                                served = Dispatched::QuotedRead;
-                                text
-                            }
-                        })
-                } else {
-                    memory.set_pin(target, &args.representation_id)
-                }
-            }
-            "clear_memory_pin" => {
-                let args: ClearArguments =
-                    serde_json::from_str(&call.function.arguments).map_err(|source| {
-                        PromptError::InvalidArguments {
-                            tool: name.to_owned(),
-                            source,
-                        }
-                    })?;
-                let record = record_number(name, args.record_id)?;
-                let target = Target::parse(memory.attachment_targets(), record, args.asset)
-                    .map_err(|source| PromptError::InvalidArguments {
-                        tool: name.to_owned(),
-                        source: serde_json::Error::custom(source),
-                    })?;
-                memory.clear_pin(target)
-            }
-            FIND_TOOL_NAME | FORGET_TOOL_NAME => match memory.forgetting() {
-                Forgetting::Off => return Ok(Dispatched::NotMemory),
-                Forgetting::On => {
-                    let invalid = |source| PromptError::InvalidArguments {
-                        tool: name.to_owned(),
-                        source,
-                    };
-                    if name == FIND_TOOL_NAME {
-                        let mut args: FindArguments =
-                            serde_json::from_str(&call.function.arguments).map_err(invalid)?;
-                        args.terms.retain(|term| !term.trim().is_empty());
-                        if args.terms.is_empty() {
-                            return Err(invalid(serde_json::Error::custom(Missing::Terms)));
-                        }
-                        memory.find(&args.terms)
-                    } else {
-                        let args: ForgetArguments =
-                            serde_json::from_str(&call.function.arguments).map_err(invalid)?;
-                        let missing =
-                            match (args.topic.trim().is_empty(), args.record_ids.is_empty()) {
-                                (false, false) => None,
-                                (true, false) => Some(Missing::Topic),
-                                (false, true) => Some(Missing::Records),
-                                (true, true) => Some(Missing::TopicAndRecords),
-                            };
-                        if let Some(missing) = missing {
-                            return Err(invalid(serde_json::Error::custom(missing)));
-                        }
-                        memory
-                            .forget(&args.topic, &args.record_ids)
-                            .map(|forgotten| {
-                                if forgotten.removed > 0 {
-                                    served = Dispatched::Removed;
-                                }
-                                forgotten.text
-                            })
-                    }
-                }
-            },
-            _ => return Ok(Dispatched::NotMemory),
-        };
-    let (text, dispatched) = match result {
-        Ok(text) => (text, served),
-        Err(refusal) => match refusal {
-            MemoryRefusal::RecordNumberRequired
-            | MemoryRefusal::UnknownRepresentation { .. }
-            | MemoryRefusal::Range { .. } => return Err(PromptError::InvalidMemory(refusal)),
-            MemoryRefusal::SplitQuote { .. }
-            | MemoryRefusal::SummaryAttributionTooLarge
-            | MemoryRefusal::RecordUnknown
-            | MemoryRefusal::RecordIneligible
-            | MemoryRefusal::Storage { .. }
-            | MemoryRefusal::RepresentationUnavailable { .. }
-            | MemoryRefusal::NotListed { .. } => (refusal.to_string(), Dispatched::Refused),
-        },
-    };
-    messages.push(ModelMessage::tool(call.id.clone(), text));
-    Ok(dispatched)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn attachment_memory_off_preserves_the_base_tool_json() {
-        let expected = [
-            r#"{"name":"read_memory_record","description":"Read a retained record by ID. representationId is `native` (the original turn), `summary-<n>` (generated summary part n) or `metadata` (the record's envelope). Range is a UTF-8 byte interval [start,end). If attribution shortens a summary, use one call per page with the range shown, e.g. [15616,16384]. A summary that was not generated is not available.","parameters":{"type":"object","properties":{"recordId":{"type":"integer"},"representationId":{"type":"string"},"range":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}},"required":["recordId","representationId"],"additionalProperties":false}}"#,
-            r#"{"name":"set_memory_pin","description":"Pin a record to `native`, `summary-<n>` or `metadata` for future included history; a pin does not force inclusion.","parameters":{"type":"object","properties":{"recordId":{"type":"integer"},"representationId":{"type":"string"}},"required":["recordId","representationId"],"additionalProperties":false}}"#,
-            r#"{"name":"clear_memory_pin","description":"Clear one record's pin, or omit recordId to clear all pins in this conversation.","parameters":{"type":"object","properties":{"recordId":{"type":"integer"}},"additionalProperties":false}}"#,
-        ];
-        let tools = tools(AttachmentTargets::Off, Forgetting::Off);
-        assert_eq!(tools.len(), expected.len());
-        for (tool, expected) in tools.iter().zip(expected) {
-            // Workspace policy enables preserve_order; the base fixture must use the active map order.
-            let base: serde_json::Value = serde_json::from_str(expected).unwrap();
-            let expected = format!(
-                r#"{{"name":{},"description":{},"parameters":{}}}"#,
-                base["name"], base["description"], base["parameters"]
-            );
-            assert_eq!(serde_json::to_string(tool).unwrap(), expected);
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Record(id) => write!(f, "{id}"),
+            Self::Asset(id) => write!(f, "--asset {}", id.get()),
         }
     }
+}
 
-    #[test]
-    fn an_off_attachment_target_is_refused_by_the_parser() {
-        let number = AssetNumber::try_from(1).unwrap();
-        assert_eq!(
-            Target::parse(AttachmentTargets::Off, None, Some(number)),
-            Err(TargetError::AttachmentsOff)
-        );
+fn help(memory: &dyn MemoryTools) -> String {
+    let mut text = format!("Conversation history. No capability calls. Use the number from [memory #N …].
+record read 12 summary-1 --range 0 4096
+record pin 12 native
+record unpin 12
+Choose native (original), summary-N (generated part N) or metadata. Omit --range for the whole text up to {MAX_READ_BYTES} UTF-8 bytes. The end byte is exclusive. Follow any continuation shown.
+A pin chooses a rung for future replay without forcing inclusion. Bare record unpin clears all pins.");
+    if memory.attachment_targets() == AttachmentTargets::On {
+        text.push_str("\nReplace the number with --asset 3 for an attachment. Read summaries or metadata here and originals with fetch_chat_asset. Only live images and binary documents this model accepts can be pinned to native.");
+    }
+    if memory.forgetting() == Forgetting::On {
+        text.push_str("\nrecord find 'blue door' 'the invoice'
+Lists records matching any term in original text or summaries, ignoring case. Removes nothing.
+record forget --topic 'the invoice' 12 14
+Only when the person asks you to forget something: remove whole records (original, summaries and pin) from this conversation's memory, for every thread that shares it. Use their words for --topic and only numbers record find listed this turn that you judge to be about it. Slack and the trace keep their own copies; say so.");
+    }
+    text
+}
+
+#[derive(Debug, Error)]
+enum Error {
+    #[error("check the action and arguments")]
+    Usage,
+    #[error("expected a number, got {value:?}: {source}")]
+    Number {
+        value: String,
+        source: std::num::ParseIntError,
+    },
+    #[error("attachment memory is off")]
+    AttachmentsOff,
+    #[error("asset numbers start at 1")]
+    Asset(#[from] std::num::TryFromIntError),
+    #[error("forgetting is off")]
+    ForgettingOff,
+    #[error("give at least one non-empty search term")]
+    Terms,
+    #[error("give --topic in the person's words and at least one record number")]
+    Topic,
+    #[error(transparent)]
+    Memory(#[from] MemoryRefusal),
+}
+
+fn number(value: &str) -> Result<u64, Error> {
+    value.parse().map_err(|source| Error::Number {
+        value: value.to_owned(),
+        source,
+    })
+}
+
+fn target(args: &[String], attachments: AttachmentTargets) -> Result<(Target, &[String]), Error> {
+    match args {
+        [flag, id, rest @ ..] if flag == "--asset" => match attachments {
+            AttachmentTargets::Off => Err(Error::AttachmentsOff),
+            AttachmentTargets::On => Ok((Target::Asset(AssetNumber::try_from(number(id)?)?), rest)),
+        },
+        [id, rest @ ..] => Ok((Target::Record(number(id)?), rest)),
+        [] => Err(Error::Usage),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Output {
+    Ordinary,
+    Read,
+    Quoted,
+    Search,
+}
+
+pub(crate) struct ScriptRecords {
+    memory: Arc<dyn MemoryTools>,
+    output: dekopon_concurrency::Mutex<Output>,
+    forgot: Arc<OnceLock<()>>,
+    observer: Option<crate::memory::TurnObserver>,
+}
+
+impl ScriptRecords {
+    pub(crate) fn new(
+        memory: Arc<dyn MemoryTools>,
+        forgot: Arc<OnceLock<()>>,
+        observer: Option<crate::memory::TurnObserver>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            memory,
+            output: dekopon_concurrency::Mutex::new("record.output", Output::Ordinary),
+            forgot,
+            observer,
+        })
+    }
+
+    pub(crate) fn output(&self) -> Output {
+        *self.output.lock()
+    }
+
+    pub(crate) fn command(self: &Arc<Self>) -> RecordCommand {
+        let script = Arc::downgrade(self);
+        RecordCommand(Arc::new(move |args| {
+            let Some(script) = script.upgrade() else {
+                return Err(RecordFailure::Failed(
+                    "record: turn ended. Run in the current turn.".into(),
+                ));
+            };
+            script.run(args).map_err(|error| {
+                let message = format!(
+                    "record: {}. See record --help.",
+                    error.to_string().trim_end_matches('.')
+                );
+                match error {
+                    Error::Memory(_) => RecordFailure::Failed(message),
+                    Error::Usage
+                    | Error::Number { .. }
+                    | Error::Asset(_)
+                    | Error::AttachmentsOff
+                    | Error::ForgettingOff
+                    | Error::Terms
+                    | Error::Topic => RecordFailure::Usage(message),
+                }
+            })
+        }))
+    }
+
+    fn mark(&self, kind: Output) {
+        let mut output = self.output.lock();
+        *output = (*output).max(kind);
+    }
+
+    fn run(&self, args: &[String]) -> Result<String, Error> {
+        let memory = self.memory.as_ref();
+        let (action, args) = args.split_first().ok_or(Error::Usage)?;
+        match action.as_str() {
+            "--help" if args.is_empty() => Ok(help(memory)),
+            "unpin" if args.is_empty() => Ok(memory.clear_pin(None)?),
+            "read" | "pin" | "unpin" => {
+                let (target, rest) = target(args, memory.attachment_targets())?;
+                match (action.as_str(), rest) {
+                    ("unpin", []) => Ok(memory.clear_pin(Some(target))?),
+                    ("pin", [rung]) => Ok(memory.set_pin(target, rung)?),
+                    ("read", [rung, range @ ..]) => {
+                        let range = match range {
+                            [] => None,
+                            [flag, start, end] if flag == "--range" => {
+                                Some((number(start)?, number(end)?))
+                            }
+                            _ => return Err(Error::Usage),
+                        };
+                        match memory.read(target, rung, range)? {
+                            MemoryRead::Quoted(text) => {
+                                self.mark(Output::Quoted);
+                                Ok(text)
+                            }
+                            MemoryRead::Replay(text) => {
+                                self.mark(Output::Read);
+                                Ok(text)
+                            }
+                        }
+                    }
+                    _ => Err(Error::Usage),
+                }
+            }
+            "find" | "forget" if memory.forgetting() == Forgetting::Off => {
+                Err(Error::ForgettingOff)
+            }
+            "find" => {
+                let terms: Vec<_> = args
+                    .iter()
+                    .filter(|term| !term.trim().is_empty())
+                    .cloned()
+                    .collect();
+                if terms.is_empty() {
+                    return Err(Error::Terms);
+                }
+                let text = memory.find(&terms)?;
+                self.mark(Output::Search);
+                Ok(text)
+            }
+            "forget" => {
+                let [flag, topic, ids @ ..] = args else {
+                    return Err(Error::Topic);
+                };
+                if flag != "--topic" || topic.trim().is_empty() || ids.is_empty() {
+                    return Err(Error::Topic);
+                }
+                let ids = ids
+                    .iter()
+                    .map(|id| number(id))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let result = memory.forget(topic, &ids)?;
+                if result.removed > 0 {
+                    self.forgot.get_or_init(|| ());
+                    if let Some(observer) = &self.observer {
+                        observer(crate::memory::TurnLine::Forgot);
+                    }
+                }
+                Ok(result.text)
+            }
+            _ => Err(Error::Usage),
+        }
     }
 }

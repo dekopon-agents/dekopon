@@ -129,10 +129,21 @@ impl Runtime {
 
 impl ScriptRuntime for Runtime {
     fn run_script(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
+        self.run_script_with_records(script, participant, None)
+    }
+
+    fn run_script_with_records(
+        &self,
+        script: &str,
+        participant: Option<&str>,
+        records: Option<dekopon_process::RecordCommand>,
+    ) -> dekopon_shell::ScriptOutcome {
         let Some(name) = participant else {
-            return self
-                .asker
-                .run_for_model(script, Arc::clone(&self.tool_output));
+            return self.asker.run_for_model_with_records(
+                script,
+                Arc::clone(&self.tool_output),
+                records,
+            );
         };
         let Some(table) = self.table.as_ref() else {
             tracing::info!(
@@ -140,19 +151,21 @@ impl ScriptRuntime for Runtime {
                 reason = "unmapped-route",
                 "Ignoring participant selection on an unmapped route"
             );
-            return self
-                .asker
-                .run_for_model(script, Arc::clone(&self.tool_output));
+            return self.asker.run_for_model_with_records(
+                script,
+                Arc::clone(&self.tool_output),
+                records,
+            );
         };
         let selected = table.lock().select(name);
         match selected {
-            Some((Handle::ASKER, _)) => self.asker.run_for_model(script, Arc::clone(&self.tool_output)),
+            Some((Handle::ASKER, _)) => self.asker.run_for_model_with_records(script, Arc::clone(&self.tool_output), records),
             Some((_, leg)) => ShellRuntime {
                 invoker: self.asker.invoker.for_joined(leg),
                 limits: self.asker.limits,
                 calls: self.asker.calls.clone(),
                 threads: self.asker.threads.clone(),
-            }.run_for_model(script, Arc::clone(&self.tool_output)),
+            }.run_for_model_with_records(script, Arc::clone(&self.tool_output), records),
             None => dekopon_shell::ScriptOutcome {
                 output: "Unknown participant handle: use a handle in this turn's authenticated attribution lines.".to_owned(),
                 exit_code: dekopon_process::ExitCode::from(2),

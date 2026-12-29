@@ -47,6 +47,7 @@ Dekopon raises no alarms. Set two alerts.
   `broker.reload.recovered` or `gateway.reload.recovered`; the gateway's never reaches telemetry.
 
 Run both `check`s before deploying.
+The broker checks declared HTTP and storage needs by interface only. Verify attachment permissions, storage write access, hosts and methods separately.
 
 ## Kubernetes
 

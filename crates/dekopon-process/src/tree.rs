@@ -291,6 +291,22 @@ pub enum ScriptOrigin {
     Child,
 }
 
+pub enum RecordFailure {
+    Usage(String),
+    Failed(String),
+}
+
+type RunRecord = dyn Fn(&[String]) -> Result<String, RecordFailure> + Send + Sync;
+
+#[derive(Clone)]
+pub struct RecordCommand(pub Arc<RunRecord>);
+
+impl fmt::Debug for RecordCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RecordCommand")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TreeContext {
     pub origin: ScriptOrigin,
@@ -305,6 +321,7 @@ pub struct TreeContext {
     pub job_artifacts: Option<JobArtifacts>,
     pub tool_output: Option<Arc<dekopon_core::tool_output::Strategy>>,
     pub process: Option<ProcessLink>,
+    pub records: Option<RecordCommand>,
 }
 
 impl TreeContext {
@@ -324,6 +341,7 @@ impl TreeContext {
             job_artifacts: None,
             tool_output: None,
             process: None,
+            records: None,
         }
     }
 
