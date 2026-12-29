@@ -42,6 +42,7 @@ impl<'a> Ending<'a> {
             }),
             Err(ChildRefusal::Failed(reason)) => Self::Failed(reason),
             Err(ChildRefusal::Unavailable) => Self::Refused("unavailable"),
+            Err(ChildRefusal::RunningForOther(_)) => Self::Refused("running-for-other"),
             Err(ChildRefusal::Finishing) => Self::Refused("finishing"),
             Err(ChildRefusal::AccessChanged) => Self::Refused("access-changed"),
             Err(ChildRefusal::UnknownModel) => Self::Refused("unknown-model"),
@@ -155,6 +156,13 @@ impl Started {
         }
         if pending && tokens.is_some() {
             line.push_str(" so far");
+        } else if let (Some(total), Some(cached)) = (tokens, usage.cached)
+            && total > 0
+            && cached <= total
+        {
+            let total = u128::from(total);
+            let percent = (u128::from(cached) * 100 + total / 2) / total;
+            line.push_str(&format!(", {percent}% cached"));
         }
         note.report = Some(match unavailable {
             Some(reason) => SubagentReport::Unavailable {

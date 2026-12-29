@@ -81,7 +81,7 @@ pub fn replace_private_file_with(
     place_private_file_with(path, write)?.synced()
 }
 
-fn place_private_file_with(
+pub fn place_private_file_with(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<Placed, PrivateFileError> {

@@ -643,14 +643,19 @@ pub trait SecretResolver: Send + Sync + fmt::Debug {
     }
 
     // Every slot of a command passes this before any of them is signed.
-    fn check_vm_site(&self, _secret: &SecretDrn, _site: Option<&str>) -> Result<(), VmLoginError> {
+    fn check_vm_site(
+        &self,
+        _entry: &SecretDrn,
+        _slot: &dekopon_core::VmPrecondition,
+    ) -> Result<(), VmLoginError> {
         Err(VmLoginError::Unavailable)
     }
 
     async fn vm_login(
         &self,
-        _secret: &SecretDrn,
-        _site: Option<&str>,
+        _entry: &SecretDrn,
+        _slot: &dekopon_core::VmPrecondition,
+        _context: &AuthenticatedContext,
     ) -> Result<IssuedToken, VmLoginError> {
         Err(VmLoginError::Unavailable)
     }
@@ -872,6 +877,19 @@ impl SecretCatalog {
             }
         }
         Ok(())
+    }
+
+    fn vm_binding(
+        &self,
+        capability: &CapabilityId,
+        requested: &SecretDrn,
+    ) -> Option<&SecretUseBinding> {
+        let entry = if self.drns().any(|name| name == requested) {
+            requested
+        } else {
+            self.drns().find(|name| name.role(requested).is_some())?
+        };
+        self.binding_for_sink(capability, entry, SecretSinkKind::VmPrecondition)
     }
 
     fn binding_for_sink(
@@ -1511,8 +1529,39 @@ fn missing_grant_line(
     ))
 }
 
+fn granted_help(page: &mut String, owner: &ProviderManifest, granted: &BTreeSet<&CapabilityId>) {
+    if !page.contains("[if ") {
+        return;
+    }
+    let mut visible = String::with_capacity(page.len());
+    for line in page.split_inclusive('\n') {
+        if let Some((prefix, rest)) = line.split_once("[if ")
+            && (prefix.is_empty() || prefix.starts_with(' '))
+            && let Some((name, text)) = rest.split_once("] ")
+            && let Some(cap) = owner.capabilities.iter().find(|cap| {
+                cap.id
+                    .as_str()
+                    .strip_prefix(owner.id.as_str())
+                    .and_then(|id| id.strip_prefix('.'))
+                    == Some(name)
+            })
+        {
+            if granted.contains(&cap.id) {
+                visible.push_str(prefix);
+                visible.push_str(text);
+            } else if prefix.is_empty() {
+                // A title covers the rest of the page even when the SDK prepends a usage error.
+                break;
+            }
+        } else {
+            visible.push_str(line);
+        }
+    }
+    *page = visible;
+}
+
 fn append_help_line(page: &mut String, line: &str) {
-    if !page.ends_with('\n') {
+    if !page.is_empty() && !page.ends_with('\n') {
         page.push('\n');
     }
     page.push_str(line);
@@ -1738,7 +1787,7 @@ impl Broker {
         let mut denied = None;
         let mut denial = None;
         let mut closed = BTreeSet::new();
-        let mut check = |selected: Option<&credentials::SelectedSecret<'_>>| {
+        let mut check = |secret: &SecretDrn, selected: Option<&credentials::SelectedSecret<'_>>| {
             let Some(selected) = selected else {
                 return LoginAccess::Refused;
             };
@@ -1747,7 +1796,7 @@ impl Broker {
                 context,
                 capability,
                 &decision.set,
-                (&binding.secret, binding.sink),
+                (secret, binding.sink),
                 selected.selection,
             );
             decision.errors_present |= evaluated.errors_present;
@@ -1760,33 +1809,30 @@ impl Broker {
             }
             denied = Some(evaluated.github_denial);
             PolicyDenial::merge(&mut denial, evaluated.denial);
-            closed.insert(binding.secret.clone());
-            LoginAccess::Refused
+            closed.insert(secret.clone());
+            if binding.secret.family_prefix().is_some() {
+                LoginAccess::RoleRefused
+            } else {
+                LoginAccess::Refused
+            }
         };
-        let access = check(selected.as_ref());
+        let access = check(&secret_use.secret, selected.as_ref());
         let refused = match (access, naming) {
             (LoginAccess::Open, _) => None,
-            (LoginAccess::Refused, LoginNaming::Named) => {
+            (LoginAccess::Refused | LoginAccess::RoleRefused, LoginNaming::Named) => {
                 Some(self.unusable_login(context, capability, secret_use))
             }
-            (LoginAccess::Refused, LoginNaming::Unnamed) => {
+            (LoginAccess::Refused | LoginAccess::RoleRefused, LoginNaming::Unnamed) => {
                 Some(dekopon_broker_host::LOGIN_CLOSED.to_owned())
             }
         };
         let detail = if let SecretUseForm::VmPreconditions { preconditions } = &secret_use.form {
             vm_preconditions::Failures::check(refused, preconditions, |login| {
-                let binding = self.secrets.binding_for_sink(
-                    capability,
-                    &login.secret,
-                    SecretSinkKind::VmPrecondition,
-                );
-                check(
-                    binding
-                        .and_then(|binding| {
-                            self.select_binding(context.actor(), capability, binding)
-                        })
-                        .as_ref(),
-                )
+                let selected = self
+                    .secrets
+                    .vm_binding(capability, &login.secret)
+                    .and_then(|binding| self.select_binding(context.actor(), capability, binding));
+                check(&login.secret, selected.as_ref())
             })
             .detail(preconditions)
         } else {
@@ -2089,9 +2135,10 @@ impl Broker {
             let logins = self
                 .lists_picks(actor, &manifest.id)
                 .then_some(login_help::LISTS_LOGINS);
-            for line in missing.as_deref().into_iter().chain(logins) {
-                for word in manifest.command_names() {
-                    if let Some(page) = pages.get_mut(word) {
+            for word in manifest.command_names() {
+                if let Some(page) = pages.get_mut(word) {
+                    granted_help(page, manifest, &granted);
+                    for line in missing.as_deref().into_iter().chain(logins) {
                         append_help_line(page, line);
                     }
                 }
@@ -2231,17 +2278,28 @@ impl Broker {
         }
         if let Some(first) = first_grant
             && let CommandRunOutcome::Rendered {
-                stdout, status: 0, ..
+                stdout,
+                stderr,
+                status,
             } = &mut outcome
-            && !stdout.is_empty()
-            && argv
-                .iter()
-                .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"))
         {
+            let help = *status == 0
+                && !stdout.is_empty()
+                && argv
+                    .iter()
+                    .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"));
+            if !help && !stderr.contains("[if ") {
+                return Ok(outcome);
+            }
             let authorized = std::iter::once(first)
                 .chain(remaining.filter(granted))
                 .map(|capability| &capability.id)
                 .collect();
+            granted_help(stderr, owner, &authorized);
+            if !help {
+                return Ok(outcome);
+            }
+            granted_help(stdout, owner, &authorized);
             for line in [
                 missing_grant_line(owner, &authorized),
                 self.held_logins(context, typed, &authorized),
@@ -2410,7 +2468,11 @@ impl Broker {
             "dekopon-shell: {word}: {capability} isn't granted in this chat. Granted here: {}. `{word} --help` shows command syntax.",
             alternatives.join(", ")
         );
-        Some(dekopon_broker_protocol::pre_execution_denial(capability.as_str(), reason) + "\n")
+        Some(
+            dekopon_broker_protocol::pre_execution_denial(capability.as_str(), reason, |id| {
+                alternatives.contains(&id)
+            }) + "\n",
+        )
     }
 
     fn capability_granted(
@@ -3275,7 +3337,7 @@ impl Broker {
         let grant = grant.ok_or(CredentialFailure::Binding)?;
         if let SecretUseForm::VmPreconditions { preconditions } = &secret_use.form {
             return self
-                .resolve_preconditions(invocation, capability, grant, preconditions)
+                .resolve_preconditions(context, invocation, capability, grant, preconditions)
                 .await
                 .map(Some);
         }

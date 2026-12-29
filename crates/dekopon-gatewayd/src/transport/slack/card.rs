@@ -92,8 +92,16 @@ struct Checklist {
     card: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum CardStart {
+    #[default]
+    Step,
+    Note,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Steps {
+    start: CardStart,
     detail: ProgressDetail,
     taken: Vec<Step>,
     checklist: Option<Checklist>,
@@ -109,8 +117,9 @@ pub(crate) enum Phase {
 }
 
 impl Steps {
-    pub(crate) fn new(detail: ProgressDetail) -> Self {
+    pub(crate) fn new(detail: ProgressDetail, start: CardStart) -> Self {
         Self {
+            start,
             detail,
             ..Self::default()
         }
@@ -158,7 +167,10 @@ impl Steps {
                     Words::Said(_) | Words::Written(_) | Words::Command(_) => false,
                 })
             }
-            ProgressEvent::Note { text, .. } => self.note(text),
+            ProgressEvent::Note { text, .. } => {
+                let opening = std::mem::take(&mut self.start) == CardStart::Note;
+                self.note(text) || opening
+            }
             // A failure can still reach the person as an answer, which must not finish the card.
             ProgressEvent::Failed { .. }
             | ProgressEvent::Cancelled { .. }
@@ -224,6 +236,9 @@ impl Steps {
     }
 
     pub(crate) fn cards(&self) -> usize {
+        if self.start == CardStart::Note {
+            return 0;
+        }
         self.checklist.as_ref().map_or_else(
             || self.taken.len().div_ceil(STEPS_PER_CARD),
             |checklist| checklist.card + 1,

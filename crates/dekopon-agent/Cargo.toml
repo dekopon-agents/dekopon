@@ -2,6 +2,7 @@
 name = "dekopon-agent"
 description = "Bounded model prompt loop and session capability dispatch for Dekopon agents"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

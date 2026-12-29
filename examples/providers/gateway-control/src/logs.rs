@@ -33,7 +33,7 @@ impl Capability for Logs {
     type Provider = Control;
     const NAME: &'static str = "agent.logs";
     const DESCRIPTION: &'static str =
-        "List your subagents in this chat or read one log, up to 64 KiB";
+        "List subagents in this chat or read logs of runs you started, up to 64 KiB";
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = Input;

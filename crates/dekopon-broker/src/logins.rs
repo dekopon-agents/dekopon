@@ -7,7 +7,7 @@ use dekopon_broker_host::{
     AskedLogin, HostLogin, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, RequestDenial,
     SECRET_DENIED, SECRET_UNBOUND, UnusableLogin,
 };
-use dekopon_broker_protocol::pre_execution_denial;
+use dekopon_broker_protocol::message_denial;
 use dekopon_concurrency::Receiver;
 use dekopon_core::{
     Actor, CapabilityId, InvocationId, ProviderFailureDetail, ProviderId, SecretDrn,
@@ -33,7 +33,7 @@ pub(crate) fn told(
     capability: &CapabilityId,
     sentence: String,
 ) -> ProviderFailureDetail {
-    ProviderFailureDetail::new(code, &pre_execution_denial(capability.as_str(), sentence))
+    ProviderFailureDetail::new(code, &message_denial(capability.as_str(), sentence))
 }
 
 fn missing_login<'a>(
@@ -283,23 +283,28 @@ impl Broker {
         binding: &SecretUseBinding,
         selection: SecretSelection,
     ) -> bool {
-        let decision = self.authorize_secret_sink(
-            context,
-            capability,
-            set,
-            (&binding.secret, binding.sink),
-            selection,
-        );
-        if decision.errors_present {
-            tracing::debug!(
-                event = "broker_login_policy_error",
-                secret = %binding.secret,
-                %capability,
-                policy.error_ids = joined(&decision.erroring_policy_ids),
-                "broker.login.policy_error"
-            );
-        }
-        decision.allowed
+        self.policy
+            .secret_resources(&binding.secret)
+            .iter()
+            .any(|secret| {
+                let decision = self.authorize_secret_sink(
+                    context,
+                    capability,
+                    set,
+                    (secret, binding.sink),
+                    selection,
+                );
+                if decision.errors_present {
+                    tracing::debug!(
+                        event = "broker_login_policy_error",
+                        %secret,
+                        %capability,
+                        policy.error_ids = joined(&decision.erroring_policy_ids),
+                        "broker.login.policy_error"
+                    );
+                }
+                decision.allowed
+            })
     }
 
     pub(crate) fn unnamed_login(

@@ -164,11 +164,19 @@ impl RunCheck {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum WatchStatus {
+    #[default]
+    Following,
+    ChecksPending,
+    Ended,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Batch {
     events: Vec<Waiting>,
     earlier: usize,
-    ended: bool,
+    status: WatchStatus,
     fallback: Vec<GithubLink>,
     result: Option<String>,
 }
@@ -248,10 +256,14 @@ impl Batch {
     }
 
     pub(crate) fn text(&self, id: WakeId, note: &str) -> String {
-        let after = if self.ended {
-            "This watch has ended. Nothing more about it will wake you here."
-        } else {
-            "The watch continues. Use wake subscriptions to see the remaining links."
+        let after = match self.status {
+            WatchStatus::Following => {
+                "The watch continues. Use wake subscriptions to see the remaining links."
+            }
+            WatchStatus::ChecksPending => {
+                "This watch has stopped following links. A pending run check may still wake you here."
+            }
+            WatchStatus::Ended => "This watch has ended. Nothing more about it will wake you here.",
         };
         format!(
             "{NEWS}GitHub subscription {id}. Your note from then:]\n{note}\n[gateway: what GitHub reported:]{}\n[gateway: {after}]",
@@ -357,9 +369,9 @@ pub(crate) struct Subscription {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    conclusions: Vec<GithubWord>,
+    pub(crate) conclusions: Vec<GithubWord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    branches: Vec<GitRefName>,
+    pub(crate) branches: Vec<GitRefName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_heard_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -536,6 +548,10 @@ impl Subscription {
     fn append_runs(&mut self, events: Vec<Waiting>, omitted: usize) {
         self.targets.news.extend(events);
         self.later_omitted = self.later_omitted.saturating_add(omitted);
+    }
+
+    pub(crate) fn has_script(&self) -> bool {
+        self.check.is_some()
     }
 
     pub(crate) fn links(&self) -> &[GithubLink] {
@@ -798,7 +814,11 @@ impl Subscription {
     }
 
     pub(crate) fn has_waiting(&self) -> bool {
-        self.has_news() || self.check_links().next().is_some()
+        self.has_news() || self.has_pending_check()
+    }
+
+    fn has_pending_check(&self) -> bool {
+        self.check_links().next().is_some()
     }
 
     pub(crate) fn has_news(&self) -> bool {
@@ -870,7 +890,11 @@ impl Subscription {
         Box::new(Batch {
             events,
             earlier,
-            ended: self.end().is_some(),
+            status: match self.end() {
+                None => WatchStatus::Following,
+                Some(_) if self.has_pending_check() => WatchStatus::ChecksPending,
+                Some(_) => WatchStatus::Ended,
+            },
             fallback,
             result: self.result.clone(),
         })

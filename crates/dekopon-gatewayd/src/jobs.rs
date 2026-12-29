@@ -53,7 +53,7 @@ const WAIT_SLICE: Duration = Duration::from_millis(250);
 pub(crate) struct JobOwner {
     transport: String,
     conversation: String,
-    subject: String,
+    pub(crate) subject: String,
     keeper: Keeper,
 }
 
@@ -2003,6 +2003,7 @@ pub(crate) struct JobContext {
     thread_asset_import: Option<Arc<dyn dekopon_agent::attachment::ThreadAssetImport>>,
     invitation: Option<crate::follow::RunningInvitation>,
     calls: Option<(TurnCalls, BoundRoute)>,
+    required: Option<crate::memory::record::GrantDigest>,
 }
 
 impl JobContext {
@@ -2032,7 +2033,30 @@ impl JobContext {
             thread_asset_import: None,
             invitation: None,
             calls: None,
+            required: None,
         }
+    }
+
+    pub(crate) fn bind(mut self, leg: BrokerLeg) -> BrokerLeg {
+        self.required = crate::children::required_grant(&leg);
+        leg.with_job_control(Arc::new(self))
+    }
+
+    fn viewer(&self) -> Option<(&crate::children::Histories, crate::children::Viewer<'_>)> {
+        let (calls, route) = self.calls.as_ref()?;
+        if let Keeper::Run(_) = self.owner.keeper {
+            return None;
+        }
+        Some((
+            &calls.live.histories,
+            crate::children::Viewer {
+                owner: std::borrow::Cow::Borrowed(&self.owner),
+                turn: &calls.turn,
+                agent: &route.agent,
+                memory: route.memory,
+                parent: None,
+            },
+        ))
     }
 
     pub(crate) fn with_assets(
@@ -2115,6 +2139,7 @@ impl JobContext {
             thread_asset_import: None,
             invitation: None,
             calls: None,
+            required: None,
         }
     }
 
@@ -2163,10 +2188,11 @@ impl JobContext {
             ..self.clone()
         };
         Some(
-            leg.with_identifiers(identifiers)
-                .with_cancel_signal(signal)
-                .with_thread_asset_import(self.thread_asset_import.clone())
-                .with_job_control(Arc::new(nested)),
+            nested.bind(
+                leg.with_identifiers(identifiers)
+                    .with_cancel_signal(signal)
+                    .with_thread_asset_import(self.thread_asset_import.clone()),
+            ),
         )
     }
 
@@ -2432,7 +2458,13 @@ impl JobControl for JobContext {
             }
             Origin::Turn(_) | Origin::Tree(_) => tree.remaining(),
         };
+        let helpers = self
+            .viewer()
+            .filter(|(_, viewer)| viewer.turn.shared)
+            .map(|(histories, viewer)| histories.summaries(&viewer, self.required.as_ref()))
+            .unwrap_or_default();
         JobRoom {
+            helpers,
             free,
             maximum: self.jobs.maximum,
             runtime,
@@ -2467,12 +2499,8 @@ impl JobControl for JobContext {
     }
 
     fn kill_subagent(&self, id: HelperId) -> Result<(), JobRefusal> {
-        if let Some((calls, route)) = &self.calls
-            && let Some(result) =
-                calls
-                    .live
-                    .histories
-                    .stop_outside_job(id, &self.owner, &calls.turn, route)
+        if let Some((histories, viewer)) = self.viewer()
+            && let Some(result) = histories.stop(id, &viewer, self.required.as_ref())
         {
             return result;
         }

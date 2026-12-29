@@ -2,6 +2,7 @@
 name = "dekopon-brokerd"
 description = "Authenticated local Unix broker service for Dekopon provider execution"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

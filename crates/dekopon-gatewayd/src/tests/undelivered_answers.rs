@@ -63,7 +63,9 @@ impl Service {
 
     fn body(self, status: u16, path: &str) -> Value {
         match (self, status) {
-            (Self::Discord, 200) => json!({"id": DISCORD_MESSAGE, "channel_id": DISCORD_CHANNEL}),
+            (Self::Discord, 200) => {
+                json!({"id": DISCORD_MESSAGE, "channel_id": DISCORD_CHANNEL, "attachments": [{"id": "555555555555555555"}]})
+            }
             (Self::Telegram, 200) => json!({"ok": true, "result": {
                 "message_id": 7, "chat": {"id": 42}, "photo": [{"file_id": "f"}],
             }}),
@@ -251,29 +253,67 @@ async fn a_long_answer_cut_after_its_first_part_keeps_that_part_in_the_record() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_answer_whose_file_fails_is_not_kept_as_said() {
-    const COULD_NOT: &str = "I couldn't deliver my answer.";
-    const MAY_NOT: &str = "I may not have delivered my answer.";
-    for (service, replies, line) in [
-        (Service::Discord, vec![Reply::Refuses], COULD_NOT),
-        (Service::Telegram, vec![Reply::Refuses], COULD_NOT),
-        (Service::Telegram, vec![Reply::Fails], MAY_NOT),
-        // The upload comes first, so the message with the words was never sent.
-        (Service::WhatsApp, vec![Reply::Fails], COULD_NOT),
-        (Service::WhatsApp, vec![Reply::Takes, Reply::Fails], MAY_NOT),
+async fn a_refused_file_leaves_one_answer_and_a_file_notice_in_the_next_turn() {
+    for (service, replies) in [
+        (Service::Discord, vec![Reply::Refuses]),
+        (Service::Telegram, vec![Reply::Refuses]),
+        (Service::WhatsApp, vec![Reply::Refuses]),
+        (Service::WhatsApp, vec![Reply::Takes, Reply::Refuses]),
+        (Service::WhatsApp, vec![Reply::Silence]),
     ] {
+        let (capture, _guard) = capture_spans();
         let case = format!("{service:?} {replies:?}");
         let failed = replies.len();
         let told = told_after(service, "Here it is.", true, replies).await;
         assert_eq!(told.posts.len(), failed + 1, "{case}: {:?}", told.posts);
-        assert_eq!(told.posts[failed], line, "{case}");
-        assert!(told.opening.contains("Your previous answer"), "{case}");
-        assert!(told.opening.contains("a previous asset send"), "{case}");
+        let sent = &told.posts[failed];
         assert!(
-            !told.kept.iter().any(|kept| kept.contains("Here it is.")),
-            "{case}: {:?}",
-            told.kept
+            sent.starts_with("Here it is.\n\nNot attached: asset-1.png"),
+            "{case}: {sent}"
         );
+        assert_eq!(sent.matches("Here it is.").count(), 1);
+        assert_eq!(sent.matches("Not attached:").count(), 1);
+        assert!(!told.opening.contains("Your previous answer"), "{case}");
+        assert!(
+            told.opening
+                .contains("did not complete: asset-1.png (chat-asset:1)"),
+            "{case}: {}",
+            told.opening
+        );
+        assert_eq!(told.kept, ["Here it is."], "{case}");
+        let answered = capture.events_where(
+            "dekopon_gatewayd::audit",
+            &[("audit.event", "reply.delivered"), ("outcome", "answered")],
+        );
+        assert_eq!(answered.len(), 2, "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unconfirmed_caption_or_post_is_never_repeated() {
+    for service in SERVICES {
+        for failure in [Reply::Silence, Reply::Fails] {
+            let mut replies = Vec::new();
+            if matches!(service, Service::WhatsApp) {
+                replies.push(Reply::Takes);
+            }
+            replies.push(failure);
+            let failed = replies.len();
+            let told = told_after(service, "Here it is.", true, replies).await;
+            assert_eq!(
+                told.posts.len(),
+                failed + 1,
+                "{service:?}: {:?}",
+                told.posts
+            );
+            assert_eq!(told.posts[failed], "I may not have delivered my answer.");
+            assert!(
+                told.opening
+                    .contains("Your previous answer may not have been delivered")
+            );
+            assert!(told.opening.contains("may not have arrived: asset-1.png"));
+            assert!(told.kept.is_empty());
+        }
     }
 }
 
@@ -375,5 +415,276 @@ async fn discord_applies_one_response_to_every_file_in_the_message() {
         assert_eq!(delivery.files, [expected; 3]);
         assert!(!delivery.accepted());
         assert_eq!(delivery.owed, None);
+    }
+}
+
+async fn final_answer(
+    service: Service,
+    endpoint: &str,
+    answer: OutboundReply,
+    cancellation: crate::session::SessionCancellation,
+) -> crate::progress::Delivery {
+    use crate::progress::{ProgressInputs, ProgressPolicy, Terminal, Visibility};
+
+    assert!(cancellation.complete());
+    let (mut policy, _sink) = ProgressPolicy::start(ProgressInputs {
+        turn: Arc::default(),
+        driver: service.driver(endpoint),
+        target: None,
+        reply: service.target(),
+        transport: "chat".into(),
+        detail: ProgressDetail::Plain,
+        settings: LivenessSettings::default(),
+        keep_alive: KeepAlive::default(),
+        liveness: Arc::new(ResolvedLiveness::default()),
+        cancellation,
+        max_duration: None,
+        visibility: Visibility::Normal,
+        answer: crate::progress::AnswerPlace::Progress,
+        sign: None,
+    });
+    policy.terminal(Terminal::Answered(answer)).await
+}
+
+#[tokio::test]
+async fn a_refusal_preserves_the_next_file_and_all_words_unless_stopped() {
+    use crate::progress::Words;
+    use dekopon_agent::attachment::Attempt;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        Refused,
+        Local,
+        Stop,
+    }
+    for service in SERVICES {
+        for case in [Case::Refused, Case::Local, Case::Stop] {
+            let cancellation = crate::session::SessionCancellation::new();
+            let stop = cancellation.clone();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&calls);
+            let endpoint = serve_http(move |path, _, body| {
+                recorded.lock().push((path.to_owned(), body.to_owned()));
+                if body.contains("filename=\"asset-1.png\"") {
+                    return Reply::Refuses.bytes(service, path);
+                }
+                if case == Case::Stop && body.contains("filename=\"asset-2.png\"") {
+                    assert!(stop.cancel_for_owner(CancelVia::StopReply));
+                }
+                Reply::Takes.bytes(service, path)
+            });
+            let mut images = generated_images(2);
+            let text = if case == Case::Local {
+                images[0] = GeneratedImage::new(
+                    dekopon_model::asset::DiskBlob::from_bytes(b"bad").unwrap(),
+                    "image/*".into(),
+                    dekopon_broker_protocol::AssetEncoding::Identity,
+                );
+                "short answer".to_owned()
+            } else {
+                "abcdefghij".repeat(500)
+            };
+            let missing = images[0].filename(0);
+            let answer = OutboundReply::with_images(&text, images);
+            let delivery = final_answer(service, &endpoint, answer, cancellation).await;
+            let calls = calls.lock();
+            let files: Vec<_> = calls
+                .iter()
+                .filter_map(|(_, body)| body.split_once("filename=\"")?.1.split('"').next())
+                .collect();
+            let expected = ["asset-1.png", "asset-2.png"];
+            assert_eq!(
+                files,
+                expected[usize::from(case == Case::Local)..],
+                "{service:?} {case:?}"
+            );
+            assert!(
+                calls
+                    .iter()
+                    .filter(|(_, body)| body.contains("filename="))
+                    .all(|(_, body)| !body.contains(&text))
+            );
+            let words: String = calls
+                .iter()
+                .filter(|(_, body)| !body.contains("filename=\""))
+                .map(|(path, body)| service.posted(path, body))
+                .filter(|text| text != "media message")
+                .collect();
+            if case == Case::Stop {
+                assert_eq!(delivery.words, Words::Stopped { confirmed: 0 });
+                assert!(!words.contains("abcdefghij") && !words.contains("Not attached:"));
+            } else {
+                assert_eq!(delivery.words, Words::Arrived, "{service:?} {case:?}");
+                assert_eq!(delivery.files, [Attempt::Refused, Attempt::Confirmed]);
+                assert_eq!(
+                    words,
+                    format!("{text}\n\nNot attached: {missing}"),
+                    "{service:?} {case:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_timeout_sends_only_words_that_were_outside_the_upload() {
+    use dekopon_agent::attachment::Attempt;
+    use tokio::io::AsyncWriteExt as _;
+
+    let long = "abcdefghij".repeat(500);
+    for (service, stall, text) in [
+        (Service::Discord, 1, "Here it is."),
+        (Service::Telegram, 1, "Here it is."),
+        (Service::WhatsApp, 1, "Here it is."),
+        (Service::WhatsApp, 2, "Here it is."),
+        (Service::Discord, 1, &long),
+        (Service::Telegram, 1, &long),
+        (Service::WhatsApp, 2, &long),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let mut calls = Vec::new();
+        let server = async {
+            let mut held = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (path, _, body) = read_http_request_parts(&mut stream).await.unwrap();
+                calls.push(body);
+                if calls.len() == stall {
+                    held.push(stream);
+                    step_clock(Duration::from_secs(120)).await;
+                } else {
+                    stream
+                        .write_all(&Reply::Takes.bytes(service, &path))
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        let answer = OutboundReply::with_images(text, generated_images(1));
+        let delivery = tokio::select! {
+            result = final_answer(service, &endpoint, answer, crate::session::SessionCancellation::new()) => result,
+            () = server => unreachable!(),
+        };
+        assert_eq!(
+            calls[..stall]
+                .iter()
+                .filter(|body| body.contains("filename="))
+                .count(),
+            1
+        );
+        let sent: String = calls[stall..]
+            .iter()
+            .map(|body| service.posted("", body))
+            .collect();
+        if text == long {
+            assert!(delivery.accepted());
+            assert_eq!(delivery.files, [Attempt::Unconfirmed]);
+            assert!(!calls[..stall].concat().contains("abcdefghij"));
+            assert_eq!(sent, format!("{long}I may not have attached: asset-1.png."));
+            continue;
+        }
+        assert_eq!(calls.len(), stall + 1, "{service:?}");
+        assert_eq!(calls.concat().matches(text).count(), 1);
+        if matches!(service, Service::WhatsApp) && stall == 1 {
+            assert_eq!(delivery.files, [Attempt::Refused]);
+            assert_eq!(sent, "Here it is.\n\nNot attached: asset-1.png");
+        } else {
+            assert_eq!(delivery.files, [Attempt::Unconfirmed]);
+            assert_eq!(sent, "I may not have delivered my answer.");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stop_while_the_service_has_the_words_keeps_delivery_uncertain() {
+    use crate::progress::Words;
+    use dekopon_agent::attachment::{Attempt, PostFate};
+
+    for service in SERVICES {
+        for first in [Reply::Takes, Reply::Refuses] {
+            let cancellation = crate::session::SessionCancellation::new();
+            let stop = cancellation.clone();
+            let posts = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&posts);
+            let endpoint = serve_http(move |path, _, body| {
+                if !path.ends_with("/media") {
+                    let mut posts = recorded.lock();
+                    if posts.is_empty() && matches!(first, Reply::Refuses) {
+                        posts.push(body.to_owned());
+                        return first.bytes(service, path);
+                    }
+                    if body.contains("Here it is.") {
+                        assert!(stop.cancel_for_owner(CancelVia::StopReply));
+                    }
+                    posts.push(body.to_owned());
+                }
+                Reply::Takes.bytes(service, path)
+            });
+            let reply = OutboundReply::with_images("Here it is.", generated_images(1));
+            let delivery = final_answer(service, &endpoint, reply, cancellation).await;
+            let Words::Lost {
+                confirmed, answer, ..
+            } = delivery.words
+            else {
+                panic!("{service:?} {first:?}: {delivery:?}");
+            };
+            assert_eq!(confirmed, 0);
+            assert_eq!(answer.fate, PostFate::Unconfirmed);
+            let posts = posts.lock();
+            let fallback = matches!(first, Reply::Refuses);
+            assert_eq!(
+                delivery.files,
+                [if fallback {
+                    Attempt::Refused
+                } else {
+                    Attempt::Unconfirmed
+                }]
+            );
+            assert_eq!(posts.len(), 2 + usize::from(fallback));
+            assert!(posts[usize::from(fallback)].contains("Here it is."));
+            assert_eq!(
+                service.posted("", posts.last().unwrap()),
+                "I may not have delivered my answer."
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_a_definitely_refused_notice_is_still_owed_after_a_caption() {
+    for service in SERVICES {
+        for (notice, expected) in [(Reply::Refuses, 2), (Reply::Silence, 1), (Reply::Takes, 1)] {
+            let posts = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&posts);
+            let endpoint = serve_http(move |path, _, body| {
+                if path.ends_with("/media") {
+                    return Reply::Takes.bytes(service, path);
+                }
+                let mut posts = recorded.lock();
+                posts.push(body.to_owned());
+                match posts.len() {
+                    2 => Reply::Refuses,
+                    3 => notice,
+                    _ => Reply::Takes,
+                }
+                .bytes(service, path)
+            });
+            let reply = OutboundReply::with_images("Here it is.", generated_images(2));
+            let delivery = final_answer(
+                service,
+                &endpoint,
+                reply,
+                crate::session::SessionCancellation::new(),
+            )
+            .await;
+            assert!(delivery.accepted());
+            let posts = posts.lock();
+            assert_eq!(posts.len(), 2 + expected, "{service:?} {notice:?}");
+            assert!(posts[0].contains("Here it is."));
+            for body in &posts[2..] {
+                assert_eq!(service.posted("", body), "Not attached: asset-2.png");
+            }
+        }
     }
 }

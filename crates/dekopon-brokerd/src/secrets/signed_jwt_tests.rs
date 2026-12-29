@@ -315,7 +315,14 @@ async fn issuer(directory: &Path, jwks_uri: &str) -> SelfSignedIssuer {
 
 async fn sign(issuer: &SelfSignedIssuer) -> Result<dekopon_broker::IssuedToken, IssueError> {
     let site = issuer.site(&PERSONA.parse().unwrap(), None).unwrap();
-    issuer.issue(site).await
+    issuer
+        .issue(
+            site,
+            &"caller".parse().unwrap(),
+            &"agent".parse().unwrap(),
+            None,
+        )
+        .await
 }
 
 #[test]
@@ -553,6 +560,19 @@ async fn a_rotation_signs_only_after_the_new_kid_is_published() {
 }
 
 fn assert_jwt(token: &str, aud: &str, iss: &str, kid: &str) -> Value {
+    let claims = verified_claims(token, kid);
+    assert_eq!(
+        claims,
+        json!({
+            "iss": iss,
+            "iat": claims["iat"], "exp": claims["exp"], "aud": aud, "jti": claims["jti"],
+            "sub": "user-fixture", "org": "org-fixture", "role": "reviewer-fixture", "email": "email-fixture@example.test"
+        })
+    );
+    claims
+}
+
+fn verified_claims(token: &str, kid: &str) -> Value {
     let (input, signature) = token.rsplit_once('.').expect("JWT signature");
     let key = GithubAppKey::from_pem(KEY).expect("fixture key");
     UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, key.public_key())
@@ -571,14 +591,6 @@ fn assert_jwt(token: &str, aud: &str, iss: &str, kid: &str) -> Value {
     let jti = claims["jti"].as_str().unwrap();
     assert!(!jti.is_empty());
     assert!((1..=300).contains(&(exp - iat)));
-    assert_eq!(
-        claims,
-        json!({
-            "iss": iss,
-            "iat": iat, "exp": exp, "aud": aud, "jti": jti,
-            "sub": "user-fixture", "org": "org-fixture", "role": "reviewer-fixture", "email": "email-fixture@example.test"
-        })
-    );
     claims
 }
 
@@ -653,12 +665,13 @@ async fn vm_broker_with(
             &format!(r#"
             @id("allow-agent")
             permit(principal, action == Dekopon::Action::"agent.prompt",
-                   resource == Dekopon::Agent::"agent");
+                   resource);
             @id("allow-exec")
             permit(principal, action == Dekopon::Action::"vm.exec",
                    resource == Dekopon::Provider::"vm");
             @id("allow-login")
-            permit(principal, action == Dekopon::Action::"secret.use", resource)
+            permit(principal, action == Dekopon::Action::"secret.use",
+                   resource in Dekopon::Secret::"drn:secret:login")
             when {{ context.sink == "vmPrecondition" }};
             @id("caller-runner")
             permit(principal == Dekopon::Principal::"caller", action == Dekopon::Action::"secret.use",
@@ -671,34 +684,36 @@ async fn vm_broker_with(
             &world,
         )
         .unwrap();
+    let credentials = json!({"vm": {"default": [RUNNER_DRN], "pick": [
+        document["secrets"][1]["drn"], document["secrets"][2]["drn"], SECOND_RUNNER
+    ]}});
     let constraints = ConstraintCatalog::new([(
-            "vm.exec".parse().unwrap(),
-            ConstraintSet {
-                egress_profile: None,
-                provider: "vm".parse().unwrap(),
-                effect: EffectKind::ExternalWrite,
-                risk: RiskLevel::High,
-                constraints: ExecutionConstraints {
-                    http: Some(HttpConstraints {
-                        allowed_hosts: vec![RUNNER.to_owned(), "other.example.test".into()],
-                        allowed_methods: vec!["POST".to_owned()],
-                        max_requests: 2,
-                        max_request_bytes: 64 * 1024,
-                        max_response_bytes: 4096,
-                        propagate_trace: false,
-                        allow_plaintext_loopback: false,
-                        request_templates: Vec::new(),
-                        signed_download: None,
-                    }),
-                    ..ExecutionConstraints::default()
-                },
+        "vm.exec".parse().unwrap(),
+        ConstraintSet {
+            egress_profile: None,
+            provider: "vm".parse().unwrap(),
+            effect: EffectKind::ExternalWrite,
+            risk: RiskLevel::High,
+            constraints: ExecutionConstraints {
+                http: Some(HttpConstraints {
+                    allowed_hosts: vec![RUNNER.to_owned(), "other.example.test".into()],
+                    allowed_methods: vec!["POST".to_owned()],
+                    max_requests: 2,
+                    max_request_bytes: 64 * 1024,
+                    max_response_bytes: 4096,
+                    propagate_trace: false,
+                    allow_plaintext_loopback: false,
+                    request_templates: Vec::new(),
+                    signed_download: None,
+                }),
+                ..ExecutionConstraints::default()
             },
-        )])
-        .unwrap()
-        .with_agent_credentials(
-            serde_json::from_value(json!({"agent": {"vm": {"default": [RUNNER_DRN], "pick": [PERSONA, SECOND_PERSONA, SECOND_RUNNER]}}}))
-                .unwrap(),
-        );
+        },
+    )])
+    .unwrap()
+    .with_agent_credentials(
+        serde_json::from_value(json!({"agent": credentials, "builder": credentials})).unwrap(),
+    );
     let broker = Broker::new(
         registry,
         "broker-test".parse().unwrap(),
@@ -721,7 +736,7 @@ async fn boot(
     runner: &str,
     change: impl FnOnce(&mut Vec<dekopon_core::VmPrecondition>),
 ) -> (dekopon_capability::InvocationResult, Vec<u8>) {
-    boot_proposing(broker, user, |secret_use| {
+    boot_proposing(broker, user, "agent", |secret_use| {
         let dekopon_core::SecretUseProposal::VmPreconditions {
             secret,
             preconditions,
@@ -739,6 +754,7 @@ async fn boot(
 async fn boot_proposing(
     broker: &Broker,
     user: &str,
+    agent: &str,
     change: impl FnOnce(&mut dekopon_core::SecretUseProposal),
 ) -> (dekopon_capability::InvocationResult, Vec<u8>) {
     let actor = AuthenticatedContext::new(
@@ -751,7 +767,7 @@ async fn boot_proposing(
     let attestor = AttestorGrant { namespaces: None };
     let attestation = Attestation::for_subject(
         AttestedSubject::one(subject(user)).unwrap(),
-        "agent".parse().unwrap(),
+        agent.parse().unwrap(),
     );
     let CommandRunOutcome::Proposed {
         capability,
@@ -814,6 +830,9 @@ async fn boot_proposing(
 fn vm_proposals_accept_only_login_references_and_reject_the_removed_sink() {
     for proposal in [
         json!({"kind":"vmExecStdin","secret":PERSONA}),
+        json!({"kind":"vmPreconditions","secret":RUNNER_DRN,"preconditions":[
+            {"name":"site","secret":ROLES}
+        ]}),
         json!({"kind":"vmPreconditions","secret":RUNNER_DRN,"preconditions":[
             {"name":"site","secret":PERSONA,"value":"inline"}
         ]}),
@@ -943,9 +962,9 @@ fn vm_component() -> Vec<u8> {
     )).unwrap()
 }
 
-async fn typed_help(broker: &Broker) -> String {
+async fn typed_help(broker: &Broker, user: &str) -> String {
     let attestation = Attestation::for_subject(
-        AttestedSubject::one(subject("u123")).unwrap(),
+        AttestedSubject::one(subject(user)).unwrap(),
         "agent".parse().unwrap(),
     );
     let gateway = AuthenticatedContext::new(
@@ -999,7 +1018,7 @@ async fn help_says_which_sites_a_vm_login_is_for_and_shows_no_other_persons_runn
         row(RUNNER_DRN, &runner)
     );
     assert_eq!(
-        typed_help(&exact).await,
+        typed_help(&exact, "u123").await,
         format!(
             "{mine}{}",
             row(
@@ -1008,7 +1027,7 @@ async fn help_says_which_sites_a_vm_login_is_for_and_shows_no_other_persons_runn
             )
         )
     );
-    let page = typed_help(&family).await;
+    let page = typed_help(&family, "u123").await;
     assert!(page.starts_with(&mine), "{page}");
     assert!(
         page.contains(&row(
@@ -1137,7 +1156,7 @@ async fn a_left_out_runner_sends_what_naming_the_default_runner_sends() {
         json!({ "kind": "vmPreconditions", "secret": RUNNER_DRN, "preconditions": site }),
     ] {
         let captured = CaptureLayer::workspace();
-        let (result, _) = boot_proposing(&broker, "u123", |secret_use| {
+        let (result, _) = boot_proposing(&broker, "u123", "agent", |secret_use| {
             *secret_use = serde_json::from_value(proposal).unwrap();
         })
         .with_subscriber(tracing_subscriber::registry().with(captured.clone()))
@@ -1613,7 +1632,7 @@ async fn a_site_is_recorded_when_the_runner_is_left_out() {
         )
         .await;
         let decisions = Decisions::default();
-        let (result, _) = boot_proposing(&broker, "u123", |secret_use| {
+        let (result, _) = boot_proposing(&broker, "u123", "agent", |secret_use| {
             *secret_use = serde_json::from_value(json!({
                 "kind": "vmPreconditions",
                 "preconditions": [{ "name": "site", "secret": PERSONA, "site": site }],
@@ -1834,4 +1853,400 @@ async fn load_and_check_take_a_family_and_refuse_every_other_wildcard() {
             );
         }
     }
+}
+
+const ROLES: &str = "drn:secret:shop/login/*";
+const SHOP: &str = r#"
+    @id("shop")
+    permit(principal, action == Dekopon::Action::"secret.use",
+           resource in Dekopon::Secret::"drn:secret:shop/login");
+    @id("staff")
+    forbid(principal, action == Dekopon::Action::"secret.use",
+           resource in Dekopon::Secret::"drn:secret:shop/login/staff");"#;
+
+fn role_entries(entries: &mut Value) {
+    entries[1]["drn"] = json!(ROLES);
+    let source = &mut entries[1]["source"];
+    source.as_object_mut().unwrap().remove("claims");
+    source["aud"] = json!(FAMILY);
+    source["menu"] = json!("/.well-known/logins");
+    entries[2]["drn"] = json!("drn:secret:shop/login/fixed");
+}
+
+#[test]
+fn a_tool_set_can_grant_one_concrete_role_without_granting_its_descendants() {
+    use crate::tools::{Check, ToolProblem, check};
+    use dekopon_core::{SecretDrn, SecretSinkKind};
+    use dekopon_policy::{Handling, PolicyContext, PolicyRequest, PolicyTarget, SecretSelection};
+
+    let world = PolicyWorld::new(
+        ["caller".parse().unwrap()],
+        [("vm.exec".parse().unwrap(), "vm".parse().unwrap())],
+    )
+    .unwrap()
+    .with_secrets([SecretDrn::parse_entry(ROLES.into()).unwrap()]);
+    let principals = serde_json::from_value(json!({"caller":{"use":["buy"]}})).unwrap();
+    let permits = |world: &PolicyWorld, login: &str, mode| {
+        let sets = serde_json::from_value(json!({
+            "buy":{"agents":["agent"],"actions":["vm.exec"],"login":login}
+        }))
+        .unwrap();
+        check(&principals, &sets, &Default::default(), world, mode)
+    };
+    for login in ["drn:secret:shop/login", "drn:secret:shop/loginx/buyer"] {
+        let bound = world.clone().with_secrets([login.parse().unwrap()]);
+        for mode in [Check::Local, Check::GeneratePermits] {
+            assert!(matches!(permits(&world, login, mode),
+                Err(crate::ConfigError::Tools { problems })
+                if matches!(problems.as_slice(), [ToolProblem::UnknownLogin { login: bad, .. }] if bad.as_str() == login)
+            ));
+        }
+        permits(&bound, login, Check::GeneratePermits).unwrap();
+    }
+    let buyer = "drn:secret:shop/login/buyer";
+    permits(&world, buyer, Check::Local).unwrap();
+    let generated = permits(&world, buyer, Check::GeneratePermits).unwrap();
+    let (policy, _) = PolicyEngine::build("", &generated, &world, Handling::Refuse).unwrap();
+    for role in ["buyer", "buyer/admin", "supplier"] {
+        let decision = policy.authorize(PolicyRequest {
+            principal: "caller".parse().unwrap(),
+            target: PolicyTarget::SecretUse {
+                secret: format!("drn:secret:shop/login/{role}").parse().unwrap(),
+                capability: "vm.exec".parse().unwrap(),
+                provider: "vm".parse().unwrap(),
+                sink: SecretSinkKind::VmPrecondition,
+                selection: SecretSelection::Proposed,
+            },
+            context: PolicyContext {
+                via: Some("dekopon-gatewayd".into()),
+                agent: Some("agent".into()),
+                ..PolicyContext::default()
+            },
+        });
+        assert!(!decision.errors_present, "{decision:?}");
+        assert_eq!(decision.allowed, role == "buyer", "{role}");
+    }
+}
+
+#[test]
+fn role_families_can_only_be_listed_as_picks() {
+    for credentials in [
+        json!([ROLES]),
+        json!({"default":[ROLES]}),
+        json!({"egress":[ROLES]}),
+    ] {
+        assert!(
+            serde_json::from_value::<dekopon_broker::ProviderCredentials>(credentials).is_err()
+        );
+    }
+    let short: dekopon_broker::ProviderCredentials =
+        serde_json::from_value(json!([RUNNER_DRN, ROLES])).unwrap();
+    assert_eq!(short.pick.first().unwrap().as_str(), ROLES);
+}
+
+#[tokio::test]
+async fn a_pending_pick_does_not_hide_a_family_role_or_its_permit() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = secret_map(directory.path(), 300, FAMILY, 0o600).await;
+    let mut doc: Value = serde_yaml::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    role_entries(&mut doc["secrets"]);
+    write(&path, &serde_json::to_vec(&doc).unwrap()).await;
+    let catalog = load(&path, crate::current_uid()).await.unwrap();
+    let buyer = "drn:secret:shop/login/buyer";
+    let agents = serde_json::from_value(json!({
+        "agent":{"credentials":{"vm":{"pick":[ROLES]}}},
+        "builder":{"credentials":{"vm":{"pick":[buyer]}}}
+    }))
+    .unwrap();
+    let world = crate::policy_world(
+        &[],
+        &Default::default(),
+        &agents,
+        &crate::Secrets::Shapes(catalog),
+        None,
+    )
+    .unwrap();
+    let policy = PolicyEngine::new(
+        r#"@id("buy") permit(principal, action == Dekopon::Action::"secret.use",
+            resource == Dekopon::Secret::"drn:secret:shop/login/buyer");"#,
+        &world,
+    )
+    .unwrap();
+    let family = dekopon_core::SecretDrn::parse_entry(ROLES.into()).unwrap();
+    assert!(
+        policy
+            .secret_resources(&family)
+            .contains(&buyer.parse().unwrap())
+    );
+    assert!(
+        policy
+            .secret_use_policies(&family)
+            .iter()
+            .any(|p| p.id == "buy")
+    );
+}
+
+async fn check_and_load(path: &Path, document: &Value) -> [Result<(), SecretMapError>; 2] {
+    write(path, &serde_json::to_vec(document).unwrap()).await;
+    let uid = rustix::process::geteuid().as_raw();
+    [
+        super::load_shapes(path, uid, None, &mut Vec::new())
+            .await
+            .map(drop),
+        load(path, uid).await.map(drop),
+    ]
+}
+
+#[tokio::test]
+async fn check_and_load_require_whole_final_stars_and_optional_local_menu_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = secret_map(directory.path(), 300, FAMILY, 0o600).await;
+    let mut doc: Value = serde_yaml::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    role_entries(&mut doc["secrets"]);
+    doc["secrets"][1]["source"]
+        .as_object_mut()
+        .unwrap()
+        .remove("menu");
+    for result in check_and_load(&path, &doc).await {
+        result.unwrap();
+    }
+    for name in [
+        "*",
+        "shop/*/login",
+        "shop/login*",
+        "shop/*/*",
+        "shop/%2A",
+        "shop//login/*",
+    ] {
+        doc["secrets"][1]["drn"] = json!(format!("drn:secret:{name}"));
+        for result in check_and_load(&path, &doc).await {
+            assert!(
+                matches!(result, Err(SecretMapError::Decode { .. })),
+                "{name}: {result:?}"
+            );
+        }
+    }
+    doc["secrets"][1]["drn"] = json!(ROLES);
+    for value in [
+        Value::Null,
+        json!([]),
+        json!(""),
+        json!("//elsewhere"),
+        json!("https://site.example"),
+        json!("/a/%2f"),
+    ] {
+        doc["secrets"][1]["source"]["menu"] = value.clone();
+        for result in check_and_load(&path, &doc).await {
+            if value.is_string() {
+                assert!(
+                    matches!(result, Err(SecretMapError::SignedJwtValidation {ref jwt_problems,..})
+                    if matches!(jwt_problems.as_slice(), [super::SignedJwtProblem { source: SignedJwtConfigError::Menu, .. }])),
+                    "{value}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(SecretMapError::Decode { .. })),
+                    "{value}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn check_and_load_report_wrong_sources_overlaps_and_claim_conflicts_together() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = secret_map(directory.path(), 300, FAMILY, 0o600).await;
+    let mut doc: Value = serde_yaml::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    role_entries(&mut doc["secrets"]);
+    let mut invalid = doc.clone();
+    invalid["secrets"][0]["drn"] = json!("drn:secret:runner/*");
+    invalid["secrets"][2]["drn"] = json!("drn:secret:shop/login/staff/*");
+    for result in check_and_load(&path, &invalid).await {
+        let Err(SecretMapError::SignedJwtValidation { jwt_problems, .. }) = result else {
+            panic!("{result:?}");
+        };
+        assert!(
+            jwt_problems
+                .iter()
+                .any(|p| matches!(p.source, SignedJwtConfigError::RoleSource))
+        );
+        assert!(jwt_problems.iter().any(|p| matches!(&p.source, SignedJwtConfigError::Overlap(parent) if parent.as_str() == ROLES)));
+        assert!(
+            jwt_problems
+                .iter()
+                .any(|p| matches!(p.source, SignedJwtConfigError::RoleClaims))
+        );
+    }
+    let claims = doc["secrets"][2]["source"]
+        .as_object_mut()
+        .unwrap()
+        .remove("claims")
+        .unwrap();
+    for result in check_and_load(&path, &doc).await {
+        assert!(
+            matches!(result, Err(SecretMapError::SignedJwtValidation {ref jwt_problems,..})
+            if jwt_problems.iter().any(|p| matches!(p.source, SignedJwtConfigError::RoleClaims)))
+        );
+    }
+    doc["secrets"][2]["source"]["claims"] = claims;
+    doc["secrets"][1]["source"]["ttl"] = json!("{{ .ttl }}");
+    let [check, _] = check_and_load(&path, &doc).await;
+    check.unwrap();
+    doc["secrets"][1]["source"]["claims"] = doc["secrets"][2]["source"]["claims"].clone();
+    let [check, _] = check_and_load(&path, &doc).await;
+    assert!(matches!(
+        check,
+        Err(SecretMapError::SignedJwtValidation { .. })
+    ));
+}
+
+#[tokio::test]
+async fn role_tokens_bind_the_caller_agent_site_and_full_suffix_and_exact_entries_win() {
+    let (kid, jwks) = published();
+    let server = LoopbackServer::serving(&http_json(&jwks), 6);
+    let directory = tempfile::tempdir().unwrap();
+    let (broker, transport) = vm_broker_with(
+        directory.path(),
+        &format!("{}/jwks", server.url()),
+        SHOP,
+        role_entries,
+    )
+    .await;
+    let mut ids = std::collections::BTreeSet::new();
+    for (user, principal, agent, runner, site) in [
+        ("u123", "caller", "agent", None, "https://a.site.example"),
+        (
+            "u456",
+            "other",
+            "builder",
+            Some(SECOND_RUNNER),
+            "https://b.site.example",
+        ),
+    ] {
+        let (result, stdout) = boot_proposing(&broker, user, agent, |proposal| {
+            *proposal = serde_json::from_value(json!({
+                "kind":"vmPreconditions", "secret":runner, "preconditions":[
+                    {"name":"one","secret":"drn:secret:shop/login/buyer","site":site},
+                    {"name":"two","secret":"drn:secret:shop/login/vendor/admin","site":site},
+                    {"name":"three","secret":"drn:secret:shop/login/fixed"}
+                ]
+            }))
+            .unwrap();
+        })
+        .await;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        assert_eq!(stdout, OK.as_bytes());
+        let entries = sent_logins(&transport);
+        assert_eq!(entries.len(), 3);
+        for (entry, role) in entries.iter().zip(["buyer", "vendor/admin"]) {
+            let claims = verified_claims(entry["value"].as_str().unwrap(), &kid);
+            let iat = claims["iat"].as_u64().unwrap();
+            assert_eq!(
+                claims,
+                json!({
+                    "iss":ISSUER, "iat":iat, "exp":iat+300, "jti":entry["id"], "aud":site,
+                    "sub":format!("drn:principal:{principal}"),
+                    "act":{"sub":format!("drn:agent:{agent}")}, "role":role
+                })
+            );
+            assert!(ids.insert(entry["id"].as_str().unwrap().to_owned()));
+        }
+        assert_jwt(
+            entries[2]["value"].as_str().unwrap(),
+            "https://beta.example.test",
+            SECOND_ISSUER,
+            &kid,
+        );
+    }
+    assert_eq!(transport.requests().len(), 4);
+    server.join();
+}
+
+#[tokio::test]
+async fn a_denied_role_stops_all_signing_and_the_report_keeps_the_narrower_forbid() {
+    let (_, jwks) = published();
+    let server = LoopbackServer::once(&http_json(&jwks));
+    let directory = tempfile::tempdir().unwrap();
+    let (broker, transport) = vm_broker_with(
+        directory.path(),
+        &format!("{}/jwks", server.url()),
+        SHOP,
+        role_entries,
+    )
+    .await;
+    let access = broker.credential_access();
+    let row = access
+        .credentials
+        .iter()
+        .find(|row| row.secret.as_str() == ROLES)
+        .unwrap();
+    assert_eq!(
+        row.policies
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["shop", "staff"]
+    );
+    assert!(row.policies.iter().all(|p| p.flags.is_empty()));
+    for path in [
+        "login/staff/admin",
+        "login/staff/x/y",
+        "login",
+        "loginx/buyer",
+    ] {
+        let drn = format!("drn:secret:shop/{path}");
+        let (result, _) = boot(&broker, "u123", RUNNER_DRN, |slots| {
+            slots[0].secret = "drn:secret:shop/login/buyer".parse().unwrap();
+            slots[1].secret = drn.parse().unwrap();
+            for slot in slots {
+                slot.site = Some("https://a.site.example".into());
+            }
+        })
+        .await;
+        assert_eq!(result.outcome, InvocationOutcome::Denied, "{path}");
+        if path.starts_with("login/staff/") {
+            assert_eq!(
+                result.detail.unwrap().message,
+                format!(
+                    "{drn}: this role can't be used here. Try another role or see --help (retryable=false)"
+                )
+            );
+        }
+    }
+    assert!(server.recorded().is_empty());
+    assert!(transport.requests().is_empty());
+}
+
+#[tokio::test]
+async fn only_a_caller_with_an_open_role_sees_the_menu() {
+    let directory = tempfile::tempdir().unwrap();
+    let (broker, _) = vm_broker_with(
+        directory.path(),
+        UNREACHABLE_JWKS,
+        r#"
+        @id("branch")
+        permit(principal == Dekopon::Principal::"caller", action == Dekopon::Action::"secret.use",
+               resource in Dekopon::Secret::"drn:secret:shop/login/staff");
+        @id("children-only")
+        forbid(principal, action == Dekopon::Action::"secret.use",
+               resource == Dekopon::Secret::"drn:secret:shop/login/staff");
+        @id("only-fixed")
+        permit(principal == Dekopon::Principal::"other", action == Dekopon::Action::"secret.use",
+               resource == Dekopon::Secret::"drn:secret:shop/login/fixed");"#,
+        role_entries,
+    )
+    .await;
+    let help = typed_help(&broker, "u123").await;
+    assert_eq!(
+        help.lines()
+            .filter(|line| line.contains("shop/login"))
+            .collect::<Vec<_>>(),
+        [
+            "  drn:secret:shop/login/ROLE  for one site of https://*.site.example  roles: https://SITE/.well-known/logins"
+        ]
+    );
+    let other = typed_help(&broker, "u456").await;
+    assert!(other.contains("drn:secret:shop/login/fixed"));
+    assert!(!other.contains("ROLE") && !other.contains("roles:"));
 }

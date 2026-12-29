@@ -1273,6 +1273,166 @@ async fn a_branch_override_only_changes_workflow_links() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn listed_pull_requests_distinguish_the_chosen_conclusions_from_the_defaults() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let other = "https://github.com/acme/widget/pull/782";
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "success",
+                &format!("wake on {PR} --where conclusion=success check --asked"),
+            ),
+            bash_tool_call("defaults", &format!("wake on {other} check --asked")),
+            bash_tool_call("list", "wake subscriptions"),
+            final_answer("Listed."),
+        ],
+        Settings::new(vec![]),
+        Timing::default(),
+    )
+    .await;
+    ask_watch(&chat, "Listed.").await;
+    let listed = fixture.tool_result("list");
+    let (success, defaults) = listed.split_once("\n\n").unwrap();
+    assert!(
+        success.contains(PR) && success.contains("ending in success."),
+        "{listed}"
+    );
+    assert!(
+        defaults.contains(other)
+            && defaults.contains("ending in failure, timed_out, startup_failure."),
+        "{listed}"
+    );
+    assert_eq!(listed.matches("Script for matching runs: none.").count(), 2);
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renewing_a_workflow_after_restart_shows_the_branch_and_script_reset() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call("watch", &format!("wake on {WORKFLOW} --where branch=release/1.2 --script 'echo marigold; exit 1' check --asked")),
+            final_answer("Watching."),
+        ],
+        Settings::new(vec![]),
+        Timing::default(),
+    )
+    .await;
+    let root = ask_watch(&chat, "Watching.").await;
+    let reply = fixture.tool_result("watch");
+    assert!(
+        reply.contains("Subscription 1 ends in")
+            && reply.contains("Script for matching runs: enabled.")
+            && !reply.contains("marigold"),
+        "{reply}"
+    );
+    let directory = fixture.shutdown().await;
+    let fixture = boot_subscriptions(
+        &chat,
+        directory,
+        vec![
+            bash_tool_call("before", "wake subscriptions"),
+            bash_tool_call("renew", &format!("wake on {WORKFLOW} report --asked")),
+            bash_tool_call("after", "wake subscriptions"),
+            final_answer("Renewed."),
+        ],
+        Settings::resumed(),
+        Timing::default(),
+    )
+    .await;
+    chat.server("acme")
+        .user("ualice")
+        .reply(&root, "<@udekopon> change the note")
+        .await
+        .unwrap();
+    assert_eq!(
+        root.thread().next_from("udekopon", WAIT).await.text,
+        "Renewed."
+    );
+    let before = fixture.tool_result("before");
+    assert!(
+        before.starts_with(&format!("subscription 1: {WORKFLOW},"))
+            && before.contains("Branches for workflow links: release/1.2")
+            && before.contains("any conclusion, including passes")
+            && before.contains("Script for matching runs: enabled.")
+            && !before.contains("marigold"),
+        "{before}"
+    );
+    let renewal = fixture.tool_result("renew");
+    assert!(
+        renewal.contains("Subscription 1 ends in")
+            && renewal.contains("Renewed. Previous note: check"),
+        "{renewal}"
+    );
+    let after = fixture.tool_result("after");
+    assert!(
+        after.starts_with(&format!("subscription 1: {WORKFLOW},"))
+            && after.contains("note: report"),
+        "{after}"
+    );
+    for text in [renewal, after] {
+        assert!(
+            text.contains("the default branch")
+                && text.contains("ending in failure, timed_out, startup_failure")
+                && text.contains("Script for matching runs: none.")
+                && !text.contains("release/1.2")
+                && !text.contains("marigold"),
+            "{text}"
+        );
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_watches_scope_the_branch_and_conclusion_filters_to_their_links() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.receives = Some(sent_events());
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call("watch", &format!("wake on {WORKFLOW} {MAIN} {PR} {ISSUE} {RUN} --where branch=next,staging --where conclusion=success --script 'echo marigold; exit 1' report --asked")),
+            bash_tool_call("list", "wake subscriptions"),
+            final_answer("Listed."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    ask_watch(&chat, "Listed.").await;
+    let reply = fixture.tool_result("watch");
+    assert!(
+        reply.contains(&format!(
+            "{RUN}: completion, even on success, runs the script"
+        )) && reply.contains(&format!("{ISSUE}: closing wakes"))
+            && !reply.contains("marigold"),
+        "{reply}"
+    );
+    let listed = fixture.tool_result("list");
+    assert!(
+        listed.starts_with(&format!(
+            "subscription 1: {WORKFLOW}, {MAIN}, {PR}, {ISSUE}, {RUN},"
+        )) && listed
+            .contains("Pull requests, workflows and branches follow runs ending in success.")
+            && listed.contains("Branches for workflow links: next, staging")
+            && listed.contains("Specific run links accept any conclusion.")
+            && listed
+                .contains("Script for matching runs: enabled. Closing and expiry wake directly.")
+            && !listed.contains("marigold"),
+        "{listed}"
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_renewed_workflow_uses_its_branch_after_restart() {
     let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
@@ -1484,6 +1644,44 @@ async fn sixteen_links_can_share_one_watch_and_one_delivery() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_two_link_help_example_sets_one_watch_without_a_question() {
+    let _audit = Audit::unread().await;
+    let help = dekopon_shell::builtin_pages()
+        .find(|page| page.name == "wake")
+        .unwrap();
+    let example = help
+        .text
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            line.starts_with("wake on ") && line.matches("https://github.com/").count() == 2
+        })
+        .expect("two-link wake on example");
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.receives = Some(sent_events());
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![bash_tool_call("watch", example), final_answer("Watching.")],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    ask_watch(&chat, "Watching.").await;
+    let watches = stored(fixture.shutdown().await.path());
+    assert_eq!(watches.len(), 1);
+    assert_eq!(watches[0]["note"], "Report which issue closed.");
+    assert_eq!(
+        watches[0]["kind"]["target"],
+        json!([
+            "https://github.com/acme/widget/issues/42",
+            "https://github.com/acme/widget/issues/43"
+        ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn three_links_share_one_waiting_turn_and_end_individually() {
     let _audit = Audit::unread().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
@@ -1528,7 +1726,7 @@ async fn three_links_share_one_waiting_turn_and_end_individually() {
     assert!(
         fixture
             .tool_result("renew")
-            .contains("Renewed with the new filter and note. Previous note: check")
+            .contains("Renewed. Previous note: check")
     );
     let directory = fixture.shutdown().await;
     assert_eq!(stored(directory.path()).len(), 1);
@@ -2029,7 +2227,10 @@ async fn event_scripts_recheck_both_permissions_before_each_look() {
     ask_watch(&chat, "Watching.").await;
     let reply = fixture.tool_result("watch");
     assert!(
-        reply.contains(script) && reply.contains("including passes"),
+        !reply.contains("waiting")
+            && !reply.contains("WAITING")
+            && reply.contains("Script for matching runs: enabled.")
+            && reply.contains("including passes"),
         "{reply}"
     );
     deliver(

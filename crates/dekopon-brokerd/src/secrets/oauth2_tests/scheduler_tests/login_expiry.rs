@@ -41,6 +41,25 @@ fn warnings(capture: &CaptureLayer) -> Vec<Record> {
 }
 
 #[tokio::test]
+async fn a_pasted_login_warns_on_day_340() {
+    let dir = tempfile::tempdir().unwrap();
+    for projection in plain_projections() {
+        let path = dir.path().join("one");
+        let (placed, _) = projection.save_key(&path, TOKEN.as_bytes()).unwrap();
+        assert!(matches!(placed, dekopon_core::private_file::Placed::Synced));
+        let catalog = logins(dir.path(), &["one"], &projection);
+        let day_340 = OffsetDateTime::now_utc() + time::Duration::days(340);
+        let ticks = std::iter::once(day_340.unix_timestamp().try_into().unwrap());
+        let capture = drive_ticks(ticks, |_| catalog.clone(), |_| {}).await;
+        let alerts = warnings(&capture);
+        assert_eq!(alerts.len(), 1);
+        assert!(matches!(alerts[0], Record::Event { level: "WARN", .. }));
+        assert_eq!(alerts[0].field("credential"), Some(drn("one").as_str()));
+        assert!(!capture.text().contains("private-login-sentinel"));
+    }
+}
+
+#[tokio::test]
 async fn the_first_hour_inside_thirty_days_warns_once_across_reload_without_oauth() {
     let dir = tempfile::tempdir().unwrap();
     mint(&dir.path().join("one"), "initial", EXPIRY);

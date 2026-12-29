@@ -3116,7 +3116,7 @@ pub(crate) mod retention_tests {
 
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use dekopon_agent::attachment::{
-        AttachmentLimit, ChatAssetInputs, GeneratedAssetStore, Holding, ReplyAttachments,
+        AssetHint, AttachmentLimit, ChatAssetInputs, GeneratedAssetStore, Holding, ReplyAttachments,
     };
     use serde_json::json;
 
@@ -6890,16 +6890,27 @@ pub(crate) mod retention_tests {
             );
             let expected = if index <= 10 {
                 format!(
-                    "[gateway: chat-asset:{id} queued ({index} of 10 for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]\n"
+                    "[gateway: chat-asset:{id} will be attached to your final answer ({index} of 10); not sent yet]\n"
                 )
             } else {
                 format!(
-                    "[gateway: chat-asset:{id} was not queued: this reply already carries its limit of 10 attachments]\n"
+                    "[gateway: chat-asset:{id} was not added to the reply: this reply already carries its limit of 10 attachments]\n"
                 )
             };
             assert_eq!(note, expected);
         }
         assert_eq!(slot.remaining(), 0);
+        let (fd, metadata) = received(b"abc", "text/plain", AssetEncoding::Identity);
+        assert_eq!(
+            slot.receive(
+                [(metadata, fd)],
+                vec![],
+                vec![],
+                ("asset.attach", "invocation"),
+                Some(AssetHint::Send),
+            ),
+            "[gateway: chat-asset:12 (text/plain, 3 stored bytes) is ready, not in your reply yet]\n"
+        );
         assert_eq!(slot.take().len(), 10);
         slot.finish(dekopon_agent::attachment::FilesOutcome::Tried(
             vec![dekopon_agent::attachment::Attempt::Confirmed; 10],

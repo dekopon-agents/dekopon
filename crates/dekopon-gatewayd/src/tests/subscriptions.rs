@@ -112,6 +112,7 @@ fn begun(
 }
 
 const HANDLED: crate::wake::DeliveryDisposition = crate::wake::DeliveryDisposition::Handled;
+const ENDED: &str = "[gateway: This watch has ended. Nothing more about it will wake you here.]";
 
 #[test]
 fn the_sixty_fifth_subscription_is_refused_per_agent_across_channels() {
@@ -225,6 +226,7 @@ fn a_closed_pull_request_gets_one_last_turn_with_the_runs_still_untold() {
     let (text, ticket) = begun(&store, only(store.take_due(now).unwrap()));
     assert!(text.contains("ci.yml #1 finished: failure"), "{text}");
     assert!(text.contains("It was merged"), "{text}");
+    assert!(text.ends_with(ENDED), "{text}");
     ticket.settle(HANDLED).unwrap();
     assert!(wakes::stored_wakes(&store).is_empty());
     assert_eq!(recorded(&capture, "closed"), 1);
@@ -247,6 +249,12 @@ fn runs_heard_during_a_turn_share_the_next_one() {
     let (second, ticket) = begun(&store, only(store.take_due(SystemTime::now()).unwrap()));
     assert!(
         first.contains("#1 finished") && !first.contains("#2"),
+        "{first}"
+    );
+    assert!(
+        first.ends_with(
+            "[gateway: The watch continues. Use wake subscriptions to see the remaining links.]"
+        ),
         "{first}"
     );
     assert!(
@@ -1409,6 +1417,13 @@ fn renewal_replaces_or_removes_the_script_and_cancel_discards_a_running_result()
     let Resolved::Fired(delivery) = run_check(one_check(&store, later), &store, later) else {
         panic!("error turn")
     };
+    let anchor = subscription_anchor();
+    let listed = store.list_subscriptions(&anchor, Some(&anchor), later);
+    let status = listed[0].to_string();
+    assert!(
+        status.contains("Script for matching runs: enabled.") && !status.contains("offline"),
+        "{status}"
+    );
     let (text, ticket) = begun(&store, *delivery);
     assert!(
         text.contains("exited 7")
@@ -1427,7 +1442,6 @@ fn renewal_replaces_or_removes_the_script_and_cancel_discards_a_running_result()
     script_watch(&store, later, Some("echo gone"));
     store.hear(&finished(4, 1), later).unwrap();
     let cancelled = one_check(&store, later);
-    let anchor = subscription_anchor();
     store
         .cancel_subscription(&anchor, Some(&anchor), id, None)
         .unwrap();
@@ -1490,25 +1504,103 @@ fn a_script_reports_only_the_last_32_events_and_counts_the_rest() {
     ticket.settle(HANDLED).unwrap();
 }
 
-#[test]
-fn removing_a_link_during_a_check_keeps_only_the_surviving_match() {
-    let directory = temporary();
-    let store = wakes::wake_store(directory.path());
-    let now = SystemTime::now();
-    let anchor = subscription_anchor();
+fn watch_pull_and_run(store: &WakeStore, now: SystemTime, script: &str) -> SubscriptionSummary {
     let mut watch = request(subscription_target("acme/widget", 17), "report".into());
-    watch.script = Some("echo ready".into());
+    watch.script = Some(script.into());
     watch.links.push(
         "https://github.com/acme/widget/actions/runs/1"
             .parse()
             .unwrap(),
     );
     let Subscribed::New(summary) = store
-        .subscribe(anchor.clone(), watch, now, FOLLOWED)
+        .subscribe(subscription_anchor(), watch, now, FOLLOWED)
         .unwrap()
     else {
         panic!("new watch")
     };
+    summary
+}
+
+fn close_with_pending_run(store: &WakeStore, now: SystemTime) {
+    store
+        .hear(&report(News::Closed { merged: true }), now)
+        .unwrap();
+    let due = store.take_due(now).unwrap();
+    assert!(due.ticks.is_empty());
+    let (text, ticket) = begun(store, only(due));
+    assert!(
+        text.contains("/pull/17: It was merged") && !text.contains("ci.yml"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("[gateway: This watch has stopped following links. A pending run check may still wake you here.]"),
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+}
+
+#[test]
+fn a_pending_second_look_can_wake_the_chat_after_the_last_pull_closes() {
+    use crate::wake::{Resolved, Verdict};
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    watch_pull_and_run(&store, now, "echo ready");
+    let mut run = finished(1, 1);
+    run.numbers.clear();
+    store.hear(&run, now).unwrap();
+    let wait = Verdict::Wait {
+        output: String::new(),
+    };
+    assert!(matches!(
+        one_check(&store, now).resolve(&store, wait, now).unwrap(),
+        Resolved::Rearmed
+    ));
+    close_with_pending_run(&store, now);
+    let later = now + Duration::from_secs(60);
+    let Resolved::Fired(delivery) = run_check(one_check(&store, later), &store, later) else {
+        panic!("run news")
+    };
+    let (text, ticket) = begun(&store, *delivery);
+    assert!(
+        text.contains("/actions/runs/1: ci.yml #1 finished") && text.contains("ready"),
+        "{text}"
+    );
+    assert!(text.ends_with(ENDED), "{text}");
+    ticket.settle(HANDLED).unwrap();
+    assert!(wakes::stored_wakes(&store).is_empty());
+}
+
+#[test]
+fn a_queued_run_can_finish_silently_after_the_last_pull_closes() {
+    use crate::wake::Resolved;
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    watch_pull_and_run(&store, now, "exit 1");
+    let mut run = finished(1, 1);
+    run.numbers.clear();
+    store.hear(&run, now).unwrap();
+    close_with_pending_run(&store, now);
+    assert!(matches!(
+        run_check(one_check(&store, now), &store, now),
+        Resolved::Rearmed
+    ));
+    let later = now + Duration::from_secs(60);
+    assert!(matches!(
+        run_check(one_check(&store, later), &store, later),
+        Resolved::Gone
+    ));
+    assert!(wakes::stored_wakes(&store).is_empty());
+}
+
+#[test]
+fn removing_a_link_during_a_check_keeps_only_the_surviving_match() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let anchor = subscription_anchor();
+    let summary = watch_pull_and_run(&store, now, "echo ready");
     store.hear(&finished(1, 1), now).unwrap();
     store.hear(&finished(2, 1), now).unwrap();
     let tick = one_check(&store, now);

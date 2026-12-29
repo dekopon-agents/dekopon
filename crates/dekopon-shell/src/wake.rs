@@ -38,7 +38,7 @@ fn checks_watch_for(pull_request: &PullRequestRef) -> String {
 
 pub(crate) const HELP: &str = concat!("wake COMMAND
   at WHEN NOTE                        Wake once, e.g. wake at 'in 2h' 'Check the import.'
-  on URL... [--where branch=NAME] [--where conclusion=VALUE[,VALUE]] [--script SCRIPT] NOTE [--asked]  Watch 1 to 16 GitHub links together.
+  on URL... [--where branch=NAME] [--where conclusion=VALUE[,VALUE]] [--script SCRIPT] NOTE [--asked]  Set one watch for 1 to 16 GitHub links.
   when SCRIPT --every T --for T [--post] NOTE  Watch until ready or time runs out.
   list                                Show this chat's pending wakes and their IDs. A direct message shows all of the person's.
   cancel ID                           Cancel a pending wake. A turn that has already started goes on.
@@ -48,6 +48,7 @@ pub(crate) const HELP: &str = concat!("wake COMMAND
   subscriptions cancel ID [URL]       Stop a watch or remove one link.
 
 Use --asked with wake every or wake on only when this person asked for it in this conversation, e.g. wake every 1d 'Review open pull requests.' --asked
+\"Tell me when this is done\" is a request. Use --asked.
 \"I keep forgetting to stretch\" is a hint. Leave --asked off so the gateway uses their choice or asks with buttons, ending this turn.
 After Never or Not for 30 days, even --asked needs a button press. Each reminder or batch of GitHub events can cost one turn.
 
@@ -57,16 +58,17 @@ The gateway's time is UTC. If you don't know the person's zone, ask once, and na
 
     wake on https://github.com/owner/repo/tree/main 'Tell me here when the build on main breaks.'
     wake on https://github.com/owner/repo/pull/42 'Fix what failed.'
+    wake on https://github.com/acme/widget/issues/42 https://github.com/acme/widget/issues/43 'Report which issue closed.' --asked
 
 /tree/main or /commits/main follows every workflow on exactly that branch, including any slashes in the name. /actions/workflows/ci.yml follows that file on the default branch. Use --where branch=release/1.2 to replace the workflow branch. Both links ignore forks and keep watching until cancellation or expiry.
 
-Pull requests follow the current commit and end on closing. Pull requests, workflows and branches wake on failure, timed_out or startup_failure. Use --where conclusion=success,failure to replace that set. Each filter takes comma-separated values. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Comments stay quiet. Give the same links to replace the note, filter and script. Omit --script to remove it.
+Pull requests follow the current commit and end on closing. Pull requests, workflows and branches wake on failure, timed_out or startup_failure. Use --where conclusion=success,failure to replace that set. Each filter takes comma-separated values. /issues/42 wakes and ends on closing. /actions/runs/981 (optionally /attempts/2) wakes and ends on completion, even on success. Discussions can't be followed yet. Comments stay quiet. To change only the note, give the same links and repeat any --where branch, --where conclusion and --script options you used. Omitted filters return to their defaults. Omit --script to remove it.
 
 With --script, each matching run (including passes unless --where conclusion narrows it) triggers a read-only check without a model. $PREV is empty. Exit 1 gets one more look a minute later, then the batch is forgotten. Runs arriving meanwhile share the next check. Each exit 0 costs a turn with the events and output, even for identical results from separate late runs. Closing and expiry wake you directly.
 
-To hear when all checks finish, wait for pending checks even if one has failed:
+Start watching as soon as the pull request opens. This waits for the first check and for all pending checks to finish, even if one has failed:
 
-    ", r#"wake on https://github.com/owner/repo/pull/42 --script 'checks=$(gh pr checks 42 -R owner/repo --json name,bucket); s=$?; case $s in 0|1|8) ;; *) exit $s;; esac; result=$(printf "%s\n" "$checks" | jq -r "if length == 0 or any(.[]; .bucket == \"pending\") then \"pending\" else map(select(.bucket == \"fail\" or .bucket == \"cancel\") | .name) | if length == 0 then \"all passed\" else \"failed: \" + join(\", \") end end") || exit 2; [ -n "$result" ] || exit 2; [ "$result" = pending ] && exit 1; echo "$result"' 'Report the final checks.'"#, "
+    ", r#"wake on https://github.com/owner/repo/pull/42 --script 'gh pr checks 42 -R owner/repo --json name,bucket >checks 2>err; s=$?; if [ "$s" = 1 ] && [ -z "$(cat checks)" ] && grep -qE "^no checks reported on the \x27.+\x27 branch$" err; then exit 1; fi; case "$s:$(cat err)" in 0:|1:|8:) ;; *) cat err >&2; exit 2;; esac; result=$(jq -sr "if length != 1 or (.[0]|type) != \"array\" or any(.[0][]; (.name|type) != \"string\" or (.bucket|test(\"^(pass|fail|cancel|skipping|pending)$\")|not)) then error(\"invalid checks\") else .[0] end | if length == 0 or any(.[]; .bucket == \"pending\") then \"pending\" else map(select(.bucket == \"fail\" or .bucket == \"cancel\") | .name) | if length == 0 then \"all passed\" else \"failed: \" + join(\", \") end end" checks) || exit 2; [ "$result" = pending ] && exit 1; echo "$result"' 'Report the final checks.'"#, "
 
 For forks and merge queues use a timer. This one reports the first failure:
 
@@ -188,9 +190,30 @@ pub struct SubscriptionSummary {
     pub id: WakeId,
     pub queued: Vec<GithubLink>,
     pub links: Vec<GithubLink>,
+    pub conclusions: Vec<GithubWord>,
+    pub branches: Vec<GitRefName>,
+    pub has_script: bool,
     pub last_heard: Option<SystemTime>,
     pub note: String,
     pub expires_in: Duration,
+}
+
+struct WatchDetails<'a> {
+    links: &'a [GithubLink],
+    conclusions: &'a [GithubWord],
+    branches: &'a [GitRefName],
+    has_script: bool,
+}
+
+impl SubscriptionSummary {
+    fn details(&self) -> WatchDetails<'_> {
+        WatchDetails {
+            links: &self.links,
+            conclusions: &self.conclusions,
+            branches: &self.branches,
+            has_script: self.has_script,
+        }
+    }
 }
 
 impl fmt::Display for SubscriptionSummary {
@@ -212,6 +235,36 @@ impl fmt::Display for SubscriptionSummary {
                 urls(&self.links),
                 length(self.expires_in)
             )?;
+            let details = self.details();
+            if self.links.iter().any(recurring_runs) {
+                write!(
+                    f,
+                    "\nPull requests, workflows and branches follow runs {}.",
+                    details.conclusions()
+                )?;
+            }
+            if self
+                .links
+                .iter()
+                .any(|link| matches!(link, GithubLink::Workflow { .. }))
+            {
+                write!(
+                    f,
+                    "\nBranches for workflow links: {}",
+                    details.workflow_branches()
+                )?;
+            }
+            if self
+                .links
+                .iter()
+                .any(|link| matches!(link, GithubLink::Run { .. }))
+            {
+                f.write_str("\nSpecific run links accept any conclusion.")?;
+            }
+            write!(f, "\n{}", details.script_status())?;
+            if self.has_script {
+                f.write_str(" Closing and expiry wake directly.")?;
+            }
         }
         if !self.queued.is_empty() {
             write!(f, "\nqueued for ended links: {}", urls(&self.queued))?;
@@ -569,6 +622,13 @@ fn workflow_checks(repository: &RepoFullName, branches: &[GitRefName], file_chec
     checks
 }
 
+fn recurring_runs(link: &GithubLink) -> bool {
+    match link {
+        GithubLink::Pull(_) | GithubLink::Workflow { .. } | GithubLink::Branch { .. } => true,
+        GithubLink::Run { .. } | GithubLink::Issue(_) | GithubLink::Discussion(_) => false,
+    }
+}
+
 impl SubscriptionRequest {
     fn read(
         values: Vec<String>,
@@ -604,10 +664,7 @@ impl SubscriptionRequest {
         let workflow = links
             .iter()
             .any(|link| matches!(link, GithubLink::Workflow { .. }));
-        let recurring = workflow
-            || links
-                .iter()
-                .any(|link| matches!(link, GithubLink::Pull(_) | GithubLink::Branch { .. }));
+        let recurring = links.iter().any(recurring_runs);
         if script.is_some() && !recurring {
             return Err(CommandFailure::usage(
                 "--script needs a pull request, workflow or branch. Leave it off or add a /pull/42 link.",
@@ -675,17 +732,57 @@ impl SubscriptionRequest {
     }
 
     pub fn description(&self) -> String {
-        let conclusions = self
-            .conclusions
-            .iter()
-            .map(GithubWord::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let conclusions = if conclusions.is_empty() {
-            "including passes".to_owned()
-        } else {
-            format!("ending in {conclusions}")
+        let details = WatchDetails {
+            links: &self.links,
+            conclusions: &self.conclusions,
+            branches: &self.branches,
+            has_script: self.script.is_some(),
         };
+        let mut description = details.description();
+        if let Some(script) = &self.script {
+            description.push_str(&format!("\nScript: {script}"));
+        }
+        description
+    }
+}
+
+impl WatchDetails<'_> {
+    fn conclusions(&self) -> String {
+        if self.conclusions.is_empty() {
+            "with any conclusion, including passes".to_owned()
+        } else {
+            let names = self
+                .conclusions
+                .iter()
+                .map(GithubWord::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("ending in {names}")
+        }
+    }
+
+    fn workflow_branches(&self) -> String {
+        if self.branches.is_empty() {
+            "the default branch".to_owned()
+        } else {
+            self.branches
+                .iter()
+                .map(GitRefName::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+
+    fn script_status(&self) -> &'static str {
+        if self.has_script {
+            "Script for matching runs: enabled."
+        } else {
+            "Script for matching runs: none."
+        }
+    }
+
+    fn description(&self) -> String {
+        let conclusions = self.conclusions();
         let quiet = if self.conclusions.is_empty()
             || self.conclusions.iter().any(|c| c.as_str() == "success")
         {
@@ -693,30 +790,24 @@ impl SubscriptionRequest {
         } else {
             " Passing runs stay quiet. To hear passes too, add success to --where conclusion."
         };
-        let action = if self.script.is_some() {
+        let action = if self.has_script {
             "runs the script"
         } else {
             "wakes you"
         };
         let mut lines = Vec::new();
-        for link in &self.links {
+        for link in self.links {
             let detail = match link {
                 GithubLink::Workflow { repository, file } => {
                     let file_check = format!(
                         "Check the file: gh repo read-file '.github/workflows/{}' -R {repository}",
                         file.as_str().replace('\'', "'\\''")
                     );
-                    let (branches, checks) = if self.branches.is_empty() {
-                        ("the default branch".to_owned(), file_check)
+                    let branches = self.workflow_branches();
+                    let checks = if self.branches.is_empty() {
+                        file_check
                     } else {
-                        let branches = self
-                            .branches
-                            .iter()
-                            .map(GitRefName::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let checks = workflow_checks(repository, &self.branches, &file_check);
-                        (branches, checks)
+                        workflow_checks(repository, self.branches, &file_check)
                     };
                     format!(
                         "runs of this workflow on {branches} in {repository} {conclusions}. Forks stay quiet.{quiet} {checks}"
@@ -743,11 +834,6 @@ impl SubscriptionRequest {
                     attempt,
                 } => {
                     let flag = attempt.map_or_else(String::new, |n| format!(" --attempt {n}"));
-                    let action = if self.script.is_some() {
-                        "runs the script"
-                    } else {
-                        "wakes"
-                    };
                     format!(
                         "completion, even on success, {action} and ends this link. Check now: gh run view {id}{flag} -R {repository}"
                     )
@@ -756,8 +842,8 @@ impl SubscriptionRequest {
             };
             lines.push(format!("{link}: {detail}"));
         }
-        if let Some(script) = &self.script {
-            lines.push(format!("Check finished runs without a model. Exit 1 waits for one more check a minute later. Each ready result or error can cost a turn. Closing and expiry wake directly.\nScript: {script}"));
+        if self.has_script {
+            lines.push("Check finished runs without a model. Exit 1 waits for one more check a minute later. Each ready result or error can cost a turn. Closing and expiry wake directly.".to_owned());
         }
         lines.join("\n")
     }
@@ -768,20 +854,21 @@ fn following(
     request: SubscriptionRequest,
     tree: &TreeContext,
 ) -> Result<String, WakeRefusal> {
-    let description = request.description();
-    let fallback = request.links.iter().find_map(|link| match link {
+    let (summary, before) = match registrar.subscribe(request, tree)? {
+        Subscribed::New(summary) => (summary, String::new()),
+        Subscribed::Again { now, previous_note } => {
+            (now, format!("\nRenewed. Previous note: {previous_note}"))
+        }
+    };
+    let details = summary.details();
+    let description = details.description();
+    let fallback = summary.links.iter().find_map(|link| match link {
         GithubLink::Pull(pr) => Some(format!("\nRuns from forks and merge queues name no pull request and aren't heard by its link. Use: {}", checks_watch_for(pr))),
         GithubLink::Issue(_) | GithubLink::Run { .. } | GithubLink::Workflow { .. } | GithubLink::Branch { .. } | GithubLink::Discussion(_) => None,
     }).unwrap_or_default();
-    let (summary, before) = match registrar.subscribe(request, tree)? {
-        Subscribed::New(summary) => (summary, String::new()),
-        Subscribed::Again { now, previous_note } => (
-            now,
-            format!("\nRenewed with the new filter and note. Previous note: {previous_note}"),
-        ),
-    };
     Ok(format!(
-        "Following {description}\nSubscription {} ends in {} or with the last link. Comments stay quiet. Already finished events won't wake you. Use wake subscriptions to list or wake subscriptions cancel {} to stop.{before}{fallback}",
+        "Following {description}\n{}\nSubscription {} ends in {} or with the last link. Comments stay quiet. Already finished events won't wake you. Use wake subscriptions to list or wake subscriptions cancel {} to stop.{before}{fallback}",
+        details.script_status(),
         summary.id,
         length(summary.expires_in),
         summary.id
@@ -1163,6 +1250,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["failure", "timed_out", "startup_failure"]
         );
+    }
+
+    #[test]
+    fn help_explains_how_to_renew_only_the_note() {
+        assert!(super::HELP.contains("give the same links and repeat any --where branch, --where conclusion and --script options you used"));
     }
 
     #[test]

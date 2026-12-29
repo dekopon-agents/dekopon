@@ -2320,6 +2320,7 @@ enum SessionState {
 #[derive(Clone, Copy, PartialEq)]
 enum Completion {
     Sealed,
+    Attachments,
     Stream,
     StreamStopRequested,
 }
@@ -2439,7 +2440,9 @@ impl SessionCancellation {
                 state.phase = SessionState::Completing(Completion::Stream)
             }
             SessionState::Streaming
-            | SessionState::Completing(Completion::Stream | Completion::StreamStopRequested)
+            | SessionState::Completing(
+                Completion::Attachments | Completion::Stream | Completion::StreamStopRequested,
+            )
             | SessionState::Delivering
             | SessionState::Cancelled(_) => {}
         }
@@ -2449,6 +2452,13 @@ impl SessionCancellation {
         let mut state = self.state.lock();
         if state.phase == SessionState::Streaming {
             state.phase = SessionState::Running;
+        }
+    }
+
+    pub(crate) fn start_attachment_delivery(&self) {
+        let mut state = self.state.lock();
+        if state.phase == SessionState::Completing(Completion::Sealed) {
+            state.phase = SessionState::Completing(Completion::Attachments);
         }
     }
 
@@ -2494,6 +2504,8 @@ impl SessionCancellation {
         let mut state = self.state.lock();
         match &mut state.phase {
             SessionState::Cancelled(_) => return CancelOutcome::AlreadyCancelled,
+            SessionState::Completing(Completion::Attachments)
+                if by != StopBy::Other(CancelSource::Restart) => {}
             // The socket event stops other work now, but only Slack's refusal can take back the last write.
             SessionState::Completing(completion)
                 if *completion != Completion::Sealed
@@ -5365,12 +5377,6 @@ async fn session_turn(
             Some(crate::transport::slack::SlackTrigger::Message(_)) => true,
             Some(crate::transport::slack::SlackTrigger::ThumbsUp(_)) | None => false,
         };
-    // A turn nobody addressed shows no card.
-    let detail = if unaddressed && settings.progress == crate::config::ProgressSurface::Card {
-        crate::progress::ProgressDetail::Off
-    } else {
-        detail
-    };
     // On Slack a turn nobody addressed answers whole.
     if driver.slack().is_some()
         && (reply_optional || unaddressed || message.message_id.is_from_job())
@@ -5383,9 +5389,25 @@ async fn session_turn(
             Some(crate::transport::LivenessTarget::Slack { .. })
         )
         && settings.mode == crate::config::LivenessMode::Native
-        && settings.progress == crate::config::ProgressSurface::Message
         && leg.is_granted("gateway-actions.progress");
-    let visibility = if slack_follow_note || (reply_optional && session_status.is_some()) {
+    let follow_card =
+        slack_follow_note && settings.progress == crate::config::ProgressSurface::Card;
+    let detail =
+        if unaddressed && settings.progress == crate::config::ProgressSurface::Card && !follow_card
+        {
+            crate::progress::ProgressDetail::Off
+        } else {
+            detail
+        };
+    let visibility = if follow_card && detail != crate::progress::ProgressDetail::Off {
+        if room_follow {
+            Visibility::FollowCard
+        } else {
+            Visibility::QuietFollowCard
+        }
+    } else if (slack_follow_note && settings.progress == crate::config::ProgressSurface::Message)
+        || (reply_optional && session_status.is_some())
+    {
         settings.stream = false;
         if room_follow || !is_follow {
             Visibility::FollowWork
@@ -5406,13 +5428,6 @@ async fn session_turn(
         }
         Visibility::Normal
     };
-    let shows_card = crate::progress::shows_card(
-        driver.as_ref(),
-        &settings,
-        message.liveness.as_ref(),
-        detail,
-        visibility,
-    );
     let options = options.with_live_text(crate::progress::live_text(
         driver.as_ref(),
         settings,
@@ -5565,7 +5580,9 @@ async fn session_turn(
         });
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
-        calls.turn = Arc::new(cancellation.helper_turn(&memory_stem, Arc::downgrade(&turn)));
+        let mut helpers = cancellation.helper_turn(&memory_stem, Arc::downgrade(&turn));
+        helpers.shared = window.is_some() && (shared_state || room.is_some());
+        calls.turn = Arc::new(helpers);
         if let Some(opens) = &opens {
             turn.opening_room.get_or_init(|| running::OpeningRoom {
                 helpers: Arc::clone(&calls.turn),
@@ -5586,27 +5603,26 @@ async fn session_turn(
     };
     let read_only_run = crate::jobs::ReadOnlyRun::of_turn(&runner.jobs, message);
     if let Some(anchor) = Anchor::for_job(message, route) {
-        leg = leg.with_job_control(Arc::new(
-            JobContext::for_turn(
-                Arc::clone(&runner.jobs),
-                message,
-                anchor,
-                runner.broker.clone(),
-                route.job_limits(),
-            )
-            .with_history(
-                crate::jobs::History {
-                    key: key.clone(),
-                    access: assets.access().clone(),
-                },
-                Arc::clone(&turn),
-            )
-            .within(read_only_run.as_ref())
-            .with_invitation(invitation.clone())
-            .with_assets(Arc::clone(&assets), thread_asset_import.clone())
-            .with_participant(asker_handle.map(participants::Handle::as_str))
-            .with_calls(turn_calls.clone().map(|calls| (calls, route.clone()))),
-        ));
+        leg = JobContext::for_turn(
+            Arc::clone(&runner.jobs),
+            message,
+            anchor,
+            runner.broker.clone(),
+            route.job_limits(),
+        )
+        .with_history(
+            crate::jobs::History {
+                key: key.clone(),
+                access: assets.access().clone(),
+            },
+            Arc::clone(&turn),
+        )
+        .within(read_only_run.as_ref())
+        .with_invitation(invitation.clone())
+        .with_assets(Arc::clone(&assets), thread_asset_import.clone())
+        .with_participant(asker_handle.map(participants::Handle::as_str))
+        .with_calls(turn_calls.clone().map(|calls| (calls, route.clone())))
+        .bind(leg);
     }
     let space_access = leg.space_grants().is_some() && !is_space_wake;
     let is_subscription = message
@@ -6221,7 +6237,7 @@ async fn session_turn(
                 .with_observer(Some(SessionSteers::observer(&session_steers, history)))
                 .with_script_notes(script_notes.as_deref())
                 .with_progress(Arc::clone(&progress_sink));
-            if shows_card && detail == crate::progress::ProgressDetail::Plain {
+            if adapter.tracks_steps() && detail == crate::progress::ProgressDetail::Plain {
                 inputs = inputs.with_step_words();
             }
             let memory_tools = memory_journal.as_ref().map(|journal| {

@@ -11,17 +11,14 @@ See [authorization](authorization.md).
 
 ## Current local process boundary
 
-The chart runs the broker and the gateway under different UIDs that share only an IPC group
-(`charts/dekopon/values.yaml`). The broker's socket is group-writable inside a directory only the
-broker can write, so the gateway can connect but not replace the socket. The broker maps the
-kernel's peer UID; the gateway checks the socket's owner and the server's live UID against the UID
-it's configured to expect. Group membership grants reachability, not identity.
+The [chart](../charts/dekopon/values.yaml) separates daemon UIDs. The shared IPC group can
+connect but only the broker can replace its socket. Both peers verify live UIDs and the
+gateway checks socket ownership. Group membership grants reachability alone.
 
-Each UID is one trust domain. Anything running as the broker UID holds every provider credential.
-Anything running as the gateway UID reads conversation history and journals, holds the chat and
-model keys, and attests for every subject its attestor grant covers, so narrow that grant to the
-workspaces it serves. Run both daemons under one UID and the attestor grant gives attribution and
-deny-by-default scoping, not separation.
+Each UID is one trust domain. Broker processes hold every provider credential. Gateway
+processes hold chat and model keys, history and journals, and can attest for every subject
+their grant covers. Narrow it to the workspaces served. Under one UID, attestation gives
+attribution without isolation.
 
 ## What each process holds
 
@@ -46,23 +43,47 @@ sends the password. Give each credential the narrowest upstream scope.
 
 ### VM test logins
 
-Each login has fixed claims for one site and lasts at most five minutes. The broker and host
-keep it out of proposals, refusals, logs, traces, provider memory and the boot exec reply.
-Any guest program can read or print it. Later output, job results and artifacts reach the model
-without a search for logins.
+Put `drn:secret:shop/login/*` on a `signedJwt` VM login and in the agent’s `pick` list.
+Omit `claims`. Optionally set `menu: /.well-known/logins` in the source to advertise roles in help.
+An agent can request `drn:secret:shop/login/supplier@https://a.site.example`. Exact entries
+win and keep their fixed claims.
+
+Sites verify the signature and claims together and define roles. Families omit `org` and `email`.
+
+| Claim | Binding |
+|---|---|
+| `iss` | Broker issuer |
+| `iat`, `exp`, `jti` | Issue time, expiry, fresh identifier |
+| `aud` | One requested site |
+| `sub` | `drn:principal:NAME` |
+| `act.sub` | `drn:agent:NAME` |
+| `role` | Entire suffix, e.g. `supplier` or `staff/admin` |
+
+Every secret belongs to each slash prefix. Equality stays exact. These rules cover
+future roles except the entire staff branch.
+
+```cedar
+@id("shop")
+permit(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"secret.use",
+       resource in Dekopon::Secret::"drn:secret:shop/login")
+when { context.agent == "builder" };
+@id("staff")
+forbid(principal, action == Dekopon::Action::"secret.use",
+       resource in Dekopon::Secret::"drn:secret:shop/login/staff");
+```
+
+Tokens last at most five minutes. The broker and host exclude them from proposals, refusals,
+logs, traces, provider memory and boot replies. Guests can print them. Later output, job
+results and artifacts reach the model without a search for logins.
 
 ## Prompt injection
 
-Dekopon doesn't detect prompt injection or make a model trustworthy. It shrinks what a successful
-injection can reach: the broker authorizes each proposal for the person and agent the turn runs as,
-under constraint sets no text can touch. Inside that envelope an injection can do anything the grant
-allows.
-
-The sharp case is an agent that can read something private and write somewhere public: injected text
-can move one to the other. Give those capabilities to different agents, or fence the write with a
-request `forbid`. In a mapped channel a script may act under any current participant's handle, so
-text from one participant can steer the model into acting under another's grant. An unattended watch
-probe can only read.
+Dekopon neither detects injection nor makes models trustworthy. The broker checks each
+proposal against the person’s and agent’s grants. Text cannot change constraint sets.
+Injected text can use any permitted role. Separate private reads from public writes
+by agent or fence writes with a request `forbid`. In mapped channels scripts can use any
+current participant’s handle, so one participant can steer another’s grants. Unattended
+watch probes can only read.
 
 ## Conversation memory as a trust surface
 
@@ -131,8 +152,7 @@ API offers on a granted model.
   chosen by their owners; trust the numeric actor ID.
 - A GitHub webhook delivery carries no signed timestamp, so a captured delivery can be replayed.
 - Cedar governs provider effects. Ordinary replies, reactions and downloads bypass Cedar.
-- A provider credential is one account at its destination: every agent that lists the credential acts
-  as that account, a GitHub token's user for example.
+- Agents sharing a provider account act as the same upstream user.
 - A fine-grained GitHub token limited to selected repositories still reads every public repository.
 - Everyone in a channel can read replies. With the service's post grant, injected text can prompt
   an immediate message with queued files in that conversation. Slack posts separately.

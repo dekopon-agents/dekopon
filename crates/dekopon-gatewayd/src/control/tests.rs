@@ -1180,6 +1180,8 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
     }
 }
 
+const NO_LIST: &str = "Do the work yourself or ask for another model.";
+
 #[tokio::test(flavor = "multi_thread")]
 async fn listing_needs_its_own_empty_signed_get_and_a_live_call() {
     use dekopon_model_token_governor::{Budget, MeterSpec, Tokens, UnixMillis};
@@ -1253,10 +1255,7 @@ async fn listing_needs_its_own_empty_signed_get_and_a_live_call() {
             (404, "unknown")
         };
         assert_eq!(status, expected);
-        assert_eq!(
-            reason,
-            format!("{prefix} model {name}; you can use second-model")
-        );
+        assert_eq!(reason, format!("{prefix} model {name}. {NO_LIST}"));
     }
     for model in listing["models"].as_array().unwrap() {
         assert_eq!(
@@ -1312,15 +1311,12 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
         (200, "child answer".to_owned())
     );
     for (model, reason) in [
-        (
-            "missing-model",
-            "unknown model missing-model; you can use local-qwen, second-model",
-        ),
-        ("local%2Dqwen", "unknown model; run `dekopon agent models`"),
+        ("missing-model", "unknown model missing-model"),
+        ("local%2Dqwen", "unknown model"),
     ] {
         assert_eq!(
             subagents.spawn(writer_scope.clone(), model, "say hi").await,
-            (404, reason.to_owned())
+            (404, format!("{reason}. {NO_LIST}"))
         );
     }
     let unregistered = Scope {
@@ -1371,10 +1367,7 @@ async fn a_subagent_request_maps_each_outcome_to_its_status_over_the_listener() 
                 "say hi"
             )
             .await,
-        (
-            409,
-            "unbudgeted model second-model; you can use local-qwen".to_owned()
-        )
+        (409, format!("unbudgeted model second-model. {NO_LIST}"))
     );
     let (status, over_budget) = subagents
         .spawn(parent_scope("reviewer", &reviewer), "local-qwen", "say hi")
@@ -2660,7 +2653,13 @@ async fn pickup_belongs_to_one_parent_and_only_one_authorized_sender_wins() {
             400
         );
         fixture.broker.deny_spawn.store(true, Ordering::Release);
-        assert_eq!(send(&parent.scope).await.0, 403);
+        assert_eq!(
+            send(&parent.scope).await,
+            (
+                403,
+                format!("you can't start this subagent's model. {NO_LIST}")
+            )
+        );
         fixture.broker.deny_spawn.store(false, Ordering::Release);
         let (first, second) = tokio::join!(
             listener.message(&parent.scope, id, json!({"text":"[wait on pickup]"})),
@@ -2687,6 +2686,45 @@ async fn pickup_belongs_to_one_parent_and_only_one_authorized_sender_wins() {
         );
     }
     assert_eq!(fixture.script.calls(), 6);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paranoid_checks_shared_access_before_reporting_a_helpers_model_or_state() {
+    use crate::children::tests::{Fixture, group_claim};
+
+    let mut fixture = Fixture::new(false, Vec::new(), 2).await;
+    fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let first = fixture.register(&group_claim(SUBJECT), &tree);
+    let (_, line) = listener
+        .spawn(first.scope.clone(), "local-qwen", "[fail]")
+        .await;
+    let id = helper_failure(&line).0;
+    drop(first);
+    fixture.drain().await;
+    fixture.broker.workspace.store(true, Ordering::Release);
+    let other = group_claim("drn:slack:user:t0123abc:u8xyz");
+    let later = fixture.register(&other, &tree);
+    let steer = listener
+        .message(&later.scope, id, json!({"text":"Finish.", "steer":true}))
+        .await;
+    drop(later);
+    Arc::get_mut(&mut fixture.routes)
+        .unwrap()
+        .models
+        .remove("local-qwen");
+    let later = fixture.register(&other, &tree);
+    let resume = listener
+        .message(&later.scope, id, json!({"text":"Finish."}))
+        .await;
+    let denied = (
+        403,
+        "the subagent's access changed. Check its work before starting again".into(),
+    );
+    assert_eq!([resume, steer], [denied.clone(), denied]);
+    assert_eq!(fixture.script.calls(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2787,7 +2825,9 @@ async fn signed_log_reads_require_the_current_grant_and_direct_parent() {
     let read = json!({"view":"logs","id":id});
     let missing = (
         404,
-        format!("no subagent {id} of yours in this chat. Run `dekopon agent list`"),
+        format!(
+            "no log for {id} under your current access. Choose a subagent you ran from `dekopon agent list`"
+        ),
     );
     for other in [&root, &sibling] {
         assert_eq!(
@@ -3069,9 +3109,9 @@ async fn relaxed_continues_across_grants_and_refreshed_tools_but_names_a_changed
             .message(&later.scope, id, json!({"text":"Finish."}))
             .await;
         assert_eq!(code, 409);
-        assert!(
-            reason.contains("model local-qwen changed or is missing"),
-            "{reason}"
+        assert_eq!(
+            reason,
+            format!("model local-qwen changed or is missing. {NO_LIST}")
         );
     }
     assert_eq!(fixture.script.calls(), 3);

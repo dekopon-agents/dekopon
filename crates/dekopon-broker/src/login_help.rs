@@ -99,7 +99,14 @@ impl Broker {
         let mut page =
             format!("Logins you hold for `{word}`. The broker sends them; you never see a key.\n");
         for (secret, login) in rows {
-            let use_it = login.describe(self.secrets.resolver.vm_sites(secret).as_deref());
+            let sites = self.secrets.resolver.vm_sites(secret);
+            if let Some(prefix) = secret.family_prefix() {
+                if let Some(sites) = sites {
+                    page.push_str(&format!("  {prefix}/ROLE  for {sites}\n"));
+                }
+                continue;
+            }
+            let use_it = login.describe(sites.as_deref());
             page.push_str(&format!("  {:<width$}  {use_it}\n", secret.as_str()));
         }
         Some(page)

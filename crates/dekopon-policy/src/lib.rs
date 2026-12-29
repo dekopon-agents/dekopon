@@ -106,7 +106,8 @@ pub struct PolicyWorld {
     providers: BTreeSet<ProviderId>,
     capabilities: BTreeMap<CapabilityId, ProviderId>,
     read_only: BTreeSet<CapabilityId>,
-    secrets: BTreeSet<SecretDrn>,
+    bound_secrets: BTreeSet<SecretDrn>,
+    listed_secrets: BTreeSet<SecretDrn>,
     memories: BTreeSet<MemoryName>,
     memory_capabilities: BTreeSet<CapabilityId>,
     phantom_capabilities: BTreeSet<CapabilityId>,
@@ -161,12 +162,24 @@ impl PolicyWorld {
 
     #[must_use]
     pub fn with_secrets(mut self, secrets: impl IntoIterator<Item = SecretDrn>) -> Self {
-        self.secrets.extend(secrets);
+        self.bound_secrets.extend(secrets);
+        self
+    }
+
+    #[must_use]
+    pub fn with_listed_secrets(mut self, secrets: impl IntoIterator<Item = SecretDrn>) -> Self {
+        self.listed_secrets.extend(secrets);
         self
     }
 
     pub fn secrets(&self) -> impl Iterator<Item = &SecretDrn> {
-        self.secrets.iter()
+        self.bound_secrets.union(&self.listed_secrets)
+    }
+
+    #[must_use]
+    pub fn covers_secret(&self, secret: &SecretDrn) -> bool {
+        self.secrets()
+            .any(|entry| entry == secret || entry.role(secret).is_some())
     }
 
     #[must_use]
@@ -428,7 +441,7 @@ impl PolicyWorld {
         );
         entity_types.insert(
             "Secret".to_owned(),
-            json!({ "shape": { "type": "Record", "attributes": {} } }),
+            json!({ "memberOfTypes": ["Secret"], "shape": { "type": "Record", "attributes": {} } }),
         );
 
         json!({
@@ -726,9 +739,11 @@ impl PolicyEngine {
 
         // Classification must run before schema generation; a tolerated name needs to already be in
         // the schema before Cedar's strict validator runs.
-        let (referenced_capabilities, unresolved) = classify_policies(&policies, world, handling)?;
+        let mut resources = BTreeSet::new();
+        let (referenced_capabilities, unresolved) =
+            classify_policies(&policies, world, handling, &mut resources)?;
         let permit_reach = permit_reach(&policies, world);
-        let secret_use = secret_use::SecretUseIndex::of(&policies)?;
+        let secret_use = secret_use::SecretUseIndex::of(&policies, world, resources)?;
         let effective = world.with_phantoms(&unresolved);
 
         let schema = Schema::from_json_value(effective.schema_json()).map_err(|source| {
@@ -747,7 +762,7 @@ impl PolicyEngine {
             return Err(PolicyBuildError::Validation { messages });
         }
 
-        let entities = build_entities(&effective, &schema)?;
+        let entities = build_entities(&effective, &schema, &secret_use)?;
         let digest = policy_digest(&policies, world, &unresolved)?;
 
         Ok((
@@ -781,19 +796,42 @@ impl PolicyEngine {
         self.authorize_with_facts(request, Some(facts))
     }
 
+    fn request_entities(
+        &self,
+        target: &PolicyTarget,
+    ) -> Result<std::borrow::Cow<'_, Entities>, RequestError> {
+        if let PolicyTarget::SecretUse { secret, .. } = target
+            && !self.secret_use.resources.contains(secret)
+        {
+            return self
+                .entities
+                .clone()
+                .add_entities([secret_entity(&self.entity_types.secret, secret)], None)
+                .map(std::borrow::Cow::Owned)
+                .map_err(|source| RequestError::Context {
+                    message: source.to_string(),
+                });
+        }
+        Ok(std::borrow::Cow::Borrowed(&self.entities))
+    }
+
     fn authorize_with_facts(
         &self,
         request: PolicyRequest,
         facts: Option<HttpRequestFacts>,
     ) -> PolicyDecision {
         let facts = facts.map_or(RequestFacts::Absent, RequestFacts::Known);
+        let entities = match self.request_entities(&request.target) {
+            Ok(entities) => entities,
+            Err(error) => return PolicyDecision::refused(&error),
+        };
         let (cedar_request, opaque_body) = match self.build_request(request, facts) {
             Ok(built) => built,
             Err(error) => return PolicyDecision::refused(&error),
         };
-        let response =
-            self.authorizer
-                .is_authorized(&cedar_request, &self.policies, &self.entities);
+        let response = self
+            .authorizer
+            .is_authorized(&cedar_request, &self.policies, &entities);
         let mut erroring_policy_ids = response
             .diagnostics()
             .errors()
@@ -892,12 +930,13 @@ impl PolicyEngine {
                 extra.push((name.to_owned(), RestrictedExpression::new_unknown(name)));
             }
         }
+        let entities = self.request_entities(&request.target)?;
         let (request, _) = self.build_request(request, RequestFacts::Preview(extra))?;
         let mut access = Access::Allowed;
         for policies in chats.policies(unknown) {
-            let response =
-                self.authorizer
-                    .is_authorized_partial(&request, policies, &self.entities);
+            let response = self
+                .authorizer
+                .is_authorized_partial(&request, policies, &entities);
             access = access.intersect(Self::preview_decision(&response, unknown)?);
         }
         Ok(access)
@@ -1506,6 +1545,7 @@ fn classify_policies(
     policies: &PolicySet,
     world: &PolicyWorld,
     handling: Handling,
+    resources: &mut BTreeSet<SecretDrn>,
 ) -> Result<(BTreeSet<CapabilityId>, Vec<UnresolvedName>), PolicyBuildError> {
     let mut referenced_capabilities = BTreeSet::new();
     let mut unresolved = Vec::new();
@@ -1582,12 +1622,18 @@ fn classify_policies(
                             secret: value,
                         });
                     }
-                    if !world.secrets.contains(&secret) {
+                    if !world.covers_secret(&secret)
+                        && !world
+                            .secrets()
+                            .flat_map(SecretDrn::parents)
+                            .any(|parent| parent == secret)
+                    {
                         return Err(PolicyBuildError::UnknownSecret {
                             policy: id.clone(),
                             secret: value,
                         });
                     }
+                    resources.insert(secret);
                 }
                 MEMORY_TYPE => {
                     if !world.memories.iter().any(|memory| memory.as_str() == value) {
@@ -1695,7 +1741,21 @@ fn action_group_provider(value: &str) -> Option<ProviderId> {
         .ok()
 }
 
-fn build_entities(world: &PolicyWorld, schema: &Schema) -> Result<Entities, PolicyBuildError> {
+fn secret_entity(kind: &EntityTypeName, secret: &SecretDrn) -> Entity {
+    Entity::new_no_attrs(
+        entity_uid(kind, secret.as_str()),
+        secret
+            .parents()
+            .map(|parent| entity_uid(kind, parent.as_str()))
+            .collect(),
+    )
+}
+
+fn build_entities(
+    world: &PolicyWorld,
+    schema: &Schema,
+    index: &secret_use::SecretUseIndex,
+) -> Result<Entities, PolicyBuildError> {
     let principal_type = entity_type_name(PRINCIPAL_TYPE)?;
     let group_type = entity_type_name(GROUP_TYPE)?;
     let mut entities = Vec::new();
@@ -1742,14 +1802,6 @@ fn build_entities(world: &PolicyWorld, schema: &Schema) -> Result<Entities, Poli
                 .collect::<Vec<_>>(),
         ),
         (
-            SECRET_TYPE,
-            world
-                .secrets
-                .iter()
-                .map(SecretDrn::as_str)
-                .collect::<Vec<_>>(),
-        ),
-        (
             MEMORY_TYPE,
             world
                 .memories
@@ -1766,6 +1818,13 @@ fn build_entities(world: &PolicyWorld, schema: &Schema) -> Result<Entities, Poli
             ));
         }
     }
+    let secret_type = entity_type_name(SECRET_TYPE)?;
+    entities.extend(
+        index
+            .resources
+            .iter()
+            .map(|secret| secret_entity(&secret_type, secret)),
+    );
     let actions = schema
         .action_entities()
         .map_err(|source| PolicyBuildError::Entities {
@@ -1821,7 +1880,7 @@ fn policy_digest(
         hasher.update(format!("{PROVIDER_TYPE}::{:?}", provider.as_str()).as_bytes());
         hasher.update([0]);
     }
-    for secret in &world.secrets {
+    for secret in world.secrets() {
         hasher.update(format!("{SECRET_TYPE}::{:?}", secret.as_str()).as_bytes());
         hasher.update([0]);
     }
@@ -1840,7 +1899,7 @@ fn policy_digest(
         .map(|capability| capability.as_str())
         .collect::<Vec<_>>();
     actions.push(AGENT_PROMPT_ACTION);
-    if !world.secrets.is_empty() {
+    if world.secrets().next().is_some() {
         actions.push(SECRET_USE_ACTION);
     }
     actions.sort_unstable();

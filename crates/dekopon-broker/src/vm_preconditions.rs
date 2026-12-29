@@ -10,7 +10,7 @@ use dekopon_broker_host::{
 use dekopon_capability::{HttpPathRule, SecretUseGrant};
 use dekopon_core::{
     BoundedDisplay, CapabilityId, InvocationId, ProviderFailureDetail, SecretBytes, SecretDrn,
-    SecretSinkKind, SecretUseProposal, VmPrecondition,
+    SecretUseProposal, VmPrecondition,
     base64::{Engine as _, URL_SAFE_NO_PAD},
     bounded_display,
 };
@@ -20,8 +20,8 @@ use tracing::Instrument as _;
 use url::Url;
 
 use crate::{
-    Broker, CredentialFailure, LoginFailure, SecretResolutionError, SecretUseBinding,
-    credentials::same_destination, warn_unusable_secret,
+    AuthenticatedContext, Broker, CredentialFailure, LoginFailure, SecretResolutionError,
+    SecretUseBinding, credentials::same_destination, warn_unusable_secret,
 };
 
 const PREFIX: &str = "v1.";
@@ -95,6 +95,8 @@ enum Problem {
     Duplicate,
     #[error("this login can't be used here (retryable=false)")]
     Unusable,
+    #[error("this role can't be used here. Try another role or see --help (retryable=false)")]
+    Role,
     #[error(transparent)]
     Signing(VmLoginError),
     #[error("no shared exec scope with runner bearer (retryable=false)")]
@@ -123,6 +125,7 @@ enum RunnerFailure {
 pub(super) enum LoginAccess {
     Open,
     Refused,
+    RoleRefused,
 }
 
 #[derive(Debug, Default)]
@@ -164,6 +167,7 @@ impl Failures {
             }
             let problem = match access(slot) {
                 LoginAccess::Open => continue,
+                LoginAccess::RoleRefused => Problem::Role,
                 LoginAccess::Refused => Problem::Unusable,
             };
             failures.slots.entry(problem).or_default().push(index);
@@ -186,7 +190,13 @@ impl Failures {
             }
             message.push_str(&vm_login_message(
                 &self.slots,
-                |problem, index| (*problem != Problem::Name).then_some(slots[index].name.as_str()),
+                |problem, index| {
+                    if *problem == Problem::Role {
+                        Some(slots[index].secret.as_str())
+                    } else {
+                        (*problem != Problem::Name).then_some(slots[index].name.as_str())
+                    }
+                },
                 dekopon_core::MAX_FAILURE_MESSAGE_BYTES.saturating_sub(message.len()),
             ));
         }
@@ -258,6 +268,7 @@ impl Broker {
 
     pub(super) async fn resolve_preconditions(
         &self,
+        context: &AuthenticatedContext,
         invocation: &InvocationId,
         capability: &CapabilityId,
         bearer: &SecretUseGrant,
@@ -268,7 +279,7 @@ impl Broker {
         for (index, slot) in slots.iter().enumerate() {
             let binding = self
                 .secrets
-                .binding_for_sink(capability, &slot.secret, SecretSinkKind::VmPrecondition)
+                .vm_binding(capability, &slot.secret)
                 .ok_or(CredentialFailure::Binding)?;
             if !shared_exec_scope(bearer, &[binding]) {
                 failures
@@ -284,12 +295,8 @@ impl Broker {
                 .slots
                 .insert(Problem::Disjoint, (0..slots.len()).collect());
         }
-        for (index, slot) in slots.iter().enumerate() {
-            if let Err(error) = self
-                .secrets
-                .resolver
-                .check_vm_site(&slot.secret, slot.site.as_deref())
-            {
+        for (index, (slot, binding)) in slots.iter().zip(&bindings).enumerate() {
+            if let Err(error) = self.secrets.resolver.check_vm_site(&binding.secret, slot) {
                 failures
                     .slots
                     .entry(Problem::Signing(error))
@@ -315,7 +322,7 @@ impl Broker {
             let IssuedToken { token, jti, exp } = match self
                 .secrets
                 .resolver
-                .vm_login(&slot.secret, slot.site.as_deref())
+                .vm_login(&binding.secret, slot, context)
                 .instrument(span.clone())
                 .await
             {
@@ -352,12 +359,14 @@ impl Broker {
                 failures.slots.insert(Problem::Oversize, Vec::new());
                 break;
             }
+            let mut grant = self.secrets.grant(binding);
+            grant.secret = slot.secret.clone();
             logins.insert(
                 index,
                 (
                     VmLogin {
                         name: slot.name.clone(),
-                        grant: self.secrets.grant(binding),
+                        grant,
                         expires_at: exp,
                     },
                     token,

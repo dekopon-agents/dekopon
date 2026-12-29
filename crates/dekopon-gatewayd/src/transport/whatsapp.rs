@@ -1029,57 +1029,70 @@ impl ChatDriver for WhatsappDriver {
         receipt: &mut Receipt,
     ) -> Result<(), TransportError> {
         let OutboundReply {
-            text,
+            mut text,
             images,
             footer,
             ..
         } = reply;
-        let suffix = footer.as_ref().map(|footer| format!("_{}_", footer.line()));
-        let media = super::hydration::classify_media(&images, media::Upload::classify)?;
-        let mut images = super::hydration::ImageQueue::new(images);
+        let mut suffix = footer.as_ref().map(|footer| format!("_{}_", footer.line()));
         let ReplyTarget::WhatsApp { recipient } = target else {
             return Err(TransportError::Misaddressed);
         };
         if !valid_recipient(recipient) {
             return Err(TransportError::Misaddressed);
         }
-        for (upload, length) in media.iter().zip(images.decoded_lengths().await?) {
-            upload.check_size(length)?;
-        }
-        let caption_fits = media.first().is_some_and(media::Upload::accepts_caption)
-            && text.chars().count() <= MAX_CAPTION_CHARS;
-        let caption = suffix.as_deref().and_then(|suffix| {
-            crate::progress::Footer::caption(&text, suffix, MAX_CAPTION_CHARS, TextUnit::Scalar)
-        });
-        let caption_text = caption.as_deref().unwrap_or(&text);
-        let total = images.len();
-        for (accepted, upload) in media.into_iter().enumerate() {
-            let (index, image) = images
-                .next()
-                .await
-                .ok_or(TransportError::Response)?
-                .inspect_err(|error| self.reply_failure(error, accepted))?;
-            let caption =
-                (caption_fits && index == 0 && !caption_text.is_empty()).then_some(caption_text);
-            let sending = receipt.sending(Part::File {
-                index,
-                caption: caption.map(|_| text.len()),
+        let mut accepted = 0;
+        if !images.is_empty() {
+            let with_footer = suffix.as_deref().and_then(|suffix| {
+                crate::progress::Footer::caption(&text, suffix, MAX_CAPTION_CHARS, TextUnit::Scalar)
             });
-            self.send_media(recipient, caption, image, upload, sending)
-                .await
-                .inspect_err(|error| self.reply_failure(error, accepted))?;
-        }
-        if (caption_fits && (footer.is_none() || caption.is_some()))
-            || (total > 0 && text.trim().is_empty() && footer.is_none())
-        {
-            return Ok(());
+            let caption_text = with_footer.as_deref().unwrap_or(&text);
+            let mut files =
+                super::hydration::MediaQueue::prepare(images, receipt, |asset, image| {
+                    let upload = media::Upload::classify(asset, image)?;
+                    upload.check_size(image.decoded_len()?)?;
+                    Ok(upload)
+                })
+                .await?;
+            while let Some((index, (upload, image))) = files.next(receipt).await? {
+                let caption = (index == 0
+                    && upload.accepts_caption()
+                    && !caption_text.is_empty()
+                    && text.chars().count() <= MAX_CAPTION_CHARS)
+                    .then_some(caption_text);
+                let sending = receipt.sending(Part::File {
+                    index,
+                    caption: caption.map(|_| text.len()),
+                });
+                let result = self
+                    .send_media(recipient, caption, image, upload, sending)
+                    .await;
+                if result.is_ok() {
+                    accepted += 1;
+                    if caption.is_some() && with_footer.is_some() {
+                        suffix = None;
+                    }
+                }
+                if let Err(error) = result
+                    && receipt
+                        .file_failed(index, error)
+                        .inspect_err(|error| self.reply_failure(error, accepted))?
+                        .is_break()
+                {
+                    break;
+                }
+            }
+            receipt.remaining_text(&mut text)?;
+            if text.trim().is_empty() && suffix.is_none() {
+                return Ok(());
+            }
         }
         for (index, (part, chunk)) in text_parts(
-            if caption_fits { "" } else { &text },
+            &text,
             suffix.as_deref(),
             MAX_WHATSAPP_TEXT_CHARS,
             TextUnit::Scalar,
-            total > 0,
+            accepted > 0,
         )
         .enumerate()
         {
@@ -1087,7 +1100,7 @@ impl ChatDriver for WhatsappDriver {
             let result = self.send_text(recipient, &chunk, &mut sending).await;
             sending
                 .finish(result)
-                .inspect_err(|error| self.reply_failure(error, total + index))?;
+                .inspect_err(|error| self.reply_failure(error, accepted + index))?;
         }
         Ok(())
     }

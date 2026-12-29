@@ -27,6 +27,8 @@ pub enum JobRefusal {
     Finished(JobId),
     #[error("no subagent {0} of yours in this chat. `jobs` lists them.")]
     NotYourSubagent(SubagentHandle),
+    #[error("{0} is running for somebody else in this chat. You can go on with it when it ends")]
+    RunningForOther(SubagentHandle),
     #[error(
         "subagent {0} already stopped. If its history is available, try `dekopon agent message {0} \"...\"`. If it cannot continue, check its work before starting again."
     )]
@@ -57,6 +59,7 @@ impl JobRefusal {
             | Self::NotYours(_)
             | Self::Finished(_)
             | Self::NotYourSubagent(_)
+            | Self::RunningForOther(_)
             | Self::SubagentEnded(_)
             | Self::Unserved => None,
         }
@@ -67,6 +70,7 @@ pub const FINISHED_JOBS: usize = 256;
 
 #[derive(Deserialize, Serialize)]
 pub struct JobRoom {
+    pub helpers: String,
     pub free: usize,
     pub maximum: usize,
     pub runtime: Duration,
@@ -76,6 +80,7 @@ pub struct JobRoom {
 impl JobRoom {
     pub(crate) fn none(tree: &TreeContext) -> Self {
         Self {
+            helpers: String::new(),
             free: 0,
             maximum: 0,
             runtime: tree.remaining(),
