@@ -109,6 +109,8 @@ spec:
             - --store={{ $mount }}/store
             - --output=json
             - sync
+          env:
+            {{- include "dekopon.podIdEnv" . | nindent 12 }}
           securityContext:
             {{- toYaml $runtimeSecurityContext | nindent 12 }}
           resources:
