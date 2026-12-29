@@ -10,6 +10,7 @@ use crate::{
     },
     session::SessionCancellation,
 };
+use dekopon_agent::progress::FOLLOW_ACTIVITY_DELAY;
 use dekopon_agent::{
     CancelSource, ProgressEvent, ProgressNote, ProgressSink as _, StepCommand, StepOutcome,
 };
@@ -1276,6 +1277,177 @@ async fn a_followed_decline_before_a_note_leaves_no_card() {
     let slack = untagged_reply(SlackExperience::Agent, true, turns).await;
     assert!(slack.of("chat.postMessage").is_empty());
     assert!(slack.of("chat.delete").is_empty());
+}
+
+fn followed_group_card(
+    broker: ResolvedBroker,
+    model: &Arc<InterruptibleModel>,
+    slack: &ScriptedSlack,
+    experience: SlackExperience,
+    working: WorkingReaction,
+) -> tokio::task::JoinHandle<()> {
+    let mut runner = runner_with(broker, Arc::new(Arc::clone(model)), 4);
+    let mut route = route(model_config());
+    let mut liveness = liveness_with(ProgressSurface::Card);
+    let settings = &mut Arc::get_mut(&mut liveness).unwrap().settings;
+    settings.working = working;
+    if experience == SlackExperience::Agent {
+        settings.status = IndicatorSurface::Off;
+    }
+    let mut inbound = owned_slack_message("Compare them", true);
+    inbound.conversation.kind = ConversationKind::GroupDirectMessage;
+    inbound.liveness = Some(target(&inbound.conversation.id));
+    route.indicators.insert(inbound.conversation.kind, liveness);
+    follow_line(&mut runner, &mut route, &mut inbound);
+    tokio::spawn(run_session(
+        runner,
+        route,
+        inbound,
+        slack_with(&slack.base, experience, LivenessConfig::default()).driver(),
+    ))
+}
+
+#[tokio::test]
+async fn a_followed_group_card_declined_before_activity_leaves_slack_quiet() {
+    let directory = temporary();
+    let (broker, _requests) = stub_broker(directory.path(), progress_responses(&[])).await;
+    let model = InterruptibleModel::new([decline_reply()]);
+    let slack = taken();
+    let session = followed_group_card(
+        broker,
+        &model,
+        &slack,
+        SlackExperience::Classic,
+        WorkingReaction::On,
+    );
+    model.wait_until_entered().await;
+    model.release();
+    session.await.unwrap();
+    pass(FOLLOW_ACTIVITY_DELAY).await;
+    assert!(slack.calls.lock().is_empty());
+}
+
+#[tokio::test]
+async fn a_followed_group_card_reacts_on_the_tool_before_the_delay() {
+    followed_card_activity(
+        SlackExperience::Classic,
+        WorkingReaction::On,
+        ReactionAt::Tool,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_followed_group_card_reacts_on_the_delay_before_the_tool() {
+    followed_card_activity(
+        SlackExperience::Classic,
+        WorkingReaction::On,
+        ReactionAt::Delay,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_followed_group_card_keeps_working_off_and_agent_status_off_quiet() {
+    for (experience, working) in [
+        (SlackExperience::Classic, WorkingReaction::Off),
+        (SlackExperience::Agent, WorkingReaction::On),
+    ] {
+        followed_card_activity(experience, working, ReactionAt::Neither).await;
+    }
+}
+
+#[derive(Eq, PartialEq)]
+enum ReactionAt {
+    Tool,
+    Delay,
+    Neither,
+}
+
+async fn followed_card_activity(
+    experience: SlackExperience,
+    working: WorkingReaction,
+    reaction: ReactionAt,
+) {
+    let directory = temporary();
+    let mut responses = progress_responses(&["Comparing"]);
+    let note = responses.pop().unwrap();
+    let (broker, reached, release) = parked_broker(directory.path(), responses, note).await;
+    let first = tool_call(
+        "read",
+        "bash",
+        json!({"doing":"Reading", "command":"printf found"}),
+    );
+    let model = InterruptibleModel::at_request(
+        [
+            first,
+            script_call("chat-progress Comparing"),
+            answer(ANSWER),
+        ],
+        2,
+    );
+    let slack = taken();
+    let deadline = Instant::now() + FOLLOW_ACTIVITY_DELAY;
+    let session = followed_group_card(broker, &model, &slack, experience, working);
+    model.wait_until_entered().await;
+    settle().await;
+    assert!(slack.calls.lock().is_empty());
+    if reaction != ReactionAt::Tool {
+        pass(FOLLOW_ACTIVITY_DELAY / 2).await;
+        settle().await;
+        assert!(slack.calls.lock().is_empty());
+        pass(FOLLOW_ACTIVITY_DELAY / 2).await;
+        if reaction == ReactionAt::Delay {
+            tokio::time::timeout(Duration::from_secs(2), slack.reached("reactions.add", 1))
+                .await
+                .expect("the delay opens the reaction while the model is waiting");
+        }
+    }
+    let before_tool = slack.of("reactions.add");
+    model.release();
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("chat-progress reached the broker");
+    if reaction == ReactionAt::Tool {
+        tokio::time::timeout_at(deadline, slack.reached("reactions.add", 1))
+            .await
+            .expect("tool opens the reaction before the activity delay");
+        settle().await;
+        pass(FOLLOW_ACTIVITY_DELAY).await;
+    }
+    settle().await;
+    let before_note = slack.of("reactions.add");
+    let calls = slack.calls.lock().len();
+    release.notify_one();
+    session.await.unwrap();
+
+    let expected = match reaction {
+        ReactionAt::Tool | ReactionAt::Delay => vec![json!({
+            "channel": CHANNEL, "timestamp": "1700000000.000001", "name": "tangerine"
+        })],
+        ReactionAt::Neither => Vec::new(),
+    };
+    if reaction == ReactionAt::Delay {
+        assert_eq!(before_tool, expected);
+    } else {
+        assert!(before_tool.is_empty());
+    }
+    assert_eq!(before_note, expected);
+    assert_eq!(
+        calls,
+        expected.len(),
+        "only the working reaction before the note"
+    );
+    assert_eq!(slack.of("reactions.add"), expected);
+    assert_eq!(slack.of("reactions.remove"), expected);
+    if !expected.is_empty() {
+        assert_eq!(slack.calls.lock().last().unwrap().0, "reactions.remove");
+    }
+    let posts = slack.of("chat.postMessage");
+    assert_eq!(posts.len(), 2);
+    assert_eq!(rows(&posts[0])[0], row("Reading", "complete"));
+    assert_eq!(rows(&posts[0])[1].0, "Comparing");
+    assert_eq!(posts[1]["text"], ANSWER);
 }
 
 #[tokio::test(flavor = "multi_thread")]
