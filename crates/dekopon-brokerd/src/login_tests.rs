@@ -4,6 +4,7 @@ use dekopon_broker::{
     AssetInvocationResult, Attestation, CredentialAccess, CredentialWarning, LoginGap,
 };
 use dekopon_broker_host::{Streams, asset::AssetInputs};
+use dekopon_broker_protocol::gateway_control::{RequestBody, Verifier};
 use dekopon_capability::InvocationOutcome::{self, Denied, Failed, Succeeded};
 use dekopon_core::SecretUseProposal;
 use dekopon_test_support::{CaptureLayer, provider_fixture};
@@ -192,6 +193,37 @@ impl Deployment {
         deployment
     }
 
+    fn two_requests(&mut self, method: &str, first: &str, get: &str) {
+        write_owner_only(
+            &self.root.path().join("http-probe.wasm"),
+            &two_request_component(method, first, get),
+        );
+        let probe = &mut self.document["capabilities"]["http-probe"];
+        probe["capabilities"] = json!({FETCH: {}});
+        probe["constraints"]["http"]["maxRequests"] = json!(2);
+        self.policies = POLICIES.replace(r#", Dekopon::Action::"http-probe.purge""#, "");
+    }
+
+    fn sign_first_login(&mut self, origin: &str) -> Verifier {
+        use crate::secrets::signed_jwt_tests::{KEY, published};
+        use dekopon_broker_protocol::gateway_control::jwks::{Location, PublishedKeys};
+
+        let root = self.root.path();
+        let jwks = root.join("jwks.json");
+        write_owner_only(&jwks, published().1.to_string().as_bytes());
+        write_owner_only(&root.join("key.pem"), KEY);
+        let issuer = "https://issuer.example";
+        self.secrets[0]["source"] = json!({
+            "kind":"signedJwt", "privateKey":root.join("key.pem"), "iss":issuer, "jwksUri":jwks
+        });
+        self.secrets[0]["bindings"][0]["operation"] = json!("api.access");
+        Verifier::new(
+            issuer.into(),
+            origin.to_owned(),
+            PublishedKeys::new(Location::File(jwks), reqwest::Client::new()),
+        )
+    }
+
     fn config(&self) -> PathBuf {
         self.root.path().join("broker.yaml")
     }
@@ -364,7 +396,7 @@ fn refused(message: &str) -> (InvocationOutcome, Option<String>) {
     (Denied, Some(message.to_owned()))
 }
 
-fn download_component() -> Vec<u8> {
+fn two_request_component(method: &str, first: &str, get: &str) -> Vec<u8> {
     let manifest = json!({
         "apiVersion":"dekopon.dev/provider/v1alpha1", "id":"http-probe",
         "description":"Download fixture", "commandWords":["httpprobe"],
@@ -372,8 +404,6 @@ fn download_component() -> Vec<u8> {
             "effect":"external-write","risk":"High","inputSchema":{"type":"object"}}]
     })
     .to_string();
-    let post = "https://api.example.com/items";
-    let get = "https://a.b.example.com/items";
     wat::parse_str(format!(r#"(component
         (import "dekopon:http/client@1.1.0" (instance $http
             (type $h (record (field "name" string) (field "value" (list u8))))
@@ -397,8 +427,9 @@ fn download_component() -> Vec<u8> {
         (core module $reader
             (import "mem" "memory" (memory 2))
             (import "host" "send" (func $send (param i32 i32 i32 i32 i32 i32 i32 i32 i32)))
-            (data (i32.const 128) "POSTGET")
-            (data (i32.const 256) "{post}")
+            (data (i32.const 128) "{method}")
+            (data (i32.const 160) "GET")
+            (data (i32.const 256) "{first}")
             (data (i32.const 512) "{get}")
             (data (i32.const 1024) "{manifest}")
             (func (export "describe") (result i32)
@@ -406,10 +437,10 @@ fn download_component() -> Vec<u8> {
                 i32.const 4 i32.const {manifest_len} i32.store i32.const 0)
             (func (export "run-command") (param i32 i32 i32) (result i32) unreachable)
             (func (export "invoke") (param i32 i32 i32 i32) (result i32)
-                i32.const 128 i32.const 4 i32.const 256 i32.const {post_len}
+                i32.const 128 i32.const {method_len} i32.const 256 i32.const {first_len}
                 i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 32 call $send
                 i32.const 32 i32.load8_u if unreachable end
-                i32.const 132 i32.const 3 i32.const 512 i32.const {get_len}
+                i32.const 160 i32.const 3 i32.const 512 i32.const {get_len}
                 i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 32 call $send
                 i32.const 32 i32.load8_u if unreachable end
                 i32.const 16))
@@ -422,7 +453,7 @@ fn download_component() -> Vec<u8> {
             (canon lift (core func $reader "invoke") (memory $memory) (realloc $realloc)))
     )"#,
         manifest_len = manifest.len(), manifest = manifest.replace('"', "\\\""),
-        post_len = post.len(), get_len = get.len(),
+        method_len = method.len(), first_len = first.len(), get_len = get.len(),
     )).expect("two-request component")
 }
 
@@ -444,17 +475,15 @@ async fn one_invocation_posts_with_the_exact_login_then_downloads_without_it() {
     .unwrap();
     pin.dns_names = names;
     let mut deployment = Deployment::new(&tls, &["*.example.com", "api.example.com"]);
-    write_owner_only(
-        &deployment.root.path().join("http-probe.wasm"),
-        &download_component(),
+    deployment.two_requests(
+        "POST",
+        "https://api.example.com/items",
+        "https://a.b.example.com/items",
     );
     deployment.document["http"]["nonPublicHttps"] =
         json!(["api.example.com:443", "a.b.example.com:443"]);
-    let probe = &mut deployment.document["capabilities"]["http-probe"];
-    probe["capabilities"] = json!({FETCH: {}});
-    probe["constraints"]["http"]["maxRequests"] = json!(2);
-    probe["constraints"]["http"]["allowedMethods"] = json!(["POST", "GET"]);
-    deployment.policies = POLICIES.replace(r#", Dekopon::Action::"http-probe.purge""#, "");
+    deployment.document["capabilities"]["http-probe"]["constraints"]["http"]["allowedMethods"] =
+        json!(["POST", "GET"]);
     deployment.login(LOGIN_A, "service-a", &[FETCH], "api.example.com");
     deployment.secrets[0]["bindings"][0]["allowedMethods"] = json!(["POST"]);
     deployment.list("http-probe", json!({"default":[LOGIN_A]}));
@@ -496,14 +525,7 @@ async fn one_invocation_posts_with_the_exact_login_then_downloads_without_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signed_login_follows_the_binding_for_named_and_host_selected_requests() {
-    use crate::secrets::signed_jwt_tests::{KEY, published};
-    use dekopon_broker_protocol::{
-        AskedRequest, SendQuestion,
-        gateway_control::{
-            RequestBody, Verifier,
-            jwks::{Location, PublishedKeys},
-        },
-    };
+    use dekopon_broker_protocol::{AskedRequest, SendQuestion};
     use sha2::{Digest as _, Sha256};
 
     let tls = TestTls::new();
@@ -514,22 +536,14 @@ async fn a_signed_login_follows_the_binding_for_named_and_host_selected_requests
         "nonPublicHttps":[a.authority, b.authority],
         "hostCABundles":{(a.authority.clone()):root.join("ca.pem")}
     });
-    let jwks = root.join("jwks.json");
-    write_owner_only(&jwks, published().1.to_string().as_bytes());
-    write_owner_only(&root.join("key.pem"), KEY);
-    let issuer = "https://issuer.example";
-    let operation = "api.access";
-    deployment.secrets[0]["source"] = json!({
-        "kind":"signedJwt", "privateKey":root.join("key.pem"), "iss":issuer, "jwksUri":jwks
-    });
+    let origin = format!("https://{}", a.authority);
+    let verifier = deployment.sign_first_login(&origin);
     let binding = &mut deployment.secrets[0]["bindings"][0];
-    binding["operation"] = json!(operation);
     binding["allowedMethods"] = json!(["GET", "PATCH", "DELETE", "PUT"]);
     binding["allowedPaths"] =
         json!([{"match":"segmentPrefix","path":"/api"},{"match":"exact","path":"/version"}]);
     let http = &mut deployment.document["capabilities"]["http-probe"]["constraints"]["http"];
     http["allowedMethods"] = json!(["GET", "PATCH", "DELETE", "PUT", "OPTIONS"]);
-    let origin = format!("https://{}", a.authority);
     let query = "/api/v1/pods?labelSelector=app%3Dweb";
     let get = json!({"uri":format!("{origin}{query}")});
     let broker = deployment.serving().await;
@@ -571,11 +585,6 @@ async fn a_signed_login_follows_the_binding_for_named_and_host_selected_requests
         assert_eq!(result.result.outcome, Denied, "{method}");
     }
     assert!(a.api.requests.try_recv().is_err() && b.api.requests.try_recv().is_err());
-    let verifier = Verifier::new(
-        issuer.into(),
-        origin.clone(),
-        PublishedKeys::new(Location::File(jwks), reqwest::Client::new()),
-    );
     for (method, path, body, login) in [
         ("GET", query, "", None),
         (
@@ -608,7 +617,7 @@ async fn a_signed_login_follows_the_binding_for_named_and_host_selected_requests
         let authorization = Heard::parse(&request).authorization.unwrap();
         let token = authorization.strip_prefix("Bearer ").unwrap();
         let proof = verifier
-            .verify_http(token, operation, expected)
+            .verify_http(token, "api.access", expected)
             .await
             .unwrap();
         assert_eq!(
@@ -617,6 +626,47 @@ async fn a_signed_login_follows_the_binding_for_named_and_host_selected_requests
         );
     }
     assert!(a.api.requests.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_signed_gets_in_one_invocation_use_fresh_tokens_up_to_the_limit() {
+    let tls = TestTls::new();
+    let service = Service::ok(&tls, 8);
+    let origin = format!("https://{}", service.authority);
+    let target = "/api/v1/pods?labelSelector=app%3Dweb";
+    let uri = format!("{origin}{target}");
+    let mut deployment = Deployment::new(&tls, &[&service.authority, "other.example:443"]);
+    deployment.two_requests("GET", &uri, &uri);
+    deployment.login(LOGIN_A, "service-a", &[FETCH], &service.authority);
+    deployment.needs_none(&[FETCH], &["other.example:443"]);
+    deployment.list("http-probe", json!({"default":[NO_LOGIN, LOGIN_A]}));
+    let verifier = deployment.sign_first_login(&origin);
+    let binding = &mut deployment.secrets[0]["bindings"][0];
+    binding["allowedMethods"] = json!(["GET"]);
+    binding["allowedPaths"] = json!([{"match":"segmentPrefix","path":"/api"}]);
+    binding["allowQuery"] = json!(true);
+
+    let mut tokens = std::collections::BTreeSet::new();
+    for (limit, expected) in [(1, Failed), (2, Succeeded)] {
+        deployment.secrets[0]["bindings"][0]["maxInjections"] = json!(limit);
+        let broker = deployment.serving().await;
+        for login in [None, Some(LOGIN_A)] {
+            let (result, _) = run(&broker.active(), FETCH, json!({}), login).await;
+            assert_eq!(result.result.outcome, expected);
+            for _ in 0..limit {
+                let request = String::from_utf8(service.api.requests.try_recv().unwrap()).unwrap();
+                assert!(request.starts_with(&format!("GET {target} HTTP/1.1\r\n")));
+                let authorization = Heard::parse(&request).authorization.unwrap();
+                let token = authorization.strip_prefix("Bearer ").unwrap();
+                verifier
+                    .verify_http(token, "api.access", RequestBody::Empty)
+                    .await
+                    .unwrap();
+                assert!(tokens.insert(authorization));
+            }
+            assert!(service.api.requests.try_recv().is_err());
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
