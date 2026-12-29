@@ -7,7 +7,7 @@ const EARLY: &str = "1700000000.000100";
 const LATE: &str = "1700000000.000101";
 const REACTOR: &str = "u8other";
 
-fn reaction(name: &str, reply: &str, user: &str) -> Value {
+pub(super) fn reaction(name: &str, reply: &str, user: &str) -> Value {
     events_envelope(
         name,
         json!({
@@ -22,7 +22,7 @@ fn end() -> Value {
     events_envelope("end", direct_message("u9xyz", "1700000000.000300", "done"))
 }
 
-fn slack_api(socket: &SocketMock) -> HttpMock {
+pub(super) fn slack_api(socket: &SocketMock) -> HttpMock {
     let standard = slack_handler(vec![socket.url.clone()]);
     let posts = AtomicUsize::new(100);
     spawn_http_mock(move |path, body| {
@@ -46,7 +46,7 @@ async fn enabled_routes(directory: &Path) -> Arc<RoutingTable> {
     reaction_routes(directory, json!({"mode":"oneShot"})).await
 }
 
-async fn reaction_routes(directory: &Path, memory: Value) -> Arc<RoutingTable> {
+pub(super) fn reaction_document(directory: &Path, memory: Value) -> Value {
     let mut doc = document(directory);
     doc["transports"][0] = json!({"name":"scientist-slack","kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"});
     doc["routes"][0] = json!({
@@ -55,7 +55,11 @@ async fn reaction_routes(directory: &Path, memory: Value) -> Arc<RoutingTable> {
     });
     doc["sessions"] = json!({"memory":{"path":directory.join("journal")},
         "assets":{"path":directory.join("assets")}});
-    let config = resolved(directory, &doc).await;
+    doc
+}
+
+async fn reaction_routes(directory: &Path, memory: Value) -> Arc<RoutingTable> {
+    let config = resolved(directory, &reaction_document(directory, memory)).await;
     Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap())
 }
 

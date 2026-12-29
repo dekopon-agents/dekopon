@@ -773,6 +773,7 @@ pub struct SessionInputs<'a> {
     receipt: Option<ReadReceipt>,
     earlier: &'a [String],
     live_note: Option<&'a str>,
+    live_instruction: Option<String>,
     recorded: Option<&'a str>,
     system: Option<&'a str>,
     limits: PromptLimits,
@@ -848,6 +849,7 @@ impl<'a> SessionInputs<'a> {
             receipt: None,
             earlier: &[],
             live_note: None,
+            live_instruction: None,
             recorded: None,
             system: None,
             limits,
@@ -919,6 +921,12 @@ impl<'a> SessionInputs<'a> {
     #[must_use]
     pub const fn with_live_note(mut self, note: Option<&'a str>) -> Self {
         self.live_note = note;
+        self
+    }
+
+    #[must_use]
+    pub fn with_live_instruction(mut self, instruction: Option<String>) -> Self {
+        self.live_instruction = instruction;
         self
     }
 
@@ -1139,6 +1147,7 @@ where
         receipt,
         earlier,
         live_note,
+        live_instruction,
         recorded,
         system,
         limits,
@@ -1174,12 +1183,8 @@ where
     }
 
     let mut messages = Vec::new();
-    if let Some(system) = system {
-        messages.push(ModelMessage::system(system));
-    }
-    if let Some(listing) = skills::prompt_block(skills) {
-        messages.push(ModelMessage::system(listing));
-    }
+    messages.extend(system.map(ModelMessage::system));
+    messages.extend(skills::prompt_block(skills).map(ModelMessage::system));
     let instructions: &[&'static str] = match reply_mode {
         ReplyMode::Required => &[],
         ReplyMode::Optional => &[OPTIONAL_REPLY_INSTRUCTION],
@@ -1220,6 +1225,7 @@ where
     if memory_notice.is_none() {
         options = options.with_instruction_prefix(stable_system);
     }
+    messages.extend(live_instruction.map(ModelMessage::system));
     let reply_notice = reply_mode.is_optional().then_some(ReplyNotice {
         at: messages.len(),
         without_it,

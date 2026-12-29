@@ -4952,15 +4952,26 @@ async fn session_turn(
         _ => None,
     };
     let authored = leg.system_instructions(authored_instructions.map(str::to_owned));
+    let liveness = route
+        .indicators
+        .get(&message.conversation.kind)
+        .cloned()
+        .unwrap_or_default();
+    let card_route = ProgressShown::of(&liveness.settings) == ProgressShown::Card;
+    let trigger = message
+        .trigger_instructions
+        .as_ref()
+        .map(crate::transport::slack::SlackTrigger::instructions);
+    let (prefix_trigger, live_instruction) = if card_route {
+        (None, trigger.map(str::to_owned))
+    } else {
+        (trigger, None)
+    };
     let instructions = [
         authored.as_deref(),
         assets_note,
-        (mapped_participants && message.trigger_instructions.is_none())
-            .then_some(participants::FRAME),
-        message
-            .trigger_instructions
-            .as_ref()
-            .map(crate::transport::slack::SlackTrigger::instructions),
+        (mapped_participants && prefix_trigger.is_none()).then_some(participants::FRAME),
+        prefix_trigger,
     ]
     .into_iter()
     .flatten()
@@ -5347,16 +5358,10 @@ async fn session_turn(
             session_conversation(&message.conversation),
         );
 
-    let liveness = route
-        .indicators
-        .get(&message.conversation.kind)
-        .cloned()
-        .unwrap_or_default();
     let leg = leg.with_cancel_signal(cancellation.signal());
     let detail = saved_progress_detail(runner, route, message, principal)
         .await
         .unwrap_or(route.progress_detail);
-    let card_route = ProgressShown::of(&liveness.settings) == ProgressShown::Card;
     let step_words = card_route
         && (message.conversation.kind != ConversationKind::DirectMessage
             || detail == ProgressDetail::Plain);
@@ -6216,6 +6221,7 @@ async fn session_turn(
                 .with_receipt(receipt)
                 .with_earlier(&earlier)
                 .with_live_note(live_note.as_deref())
+                .with_live_instruction(live_instruction)
                 .with_native_asset_bytes(native_asset_bytes)
                 .with_memory_notice(memory_notice.as_ref())
                 .with_turn_notice(turn_notice)

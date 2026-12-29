@@ -137,15 +137,17 @@ fn the_turn_notice_precedes_the_optional_reply_instruction_on_wire_and_in_memory
         &RecordingRuntime::new(0),
         SessionInputs::new("msg", limits(1, 1))
             .with_system(Some("rules"))
+            .with_live_instruction(Some("this turn only".into()))
             .with_turn_notice(Some(notice))
             .with_optional_reply(),
-        &[],
+        &[ModelMessage::user("earlier")],
     );
     result.expect("answered");
 
     let request = model.first_request();
-    assert_eq!(request[1].role(), "system");
-    assert_eq!(request[1].content(), Some(expected.as_str()));
+    assert_eq!(model.observed_options.lock()[0].stable_prefix(), Some(2));
+    assert_eq!(request[2], ModelMessage::system("this turn only"));
+    assert_eq!(request[3], ModelMessage::system(&expected));
     assert!(expected.contains("chat slack get last 20"));
     assert_eq!(
         captured.expect("the turn was captured").original[0],

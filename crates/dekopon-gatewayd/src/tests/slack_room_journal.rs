@@ -2116,12 +2116,7 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
         answer("F-REPLY"),
         answer("A2-REPLY"),
     ]);
-    let requests = Arc::new(Requests::default());
-    let model = Arc::new(RecordingModel {
-        script: ScriptedModel(Arc::clone(&script)),
-        requests: Arc::clone(&requests),
-    });
-    let mut runner = journaled_runner(broker, Arc::new(model), journal.path());
+    let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&script)), journal.path());
     let store = durable_store(directory.path());
     Arc::get_mut(&mut runner).unwrap().durable = Some(Arc::clone(&store));
     let (mut route, followed) = followed_room(&mut runner, "FOLLOW-ROOT");
@@ -2174,20 +2169,18 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
         )
         .unwrap();
     run_session(runner, route, last, driver).await;
-    let recorded = requests.0.lock().clone();
-    assert_eq!(recorded.len(), 4);
-    let tools = script.tools.lock().clone();
-    let heads = recorded[1..]
-        .iter()
-        .map(|(messages, _)| {
-            messages
-                .iter()
-                .take_while(|message| message.starts_with("system\n"))
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(heads[0].len(), 2, "the system prompt and the memory notice");
+    assert_eq!(script.requests(), 4);
+    super::slack_card::assert_shared_card_prefix(&script, 1);
+    let first = script.prompt(1);
+    assert_eq!(
+        first
+            .iter()
+            .take_while(|(role, _)| role == "system")
+            .count(),
+        2,
+        "the system prompt and the memory notice"
+    );
+    let tools = script.tools.lock();
     assert!(
         tools[1]
             .iter()
@@ -2195,15 +2188,6 @@ async fn a_follow_rooms_turns_share_tools_and_the_head_before_history() {
     );
     let bash = tools[1].iter().find(|tool| tool.name == "bash").unwrap();
     assert!(bash.description.contains("`wake`, `ask`"));
-    assert!(bash.parameters["properties"]["doing"].is_object());
-    for measured in 2..=3 {
-        assert_eq!(
-            serde_json::to_string(&tools[measured]).unwrap(),
-            serde_json::to_string(&tools[1]).unwrap(),
-            "tools of request {measured}"
-        );
-        assert_eq!(heads[measured - 1], heads[0], "head of request {measured}");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
