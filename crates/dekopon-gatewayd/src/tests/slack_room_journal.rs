@@ -546,11 +546,11 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     };
     second.message_id = MessageId::Follow(second_id.into(), invitation);
     let stranger_id = "1700000000.000004";
-    let mut stranger = room_message("u3", stranger_id, stranger_id, "09:20");
+    let mut stranger = room_message("u3", stranger_id, stranger_id, "Jetty");
     stranger.text.push_str("\nPRIVATE-PREVIEW");
-    stranger.slack_room_text = Some(crate::transport::SlackRoomText::WithPreview("09:20".into()));
+    stranger.slack_room_text = Some(crate::transport::SlackRoomText::WithPreview("Jetty".into()));
     stranger.assets = vec![pending("PRIVATE-FILE", "text/plain", 10)];
-    let quoted = "[gateway: untagged room post from u3, not registered here]\n\"09:20\"";
+    let quoted = "[gateway: untagged room post from u3, not registered here]\n\"Jetty\"";
     stranger.message_id = MessageId::Follow(stranger_id.into(), invitation);
     let third = room_message(
         "u4",
@@ -651,7 +651,7 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     assert!(
         prompt.contains("ROOM-TOOL-OUTPUT")
             && !prompt.contains("PRIVATE-")
-            && prompt.matches("09:20").count() == 1
+            && prompt.matches("Jetty").count() == 1
             && prompt.matches(quoted).count() == 1,
         "{prompt}"
     );
