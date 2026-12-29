@@ -3470,57 +3470,97 @@ fn identity_directory_rejects_duplicates_and_resolves_exactly() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_capability_without_a_constraint_set_fails_closed_at_both_layers() {
-    let error = TestBroker::new(
-        "broker-unconstrained-capability",
-        probe_registry(BrokerHostLimits::default()).await,
-        probe_engine(
-            &probe_policy("caller", "provider-test", "cli-probe.reverse"),
-            ["caller"],
-        ),
-        catalog([(
-            "cli-probe.upper",
-            set("cli-probe", ExecutionConstraints::default()),
-        )]),
+    let registry = probe_registry(BrokerHostLimits::default()).await;
+    let world = PolicyWorld::new(
+        [principal("caller")],
+        registry
+            .capabilities()
+            .map(|(provider, capability)| (capability.id.clone(), provider.clone())),
     )
-    .build()
-    .expect_err("a grant nothing knows how to execute must refuse startup");
-    assert!(matches!(
-        error,
-        BrokerBuildError::UnconstrainedCapability { capability } if capability.as_str() == "cli-probe.reverse"
-    ));
-
-    let unscoped = r#"@id("caller-unconstrained")
-        permit(principal == Dekopon::Principal::"caller", action, resource);"#;
-    for (leniency, policy) in [
-        (Leniency::Strict, unscoped.to_owned()),
-        (
-            Leniency::Tolerant,
-            probe_policy("caller", "provider-test", "cli-probe.reverse"),
-        ),
-    ] {
-        let (broker, warnings) = TestBroker::new(
+    .unwrap()
+    .with_action_groups(
+        [(
+            "test:commands".into(),
+            ["cli-probe.reverse".parse().unwrap()].into(),
+        )]
+        .into(),
+    );
+    let start = |action: &str, commands: &[&str], leniency| {
+        let policy = format!(
+            r#"{}
+               @id("caller-commands")
+               permit(principal == Dekopon::Principal::"caller",
+                      {action}, resource == Dekopon::Provider::"cli-probe");"#,
+            agent_prompt_policy("caller", "provider-test", GATEWAY)
+        );
+        TestBroker::new(
             "broker-unconstrained-capability",
-            probe_registry(BrokerHostLimits::default()).await,
-            probe_engine(&policy, ["caller"]),
-            catalog([(
-                "cli-probe.upper",
-                set("cli-probe", ExecutionConstraints::default()),
-            )]),
+            registry.clone(),
+            PolicyEngine::new(&policy, &world).unwrap(),
+            catalog(
+                commands
+                    .iter()
+                    .map(|&command| (command, set("cli-probe", ExecutionConstraints::default()))),
+            ),
         )
         .start(leniency)
-        .expect("an unnamed or tolerated unexecutable grant starts");
+    };
+    let upper = &["cli-probe.upper"];
+    let both = &["cli-probe.upper", "cli-probe.reverse"];
+    let unused = StartupWarning::UnreachableCapability {
+        capability: "cli-probe.upper".parse().unwrap(),
+    };
+    let missing = StartupWarning::UnconstrainedCapability {
+        capability: "cli-probe.reverse".parse().unwrap(),
+    };
+    for leniency in [Leniency::Strict, Leniency::Tolerant] {
+        let (_, warnings) = start(
+            r#"action == Dekopon::Action::"cli-probe.upper""#,
+            upper,
+            leniency,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    let named = [
+        r#"action == Dekopon::Action::"cli-probe.reverse""#,
+        r#"action in Dekopon::Action::"test:commands""#,
+        r#"action in [Dekopon::Action::"test:commands", Dekopon::Action::"cli-probe.reverse"]"#,
+    ];
+    for action in named {
+        let error = start(action, upper, Leniency::Strict).expect_err(action);
+        assert!(matches!(
+            error,
+            BrokerBuildError::UnconstrainedCapability { capability }
+                if capability.as_str() == "cli-probe.reverse"
+        ));
+        for leniency in [Leniency::Strict, Leniency::Tolerant] {
+            let (broker, warnings) = start(action, both, leniency).unwrap();
+            assert_eq!(warnings, std::slice::from_ref(&unused), "{action}");
+            let listed = broker.capabilities(&session("caller", "provider-test"));
+            assert!(
+                matches!(listed.as_slice(), [only] if only.capability.id.as_str() == "cli-probe.reverse")
+            );
+        }
+    }
+
+    let expected = [unused, missing];
+    for (action, leniency) in [
+        ("action", Leniency::Strict),
+        (
+            r#"action in Dekopon::Action::"cli-probe:*""#,
+            Leniency::Strict,
+        ),
+    ]
+    .into_iter()
+    .chain(named.map(|action| (action, Leniency::Tolerant)))
+    {
+        let (broker, warnings) = start(action, upper, leniency).unwrap();
         if leniency == Leniency::Tolerant {
-            assert_eq!(warnings.len(), 2, "{warnings:?}");
-            assert!(matches!(
-                &warnings[0],
-                StartupWarning::UnreachableCapability { capability }
-                    if capability.as_str() == "cli-probe.upper"
-            ));
-            assert!(matches!(
-                &warnings[1],
-                StartupWarning::UnconstrainedCapability { capability }
-                    if capability.as_str() == "cli-probe.reverse"
-            ));
+            assert_eq!(warnings, expected, "{action}");
+        } else {
+            assert!(warnings.is_empty(), "{warnings:?}");
         }
         let result = invoke_as(
             &broker,
