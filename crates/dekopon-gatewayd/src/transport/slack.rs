@@ -6038,24 +6038,23 @@ mod driver_tests {
         let mock = spawn_files_mock(|path, _| (path == SHARE).then(|| (429, Value::Null)));
         let replier = replier(&mock.base, SlackExperience::Classic);
         let (target, stop) = (answer_target(), CancelSignal::never());
-        // The first post waits after its own refusal, and the second before its first try.
-        for _ in 0..2 {
+        for phase in ["after the 429", "before the first share attempt"] {
             let mut receipt = Receipt::default();
             let mut sent = Sent::new(&mut receipt);
             tokio::select! {
                 posted = replier.post_now(&target, two_kittens(), &stop, &mut sent) => {
-                    panic!("{posted:?}")
+                    panic!("{phase}: {posted:?}")
                 }
                 () = async {
-                    while replier.pauses.until("files.completeUploadExternal").is_none() {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::timeout(Duration::from_secs(10), replier.waiting_on_pause())
+                        .await
+                        .expect(phase);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 } => {}
             }
-            assert_eq!(sent.receipt.files(), [Attempt::Held; 2]);
-            assert!(!sent.rate_limit_wait.is_zero());
-            assert_eq!(shares(&mock), 1);
+            assert_eq!(sent.receipt.files(), [Attempt::Held; 2], "{phase}");
+            assert!(!sent.rate_limit_wait.is_zero(), "{phase}");
+            assert_eq!(shares(&mock), 1, "{phase}");
         }
     }
 
