@@ -96,7 +96,8 @@ mod ast;
 mod builtins;
 pub use builtins::{BuiltinPage, builtin_pages};
 mod interp;
-pub use interp::failures::{CommandCounts, CommandSummary, FailedCommands, ScriptFailures};
+pub use dekopon_process::CommandSummary;
+pub use interp::failures::{CommandCounts, FailedCommands, ScriptFailures};
 mod job;
 pub use job::{
     FINISHED_JOBS, JobCompletion, JobControl, JobOutput, JobRead, JobRefusal, JobResult, JobRoom,

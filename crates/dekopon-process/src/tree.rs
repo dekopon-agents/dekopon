@@ -12,7 +12,7 @@ use std::{
 };
 
 use crate::{CancelSignal, LimitExceeded, Limits, ShellThreads, UsageMeter};
-use dekopon_concurrency::{AsyncMutex, Backpressure};
+use dekopon_concurrency::{AsyncMutex, Backpressure, Mutex};
 use serde::{Deserialize, Serialize};
 use tokio::time::Sleep;
 
@@ -280,10 +280,49 @@ impl Allowance {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct CommandSummary {
+    pub failed: u64,
+    pub exited_nonzero: u64,
+    pub first: Vec<CommandError>,
+}
+
+#[derive(Debug)]
+pub struct CommandError {
+    pub command: String,
+    pub reason: String,
+    pub span_id: Option<[u8; 8]>,
+}
+
+impl CommandSummary {
+    const LIMIT: usize = 3;
+
+    pub fn record_failure(&mut self, example: impl FnOnce() -> CommandError) {
+        self.failed += 1;
+        if self.first.len() < Self::LIMIT {
+            self.first.push(example());
+        }
+    }
+
+    pub fn append(&mut self, other: Self) {
+        self.failed += other.failed;
+        self.exited_nonzero += other.exited_nonzero;
+        self.first.extend(
+            other
+                .first
+                .into_iter()
+                .take(Self::LIMIT.saturating_sub(self.first.len())),
+        );
+    }
+}
+
 // A write end of the socket to the process a script runs in. A script that one of its commands'
 // providers starts joins that process through it.
 #[derive(Clone, Debug)]
-pub struct ProcessLink(pub Arc<AsyncMutex<OwnedFd, Backpressure>>);
+pub struct ProcessLink {
+    pub socket: Arc<AsyncMutex<OwnedFd, Backpressure>>,
+    pub commands: Arc<Mutex<CommandSummary>>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScriptOrigin {

@@ -125,6 +125,7 @@ impl CapabilityInvoker for Provider {
             "nested-call",
             "nested-steps",
             "own-script",
+            "wait-note",
         ]
         .map(str::to_owned)
         .into()
@@ -222,6 +223,11 @@ impl CapabilityInvoker for Provider {
                     .count();
                 let mut stdout = UnixStream::from(streams.stdout);
                 writeln!(stdout, "{taken} taken").unwrap();
+                CapabilityCallResult::Succeeded
+            }
+            "wait-note" => {
+                let expected = call.argv[0].to_string();
+                within(|| self.notes.lock().iter().any(|(note, _)| note == &expected));
                 CapabilityCallResult::Succeeded
             }
             "own-script" => {
@@ -1431,6 +1437,62 @@ fn only_noisy_provider_failures_neither_tested_nor_returned_are_named() {
         );
         assert_eq!(outcome.output, output, "{script}");
         assert_eq!(outcome.failed_commands.line().as_deref(), line, "{script}");
+    }
+}
+
+#[test]
+fn a_providers_checked_commands_count_without_warning_the_caller() {
+    let outcome = interpreter(Limits::default()).run(
+        "own-script 'gh X || true; rg nomatch || true'",
+        &Provider::default(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(outcome.output, "");
+    assert_eq!(outcome.failed_commands.line(), None);
+    let commands = outcome.failed_commands.commands;
+    assert_eq!(commands.failed, 1);
+    assert_eq!(commands.exited_nonzero, 1);
+    assert_eq!(commands.first.len(), 1);
+    assert_eq!(commands.first[0].command, "gh X");
+    assert_eq!(commands.first[0].reason, "exit 3: error");
+}
+
+#[test]
+fn nested_failures_are_sampled_when_commands_end_even_while_the_child_still_runs() {
+    let (spans, _guard) = ExportedSpans::install();
+    let outcome = interpreter(Limits::default()).run(
+        r#"gh 2 || true;
+           own-script 'own-script "gh X || true; progress child; wait-note root";
+                       gh 130 || true; gh pipe >/dev/null || true' |
+             { wait-note child; git 4 || true; progress root; };
+           gh 5 || true"#,
+        &Provider::default(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    let commands = outcome.failed_commands.commands;
+    assert_eq!(commands.failed, 4, "{commands:?}");
+    assert_eq!(commands.exited_nonzero, 0);
+    assert_eq!(commands.first.len(), 3);
+    let expected = [("gh", "2", 2), ("gh", "X", 3), ("git", "4", 4)];
+    for (failure, (word, arg, status)) in commands.first.iter().zip(expected) {
+        let arguments = serde_json::json!([arg]).to_string();
+        let reason = format!("exit {status}: error");
+        let span = spans
+            .find(
+                "shell.command",
+                &[
+                    ("shell.command.name", word),
+                    ("shell.command.arguments", &arguments),
+                    ("shell.command.error", &reason),
+                ],
+            )
+            .unwrap();
+        assert_eq!(failure.command, format!("{word} {arg}"));
+        assert_eq!(failure.reason, reason);
+        assert_eq!(
+            failure.span_id,
+            Some(span.span_context.span_id().to_bytes())
+        );
     }
 }
 

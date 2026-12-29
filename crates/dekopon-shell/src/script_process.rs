@@ -16,7 +16,7 @@ use std::{
 };
 
 use dekopon_broker_protocol::{DescriptorStream, FrameLimits, HARD_MAX_FRAME_BYTES, ProtocolError};
-use dekopon_concurrency::AsyncMutex;
+use dekopon_concurrency::{AsyncMutex, Mutex};
 use dekopon_core::{env_file::SCRIPT_PROCESS_MARKER, error_chain, tool_output::Strategy};
 use dekopon_process::{
     AssetChange, CancelHandle, CancelSignal, ExitCode, JobArtifacts, LimitExceeded, Limits,
@@ -271,7 +271,7 @@ async fn tell(
     message: &ToProcess,
     descriptors: &[BorrowedFd<'_>],
 ) -> Result<(), ProtocolError> {
-    let socket = link.0.lock().await;
+    let socket = link.socket.lock().await;
     let copy = socket
         .try_clone()
         .map_err(|source| ProtocolError::Io { source })?;
@@ -442,7 +442,7 @@ impl<'env> Host<'env> {
         scope: &'scope Scope<'scope, 'env>,
         connection: &mut Connection,
         output: &mut OutputBuffer,
-        replay: &mut Replay,
+        replay: &mut Replay<'_>,
         returned: &mut Returned,
     ) -> End {
         let mut loans = Loans::new(self.tree);
@@ -877,7 +877,13 @@ fn connect(
 ) -> Result<Connection, ProcessError> {
     let program = EXECUTABLE.get().ok_or(ProcessError::NoExecutable)?;
     let (ours, theirs) = Streams::socket_pair().map_err(|error| unstarted(&error))?;
-    let link = linked(&ours)?;
+    let link = linked(
+        &ours,
+        Arc::new(Mutex::new(
+            "shell.commands",
+            crate::CommandSummary::default(),
+        )),
+    )?;
     let process = ScriptProcess::spawn(program, theirs)?;
     let sent: Vec<_> = attached.into_iter().collect();
     let control = tree.shell_threads().runtime().block_on(async {
@@ -948,7 +954,7 @@ impl Script<'_> {
         let (end, _) = self.supervised(&mut output, None, |script, tree| {
             let start = script.start(text, None, tree);
             let (ours, theirs) = Streams::socket_pair().map_err(|error| unstarted(&error))?;
-            let link = linked(&ours)?;
+            let link = linked(&ours, Arc::clone(&process.commands))?;
             let sent: Vec<_> = std::iter::once(theirs)
                 .chain(stdin)
                 .map(OwnedFd::from)
@@ -985,7 +991,7 @@ impl Script<'_> {
             .and_then(|()| connect(&self, &mut tree).map_err(FatalError::Process));
         let stopped_calls = dekopon_concurrency::Mutex::new("shell.stopped_calls", Vec::new());
         let desk = jobs::Desk::new();
-        let mut replay = Replay::default();
+        let mut commands = crate::CommandSummary::default();
         let mut returned = Returned::default();
         let host = Host {
             job,
@@ -997,11 +1003,13 @@ impl Script<'_> {
             desk: &desk,
         };
         let ended = connected.and_then(|mut connection| {
+            let shared = Arc::clone(&connection.link.commands);
+            let mut replay = Replay::new(&shared);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "owner: this run, which joins every command thread before returning; bound: one ShellThreads permit each"
             )]
-            thread::scope(|scope| {
+            let result = thread::scope(|scope| {
                 let end = tree.shell_threads().runtime().block_on(host.serve(
                     scope,
                     &mut connection,
@@ -1018,12 +1026,18 @@ impl Script<'_> {
                     over.cancel();
                 }
                 ended
-            })
+            });
+            if let Err(fatal) = &result {
+                replay.close_all(fatal);
+            }
+            if connection.process.is_some() {
+                commands = std::mem::take(&mut *shared.lock());
+            }
+            result
         });
         let mut end = match ended {
             Ok(end) => end,
             Err(fatal) => {
-                replay.close_all(&fatal);
                 output.push_stopped(&std::mem::take(&mut *stopped_calls.lock()));
                 output.diagnostic(&fatal_message(&fatal));
                 ScriptEnd {
@@ -1032,7 +1046,7 @@ impl Script<'_> {
                 }
             }
         };
-        end.failed_commands.commands = replay.commands;
+        end.failed_commands.commands = commands;
         output.finish();
         (end, returned)
     }
@@ -1166,12 +1180,18 @@ fn unstarted(error: &dyn std::error::Error) -> ProcessError {
     ProcessError::Unstarted(error_chain(error))
 }
 
-fn linked(socket: &UnixStream) -> Result<ProcessLink, ProcessError> {
+fn linked(
+    socket: &UnixStream,
+    commands: Arc<Mutex<crate::CommandSummary>>,
+) -> Result<ProcessLink, ProcessError> {
     let copy = socket.try_clone().map_err(|error| unstarted(&error))?;
-    Ok(ProcessLink(Arc::new(AsyncMutex::backpressure(
-        "shell.script_process.link",
-        OwnedFd::from(copy),
-    ))))
+    Ok(ProcessLink {
+        commands,
+        socket: Arc::new(AsyncMutex::backpressure(
+            "shell.script_process.link",
+            OwnedFd::from(copy),
+        )),
+    })
 }
 
 fn concluded(

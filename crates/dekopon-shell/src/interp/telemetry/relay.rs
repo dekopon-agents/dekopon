@@ -1,5 +1,7 @@
 use std::{collections::BTreeMap, fmt};
 
+use dekopon_concurrency::Mutex;
+use dekopon_process::{CommandError, CommandSummary};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -165,6 +167,39 @@ struct Command {
 }
 
 impl Command {
+    fn ended(self, span: &tracing::Span, commands: &Mutex<CommandSummary>) {
+        if matches!(self.status, 0 | 130 | 141) {
+            return;
+        }
+        let Some(reason) = self.error else {
+            commands.lock().exited_nonzero += 1;
+            return;
+        };
+        commands.lock().record_failure(|| {
+            let mut command = self.name;
+            if let Some(arguments) = self.arguments {
+                match serde_json::from_str::<Vec<String>>(&arguments) {
+                    Ok(args) => {
+                        for arg in args {
+                            command.push(' ');
+                            command.push_str(&arg);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "shell.command.arguments.cut");
+                        command.push(' ');
+                        command.push_str(&arguments);
+                    }
+                }
+            }
+            CommandError {
+                command,
+                reason,
+                span_id: dekopon_telemetry::span_trace_context(span).map(|parts| parts.span_id),
+            }
+        });
+    }
+
     fn record(&mut self, fields: &mut Fields) {
         if let Some(Value::String(args)) = fields.0.remove("shell.command.arguments") {
             self.arguments = Some(args);
@@ -191,14 +226,21 @@ impl Drop for OpenSpan {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Replay {
+pub(crate) struct Replay<'a> {
     open: IndexMap<u64, OpenSpan>,
     pipelines: BTreeMap<u64, u64>,
-    pub(crate) commands: crate::CommandSummary,
+    commands: &'a Mutex<CommandSummary>,
 }
 
-impl Replay {
+impl<'a> Replay<'a> {
+    pub(crate) fn new(commands: &'a Mutex<CommandSummary>) -> Self {
+        Self {
+            open: IndexMap::new(),
+            pipelines: BTreeMap::new(),
+            commands,
+        }
+    }
+
     pub(crate) fn span(&self, id: Option<u64>) -> tracing::Span {
         id.and_then(|id| self.open.get(&id))
             .map_or_else(tracing::Span::current, |open| open.span.clone())
@@ -249,13 +291,7 @@ impl Replay {
                     if fields.0.contains_key(OUTCOME)
                         && let Some(command) = open.command.take()
                     {
-                        self.commands.ended(
-                            &open.span,
-                            command.name,
-                            command.arguments,
-                            command.status,
-                            command.error,
-                        );
+                        command.ended(&open.span, self.commands);
                     }
                 }
             }
@@ -274,15 +310,10 @@ impl Replay {
     pub(crate) fn close_all(&mut self, fatal: &super::FatalError) {
         // Worker IDs can be reused, so close children first by reversing opening order.
         while let Some((_, mut open)) = self.open.pop() {
-            if let Some(command) = open.command.take() {
-                let status = super::fatal_exit_code(fatal);
-                self.commands.ended(
-                    &open.span,
-                    command.name,
-                    command.arguments,
-                    status.get().into(),
-                    super::fatal_reason(fatal),
-                );
+            if let Some(mut command) = open.command.take() {
+                command.status = super::fatal_exit_code(fatal).get().into();
+                command.error = super::fatal_reason(fatal);
+                command.ended(&open.span, self.commands);
             }
             for &field in &open.unsettled {
                 if field == OUTCOME {
@@ -326,7 +357,8 @@ mod tests {
             FatalError::OutOfMemory,
             FatalError::Limit(LimitExceeded::Cancelled),
         ] {
-            let mut replay = Replay::default();
+            let commands = Mutex::new("shell.commands", CommandSummary::default());
+            let mut replay = Replay::new(&commands);
             replay.apply(TraceEvent::Open {
                 id: 1,
                 parent: None,
@@ -334,13 +366,14 @@ mod tests {
                 fields: Fields::default(),
             });
             replay.close_all(&fatal);
-            assert_eq!(replay.commands.exited_nonzero, 0);
+            let commands = commands.lock();
+            assert_eq!(commands.exited_nonzero, 0);
             if matches!(fatal, FatalError::Limit(LimitExceeded::Cancelled)) {
-                assert_eq!(replay.commands.failed, 0);
+                assert_eq!(commands.failed, 0);
             } else {
-                assert_eq!(replay.commands.failed, 1);
+                assert_eq!(commands.failed, 1);
                 assert_eq!(
-                    replay.commands.first[0].reason,
+                    commands.first[0].reason,
                     format!(
                         "exit {}: {}",
                         super::super::fatal_exit_code(&fatal),
