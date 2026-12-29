@@ -57,14 +57,91 @@ fn write_check_config(config: &std::path::Path) {
 
 pub(super) fn responses(name: &str) -> (Vec<u8>, Vec<u8>) {
     let bytes = std::fs::read(dekopon_test_support::provider_fixture(name)).expect("component");
-    let (manifest, _) = manifest_response(&bytes);
+    component_responses(&bytes)
+}
+
+fn component_responses(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let (manifest, _) = manifest_response(bytes);
     let mut blob = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         bytes.len()
     )
     .into_bytes();
-    blob.extend_from_slice(&bytes);
+    blob.extend_from_slice(bytes);
     (manifest, blob)
+}
+
+#[test]
+fn provider_sync_installs_and_locked_sync_rejects_a_changed_set() {
+    use super::env_file::{private_directory, write_owner_only};
+    use dekopon_brokerd::ProviderLock;
+    use serde_json::Value;
+    use std::{fs, process::Command};
+
+    let component = fs::read(dekopon_test_support::provider_fixture(
+        "cli-probe-provider.wasm",
+    ))
+    .expect("component");
+    let (manifest, blob) = component_responses(&component);
+    let tls = test_tls::TestTls::new();
+    let mut registry = test_tls::TokenApi::serving(&tls, vec![manifest, blob]);
+    let authority = registry.endpoint.trim_start_matches("https://");
+    let source = format!("{authority}/test/provider:1.0.0");
+    let desired = format!(
+        "apiVersion: dekopon.dev/provider-set/v1alpha1\nproviders:\n  - source: {source}\n"
+    );
+    let root = private_directory();
+    let set = root.path().join("providers.yaml");
+    let lock = root.path().join("providers.lock.yaml");
+    let store = root.path().join("store");
+    let bundle = root.path().join("ca.pem");
+    write_owner_only(&set, desired.as_bytes());
+    write_owner_only(&bundle, tls.ca_pem.as_bytes());
+
+    let mut sync = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"));
+    sync.args(["provider", "sync", "--output=json", "--provider-set"])
+        .arg(&set)
+        .arg("--lock-file")
+        .arg(&lock)
+        .arg("--store")
+        .arg(&store)
+        .env("DEKOPON_REGISTRY_CA_BUNDLE", bundle)
+        .env("RUST_LOG", "warn");
+    let output = sync.output().expect("run sync");
+    assert!(output.status.success(), "{output:?}");
+    let lock: ProviderLock = serde_yaml::from_slice(&fs::read(lock).expect("lock")).expect("YAML");
+    let [provider] = &lock.providers[..] else {
+        panic!("expected one locked provider")
+    };
+    assert_eq!(provider.source, source);
+    let digest = &provider.component_digest;
+    let hex = digest.strip_prefix("sha256:").expect("component digest");
+    let installed = store.join("blobs/sha256").join(format!("{hex}.wasm"));
+    assert!(fs::read(installed).expect("installed component") == component);
+    let report: Value = serde_json::from_slice(&output.stdout).expect("sync report");
+    assert_eq!(report["providers"], 1);
+    assert_eq!(report["fetched"], 1);
+    assert_eq!(report["lockChanged"], true);
+    for path in ["manifests/1.0.0", &format!("blobs/{digest}")] {
+        let request = registry.requests.try_recv().expect("registry request");
+        let request = String::from_utf8(request).expect("HTTP request");
+        assert!(request.starts_with(&format!("GET /v2/test/provider/{path} HTTP/1.1\r\n")));
+        assert!(!request.to_ascii_lowercase().contains("\r\nauthorization:"));
+    }
+
+    write_owner_only(
+        &set,
+        format!("{desired}  - source: {authority}/test/other:1.0.0\n").as_bytes(),
+    );
+    registry.finish().expect("registry served both requests");
+    drop(registry);
+    let output = sync.arg("--locked").output().expect("run locked sync");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 diagnostic");
+    assert!(
+        stderr.contains("provider set changed relative to the lock"),
+        "{stderr}"
+    );
 }
 
 #[test]

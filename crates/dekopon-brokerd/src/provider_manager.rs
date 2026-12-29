@@ -1685,13 +1685,8 @@ impl RegistryClient {
         })
     }
 
-    async fn fetch_token(
-        &self,
-        reference: &OciReference,
-        challenge: &str,
-    ) -> Result<RegistryToken, ProviderManagerError> {
-        let challenge = parse_bearer_challenge(challenge)?;
-        let mut realm = Url::parse(&challenge.realm).map_err(|source| {
+    fn token_realm(&self, realm: &str) -> Result<Url, ProviderManagerError> {
+        let realm = Url::parse(realm).map_err(|source| {
             ProviderManagerError::registry_source(
                 "OCI registry token realm is not a valid URL",
                 source,
@@ -1705,6 +1700,16 @@ impl RegistryClient {
                 ));
             }
         }
+        Ok(realm)
+    }
+
+    async fn fetch_token(
+        &self,
+        reference: &OciReference,
+        challenge: &str,
+    ) -> Result<RegistryToken, ProviderManagerError> {
+        let challenge = parse_bearer_challenge(challenge)?;
+        let mut realm = self.token_realm(&challenge.realm)?;
         {
             let mut query = realm.query_pairs_mut();
             if let Some(service) = &challenge.service {
