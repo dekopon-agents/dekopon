@@ -701,9 +701,12 @@ mod tests {
             .unwrap();
         let charges = capture.events_where("meter", &[("message", "model call charged")]);
         assert_eq!(charges.len(), 1);
-        for record in [span, &charges[0]] {
+        for (record, effort) in [
+            (span, "gen_ai.request.reasoning.level"),
+            (&charges[0], "model.effort"),
+        ] {
             assert_eq!(record.field("model.name"), Some("local"), "{kind}");
-            assert_eq!(record.field("model.effort"), expected, "{kind}");
+            assert_eq!(record.field(effort), expected, "{kind}");
         }
         assert!(
             records

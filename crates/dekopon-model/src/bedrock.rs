@@ -252,7 +252,7 @@ impl Provider for BedrockClient {
         self.http
             .generation(
                 (&self.name, &self.model),
-                "bedrock",
+                Backend::Bedrock,
                 "converse-stream",
                 request.options,
                 async {

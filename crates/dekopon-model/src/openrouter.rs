@@ -223,15 +223,15 @@ impl OpenRouterClient {
     fn record_settings(&self, secrets: DiagnosticSecrets<'_>) {
         let span = tracing::Span::current();
         span.record(
-            "generation.max_output_tokens",
-            settings::Generation::output_limit(self.settings.generation.as_ref()),
+            "gen_ai.request.max_tokens",
+            i64::from(settings::Generation::output_limit(self.settings.generation.as_ref()).get()),
         );
         if let Some(generation) = &self.settings.generation {
             if let Some(value) = generation.temperature {
-                span.record("generation.temperature", value);
+                span.record("gen_ai.request.temperature", value);
             }
             if let Some(value) = generation.top_p {
-                span.record("generation.top_p", value);
+                span.record("gen_ai.request.top_p", value);
             }
         }
         if let Some(routing) = &self.settings.routing {
@@ -382,7 +382,7 @@ impl Provider for OpenRouterClient {
         self.http
             .generation(
                 (&self.name, &self.model),
-                "openrouter",
+                crate::model::Backend::OpenRouter,
                 "chat-completions",
                 request.options,
                 async {
@@ -726,7 +726,7 @@ impl RouterStream {
             self.response_id = Some(id);
         }
         for (field, slot, value) in [
-            ("model.returned", &mut self.model, chunk.model),
+            ("gen_ai.response.model", &mut self.model, chunk.model),
             ("model.upstream", &mut self.provider, chunk.provider),
         ] {
             if let Some(value) = value

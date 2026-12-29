@@ -1570,6 +1570,7 @@ impl BufferedHttpClient {
     fn open_request_span(&mut self, request: &Request) -> tracing::Span {
         let span = tracing::info_span!(
             "http.request",
+            otel.kind = "client",
             "http.request.method" = tracing::field::Empty,
             "server.address" = tracing::field::Empty,
             "http.response.status_code" = tracing::field::Empty,

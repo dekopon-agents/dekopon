@@ -138,6 +138,9 @@ async fn a_turn_exports_its_status_and_reply_calls_and_a_connection_open_is_a_ro
         "nothing was skipped"
     );
     let calls = requests(&exported);
+    for call in &calls {
+        assert_eq!(call.span_kind, opentelemetry::trace::SpanKind::Client);
+    }
     let of = |method: &str| {
         calls
             .iter()

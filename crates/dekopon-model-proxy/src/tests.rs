@@ -435,13 +435,49 @@ async fn a_proxied_call_records_subject_session_model_and_outcome() {
         ("vm.session", SESSION),
         ("agent", "gylmar"),
         ("model.name", "glm-flash"),
-        ("http.status", "200"),
-        ("usage.input_tokens", "5"),
-        ("usage.output_tokens", "2"),
+        ("http.response.status_code", "200"),
+        ("gen_ai.usage.input_tokens", "5"),
+        ("gen_ai.usage.output_tokens", "2"),
         ("outcome", "succeeded"),
     ]
     .map(|(name, value)| (name.to_owned(), value.to_owned()));
     assert_eq!(spans.only(), Fields::from(expected));
+}
+
+#[tokio::test]
+async fn proxy_spans_distinguish_reported_zero_from_missing_usage() {
+    for (answer, known, missing) in [
+        (
+            r#"{"usage":{"prompt_tokens":0}}"#,
+            "gen_ai.usage.input_tokens",
+            "gen_ai.usage.output_tokens",
+        ),
+        (
+            r#"{"usage":{"completion_tokens":0}}"#,
+            "gen_ai.usage.output_tokens",
+            "gen_ai.usage.input_tokens",
+        ),
+    ] {
+        let (exported, _guard) = dekopon_test_support::ExportedSpans::install();
+        let upstream = FakeUpstream::start(vec![json("200 OK", answer)]).await;
+        let running = proxy(&upstream.url, 100_000).await;
+        let response = running
+            .post("/v1/chat/completions", CHAT_CALL)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), answer);
+        let span = exported.find("model.proxy.call", &[]).unwrap();
+        assert_eq!(span.span_kind, opentelemetry::trace::SpanKind::Internal);
+        let field = |key| {
+            span.attributes
+                .iter()
+                .find(|attr| attr.key.as_str() == key)
+                .map(|attr| &attr.value)
+        };
+        assert_eq!(field(known), Some(&opentelemetry::Value::I64(0)));
+        assert_eq!(field(missing), None);
+    }
 }
 
 #[tokio::test]
@@ -581,8 +617,6 @@ async fn a_refused_call_records_its_outcome_on_the_span() {
         ("vm.subject", SUBJECT),
         ("vm.session", SESSION),
         ("agent", "gylmar"),
-        ("usage.input_tokens", "0"),
-        ("usage.output_tokens", "0"),
         ("outcome", "refused"),
     ]
     .map(|(name, value)| (name.to_owned(), value.to_owned()));
@@ -1066,8 +1100,8 @@ async fn an_upstream_error_status_is_charged_nothing() {
     assert_eq!(used(&running.metering), 0);
     let span = spans.only();
     assert_eq!(span["outcome"], "failed");
-    assert_eq!(span["usage.input_tokens"], "0");
-    assert_eq!(span["usage.output_tokens"], "0");
+    assert!(!span.contains_key("gen_ai.usage.input_tokens"));
+    assert!(!span.contains_key("gen_ai.usage.output_tokens"));
     let records = records.0.lock().clone();
     assert_eq!(records.len(), 1, "{records:?}");
     for (field, value) in [
@@ -1177,8 +1211,8 @@ async fn a_silent_upstream_stream_carries_pings() {
         OPENAI_CHAT_COMPLETIONS_TWO_DELTAS
     );
     let span = spans.only();
-    assert_eq!(span["usage.input_tokens"], "120");
-    assert_eq!(span["usage.output_tokens"], "30");
+    assert_eq!(span["gen_ai.usage.input_tokens"], "120");
+    assert_eq!(span["gen_ai.usage.output_tokens"], "30");
     assert_eq!(span["outcome"], "succeeded");
 }
 
@@ -1421,10 +1455,13 @@ async fn inherited_effort_follows_the_api_and_listed_effort_stays_the_callers() 
             assert_eq!(body[key], request[key]);
             let span = spans.only();
             assert_eq!(span["model.name"], model);
-            assert_eq!(span["http.status"], "400");
-            for fields in [&span, &meter.0.lock()[0]] {
+            assert_eq!(span["http.response.status_code"], "400");
+            for (fields, key) in [
+                (&span, "gen_ai.request.reasoning.level"),
+                (&meter.0.lock()[0], "model.effort"),
+            ] {
                 assert_eq!(
-                    fields.get("model.effort").map(String::as_str),
+                    fields.get(key).map(String::as_str),
                     inherited.then_some("high")
                 );
             }
