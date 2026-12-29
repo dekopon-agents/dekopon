@@ -25,7 +25,7 @@ on:
         description: Corrected bullet text
         type: string
       publish_commit:
-        description: Leave empty for a dry run. Supply the full preview commit ID to publish both tags.
+        description: Leave empty to preview. Supply the full preview commit ID to publish, or 'now' to publish in one run and skip empty releases.
         type: string
         default: ""
 
@@ -71,7 +71,8 @@ jobs:
           mkdir wasm-tools
           tar -xzf wasm-tools.tar.gz --directory wasm-tools --strip-components 1
           echo "$RUNNER_TEMP/wasm-tools" >> "$GITHUB_PATH"
-      - name: Prepare and compare the release
+      - name: Prepare the release
+        id: prep
         env:
           SOURCE_SHA: ${{ steps.crates.outputs.sha }}
           ORIGINAL: ${{ inputs.original }}
@@ -80,14 +81,18 @@ jobs:
           scripts/release-prep.sh --fetch --from-main="$SOURCE_SHA" \
             --original="$ORIGINAL" --replacement="$REPLACEMENT" --expect-commit="$PUBLISH_COMMIT" \
             --record="$RUNNER_TEMP/release-preview.json" -- "$VERSION" "$CHART_VERSION"
+      - name: Report an empty changelog
+        if: steps.prep.outputs.commit == ''
+        run: echo 'Nothing to release. No new changelog entries.' >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the release values
+        if: steps.prep.outputs.commit != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-preview
           path: ${{ runner.temp }}/release-preview.json
           if-no-files-found: error
       - name: Mint the release App token
-        if: inputs.publish_commit != ''
+        if: inputs.publish_commit != '' && steps.prep.outputs.commit != ''
         id: app
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
@@ -95,16 +100,17 @@ jobs:
           private-key: ${{ secrets.DEKOPON_RELEASE_APP_KEY }}
           permission-contents: write
       - name: Push both annotated tags together
-        if: inputs.publish_commit != ''
+        if: inputs.publish_commit != '' && steps.prep.outputs.commit != ''
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          RELEASE_COMMIT: ${{ steps.prep.outputs.commit }}
         run: |
           set -euo pipefail
           git config user.name 'dekopon-release[bot]'
           git config user.email 'dekopon-release[bot]@users.noreply.github.com'
           core="v$VERSION"
           chart="dekopon-chart-$CHART_VERSION"
-          git tag -a "$core" -m "$core" "$PUBLISH_COMMIT"
-          git tag -a "$chart" -m "$chart" "$PUBLISH_COMMIT"
+          git tag -a "$core" -m "$core" "$RELEASE_COMMIT"
+          git tag -a "$chart" -m "$chart" "$RELEASE_COMMIT"
           git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
             push --atomic origin "refs/tags/$core" "refs/tags/$chart"
