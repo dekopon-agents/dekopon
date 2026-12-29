@@ -22,7 +22,7 @@ attribution without isolation.
 
 ## What each process holds
 
-[VM test logins](#vm-test-logins) are the exception.
+[Test logins passed to a VM](#test-logins) are the exception.
 
 | Process | Holds | Never holds |
 |---|---|---|
@@ -41,12 +41,24 @@ Plaintext HTTP reaches only loopback and [listed hosts](../crates/dekopon-broker
 Trust the endpoint. It can log your token or return it re-encoded to the model. Basic authentication
 sends the password. Give each credential the narrowest upstream scope.
 
-### VM test logins
+### Test logins
 
-Put `drn:secret:shop/login/*` on a `signedJwt` VM login and in the agent’s `pick` list.
+Put `drn:secret:shop/login/*` on a `signedJwt` login and in the agent’s `pick` list.
 Omit `claims`. Optionally set `menu: /.well-known/logins` in the source to advertise roles in help.
-An agent can request `drn:secret:shop/login/supplier@https://a.site.example`. Exact entries
+For a VM, request `drn:secret:shop/login/supplier@https://a.site.example`. Exact entries
 win and keep their fixed claims.
+
+For one request without a VM, set `aud: "https://*.site.example"`. Add `"*.site.example"` to
+`destinations` and to `allowedHosts` on both the curl grant and its `httpBearer` binding.
+Limit that binding to `GET /whoami`. Give the menu its own `sink: none` default.
+
+```sh
+curl https://a.site.example/.well-known/logins
+curl --oauth2-bearer drn:secret:shop/login/supplier https://a.site.example/whoami
+```
+
+Trust every site in the grant. A prompt can choose any of them to receive a fresh token for
+that site under the speaker’s grants. Redirects get none.
 
 Sites verify the signature and claims together and define roles. Families omit `org` and `email`.
 

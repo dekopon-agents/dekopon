@@ -71,8 +71,8 @@ pub use dekopon_http_host::{
     AskedLogin, AssertionScope, Header as HttpHeader, HostLogin, HostLogins, HttpHostCeilings,
     HttpRequestFacts, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, PolicyViolation,
     Request as HttpRequest, RequestAuthorizer, RequestDenial, RequestRefusal, RequestRules,
-    SECRET_DENIED, SECRET_UNBOUND, TokenExchange, UnusableLogin, VmLogin, VmLoginRefusal,
-    check_basic_secret, check_token_secret, is_vm_exec_path, vm_login_message,
+    SECRET_DENIED, SECRET_UNBOUND, SiteIssuer, TokenExchange, UnusableLogin, VmLogin,
+    VmLoginRefusal, check_basic_secret, check_token_secret, is_vm_exec_path, vm_login_message,
 };
 pub use http::{
     BoundCredential, EgressPushHeaders, HttpCallEvidence, HttpConfigurationError, HttpInvocation,
@@ -2094,14 +2094,6 @@ impl BrokerProviderRegistry {
                 source: provider.source.clone(),
                 artifact_bytes: provider.artifact_bytes,
                 artifact_sha256: provider.artifact_sha256.clone(),
-                imports: provider
-                    .pre
-                    .instance_pre()
-                    .component()
-                    .component_type()
-                    .imports(&provider.runtime.engine)
-                    .map(|(name, _)| name.to_owned())
-                    .collect(),
                 manifest: provider.manifest.clone(),
             })
     }

@@ -361,7 +361,8 @@ impl CredentialFiles {
             | CredentialProblem::AmbiguousCredential { agent, .. } => {
                 ("agents", agent.as_str().to_owned())
             }
-            CredentialProblem::UnlistedEgressProfile { provider, .. } => {
+            CredentialProblem::UnlistedEgressProfile { provider, .. }
+            | CredentialProblem::WildcardEgressBearer { provider, .. } => {
                 ("capabilities", provider.as_str().to_owned())
             }
         };

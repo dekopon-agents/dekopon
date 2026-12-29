@@ -203,10 +203,6 @@ struct CheckArgs {
     /// policy and logins.
     #[arg(long, value_name = "DIR", requires = "provider_set")]
     workflows: Option<PathBuf>,
-    /// Report whether this hash approves the provider access changes the check finds. It changes
-    /// no result and approves nothing.
-    #[arg(long, value_name = "SHA256", requires = "provider_set")]
-    accept_access_change: Option<String>,
     #[arg(
         long,
         value_name = "PREVIOUS",
@@ -282,9 +278,6 @@ enum ProviderCommand {
         /// Refuse any resolution change and materialize only the existing lock.
         #[arg(long)]
         locked: bool,
-        /// Accept the exact provider update identified by a previous access refusal.
-        #[arg(long, value_name = "SHA256", conflicts_with = "locked")]
-        accept_access_change: Option<String>,
     },
     /// Show locked references and local verification state without network access.
     List,
@@ -508,7 +501,9 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
                     timestamps: false,
                 },
                 writer: ConsoleWriter::Stderr,
-                filter: ConsoleFilter::Environment("error".to_owned()),
+                filter: ConsoleFilter::Environment(
+                    "error,dekopon_brokerd::registry=warn".to_owned(),
+                ),
             });
             observed(install, execute_check(check), None).await
         }
@@ -728,14 +723,9 @@ async fn execute_provider(
         .await
         .map_err(AppError::Provider)?;
     match command {
-        ProviderCommand::Sync {
-            locked,
-            accept_access_change,
-        } => {
+        ProviderCommand::Sync { locked } => {
             let report = if locked {
                 manager.sync_locked().await
-            } else if let Some(approval) = accept_access_change {
-                manager.sync_accepting(&approval).await
             } else {
                 manager.sync().await
             }
@@ -815,8 +805,6 @@ struct CheckOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     identity_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    access_changes: Option<AccessOutput>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     credential_access: Option<dekopon_broker::CredentialAccess>,
     ok: bool,
     problems: Vec<String>,
@@ -827,37 +815,6 @@ struct CheckOutput {
     timings: Option<dekopon_brokerd::CheckTimings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     verification: Option<&'static str>,
-}
-
-#[cfg(unix)]
-#[derive(Serialize)]
-struct AccessOutput {
-    compared: bool,
-    changes: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    approval: Option<String>,
-    accepted: bool,
-}
-
-#[cfg(unix)]
-impl AccessOutput {
-    fn new(access: dekopon_brokerd::AccessComparison, accept: Option<&str>) -> Self {
-        use dekopon_brokerd::AccessComparison;
-
-        let (compared, changes, approval) = match access {
-            AccessComparison::NoPreviousLock | AccessComparison::Failed { .. } => {
-                (false, Vec::new(), None)
-            }
-            AccessComparison::Unchanged => (true, Vec::new(), None),
-            AccessComparison::Changed { changes, approval } => (true, changes, Some(approval)),
-        };
-        Self {
-            compared,
-            changes,
-            accepted: approval.is_some() && approval.as_deref() == accept,
-            approval,
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -1019,9 +976,6 @@ async fn execute_check(check: CheckArgs) -> Result<(), AppError> {
     let output = CheckOutput {
         policy_digest: report.policy_digest,
         identity_digest: report.identity_digest,
-        access_changes: report
-            .access
-            .map(|access| AccessOutput::new(access, check.accept_access_change.as_deref())),
         credential_access: report.credential_access,
         ok: report.problems.is_empty(),
         problems: report
@@ -1045,20 +999,6 @@ async fn execute_check(check: CheckArgs) -> Result<(), AppError> {
                     .iter()
                     .map(|warning| format!("warning\t{warning}")),
             )
-            .chain(output.access_changes.iter().flat_map(|access| {
-                access
-                    .changes
-                    .iter()
-                    .map(|change| format!("access\t{change}"))
-                    .chain(access.approval.iter().map(|approval| {
-                        let accepted = if access.accepted {
-                            "accepted"
-                        } else {
-                            "not accepted"
-                        };
-                        format!("access\tapproval {approval} ({accepted})")
-                    }))
-            }))
             .chain(
                 output
                     .policy_digest
@@ -1311,32 +1251,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_access_approval_is_only_for_resolving_sync() {
-        let approval = format!("sha256:{}", "a".repeat(64));
-        let refusal = dekopon_brokerd::ProviderManagerError::AccessChanged {
-            changes: vec!["example adds host import dekopon:spawn/run@0.2.0".to_owned()],
-            approval: approval.clone(),
-        };
-        let message = dekopon_core::error_chain(&super::AppError::Provider(refusal));
-        let (_, flags) = message.rsplit_once("rerun provider sync with ").unwrap();
-        let mut args = vec!["dekopon-brokerd", "provider", "sync"];
-        args.extend(flags.split_whitespace());
-        let cli = Cli::try_parse_from(&args).unwrap();
-        let Some(Command::Provider(provider)) = cli.command else {
-            panic!("provider command");
-        };
-        assert!(matches!(
-            provider.command,
-            ProviderCommand::Sync { accept_access_change: Some(value), .. } if value == approval
-        ));
-        args.push("--locked");
-        assert_eq!(
-            Cli::try_parse_from(args).unwrap_err().kind(),
-            clap::error::ErrorKind::ArgumentConflict
-        );
-    }
-
-    #[test]
     fn provider_mode_is_independent_of_daemon_configuration() {
         let cli = Cli::try_parse_from([
             "dekopon-brokerd",
@@ -1360,7 +1274,7 @@ mod tests {
         assert_eq!(provider.output, OutputFormat::Json);
         assert!(matches!(
             provider.command,
-            ProviderCommand::Sync { locked: true, .. }
+            ProviderCommand::Sync { locked: true }
         ));
 
         let list = Cli::try_parse_from([
@@ -1413,7 +1327,6 @@ mod tests {
             let output = super::CheckOutput {
                 policy_digest: None,
                 identity_digest: None,
-                access_changes: None,
                 credential_access: None,
                 ok: true,
                 problems: Vec::new(),
@@ -1597,32 +1510,6 @@ mod tests {
             clap::error::ErrorKind::MissingRequiredArgument
         );
         assert_eq!(error.exit_code(), 2);
-    }
-
-    #[test]
-    fn check_access_approval_requires_a_provider_set() {
-        let approval = format!("sha256:{}", "a".repeat(64));
-        let flag = format!("--accept-access-change={approval}");
-        let cli = Cli::try_parse_from([
-            "dekopon-brokerd",
-            "check",
-            "broker.d",
-            "--provider-set=providers.yaml",
-            "--store=cache",
-            &flag,
-        ])
-        .unwrap();
-        let Some(Command::Check(check)) = cli.command else {
-            panic!("check command");
-        };
-        assert_eq!(check.accept_access_change, Some(approval));
-
-        let error =
-            Cli::try_parse_from(["dekopon-brokerd", "check", "broker.d", &flag]).unwrap_err();
-        assert_eq!(
-            error.kind(),
-            clap::error::ErrorKind::MissingRequiredArgument
-        );
     }
 
     #[test]

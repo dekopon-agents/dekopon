@@ -74,10 +74,6 @@ add one in the `unless` line; the token and secret map must allow it too.
 - **The image's providers belong to `65532`**, and the broker loads only components it owns.
 - **A hook Job syncs the provider set.** With `broker.providerSet` and `broker.providerSync`, a
   Job attaches components to an existing state claim before startup.
-- **Show access changes before merge.** Run `dekopon-brokerd check --provider-set … --store …`
-  over a fresh copy of the deployed lock and store; the check advances it. `accessChanges` lists
-  what the sync will refuse. Read them, then set `broker.providerSync.acceptAccessChange` to the
-  hash, approving only that lock transition. `compared: false` means unknown.
 - **Seed ChatGPT once from a workstation.**
 
   ```console

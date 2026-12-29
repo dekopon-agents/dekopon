@@ -572,7 +572,7 @@ fn assert_jwt(token: &str, aud: &str, iss: &str, kid: &str) -> Value {
     claims
 }
 
-fn verified_claims(token: &str, kid: &str) -> Value {
+pub(crate) fn verified_claims(token: &str, kid: &str) -> Value {
     let (input, signature) = token.rsplit_once('.').expect("JWT signature");
     let key = GithubAppKey::from_pem(KEY).expect("fixture key");
     UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, key.public_key())

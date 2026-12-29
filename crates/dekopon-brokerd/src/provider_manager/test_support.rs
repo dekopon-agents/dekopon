@@ -124,12 +124,8 @@ impl TestRegistry {
         Self::start_with_competing_blob(component, None).await
     }
 
-    pub(super) async fn start_with_competing_blob(
-        component: Vec<u8>,
-        competing_blob: Option<PathBuf>,
-    ) -> Self {
-        let component_digest = prefixed_sha256(&component);
-        let manifest = serde_json::to_vec(&serde_json::json!({
+    pub(super) fn manifest(component: &[u8]) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
             "mediaType": OCI_MANIFEST_MEDIA_TYPE,
             "artifactType": PROVIDER_ARTIFACT_TYPE,
@@ -141,12 +137,19 @@ impl TestRegistry {
             },
             "layers": [{
                 "mediaType": PROVIDER_LAYER_MEDIA_TYPE,
-                "digest": component_digest,
+                "digest": prefixed_sha256(component),
                 "size": component.len(),
                 "annotations": {"org.opencontainers.image.title": "provider.wasm"}
             }]
         }))
-        .expect("manifest fixture encodes");
+        .expect("manifest fixture encodes")
+    }
+
+    pub(super) async fn start_with_competing_blob(
+        component: Vec<u8>,
+        competing_blob: Option<PathBuf>,
+    ) -> Self {
+        let manifest = Self::manifest(&component);
         let state = RegistryState {
             manifest_digest: prefixed_sha256(&manifest),
             manifest: Arc::new(manifest),
@@ -424,14 +427,15 @@ pub(super) async fn local_locked_fixture(
             let path = store.blob_path(&digest).expect("blob path");
             fs::write(&path, bytes).expect("install component");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure blob");
+            let manifest_digest = format!("sha256:{}", "a".repeat(64));
             LockedProvider {
-                source: format!("ghcr.io/example/{name}:1.0.0"),
-                resolved_version: Some(Version::new(1, 0, 0)),
-                manifest_digest: format!("sha256:{}", "a".repeat(64)),
+                source: format!("ghcr.io/example/{name}@{manifest_digest}"),
+                resolved_version: None,
+                manifest_digest,
                 component_digest: digest,
                 component_bytes: bytes.len() as u64,
                 provider_id: name.parse().expect("provider id"),
-                access: None,
+                legacy_access: serde::de::IgnoredAny,
             }
         })
         .collect();

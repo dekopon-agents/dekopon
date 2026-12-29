@@ -33,7 +33,7 @@ fn lock_encoding_is_sorted_stable_and_timestamp_free() {
                 component_digest: format!("sha256:{}", "2".repeat(64)),
                 component_bytes: 12,
                 provider_id: "z".parse().expect("provider"),
-                access: None,
+                legacy_access: serde::de::IgnoredAny,
             },
             LockedProvider {
                 source: "ghcr.io/org/a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
@@ -42,7 +42,7 @@ fn lock_encoding_is_sorted_stable_and_timestamp_free() {
                 component_digest: format!("sha256:{}", "b".repeat(64)),
                 component_bytes: 34,
                 provider_id: "a".parse().expect("provider"),
-                access: None,
+                legacy_access: serde::de::IgnoredAny,
             },
         ],
     };
@@ -65,7 +65,7 @@ fn lock_rejects_duplicate_sources_and_provider_ids() {
         component_digest: format!("sha256:{}", "2".repeat(64)),
         component_bytes: 12,
         provider_id: "same".parse().expect("provider"),
-        access: None,
+        legacy_access: serde::de::IgnoredAny,
     };
     let lock = ProviderLock {
         api_version: ProviderLockApiVersion::V1Alpha1,
@@ -98,7 +98,7 @@ fn lock_binds_digest_sources_and_resolved_versions() {
         component_digest: format!("sha256:{}", "c".repeat(64)),
         component_bytes: 12,
         provider_id: "provider".parse().expect("provider ID"),
-        access: None,
+        legacy_access: serde::de::IgnoredAny,
     };
     let lock = ProviderLock {
         api_version: ProviderLockApiVersion::V1Alpha1,
