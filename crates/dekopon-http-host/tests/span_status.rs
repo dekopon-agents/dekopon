@@ -9,6 +9,10 @@ use dekopon_test_support::{ExportedSpans, LoopbackServer};
 use opentelemetry::trace::Status;
 
 fn client(authorities: &[&str], max_requests: u32) -> BufferedHttpClient {
+    with_timeout(authorities, max_requests, Duration::from_secs(5))
+}
+
+fn with_timeout(authorities: &[&str], max_requests: u32, timeout: Duration) -> BufferedHttpClient {
     BufferedHttpClient::authorized(
         HttpConstraints {
             allowed_hosts: authorities.iter().map(|&host| host.to_owned()).collect(),
@@ -22,7 +26,7 @@ fn client(authorities: &[&str], max_requests: u32) -> BufferedHttpClient {
             signed_download: None,
         },
         HttpHostCeilings::default(),
-        Duration::from_secs(5),
+        timeout,
     )
     .expect("authorized fixture client")
 }
@@ -94,4 +98,32 @@ async fn a_request_abandoned_at_the_deadline_is_marked_and_the_answered_one_is_n
         exported.statuses("http.request"),
         [Status::Unset, Status::error("")]
     );
+}
+
+#[tokio::test]
+async fn requests_distinguish_an_answer_a_transport_failure_a_timeout_and_an_abandoned_call() {
+    let (spans, _guard) = ExportedSpans::install();
+    for (response, word) in [
+        ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "succeeded"),
+        ("", "failed"),
+    ] {
+        let server = LoopbackServer::once(response.as_bytes());
+        let result = client(&[server.authority()], 1)
+            .send(get(server.authority()))
+            .await;
+        server.join();
+        assert_eq!(result.is_ok(), !response.is_empty());
+        spans.assert_outcome("http.request", word);
+    }
+    for (budget, word) in [(100, "timed_out"), (5000, "outcome_unknown")] {
+        let server = LoopbackServer::stalled();
+        let mut client = with_timeout(&[server.authority()], 1, Duration::from_millis(budget));
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            client.send(get(server.authority())),
+        )
+        .await;
+        assert_eq!(result.is_err(), budget == 5000);
+        spans.assert_outcome("http.request", word);
+    }
 }

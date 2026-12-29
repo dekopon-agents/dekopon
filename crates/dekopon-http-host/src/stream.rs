@@ -2247,6 +2247,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_streamed_response_reports_the_answer_even_when_the_body_is_empty() {
+        for (status, word) in [
+            (200, "succeeded"),
+            (403, "refused_by_service"),
+            (404, "not_found"),
+            (429, "over_limit"),
+            (502, "failed"),
+        ] {
+            let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
+            let wire =
+                format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            fetch(Path::Stream, "POST", wire.as_bytes(), 1024, None)
+                .await
+                .unwrap();
+            spans.assert_outcome("http.request", word);
+        }
+    }
+
+    #[tokio::test]
     async fn every_delivered_body_is_decoded_or_refused_on_send_and_stream() {
         let plain = b"plain response text";
         for path in [Path::Send, Path::Stream] {

@@ -91,7 +91,7 @@ impl ModelCall {
                 assert_eq!(attempts(), finished + 1);
                 return result;
             }
-            if trace.text().matches("outcome=\"failed\"").count() > finished {
+            if trace.text().matches("timing.total_ms=").count() > finished {
                 let wait = Duration::from_secs(*waits.get(finished).expect("unexpected retry"));
                 finished += 1;
                 tokio::time::advance(wait - Duration::from_millis(50)).await;

@@ -149,6 +149,7 @@ impl Evaluator<'_> {
                 Ok(call) => call,
                 Err(error) => {
                     self.budget.refund_capability_call();
+                    dekopon_core::SpanOutcome::Failed.record(&span);
                     return Err(CommandFailure::failed(format!(
                         "{command}: {WORD}: failed: its call thread could not start: {error}"
                     )));
@@ -180,7 +181,7 @@ impl Evaluator<'_> {
                 let status = telemetry::fatal_exit_code(&fatal);
                 self.counters.record_status(status);
                 span.record("shell.command.exit_code", status.get());
-                span.record("outcome", telemetry::fatal_outcome(&fatal));
+                telemetry::record_fatal(&span, &fatal);
             })?;
             let outcome = outcome.and_then(|status| {
                 match read_failure(command, (path, pointer), result, &ended) {
@@ -198,11 +199,12 @@ impl Evaluator<'_> {
                 | crate::RunResult::Returned(_)
                 | crate::RunResult::NotRun(_) => None,
             };
-            let label = match stopped {
-                Some(limit) => telemetry::fatal_outcome(&FatalError::Limit(limit)),
-                None => telemetry::outcome_label(status),
-            };
-            span.record("outcome", label);
+            match stopped {
+                Some(limit) => {
+                    telemetry::record_fatal(&span, &FatalError::Limit(limit));
+                }
+                None => telemetry::record_exit(&span, status),
+            }
             self.counters.record_status(status);
             if let CapabilityCallResult::SucceededWithStderr(stderr) = returned {
                 for line in stderr.lines() {

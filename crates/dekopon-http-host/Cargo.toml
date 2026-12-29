@@ -26,7 +26,7 @@ humantime.workspace = true
 roxmltree = "0.21.3"
 base64.workspace = true
 dekopon-capability.workspace = true
-dekopon-core = { workspace = true, features = ["native", "tokio-task"] }
+dekopon-core = { workspace = true, features = ["tracing", "native", "tokio-task"] }
 dekopon-concurrency.workspace = true
 dekopon-telemetry.workspace = true
 bytes.workspace = true

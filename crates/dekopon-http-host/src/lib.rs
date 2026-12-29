@@ -51,6 +51,7 @@ use dekopon_capability::{
 };
 use dekopon_core::{
     MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail, Redacted, SecretBytes, SecretSinkKind,
+    SpanOutcome,
 };
 use reqwest::{
     Method, Url,
@@ -352,6 +353,19 @@ impl fmt::Display for ByteLimitExceeded {
 }
 
 impl PolicyViolation {
+    #[must_use]
+    pub const fn span_outcome(&self) -> SpanOutcome {
+        match self {
+            Self::Login(_) => SpanOutcome::Failed,
+            Self::ByteLimit(_)
+            | Self::WriteResponseTooLarge { .. }
+            | Self::HostCallLimit { .. } => SpanOutcome::OverLimit,
+            Self::Denied(_) | Self::RedirectRefused | Self::InvalidHttpRequest => {
+                SpanOutcome::RefusedByPolicy
+            }
+        }
+    }
+
     pub const fn label(&self) -> &'static str {
         match self {
             Self::Denied(denial) => denial.label(),
@@ -1581,6 +1595,7 @@ impl BufferedHttpClient {
             "dekopon.http.byte_limit.key" = tracing::field::Empty,
             "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
             "url.full" = tracing::field::Empty,
+            error.type = tracing::field::Empty,
             outcome = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
@@ -1656,13 +1671,15 @@ impl BufferedHttpClient {
                 span.record("dekopon.http.byte_limit.key", exceeded.key.as_str());
                 span.record("dekopon.http.byte_limit.bytes", exceeded.limit);
             }
-            span.record("outcome", outcome);
-            let status = evidence.and_then(|call| call.status);
-            if (failure.is_some() && violation.is_none())
-                || server_failed(status)
-            {
-                span.record("otel.status_code", "error");
-            }
+            let stopped = failure.map(|error| {
+                let step = match &violation {
+                    Some(violation) => violation.span_outcome(),
+                    None if error.code == ErrorCode::Timeout => SpanOutcome::TimedOut,
+                    None => SpanOutcome::Failed,
+                };
+                (step, if step == SpanOutcome::TimedOut { "timeout" } else { outcome })
+            });
+            record_http_outcome(span, evidence, stopped);
 
             tracing::info!(
                 target: "dekopon_http_host::audit",
@@ -3014,8 +3031,23 @@ fn head_within(bytes: u64, ceilings: &HttpHostCeilings, maximum: u64) -> Result<
     Ok(())
 }
 
-fn server_failed(status: Option<u16>) -> bool {
-    status.is_some_and(|status| (500..600).contains(&status))
+fn record_http_outcome(
+    span: &tracing::Span,
+    evidence: Option<&HttpCallEvidence>,
+    failure: Option<(SpanOutcome, &str)>,
+) {
+    let outcome = if let Some((outcome, reason)) = failure {
+        span.record("error.type", reason);
+        outcome
+    } else if let Some(status) = evidence.and_then(|call| call.status)
+        && let Some(outcome) = SpanOutcome::http_error(status)
+    {
+        span.record("error.type", tracing::field::display(status));
+        outcome
+    } else {
+        SpanOutcome::Succeeded
+    };
+    outcome.record(span);
 }
 
 /// Marks an `http.request` span red if the request's future is dropped before it records an
@@ -3037,7 +3069,7 @@ impl InFlight {
 impl Drop for InFlight {
     fn drop(&mut self) {
         if let Some(span) = self.0.take() {
-            span.record("otel.status_code", "error");
+            SpanOutcome::OutcomeUnknown.record(&span);
         }
     }
 }

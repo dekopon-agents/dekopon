@@ -7,6 +7,7 @@ use std::{
 };
 
 use dekopon_config::Skill;
+use dekopon_core::SpanOutcome;
 use dekopon_model::error::InferenceError;
 use dekopon_model::model::{
     AudioFormat, ChatModel, CompletionOptions, ContentPart, ModelMessage, ModelTool, ModelToolCall,
@@ -1803,18 +1804,18 @@ where
             let may_decline =
                 decline_offered && lease.permits_decline(reply_mode, to_report(removals));
             turn.tool_calls.retain(|call| {
-                let refused = if call.function.name != DECLINE_REPLY_TOOL_NAME {
-                    "turn-closing"
+                let (refused, outcome) = if call.function.name != DECLINE_REPLY_TOOL_NAME {
+                    ("turn-closing", SpanOutcome::RefusedByPolicy)
                 } else if call.id.as_str().trim().is_empty() {
-                    PromptError::EmptyToolCallId.telemetry_kind()
+                    (PromptError::EmptyToolCallId.telemetry_kind(), SpanOutcome::ExitedNonzero)
                 } else {
                     match no_reply_arguments(call) {
                         Ok(()) if may_decline => return true,
-                        Ok(()) => "turn-closing",
-                        Err(error) => error.telemetry_kind(),
+                        Ok(()) => ("turn-closing", SpanOutcome::RefusedByPolicy),
+                        Err(error) => (error.telemetry_kind(), SpanOutcome::ExitedNonzero),
                     }
                 };
-                tool_span(model_turns, call).record("error.type", refused);
+                outcome.record(tool_span(model_turns, call).record("error.type", refused));
                 tracing::info!(
                     target: "dekopon_agent::audit",
                     {
@@ -1842,7 +1843,8 @@ where
         );
         check_cancelled(cancellation).inspect_err(|_| {
             for call in &turn.tool_calls {
-                tool_span(model_turns, call).record("error.type", NOT_DISPATCHED);
+                SpanOutcome::Cancelled
+                    .record(tool_span(model_turns, call).record("error.type", NOT_DISPATCHED));
             }
         })?;
         record.assistant(&turn);
@@ -1858,7 +1860,9 @@ where
                 maximum: MAX_TOOL_CALLS_PER_TURN,
             };
             for call in &turn.tool_calls {
-                tool_span(model_turns, call).record("error.type", error.telemetry_kind());
+                SpanOutcome::OverLimit.record(
+                    tool_span(model_turns, call).record("error.type", error.telemetry_kind()),
+                );
             }
             dekopon_core::error_event!(
                 target: "dekopon_agent::audit",
@@ -1879,12 +1883,15 @@ where
             .position(|call| call.id.as_str().trim().is_empty())
         {
             for call in &turn.tool_calls {
-                let reason = if call.id.as_str().trim().is_empty() {
-                    PromptError::EmptyToolCallId.telemetry_kind()
+                let (reason, outcome) = if call.id.as_str().trim().is_empty() {
+                    (
+                        PromptError::EmptyToolCallId.telemetry_kind(),
+                        SpanOutcome::ExitedNonzero,
+                    )
                 } else {
-                    NOT_DISPATCHED
+                    (NOT_DISPATCHED, SpanOutcome::RefusedByPolicy)
                 };
-                tool_span(model_turns, call).record("error.type", reason);
+                outcome.record(tool_span(model_turns, call).record("error.type", reason));
             }
             reject_empty_tool_call(model_turns, index + 1);
             return Err(PromptError::EmptyToolCallId);
@@ -1903,7 +1910,8 @@ where
                     && no_reply_arguments(call).is_ok()
             });
             for call in drops {
-                let _span = tool_span(model_turns, call).entered();
+                let span = tool_span(model_turns, call).entered();
+                SpanOutcome::Succeeded.record(&span);
                 rejections.accept(record);
                 let result = lease.unsent.drop_all();
                 messages.push(ModelMessage::tool(call.id.clone(), result.to_owned()));
@@ -1919,12 +1927,12 @@ where
                 .find_map(|call| no_reply_arguments(call).err().map(|error| (call, error)))
             {
                 for &call in &others {
-                    let reason = if std::ptr::eq(call, invalid) {
-                        error.telemetry_kind()
+                    let (reason, outcome) = if std::ptr::eq(call, invalid) {
+                        (error.telemetry_kind(), SpanOutcome::ExitedNonzero)
                     } else {
-                        NOT_DISPATCHED
+                        (NOT_DISPATCHED, SpanOutcome::RefusedByPolicy)
                     };
-                    tool_span(model_turns, call).record("error.type", reason);
+                    outcome.record(tool_span(model_turns, call).record("error.type", reason));
                 }
                 let mut rejection = ToolRejection::from(error);
                 rejection.feedback.push_str(". No calls in this batch ran.");
@@ -1939,19 +1947,21 @@ where
             if lease.permits_decline(reply_mode, to_report(removals)) && !drops_the_answer {
                 for call in others {
                     if !std::ptr::eq(call, decline) {
-                        tool_span(model_turns, call).record("error.type", NOT_DISPATCHED);
+                        SpanOutcome::RefusedByPolicy.record(
+                            tool_span(model_turns, call).record("error.type", NOT_DISPATCHED),
+                        );
                     }
                 }
                 let span = tool_span(model_turns, decline).entered();
                 check_cancelled(cancellation).inspect_err(|_| {
-                    span.record("error.type", NOT_DISPATCHED);
+                    SpanOutcome::Cancelled.record(span.record("error.type", NOT_DISPATCHED));
                 })?;
                 match lease.seal() {
                     Seal::Stopped => {
-                        span.record("error.type", NOT_DISPATCHED);
+                        SpanOutcome::Cancelled.record(span.record("error.type", NOT_DISPATCHED));
                         return Err(PromptError::Cancelled);
                     }
-                    Seal::Sealed { .. } => {}
+                    Seal::Sealed { .. } => SpanOutcome::Succeeded.record(&span),
                 }
                 let (answer, limit, disposition, outcome) = match lease.unsent.with_last(None) {
                     Some(answer) => (
@@ -2006,7 +2016,8 @@ where
                 } else {
                     NOT_DISPATCHED
                 };
-                tool_span(model_turns, call).record("error.type", reason);
+                SpanOutcome::RefusedByPolicy
+                    .record(tool_span(model_turns, call).record("error.type", reason));
                 messages.push(ModelMessage::tool(
                     call.id.clone(),
                     reply_mode.refusal().to_owned(),
@@ -2035,7 +2046,7 @@ where
             let span = tool_span(model_turns, call).entered();
             let before_dispatch = |messages: &mut Vec<ModelMessage>| {
                 check_cancelled(cancellation).inspect_err(|_| {
-                    span.record("error.type", NOT_DISPATCHED);
+                    SpanOutcome::Cancelled.record(span.record("error.type", NOT_DISPATCHED));
                     undispatched(messages, position);
                 })
             };
@@ -2085,6 +2096,7 @@ where
                         rejections.accept(record);
                         record.exchange(call, &dekopon_model::model::history::refetch_notice(id), RecordedOutcome::Exit(0));
                         media.push(*message);
+                        SpanOutcome::Succeeded.record(&span);
                         return Ok(());
                     }
                     Ok(AssetResult::Text(outcome)) => Ok(outcome),
@@ -2095,6 +2107,7 @@ where
             {
                 let heard = listen_into(messages, &media, source, listener, call, &span);
                 check_cancelled(cancellation).inspect_err(|_| {
+                    SpanOutcome::Cancelled.record(&span);
                     if let Err(error) = &heard {
                         span.record("error.type", error.telemetry_kind());
                     }
@@ -2105,8 +2118,10 @@ where
                     Ok(arguments) => arguments,
                     Err(error) => {
                         span.record("error.type", error.telemetry_kind());
+                        SpanOutcome::ExitedNonzero.record(&span);
                         let rejection =
                             ToolRejection::new(error, BAD_SCRIPT_ARGUMENTS_FEEDBACK.to_owned());
+                        drop(span);
                         rejections.answer(messages, record, &[call], rejection)?;
                         save(messages, lease);
                         return Ok(());
@@ -2156,6 +2171,7 @@ where
                     },
                     "agent.tool.output"
                 );
+                outcome.span_outcome().record(&span);
                 span.record("tool_call.exit_code", outcome.exit_code.get());
                 let stopped = check_cancelled(cancellation);
                 emit(
@@ -2245,6 +2261,7 @@ where
                 }) {
                     Ok(Dispatched::Served) => Ok(RecordedOutcome::Exit(0)),
                     Ok(Dispatched::QuotedRead) => {
+                        SpanOutcome::Succeeded.record(&span);
                         rejections.accept(record);
                         // A second copy could be cut or summarized without its source.
                         record.exchange(
@@ -2273,10 +2290,19 @@ where
             match result {
                 Ok(outcome) => {
                     rejections.accept(record);
+                    match outcome {
+                        RecordedOutcome::Exit(_) => SpanOutcome::Succeeded,
+                        RecordedOutcome::Refused => SpanOutcome::RefusedByPolicy,
+                        RecordedOutcome::Failed => SpanOutcome::Failed,
+                    }
+                    .record(&span);
                     record.result(call, messages, outcome);
                 }
                 Err(rejection) => {
-                    span.record("error.type", rejection.error.telemetry_kind());
+                    SpanOutcome::ExitedNonzero.record(
+                        span.record("error.type", rejection.error.telemetry_kind()),
+                    );
+                    drop(span);
                     rejections.answer(messages, record, &[call], rejection)?;
                 }
             }
@@ -2284,7 +2310,8 @@ where
             Ok(())
         });
         for (_, call) in calls {
-            tool_span(model_turns, call).record("error.type", NOT_DISPATCHED);
+            SpanOutcome::Cancelled
+                .record(tool_span(model_turns, call).record("error.type", NOT_DISPATCHED));
         }
         if let Some(notes) = notes
             && !reports.is_empty()
@@ -2397,6 +2424,8 @@ fn tool_span(turn: u32, call: &ModelToolCall) -> tracing::Span {
         gen_ai.tool.name = dekopon_core::bounded_attribute(&call.function.name).as_ref(),
         gen_ai.tool.call.id = dekopon_core::bounded_attribute(call.id.as_str()).as_ref(),
         error.type = tracing::field::Empty,
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
         asset.id = tracing::field::Empty,
         tool_call.exit_code = tracing::field::Empty,
         tool_call.ignored_arguments = tracing::field::Empty,

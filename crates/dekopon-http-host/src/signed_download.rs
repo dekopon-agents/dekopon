@@ -69,17 +69,6 @@ impl DownloadError {
         }
     }
 
-    const fn unanswered(self) -> bool {
-        match self {
-            Self::Timeout | Self::Storage | Self::Internal => true,
-            Self::Denied
-            | Self::RedirectRefused
-            | Self::RequestLimit(_)
-            | Self::ResponseTooLarge(_)
-            | Self::Incomplete => false,
-        }
-    }
-
     const fn byte_limit(self) -> Option<super::ByteLimitExceeded> {
         match self {
             Self::ResponseTooLarge(exceeded) => exceeded,
@@ -492,10 +481,33 @@ impl BufferedHttpClient {
         index: usize,
         result: &Result<T, DownloadError>,
     ) {
+        use dekopon_core::SpanOutcome;
         let evidence = self.evidence.get(index);
         let failure = result.as_ref().err().copied();
         let outcome = failure.map_or("succeeded", DownloadError::label);
-        span.record("outcome", outcome);
+        super::record_http_outcome(
+            span,
+            evidence,
+            failure.map(|error| {
+                // With a grant, only the request byte check denies a range before it is sent.
+                let step = match error {
+                    DownloadError::Denied if evidence.is_none() && self.grant.is_some() => {
+                        SpanOutcome::OverLimit
+                    }
+                    DownloadError::Timeout => SpanOutcome::TimedOut,
+                    DownloadError::Storage
+                    | DownloadError::Internal
+                    | DownloadError::Incomplete => SpanOutcome::Failed,
+                    DownloadError::Denied | DownloadError::RedirectRefused => {
+                        SpanOutcome::RefusedByPolicy
+                    }
+                    DownloadError::RequestLimit(_) | DownloadError::ResponseTooLarge(_) => {
+                        SpanOutcome::OverLimit
+                    }
+                };
+                (step, outcome)
+            }),
+        );
         if let Some(evidence) = evidence {
             span.record(
                 "dekopon.http.response.accounted_bytes",
@@ -504,11 +516,6 @@ impl BufferedHttpClient {
         }
         if let Some(error) = failure {
             span.record("error.code", error.label());
-        }
-        if failure.is_some_and(DownloadError::unanswered)
-            || super::server_failed(evidence.and_then(|call| call.status))
-        {
-            span.record("otel.status_code", "error");
         }
         let byte_limit = failure.and_then(DownloadError::byte_limit);
         if let Some(exceeded) = byte_limit {
@@ -548,6 +555,7 @@ impl BufferedHttpClient {
             "error.code" = tracing::field::Empty,
             "dekopon.http.byte_limit.key" = tracing::field::Empty,
             "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
+            error.type = tracing::field::Empty,
             outcome = tracing::field::Empty,
             otel.status_code = tracing::field::Empty
         );
@@ -1295,9 +1303,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_storage_5xx_marks_its_request_and_a_404_does_not() {
-        for (status, expected) in [
-            (503, opentelemetry::trace::Status::error("")),
-            (404, opentelemetry::trace::Status::Unset),
+        for (status, word) in [
+            (503, "failed"),
+            (404, "not_found"),
+            (403, "refused_by_service"),
+            (429, "over_limit"),
         ] {
             let (exported, _guard) = dekopon_test_support::ExportedSpans::install();
             {
@@ -1334,7 +1344,78 @@ mod tests {
                 .find("http.request", &[])
                 .expect("HTTP request span");
             assert_eq!(span.span_kind, opentelemetry::trace::SpanKind::Client);
-            assert_eq!(span.status, expected);
+            exported.assert_outcome("http.request", word);
+            assert!(
+                exported
+                    .find("http.request", &[("error.type", &status.to_string())])
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_ranges_distinguish_local_limits_redirects_and_missing_answers() {
+        const RANGE: &str = "206 OK\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\n\r\ndata";
+        for (answer, request, response, budget, word) in [
+            (Some(RANGE), 1024, 1024, 5000, "succeeded"),
+            (
+                Some("302 Found\r\nContent-Length: 0\r\n\r\n"),
+                1024,
+                1024,
+                5000,
+                "refused_by_policy",
+            ),
+            (Some(RANGE), 1024, 32, 5000, "over_limit"),
+            (None, 1, 1024, 5000, "over_limit"),
+            (None, 1024, 1024, 100, "timed_out"),
+            (None, 1024, 1024, 5000, "outcome_unknown"),
+        ] {
+            let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
+            let server = answer.map_or_else(LoopbackServer::stalled, |wire| {
+                LoopbackServer::once(format!("HTTP/1.1 {wire}").as_bytes())
+            });
+            let mut limits = grant(server.authority());
+            limits.max_request_bytes = request;
+            limits.max_response_bytes = response;
+            let mut parent = BufferedHttpClient::authorized(
+                limits,
+                HttpHostCeilings::default(),
+                Duration::from_millis(budget),
+            )
+            .unwrap();
+            let mut target = destination(&server, &parent).await;
+            let root = tempfile::tempdir().unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_millis(500),
+                parent.fetch_storage(
+                    &mut target,
+                    Coverage {
+                        start: 0,
+                        end_exclusive: 4,
+                        total: 4,
+                    },
+                    &mut DownloadScan::default(),
+                    &AssetDirectory::new(root.path().to_owned(), 65536),
+                ),
+            )
+            .await;
+            drop(target);
+            match (answer, request, response, budget) {
+                (None, 1, _, _) => assert_eq!(result.unwrap().err(), Some(DownloadError::Denied)),
+                (None, _, _, 100) => {
+                    assert_eq!(result.unwrap().err(), Some(DownloadError::Timeout))
+                }
+                (None, ..) => assert!(result.is_err()),
+                (_, _, 32, _) => assert!(matches!(
+                    result,
+                    Ok(Err(DownloadError::ResponseTooLarge(_)))
+                )),
+                (Some(RANGE), ..) => assert!(result.unwrap().is_ok()),
+                (Some(_), ..) => {
+                    assert_eq!(result.unwrap().err(), Some(DownloadError::RedirectRefused))
+                }
+            }
+            spans.assert_outcome("http.request", word);
         }
     }
 

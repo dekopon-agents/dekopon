@@ -561,23 +561,25 @@ fn stage_compound_span(command: &Command, participant: Option<&str>) -> Option<t
         .then(|| telemetry::command_span("{ ...; }", CommandKind::Compound, 0, participant))
 }
 
-fn record_compound_outcome(span: Option<&tracing::Span>, executed: &Result<Executed, FatalError>) {
-    let Some(span) = span else { return };
-    let (status, outcome) = match executed {
-        Ok(Executed::Result(result)) => (result.status, telemetry::outcome_label(result.status)),
-        Ok(Executed::Flow(Flow::Exit(status) | Flow::Return(status))) => {
-            (*status, telemetry::outcome_label(*status))
-        }
-        Ok(Executed::Flow(Flow::Normal | Flow::Break(_) | Flow::Continue(_))) => {
-            (ExitCode::SUCCESS, "succeeded")
-        }
-        Err(error) => (
-            telemetry::fatal_exit_code(error),
-            telemetry::fatal_outcome(error),
-        ),
+fn record_command_outcome(
+    span: Option<&tracing::Span>,
+    executed: &Result<Executed, FatalError>,
+) -> ExitCode {
+    let status = match executed {
+        Ok(Executed::Result(result)) => result.status,
+        Ok(Executed::Flow(Flow::Exit(status) | Flow::Return(status))) => *status,
+        Ok(Executed::Flow(Flow::Normal | Flow::Break(_) | Flow::Continue(_))) => ExitCode::SUCCESS,
+        Err(error) => telemetry::fatal_exit_code(error),
     };
+    let Some(span) = span else { return status };
     span.record("shell.command.exit_code", status.get());
-    span.record("outcome", outcome);
+    match executed {
+        Ok(_) => telemetry::record_exit(span, status),
+        Err(error) => {
+            telemetry::record_fatal(span, error);
+        }
+    }
+    status
 }
 
 struct StageOutcome {
@@ -1117,16 +1119,16 @@ fn conclude(
         let _entered = script.enter();
         match body(evaluator) {
             Ok(Flow::Exit(code)) | Ok(Flow::Return(code)) => {
-                script.record("outcome", telemetry::outcome_label(code));
+                telemetry::record_exit(&script, code);
                 code
             }
             Ok(_) => {
-                script.record("outcome", telemetry::outcome_label(evaluator.last_status));
+                telemetry::record_exit(&script, evaluator.last_status);
                 evaluator.last_status
             }
             Err(fatal) => {
                 evaluator.failures.current = None;
-                script.record("outcome", telemetry::fatal_outcome(&fatal));
+                evaluator.failures.fatal = Some(telemetry::record_fatal(&script, &fatal));
                 if let FatalError::Limit(error) = &fatal {
                     limit = Some(*error);
                     let targets = std::mem::take(&mut evaluator.jobs.targets);
@@ -2041,7 +2043,7 @@ impl<'a> Evaluator<'a> {
             let executed = self.tested(pipeline.negated, |evaluator| {
                 evaluator.execute_command(last, input)
             });
-            record_compound_outcome(compound_span.as_ref(), &executed);
+            record_command_outcome(compound_span.as_ref(), &executed);
             drop(_entered_compound);
             let diagnostics = (!producers.is_empty())
                 .then(|| self.stderr_capture.pop())
@@ -2204,7 +2206,7 @@ impl<'a> Evaluator<'a> {
                 let status = (|| {
                     let executed =
                         stage.tested(negated, |stage| stage.execute_command(command, input));
-                    record_compound_outcome(compound_span.as_ref(), &executed);
+                    record_command_outcome(compound_span.as_ref(), &executed);
                     let executed = executed?;
                     match executed {
                         Executed::Result(result) => {
@@ -3215,24 +3217,7 @@ impl<'a> Evaluator<'a> {
             literal_help,
             stdout_sink,
         );
-        let (status, outcome) = match &executed {
-            Ok(Executed::Result(result)) => {
-                (result.status, telemetry::outcome_label(result.status))
-            }
-            Ok(Executed::Flow(flow)) => {
-                let status = match flow {
-                    Flow::Return(status) | Flow::Exit(status) => *status,
-                    Flow::Normal | Flow::Break(_) | Flow::Continue(_) => ExitCode::SUCCESS,
-                };
-                (status, telemetry::outcome_label(status))
-            }
-            Err(fatal) => (
-                telemetry::fatal_exit_code(fatal),
-                telemetry::fatal_outcome(fatal),
-            ),
-        };
-        span.record("shell.command.exit_code", status.get());
-        span.record("outcome", outcome);
+        let status = record_command_outcome(Some(&span), &executed);
         self.counters.record_status(status);
         if traced && let Ok(Executed::Result(result)) = &executed {
             telemetry::record_output(&span, &result.value);

@@ -72,7 +72,7 @@ async fn a_request_the_policy_refuses_leaves_the_tool_call_unmarked_with_its_rea
     );
 
     let execute = span_records(&captured, "broker.execute");
-    for (field, value) in [("outcome", "failed"), ("error", "denied")] {
+    for (field, value) in [("outcome", "refused_by_policy"), ("error", "denied")] {
         assert!(
             execute
                 .iter()
@@ -84,9 +84,18 @@ async fn a_request_the_policy_refuses_leaves_the_tool_call_unmarked_with_its_rea
     assert!(
         request
             .iter()
-            .any(|record| record.field("outcome") == Some("denied")),
+            .any(|record| record.field("error.type") == Some("denied")),
         "{request:?}"
     );
+    for name in ["broker.execute", "provider.invoke", "http.request"] {
+        exported.assert_outcome(name, "refused_by_policy");
+    }
+    let events = captured.events_where(
+        "dekopon_broker::audit",
+        &[("audit.event", "broker.execution")],
+    );
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].field("outcome"), Some("Denied"));
     assert_eq!(exported.statuses("broker.execute"), [Status::Unset]);
     assert_eq!(exported.statuses("http.request"), [Status::Unset]);
 }
@@ -117,6 +126,9 @@ async fn a_response_over_the_configured_limit_leaves_the_tool_call_unmarked() {
     .expect("invocation");
     server.join();
     assert_eq!(result.result.outcome, InvocationOutcome::Failed);
+    for name in ["broker.execute", "provider.invoke", "http.request"] {
+        exported.assert_outcome(name, "over_limit");
+    }
     let execute = span_records(&captured, "broker.execute");
     assert!(
         execute.iter().any(|record| record.field("error").is_some()),

@@ -401,6 +401,11 @@ fn assert_job_trace(
         Some(starter_trace.to_string())
     );
     assert_eq!(event_field(job, "job.finished", "job.outcome"), outcome);
+    assert_eq!(attribute(job, "outcome").as_deref(), Some(outcome));
+    assert_eq!(
+        matches!(job.status, opentelemetry::trace::Status::Error { .. }),
+        outcome == "failed"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -546,6 +551,49 @@ async fn a_detached_job_records_its_start_root_finish_and_notice() {
                     && span.span_context.trace_id() == job_trace
             ),
             "the notice links to an exported span of the job: {spans:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_finished_job_reports_its_own_exit() {
+    for (code, word, red) in [
+        (1, "exited_nonzero", false),
+        (5, "outcome_unknown", true),
+        (75, "over_limit", false),
+        (124, "timed_out", true),
+        (126, "refused_by_policy", false),
+        (130, "cancelled", false),
+    ] {
+        let spans = traced(async {
+            let directory = temporary();
+            let (broker, _observed) =
+                host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+            let threads = crate::threads::Owner::new(1);
+            let jobs = Arc::new(Jobs::new(1, Arc::clone(&threads)));
+            let inbound = message("start");
+            let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
+            let limits = dekopon_process::Limits::default();
+            let invoker = ProbeInvoker(JobContext::for_turn(
+                Arc::clone(&jobs),
+                &inbound,
+                anchor,
+                broker,
+                limits,
+            ));
+            let shell =
+                dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
+            tokio::task::block_in_place(|| shell.run(&format!("exit {code} & wait"), &invoker));
+            threads.drain().await;
+        });
+        let job = spans
+            .iter()
+            .find(|span| span.name == "gateway.job")
+            .unwrap();
+        assert_eq!(attribute(job, "outcome").as_deref(), Some(word));
+        assert_eq!(
+            matches!(job.status, opentelemetry::trace::Status::Error { .. }),
+            red
         );
     }
 }

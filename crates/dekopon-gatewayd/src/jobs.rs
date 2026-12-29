@@ -13,7 +13,7 @@ use dekopon_agent::{BrokerLeg, IdSequence, current_trace_parent};
 use dekopon_broker_protocol::{DeliveryIdentity, TraceParent, Trigger};
 use dekopon_concurrency::{Mutex, Permit, Refuse, Semaphore, Sender, TryAcquireError};
 use dekopon_core::{
-    AgentId,
+    AgentId, SpanOutcome,
     spool::{CopyStatus, Receipt},
 };
 use dekopon_process::{
@@ -884,6 +884,10 @@ impl Jobs {
         self.ended.notify_all();
         if let Some((result, (waited, _), text, after, (turn_received_at, invitation))) = finished {
             let outcome = result.outcome;
+            ended
+                .ending
+                .span_outcome(outcome, result.exit)
+                .record(&run.span);
             run.span.in_scope(|| {
                 record_finish(&run.anchor, id, &result, after, Execution::Background);
             });
@@ -1945,6 +1949,22 @@ enum Ending {
     Abandoned,
 }
 
+impl Ending {
+    fn span_outcome(self, outcome: JobOutcome, exit: ExitCode) -> SpanOutcome {
+        match outcome {
+            JobOutcome::Succeeded => SpanOutcome::Succeeded,
+            JobOutcome::Cancelled | JobOutcome::Interrupted | JobOutcome::Killed => {
+                SpanOutcome::Cancelled
+            }
+            JobOutcome::Deadline => SpanOutcome::TimedOut,
+            JobOutcome::Failed => match self {
+                Self::Ran { .. } => exit.span_outcome(),
+                Self::Abandoned => SpanOutcome::Failed,
+            },
+        }
+    }
+}
+
 struct Ended {
     failed_commands: dekopon_shell::FailedCommands,
     subagents: Vec<dekopon_process::SubagentSummary>,
@@ -2417,6 +2437,8 @@ impl JobControl for JobContext {
             target: "job",
             parent: None,
             "gateway.job",
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
             job.id = id.get(),
             parent.trace_id = starter.map(|parent| tracing::field::display(parent.trace())),
             gen_ai.agent.name = %agent,

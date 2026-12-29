@@ -6,6 +6,7 @@ use std::{
     },
 };
 
+use dekopon_core::SpanOutcome;
 use serde_json::Value;
 
 static NEXT_PIPELINE: AtomicU64 = AtomicU64::new(1);
@@ -215,6 +216,8 @@ fn labelled_command_span(
         shell.command.stdout.bytes = tracing::field::Empty,
         shell.command.close_reason = tracing::field::Empty,
         outcome = tracing::field::Empty,
+        error.type = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
     )
 }
 
@@ -253,6 +256,8 @@ pub(crate) fn script_span() -> tracing::Span {
         shell.script.capability_commands = tracing::field::Empty,
         shell.script.failed_commands = tracing::field::Empty,
         outcome = tracing::field::Empty,
+        error.type = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
     )
 }
 
@@ -291,15 +296,17 @@ impl CommandKind {
     }
 }
 
-pub(crate) fn outcome_label(status: ExitCode) -> &'static str {
-    match status {
-        ExitCode::SUCCESS => "succeeded",
+pub(crate) fn record_exit(span: &tracing::Span, status: ExitCode) {
+    status.span_outcome().record(span);
+    let reason = match status {
+        ExitCode::SUCCESS => return,
         ExitCode::SYNTAX => "usage-error",
         ExitCode::TIMEOUT => "timed-out",
         ExitCode::DENIED => "denied",
         ExitCode::NOT_FOUND => "not-found",
         ExitCode::XargsStopped | ExitCode::Code(_) => "failed",
-    }
+    };
+    span.record("error.type", reason);
 }
 
 pub(crate) fn fatal_exit_code(fatal: &FatalError) -> ExitCode {
@@ -319,19 +326,32 @@ pub(crate) fn fatal_exit_code(fatal: &FatalError) -> ExitCode {
 }
 
 pub(crate) fn fatal_outcome(fatal: &FatalError) -> &'static str {
+    fatal_ending(fatal).1
+}
+
+pub(crate) fn record_fatal(span: &tracing::Span, fatal: &FatalError) -> SpanOutcome {
+    let (outcome, reason) = fatal_ending(fatal);
+    span.record("error.type", reason);
+    outcome.record(span);
+    outcome
+}
+
+pub(crate) fn fatal_ending(fatal: &FatalError) -> (SpanOutcome, &'static str) {
     match fatal {
-        FatalError::Asked => "asked",
-        FatalError::Limit(LimitExceeded::Deadline { .. }) => "timed-out",
-        FatalError::Limit(LimitExceeded::Cancelled) => "cancelled",
+        FatalError::Asked => (SpanOutcome::Succeeded, "asked"),
+        FatalError::Limit(LimitExceeded::Deadline { .. }) => (SpanOutcome::TimedOut, "timed-out"),
+        FatalError::Limit(LimitExceeded::Cancelled) => (SpanOutcome::Cancelled, "cancelled"),
         FatalError::Limit(LimitExceeded::Steps { .. })
         | FatalError::Limit(LimitExceeded::RecursionDepth { .. })
         | FatalError::Limit(LimitExceeded::CapabilityCalls { .. })
-        | FatalError::Limit(LimitExceeded::ShellThreads { .. }) => "limit-exceeded",
-        FatalError::OutOfMemory => "out-of-memory",
-        FatalError::Process(_) => "process-failed",
-        FatalError::Unsupported(_) => "rejected",
-        FatalError::Assertion(_) => "assertion-failed",
-        FatalError::IncompleteCapture { .. } => "incomplete-input",
+        | FatalError::Limit(LimitExceeded::ShellThreads { .. }) => {
+            (SpanOutcome::OverLimit, "limit-exceeded")
+        }
+        FatalError::OutOfMemory => (SpanOutcome::OverLimit, "out-of-memory"),
+        FatalError::Process(_) => (SpanOutcome::Failed, "process-failed"),
+        FatalError::Unsupported(_) => (SpanOutcome::ExitedNonzero, "rejected"),
+        FatalError::Assertion(_) => (SpanOutcome::ExitedNonzero, "assertion-failed"),
+        FatalError::IncompleteCapture { .. } => (SpanOutcome::OverLimit, "incomplete-input"),
     }
 }
 

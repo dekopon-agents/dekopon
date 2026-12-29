@@ -10,6 +10,7 @@ use crate::{
     model::{AssistantTurn, Backend, CompletionOptions, MAX_ERROR_BODY_BYTES},
     sse::{SseEvent, SseFramer, read_async_stream},
 };
+use dekopon_core::SpanOutcome;
 pub(crate) use dekopon_model_auth::http::MAX_BUFFERED_BYTES;
 use dekopon_model_auth::http::retry_after;
 use dekopon_telemetry::egress::{Timeout, client_builder};
@@ -199,52 +200,49 @@ impl InferenceHttp {
         span.record("timing.total_ms", millis(elapsed));
         match &result {
             Ok(turn) => {
-                span.record("outcome", "succeeded");
+                SpanOutcome::Succeeded.record(&span);
                 span.record("tool_call.count", turn.tool_calls.len());
                 if let Some(usage) = turn.usage {
                     record_usage(&span, usage);
                 }
             }
             Err(error) => {
-                let kind = error.kind().as_str();
-                // Upstream messages and parser sources may echo sensitive request data; only the
-                // local client's own transport chain is safe to describe.
-                let context = match error {
-                    InferenceError::Transport(TransportFailure::Http { context, .. }) => {
-                        span.record(
-                            "otel.status_description",
-                            dekopon_core::bounded_attribute(&context.diagnostic).as_ref(),
-                        );
-                        Some(context)
+                let context = error.provider_failure();
+                let status = context.and_then(|failure| failure.status);
+                let outcome = match error {
+                    _ if error.class() == Some(crate::error::FailureClass::OutOfCredit) => {
+                        SpanOutcome::OverLimit
                     }
-                    InferenceError::Authentication(AuthError::Provider(context))
-                    | InferenceError::RateLimited(RateLimitError(context))
-                    | InferenceError::Provider(context) => {
-                        span.record("otel.status_code", "error");
-                        Some(context)
+                    InferenceError::RateLimited(_) | InferenceError::OverBudget(_) => {
+                        SpanOutcome::OverLimit
                     }
-                    InferenceError::Cancelled => None,
-                    InferenceError::Authentication(
-                        AuthError::Credential(_) | AuthError::Aws(_),
-                    )
-                    | InferenceError::Transport(
-                        TransportFailure::Blocking(_)
-                        | TransportFailure::Body(_)
-                        | TransportFailure::Encoding(_)
-                        | TransportFailure::Credential(_),
-                    )
+                    InferenceError::DeadlineExceeded => SpanOutcome::TimedOut,
+                    InferenceError::Cancelled => SpanOutcome::Cancelled,
+                    InferenceError::Authentication(_)
+                    | InferenceError::Transport(_)
+                    | InferenceError::Provider(_)
                     | InferenceError::Protocol(_)
                     | InferenceError::Attachment(_)
                     | InferenceError::InvalidRequest(_)
-                    | InferenceError::DeadlineExceeded
-                    | InferenceError::OverBudget(_)
-                    | InferenceError::Unsaved(_) => {
-                        span.record("otel.status_code", "error");
-                        None
-                    }
+                    | InferenceError::Unsaved(_) => status
+                        .and_then(SpanOutcome::http_error)
+                        .unwrap_or(SpanOutcome::Failed),
                 };
-                span.record("outcome", "failed");
-                span.record("error.type", kind);
+                outcome.record(&span);
+                if let Some(status @ 400..=599) = status {
+                    span.record("error.type", tracing::field::display(status));
+                } else {
+                    span.record("error.type", error.kind().as_str());
+                }
+                // Only the local transport chain is safe to describe, and a description marks a fault.
+                if outcome.is_fault()
+                    && let InferenceError::Transport(TransportFailure::Http { context, .. }) = error
+                {
+                    span.record(
+                        "otel.status_description",
+                        dekopon_core::bounded_attribute(&context.diagnostic).as_ref(),
+                    );
+                }
                 if let Some(class) = error.class() {
                     span.record("error.class", class.as_str());
                 }

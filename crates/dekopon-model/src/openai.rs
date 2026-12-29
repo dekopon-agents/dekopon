@@ -1648,6 +1648,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_replies_distinguish_refusals_limits_and_faults() {
+        use opentelemetry::trace::Status;
+        for (status, word, expected) in [
+            (402, "over_limit", Status::Unset),
+            (403, "refused_by_service", Status::Unset),
+            (404, "not_found", Status::Unset),
+            (429, "over_limit", Status::Unset),
+            (502, "failed", Status::error("")),
+        ] {
+            let server = MockServer::start(vec![MockResponse::failure(status, json!({}))]);
+            let client = OpenAiClient::new(
+                server.base_url(),
+                "fixture",
+                None,
+                Duration::from_secs(2),
+                &[],
+            )
+            .unwrap();
+            let (result, span) = crate::trace_capture::exported_model_span(generate(
+                &client,
+                &[],
+                &[],
+                &CompletionOptions::default(),
+                &mut ignored,
+            ))
+            .await;
+            assert!(result.is_err());
+            assert_eq!(exported(&span, "outcome"), [word]);
+            assert_eq!(exported(&span, "error.type"), [status.to_string()]);
+            assert_eq!(span.status, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn a_cancelled_stream_exports_partial_output_once_without_an_error_status() {
         let body = frames(&[
             r#"{"choices":[{"delta":{"content":"first"}}]}"#,
@@ -1673,7 +1707,7 @@ mod tests {
         .await;
         assert!(matches!(result, Err(InferenceError::Cancelled)));
         assert_eq!(span.status, opentelemetry::trace::Status::Unset);
-        assert_eq!(exported(&span, "outcome"), ["failed"]);
+        assert_eq!(exported(&span, "outcome"), ["cancelled"]);
         assert_eq!(exported(&span, "output.partial"), ["true"]);
         assert_eq!(exported(&span, "model.stream"), ["true"]);
     }
@@ -1708,6 +1742,7 @@ mod tests {
         drop(release);
         assert!(matches!(result, Err(InferenceError::DeadlineExceeded)));
         assert_eq!(span.status, opentelemetry::trace::Status::error(""));
+        assert_eq!(exported(&span, "outcome"), ["timed_out"]);
         assert_eq!(exported(&span, "error.type"), ["deadline-exceeded"]);
     }
 

@@ -12,6 +12,7 @@ enum Failure {
 
 #[derive(Default)]
 pub(crate) struct Failures {
+    pub(crate) fatal: Option<dekopon_core::SpanOutcome>,
     pub(super) previous: Option<Completion>,
     pub(super) current: Option<Completion>,
     calls: BTreeMap<Completion, Failure>,
@@ -104,6 +105,7 @@ impl Failures {
             }
         }
         ScriptFailures {
+            fatal: self.fatal,
             continued: continued.finish(more),
             own: own.entries,
         }
@@ -120,11 +122,19 @@ impl Failures {
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct ScriptFailures {
+    pub(crate) fatal: Option<dekopon_core::SpanOutcome>,
     pub(crate) continued: FailedCommands,
     pub(super) own: Vec<Entry>,
 }
 
 impl ScriptFailures {
+    pub(crate) fn stopped(fatal: &FatalError) -> Self {
+        Self {
+            fatal: Some(telemetry::fatal_ending(fatal).0),
+            ..Default::default()
+        }
+    }
+
     pub fn line(&self) -> Option<String> {
         self.continued.line()
     }

@@ -435,6 +435,15 @@ fn assert_command_times(spans: &ExportedSpans, outcome: &str, commands: &[(&str,
 }
 
 #[test]
+fn a_search_without_matches_is_an_ordinary_nonzero_exit() {
+    let (spans, _guard) = ExportedSpans::install();
+    assert_eq!(check("rg nomatch notes.md").exit_code, ExitCode::FAILURE);
+    spans.assert_outcome("shell.command", "exited_nonzero");
+    spans.assert_outcome("shell.script", "exited_nonzero");
+    assert_command_times(&spans, "exited_nonzero", &[("rg", None)]);
+}
+
+#[test]
 fn a_script_span_lasts_for_its_sleep_command() {
     let (spans, _guard) = ExportedSpans::install();
     assert_eq!(check("sleep 2").exit_code, ExitCode::SUCCESS);
@@ -482,13 +491,10 @@ fn a_deadline_closes_command_spans_before_their_parents() {
         &Provider::default(),
     );
     assert_eq!(outcome.exit_code, ExitCode::TIMEOUT, "{outcome:?}");
-    assert!(
-        spans
-            .find("shell.script", &[("outcome", "timed-out")])
-            .is_some()
-    );
+    spans.assert_outcome("shell.script", "timed_out");
+    spans.assert_outcome("shell.command", "timed_out");
     assert_command_times(&spans, "succeeded", &[("echo", None)]);
-    assert_command_times(&spans, "timed-out", &[("jq", Some("f")), ("f", None)]);
+    assert_command_times(&spans, "timed_out", &[("jq", Some("f")), ("f", None)]);
 }
 
 #[test]
@@ -524,7 +530,7 @@ fn a_check_past_its_time_limit_leaves_nothing_running_and_closes_its_spans() {
                 .iter()
                 .find(|(path, _)| path.last().is_some_and(|last| last == name))
                 .unwrap_or_else(|| panic!("{script}: no {name} in {spans:?}"));
-            assert_eq!(fields["outcome"], "timed-out", "{script}: {name}");
+            assert_eq!(fields["outcome"], "timed_out", "{script}: {name}");
         }
     }
     let listed = std::process::Command::new("ps")
@@ -595,11 +601,11 @@ fn a_file_read_cut_off_while_running_is_traced_as_stopped_and_not_as_denied() {
 
     assert_eq!(
         traced_read("held.md", Duration::from_millis(700), &Provider::default()),
-        read("timed-out")
+        read("timed_out")
     );
     assert_eq!(
         traced_read("lost.md", whole, &Provider::default()),
-        ("failed".to_owned(), "5".to_owned())
+        ("outcome_unknown".to_owned(), "5".to_owned())
     );
 
     let (stop, signal) = CancelSignal::pair();
@@ -1326,7 +1332,7 @@ fn xargs_stopping_on_255_is_a_failure_in_the_command_group_and_script() {
             .iter()
             .find(|(path, _)| path.last().is_some_and(|last| last == name))
             .unwrap_or_else(|| panic!("no {name} in {spans:?}"));
-        assert_eq!(fields["outcome"], "failed", "{name}");
+        assert_eq!(fields["outcome"], "exited_nonzero", "{name}");
     }
 }
 

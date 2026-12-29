@@ -228,11 +228,15 @@ impl Replay {
         }
     }
 
-    pub(crate) fn close_all(&mut self, reason: &str) {
+    pub(crate) fn close_all(&mut self, fatal: &super::FatalError) {
         // Worker IDs can be reused, so close children first by reversing opening order.
         while let Some((_, open)) = self.open.pop() {
             for &field in &open.unsettled {
-                open.span.record(field, reason);
+                if field == OUTCOME {
+                    super::record_fatal(&open.span, fatal);
+                } else {
+                    open.span.record(field, super::fatal_outcome(fatal));
+                }
             }
         }
     }

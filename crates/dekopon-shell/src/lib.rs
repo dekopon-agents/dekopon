@@ -536,6 +536,13 @@ pub struct ScriptOutcome {
 
 impl ScriptOutcome {
     #[must_use]
+    pub fn span_outcome(&self) -> dekopon_core::SpanOutcome {
+        self.failed_commands
+            .fatal
+            .unwrap_or_else(|| self.exit_code.span_outcome())
+    }
+
+    #[must_use]
     pub fn refused(limit: dekopon_process::LimitExceeded) -> Self {
         let fatal = builtins::FatalError::Limit(limit);
         Self {
@@ -545,7 +552,7 @@ impl ScriptOutcome {
             capability_calls: 0,
             steps: 0,
             whole: None,
-            failed_commands: Default::default(),
+            failed_commands: ScriptFailures::stopped(&fatal),
         }
     }
 }

@@ -1541,6 +1541,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tracing",
  "yaml_serde",
 ]
 

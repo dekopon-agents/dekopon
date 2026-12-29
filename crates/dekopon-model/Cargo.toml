@@ -28,7 +28,7 @@ percent-encoding.workspace = true
 bytes.workspace = true
 http-body.workspace = true
 base64.workspace = true
-dekopon-core = { workspace = true, features = ["tokio-task"] }
+dekopon-core = { workspace = true, features = ["tracing", "tokio-task"] }
 dekopon-concurrency.workspace = true
 dekopon-model-auth.workspace = true
 dekopon-model-token-governor.workspace = true

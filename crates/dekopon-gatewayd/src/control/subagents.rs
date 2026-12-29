@@ -939,21 +939,11 @@ async fn run_child(
     task: Assignment,
     trace_parent: Option<TraceParent>,
 ) -> Result<String, (StatusCode, String)> {
-    let span = tracing::info_span!(
-        "gateway.subagent",
-        prompt.max_steps = tracing::field::Empty,
-        prompt.max_capability_calls = tracing::field::Empty,
-        gen_ai.agent.name = %parent.origin.route.agent,
-        gen_ai.operation.name = "invoke_agent",
-        subagent.task = %crate::gateway::stop::task_head(task.original_task()),
-        subagent.model = %model,
-        subagent.parent_invocation = %scope.invocation,
-        subagent.outcome = tracing::field::Empty,
-        subagent.id = tracing::field::Empty,
-        subagent.effort = tracing::field::Empty,
-        subagent.elapsed_ms = tracing::field::Empty,
-        usage.total_tokens = tracing::field::Empty,
-        usage.cost = tracing::field::Empty,
+    let span = crate::children::subagent_span(
+        &parent.origin.route.agent,
+        task.original_task(),
+        model,
+        &scope.invocation,
     );
     join_trace(&span, trace_parent);
     let continuing = match &task {

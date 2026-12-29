@@ -1021,10 +1021,13 @@ impl Script<'_> {
         let end = match ended {
             Ok(end) => end,
             Err(fatal) => {
-                replay.close_all(fatal_outcome(&fatal));
+                replay.close_all(&fatal);
                 output.push_stopped(&std::mem::take(&mut *stopped_calls.lock()));
                 output.diagnostic(&fatal_message(&fatal));
-                fatal_exit_code(&fatal).into()
+                ScriptEnd {
+                    exit: fatal_exit_code(&fatal),
+                    failed_commands: crate::ScriptFailures::stopped(&fatal),
+                }
             }
         };
         output.finish();
