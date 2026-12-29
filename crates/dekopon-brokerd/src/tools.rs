@@ -127,17 +127,15 @@ pub(crate) fn check(
             }
         }
     }
-    let groups = match check {
-        Check::Local => None,
-        Check::GeneratePermits => Some(world.action_groups()),
-    };
-    check_sets(sets, world, groups.as_ref(), &mut problems);
+    let groups = world.action_groups();
+    check_sets(sets, world, &groups, &check, &mut problems);
     if !problems.is_empty() {
         return Err(ConfigError::Tools { problems });
     }
-    let Some(groups) = groups else {
-        return Ok(String::new());
-    };
+    match check {
+        Check::Local => return Ok(String::new()),
+        Check::GeneratePermits => {}
+    }
     let mut text = String::new();
     for (person, place, name, set) in grants {
         let (scope, condition) = match place {
@@ -158,7 +156,7 @@ pub(crate) fn check(
         let actions = set
             .actions
             .iter()
-            .map(|action| format!(r#"Dekopon::Action::"{action}""#))
+            .map(|action| format!("Dekopon::Action::{action:?}"))
             .collect::<Vec<_>>()
             .join(", ");
         text.push_str(&format!(
@@ -176,11 +174,13 @@ permit(principal == Dekopon::Principal::"{person}", action in [{actions}], resou
                     members.insert(action.as_str());
                 }
             }
-            let actions = members.into_iter().collect::<Vec<_>>();
-            text.push_str(&format!(r#"
+            if !members.is_empty() {
+                let actions = members.into_iter().collect::<Vec<_>>();
+                text.push_str(&format!(r#"
 @id("{id}..login")
 permit(principal == Dekopon::Principal::"{person}", action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"{login}")
 {guard} when {{ {actions:?}.contains(context.capability) }};"#));
+            }
         }
         if text.len() > HARD_MAX_POLICY_BYTES {
             return Err(ConfigError::TooLarge {
@@ -204,7 +204,8 @@ impl Room {
 fn check_sets(
     sets: &BTreeMap<ToolSetName, ToolSet>,
     world: &PolicyWorld,
-    groups: Option<&BTreeMap<String, BTreeSet<&dekopon_core::CapabilityId>>>,
+    groups: &BTreeMap<String, BTreeSet<&dekopon_core::CapabilityId>>,
+    check: &Check,
     problems: &mut Vec<ToolProblem>,
 ) {
     let capabilities = world
@@ -225,12 +226,11 @@ fn check_sets(
         check_list(&format!("toolSets.{name}.agents"), &set.agents, problems);
         check_list(&format!("toolSets.{name}.actions"), &set.actions, problems);
         for action in &set.actions {
-            let valid = match groups {
-                Some(groups) => {
-                    groups.contains_key(action) || capabilities.contains(action.as_str())
-                }
-                None => PolicyWorld::possible_provider_action(action),
-            };
+            let valid = groups.contains_key(action)
+                || match check {
+                    Check::GeneratePermits => capabilities.contains(action.as_str()),
+                    Check::Local => PolicyWorld::possible_provider_action(action),
+                };
             if !valid {
                 problems.push(ToolProblem::UnknownAction {
                     set: name.clone(),

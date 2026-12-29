@@ -1839,6 +1839,72 @@ fn a_group_nobody_belongs_to_refuses_construction() {
 }
 
 #[test]
+fn action_group_errors_identify_all_invalid_names_and_members() {
+    use super::ActionGroupProblem::{Name, Reserved, Unknown};
+    let missing = "other.missing"
+        .parse::<dekopon_core::CapabilityId>()
+        .unwrap();
+    let prompt = AGENT_PROMPT_ACTION
+        .parse::<dekopon_core::CapabilityId>()
+        .unwrap();
+    let world = world().with_action_groups(
+        [
+            ("tools".into(), Default::default()),
+            ("tools:*".into(), Default::default()),
+            ("tools:read-only".into(), Default::default()),
+            ("tools:web".into(), [prompt.clone(), missing.clone()].into()),
+        ]
+        .into(),
+    );
+    let PolicyBuildError::ActionGroups { problems } = PolicyEngine::new("", &world).unwrap_err()
+    else {
+        panic!("invalid action groups")
+    };
+    assert_eq!(
+        problems,
+        [
+            Name {
+                group: "tools".into()
+            },
+            Name {
+                group: "tools:*".into()
+            },
+            Name {
+                group: "tools:read-only".into()
+            },
+            Reserved {
+                group: "tools:web".into(),
+                member: prompt
+            },
+            Unknown {
+                group: "tools:web".into(),
+                member: missing
+            },
+        ]
+    );
+}
+
+#[test]
+fn configured_action_groups_limit_permits_and_forbid_exceptions() {
+    let members = ["cli-probe.upper".parse().unwrap()].into();
+    let world = world().with_action_groups([("tools:chosen".into(), members)].into());
+    for policy in [
+        r#"@id("only-chosen") permit(principal, action in Dekopon::Action::"tools:chosen", resource);"#,
+        r#"@id("all") permit(principal, action in Dekopon::Action::"cli-probe:*", resource);
+           @id("except") forbid(principal, action, resource)
+           unless { action in Dekopon::Action::"tools:chosen" };"#,
+    ] {
+        let engine = PolicyEngine::new(policy, &world).unwrap();
+        for (command, allowed) in [("cli-probe.upper", true), ("cli-probe.reverse", false)] {
+            let decision =
+                engine.authorize(capability_request("direct-caller", command, session()));
+            assert!(!decision.errors_present);
+            assert_eq!(decision.allowed, allowed, "{command} {policy}");
+        }
+    }
+}
+
+#[test]
 fn the_read_only_group_holds_reads_and_never_writes() {
     let engine = PolicyEngine::new(
         r#"@id("reads")

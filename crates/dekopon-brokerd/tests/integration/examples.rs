@@ -1138,8 +1138,9 @@ fn broker_diff_checks_action_names_offline_and_defers_provider_membership() {
     let previous = managed_broker_diff_config(&temporary.path().join("previous"), false);
     let proposed = managed_broker_diff_config(&temporary.path().join("proposed"), false);
     let mut document: Value = serde_json::from_str(&read_file(&proposed)).unwrap();
+    document["actionGroups"] = json!({"ops:read": ["other.fetch"]});
     document["toolSets"] = json!({
-        "read": {"agents": [AGENT], "actions": ["other.fetch", "other:*", "other:read-only"]}
+        "read": {"agents": [AGENT], "actions": ["other.fetch", "other:*", "other:read-only", "ops:read"]}
     });
     write_broker_fixture(&proposed, &document.to_string());
     let valid = broker_diff(&proposed, &previous, &["--output", "json"]);
@@ -1148,7 +1149,7 @@ fn broker_diff_checks_action_names_offline_and_defers_provider_membership() {
         serde_json::from_slice::<Value>(&valid.stdout).unwrap(),
         json!({
             "restart_required": [],
-            "swap": ["toolSets"],
+            "swap": ["actionGroups", "toolSets"],
             "managed_set_validation_skipped": ["previous", "proposed"]
         })
     );
