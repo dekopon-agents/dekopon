@@ -734,7 +734,10 @@ mod tests {
                 )),
             }],
             exit: ExitCode::SUCCESS,
-            ending: Ending::Ran { expired: false },
+            ending: Ending::Ran {
+                expired: false,
+                script: SpanOutcome::Succeeded,
+            },
             ..Ended::abandoned("done")
         };
         let file = admitted.run.file.clone().unwrap();

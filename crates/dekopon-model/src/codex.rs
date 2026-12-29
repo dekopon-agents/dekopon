@@ -2200,14 +2200,12 @@ mod tests {
                 let trace = crate::trace_capture::TraceCapture::default();
                 let (result, span) = trace.export(generate(&client, &control())).await;
                 let failure = result.unwrap_err();
-                if status == 429 {
-                    crate::trace_capture::assert_http_outcome(
-                        &span,
-                        http_status,
-                        "over_limit",
-                        opentelemetry::trace::Status::Unset,
-                    );
-                }
+                crate::trace_capture::assert_http_outcome(
+                    &span,
+                    http_status,
+                    "over_limit",
+                    opentelemetry::trace::Status::Unset,
+                );
                 assert_eq!(failure.class(), class, "{error}");
                 assert_eq!(
                     trace.field("error.class"),

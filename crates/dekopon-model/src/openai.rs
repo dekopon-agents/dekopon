@@ -1264,12 +1264,56 @@ mod tests {
 
     #[tokio::test]
     async fn a_buffered_response_one_byte_over_the_existing_ceiling_is_refused() {
+        let (result, span) = crate::trace_capture::exported_model_span(buffered_at_size(
+            crate::http::MAX_BUFFERED_BYTES + 1,
+        ))
+        .await;
+        crate::trace_capture::assert_http_outcome(
+            &span,
+            200,
+            "over_limit",
+            opentelemetry::trace::Status::Unset,
+        );
         assert!(matches!(
-            buffered_at_size(crate::http::MAX_BUFFERED_BYTES + 1).await,
+            result,
             Err(InferenceError::Protocol(
                 crate::error::ProtocolFailure::BufferedTooLarge
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_stream_reports_a_limit_without_a_fault() {
+        let bytes = usize::try_from(crate::sse::MAX_STREAM_BYTES).unwrap();
+        let server = MockServer::start(vec![MockResponse::sse(&format!(":{}", "x".repeat(bytes)))]);
+        let client = OpenAiClient::new(
+            server.base_url(),
+            "fixture",
+            None,
+            Duration::from_secs(5),
+            &[],
+        )
+        .unwrap();
+        let (result, span) = crate::trace_capture::exported_model_span(generate(
+            &client,
+            &[],
+            &[],
+            &CompletionOptions::default(),
+            &mut ignored,
+        ))
+        .await;
+        assert!(matches!(
+            result,
+            Err(InferenceError::Protocol(
+                crate::error::ProtocolFailure::StreamTooLarge
+            ))
+        ));
+        crate::trace_capture::assert_http_outcome(
+            &span,
+            200,
+            "over_limit",
+            opentelemetry::trace::Status::Unset,
+        );
     }
 
     #[tokio::test]

@@ -120,11 +120,12 @@ pub(crate) fn assert_http_outcome(
     outcome: &str,
     status: opentelemetry::trace::Status,
 ) {
-    let mut codes = exported(span, "http.response.status_code");
-    codes.dedup();
-    assert_eq!(codes, [http_status.to_string()]);
     assert_eq!(exported(span, "outcome"), [outcome]);
     assert_eq!(span.status, status);
+    assert_eq!(
+        exported(span, "http.response.status_code"),
+        [http_status.to_string()]
+    );
 }
 
 pub(crate) async fn exported_model_span<F: std::future::Future>(
@@ -138,6 +139,20 @@ impl TraceCapture {
         &self,
         operation: F,
     ) -> (F::Output, opentelemetry_sdk::trace::SpanData) {
+        let (output, attempts) = self.export_attempts(operation).await;
+        (
+            output,
+            attempts
+                .into_iter()
+                .next()
+                .expect("model.complete exported"),
+        )
+    }
+
+    pub(crate) async fn export_attempts<F: std::future::Future>(
+        &self,
+        operation: F,
+    ) -> (F::Output, Vec<opentelemetry_sdk::trace::SpanData>) {
         use opentelemetry::trace::TracerProvider as _;
         use tracing::instrument::WithSubscriber as _;
         let exported = Exported::default();
@@ -151,15 +166,10 @@ impl TraceCapture {
         );
         let output = operation.with_subscriber(subscriber).await;
         provider.force_flush().unwrap();
-        let mut spans = exported.0.lock();
-        let position = spans
-            .iter()
-            .position(|span| span.name == "model.complete")
-            .expect("model.complete exported");
-        let span = spans.swap_remove(position);
-        drop(spans);
         provider.shutdown().unwrap();
-        (output, span)
+        let mut spans = std::mem::take(&mut *exported.0.lock());
+        spans.retain(|span| span.name == "model.complete");
+        (output, spans)
     }
 }
 

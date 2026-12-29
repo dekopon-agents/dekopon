@@ -536,6 +536,13 @@ pub struct SeedOutcome {
     pub output: limits::OutputBuffer,
 }
 
+impl SeedOutcome {
+    #[must_use]
+    pub fn span_outcome(&self) -> dekopon_core::SpanOutcome {
+        self.failed_commands.span_outcome(self.exit_code)
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct ScriptEnd {
     exit: ExitCode,
@@ -565,9 +572,7 @@ pub struct ScriptOutcome {
 impl ScriptOutcome {
     #[must_use]
     pub fn span_outcome(&self) -> dekopon_core::SpanOutcome {
-        self.failed_commands
-            .fatal
-            .unwrap_or_else(|| self.exit_code.span_outcome())
+        self.failed_commands.span_outcome(self.exit_code)
     }
 
     #[must_use]

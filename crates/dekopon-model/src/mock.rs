@@ -14,6 +14,7 @@ pub(crate) struct ModelCall {
     pub(crate) answered_retries: usize,
     pub(crate) retries: Vec<tokio::time::Instant>,
     pub(crate) trace: crate::trace_capture::TraceCapture,
+    pub(crate) attempts: Vec<opentelemetry_sdk::trace::SpanData>,
 }
 
 impl ModelCall {
@@ -50,29 +51,33 @@ impl ModelCall {
             inference::{GenerateRequest, InferenceModel as _},
             model::{CompletionOptions, ModelMessage},
         };
-        use tracing::instrument::WithSubscriber as _;
-
-        client
-            .generate(
-                GenerateRequest {
-                    messages: &[ModelMessage::user("hello")],
-                    tools: &[],
-                    options: &CompletionOptions::default()
-                        .with_prompt_cache_key("conversation")
-                        .with_live_text(self.live_text),
-                },
-                &mut |event| {
-                    match event {
-                        TurnEvent::TextDelta(delta) => self.text.push(delta.as_str().to_owned()),
-                        TurnEvent::RetryAnswered => self.answered_retries += 1,
-                        TurnEvent::Retrying { deadline } => self.retries.push(deadline),
-                    }
-                    std::ops::ControlFlow::Continue(())
-                },
-                control,
+        let (result, attempts) = self
+            .trace
+            .export_attempts(
+                client.generate(
+                    GenerateRequest {
+                        messages: &[ModelMessage::user("hello")],
+                        tools: &[],
+                        options: &CompletionOptions::default()
+                            .with_prompt_cache_key("conversation")
+                            .with_live_text(self.live_text),
+                    },
+                    &mut |event| {
+                        match event {
+                            TurnEvent::TextDelta(delta) => {
+                                self.text.push(delta.as_str().to_owned())
+                            }
+                            TurnEvent::RetryAnswered => self.answered_retries += 1,
+                            TurnEvent::Retrying { deadline } => self.retries.push(deadline),
+                        }
+                        std::ops::ControlFlow::Continue(())
+                    },
+                    control,
+                ),
             )
-            .with_subscriber(self.trace.subscriber())
-            .await
+            .await;
+        self.attempts = attempts;
+        result
     }
 
     pub(crate) async fn run(

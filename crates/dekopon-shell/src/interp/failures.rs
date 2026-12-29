@@ -122,12 +122,16 @@ impl Failures {
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct ScriptFailures {
-    pub(crate) fatal: Option<dekopon_core::SpanOutcome>,
+    fatal: Option<dekopon_core::SpanOutcome>,
     pub continued: FailedCommands,
     pub(super) own: Vec<Entry>,
 }
 
 impl ScriptFailures {
+    pub(crate) fn span_outcome(&self, exit: ExitCode) -> dekopon_core::SpanOutcome {
+        self.fatal.unwrap_or_else(|| exit.span_outcome())
+    }
+
     pub(crate) fn stopped(fatal: &FatalError) -> Self {
         Self {
             fatal: Some(telemetry::fatal_ending(fatal).0),

@@ -886,10 +886,7 @@ impl Jobs {
         self.ended.notify_all();
         if let Some((result, (waited, _), text, after, (turn_received_at, invitation))) = finished {
             let outcome = result.outcome;
-            ended
-                .ending
-                .span_outcome(outcome, result.exit)
-                .record(&run.span);
+            ended.ending.span_outcome(outcome).record(&run.span);
             run.span.in_scope(|| {
                 record_finish(&run.anchor, id, &result, after, Execution::Background);
             });
@@ -1960,12 +1957,12 @@ impl Drop for Waiters<'_> {
 
 #[derive(Clone, Copy, Debug)]
 enum Ending {
-    Ran { expired: bool },
+    Ran { expired: bool, script: SpanOutcome },
     Abandoned,
 }
 
 impl Ending {
-    fn span_outcome(self, outcome: JobOutcome, exit: ExitCode) -> SpanOutcome {
+    fn span_outcome(self, outcome: JobOutcome) -> SpanOutcome {
         match outcome {
             JobOutcome::Succeeded => SpanOutcome::Succeeded,
             JobOutcome::Cancelled | JobOutcome::Interrupted | JobOutcome::Killed => {
@@ -1973,7 +1970,7 @@ impl Ending {
             }
             JobOutcome::Deadline => SpanOutcome::TimedOut,
             JobOutcome::Failed => match self {
-                Self::Ran { .. } => exit.span_outcome(),
+                Self::Ran { script, .. } => script,
                 Self::Abandoned => SpanOutcome::Failed,
             },
         }
@@ -2428,6 +2425,7 @@ impl JobContext {
                 .collect(&mut outcome.failed_commands);
         }
         let expired = tree.expired();
+        let script = outcome.span_outcome();
         Ended {
             failed_commands: outcome.failed_commands.continued,
             subagents: self
@@ -2441,7 +2439,7 @@ impl JobContext {
             assets: self
                 .asset_scope(&outcome.assets)
                 .map(|scope| (scope, outcome.assets)),
-            ending: Ending::Ran { expired },
+            ending: Ending::Ran { expired, script },
         }
     }
 }
