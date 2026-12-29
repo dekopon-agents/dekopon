@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-from bisect import bisect_right
 from collections import Counter
 from datetime import datetime, timezone
 import hashlib
@@ -95,19 +94,151 @@ def run_logged(command, cwd, stdout_path, stderr_path, env=None):
     return {"exit_code": process.returncode, "wall_s": elapsed}
 
 
-def run_serial(command, cwd, stdout_path, stderr_path):
-    marks = []
-    with stdout_path.open("xb") as stdout, stderr_path.open("xb") as stderr:
-        started = time.perf_counter()
-        with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=stderr) as process:
-            offset = 0
-            while chunk := os.read(process.stdout.fileno(), 65536):
-                offset += len(chunk)
-                marks.append((offset, time.perf_counter() - started))
-                stdout.write(chunk)
-            exit_code = process.wait()
-        elapsed = time.perf_counter() - started
-    return {"exit_code": exit_code, "wall_s": elapsed}, marks
+TIMING_FLAGS = ("-Z", "unstable-options", "--format", "json", "--report-time")
+MAX_LOG = 32 * 1024 * 1024
+
+
+def timing_log(path):
+    if path.stat().st_size > MAX_LOG:
+        raise ProfileError(f"libtest output exceeds {MAX_LOG} bytes: {path}")
+    return read_text(path)
+
+
+def duration(value, name):
+    if type(value) not in (int, float) or not 0 <= value <= 3600:
+        raise ProfileError(f"missing or invalid exec_time for {name}")
+    return value
+
+
+def timed_suites(output):
+    suites = []
+    current = None
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError as error:
+            if '"type"' in line:
+                raise ProfileError(f"malformed libtest timing: {error}") from error
+            continue
+        if not isinstance(event, dict) or event.get("type") not in ("suite", "test"):
+            continue
+        status = event["event"]
+        if event["type"] == "suite" and status == "started":
+            if current is not None:
+                raise ProfileError("second libtest start before summary")
+            current = {"running": event["test_count"], "cases": []}
+            pending = set()
+            seen = set()
+        elif current is None:
+            raise ProfileError("libtest event outside a suite")
+        elif event["type"] == "test":
+            name = event["name"]
+            if status == "started":
+                if not isinstance(name, str) or not name or len(name) > 1024 or name in seen or len(seen) >= 20000:
+                    raise ProfileError(f"invalid or duplicate test: {name!r}")
+                pending.add(name)
+                seen.add(name)
+            elif status != "timeout":
+                if name not in pending or status not in ("ok", "ignored", "failed"):
+                    raise ProfileError(f"unexpected test outcome for {name}: {status}")
+                pending.remove(name)
+                row = {"name": name, "status": "passed" if status == "ok" else status}
+                if status != "ignored":
+                    row["observed_s"] = duration(event.get("exec_time"), name)
+                current["cases"].append(row)
+        else:
+            counts = Counter(case["status"] for case in current["cases"])
+            if (pending or len(seen) != current["running"] or status != "ok"
+                    or any(counts[key] != event[key] for key in COUNTS[:-1])):
+                raise ProfileError("incomplete or failed timed libtest suite")
+            current.update({key: event[key] for key in COUNTS[:-1]}, status=status,
+                           filtered=event["filtered_out"], harness_s=duration(event.get("exec_time"), "suite"))
+            suites.append(current)
+            current = None
+    if current is not None or not suites:
+        raise ProfileError("missing or incomplete timed libtest summary")
+    return suites
+
+
+def timed_harness(output, cases, subset=None):
+    suites = timed_suites(output)
+    if len(suites) != 1:
+        raise ProfileError("expected exactly one timed libtest suite")
+    suite = suites[0]
+    selected = set(subset) if subset is not None else {case["name"] for case in cases}
+    observed = {case["name"]: case["status"] == "ignored" for case in suite["cases"]}
+    if (observed.keys() != selected or suite["filtered"] != len(cases) - len(selected)
+            or observed != {case["name"]: case["ignored"] for case in cases if case["name"] in selected}):
+        raise ProfileError("timed libtest outcomes differ from the selected roster")
+    return suite
+
+
+CARGO_RUNNER = ('--config', 'target."cfg(all())".runner=["env","RUSTC_BOOTSTRAP=1"]')
+
+
+def bounded_output(command, cwd, env, log=None):
+    stderr = subprocess.STDOUT if log else None
+    with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=stderr) as process:
+        output = bytearray()
+        while chunk := process.stdout.read1(65536):
+            if len(output) + len(chunk) > MAX_LOG:
+                process.kill()
+                raise ProfileError(f"test output exceeds {MAX_LOG} bytes for {command[0]}")
+            output.extend(chunk)
+            if log:
+                log.write(chunk)
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+        return subprocess.CompletedProcess(command, process.wait(), output)
+
+
+def timed_cargo(command, log, names=()):
+    flags = ("--exact", *names) if names else ()
+    rustdoc = str(Path(__file__).with_name("timed-rustdoc.sh").resolve())
+    with log.open("xb") as stream:
+        process = bounded_output((*command, *CARGO_RUNNER, "--color", "never", "--", *TIMING_FLAGS, *flags),
+                                 Path.cwd(), dict(os.environ, RUSTDOC=rustdoc), stream)
+    process.check_returncode()
+    return process.stdout.decode(errors="replace")
+
+
+def confirm(cases, rerun, already_sampled=0):
+    policy = os.environ.get("TEST_BUDGET")
+    if not policy:
+        return {}
+    budget = json.loads(policy)
+    suspects = {name: [] for name, seconds in cases.items()
+                if seconds is not None and seconds > budget["tests"].get(name, budget["test_seconds"])}
+    if not suspects:
+        return {}
+    if already_sampled + len(suspects) > 16:
+        raise ProfileError("more than 16 suspect tests in one group, split the change to confirm")
+    for trial in range(5):
+        times = rerun(trial, sorted(suspects))
+        if times.keys() != suspects.keys():
+            raise ProfileError(f"confirmation {trial + 1} did not return exactly {sorted(suspects)}")
+        for key, seconds in times.items():
+            suspects[key].append(duration(seconds, key))
+    return suspects
+
+
+def case_key(target, name):
+    return f"{target}::{name}"
+
+
+def flat_cases(cases):
+    return {case_key(target, name): value for target, rows in cases.items() for name, value in rows.items()}
+
+
+def measurement(identity, venue, cases, selection, samples):
+    roster = sorted((key, name, value is None) for key, rows in cases.items() for name, value in rows.items())
+    lock = Path("examples/providers/Cargo.lock") if "--manifest-path" in selection else Path("Cargo.lock")
+    return {"identity": identity, "venue": venue, "selection": list(selection), "lock": sha256(lock),
+            "event": os.environ.get("GITHUB_EVENT_NAME"), "head": os.environ.get("SOURCE_HEAD"),
+            "base": os.environ.get("SOURCE_BASE"), "cases": cases, "samples": samples,
+            "roster": hashlib.sha256(json.dumps(roster).encode()).hexdigest()}
 
 
 def target_identity(root, package, target):
@@ -294,7 +425,7 @@ def list_cases(output):
     return entries
 
 
-def parse_harness(output, cases, selected_name=None, marks=(), *, subset=None):
+def parse_harness(output, cases, selected_name=None, *, subset=None):
     if selected_name is not None:
         subset = {selected_name}
     elif subset is not None:
@@ -303,10 +434,7 @@ def parse_harness(output, cases, selected_name=None, marks=(), *, subset=None):
     run = None
     pending = None
     rows = []
-    offset = 0
     for number, raw in enumerate(output.splitlines(keepends=True), 1):
-        start_offset = offset
-        offset += len(raw)
         line = raw.rstrip(b"\r\n").decode("utf-8", errors="replace")
         # A broker subprocess can write a JSON event between libtest's status
         # and newline. Only split a complete event after a complete outcome.
@@ -339,16 +467,15 @@ def parse_harness(output, cases, selected_name=None, marks=(), *, subset=None):
         elif result := CASE_RESULT.fullmatch(line):
             if run is None or "end_line" in run or pending:
                 raise ProfileError(f"unexpected libtest case result at stdout line {number}")
-            prefix_end = start_offset + len(line[:result.start(2)].encode()) - 1
-            rows.append((result[1], result[2], prefix_end, start_offset + len(line.encode()) - 1))
+            rows.append((result[1], result[2]))
         elif (start := CASE_START.match(line)) and start[1] in expected:
             if run is None or "end_line" in run or pending:
                 raise ProfileError(f"unexpected libtest case start at stdout line {number}")
-            pending = (start[1], start_offset + len(start[0].encode()) - 1)
+            pending = start[1]
         elif pending and (result := CASE_END.fullmatch(line)):
-            name, prefix_end = pending
+            name = pending
             pending = None
-            rows.append((name, result[1], prefix_end, start_offset + len(line.encode()) - 1))
+            rows.append((name, result[1]))
     if run is None or "end_line" not in run:
         raise ProfileError("missing or incomplete libtest summary")
     if run["running"] != len(expected) or run["filtered"] != len(cases) - len(expected):
@@ -357,7 +484,7 @@ def parse_harness(output, cases, selected_name=None, marks=(), *, subset=None):
         raise ProfileError("libtest did not report exactly one outcome for all expected cases")
 
     run["cases"] = []
-    for name, outcome, start_byte, end_byte in rows:
+    for name, outcome in rows:
         status = CASE_STATUS[outcome.split(",", 1)[0].split(":", 1)[0]]
         test = {"name": name, "status": status}
         run["cases"].append(test)
@@ -366,14 +493,6 @@ def parse_harness(output, cases, selected_name=None, marks=(), *, subset=None):
         allowed = {desired} if desired else {"passed", "failed"}
         if status not in allowed:
             raise ProfileError(f"case status differs from its listing: {name} ({status})")
-        if marks and status != "ignored":
-            first = bisect_right(marks, (start_byte, math.inf))
-            last = bisect_right(marks, (end_byte, math.inf))
-            if first == last:
-                test["observed_s"] = None
-                test["timing_issue"] = "start and outcome arrived in the same read"
-            else:
-                test["observed_s"] = marks[last][1] - marks[first][1]
     counts = Counter(test["status"] for test in run["cases"])
     if any(counts[key] != run[key] for key in COUNTS[:-1]):
         raise ProfileError(f"libtest outcome counts disagree with its summary at stdout line {run['end_line']}")
@@ -408,11 +527,9 @@ def runner(request_path, executable):
             raise ProfileError("Cargo changed the Bash interpreter available on PATH")
     if mode == "inventory":
         invocations = [("all", None, ("--list",)), ("ignored", None, ("--list", "--ignored"))]
-    elif mode == "attribute" and binary["test_names"]:
-        invocations = [(f"case-{index:04}", name, ("--exact", name, "--test-threads=1"))
-                       for index, name in enumerate(binary["test_names"], 1)]
     elif mode == "attribute":
-        invocations = [("serial", None, ("--test-threads=1",))]
+        selection = ("--exact", *binary["test_names"]) if binary["test_names"] else ()
+        invocations = [("attribute", None, (*TIMING_FLAGS, *selection))]
     else:
         invocations = [("test", None, ())]
     jobs = []
@@ -420,14 +537,8 @@ def runner(request_path, executable):
         stdout_path = directory / f"{label}.stdout.log"
         stderr_path = directory / f"{label}.stderr.log"
         command = (executable, *flags)
-        marks = ()
-        if label == "serial":
-            result, marks = run_serial(command, actual_cwd, stdout_path, stderr_path)
-            marks_path = directory / "stdout-receipts.json"
-            write_json(marks_path, marks)
-            result["stdout_receipts"] = str(marks_path.relative_to(work_dir))
-        else:
-            result = run_logged(command, actual_cwd, stdout_path, stderr_path)
+        env = dict(os.environ, RUSTC_BOOTSTRAP="1") if mode == "attribute" else None
+        result = run_logged(command, actual_cwd, stdout_path, stderr_path, env)
         result.update(case=name, stdout=str(stdout_path.relative_to(work_dir)),
                       stderr=str(stderr_path.relative_to(work_dir)), args=list(flags))
         if mode == "inventory":
@@ -438,7 +549,10 @@ def runner(request_path, executable):
                     result["error"] = str(error)
         else:
             try:
-                outer = parse_harness(stdout_path.read_bytes(), binary["cases"], name, marks)
+                if mode == "attribute":
+                    outer = timed_harness(timing_log(stdout_path), binary["cases"], binary["test_names"] or None)
+                else:
+                    outer = parse_harness(stdout_path.read_bytes(), binary["cases"])
                 result["outer"] = outer
                 if (result["exit_code"] == 0) != (outer["status"] == "ok"):
                     result["error"] = "process exit status disagrees with libtest"
@@ -547,7 +661,7 @@ def timing_rows(report):
             for job in binary["jobs"]:
                 if "error" in job:
                     continue
-                if "stdout_receipts" in job:
+                if report["kind"] == "attribute":
                     for case in job.get("outer", {}).get("cases", []):
                         if case["status"] in {"passed", "measured"} and case.get("observed_s") is not None:
                             key = (binary["id"], case["name"])
@@ -579,9 +693,8 @@ def report_markdown(report):
                          sum(case["ignored"] for case in cases) if cases is not None else "unavailable"))
         lines.extend(["", table(("Binary ID", "Cases", "Ignored"), rows)])
     elif report.get("runs"):
-        if report.get("attribution") == "serial":
-            lines.extend(["", "Serial case times estimate intervals between observed libtest starts and outcomes. "
-                               "Cases received in a single read have no timing.", ""])
+        if mode == "attribute":
+            lines.extend(["", "Case times come from parallel libtest execution.", ""])
         else:
             lines.extend(["", "Wall time includes native process startup and shutdown.", ""])
         attempts = len(report["runs"])
@@ -628,7 +741,7 @@ def execute(args, root):
                 invalid = set(names) - available
                 if not available or invalid or len(set(names)) != len(names):
                     raise ProfileError(f"expected distinct active exact test names; unavailable: {sorted(invalid)}")
-                report["attribution"] = "exact" if names else "serial"
+                report["attribution"] = "libtest"
                 report["test_names"] = names
             report["runs"] = []
             for index in range(1, runs + 1):
@@ -770,7 +883,7 @@ def parser():
     mode_help = {
         "inventory": "List the CI-selected binaries and their active and ignored cases.",
         "profile": "Measure whole binaries with libtest's ordinary parallel scheduling.",
-        "attribute": "Estimate case costs in one serial harness, or time isolated exact cases.",
+        "attribute": "Time all or selected cases together with libtest.",
         "compare": "Compare compatible local profiles in recorded order.",
     }
     for command, help_text in mode_help.items():
@@ -784,7 +897,7 @@ def parser():
             sub.add_argument("--runs", type=positive, default=5, help="repetitions to keep, including failures (default 5)")
         if command == "attribute":
             sub.add_argument("--test", action="append",
-                             help="exact active case for an isolated process; repeat to select multiple cases")
+                             help="exact active case; repeat to run a subset together")
         if command == "compare":
             sub.add_argument("baseline", type=Path, help="baseline directory or profile.json")
             sub.add_argument("candidate", type=Path, help="candidate directory or profile.json")

@@ -21,9 +21,21 @@ SPEC.loader.exec_module(shard)
 FIXTURES = {**shard.profile.FIXTURE_ENV, "DEKOPON_TEST_BROKERD": "target/debug/dekopon-brokerd"}
 CASES = [{"name": "count", "kind": "test", "ignored": False},
          {"name": "ignored", "kind": "test", "ignored": True},
-         {"name": "speed", "kind": "benchmark", "ignored": False}]
-HARNESS_OUTPUT = ("running 3 tests\ntest count ... ok\ntest ignored ... ignored\ntest speed ... bench: 1 ns/iter\n"
-                  "test result: ok. 1 passed; 0 failed; 1 ignored; 1 measured; 0 filtered out; finished in 0.01s\n")
+         {"name": "speed", "kind": "test", "ignored": False}]
+
+
+def harness(active, ignored=(), filtered=0):
+    events = [{"type": "suite", "event": "started", "test_count": len(active) + len(ignored)}]
+    for name in (*active, *ignored):
+        events.append({"type": "test", "event": "started", "name": name})
+        events.append({"type": "test", "event": "ignored" if name in ignored else "ok",
+                       "name": name, "exec_time": 0.02})
+    events.append({"type": "suite", "event": "ok", "passed": len(active), "failed": 0, "ignored": len(ignored),
+                   "measured": 0, "filtered_out": filtered, "exec_time": 0.05})
+    return "".join(json.dumps(event) + "\n" for event in events)
+
+
+HARNESS_OUTPUT = harness(["count", "speed"], ["ignored"])
 
 
 class PartitionTests(unittest.TestCase):
@@ -34,13 +46,13 @@ class PartitionTests(unittest.TestCase):
                     "fresh": True, "executable": str(root / binary["executable"])}
         output = HARNESS_OUTPUT.encode()
         result = shard.native_result(root, binary, [artifact], output)
-        self.assertEqual(result["outer"]["passed"], 1)
+        self.assertEqual(result["outer"]["passed"], 2)
         for artifacts in [[], [artifact, artifact], [dict(artifact, fresh=False)],
                           [dict(artifact, executable="/different")]]:
             with self.assertRaises(shard.Error):
                 shard.native_result(root, binary, artifacts, output)
         with self.assertRaises(shard.Error):
-            shard.native_result(root, binary, [artifact], output.replace(b"0 filtered", b"1 filtered"))
+            shard.native_result(root, binary, [artifact], output.replace(b'"filtered_out": 0', b'"filtered_out": 1'))
 
     def test_partition_places_unknown_and_zero_weight_binaries_deterministically(self):
         self.assertEqual(shard.partition(["z", "new", "c", "b", "a"], 2,
@@ -104,14 +116,13 @@ class GroupTests(unittest.TestCase):
         with patch.object(shard.profile, "load_json", return_value={"speed": 3, "ignored": 2}):
             batches = shard.gateway_batches(binary, 2)
         self.assertEqual(batches, [["speed"], ["ignored", "count"]])
-        output = (b"running 2 tests\ntest count ... ok\ntest ignored ... ignored\n"
-                  b"test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 1 filtered out; finished in 0.01s\n")
+        output = harness(["count"], ["ignored"], filtered=1).encode()
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)
             binary["executable"] = "program"
 
             def execute(command, cwd, env, stdout, stderr):
-                self.assertEqual(command, (root / "program", "--exact", "ignored", "count"))
+                self.assertEqual(command, (root / "program", *shard.profile.TIMING_FLAGS, "--exact", "ignored", "count"))
                 stdout.write_bytes(output)
                 return 0
 
@@ -127,15 +138,13 @@ class GroupTests(unittest.TestCase):
 
     def test_doctests_cover_each_workspace_library_and_all_harness_summaries(self):
         header = "   Doc-tests crate\n"
-        passed = ("test src/lib.rs - one (line 3) ... ok\n"
-                  "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n")
-        ignored = ("test src/lib.rs - two (line 9) ... ignored, example\n"
-                   "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n")
+        passed = harness(["src/lib.rs - one (line 3)"])
+        ignored = harness([], ["src/lib.rs - two (line 9)"])
         targets = {"id": "crate"}
         self.assertEqual(shard.doc_results(header + passed + ignored, targets),
-                         {"id": {"src/lib.rs - one (line 3)": "ok", "src/lib.rs - two (line 9)": "ignored"}})
+                         {"id": {"src/lib.rs - one (line 3)": 0.02, "src/lib.rs - two (line 9)": None}})
         for bad in (passed, header, header + passed * 2, (header + passed) * 2,
-                    header + passed.replace("1 passed", "2 passed")):
+                    header + passed.replace('"passed": 1', '"passed": 2')):
             with self.subTest(bad=bad), self.assertRaises(shard.Error):
                 shard.doc_results(bad, targets)
 
@@ -145,24 +154,53 @@ class GroupTests(unittest.TestCase):
         def section(package):
             return ("   Doc-tests common\n"
                     f"     Running `rustdoc --crate-name common --test {package}/src/lib.rs --test-run-directory /{package}`\n"
-                    f"test {package}/src/lib.rs - (line 1) ... ok\n"
-                    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n")
+                    + harness([f"{package}/src/lib.rs - (line 1)"]))
 
         self.assertEqual(shard.doc_results(section("b") + section("a"), targets),
-                         {key: {key.split(":")[-1] + " - (line 1)": "ok"} for key in targets})
+                         {key: {key.split(":")[-1] + " - (line 1)": 0.02} for key in targets})
         for bad in (section("a") * 2, section("b") + section("c")):
             with self.assertRaisesRegex(shard.Error, "doctest target"):
                 shard.doc_results(bad, targets)
+
+    def test_cargo_timings_disambiguate_common_sources_and_require_each_started_suite(self):
+        first = "     Running unittests src/lib.rs (target/debug/deps/first-12a)\n"
+        second = "     Running unittests src/lib.rs (target/debug/deps/second-123)\n"
+        output = first + harness(["check"]) + second + harness(["check"])
+        self.assertEqual(shard.cargo_cases(output),
+                         {"first:src/lib.rs": {"check": .02}, "second:src/lib.rs": {"check": .02}})
+        for damaged in (output + first, output + harness(["unexpected"]), first + harness(["check"]) + second):
+            with self.assertRaises(shard.Error):
+                shard.cargo_cases(damaged)
+
+    def test_confirmation_keeps_exact_filters_on_the_original_binary(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            binary = {"id": "lib", "executable": "program", "cases": CASES}
+            calls = []
+
+            def execute(command, cwd, env, stdout, stderr):
+                calls.append(command)
+                stdout.write_text(HARNESS_OUTPUT if len(calls) == 1 else harness(["speed"], filtered=2))
+                return 0
+
+            policy = json.dumps({"test_seconds": .01, "tests": {"lib::count": .05}})
+            with patch.dict(os.environ, TEST_BUDGET=policy), \
+                    patch.object(shard, "test_environment", return_value=(root, {})), \
+                    patch.object(shard, "stream_binary", side_effect=execute):
+                result = shard.run_binary(root, {}, binary, root, 0)
+            original = (root / "program", *shard.profile.TIMING_FLAGS)
+            self.assertEqual(calls, [original] + [(*original, "--exact", "speed")] * 5)
+            self.assertEqual(result["samples"], {"lib::speed": [.02] * 5})
 
     def test_partial_rerun_requires_one_successful_receipt_per_group_from_this_run(self):
         earlier = {"revision": "a", "run_id": "42", "run_attempt": "1"}
         current = dict(earlier, run_attempt="2")
         groups = {"gateway": {"a": "test"}, "docs": {"b": "lib"}}
-        result = {"id": "a", "exit_code": 0, "outer": shard.profile.parse_harness(HARNESS_OUTPUT.encode(), CASES)}
+        result = {"id": "a", "exit_code": 0, "outer": shard.profile.timed_harness(HARNESS_OUTPUT, CASES)}
         good = {"identity": earlier, "group": "gateway", "cases": {"a": CASES}, "results": [result]}
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)
-            docs = {"identity": current, "group": "docs", "docs": {"b": {"doc": "ok"}}}
+            docs = {"identity": current, "group": "docs", "docs": {"b": {"doc": 0.123}}}
             shard.profile.write_json(root / "group-docs.json", docs)
             with self.assertRaisesRegex(shard.Error, "receipt set"):
                 shard.verify_groups(root, current, groups, Counter())
@@ -170,7 +208,7 @@ class GroupTests(unittest.TestCase):
             receipt.write_text(json.dumps(good))
             counts = Counter()
             shard.verify_groups(root, current, groups, counts)
-            self.assertEqual(counts, Counter(passed=2, ignored=1, measured=1))
+            self.assertEqual(counts, Counter(passed=3, ignored=1, measured=0))
             for changes in ({"identity": dict(earlier, run_id="43")}, {"identity": dict(earlier, run_attempt="3")},
                             {"group": "docs"}, {"results": []}, {"results": [result, result]},
                             {"cases": {"a": []}}, {"cases": {"a": CASES * 2}},
@@ -230,7 +268,7 @@ class CommandTests(unittest.TestCase):
         self.write(self.worker, "#!/bin/sh\nexit 0\n", executable=True)
         self.write(self.broker, "#!/bin/sh\nexit 0\n", executable=True)
         self.env = {key: value for key, value in os.environ.items()
-                    if key not in {*shard.IDENTITY_VARS, *FIXTURES, "GITHUB_SHA", "GITHUB_ACTIONS", "RUSTC"}}
+                    if key not in {*shard.IDENTITY_VARS, *FIXTURES, "GITHUB_SHA", "GITHUB_ACTIONS", "TEST_REVISION", "TEST_BUDGET", "RUSTC"}}
         self.env["PATH"] = str(self.root / "bin") + os.pathsep + self.env["PATH"]
         for tool, command in (("git", "echo " + "a" * 40), ("rustc", "echo /fake/rustc"),
                               ("rustup", "echo /fake/cargo")):
@@ -259,7 +297,7 @@ assert os.environ["CARGO_TARGET_TMPDIR"] == str(pathlib.Path.cwd() / "target/tmp
 assert pathlib.Path(os.environ["DEKOPON_TEST_ASSET_WASM"]).read_text() == "Wasm"
 assert pathlib.Path("examples/providers/gh-provider.wasm").stat().st_nlink == 1
 assert pathlib.Path(os.environ["DEKOPON_TEST_BROKERD"]).stat().st_nlink == 1
-assert sys.argv == [str(pathlib.Path.cwd() / "target/debug/deps/test-binary")]
+assert sys.argv == [str(pathlib.Path.cwd() / "target/debug/deps/test-binary"), *{shard.profile.TIMING_FLAGS!r}]
 subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
 {program}
 """, executable=True)
@@ -305,7 +343,7 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         self.assertTrue((self.root / self.binary).is_file())
         self.assertTrue((self.root / self.broker).is_file())
         shutil.copyfile(self.bundle / "manifest.json", self.output / "manifest.json")
-        self.assertIn("1 passed, 1 ignored, 1 measured.",
+        self.assertIn("2 passed, 1 ignored, 0 measured.",
                       self.cli("verify", "--input", self.output).stdout)
         receipt = self.output / "receipt-0.json"
         result = json.loads(receipt.read_text())
@@ -327,7 +365,10 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         failed_case = json.loads(json.dumps(good))
         failed_case["results"][0]["outer"].update(status="FAILED", passed=0, failed=1)
         failed_case["results"][0]["outer"]["cases"][0]["status"] = "failed"
+        missing = json.loads(json.dumps(good))
+        del missing["results"][0]["outer"]["cases"][0]["observed_s"]
         scenarios = {
+            "invalid exec_time": missing,
             "unsuccessful": failed,
             "summary failed": failed_case,
             "missing, extra or unassigned binary": dict(good, results=[]),
@@ -363,7 +404,8 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         (self.bundle / "manifest.json").write_text(json.dumps(self.manifest))
         self.run_shard(env=rerun)
         shutil.copyfile(self.bundle / "manifest.json", self.output / "manifest.json")
-        self.assertIn("1 passed", self.cli("verify", "--input", self.output, env=rerun).stdout)
+        self.assertEqual(json.loads((self.output / "receipt-0.json").read_text())["identity"]["run_attempt"], "2")
+        self.assertIn("2 passed", self.cli("verify", "--input", self.output, env=rerun).stdout)
 
     def test_builder_and_remote_rosters_are_disjoint_and_both_count(self):
         self.package(f"print({HARNESS_OUTPUT!r}, end='')")
@@ -373,12 +415,12 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         manifest["files"][path] = manifest["files"][self.binary]
         binary = dict(manifest["binaries"][self.key], id=shard.GATEWAY, executable=path)
         manifest["binaries"][shard.GATEWAY] = binary
-        outer = shard.profile.parse_harness(HARNESS_OUTPUT.encode(), CASES)
+        outer = shard.profile.timed_harness(HARNESS_OUTPUT, CASES)
         manifest["builder"] = {"id": shard.GATEWAY, "exit_code": 0, "outer": outer}
         (self.bundle / "manifest.json").write_text(json.dumps(manifest))
         self.run_shard()
         shutil.copyfile(self.bundle / "manifest.json", self.output / "manifest.json")
-        self.assertIn("2 passed, 2 ignored, 2 measured.",
+        self.assertIn("4 passed, 2 ignored, 0 measured.",
                       self.cli("verify", "--input", self.output).stdout)
         manifest["shards"][0]["binaries"].append(shard.GATEWAY)
         for reason in ("unique binary partition", "unsuccessful", "missing native gateway"):
@@ -428,7 +470,7 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
 
     def test_process_signal_or_second_harness_cannot_produce_a_receipt(self):
         scenarios = {"terminated by signal": "os.kill(os.getpid(), signal.SIGTERM)",
-                     "second libtest start": f"print({HARNESS_OUTPUT * 2!r}, end='')"}
+                     "exactly one timed libtest": f"print({HARNESS_OUTPUT * 2!r}, end='')"}
         for expected, program in scenarios.items():
             with self.subTest(expected=expected):
                 self.package(program)

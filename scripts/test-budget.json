@@ -1,0 +1,20 @@
+{
+  "workflow_seconds": 300,
+  "test_seconds": 10,
+  "execution": {
+    "pull_request": 450
+  },
+  "tests": {
+    "dekopon-broker-host:lib:dekopon_broker_host:crates/dekopon-broker-host/src/lib.rs::asset::tests::base64_invocation_decoded_sum_accepts_forty_mib_then_refuses_one_byte": 28.25,
+    "dekopon-gatewayd:lib:dekopon_gatewayd:crates/dekopon-gatewayd/src/lib.rs::tests::reply_attachments::only_the_uploads_own_share_can_be_changed_when_the_file_is_shared_elsewhere_too": 16.7,
+    "dekopon-gatewayd:lib:dekopon_gatewayd:crates/dekopon-gatewayd/src/lib.rs::tests::slack_missed::a_message_missed_while_the_connection_was_lost_is_answered_without_a_restart": 23.61,
+    "dekopon-gatewayd:lib:dekopon_gatewayd:crates/dekopon-gatewayd/src/lib.rs::tests::slack_missed::cut_turns::a_cut_followed_line_goes_on_in_its_shared_history_and_no_line_is_posted": 30.77,
+    "dekopon-gatewayd:lib:dekopon_gatewayd:crates/dekopon-gatewayd/src/lib.rs::tests::slack_missed::cut_turns::a_cut_job_report_finds_its_first_steps_in_the_shared_chat": 19.64,
+    "dekopon-gatewayd:lib:dekopon_gatewayd:crates/dekopon-gatewayd/src/lib.rs::tests::slack_missed::cut_turns::a_cut_job_report_keeps_its_shared_history_while_waiting_for_budget": 34.09,
+    "dekopon-gatewayd:lib:dekopon_gatewayd:crates/dekopon-gatewayd/src/lib.rs::tests::slack_missed::cut_turns::a_cut_request_in_a_shared_chat_goes_on_in_the_same_history": 17.97,
+    "dekopon-gatewayd:lib:dekopon_gatewayd:crates/dekopon-gatewayd/src/lib.rs::tests::slack_missed::cut_turns::a_second_restart_reoffers_the_cut_report_in_a_shared_chat": 31.81,
+    "dekopon-gatewayd:lib:dekopon_gatewayd:crates/dekopon-gatewayd/src/lib.rs::tests::slack_missed::restart_recovers_an_earlier_tag_delivered_after_reconnect": 14.63,
+    "dekopon-gatewayd:lib:dekopon_gatewayd:crates/dekopon-gatewayd/src/lib.rs::tests::slack_stream::a_stop_before_the_whole_answer_is_posted_leaves_the_text_that_was_showing": 13.87,
+    "dekopon-shell:test:script_process_memory:crates/dekopon-shell/tests/script_process_memory.rs::a_job_reads_a_100_mib_variable_the_gateway_never_holds": 23.59
+  }
+}
