@@ -17,6 +17,8 @@ use serde::Deserialize;
 
 use crate::server::{TRACE_PARENT, stdio, wait_for_socket};
 
+mod github_app;
+
 const GRANTED: [&str; 2] = ["http-probe.conditional-write", "http-probe.fetch"];
 const UNGRANTED: [&str; 1] = ["http-probe.purge"];
 const PRINCIPAL: &str = "alice";
@@ -233,6 +235,66 @@ async fn the_sender_may_write_through_the_gateway_and_nothing_else_may() {
             context: attested(Some(GATEWAY), Some(AGENT)),
         });
         assert!(!decision.allowed, "{name} is not part of this example");
+    }
+}
+
+#[test]
+fn the_broker_login_example_allows_search_but_refuses_retrieval_for_the_same_sender() {
+    let root = repository_root().join("examples/broker-logins");
+    let config: BrokerdConfig =
+        serde_yaml::from_str(&read_file(&root.join("broker.yaml"))).expect("broker configuration");
+    let cases = [
+        ("backstage", "backstage.search", true),
+        ("backstage", "backstage.retrieve", false),
+        ("http-probe", "http-probe.fetch", true),
+    ]
+    .map(|(provider, name, allowed)| {
+        (
+            provider.parse::<ProviderId>().expect("provider"),
+            capability(name),
+            allowed,
+        )
+    });
+    let world = PolicyWorld::new(
+        config.principals.keys().cloned(),
+        cases
+            .iter()
+            .map(|(provider, id, _)| (id.clone(), provider.clone())),
+    )
+    .expect("both Backstage actions exist");
+    let policy = PolicyEngine::new(&read_file(&root.join("policies.cedar")), &world)
+        .expect("broker login policy");
+    let context = attested(Some(GATEWAY), Some("reader"));
+    let prompt = prompt_request("reader", context.clone());
+    let subject = &config.principals[&prompt.principal].subjects[0];
+    assert_eq!(context.subject, Some(subject.canonical()));
+    assert!(config.identities.iter().any(|peer| {
+        peer.principal.as_str() == GATEWAY
+            && peer
+                .attestor
+                .iter()
+                .flat_map(|grant| grant.namespaces.iter().flatten())
+                .any(|scope| scope.covers(subject))
+    }));
+    assert!(policy.authorize(prompt).allowed);
+    for (provider, id, allowed) in cases {
+        assert_eq!(
+            config.capabilities[&provider]
+                .capabilities
+                .contains_key(&id),
+            allowed,
+            "{id}"
+        );
+        let decision = policy.authorize(PolicyRequest {
+            principal: PRINCIPAL.parse().expect("principal"),
+            target: PolicyTarget::Capability {
+                capability: id.clone(),
+                provider,
+            },
+            context: context.clone(),
+        });
+        assert!(!decision.errors_present, "{id}");
+        assert_eq!(decision.allowed, allowed, "{id}");
     }
 }
 
@@ -609,6 +671,15 @@ fn chart_values(name: &str) -> serde_json::Value {
     .expect("chart values")
 }
 
+fn copy_component(root: &std::path::Path, name: &str) -> PathBuf {
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    let path = root.join(name);
+    fs::copy(provider_fixture(name), &path).expect("copy component");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private component");
+    path
+}
+
 fn write_chart_sample_broker(
     root: &std::path::Path,
     sample: &serde_json::Value,
@@ -631,7 +702,7 @@ fn write_chart_sample_broker(
         .as_object_mut()
         .expect("the sample is a mapping")
         .remove("providerSet");
-    config["providers"] = serde_json::json!([provider_fixture("gh-provider.wasm")]);
+    config["providers"] = serde_json::json!([copy_component(root, "gh-provider.wasm")]);
     adjust(&mut config);
     write_broker_fixture(&root.join("policies.cedar"), inline("policies"));
     let path = root.join("broker.yaml");
@@ -667,7 +738,7 @@ fn the_chart_sample_broker_passes_check_and_reads_the_set_its_hook_writes() {
         assert_eq!(sample["broker"][hook]["enabled"], true, "{hook}");
     }
 
-    let temporary = tempfile::tempdir().expect("fixture root");
+    let temporary = crate::env_file::private_directory();
     let path = write_chart_sample_broker(temporary.path(), &sample, |_| {});
     assert_broker_check_passes(
         "charts/dekopon/values-pr-summarizer-linter.yaml",

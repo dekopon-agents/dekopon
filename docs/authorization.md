@@ -157,12 +157,11 @@ bodies. For [path slots](../crates/dekopon-capability/src/template.rs) like
 
 ## Give one agent a login
 
-For [starter](../README.md#try-it), only `api.example.com` receives the key. Its exact login
-overrides `*.example.com`. Grant that wildcard only if every subdomain at every depth
-may receive HTTPS requests on port 443. It excludes `example.com`.
+[Starter](../README.md#try-it) sends the key only to `api.example.com`. Exact logins override
+`*.example.com`, which allows HTTPS on port 443 at every subdomain depth except the apex.
 
-1. Add both entries to `secret-map.yaml` (mode `0600`) beside `broker.yaml`. Use an absolute
-   key path in a directory the broker can write to.
+1. Create `secret-map.yaml` (`0600`) beside `broker.yaml`. Choose an absolute key path
+   in a broker-writable directory.
 
    ```yaml
    apiVersion: dekopon.dev/secret-map/v1alpha1
@@ -191,8 +190,7 @@ may receive HTTPS requests on port 443. It excludes `example.com`.
            allowQuery: true
    ```
 
-2. Copy `examples/providers/http-probe-provider.wasm` into `providers`. Merge the following
-   into `broker.yaml`.
+2. Copy [http-probe](../examples/providers/http-probe-provider.wasm) into `providers`. Merge into `broker.yaml`.
 
    ```yaml
    secretMapPath: secret-map.yaml
@@ -217,7 +215,7 @@ may receive HTTPS requests on port 443. It excludes `example.com`.
            default: ["drn:secret:example/api-key", "drn:secret:example/download"]
    ```
 
-3. As the broker user, run this command from `broker.yaml`'s directory and paste the key.
+3. From `broker.yaml`'s directory as the broker user, paste the key when prompted.
 
    ```sh
    dekopon-brokerd --config broker.yaml secret set drn:secret:example/api-key
@@ -241,25 +239,12 @@ may receive HTTPS requests on port 443. It excludes `example.com`.
    dekopon-gatewayd fauxlack post --from alice --in dalice 'run `httpprobe fetch --uri https://api.example.com/v1/me` and quote it'
    ```
 
-Repeat step 3 to rotate the key.
+Repeat step 3 to rotate. To revoke, remove the permit first to prevent anonymous requests.
+Remove both DRNs from agent and map, then any empty map and its reference. Delete and revoke the key.
 
-To revoke access, remove the permit first to prevent unauthenticated requests.
-Remove both DRNs from the agent and map. Delete an empty map and its `secretMapPath`.
-Delete `api-key` and revoke the key.
-
-For a private API, skip step 3. Publish the broker's public key. Configure the API to trust
-the issuer for audience `https://api.example.com`. Add `operation: api.read` to the `/v1` binding
-and replace its source.
-
-```yaml
-source:
-  kind: signedJwt
-  privateKey: /run/keys/api.pem
-  iss: https://issuer.example.com
-  jwksUri: https://issuer.example.com/jwks.json
-```
-
-In `broker.yaml`, limit private access and CA trust to this origin. Restart after CA changes.
+For private APIs, skip step 3. Substitute the [Backstage signing source](#bootstrap-and-renew-broker-logins).
+Bind `operation: api.read` to `/v1`. Verify audience `https://api.example.com` at the API.
+Scope CA trust to that origin in `broker.yaml`. Restart after CA changes.
 
 ```yaml
 http:
@@ -267,9 +252,9 @@ http:
   hostCABundles: {api.example.com: /run/keys/api-ca.pem}
 ```
 
-For RFC 8693 exchange, register a public client. Have the service trust the issuer for
-audience `https://sso.example.com` and map `sub`, `act.sub` and `operation` to roles.
-Configure the exchange under `source`. Exclude the endpoint from agent grants.
+For RFC 8693, register a public client. Trust the issuer for audience `https://sso.example.com`.
+Map `sub`, `act.sub` and `operation` to roles. Exclude the exchange endpoint from grants.
+Add the exchange under `source`.
 
 ```yaml
 exchange:
@@ -279,15 +264,13 @@ exchange:
   parameters: {connector_id: dekopon}
 ```
 
-For S3, publish OIDC discovery and JWKS. Register the issuer in IAM with the STS origin
-as audience (`https://sts.us-east-1.amazonaws.com`). Limit `ReadReports` trust for
-`sts:AssumeRoleWithWebIdentity` to that issuer, audience and subject `drn:principal:alice`.
-Grant only `s3:GetObject` on `arn:aws:s3:::example-bucket/reports/*`. Injected text can
-exercise the role's permissions.
+For S3, publish OIDC discovery and JWKS. Register the issuer in IAM. Scope `ReadReports` trust for
+`sts:AssumeRoleWithWebIdentity` to that issuer, audience `https://sts.us-east-1.amazonaws.com`
+and subject `drn:principal:alice`. Grant only `s3:GetObject` on `arn:aws:s3:::example-bucket/reports/*`.
+Injected text can exercise it.
 
-Add this entry under `secrets`. List its DRN for the agent's provider and match the
-capability and HTTPS host in broker grants. The provider must name the login, service
-(`s3`) and region (`us-east-1`), even for a default.
+List this login for the agent's provider. Match capability and host.
+Even for defaults, the provider names login, service (`s3`) and region (`us-east-1`).
 
 ```yaml
 - drn: drn:secret:example/reports
@@ -310,19 +293,45 @@ capability and HTTPS host in broker grants. The provider must name the login, se
       allowedPaths: [{match: segmentPrefix, path: /reports}]
 ```
 
+## Bootstrap and renew broker logins
+
+In [Kubernetes](deploy.md#kubernetes), create Secret `broker-config` with [broker.yaml](../examples/broker-logins/broker.yaml),
+[policies.cedar](../examples/broker-logins/policies.cedar) and the [map](../examples/broker-logins/secret-map.yaml.example)
+as `secret-map.yaml`. Adapt the [values](../examples/broker-logins/values.yaml).
+Package [Backstage](https://github.com/dekopon-agents/dekopon-provider-backstage#operator-contract)
+beside HTTP Probe in the broker image. Injected text can use Alice's grants and subscription quota.
+
+- **Kubernetes.** Apply [RBAC](../examples/broker-logins/token-request.yaml) in `dekopon`.
+  The projected identity can request tokens for `inventory-reader`. At Inventory, verify
+  cluster issuer, audience and expiry. Grant that account only item reads.
+- **Backstage.** Put the RSA private PEM in Secret `backstage-signing`. Publish its public JWK
+  (SHA-256 thumbprint as `kid`) at the mapped JWKS URL. Verify signature, mapped issuer,
+  audience `https://backstage.example.com`, lifetime ≤15 seconds and `backstage.read` for search.
+  Leave `/api/knowledge-rag/` (`backstage.bedrock`) ungranted.
+- **OAuth.** Seed Secret `reports-login` from the public client's raw refresh token file.
+  The broker reuses its rotated record until the seed changes.
+  To reauthorize, replace the seed and restart the pod.
+- **ChatGPT.** Run the [login and piped export](deploy.md#kubernetes) separately from the gateway.
+  Use the same broker-only `--auth-file` twice, adding `--secret-name broker-chatgpt` on export.
+  To reauthorize, repeat both commands. Enable `broker.chatgpt.reseed` for one rollout, then disable it.
+
+Both renewed records survive restarts on the claim. Never restore stale seeds.
+
 ## `secret.use` and public DRNs
 
 Listing logins blocks unbound hosts. For anonymous access, use `sink: none` without `source`.
-Defaults have a built-in permit. A plain list makes the first login the default and the
-rest picks. Use `{pick: [...]}` for no default.
+Defaults have a built-in permit. Plain lists give one default followed by picks.
+Use `{pick: [...]}` for no default.
 
-Picks need a binding and explicit permit. As `reader`, append `--bearer drn:secret:slack/archive`.
+Picks require bindings and explicit permits. As [thread reader](#limit-reads-to-the-current-thread), append
+`--bearer drn:secret:slack/archive`.
 Check `--help` for logins requiring a name or [role](security-model.md#test-logins).
 Shared history exposes the speaker's list. Even a DRN can reveal its purpose.
 
-Install the GitHub app per organization. Give each installation a `githubApp` entry.
-They share a host, so make one the default and [select](https://github.com/dekopon-agents/dekopon-provider-gh#readme)
-others with `--secret`.
+Use [gh](https://github.com/dekopon-agents/dekopon-provider-gh#readme) with
+[two GitHub App installations](../examples/github-app/values.yaml).
+Choose [one](deploy.md#one-account) or [two](deploy.md#two-accounts) local accounts.
+[Webhooks](../examples/standalone-gateways/github.yaml) are separate.
 
 ## Message and mail agents
 
@@ -340,23 +349,19 @@ Only each run's owner can direct it, stop it or read its log.
 
 ## Give one agent's VMs a login
 
-In [`examples/vm-login`](../examples/vm-login/), only `builder`'s VMs use the Claude login. The
-broker sends it to vm-runner in `x-dekopon-egress-push`, so the runner must be a version that reads
-that header. The agent and the VM never see the token, but anyone allowed to run `builder`'s VM
-commands can spend it.
+In [vm-login](../examples/vm-login/), only `builder`'s VMs use Claude.
+Use a runner that reads `x-dekopon-egress-push`. Neither agent nor VM sees the token.
+Anyone granted `builder`'s VM commands can spend it.
 
 ## Each outbound request is checked again
 
-A capability decision says nothing about what the provider will send, so every HTTP request passes,
-in order, the constraint set's method, host, count and byte limits; a second Cedar decision on the
-same principal, action and context plus `context.request`; and then credential injection
-(`crates/dekopon-http-host/src/lib.rs`).
+Providers choose requests after authorization. Before injecting credentials, the
+[host](../crates/dekopon-http-host/src/lib.rs) checks method, host, count and byte limits,
+then asks Cedar again with `context.request` added.
 
-Only a `forbid` whose first condition is `when { context has request }` may read `context.request`
-(`crates/dekopon-policy/src/request.rs`), so this layer only narrows what the capability decision
-allowed. A body Cedar can't read enters as an opaque string, so a forbid that tests a body field
-errors and denies. Write body fences as allowlists with `unless`: a JSON `null` member is dropped and
-`==` across types is false, so a `when … !=` fence lets both through.
+Only a [`forbid`](../crates/dekopon-policy/src/request.rs) starting with `when { context has request }`
+may inspect it. Unreadable bodies become opaque strings, so field tests error and deny.
+Use `unless` allowlists. Dropped JSON `null` members and cross-type comparisons can bypass `when … !=`.
 
 For `github.com` and `api.github.com`, `context.request.github.owner` and `.repo` are lowercase names
 supplied in the request; `context.github` is the incoming webhook. `context.request.github` is absent

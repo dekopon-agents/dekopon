@@ -172,21 +172,17 @@ impl SubagentSummary {
             }
             match report {
                 SubagentReport::Unavailable { reason, .. } => Some(reason.as_str()),
-                SubagentReport::Completed(_) | SubagentReport::Interrupted(_) => {
-                    limit.map(|limit| match limit {
-                        SubagentLimit::Time => "your time ran out",
-                        SubagentLimit::Calls => "your capability calls ran out",
-                    })
-                }
+                SubagentReport::Completed(_) | SubagentReport::Interrupted(_) => None,
             }
         });
-        match (report, unavailable) {
-            (_, Some(reason)) => write!(f, " · cannot continue: {reason}")?,
-            (SubagentReport::Interrupted(_), None) => write!(
+        match (report, unavailable, limit) {
+            (_, Some(reason), _) => write!(f, " · cannot continue: {reason}")?,
+            (SubagentReport::Interrupted(_), None, None) => write!(
                 f,
                 r#" · dekopon agent message {id} "..." goes on from here"#
             )?,
-            (SubagentReport::Completed(_) | SubagentReport::Unavailable { .. }, None) => {}
+            (SubagentReport::Interrupted(_), None, Some(_))
+            | (SubagentReport::Completed(_) | SubagentReport::Unavailable { .. }, None, _) => {}
         }
         f.write_str("]")
     }

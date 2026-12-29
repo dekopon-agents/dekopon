@@ -151,16 +151,27 @@ As an administrator:
 
 ## Slack
 
-Keep the durable store so a restarted gateway can read missed messages.
+For Socket Mode DMs, copy [slack.yaml](../examples/standalone-gateways/slack.yaml) and
+[catalog.yaml](../examples/native-readonly/catalog.yaml) together (mode `0600`).
+Keep durable storage for catch-up.
 
-1. Create the app from [`manifest.yaml`](../examples/slack/manifest.yaml).
-2. Generate an app-level token (`xapp-…`) with the `connections:write` scope, which no manifest can
-   declare, then install the app for its bot token (`xoxb-…`).
-3. Put both in the gateway's environment under the names `appTokenEnv` and `botTokenEnv` give: its
-   `--env-file` on a Mac, `gateway.env` Secret references on Kubernetes.
-4. A member's ID (`U…`) is under **Copy member ID** in their profile; the web client's URL,
-   `app.slack.com/client/T…/C…`, shows the team ID, then the channel's. Principals and attestor
-   scopes take them as `drn:slack:user:T…:U…` and `drn:slack:*:T…:*`.
+1. Copy the [manifest](../examples/slack/manifest.yaml), choose optional
+   [Follow](../examples/slack/follow.md) and canvas permissions, then [create the app](https://api.slack.com/apps).
+2. Under **Basic Information → App-Level Tokens**, generate a `connections:write` token
+   (`xapp-…`) for `SLACK_APP_TOKEN` (socket).
+3. Install under **OAuth & Permissions**. Put the bot token (`xoxb-…`) in `SLACK_BOT_TOKEN`
+   (Web API). Supply both through the gateway's `--env-file` or Kubernetes
+   `gateway.env` Secret references.
+4. Save scope changes and reinstall per workspace. Check **Event Subscriptions**.
+   Call `auth.test` with that bot token. Verify `team_id` and compare requested scopes with
+   the [`x-oauth-scopes` header](https://docs.slack.dev/authentication/installing-with-oauth/).
+   Reinstalling can retain earlier grants.
+
+For canvases, configure the [Slack provider](https://github.com/dekopon-agents/dekopon-provider-slack#readme),
+broker credential binding and Cedar grants separately.
+
+Use **Copy member ID** and `app.slack.com/client/T…/C…` (team/channel) for
+`drn:slack:user:T…:U…` and `drn:slack:*:T…:*`.
 
 ## Upgrades
 
