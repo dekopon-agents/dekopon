@@ -22,6 +22,15 @@ enum FileRead {
     Absent(CommandFailure),
 }
 
+// `fs` would take a leading dash for an option.
+fn redirect_path(name: &str) -> Cow<'_, str> {
+    if name.starts_with('-') {
+        Cow::Owned(format!("./{name}"))
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
 impl Evaluator<'_> {
     pub(super) fn cat_file(&mut self, path: &str, sink: &Sink) -> Result<bool, CommandFailure> {
         if path == "-" {
@@ -65,13 +74,24 @@ impl Evaluator<'_> {
         }
     }
 
+    pub(super) fn file_input(&mut self, name: &str) -> Result<StageInput, CommandFailure> {
+        match self.named_input("cat", name)? {
+            TextInput::Stream(input) => Ok(input),
+            TextInput::File(path) => {
+                let mut whole = StageOut::collecting();
+                self.run_on_file(
+                    "cat",
+                    &redirect_path(path),
+                    ParsedStream::Cat(&[]),
+                    &mut whole,
+                )?;
+                Ok(StageInput::bytes(whole.into_collected()))
+            }
+        }
+    }
+
     pub(super) fn file_to_append(&mut self, name: &str) -> Result<CapturedBytes, CommandFailure> {
-        // `fs` would take a leading dash for an option.
-        let path = if name.starts_with('-') {
-            Cow::Owned(format!("./{name}"))
-        } else {
-            Cow::Borrowed(name)
-        };
+        let path = redirect_path(name);
         let command = format!("`>> {name}` did not run");
         let mut whole = StageOut::collecting();
         match self.read_file(&command, &path, ParsedStream::Cat(&[]), &mut whole) {

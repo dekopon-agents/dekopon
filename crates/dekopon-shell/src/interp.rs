@@ -49,9 +49,9 @@ use crate::{
     CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed,
     ast::{
         AndOr, AndOrList, ArithBinaryOp, ArithExpr, ArithNode, ArithUnaryOp, Assigned, Assignment,
-        Background, CaseStatement, Command, Conditional, DEV_NULL, ForLoop, HereDocument,
-        IfStatement, Index, ListItem, Modifier, Parameter, Pipeline, Program, Redirect,
-        RedirectTarget, SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
+        Background, CaseStatement, Command, Conditional, DEV_NULL, ForLoop, IfStatement, Index,
+        InputRedirect, ListItem, Modifier, Parameter, Pipeline, Program, Redirect, RedirectTarget,
+        Redirects, SimpleCommand, Statement, Stream, WhileLoop, Word, WordPart,
     },
     builtins::{
         self, Builtin, BuiltinContext, CommandFailure, CommandResult, ControlWord, FatalError,
@@ -113,6 +113,18 @@ enum Sink {
 enum StageInput {
     Inherited,
     Piped(PipeReader<StageObservation>),
+}
+
+impl StageInput {
+    fn bytes(bytes: Vec<u8>) -> Self {
+        Self::Piped(PipeReader::from_bytes(bytes, None, telemetry::stage_read))
+    }
+}
+
+struct StageStreams {
+    input: StageInput,
+    stdout: Sink,
+    stderr: Sink,
 }
 
 enum BuiltinMode {
@@ -2814,19 +2826,18 @@ impl<'a> Evaluator<'a> {
     fn execute_compound_command(
         &mut self,
         statement: &Statement,
-        redirects: &[Redirect],
+        redirects: &Redirects,
         input: StageInput,
     ) -> Result<Executed, FatalError> {
         self.status_origin = StatusOrigin::Checked;
-        let (stdout, stderr) = match self.resolve_redirects(redirects) {
-            Ok(sinks) => sinks,
-            Err(failure) => {
-                return self.failed(failure);
-            }
+        let StageStreams {
+            input,
+            stdout,
+            stderr,
+        } = match self.open_redirects(redirects, input) {
+            Ok(streams) => streams,
+            Err(failure) => return self.failed(failure),
         };
-        if let Err(failure) = self.open_buffers(&[&stdout, &stderr]) {
-            return self.failed(failure);
-        }
         let capturing = self.redirect_stderr(&stdout, &stderr);
         let previous_buffer = match &stdout {
             Sink::Buffer { name, .. } => self
@@ -2964,34 +2975,22 @@ impl<'a> Evaluator<'a> {
             substitution_status = self.last_substitution_status;
         }
 
-        let input = match command.here_doc.as_ref().and_then(HereDocument::body) {
-            None => input,
-            Some(body) => match self.expand_quoted(&body.parts) {
-                Ok(text) => StageInput::Piped(PipeReader::from_bytes(
-                    text.into_bytes(),
-                    None,
-                    crate::interp::telemetry::stage_read,
-                )),
-                Err(failure) => {
-                    self.restore_all(restore);
-                    return self.failed(failure);
-                }
-            },
-        };
-
-        let (stdout, stderr) = match self.resolve_redirects(&command.redirects) {
-            Ok(sinks) => sinks,
+        let StageStreams {
+            input,
+            stdout,
+            stderr,
+        } = match self.open_redirects(&command.redirects, input) {
+            Ok(streams) => streams,
             Err(failure) => {
                 self.restore_all(restore);
                 return self.failed(failure);
             }
         };
-
-        if let Err(failure) = self.open_buffers(&[&stdout, &stderr]) {
-            self.restore_all(restore);
-            return self.failed(failure);
-        }
         if argv.is_empty() {
+            if command.words.is_empty() && command.assignments.is_empty() {
+                let copied = self.copy_stdin(input, &stdout);
+                return self.completed(copied);
+            }
             self.failures.current = substitution_status.1;
             return Ok(Executed::Result(CommandResult::status(
                 substitution_status.0,
@@ -3064,11 +3063,33 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    fn resolve_redirects(
+    fn open_redirects(
         &mut self,
-        redirects: &[Redirect],
-    ) -> Result<(Sink, Sink), CommandFailure> {
-        follow_redirects(redirects, Sink::Value, |target| {
+        redirects: &Redirects,
+        input: StageInput,
+    ) -> Result<StageStreams, CommandFailure> {
+        let input = match &redirects.input {
+            None => input,
+            Some(InputRedirect::HereDoc(document)) => match document.body() {
+                Some(body) => StageInput::bytes(self.expand_quoted(&body.parts)?.into_bytes()),
+                None => input,
+            },
+            Some(InputRedirect::File(word)) => {
+                let names = self.expand_word(word)?;
+                let [name] = names.as_slice() else {
+                    return Err(CommandFailure::usage(
+                        "dekopon-shell: `<` needs exactly one file or buffer name; quote the name",
+                    ));
+                };
+                self.file_input(name).map_err(|error| match error {
+                    CommandFailure::Status { message, .. } => {
+                        CommandFailure::failed(format!("`< {name}` did not run: {message}"))
+                    }
+                    CommandFailure::Fatal(fatal) => CommandFailure::Fatal(fatal),
+                })?
+            }
+        };
+        let (stdout, stderr) = follow_redirects(&redirects.output, Sink::Value, |target| {
             let expanded = self.expand_word(target)?;
             let [name] = expanded.as_slice() else {
                 return Err(CommandFailure::usage(
@@ -3076,6 +3097,12 @@ impl<'a> Evaluator<'a> {
                 ));
             };
             Ok(name.clone())
+        })?;
+        self.open_buffers(&[&stdout, &stderr])?;
+        Ok(StageStreams {
+            input,
+            stdout,
+            stderr,
         })
     }
 
@@ -3365,6 +3392,14 @@ impl<'a> Evaluator<'a> {
         let Some(name) = name.filter(|name| *name != "-") else {
             return Ok(TextInput::Stream(input));
         };
+        self.named_input(command, name)
+    }
+
+    fn named_input<'n>(
+        &self,
+        command: &str,
+        name: &'n str,
+    ) -> Result<TextInput<'n>, CommandFailure> {
         check_buffer_operand(command, name)?;
         if name == DEV_NULL {
             return Ok(TextInput::Stream(StageInput::Piped(PipeReader::default())));
@@ -3373,8 +3408,7 @@ impl<'a> Evaluator<'a> {
             return Ok(TextInput::File(name));
         };
         bytes.require_complete().map_err(CommandFailure::Fatal)?;
-        let reader = PipeReader::from_bytes(bytes.prefix.clone(), None, telemetry::stage_read);
-        Ok(TextInput::Stream(StageInput::Piped(reader)))
+        Ok(TextInput::Stream(StageInput::bytes(bytes.prefix.clone())))
     }
 
     fn failed(&mut self, failure: CommandFailure) -> Result<Executed, FatalError> {
@@ -5428,7 +5462,7 @@ fn held_streams(statement: &Statement) -> Vec<Sink> {
         } else {
             Sink::Discard
         };
-        let Ok((stdout, stderr)) = follow_redirects(redirects, stdout, |target| {
+        let Ok((stdout, stderr)) = follow_redirects(&redirects.output, stdout, |target| {
             // A name that needs expanding is the job's to expand, and is taken for a file.
             Ok::<_, Infallible>(literal_text(&target.parts).unwrap_or_default().to_owned())
         });

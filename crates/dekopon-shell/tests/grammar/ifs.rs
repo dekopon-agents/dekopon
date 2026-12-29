@@ -26,13 +26,14 @@ const ORACLE_LOCALE: &str = if cfg!(target_os = "macos") {
     "C.UTF-8"
 };
 
-fn bash_output(script: &str) -> std::process::Output {
+fn bash_output(script: &str, directory: &std::path::Path) -> std::process::Output {
     let prefix = r#"[[ ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]} == 5.2 ]] || exit 98
 shopt -s lastpipe
 set +m
 probe() { [[ $1 == args ]] || return 99; shift; printf '%s\0' "$#"; for arg in "$@"; do printf '%s\0' "$arg"; done; }
 "#;
     let mut child = Command::new(dekopon_test_support::bash_52())
+        .current_dir(directory)
         .args(["--noprofile", "--norc", "-c", &format!("{prefix}{script}")])
         .env_remove("BASH_ENV")
         .env("LC_ALL", ORACLE_LOCALE)
@@ -89,7 +90,7 @@ fn bash(script: &str) -> Vec<Vec<Vec<u8>>> {
         stdout,
         stderr,
         status,
-    } = bash_output(script);
+    } = bash_output(script, std::path::Path::new("."));
     assert!(
         status.success(),
         "Bash 5.2 oracle status {status}: {script}: {stderr:?}"
@@ -122,7 +123,8 @@ fn compare_result(script: &str, diagnostics: Diagnostics) {
 
 // Only repeatable scripts can separate stderr by running twice.
 fn compare_result_pair(script: &str, reference: &str, diagnostics: Diagnostics) {
-    let expected = bash_output(reference);
+    let scratch = tempfile::tempdir().expect("Bash scratch directory");
+    let expected = bash_output(reference, scratch.path());
     let actual = run(script);
     let stdout = run(&format!("{{ {script}\n}} 2>/dev/null")).output;
     assert_eq!(
@@ -143,6 +145,33 @@ fn compare_result_pair(script: &str, reference: &str, diagnostics: Diagnostics) 
             actual.output == stdout,
             expected.stderr.is_empty(),
             "empty stderr: {script}"
+        );
+    }
+}
+
+#[test]
+fn file_input_and_piping_both_streams_match_bash() {
+    for script in [
+        "sort < f",
+        "while read -r l; do echo \"[$l]\"; done < f",
+        "x=$(< f); echo \"$x\"",
+        "cat < nope; echo $?",
+        "{ echo a; echo b >&2; } |& sort",
+        "cat < /dev/null",
+        "if true; then cat; fi < f",
+        "case x in x) cat;; esac < f",
+        "{ cat; } < f",
+        "[[ a < b ]] < f && echo yes",
+        "name=f; < \"$name\" sort",
+        "{ echo a; echo b >&2; } 2>/dev/null |& sort",
+        "{ echo err >&2; echo out; } |& cat",
+        "cat nope 2>/dev/null |& grep -q .; echo $?",
+        "{ echo a; echo b >&2; } > out |& cat; echo marker; cat out",
+        "x=$(< nope); echo \"$? [$x]\"",
+    ] {
+        compare_result(
+            &format!("printf 'b\\na\\n' > f; {script}"),
+            Diagnostics::Compare,
         );
     }
 }

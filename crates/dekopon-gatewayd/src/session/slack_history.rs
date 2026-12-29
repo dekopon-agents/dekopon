@@ -483,45 +483,88 @@ pub(super) async fn append(runner: &SessionRunner, window: MemoryWindow, record:
 // Resolving a move's source reads Slack more than a recall does; it happens once per marker.
 const LINEAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
-// A marker that fails for a reason that may pass is left for the next turn's scan.
-pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: &IdSequence) {
-    let (Some(journal), Some(history), Some(before)) = (
-        recall.runner.journal.clone(),
-        recall.driver.history(),
-        recall.message.message_id.native_id(),
-    ) else {
-        return;
-    };
-    let pooled = dekopon_broker_protocol::Conversation {
+pub(super) struct Moves<'a> {
+    journal: Arc<Journal>,
+    history: &'a dyn crate::transport::ChatHistory,
+    pooled: Conversation,
+    destination: &'a ConversationKey,
+    mark: String,
+    after: SystemTime,
+    before: String,
+    scan: crate::transport::MoveScan,
+}
+
+pub(super) async fn scan_moves<'a>(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    message: &InboundMessage,
+    driver: &'a dyn ChatDriver,
+    destination: &'a ConversationKey,
+) -> Option<Moves<'a>> {
+    message.slack_authored()?;
+    let before = message.message_id.native_id()?;
+    let journal = runner.journal.clone()?;
+    let history = driver.history()?;
+    let pooled = Conversation {
         thread: None,
-        ..recall.message.conversation.clone()
+        ..message.conversation.clone()
     };
-    let destination =
-        ConversationKey::of(&recall.route.agent, &recall.route.transport, &pooled, None);
     let mark = destination.slack_room(None).journal_stem();
-    let after = horizon(window);
+    let after = horizon(route.memory.window()?);
     let read = {
         let (journal, mark) = (Arc::clone(&journal), mark.clone());
         offload(move || journal.moved_through(&mark)).await
     };
     let through = match read {
         Ok(Ok(through)) => through,
-        Ok(Err(error)) => return journal_failed(&error),
-        Err(source) => return lineage_failed(dekopon_core::TaskOutcome::from(source).category()),
+        Ok(Err(error)) => {
+            journal_failed(&error);
+            return None;
+        }
+        Err(source) => {
+            lineage_failed(dekopon_core::TaskOutcome::from(source).category());
+            return None;
+        }
     };
     if through.as_deref().is_some_and(|through| through >= before) {
-        return;
+        return None;
     }
-    let mut scan = match crate::transport::deadline::within(
+    let scan = match crate::transport::deadline::within(
         CHAT_HISTORY_TIMEOUT,
         history.group_moves(&pooled, after, through.as_deref(), before),
     )
     .await
     {
         Ok(Ok(scan)) => scan,
-        Ok(Err(error)) => return history_failed(&error),
-        Err(_elapsed) => return lineage_failed("timeout"),
+        Ok(Err(error)) => {
+            history_failed(&error);
+            return None;
+        }
+        Err(_elapsed) => {
+            lineage_failed("timeout");
+            return None;
+        }
     };
+    Some(Moves {
+        journal,
+        history,
+        pooled,
+        destination,
+        mark,
+        after,
+        before: before.to_owned(),
+        scan,
+    })
+}
+
+// A marker that fails for a reason that may pass is left for the next turn's scan.
+pub(super) async fn carry_moves(
+    recall: &Recall<'_>,
+    window: MemoryWindow,
+    ids: &IdSequence,
+    moves: Moves<'_>,
+) {
+    let mut scan = moves.scan;
     if scan.capped {
         tracing::info!(
             event = "gateway_room_lineage_capped",
@@ -530,17 +573,17 @@ pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: 
     }
     scan.markers.sort_by(|left, right| left.at.cmp(&right.at));
     scan.markers.dedup_by(|left, right| left.at == right.at);
-    let mut carried = Some(before.to_owned());
+    let lineage = Lineage {
+        recall,
+        window,
+        ids,
+        history: moves.history,
+        pooled: &moves.pooled,
+        destination: moves.destination,
+        after: moves.after,
+    };
+    let mut carried = Some(moves.before);
     for marker in &scan.markers {
-        let lineage = Lineage {
-            recall,
-            window,
-            ids,
-            history,
-            pooled: &pooled,
-            destination: &destination,
-            after,
-        };
         if !lineage.carry(marker).await {
             carried = scan
                 .markers
@@ -552,7 +595,7 @@ pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: 
         }
     }
     if let Some(carried) = carried {
-        match offload(move || journal.carried_through(&mark, &carried)).await {
+        match offload(move || moves.journal.carried_through(&moves.mark, &carried)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => journal_failed(&error),
             Err(source) => lineage_failed(dekopon_core::TaskOutcome::from(source).category()),
