@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use dekopon_broker::{ConstraintSet, EgressProfile};
 use dekopon_capability::{
-    AssetConstraints, EffectKind, ExecutionConstraints, HttpConstraints, RequestTemplate,
-    SecretUseGrant, StorageConstraints,
+    AssetConstraints, ExecutionConstraints, HttpConstraints, RequestTemplate, SecretUseGrant,
+    StorageConstraints,
 };
-use dekopon_core::{CapabilityId, ProviderId, RiskLevel};
+use dekopon_core::{CapabilityId, ProviderId};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -159,15 +159,9 @@ impl CapabilityProblem {
     }
 }
 
-pub struct ManifestCapability<'a> {
-    pub id: &'a CapabilityId,
-    pub effect: EffectKind,
-    pub risk: RiskLevel,
-}
-
 pub fn constraint_sets<'a>(
     providers: &BTreeMap<ProviderId, ProviderCapabilities>,
-    manifest: impl Fn(&ProviderId) -> Option<Vec<ManifestCapability<'a>>>,
+    manifest: impl Fn(&ProviderId) -> Option<Vec<&'a CapabilityId>>,
 ) -> (
     BTreeMap<CapabilityId, ConstraintSet>,
     Vec<CapabilityProblem>,
@@ -182,7 +176,7 @@ pub fn constraint_sets<'a>(
             continue;
         };
         for capability in block.capabilities.keys() {
-            if !declared.iter().any(|candidate| candidate.id == capability) {
+            if !declared.contains(&capability) {
                 problems.push(CapabilityProblem::UnknownCapability {
                     provider: provider.clone(),
                     capability: capability.clone(),
@@ -190,19 +184,17 @@ pub fn constraint_sets<'a>(
             }
         }
         for capability in declared {
-            let Some(listed) = block.capabilities.get(capability.id) else {
+            let Some(listed) = block.capabilities.get(capability) else {
                 continue;
             };
             let base = block.constraints.clone().unwrap_or_default();
-            match listed.constraints.over(&base).complete(capability.id) {
+            match listed.constraints.over(&base).complete(capability) {
                 Ok(constraints) => {
                     sets.insert(
-                        capability.id.clone(),
+                        capability.clone(),
                         ConstraintSet {
                             egress_profile: listed.egress_profile.clone(),
                             provider: provider.clone(),
-                            effect: capability.effect,
-                            risk: capability.risk,
                             constraints,
                         },
                     );
@@ -218,12 +210,9 @@ pub fn constraint_sets<'a>(
 mod tests {
     use std::collections::BTreeMap;
 
-    use dekopon_capability::EffectKind;
-    use dekopon_core::{CapabilityId, ProviderId, RiskLevel};
+    use dekopon_core::{CapabilityId, ProviderId};
 
-    use super::{
-        CapabilityProblem, HttpPatch, ManifestCapability, ProviderCapabilities, constraint_sets,
-    };
+    use super::{CapabilityProblem, HttpPatch, ProviderCapabilities, constraint_sets};
 
     fn id(value: &str) -> CapabilityId {
         value.parse().expect("capability")
@@ -239,20 +228,7 @@ mod tests {
             serde_yaml::from_str(yaml).expect("capabilities parse");
         let (read, write) = (id("gh.repo.read"), id("gh.issue.comment"));
         constraint_sets(&providers, |provider| {
-            (provider.as_str() == "gh").then(|| {
-                vec![
-                    ManifestCapability {
-                        id: &read,
-                        effect: EffectKind::ReadOnly,
-                        risk: RiskLevel::Low,
-                    },
-                    ManifestCapability {
-                        id: &write,
-                        effect: EffectKind::ExternalWrite,
-                        risk: RiskLevel::Medium,
-                    },
-                ]
-            })
+            (provider.as_str() == "gh").then(|| vec![&read, &write])
         })
     }
 
@@ -279,10 +255,12 @@ gh:
         ));
         assert!(problems.is_empty());
         let read = &sets[&id("gh.repo.read")];
-        assert_eq!(read.effect, EffectKind::ReadOnly);
+        assert_eq!(
+            read.constraints.http.as_ref().unwrap().allowed_methods,
+            ["GET"]
+        );
         let write = &sets[&id("gh.issue.comment")];
         let http = write.constraints.http.as_ref().expect("inherited http");
-        assert_eq!(write.effect, EffectKind::ExternalWrite);
         assert_eq!(http.allowed_methods, ["GET", "POST"]);
         assert_eq!(http.allowed_hosts, ["api.github.com"]);
         assert_eq!(http.max_requests, 2);

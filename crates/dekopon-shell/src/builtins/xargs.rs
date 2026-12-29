@@ -18,7 +18,9 @@ pub(crate) const HELP: &str = concat!(
     "\n",
     "Makes one call at a time, one for each word of the input: `echo a b | xargs echo` prints two ",
     "lines. Bash without -n joins the words into one call; this never does, so a provider ",
-    "command spends one capability call a word.\n",
+    "command spends one capability call a word. Empty input makes no call.\n",
+    "Exits 0 if every call worked and 123 if any failed, after trying them all. ",
+    "A call that exits 255 stops it with 124. 127: no such command.\n",
     "Words end at blanks and newlines; quotes and backslashes are read as in GNU xargs.\n",
     "With -I each line is one call, and R in the command becomes the line as it is, quotes ",
     "included: `echo \"it's here\" | xargs -I {} echo '<{}>'`"

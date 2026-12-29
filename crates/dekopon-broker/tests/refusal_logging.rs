@@ -7,10 +7,8 @@ use dekopon_broker::{
     IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
-use dekopon_capability::{EffectKind, ExecutionConstraints, InvocationOutcome};
-use dekopon_core::{
-    Actor, AgentId, CapabilityId, PrincipalId, ProviderId, RiskLevel, Subject, TransportId,
-};
+use dekopon_capability::{ExecutionConstraints, InvocationOutcome};
+use dekopon_core::{Actor, AgentId, CapabilityId, PrincipalId, ProviderId, Subject, TransportId};
 use dekopon_test_support::{CaptureLayer, Record, provider_fixture};
 use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -67,8 +65,6 @@ fn constraint_set() -> (CapabilityId, ConstraintSet) {
             provider: "cli-probe"
                 .parse::<ProviderId>()
                 .expect("valid provider fixture"),
-            effect: EffectKind::ReadOnly,
-            risk: RiskLevel::Low,
             constraints: ExecutionConstraints::default(),
         },
     )

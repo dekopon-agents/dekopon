@@ -815,12 +815,10 @@ fn memory_component_with_command(
         "commandWords": ["memprobe"],
         "capabilities": [{
             "id": "memory-probe.run", "description": "Synthetic execution",
-            "effect": dekopon_capability::EffectKind::ReadOnly,
-            "risk": dekopon_core::RiskLevel::Low, "inputSchema": {"type": "object"}
+            "inputSchema": {"type": "object"}
         }, {
             "id": "memory-probe.other", "description": "Synthetic default execution",
-            "effect": dekopon_capability::EffectKind::ReadOnly,
-            "risk": dekopon_core::RiskLevel::Low, "inputSchema": {"type": "object"}
+            "inputSchema": {"type": "object"}
         }]
     }))
     .unwrap();
@@ -1256,8 +1254,6 @@ fn aliased_component() -> tempfile::NamedTempFile {
         "capabilities": [{
             "id": "fs.list",
             "description": "Lists a directory",
-            "effect": dekopon_capability::EffectKind::ReadOnly,
-            "risk": dekopon_core::RiskLevel::Low,
             "inputSchema": {"type": "object"}
         }]
     })

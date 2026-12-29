@@ -245,6 +245,34 @@ pub enum RunResult {
     Uncertain(CapabilityCallResult),
 }
 
+impl CapabilityCallResult {
+    fn record_completion(&self, tree: &TreeContext) {
+        match self {
+            Self::Unanswered { .. } => {}
+            Self::Succeeded
+            | Self::SucceededWithStderr(_)
+            | Self::Exited { .. }
+            | Self::Denied { .. }
+            | Self::Failed { .. }
+            | Self::NotFound => tree.calls().record_finished(),
+        }
+    }
+}
+
+fn run_charged(
+    invoker: &dyn CapabilityInvoker,
+    call: RunCall,
+    streams: Streams,
+    tree: &TreeContext,
+) -> RunResult {
+    let outcome = invoker.run(call, streams, tree);
+    match &outcome {
+        RunResult::Invoked { result, .. } => result.record_completion(tree),
+        RunResult::Uncertain(_) | RunResult::Returned(_) | RunResult::NotRun(_) => {}
+    }
+    outcome
+}
+
 pub fn render_command(streams: Streams, stdout: &str, stderr: String, status: u8) -> RunResult {
     use std::io::Write as _;
     let mut output = std::os::unix::net::UnixStream::from(streams.stdout);

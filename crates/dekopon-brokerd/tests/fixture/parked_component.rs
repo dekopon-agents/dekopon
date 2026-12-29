@@ -15,8 +15,6 @@ pub fn component() -> tempfile::NamedTempFile {
         "capabilities": [{
             "id": "cli-probe.upper",
             "description": "Parks on stdin",
-            "effect": "read-only",
-            "risk": "Low",
             "inputSchema": {"type": "object"}
         }]
     })

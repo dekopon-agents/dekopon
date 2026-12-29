@@ -6,12 +6,11 @@ const ALL: [PostService; 3] = [Slack, Discord, WhatsApp];
 
 fn listing(services: &[PostService]) -> ResponseEnvelope {
     let mut grants = vec![capability("cli-probe.upper")];
-    grants.extend(services.iter().map(|service| {
-        capability_with(
-            service.capability(),
-            dekopon_broker_protocol::EffectKind::ExternalWrite,
-        )
-    }));
+    grants.extend(
+        services
+            .iter()
+            .map(|service| capability(service.capability())),
+    );
     ResponseEnvelope::capabilities(grants, vec!["probe".into(), "chat".into()], BTreeMap::new())
 }
 

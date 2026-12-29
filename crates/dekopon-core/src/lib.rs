@@ -695,21 +695,6 @@ pub enum Actor {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "PascalCase")]
-pub enum RiskLevel {
-    Low,
-    Medium,
-    High,
-    Critical,
-}
-
-impl fmt::Display for RiskLevel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{self:?}")
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "PascalCase")]
 pub enum AgentStatus {
     Disabled,
     Pending,
@@ -725,9 +710,7 @@ impl fmt::Display for AgentStatus {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AgentId, IdentifierError, RiskLevel, SecretDrn, SecretSinkKind, SecretUseProposal,
-    };
+    use super::{AgentId, IdentifierError, SecretDrn, SecretSinkKind, SecretUseProposal};
 
     #[test]
     fn accepts_portable_identifiers() {
@@ -762,11 +745,6 @@ mod tests {
         let error = serde_json::from_str::<AgentId>(r#""not valid""#)
             .expect_err("whitespace must be rejected");
         assert!(error.to_string().contains("invalid character"));
-    }
-
-    #[test]
-    fn display_is_stable() {
-        assert_eq!(RiskLevel::High.to_string(), "High");
     }
 
     #[test]

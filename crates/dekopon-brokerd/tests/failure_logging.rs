@@ -20,8 +20,8 @@ use dekopon_broker_protocol::{
     BrokerResponse, ERROR_INVALID_REQUEST, FrameLimits, ResponseEnvelope, read_frame,
 };
 use dekopon_brokerd::{BrokerServer, MappedPeer, ServerLimits, current_uid};
-use dekopon_capability::{EffectKind, ExecutionConstraints};
-use dekopon_core::{Actor, AgentId, CapabilityId, PrincipalId, ProviderId, RiskLevel, Subject};
+use dekopon_capability::ExecutionConstraints;
+use dekopon_core::{Actor, AgentId, CapabilityId, PrincipalId, ProviderId, Subject};
 use dekopon_test_support::{CaptureLayer, Record, provider_fixture, shutdown_on};
 use tokio::{
     io::AsyncWriteExt as _,
@@ -118,8 +118,6 @@ async fn broker() -> Arc<Broker> {
         ConstraintSet {
             egress_profile: None,
             provider: "cli-probe".parse::<ProviderId>().expect("provider"),
-            effect: EffectKind::ReadOnly,
-            risk: RiskLevel::Low,
             constraints: ExecutionConstraints::default(),
         },
     )])

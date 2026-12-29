@@ -2550,7 +2550,7 @@ impl JobControl for JobContext {
     ) -> dekopon_shell::Kept {
         match self.trigger() {
             Trigger::Probe => dekopon_shell::Kept::Failed {
-                reason: "checks and digests are read-only".into(),
+                reason: "checks and digests don't keep full output".into(),
             },
             Trigger::Message | Trigger::Wake | Trigger::Job => {
                 crate::spools::Live::default().keep(invoker, whole)

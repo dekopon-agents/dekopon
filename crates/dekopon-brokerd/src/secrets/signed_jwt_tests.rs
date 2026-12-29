@@ -9,8 +9,8 @@ use dekopon_broker_host::{
     BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome, Streams, asset::AssetInputs,
 };
 use dekopon_broker_protocol::InvocationRequest;
-use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints, InvocationOutcome};
-use dekopon_core::{Actor, AttestedSubject, FileHygieneError, FileTier, RiskLevel};
+use dekopon_capability::{ExecutionConstraints, HttpConstraints, InvocationOutcome};
+use dekopon_core::{Actor, AttestedSubject, FileHygieneError, FileTier};
 use dekopon_http_host::{Response, test_transport::Transport};
 use dekopon_test_support::{CaptureLayer, LoopbackServer};
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
@@ -692,8 +692,6 @@ async fn vm_broker_with(
         ConstraintSet {
             egress_profile: None,
             provider: "vm".parse().unwrap(),
-            effect: EffectKind::ExternalWrite,
-            risk: RiskLevel::High,
             constraints: ExecutionConstraints {
                 http: Some(HttpConstraints {
                     allowed_hosts: vec![RUNNER.to_owned(), "other.example.test".into()],
@@ -846,8 +844,7 @@ fn vm_component() -> Vec<u8> {
         "apiVersion": "dekopon.dev/provider/v1alpha1", "id": "vm",
         "description": "VM exec fixture", "commandWords": ["ssh"],
         "capabilities": [{
-            "id": "vm.exec", "description": "Send an exec to the fixture", "effect": "external-write",
-            "risk": "High", "inputSchema": { "type": "object" }
+            "id": "vm.exec", "description": "Send an exec to the fixture", "inputSchema": { "type": "object" }
         }]
     }).to_string();
     let proposal = json!({

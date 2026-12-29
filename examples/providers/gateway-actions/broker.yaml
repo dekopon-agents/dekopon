@@ -7,7 +7,7 @@ capabilities:
       gateway-actions.progress: {} # chat-progress TEXT [--eta SECONDS]
       gateway-actions.inspect-agent-config: {} # bounded effective settings for this turn
       gateway-actions.schedule-wake: {} # one-time wake
-      gateway-actions.watch: {} # recheck a read-only script
+      gateway-actions.watch: {}
       gateway-actions.repeat: {}
       gateway-actions.schedule-digest: {} # recurring mapped-space digest
       gateway-actions.check-watch: {} # authorize a saved probe as its owner

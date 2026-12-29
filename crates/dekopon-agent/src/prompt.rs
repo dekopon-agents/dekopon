@@ -1552,6 +1552,8 @@ where
             .saturating_sub(to_report_before)
             .saturating_add(removals)
     };
+    let has_queued_files =
+        || reply_assets.is_some_and(crate::attachment::ReplyAttachments::has_queued);
     let closing_options = options.clone().with_spending(Spending::PastLimit);
     let mut closing: Option<Closing> = None;
     let mut reached: Option<Closing> = None;
@@ -1967,6 +1969,12 @@ where
                         ReplyDisposition::Send,
                         SessionOutcome::Answered,
                     ),
+                    None if has_queued_files() => (
+                        String::new(),
+                        None,
+                        ReplyDisposition::Send,
+                        SessionOutcome::Answered,
+                    ),
                     None => {
                         record_decline(model_turns);
                         (
@@ -2310,7 +2318,7 @@ where
             Some(
                 "[gateway: ask refused. Your earlier reply is still waiting to be sent. Write the question in your reply.]",
             )
-        } else if reply_assets.is_some_and(crate::attachment::ReplyAttachments::has_queued) {
+        } else if has_queued_files() {
             Some("[gateway: ask refused. Send the queued attachments in a regular reply.]")
         } else {
             None
@@ -2349,11 +2357,7 @@ where
                 Ending::Reply(text) => lease.unsent.with_last(Some(text)),
                 Ending::Empty => lease.unsent.with_last(None),
             }
-            .or_else(|| {
-                reply_assets
-                    .filter(|assets| assets.has_queued())
-                    .map(|_| String::new())
-            });
+            .or_else(|| has_queued_files().then(String::new));
             let (answer, disposition, outcome) = match answer {
                 Some(answer) => (answer, ReplyDisposition::Send, SessionOutcome::Answered),
                 None if closing.is_none() && reply_mode.answers_a_subagent() => {
@@ -3385,7 +3389,7 @@ variables hold text, lists or tables.
 loudly and by name: `eval`, backticks, subshells, and `<<<` are errors.
 - Check output. Never guess commands, arguments or results. Exit codes: 0 success; 1 ran and failed; 2 parse, usage, refused construct or exhausted \
 budget; 5 the outcome is uncertain, so running it again may do it twice; 75 a temporary shortage, read the message before running it again; \
-124 time ran out; 126 refused or couldn't be run: the message says what. The same command gets the same answer. 127 not a command here or \
+124 means a deadline, or that `xargs` stopped because a call exited 255; 126 refused or couldn't be run: the message says what. The same command gets the same answer. 127 not a command here or \
 not granted, do not guess more names.
 - Builtins: `awk`, `jq`, `cap`, `cat`, `echo`, `printf`, `test`/`[`, `true`, `false`, `sleep`, `grep`, \
 `sed`, `cut`, `nl`, `tr`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `command`, `type`, `bash`/`sh`, `source`/`.`, `jobs`, `wait`, `kill`, `wake`, `ask`. \

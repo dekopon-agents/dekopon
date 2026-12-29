@@ -123,16 +123,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
-name = "dekopon-capability"
-version = "0.132.0"
-dependencies = [
- "dekopon-core",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "dekopon-cli-probe-provider"
 version = "0.1.0"
 dependencies = [
@@ -221,7 +211,6 @@ name = "dekopon-provider-sdk"
 version = "0.132.0"
 dependencies = [
  "clap",
- "dekopon-capability",
  "dekopon-core",
  "schemars",
  "serde",

@@ -5763,7 +5763,7 @@ async fn session_turn(
     } else {
         None
     };
-    let read_only_run = crate::jobs::ScopedRun::of_turn(&runner.jobs, message);
+    let probe_run = crate::jobs::ScopedRun::of_turn(&runner.jobs, message);
     if let Some(anchor) = Anchor::for_job(message, route) {
         leg = JobContext::for_turn(
             Arc::clone(&runner.jobs),
@@ -5779,7 +5779,7 @@ async fn session_turn(
             },
             Arc::clone(&turn),
         )
-        .within(read_only_run.as_ref())
+        .within(probe_run.as_ref())
         .with_invitation(invitation.clone())
         .with_assets(Arc::clone(&assets), thread_asset_import.clone())
         .with_participant(asker_handle.map(participants::Handle::as_str))

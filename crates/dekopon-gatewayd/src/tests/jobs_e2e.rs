@@ -1301,7 +1301,7 @@ async fn wait_releases_an_evicted_job_after_publishing_its_files() {
     let (broker, _) = host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([
         script_call(&format!(
-            "{{ echo first > x & for i in {}; do true & done; }} 2>/dev/null; wait; cat x; wait; echo status=$?",
+            "{{ echo first > x & for i in {}; do true & done; }} 2>/dev/null; wait; echo refused=$?; cat x; wait; echo status=$?",
             "a ".repeat(256)
         )),
         answer("done"),
@@ -1313,7 +1313,7 @@ async fn wait_releases_an_evicted_job_after_publishing_its_files() {
     let output = tool_output_of(&runner, &models, route, message("eviction")).await;
     assert_eq!(
         output,
-        "no job 1 of yours in this chat. `jobs` lists them.\nfirst\nstatus=0\n[exit code: 0]"
+        "no job 1 of yours in this chat. `jobs` lists them.\nrefused=1\nfirst\nstatus=0\n[exit code: 0]"
     );
     assert_eq!(
         runner.jobs.list(&JobOwner::of(&message("eviction"))).len(),
@@ -2158,7 +2158,7 @@ fn serve_shutdown_cancels_a_sleeping_job_whose_thread_exits_within_two_seconds()
 
 fn denied_probe_write() -> ResponseEnvelope {
     ResponseEnvelope::invocation(
-        record_result(InvocationOutcome::Denied, Some("probe-write")),
+        record_result(InvocationOutcome::Denied, Some("policy-denied")),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -2248,7 +2248,8 @@ async fn tick_once(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_jobs_a_watch_starts_in_baseline_and_tick_attest_as_probes_and_cannot_write() {
+async fn the_jobs_a_watch_starts_in_baseline_and_tick_attest_as_probes_and_observe_policy_denials()
+{
     let directory = temporary();
     let routes = job_routes(directory.path(), Some(60_000)).await;
     let (broker, mut observed) = host_stub_broker(
@@ -2320,8 +2321,8 @@ async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() 
     let receipt = tool_output_of(&runner, &models, route, inbound).await;
     let check = |printed: &str| {
         for row in [
-            r#"CUT,"bytes":40986,"lines":42,"kept":{"nowhere":"checks and digests are read-only"},"truncated":true"#,
-            r#"CUT,"bytes":40960,"lines":40,"kept":{"nowhere":"checks and digests are read-only"},"truncated":true"#,
+            r#"CUT,"bytes":40986,"lines":42,"kept":{"nowhere":"checks and digests don't keep full output"},"truncated":true"#,
+            r#"CUT,"bytes":40960,"lines":40,"kept":{"nowhere":"checks and digests don't keep full output"},"truncated":true"#,
         ] {
             assert!(printed.contains(row), "{printed}");
         }
@@ -3602,8 +3603,8 @@ async fn a_turn_stopped_while_it_opens_leaves_the_stopped_job_for_the_next_turn_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
-    for read_only in [false, true] {
+async fn a_stopped_job_of_a_probe_run_is_never_told_to_the_agent() {
+    for probe in [false, true] {
         let directory = temporary();
         let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
         let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(16)));
@@ -3615,7 +3616,7 @@ async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
             inbound.subject.name(),
         );
         let access = crate::asset::AssetAccess::one_shot(key.clone(), String::new());
-        let run = read_only.then(|| ScopedRun::begin(Arc::clone(&jobs)));
+        let run = probe.then(|| ScopedRun::begin(Arc::clone(&jobs)));
         let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
         let limits = dekopon_process::Limits::default();
         let context = JobContext::for_turn(Arc::clone(&jobs), &inbound, anchor, broker, limits)
@@ -3633,7 +3634,7 @@ async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
         let (stopped, untold) = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
         assert_eq!(stopped.len(), 1);
         jobs.keep_untold_stops(untold);
-        assert_eq!(jobs.take_untold_stops(&key, "").is_none(), read_only);
+        assert_eq!(jobs.take_untold_stops(&key, "").is_none(), probe);
     }
 }
 
@@ -3720,7 +3721,7 @@ async fn three_jobs_print_the_same_output_with_one_slot_as_with_six() {
         );
         assert_eq!(
             output.replace(fallback, ""),
-            "[1]\n[2]\n[3]\na\nb\nc\nstatus=1\n1\n2\n3\n[failed, script continued: job 3 exit 1]\n[exit code: 0]"
+            "[1]\n[2]\n[3]\na\nb\nc\nstatus=0\n1\n2\n3\n[failed, script continued: job 3 exit 1]\n[exit code: 0]"
         );
         assert_eq!(
             job_triggers(&mut observed).len(),
@@ -3958,7 +3959,7 @@ async fn first_probe_jobs_share_the_turn_budget_but_ticks_start_fresh() {
     )
     .await;
     let models = ModelScript::new([
-        watch("probe upper --text first & wait; echo job=$?; exit 1"),
+        watch("probe upper --text first & wait $!; echo job=$?; exit 1"),
         answer("watching"),
     ]);
     let store = super::wakes::wake_store(directory.path());

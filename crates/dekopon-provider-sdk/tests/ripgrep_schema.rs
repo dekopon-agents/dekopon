@@ -2,7 +2,6 @@ use std::convert::Infallible;
 
 use clap::Parser;
 use dekopon_provider_sdk::provider::{Capability, Proposal, Provider, Stdout, Usage, manifest};
-use dekopon_provider_sdk::{EffectKind, RiskLevel};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -135,8 +134,6 @@ impl Capability for Search {
     type Provider = Ripgrep;
     const NAME: &'static str = "search";
     const DESCRIPTION: &'static str = "Search 1–16 virtual documents in caller order with bounded regex/fixed matching, context, byte offsets, and deterministic truncation";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = SearchInput;
     type Needs = ();
     type Error = Infallible;

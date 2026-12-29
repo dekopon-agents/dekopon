@@ -8,9 +8,8 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
-pub use dekopon_capability::EffectKind;
 pub use dekopon_core::{
-    CapabilityId, IdentifierError, MemoryName, ProviderId, RiskLevel, SecretDrn, SecretUseProposal,
+    CapabilityId, IdentifierError, MemoryName, ProviderId, SecretDrn, SecretUseProposal,
     VmPrecondition,
 };
 use serde::{Deserialize, Serialize};
@@ -180,15 +179,38 @@ impl ProviderManifest {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "ManifestCapability")]
 pub struct ProviderCapability {
     pub id: CapabilityId,
     pub description: String,
-    pub effect: EffectKind,
-    pub risk: RiskLevel,
     pub input_schema: Value,
     #[serde(default, skip_serializing_if = "Reuse::is_never")]
     pub reuse: Reuse,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ManifestCapability {
+    id: CapabilityId,
+    description: String,
+    input_schema: Value,
+    #[serde(default)]
+    reuse: Reuse,
+    #[serde(default, rename = "effect")]
+    _effect: serde::de::IgnoredAny,
+    #[serde(default, rename = "risk")]
+    _risk: serde::de::IgnoredAny,
+}
+
+impl From<ManifestCapability> for ProviderCapability {
+    fn from(manifest: ManifestCapability) -> Self {
+        Self {
+            id: manifest.id,
+            description: manifest.description,
+            input_schema: manifest.input_schema,
+            reuse: manifest.reuse,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -278,14 +300,27 @@ mod tests {
     fn upper() -> super::CapabilityId {
         UPPER.parse().expect("valid capability fixture")
     }
+
+    #[test]
+    fn published_labels_are_ignored_and_never_advertised() {
+        let current = json!({"id": UPPER, "description": "Upper-cases text", "inputSchema": {"type":"object"}});
+        let expected = serde_json::from_value::<ProviderCapability>(current.clone()).unwrap();
+        for (effect, risk) in [("read-only", "Low"), ("external-write", "High")] {
+            let mut published = current.clone();
+            published["effect"] = json!(effect);
+            published["risk"] = json!(risk);
+            let decoded = serde_json::from_value::<ProviderCapability>(published).unwrap();
+            assert_eq!(decoded, expected);
+            assert_eq!(serde_json::to_value(decoded).unwrap(), current);
+        }
+    }
+
     #[test]
     fn a_manifest_carrying_any_other_unknown_field_is_still_refused() {
         for unknown in ["idempotency", "retries", "idempotencyKey"] {
             let error = serde_json::from_value::<ProviderCapability>(json!({
                 "id": UPPER,
                 "description": "Upper-cases text",
-                "effect": "read-only",
-                "risk": "Low",
                 unknown: "whatever",
                 "inputSchema": {"type": "object"},
             }))

@@ -448,6 +448,50 @@ async fn slack_uploads_svg_with_its_extension_and_media_type() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_decline_sends_the_queued_slack_file_once_without_a_caption() {
+    for max_steps in [4, 2] {
+        let slack = SlackStandIn::start(None);
+        let directory = temporary();
+        let (broker, _) = stub_broker_assets(
+            directory.path(),
+            vec![
+                plain_response(super::asset_ls::listing(&["cli-probe.upper", "asset.send"])),
+                plain_response(upper_proposal("notes")),
+                asset_response(b"notes", "text/plain"),
+                plain_response(invoked("asset.send", json!({}))),
+                queued_response(1),
+            ],
+        )
+        .await;
+        let models = ModelScript::new([
+            script_call("probe upper --text notes"),
+            script_call("asset send chat-asset:1"),
+            decline_reply(),
+        ]);
+        let mut route = persistent_route(model_config(), window());
+        route.limits.max_steps = max_steps;
+        run_session(
+            runner(broker, models, 4),
+            route,
+            owned_slack_message("Send the notes", true),
+            crate::tests::slack(&slack.mock.base).driver(),
+        )
+        .await;
+
+        assert_eq!(slack.calls_to("/upload"), ["notes"], "{max_steps}");
+        let shares = slack.completions();
+        assert_eq!(shares.len(), 1);
+        let share = &shares[0];
+        assert_eq!(share["channel_id"], "c0123abc");
+        assert_eq!(share["thread_ts"], "1700000000.000001");
+        assert_eq!(share["files"], json!([{"id":"f-0","title":"asset-1.txt"}]));
+        assert!(share.get("initial_comment").is_none());
+        assert!(shared_answer(share).is_null(), "{share}");
+        assert!(slack.calls_to("/api/chat.postMessage").is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn files_sent_without_words_at_the_step_limit_leave_the_next_turn_a_notice() {
     for (last, line, told) in [
         (answer(""), crate::session::MAX_STEPS_REPLY.to_owned(), true),

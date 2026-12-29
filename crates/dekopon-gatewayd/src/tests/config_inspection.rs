@@ -153,10 +153,9 @@ async fn an_authorized_agent_can_inspect_its_credential_free_effective_configura
         result["effectiveAuthorization"]["capabilities"][0]["id"],
         "cli-probe.upper"
     );
-    assert_eq!(
-        result["effectiveAuthorization"]["capabilities"][0]["effect"],
-        "read-only"
-    );
+    let capability = &result["effectiveAuthorization"]["capabilities"][0];
+    assert!(capability.get("effect").is_none());
+    assert!(capability.get("risk").is_none());
     assert_eq!(result["security"]["credentialsIncluded"], false);
     assert_eq!(result["security"]["rawCedarIncluded"], false);
     assert_eq!(result["security"]["identityIncluded"], false);

@@ -55,7 +55,7 @@ use crate::{
     },
     builtins::{
         self, Builtin, BuiltinContext, CommandFailure, CommandResult, ControlWord, FatalError,
-        Resolution, xargs,
+        Lookup, Resolution, xargs,
     },
     job::{
         Change, Collection, Definition, Files, FinishedFile, FinishedFiles, JobPart, JobRouting,
@@ -3474,27 +3474,30 @@ impl<'a> Evaluator<'a> {
                 return Ok(executed);
             }
             self.write_line(&crate::command_not_found(command));
-            return Ok(Executed::Result(CommandResult::status(ExitCode::NOT_FOUND)));
+            return Ok(Executed::Result(CommandResult::missing()));
         };
 
-        match resolution {
-            Resolution::Rejected(reason) => Err(FatalError::Unsupported(reason.to_owned())),
-            Resolution::Function => self.call_function(command, arguments, input, stdout_sink),
-            Resolution::Builtin(builtin) => builtin.run(
-                self,
-                arguments,
-                input,
-                if literal_help {
-                    BuiltinMode::Help
-                } else {
-                    BuiltinMode::Run
-                },
-                stdout_sink,
-            ),
-            Resolution::ProviderCommand | Resolution::NotFound => {
-                if let Resolution::NotFound = resolution
-                    && let Some(path) = command.strip_prefix("./")
-                {
+        let lookup = match resolution {
+            Resolution::Rejected(reason) => return Err(FatalError::Unsupported(reason.to_owned())),
+            Resolution::Function => {
+                return self.call_function(command, arguments, input, stdout_sink);
+            }
+            Resolution::Builtin(builtin) => {
+                return builtin.run(
+                    self,
+                    arguments,
+                    input,
+                    if literal_help {
+                        BuiltinMode::Help
+                    } else {
+                        BuiltinMode::Run
+                    },
+                    stdout_sink,
+                );
+            }
+            Resolution::ProviderCommand => Lookup::Found,
+            Resolution::NotFound => {
+                if let Some(path) = command.strip_prefix("./") {
                     return self.failed(CommandFailure::Status {
                         message: format!(
                             "dekopon-shell: {command}: a file isn't run by its path; run it as `bash {path}`"
@@ -3502,16 +3505,18 @@ impl<'a> Evaluator<'a> {
                         status: ExitCode::DENIED,
                     });
                 }
-                let outcome = self.run_provider(command, typed_arguments, input, stdout_sink);
-                self.completed(outcome)
+                Lookup::Missing
             }
-        }
+        };
+        let outcome = self.run_provider(command, typed_arguments, lookup, input, stdout_sink);
+        self.completed(outcome)
     }
 
     fn run_provider(
         &mut self,
         word: &str,
         arguments: &[crate::Arg],
+        lookup: Lookup,
         input: StageInput,
         sink: &Sink,
     ) -> Result<CommandResult, CommandFailure> {
@@ -3613,19 +3618,23 @@ impl<'a> Evaluator<'a> {
         if stopped.is_some_and(cuts_calls_off) {
             self.stopped_calls.push(stopped_call(&capability, &result));
         }
-        let result = match result {
+        let (result, lookup) = match result {
             crate::RunResult::Invoked {
                 capability: reported,
                 result,
                 ..
             } => {
                 capability = reported;
-                result
+                (result, Lookup::Found)
             }
-            crate::RunResult::Uncertain(result) => result,
-            crate::RunResult::Returned(result) | crate::RunResult::NotRun(result) => {
+            crate::RunResult::Uncertain(result) => (result, Lookup::Found),
+            crate::RunResult::Returned(result) => {
                 self.budget.refund_capability_call();
-                result
+                (result, lookup)
+            }
+            crate::RunResult::NotRun(result) => {
+                self.budget.refund_capability_call();
+                (result, Lookup::Missing)
             }
         };
         if let Some(limit) = stopped {
@@ -3635,7 +3644,7 @@ impl<'a> Evaluator<'a> {
         if let (Some(slot), Some(reader)) = (self.stdin.last_mut(), fed.settle(&capability)?) {
             *slot = reader;
         }
-        self.finish_provider(word, &capability, result, copied?)
+        self.finish_provider(word, &capability, result, lookup, copied?)
     }
 
     fn finish_provider(
@@ -3643,6 +3652,7 @@ impl<'a> Evaluator<'a> {
         word: &str,
         capability: &str,
         result: CapabilityCallResult,
+        lookup: Lookup,
         mut copied: CommandResult,
     ) -> Result<CommandResult, CommandFailure> {
         let status = ExitCode::from(&result);
@@ -3650,8 +3660,9 @@ impl<'a> Evaluator<'a> {
             CapabilityCallResult::Succeeded => {}
             CapabilityCallResult::SucceededWithStderr(stderr)
             | CapabilityCallResult::Exited { stderr, .. } => {
-                if status != ExitCode::SUCCESS
-                    && status != ExitCode::NOT_FOUND
+                if status == ExitCode::NOT_FOUND {
+                    copied.lookup = lookup;
+                } else if status != ExitCode::SUCCESS
                     && status.get() != file_operand::READER_GONE
                     && !stderr.is_empty()
                 {
@@ -3661,13 +3672,14 @@ impl<'a> Evaluator<'a> {
                     self.write_line(line);
                 }
             }
+            CapabilityCallResult::NotFound => {
+                self.write_line(&ended_call(capability, &result));
+                return Ok(CommandResult::missing());
+            }
             CapabilityCallResult::Unanswered { .. }
             | CapabilityCallResult::Denied { .. }
-            | CapabilityCallResult::Failed { .. }
-            | CapabilityCallResult::NotFound => {
-                if status != ExitCode::NOT_FOUND {
-                    self.failures.record(word, status);
-                }
+            | CapabilityCallResult::Failed { .. } => {
+                self.failures.record(word, status);
                 return Err(CommandFailure::Status {
                     message: ended_call(capability, &result),
                     status,
@@ -3819,7 +3831,7 @@ impl<'a> Evaluator<'a> {
     ) -> Result<Executed, FatalError> {
         let Some(Function { script, body }) = self.functions.get(name).cloned() else {
             self.write_line(&crate::command_not_found(name));
-            return Ok(Executed::Result(CommandResult::status(ExitCode::NOT_FOUND)));
+            return Ok(Executed::Result(CommandResult::missing()));
         };
         let frame = Frame {
             kind: FrameKind::Function,
@@ -3904,7 +3916,7 @@ impl<'a> Evaluator<'a> {
         let mut failure = None;
         let mut pieces = template.pieces();
         let mut calls_on_line = 0_usize;
-        loop {
+        'input: loop {
             let line = match piped.as_mut().or_else(|| self.stdin.last_mut()) {
                 Some(reader) => reader.read_line(self.budget.tree())?,
                 None => None,
@@ -3932,8 +3944,8 @@ impl<'a> Evaluator<'a> {
                     Ok(None) => break,
                     Err(failure) => {
                         self.failures.current = None;
-                        let status = self.absorb(failure)?;
-                        return Ok(Executed::Result(CommandResult::status(status)));
+                        status = self.absorb(failure)?;
+                        break 'input;
                     }
                 };
                 if calls_on_line > 0 {
@@ -3953,14 +3965,26 @@ impl<'a> Evaluator<'a> {
                 )? {
                     Executed::Flow(flow) => return Ok(Executed::Flow(flow)),
                     Executed::Result(result) => {
-                        if result.status != ExitCode::SUCCESS {
-                            status = result.status;
-                            failure = self.failures.current;
+                        let child = (result.lookup, result.status.get());
+                        self.emit_to(result, stdout_sink)?;
+                        match child {
+                            (Lookup::Missing, _) => {
+                                status = ExitCode::NOT_FOUND;
+                                break 'input;
+                            }
+                            (Lookup::Found, 255) => {
+                                status = ExitCode::XargsStopped;
+                                break 'input;
+                            }
+                            (Lookup::Found, 0) => {}
+                            (Lookup::Found, _) => {
+                                status = ExitCode::from(123);
+                                failure = self.failures.current;
+                            }
                         }
                         self.failures.current = failure;
-                        self.emit_to(result, stdout_sink)?;
                         if self.reader_gone {
-                            return Ok(Executed::Result(CommandResult::status(status)));
+                            break 'input;
                         }
                     }
                 }
@@ -5123,23 +5147,35 @@ impl<'a> Evaluator<'a> {
             this.options.errexit = false;
             this.captures.push(Substitution::default());
             let flow = this.execute_program(program);
-            if let Ok(Flow::Exit(status) | Flow::Return(status)) = flow {
-                this.last_status = status;
-            }
             let captured = this.captures.pop().unwrap_or_default().values;
-            let status = this.last_status;
             this.frames = saved_frames;
             this.globals = globals;
             this.functions = functions;
             this.function_names = function_names;
             this.options = options;
+            let status = match flow {
+                Ok(Flow::Exit(status) | Flow::Return(status)) => status,
+                Ok(Flow::Normal | Flow::Break(_) | Flow::Continue(_)) => this.last_status,
+                Err(error @ FatalError::Assertion(_)) => {
+                    this.write_line(&fatal_message(&error));
+                    this.failures.discard_status();
+                    telemetry::fatal_exit_code(&error)
+                }
+                Err(
+                    error @ (FatalError::Asked
+                    | FatalError::Limit(_)
+                    | FatalError::OutOfMemory
+                    | FatalError::Process(_)
+                    | FatalError::Unsupported(_)
+                    | FatalError::IncompleteCapture { .. }),
+                ) => return Err(CommandFailure::Fatal(error)),
+            };
             this.last_status = status;
             this.last_substitution_status = (status, this.failures.current.take());
-            Ok::<_, CommandFailure>((flow, captured))
+            Ok::<_, CommandFailure>(captured)
         });
         self.status_origin = origin;
-        let (flow, captured) = nested?;
-        flow.map_err(CommandFailure::Fatal)?;
+        let captured = nested?;
         self.flush_shared_stderr().map_err(CommandFailure::Fatal)?;
 
         let mut text = captured_text(captured);
@@ -5548,6 +5584,7 @@ pub(crate) fn check_host_action(
         },
         tree,
     );
+    result.record_completion(tree);
     tree.check_active()?;
     let status = ExitCode::from(&result);
     let message = match result {

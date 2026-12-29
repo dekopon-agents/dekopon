@@ -739,7 +739,7 @@ impl<'env> Host<'env> {
     fn run(self, call: RunCall, streams: Streams, in_job: bool) -> Answer {
         let word = call.word.clone();
         let tree = self.tree_of(in_job);
-        let result = self.invoker.run(call, streams, &tree);
+        let result = crate::run_charged(self.invoker, call, streams, &tree);
         if self.tree.check_active().is_err() {
             self.stopped_calls.lock().push(stopped_call(&word, &result));
         }

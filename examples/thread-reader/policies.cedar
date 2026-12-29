@@ -7,7 +7,7 @@ when { context.via == "dekopon-gatewayd"
 
 @id("thread-reads")
 permit(principal == Dekopon::Principal::"alice",
-       action in Dekopon::Action::"http-probe:read-only",
+       action in Dekopon::Action::"thread:reads",
        resource == Dekopon::Provider::"http-probe")
 when { context.via == "dekopon-gatewayd"
     && ["reader", "archivist"].contains(context.agent)

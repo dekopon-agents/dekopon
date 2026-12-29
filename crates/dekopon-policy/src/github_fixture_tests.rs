@@ -1,6 +1,4 @@
 use super::*;
-use dekopon_capability::EffectKind;
-use dekopon_core::RiskLevel;
 
 #[test]
 fn github_service_notes_need_their_own_agent_scoped_grant() {
@@ -32,12 +30,6 @@ when { context.via == "gateway" && context.agent == "reviewer" };"#;
         target: PolicyTarget::Capability {
             capability: name.parse().unwrap(),
             provider: provider.parse().unwrap(),
-            effect: if name == "turso.exec" {
-                EffectKind::ExternalWrite
-            } else {
-                EffectKind::ReadOnly
-            },
-            risk: RiskLevel::Low,
         },
         context: PolicyContext {
             via: Some("gateway".into()),

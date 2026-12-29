@@ -8,8 +8,8 @@ use dekopon_broker::{
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_capability::{
-    EffectKind, ExecutionConstraints, InvocationOutcome, StorageAccess, StorageConstraints,
-    StorageInterface, StorageRetention, StorageScope,
+    ExecutionConstraints, InvocationOutcome, StorageAccess, StorageConstraints, StorageInterface,
+    StorageRetention, StorageScope,
 };
 use dekopon_core::{Actor, PrincipalId, Subject};
 use dekopon_storage_host::{StorageHost, StorageLimits};
@@ -84,8 +84,6 @@ when { context.via == "gateway" && context.agent == "reviewer" };
             ConstraintSet {
                 egress_profile: None,
                 provider,
-                effect: EffectKind::LocalWrite,
-                risk: dekopon_core::RiskLevel::Medium,
                 constraints: ExecutionConstraints {
                     storage: Some(StorageConstraints {
                         isolation: Default::default(),
@@ -674,8 +672,6 @@ async fn an_allowed_job_write_joins_its_job_authorization_by_invocation_id() {
         if name == "broker.decision" {
             assert_eq!(rows[0].field("decision.allowed"), Some("true"));
             assert_eq!(rows[0].parent(), Some("broker.execute"));
-        } else {
-            assert_eq!(rows[0].field("effect"), Some("LocalWrite"));
         }
     }
 }

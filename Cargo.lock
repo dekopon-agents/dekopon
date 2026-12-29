@@ -1783,7 +1783,6 @@ name = "dekopon-policy"
 version = "0.132.0"
 dependencies = [
  "cedar-policy",
- "dekopon-capability",
  "dekopon-core",
  "miette",
  "percent-encoding",
@@ -1818,7 +1817,6 @@ name = "dekopon-provider-sdk"
 version = "0.132.0"
 dependencies = [
  "clap",
- "dekopon-capability",
  "dekopon-core",
  "schemars 1.2.3",
  "serde",

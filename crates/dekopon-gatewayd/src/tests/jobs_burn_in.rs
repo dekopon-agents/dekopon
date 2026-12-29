@@ -333,7 +333,7 @@ async fn a_job_started_by_a_job_spends_its_starters_call_budget_and_a_new_turn_j
         super::jobs_e2e::host_stub_broker(directory.path(), responses).await;
     let models = ModelScript::new([
         script_call(
-            "probe upper --text turn\nh() { sleep 1; probe upper --text c; probe upper --text d; }\ng() { probe upper --text a; probe upper --text b; h &\nwait; }\ng &",
+            "probe upper --text turn\nh() { sleep 1; probe upper --text c; probe upper --text d; }\ng() { probe upper --text a; probe upper --text b; h &\nwait $!; }\ng &",
         ),
         answer("started"),
         script_call("probe upper --text e &"),
