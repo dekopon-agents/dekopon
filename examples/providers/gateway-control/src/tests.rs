@@ -94,7 +94,7 @@ fn spawn_requires_a_task_and_one_literal_model_segment_even_on_direct_invocation
 }
 
 #[test]
-fn spawn_help_explains_the_effort_tradeoff_and_lists_the_accepted_levels() {
+fn spawn_help_explains_effort_levels_and_how_to_overlap_work() {
     let CommandRunOutcome::Rendered {
         stdout, status: 0, ..
     } = propose(&["agent", "spawn", "--help"], false)
@@ -110,7 +110,7 @@ fn spawn_help_explains_the_effort_tradeoff_and_lists_the_accepted_levels() {
         "Not every model accepts every level",
         "none, minimal, low, medium, high, xhigh, max",
         "[s7 completed · reviewer high · 190 s · 41k tokens, 83% cached]",
-        "dekopon agent spawn --model reviewer --effort high",
+        "dekopon agent spawn --model reviewer 'Check the tests.' & dekopon agent spawn --model reviewer 'Check the docs.' & wait # together; separate calls in one reply run one after another",
     ] {
         assert!(help.contains(phrase), "{help}");
     }
@@ -509,7 +509,7 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         ),
         (
             &["agent", "spawn", "--help"],
-            "\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  [if agent.message] Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n",
+            "\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  Start it first and do your own part while it runs.\n  [if agent.message] Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n",
         ),
         (
             &["agent", "message", "--help"],

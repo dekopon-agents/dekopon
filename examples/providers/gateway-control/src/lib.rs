@@ -73,7 +73,7 @@ enum AgentOperation {
     Models,
     /// [if agent.spawn] Run a task on another model with optional text from stdin and print its answer
     #[command(after_help = format!(
-        "Examples:\n  dekopon agent spawn --model reviewer --asset chat-asset:1001 'Describe this picture in full.'\n  dekopon agent spawn --model reviewer --effort high 'Prove that there are infinitely many primes.'\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  [if agent.message] Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  {PICKUP}\n  Under the answer you see how the run ended and what it used, for example [s7 completed · reviewer high · 190 s · 41k tokens, 83% cached].\n\n{MODELS_HINT}"
+        "Examples:\n  dekopon agent spawn --model reviewer --asset chat-asset:1001 'Describe this picture in full.'\n  dekopon agent spawn --model reviewer 'Check the tests.' & dekopon agent spawn --model reviewer 'Check the docs.' & wait  # together; separate calls in one reply run one after another\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  Start it first and do your own part while it runs.\n  [if agent.message] Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  {PICKUP}\n  Under the answer you see how the run ended and what it used, for example [s7 completed · reviewer high · 190 s · 41k tokens, 83% cached].\n\n{MODELS_HINT}"
     ))]
     Spawn(SpawnInput),
     /// [if agent.message] Message a running or ended subagent or ask your parent

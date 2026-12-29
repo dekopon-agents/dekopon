@@ -5043,7 +5043,14 @@ fn job_help_explains_collection_and_cost() {
     let wait = run("wait --help").output;
     assert!(wait.contains("print what each wrote"));
     assert!(wait.contains("Files a job wrote with `> NAME` can be read after its wait."));
+    assert!(wait.contains("With a free slot and a workspace you can write to"));
+    assert!(wait.contains("`{ sleep 2; echo done; } | fs put report.md & wait` keeps the file"));
     let jobs = run("jobs --help").output;
+    assert!(jobs.contains("`gh pr view 12 -R o/r & gh pr diff 12 -R o/r & wait`"));
+    assert!(jobs.contains("takes about as long as the slowest, with slots free"));
+    assert!(jobs.contains("so `a; b` is as good"));
+    assert!(jobs.contains("With no free slot, this job runs in the foreground."));
+    assert!(jobs.contains("the script tries for a slot again at the next `&`"));
     assert!(jobs.contains("`wait` prints what it wrote"));
     assert!(jobs.contains("jobs share this turn's capability calls"));
     assert!(jobs.contains("--result N"));
