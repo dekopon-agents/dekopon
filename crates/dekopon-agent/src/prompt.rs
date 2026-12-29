@@ -3297,10 +3297,11 @@ variables hold text, lists or tables.
 - Quote literal glob parts (`*`, `?`, brackets) in `case`, `[[ == ]]`, `[[ != ]]`, `${x#y}`, `${x%y}`, `${x/y/z}`. Everything unsupported fails \
 loudly and by name: `eval`, backticks, subshells, and `<<<` are errors.
 - Check output. Never guess commands, arguments or results. Exit codes: 0 success; 1 ran and failed; 2 parse, usage, refused construct or exhausted \
-budget; 124 deadline; 126 refused: the message says what. The same command gets the same answer. 127 not a command here or \
+budget; 5 the outcome is uncertain, so running it again may do it twice; 75 a temporary shortage, read the message before running it again; \
+124 time ran out; 126 refused or couldn't be run: the message says what. The same command gets the same answer. 127 not a command here or \
 not granted, do not guess more names.
 - Builtins: `awk`, `jq`, `cap`, `cat`, `echo`, `printf`, `test`/`[`, `true`, `false`, `sleep`, `grep`, \
-`sed`, `cut`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `bash`/`sh`, `source`/`.`, `jobs`, `wait`, `kill`, `wake`, `ask`. \
+`sed`, `cut`, `nl`, `tr`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `command`, `type`, `bash`/`sh`, `source`/`.`, `jobs`, `wait`, `kill`, `wake`, `ask`. \
 Every builtin answers `--help`; there is no separate `help` builtin.
 - Variables and `> NAME` files last one script.";
 

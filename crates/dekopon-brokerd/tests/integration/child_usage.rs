@@ -24,6 +24,7 @@ mod usage_component;
 
 struct Exit {
     status: u8,
+    stderr: String,
     wall: Duration,
     calls: u32,
     plugins: CallUsage,
@@ -108,10 +109,16 @@ impl Ran {
         assert_eq!(result, CapabilityCallResult::Succeeded);
         let mut record = [0; usage_component::EXIT_BYTES];
         reader.read_exact(&mut record).unwrap();
+        let mut stderr = String::new();
+        reader
+            .take(u64::from(u32::from_le_bytes(number(&record, 8))))
+            .read_to_string(&mut stderr)
+            .unwrap();
         broker.stop().await;
         Self {
             exit: Exit {
                 status: record[0],
+                stderr,
                 wall: Duration::from_micros(u64::from_le_bytes(number(&record, 16))),
                 calls: u32::from_le_bytes(number(&record, 40)),
                 plugins: CallUsage {
@@ -168,6 +175,18 @@ impl Ran {
         };
         Duration::from_millis(millis)
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_gets_the_childs_stderr_when_it_waits_without_reading_stdout() {
+    let ran = Ran::script(
+        "stderr",
+        "echo data; echo warning >&2; exit 17",
+        Limits::default(),
+    )
+    .await;
+    assert_eq!(ran.exit.status, 17);
+    assert_eq!(ran.exit.stderr, "warning\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]

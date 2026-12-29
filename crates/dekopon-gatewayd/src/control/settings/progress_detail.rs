@@ -184,6 +184,24 @@ fn detailed() -> Value {
     json!({"set":{"progressDetail":"detailed"}})
 }
 
+#[tokio::test]
+async fn a_failed_save_points_to_the_current_settings() {
+    let directory = temporary();
+    let gateway = Gateway::start(directory.path()).await;
+    gateway
+        .store
+        .hold_for_test()
+        .execute_batch("PRAGMA query_only = ON")
+        .unwrap();
+    assert_eq!(
+        gateway.patch(&dm(), detailed()).await,
+        (
+            StatusCode::BAD_GATEWAY,
+            "the settings could not be saved; look with `dekopon settings show`".into()
+        )
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_choice_made_in_a_direct_message_is_that_persons_and_never_read_in_a_room() {
     let directory = temporary();

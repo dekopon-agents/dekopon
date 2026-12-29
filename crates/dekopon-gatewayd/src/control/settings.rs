@@ -351,7 +351,12 @@ async fn save(saved: Saved, patch: Patch) -> Result<Reply, Response> {
         terms,
     } = match saved {
         Saved::Owned(owned) => owned,
-        Saved::NoStore => return Err(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+        Saved::NoStore => {
+            return Err(text(
+                StatusCode::CONFLICT,
+                "this gateway saves no settings, so nothing changed".to_owned(),
+            ));
+        }
         Saved::OutsideSlack => {
             return Err(text(
                 StatusCode::FORBIDDEN,
@@ -387,20 +392,28 @@ async fn save(saved: Saved, patch: Patch) -> Result<Reply, Response> {
             }
         }
     }
+    let failed = || {
+        text(
+            StatusCode::BAD_GATEWAY,
+            "the settings could not be saved; look with `dekopon settings show`".to_owned(),
+        )
+    };
     match offload(move || store.patch_settings(owner, &agent, patch)).await {
         Ok(Ok(overrides)) => Ok(terms.reply(overrides)),
         Ok(Err(SettingsWriteError::Patch(error @ PatchError::SetAndReset(_)))) => {
             Err(invalid(&error))
         }
-        Ok(Err(SettingsWriteError::Store | SettingsWriteError::Patch(PatchError::Encode(_)))) => {
-            Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
+        Ok(Err(SettingsWriteError::Store)) => Err(failed()),
+        Ok(Err(SettingsWriteError::Patch(PatchError::Encode(error)))) => {
+            dekopon_core::warn_event!(event: "control_settings_encode_failed", class: "encode", error: &error);
+            Err(failed())
         }
         Err(error) => {
             dekopon_core::warn_event!(
                 event: "control_settings_patch_task_failed",
                 class: dekopon_core::TaskOutcome::from(error).category()
             );
-            Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
+            Err(failed())
         }
     }
 }

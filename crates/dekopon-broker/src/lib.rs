@@ -112,7 +112,7 @@ pub use dekopon_storage_host::Carried;
 use dekopon_storage_host::{
     AttestedConversation, Failure, PoolCarry, PoolIdentity, PoolIsolation, QuotaLimit,
     QuotaRefusal, RetentionPolicies, StorageEvidence, StorageFailureClass, StorageGrantPreparation,
-    StorageGrantRequest, StorageScopeCommitment, WorkspaceError,
+    StorageGrantRequest, StorageLimit, StorageScopeCommitment, WorkspaceError,
 };
 pub use question::ForeignCapability;
 use serde::{Deserialize, Serialize};
@@ -3771,15 +3771,22 @@ impl Broker {
         let credential = match credential {
             Ok(credential) => credential,
             Err(error) => {
-                let refused = matches!(
-                    error,
-                    CredentialFailure::Binding | CredentialFailure::Stopping
-                );
+                let (refused, exit_status) = match &error {
+                    CredentialFailure::Stopping => (
+                        true,
+                        provider_exit_status(&BrokerHostError::BrokerStopping, &[]),
+                    ),
+                    CredentialFailure::Binding => (true, None),
+                    CredentialFailure::Preconditions(_)
+                    | CredentialFailure::Resolution { .. }
+                    | CredentialFailure::Material { .. }
+                    | CredentialFailure::Egress(_) => (false, None),
+                };
                 let UnusableLogin { code, detail } = credential_failure(error, &invocation_id);
                 if !refused {
                     mark_fault(&tracing::Span::current(), code);
                 }
-                return Ok(self.fail_authorized_before_provider(
+                let mut result = self.fail_authorized_before_provider(
                     context,
                     &invocation_id,
                     &capability,
@@ -3788,7 +3795,9 @@ impl Broker {
                     &policy_ids,
                     code,
                     detail,
-                ));
+                );
+                result.exit_status = exit_status;
+                return Ok(result);
             }
         };
         let provider_artifact_sha256 = self
@@ -3924,9 +3933,14 @@ impl Broker {
                 } else {
                     (
                         InvocationOutcome::Failed,
-                        provider_failure_detail(&failure.error, &failure.http_calls),
+                        provider_failure_detail(
+                            &failure.error,
+                            &failure.http_calls,
+                            &failure.interrupted_stderr,
+                        ),
                     )
                 };
+                let exit_status = provider_exit_status(&failure.error, &failure.http_calls);
                 let event = execution_event(
                     context,
                     &invocation_id,
@@ -3950,7 +3964,7 @@ impl Broker {
                     InvocationResult {
                         invocation: invocation_id.clone(),
                         outcome,
-                        exit_status: provider_exit_status(&failure.error),
+                        exit_status,
                         error: Some(invocation_error(&failure.error)),
                         detail,
                         usage: failure.usage,
@@ -4746,10 +4760,9 @@ fn execution_event(
     }
 }
 
-#[must_use]
-pub fn broker_stopping() -> ProviderFailureDetail {
+fn broker_stopping() -> ProviderFailureDetail {
     ProviderFailureDetail::new(
-        "broker-stopping",
+        dekopon_broker_protocol::ERROR_BROKER_STOPPING,
         "The broker is restarting and ended this command. Part of it may have happened, so check before you run it again.",
     )
 }
@@ -4761,8 +4774,19 @@ pub fn broker_stopping() -> ProviderFailureDetail {
 fn provider_failure_detail(
     error: &BrokerHostError,
     http_calls: &[HttpCallEvidence],
+    stderr: &str,
 ) -> Option<ProviderFailureDetail> {
+    let interrupted = |mut message: String| {
+        if !stderr.is_empty() {
+            message.push('\n');
+            message.push_str(stderr);
+        }
+        (!message.is_empty())
+            .then(|| ProviderFailureDetail::new(public_host_error(error), &message))
+    };
     match error {
+        BrokerHostError::Invoke { .. } => interrupted(String::new()),
+        error if error.is_fuel_exhausted() => interrupted(String::new()),
         BrokerHostError::MemoryBudgetExhausted { .. } => {
             let mut message = "The broker ran out of memory for this call.".to_owned();
             if http_calls.is_empty() {
@@ -4771,24 +4795,58 @@ fn provider_failure_detail(
                 message.push(' ');
                 message.push_str(&writes);
             }
-            Some(ProviderFailureDetail::new(
-                public_host_error(error),
-                &message,
-            ))
+            interrupted(message)
         }
         BrokerHostError::Timeout { .. } => {
             let pending = http_calls
-                .last()
+                .iter()
+                .rev()
                 .filter(|call| call.status.is_none())
-                .and_then(write_target)
+                .find_map(HttpCallEvidence::write_target)
                 .map(|write| format!(
                     "The {write} got no answer in time, so it may have gone through. Check before trying again."
                 ));
             let message = match (pending, answered_writes(http_calls)) {
                 (Some(pending), Some(answered)) => format!("{pending} {answered}"),
                 (Some(message), None) | (None, Some(message)) => message,
-                (None, None) => return None,
+                (None, None) => {
+                    "The command ran out of time. Its own web requests only read.".to_owned()
+                }
             };
+            interrupted(message)
+        }
+        BrokerHostError::Storage {
+            source: dekopon_storage_host::StorageHostError::Limit(limit),
+        }
+        | BrokerHostError::StorageCallRejected {
+            reason: StorageRejection::Limit { limit, .. },
+            ..
+        } => {
+            let mut message = match limit {
+                StorageLimit::FileBytes(bytes) | StorageLimit::NamespaceBytes(bytes) => format!(
+                    "This command's storage is full: its limit is {bytes} bytes. Remove what isn't needed, or ask the operator to raise the limit."
+                ),
+                StorageLimit::RootBytes => {
+                    "The storage all commands share is full. An operator has to make room."
+                        .to_owned()
+                }
+                StorageLimit::ReadBytes(bytes) => format!(
+                    "This call tried to read more than {bytes} bytes in one storage operation. Smaller parts fit."
+                ),
+                StorageLimit::WriteBytes(bytes) => format!(
+                    "This call tried to write more than {bytes} bytes in one storage operation. Smaller parts fit."
+                ),
+                StorageLimit::OpenFiles => {
+                    "Too many stored files are open right now. It may work in a moment.".to_owned()
+                }
+            };
+            if let BrokerHostError::StorageCallRejected {
+                reason: StorageRejection::Limit { saved: true, .. },
+                ..
+            } = error
+            {
+                message.push_str(" What it saved before this stays saved.");
+            }
             Some(ProviderFailureDetail::new(
                 public_host_error(error),
                 &message,
@@ -4834,6 +4892,21 @@ fn provider_failure_detail(
         BrokerHostError::HostCallRejected {
             reason:
                 dekopon_broker_host::HostCallRejection::Http(
+                    dekopon_broker_host::PolicyViolation::WriteResponseTooLarge {
+                        exceeded,
+                        target,
+                    },
+                ),
+            ..
+        } => Some(ProviderFailureDetail::new(
+            exceeded.key.as_str(),
+            &format!(
+                "{exceeded}. The {target} may have gone through. Sending it again could do it twice."
+            ),
+        )),
+        BrokerHostError::HostCallRejected {
+            reason:
+                dekopon_broker_host::HostCallRejection::Http(
                     dekopon_broker_host::PolicyViolation::ByteLimit(Some(exceeded)),
                 ),
             ..
@@ -4845,29 +4918,18 @@ fn provider_failure_detail(
     }
 }
 
-fn write_target(call: &HttpCallEvidence) -> Option<String> {
-    if matches!(call.method.as_str(), "GET" | "HEAD") {
-        return None;
-    }
-    let host = call
-        .authority
-        .strip_suffix(":443")
-        .unwrap_or(&call.authority);
-    Some(format!("{} to {host}", call.method))
-}
-
 fn answered_writes(http_calls: &[HttpCallEvidence]) -> Option<String> {
     let writes = http_calls
         .iter()
         .filter(|call| call.status.is_some())
-        .filter_map(write_target)
+        .filter_map(HttpCallEvidence::write_target)
         .collect::<Vec<_>>();
     match writes.as_slice() {
         [] => None,
         [write] => Some(format!(
             "The {write} was sent and answered, so it may have gone through. Check before trying again."
         )),
-        // The advice comes before the list, because a long detail is cut at its end.
+        // Keep the advice ahead of a list whose middle may be cut.
         writes => Some(format!(
             "These were sent and answered, so they may have gone through. Check before trying again: {}.",
             writes.join(", ")
@@ -4876,10 +4938,49 @@ fn answered_writes(http_calls: &[HttpCallEvidence]) -> Option<String> {
 }
 
 fn provider_execution_exit_status(error: &BrokerHostError) -> Option<std::num::NonZeroU8> {
-    match error {
-        BrokerHostError::ProviderFailure { .. } => provider_exit_status(error),
-        BrokerHostError::PeerDisconnected
-        | BrokerHostError::BrokerStopping
+    if let BrokerHostError::ProviderFailure { status, .. } = error {
+        std::num::NonZeroU8::new(*status)
+    } else {
+        None
+    }
+}
+
+fn provider_exit_status(
+    error: &BrokerHostError,
+    calls: &[HttpCallEvidence],
+) -> Option<std::num::NonZeroU8> {
+    use dekopon_broker_host::{HostCallRejection::Http, PolicyViolation};
+    use dekopon_storage_host::StorageHostError;
+    let status = match error {
+        BrokerHostError::Timeout { .. } | BrokerHostError::MemoryBudgetExhausted { .. }
+            if calls.iter().any(HttpCallEvidence::is_write) =>
+        {
+            5
+        }
+        BrokerHostError::Timeout { .. } => 124,
+        BrokerHostError::MemoryBudgetExhausted { .. } => 75,
+        BrokerHostError::BrokerStopping
+        | BrokerHostError::HostCallRejected {
+            reason: Http(PolicyViolation::WriteResponseTooLarge { .. }),
+            ..
+        } => 5,
+        BrokerHostError::HostCallRejected {
+            reason: Http(PolicyViolation::RedirectRefused),
+            ..
+        } => 3,
+        BrokerHostError::Storage {
+            source: StorageHostError::Limit(StorageLimit::OpenFiles),
+        }
+        | BrokerHostError::StorageCallRejected {
+            reason:
+                StorageRejection::Limit {
+                    limit: StorageLimit::OpenFiles,
+                    ..
+                },
+            ..
+        } => 75,
+        BrokerHostError::ProviderFailure { .. }
+        | BrokerHostError::PeerDisconnected
         | BrokerHostError::AssetOverBudget
         | BrokerHostError::AssetInput { .. }
         | BrokerHostError::NoProviders
@@ -4909,7 +5010,6 @@ fn provider_execution_exit_status(error: &BrokerHostError) -> Option<std::num::N
         | BrokerHostError::CompiledArtifact { .. }
         | BrokerHostError::CacheMaintenance { .. }
         | BrokerHostError::PrecompileWorker { .. }
-        | BrokerHostError::MemoryBudgetExhausted { .. }
         | BrokerHostError::Compile { .. }
         | BrokerHostError::Instantiate { .. }
         | BrokerHostError::DescribeUsedHostImport { .. }
@@ -4931,12 +5031,12 @@ fn provider_execution_exit_status(error: &BrokerHostError) -> Option<std::num::N
         | BrokerHostError::SerializeInput { .. }
         | BrokerHostError::InputTooLarge { .. }
         | BrokerHostError::OutputTooLarge { .. }
-        | BrokerHostError::Timeout { .. }
         | BrokerHostError::HostCallRejected { .. }
         | BrokerHostError::StorageCallRejected { .. }
         | BrokerHostError::Invoke { .. }
-        | BrokerHostError::StdioAdmission { .. } => None,
-    }
+        | BrokerHostError::StdioAdmission { .. } => return provider_execution_exit_status(error),
+    };
+    std::num::NonZeroU8::new(status)
 }
 
 /// Marks a span red with its reason. `otel.status_description` alone turns an exported span
@@ -4967,10 +5067,13 @@ fn host_error_is_fault(error: &BrokerHostError) -> bool {
         | BrokerHostError::InputTooLarge { .. }
         | BrokerHostError::OutputTooLarge { .. }
         | BrokerHostError::Storage {
-            source: StorageHostError::QuotaExceeded,
+            source: StorageHostError::QuotaExceeded | StorageHostError::Limit(_),
         }
         | BrokerHostError::StorageCallRejected {
-            reason: StorageRejection::Class(StorageFailureClass::Quota) | StorageRejection::Disabled,
+            reason:
+                StorageRejection::Limit { .. }
+                | StorageRejection::Class(StorageFailureClass::Quota)
+                | StorageRejection::Disabled,
             ..
         } => false,
         BrokerHostError::HostCallRejected { reason, .. } => reason.is_fault(),
@@ -5025,23 +5128,6 @@ fn host_error_is_fault(error: &BrokerHostError) -> bool {
         | BrokerHostError::Timeout { .. }
         | BrokerHostError::Invoke { .. }
         | BrokerHostError::StdioAdmission { .. } => true,
-    }
-}
-
-fn provider_exit_status(error: &BrokerHostError) -> Option<std::num::NonZeroU8> {
-    if let BrokerHostError::ProviderFailure { status, .. } = error {
-        std::num::NonZeroU8::new(*status)
-    } else if let BrokerHostError::HostCallRejected {
-        reason:
-            dekopon_broker_host::HostCallRejection::Http(
-                dekopon_broker_host::PolicyViolation::RedirectRefused,
-            ),
-        ..
-    } = error
-    {
-        std::num::NonZeroU8::new(3)
-    } else {
-        None
     }
 }
 
@@ -5109,7 +5195,7 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
         | BrokerHostError::ArtifactSizeMismatch { .. }
         | BrokerHostError::ArtifactDigestMismatch { .. }
         | BrokerHostError::ProviderIdentityMismatch { .. } => "provider-configuration",
-        BrokerHostError::MemoryBudgetExhausted { .. } => "host-memory-budget",
+        BrokerHostError::MemoryBudgetExhausted { .. } => dekopon_broker_protocol::ERROR_HOST_MEMORY,
         BrokerHostError::AssetOverBudget => "over-budget",
         BrokerHostError::AuthorizedProviderMismatch { .. } => "authorized-provider-mismatch",
         BrokerHostError::AssetInput { .. }
@@ -5123,10 +5209,11 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
         | BrokerHostError::InvalidCommandRun { .. } => "command-rewrite-failed",
         BrokerHostError::Timeout { .. } => "provider-timeout",
         BrokerHostError::PeerDisconnected => "peer-disconnected",
-        BrokerHostError::BrokerStopping => "broker-stopping",
+        BrokerHostError::BrokerStopping => dekopon_broker_protocol::ERROR_BROKER_STOPPING,
         BrokerHostError::HostCallRejected { reason, .. } => reason.label(),
         BrokerHostError::StorageCallRejected { reason, .. } => match reason {
-            StorageRejection::Class(StorageFailureClass::Quota) => "storage-quota",
+            StorageRejection::Limit { .. }
+            | StorageRejection::Class(StorageFailureClass::Quota) => "storage-quota",
             StorageRejection::Class(StorageFailureClass::Timeout) => "storage-timeout",
             StorageRejection::Class(StorageFailureClass::Corrupt) => "storage-corrupt",
             StorageRejection::Class(StorageFailureClass::Denied | StorageFailureClass::Io)
@@ -5134,7 +5221,8 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
             | StorageRejection::Interface => "storage-io",
         },
         BrokerHostError::Storage { source } => match source {
-            dekopon_storage_host::StorageHostError::QuotaExceeded => "storage-quota",
+            dekopon_storage_host::StorageHostError::Limit(_)
+            | dekopon_storage_host::StorageHostError::QuotaExceeded => "storage-quota",
             dekopon_storage_host::StorageHostError::Busy => "storage-busy",
             dekopon_storage_host::StorageHostError::Timeout => "storage-timeout",
             dekopon_storage_host::StorageHostError::Corrupt { .. }
@@ -5288,6 +5376,7 @@ impl BrokerError {
         };
         Some(match source {
             dekopon_storage_host::StorageHostError::QuotaExceeded
+            | dekopon_storage_host::StorageHostError::Limit(_)
             | dekopon_storage_host::StorageHostError::Arithmetic => "storage-quota",
             dekopon_storage_host::StorageHostError::Busy => "storage-busy",
             dekopon_storage_host::StorageHostError::Timeout => "storage-timeout",

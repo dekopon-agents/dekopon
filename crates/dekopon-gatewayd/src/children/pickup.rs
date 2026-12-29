@@ -468,13 +468,17 @@ pub(crate) enum Destination {
 }
 
 impl Assignment {
-    pub(super) fn identity(&self) -> Result<(HelperId, &str), ChildRefusal> {
+    pub(super) fn id(&self) -> Result<HelperId, ChildRefusal> {
         match self {
-            Self::Start(task, ..) => Ok((
-                HelperId(getrandom::u64().map_err(failed)?.max(1)),
-                &task.task,
-            )),
-            Self::Continue(spawn, ..) => Ok((spawn.id, &spawn.task)),
+            Self::Start(..) => Ok(HelperId(getrandom::u64().map_err(failed)?.max(1))),
+            Self::Continue(spawn, ..) => Ok(spawn.id),
+        }
+    }
+
+    pub(crate) fn original_task(&self) -> &str {
+        match self {
+            Self::Start(task, ..) => &task.task,
+            Self::Continue(spawn, ..) => &spawn.task,
         }
     }
 }

@@ -1610,7 +1610,7 @@ async fn the_first_followed_note_opens_one_card_with_prior_steps_and_requires_an
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_quiet_child_script_gets_hidden_note_feedback_on_stdout_even_in_a_pipeline() {
+async fn a_quiet_child_script_gets_hidden_note_feedback_on_stderr_even_in_a_pipeline() {
     let slack = taken();
     let job = Job::with(
         &driver(&slack.base),
@@ -1643,10 +1643,8 @@ async fn a_quiet_child_script_gets_hidden_note_feedback_on_stdout_even_in_a_pipe
     .await
     .unwrap();
     assert_eq!(outcome.exit_code, dekopon_process::ExitCode::SUCCESS);
-    assert_eq!(
-        outcome.output,
-        format!("{NOT_SHOWN}\n{NOT_SHOWN}\n").as_bytes()
-    );
+    assert!(outcome.output.is_empty());
+    assert_eq!(outcome.stderr, format!("{NOT_SHOWN}\n{NOT_SHOWN}\n"));
     job.answer().await;
     assert_eq!(slack.thread().len(), 1);
 }

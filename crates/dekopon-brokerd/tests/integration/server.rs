@@ -2318,7 +2318,8 @@ async fn a_stopping_broker_ends_a_command_line_that_never_finishes_parsing() {
     let (response, ()) = tokio::join!(call, stop);
     let outcome = response.expect("the broker answers").outcome;
     assert!(
-        matches!(&outcome, RunOutcome::Refused { error } if error.code == "broker-stopping"),
+        matches!(&outcome, RunOutcome::Refused { error } if error.code == "broker-stopping"
+            && error.message == "The broker is restarting. Nothing ran. Run it again in a moment."),
         "{outcome:?}"
     );
     server

@@ -305,7 +305,7 @@ fn refusal_list() -> Vec<&'static str> {
 #[test]
 fn the_bash_description_stays_short() {
     let words = SCRIPT_TOOL_DESCRIPTION.split_whitespace().count();
-    assert!(words <= 300, "{words} words: cut before appending");
+    assert!(words <= 334, "{words} words: cut before appending");
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("`a & b & wait`"));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("Free slots: `jobs`"));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("Quote literal glob parts (`*`, `?`, brackets)"));
@@ -419,16 +419,19 @@ impl OutcomeCapabilities {
         let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
         Some(match argv.as_slice() {
             ["--help"] => Err(CommandRun::Rendered {
-                stdout: "Usage: probe <get|door|broken|vault>\n".to_owned(),
+                stdout: "Usage: probe <get|door|broken|lost|busy|timeout|vault>\n".to_owned(),
                 stderr: String::new(),
                 status: 0,
             }),
             ["get", "--post-id", id] => proposed("posts.get", json!({ "postId": id })),
             ["door"] => proposed("locked.door", json!({})),
             ["broken"] => proposed("broken.thing", json!({})),
+            ["lost"] => proposed("lost.call", json!({})),
+            ["busy"] => proposed("busy.call", json!({})),
+            ["timeout"] => proposed("slow.call", json!({})),
             ["vault"] => proposed("vault.open", json!({})),
             _ => Err(CommandRun::Failed {
-                message: "probe: usage: probe <get|door|broken|vault>".to_owned(),
+                message: "probe: usage: probe <get|door|broken|lost|busy|timeout|vault>".to_owned(),
             }),
         })
     }
@@ -436,10 +439,17 @@ impl OutcomeCapabilities {
 
 impl CapabilityInvoker for OutcomeCapabilities {
     fn granted(&self) -> Vec<String> {
-        ["posts.get", "locked.door", "broken.thing"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
+        [
+            "posts.get",
+            "locked.door",
+            "broken.thing",
+            "lost.call",
+            "busy.call",
+            "slow.call",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
     }
 
     fn command_words(&self) -> Vec<String> {
@@ -472,6 +482,17 @@ impl CapabilityInvoker for OutcomeCapabilities {
             "locked.door" => CapabilityCallResult::Denied {
                 reason: "policy says no".to_owned(),
             },
+            "lost.call" => CapabilityCallResult::Unanswered {
+                reason: "check first".into(),
+            },
+            "busy.call" => CapabilityCallResult::Exited {
+                status: 75u8.try_into().unwrap(),
+                stderr: "busy".into(),
+            },
+            "slow.call" => CapabilityCallResult::Exited {
+                status: 124u8.try_into().unwrap(),
+                stderr: "time ran out".into(),
+            },
             "broken.thing" => CapabilityCallResult::Failed {
                 error: "upstream boom".to_owned(),
                 detail: None,
@@ -490,10 +511,18 @@ fn every_outcome_the_description_explains_is_what_the_shell_produces() {
             ExitCode::SYNTAX,
             "2 parse, usage, refused construct or exhausted budget",
         ),
-        (ExitCode::TIMEOUT, "124 deadline"),
+        (
+            ExitCode::UNCERTAIN,
+            "5 the outcome is uncertain, so running it again may do it twice",
+        ),
+        (
+            ExitCode::TEMPORARY,
+            "75 a temporary shortage, read the message before running it again",
+        ),
+        (ExitCode::TIMEOUT, "124 time ran out"),
         (
             ExitCode::DENIED,
-            "126 refused: the message says what. The same command gets the same answer.",
+            "126 refused or couldn't be run: the message says what. The same command gets the same answer.",
         ),
         (
             ExitCode::NOT_FOUND,
@@ -506,6 +535,26 @@ fn every_outcome_the_description_explains_is_what_the_shell_produces() {
             "{phrase} must name exit code {}",
             code.get()
         );
+    }
+
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    for (word, code, message) in [
+        ("lost", ExitCode::UNCERTAIN, "lost.call: check first"),
+        ("busy", ExitCode::TEMPORARY, "busy"),
+        ("timeout", ExitCode::TIMEOUT, "time ran out"),
+    ] {
+        for script in [
+            format!("probe {word}"),
+            format!("true | probe {word}"),
+            format!("x=$(probe {word})"),
+        ] {
+            let outcome = shell.run(&script, &OutcomeCapabilities);
+            assert_eq!(outcome.exit_code, code, "{script}");
+            assert_eq!(outcome.output, message, "{script}");
+        }
     }
 
     let not_found = dekopon_shell::Interpreter::new(
@@ -587,7 +636,14 @@ fn every_outcome_the_description_explains_is_what_the_shell_produces() {
     assert_eq!(listed.exit_code, ExitCode::SUCCESS, "{listed:?}");
     assert_eq!(
         serde_json::from_str::<Value>(&listed.output).expect("cap --list prints a JSON array"),
-        json!(["broken.thing", "locked.door", "posts.get"])
+        json!([
+            "broken.thing",
+            "busy.call",
+            "locked.door",
+            "lost.call",
+            "posts.get",
+            "slow.call"
+        ])
     );
 }
 

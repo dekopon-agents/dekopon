@@ -177,17 +177,32 @@ impl ProgressAdapter {
 }
 
 impl ProgressSink for ProgressAdapter {
-    fn unmoved_checklist(&self, note: &ProgressNote) -> Option<String> {
-        match &self.counters.notes {
-            Notes::Plan(plan) if note.checklist().is_some() => {
-                Plan::unmoved(plan.borrow().as_ref(), note)
+    fn note(&self, text: ProgressNote, eta: Option<std::time::Duration>) -> Option<String> {
+        if text.checklist().is_none()
+            && self
+                .notes
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    (count < MAX_NOTES_PER_SESSION).then_some(count + 1)
+                })
+                .is_err()
+        {
+            self.counters.notes_dropped.fetch_add(1, Ordering::Relaxed);
+            return Some(format!(
+                "not shown: this turn has already shown {MAX_NOTES_PER_SESSION} notes"
+            ));
+        }
+        let feedback = match &self.counters.notes {
+            Notes::Plan(plan) if text.checklist().is_some() => {
+                Plan::unmoved(plan.borrow().as_ref(), &text)
             }
             Notes::Plan(_) | Notes::Line if self.calls.driver.status_text().is_some() => None,
             Notes::Hidden | Notes::Plan(_) | Notes::Line => {
                 Some("not shown: this turn shows no progress in the chat".to_owned())
             }
-            Notes::Card(steps) => steps.borrow().unmoved(note),
-        }
+            Notes::Card(steps) => steps.borrow().unmoved(&text),
+        };
+        self.emit(ProgressEvent::Note { text, eta });
+        feedback
     }
 
     fn text_overflow(&self, turn: u32, delta: &ModelText, text: &ModelText) {
@@ -217,10 +232,7 @@ impl ProgressSink for ProgressAdapter {
         if self.counters.session_renewal.is_some() || self.tracks_steps() {
             self.work_started();
         } else {
-            self.emit(ProgressEvent::Note {
-                text: dekopon_agent::ProgressNote::working(model),
-                eta: None,
-            });
+            self.note(ProgressNote::working(model), None);
         }
     }
 
@@ -315,18 +327,6 @@ impl ProgressSink for ProgressAdapter {
                 }
                 SessionOutcome::Declined => None,
             };
-        }
-        if let ProgressEvent::Note { text, .. } = &event
-            && text.checklist().is_none()
-            && self
-                .notes
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                    (count < MAX_NOTES_PER_SESSION).then_some(count + 1)
-                })
-                .is_err()
-        {
-            self.counters.notes_dropped.fetch_add(1, Ordering::Relaxed);
-            return;
         }
         self.update_card(&event, count);
         if let ProgressEvent::TextDelta { turn, text, .. } = &event {

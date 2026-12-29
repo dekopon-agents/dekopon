@@ -804,6 +804,16 @@ impl std::fmt::Display for StorageFailureClass {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageLimit {
+    FileBytes(u64),
+    NamespaceBytes(u64),
+    RootBytes,
+    ReadBytes(u64),
+    WriteBytes(u64),
+    OpenFiles,
+}
+
 #[derive(Debug, Error)]
 pub enum StorageHostError {
     #[error(transparent)]
@@ -827,6 +837,8 @@ pub enum StorageHostError {
     },
     #[error("storage quota exceeded")]
     QuotaExceeded,
+    #[error("storage quota exceeded: {0:?}")]
+    Limit(StorageLimit),
     #[error("storage resource is busy")]
     Busy,
     #[error("storage operation timed out")]
@@ -953,7 +965,7 @@ impl StorageHostError {
     )]
     pub const fn class(&self) -> StorageFailureClass {
         match self {
-            Self::QuotaExceeded | Self::Arithmetic => StorageFailureClass::Quota,
+            Self::Limit(_) | Self::QuotaExceeded | Self::Arithmetic => StorageFailureClass::Quota,
             Self::Timeout => StorageFailureClass::Timeout,
             Self::Corrupt { .. } | Self::CorruptLayout { .. } => StorageFailureClass::Corrupt,
             Self::PermissionDenied | Self::GrantHostMismatch => StorageFailureClass::Denied,

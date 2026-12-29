@@ -1223,14 +1223,13 @@ async fn a_response_over_max_response_bytes_tells_the_model_byte_limit() {
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len(),
     );
-    let server = LoopbackServer::once(response.as_bytes());
+    let server = LoopbackServer::answering(2, move |_| response.as_bytes().to_vec());
     let authority = server.authority().to_owned();
     let mut constraints = loopback_constraints(&authority);
-    constraints
-        .http
-        .as_mut()
-        .expect("HTTP grant")
-        .max_response_bytes = 128;
+    let grant = constraints.http.as_mut().expect("HTTP grant");
+    grant.allowed_methods.push("POST".into());
+    grant.max_response_bytes = 128;
+    grant.max_request_bytes = 256;
     let broker = TestBroker::new(
         "broker-response-byte-limit",
         registry,
@@ -1239,32 +1238,75 @@ async fn a_response_over_max_response_bytes_tells_the_model_byte_limit() {
     )
     .build()
     .expect("HTTP constraints match the provider and host ceilings");
-    let result = invoke_as(
-        &broker,
-        "caller",
-        "provider-test",
-        request(
-            "invoke-oversized-response",
-            "http-probe.fetch",
-            json!({"uri": format!("http://{authority}/large")}),
-        ),
-    )
-    .await
-    .expect("the host refusal is returned as an invocation result");
-    assert_eq!(result.result.error.as_deref(), Some("byte-limit"));
-    assert_eq!(
-        result
-            .result
-            .detail
-            .as_ref()
-            .map(|detail| detail.code.as_str()),
-        Some("maxResponseBytes")
+    let warning = format!(
+        ". The POST to {authority} may have gone through. Sending it again could do it twice."
     );
-    let wire = server.request_text();
-    let mut lines = wire.lines();
-    assert_eq!(lines.next(), Some("GET /large HTTP/1.1"));
-    assert!(lines.any(|line| line.eq_ignore_ascii_case(&format!("host: {authority}"))));
-    assert!(!wire.to_ascii_lowercase().contains("authorization:"));
+    for (id, method, data, key, prefix, suffix, status) in [
+        (
+            "read",
+            "GET",
+            "",
+            "maxResponseBytes",
+            "the grant allows 128 bytes and the response is at least ",
+            "",
+            1,
+        ),
+        (
+            "write",
+            "POST",
+            "",
+            "maxResponseBytes",
+            "the grant allows 128 bytes and the response is at least ",
+            warning.as_str(),
+            5,
+        ),
+        (
+            "unsent",
+            "POST",
+            body.as_str(),
+            "maxRequestBytes",
+            "the grant allows 256 bytes and the request is at least ",
+            "",
+            1,
+        ),
+    ] {
+        let result = invoke_as(
+            &broker,
+            "caller",
+            "provider-test",
+            request(
+                id,
+                "http-probe.fetch",
+                json!({"uri": format!("http://{authority}/large"), "method": method, "body": data}),
+            ),
+        )
+        .await
+        .expect("the host refusal is returned as an invocation result")
+        .result;
+        assert_eq!(result.error.as_deref(), Some("byte-limit"));
+        assert_eq!(
+            result.exit_status.map_or(1, std::num::NonZeroU8::get),
+            status
+        );
+        let detail = result.detail.unwrap();
+        assert_eq!(detail.code, key);
+        let size = detail
+            .message
+            .strip_prefix(prefix)
+            .unwrap()
+            .strip_suffix(&format!(" bytes{suffix}"))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert!(size >= body.len());
+        if data.is_empty() {
+            let wire = server.request_text();
+            let mut lines = wire.lines();
+            assert_eq!(lines.next().unwrap(), format!("{method} /large HTTP/1.1"));
+            assert!(lines.any(|line| line.eq_ignore_ascii_case(&format!("host: {authority}"))));
+            assert!(!wire.to_ascii_lowercase().contains("authorization:"));
+        }
+    }
     assert!(server.recorded().is_empty());
     server.join();
 }
@@ -1347,9 +1389,10 @@ async fn a_response_over_the_memory_budget_names_only_a_write_that_was_answered(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let authority = listener.local_addr().unwrap().to_string();
     let broker = broker_with_total_memory(8 * MIB, &authority).await;
-    for (method, expected) in [
+    for (method, status, expected) in [
         (
             "POST",
+            5,
             format!(
                 "The broker ran out of memory for this call. The POST to {authority} was sent and \
                  answered, so it may have gone through. Check before trying again."
@@ -1357,6 +1400,7 @@ async fn a_response_over_the_memory_budget_names_only_a_write_that_was_answered(
         ),
         (
             "GET",
+            75,
             "The broker ran out of memory for this call.".to_owned(),
         ),
     ] {
@@ -1382,7 +1426,9 @@ async fn a_response_over_the_memory_budget_names_only_a_write_that_was_answered(
             serve
         );
         assert!(sent.starts_with(format!("{method} /private-path").as_bytes()));
-        assert_eq!(ran_out_of_memory(&result.unwrap()), expected);
+        let result = result.unwrap();
+        assert_eq!(result.result.exit_status.unwrap().get(), status);
+        assert_eq!(ran_out_of_memory(&result), expected);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), listener.accept())
                 .await
@@ -1416,6 +1462,7 @@ async fn a_call_with_no_memory_to_start_says_it_sent_no_request() {
         refused
     };
     let (_, _, refused) = tokio::join!(call("invoke-first"), call("invoke-second"), third);
+    assert_eq!(refused.result.exit_status.unwrap().get(), 75);
     assert_eq!(
         ran_out_of_memory(&refused),
         "The broker ran out of memory for this call. This command sent no request itself."
@@ -1505,6 +1552,7 @@ async fn a_timeout_after_an_answered_read_names_the_unanswered_write() {
         assert!(wire.contains(&format!("\r\nhost: {authority}\r\n")));
         assert!(!wire.contains("authorization:"));
     }
+    assert_eq!(result.exit_status.unwrap().get(), 5);
     assert_eq!(result.error.as_deref(), Some("provider-timeout"));
     let message = format!(
         "The POST to {authority} got no answer in time, so it may have gone through. \

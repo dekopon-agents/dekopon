@@ -1,4 +1,3 @@
-use dekopon_process::pipe::{PipeReader, ReadOutcome};
 use dekopon_process::{ExitCode, LimitExceeded};
 use std::{
     thread,
@@ -10,8 +9,7 @@ use serde_json::Value;
 use super::{BuiltinContext, CommandFailure, CommandResult, unsupported_flag};
 use crate::{
     CapabilityInvoker,
-    interp::{Number, reads_workspace, telemetry::StageObservation},
-    limits::Budget,
+    interp::{Number, reads_workspace},
     parser::arithmetic_integer,
 };
 
@@ -576,54 +574,6 @@ pub(crate) fn cat_stream(
         }
     }
     Ok(())
-}
-
-pub(crate) struct LineNumbers {
-    next: usize,
-    at_line_start: bool,
-}
-
-impl Default for LineNumbers {
-    fn default() -> Self {
-        Self {
-            next: 1,
-            at_line_start: true,
-        }
-    }
-}
-
-impl LineNumbers {
-    pub(crate) fn number(
-        &mut self,
-        reader: &mut PipeReader<StageObservation>,
-        budget: &mut Budget,
-        emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
-    ) -> Result<(), CommandFailure> {
-        while let ReadOutcome::Bytes(chunk) = reader.read(budget.tree())? {
-            budget.charge_step()?;
-            let mut rest = chunk.as_slice();
-            while let Some(end) = rest
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map(|at| at + 1)
-                .or((!rest.is_empty()).then_some(rest.len()))
-            {
-                if self.at_line_start {
-                    if !emit(format!("{:>6}\t", self.next).as_bytes())? {
-                        return Ok(());
-                    }
-                    self.next = self.next.saturating_add(1);
-                }
-                let (line, after) = rest.split_at(end);
-                if !emit(line)? {
-                    return Ok(());
-                }
-                self.at_line_start = line.ends_with(b"\n");
-                rest = after;
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
