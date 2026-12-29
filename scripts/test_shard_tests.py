@@ -47,6 +47,11 @@ class PartitionTests(unittest.TestCase):
         output = HARNESS_OUTPUT.encode()
         result = shard.native_result(root, binary, [artifact], output)
         self.assertEqual(result["outer"]["passed"], 2)
+        untimed = output.replace(b', "exec_time": 0.02', b'').replace(b', "exec_time": 0.05', b'')
+        result = shard.native_result(root, binary, [artifact], untimed)
+        self.assertEqual(result["outer"]["passed"], 2)
+        with self.assertRaisesRegex(shard.Error, "exec_time for count"):
+            shard.case_times(result["outer"]["cases"])
         for artifacts in [[], [artifact, artifact], [dict(artifact, fresh=False)],
                           [dict(artifact, executable="/different")]]:
             with self.assertRaises(shard.Error):
@@ -141,8 +146,8 @@ class GroupTests(unittest.TestCase):
         passed = harness(["src/lib.rs - one (line 3)"])
         ignored = harness([], ["src/lib.rs - two (line 9)"])
         targets = {"id": "crate"}
-        self.assertEqual(shard.doc_results(header + passed + ignored, targets),
-                         {"id": {"src/lib.rs - one (line 3)": 0.02, "src/lib.rs - two (line 9)": None}})
+        cases = shard.doc_results(header + passed + ignored, targets)["id"]
+        self.assertEqual(shard.case_times(cases), {"src/lib.rs - one (line 3)": 0.02, "src/lib.rs - two (line 9)": None})
         for bad in (passed, header, header + passed * 2, (header + passed) * 2,
                     header + passed.replace('"passed": 1', '"passed": 2')):
             with self.subTest(bad=bad), self.assertRaises(shard.Error):
@@ -156,7 +161,8 @@ class GroupTests(unittest.TestCase):
                     f"     Running `rustdoc --crate-name common --test {package}/src/lib.rs --test-run-directory /{package}`\n"
                     + harness([f"{package}/src/lib.rs - (line 1)"]))
 
-        self.assertEqual(shard.doc_results(section("b") + section("a"), targets),
+        docs = shard.doc_results(section("b") + section("a"), targets)
+        self.assertEqual({key: shard.case_times(rows) for key, rows in docs.items()},
                          {key: {key.split(":")[-1] + " - (line 1)": 0.02} for key in targets})
         for bad in (section("a") * 2, section("b") + section("c")):
             with self.assertRaisesRegex(shard.Error, "doctest target"):
@@ -180,7 +186,7 @@ class GroupTests(unittest.TestCase):
             cargo = ("cargo", "--config", str(config))
             flags = ("--offline", "--manifest-path", str(manifest))
             subprocess.run([*cargo, "generate-lockfile", *flags], check=True)
-            output = shard.profile.timed_cargo((*cargo, "test", "--locked", *flags), root / "test.log")
+            output = shard.profile.timed_cargo((*cargo, "test", "--locked", *flags))
             self.assertGreaterEqual(shard.cargo_cases(output)["probe:src/lib.rs"]["configured"], 0)
 
     def test_cargo_timings_disambiguate_common_sources_and_require_each_started_suite(self):
@@ -193,25 +199,39 @@ class GroupTests(unittest.TestCase):
             with self.assertRaises(shard.Error):
                 shard.cargo_cases(damaged)
 
-    def test_confirmation_keeps_exact_filters_on_the_original_binary(self):
+    def test_cargo_status_survives_missing_or_unrecognized_timing_output(self):
+        with tempfile.TemporaryDirectory() as path:
+            program = Path(path) / "cargo"
+            for code in (0, 101):
+                for output in ("", "x" * 100):
+                    program.write_text(f"#!/bin/sh\necho {output}\nexit {code}\n")
+                    program.chmod(0o700)
+                    result = subprocess.run([sys.executable, str(SCRIPT), "cargo", "--group", "arm",
+                                             "--output", path, str(program), "test"], capture_output=True, text=True)
+                    if code:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("101", result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("timings unavailable", result.stderr)
+                    self.assertFalse((Path(path) / "arm.json").exists())
+
+    def test_slow_cases_share_one_cargo_invocation(self):
+        names = [f"case_{n}" for n in range(142)]
+        output = "     Running tests/integration/main.rs (target/debug/deps/integration-12a)\n"
+        output += harness(names).replace('"exec_time": 0.02', '"exec_time": 54', 17)
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)
-            binary = {"id": "lib", "executable": "program", "cases": CASES}
-            calls = []
-
-            def execute(command, cwd, env, stdout, stderr):
-                calls.append(command)
-                stdout.write_text(HARNESS_OUTPUT if len(calls) == 1 else harness(["speed"], filtered=2))
-                return 0
-
-            policy = json.dumps({"test_seconds": .01, "tests": {"lib::count": .05}})
-            with patch.dict(os.environ, TEST_BUDGET=policy), \
-                    patch.object(shard, "test_environment", return_value=(root, {})), \
-                    patch.object(shard, "stream_binary", side_effect=execute):
-                result = shard.run_binary(root, {}, binary, root, 0)
-            original = (root / "program", *shard.profile.TIMING_FLAGS)
-            self.assertEqual(calls, [original] + [(*original, "--exact", "speed")] * 5)
-            self.assertEqual(result["samples"], {"lib::speed": [.02] * 5})
+            args = shard.argparse.Namespace(group="dekopon-brokerd-integration", output=root, command=["cargo", "test"])
+            with patch.object(shard.profile, "timed_cargo", return_value=output) as cargo, \
+                    patch.object(shard, "identity", return_value={}), patch.object(shard, "venue", return_value={}), \
+                    patch.object(shard.profile, "sha256", return_value="locked"):
+                shard.cargo_group(root, args)
+            cargo.assert_called_once_with(args.command)
+            result = json.loads((root / (args.group + ".json")).read_text())[args.group]
+            times = result["cases"]["integration:tests/integration/main.rs"]
+            self.assertEqual(len(times), 142)
+            self.assertEqual(sum(seconds > 10 for seconds in times.values()), 17)
 
     def test_partial_rerun_requires_one_successful_receipt_per_group_from_this_run(self):
         earlier = {"revision": "a", "run_id": "42", "run_attempt": "1"}
@@ -221,7 +241,7 @@ class GroupTests(unittest.TestCase):
         good = {"identity": earlier, "group": "gateway", "cases": {"a": CASES}, "results": [result]}
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)
-            docs = {"identity": current, "group": "docs", "docs": {"b": {"doc": 0.123}}}
+            docs = {"identity": current, "group": "docs", "docs": {"b": [{"name": "doc", "status": "passed"}]}}
             shard.profile.write_json(root / "group-docs.json", docs)
             with self.assertRaisesRegex(shard.Error, "receipt set"):
                 shard.verify_groups(root, current, groups, Counter())
@@ -289,7 +309,7 @@ class CommandTests(unittest.TestCase):
         self.write(self.worker, "#!/bin/sh\nexit 0\n", executable=True)
         self.write(self.broker, "#!/bin/sh\nexit 0\n", executable=True)
         self.env = {key: value for key, value in os.environ.items()
-                    if key not in {*shard.IDENTITY_VARS, *FIXTURES, "GITHUB_SHA", "GITHUB_ACTIONS", "TEST_REVISION", "TEST_BUDGET", "RUSTC"}}
+                    if key not in {*shard.IDENTITY_VARS, *FIXTURES, "GITHUB_SHA", "GITHUB_ACTIONS", "RUSTC"}}
         self.env["PATH"] = str(self.root / "bin") + os.pathsep + self.env["PATH"]
         for tool, command in (("git", "echo " + "a" * 40), ("rustc", "echo /fake/rustc"),
                               ("rustup", "echo /fake/cargo")):
@@ -366,6 +386,12 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         shutil.copyfile(self.bundle / "manifest.json", self.output / "manifest.json")
         self.assertIn("2 passed, 1 ignored, 0 measured.",
                       self.cli("verify", "--input", self.output).stdout)
+        self.write("Cargo.lock", "locked")
+        timings = self.root / "times.json"
+        self.cli("timings", "--input", self.output, "--output", timings)
+        group = json.loads(timings.read_text())["shard-0"]
+        self.assertEqual(group["cases"], {self.key: {"count": .02, "speed": .02, "ignored": None}})
+        self.assertEqual(group["venue"], self.venue())
         receipt = self.output / "receipt-0.json"
         result = json.loads(receipt.read_text())
         result["results"][0]["outer"]["cases"].pop()
@@ -388,8 +414,11 @@ subprocess.run([pathlib.Path(sys.argv[0]).parents[1] / "worker"], check=True)
         failed_case["results"][0]["outer"]["cases"][0]["status"] = "failed"
         missing = json.loads(json.dumps(good))
         del missing["results"][0]["outer"]["cases"][0]["observed_s"]
+        receipt.write_text(json.dumps(missing))
+        self.cli("verify", "--input", self.output)
+        result = self.cli("timings", "--input", self.output, "--output", self.root / "times.json", success=False)
+        self.assertIn("missing or invalid exec_time", result.stderr)
         scenarios = {
-            "invalid exec_time": missing,
             "unsuccessful": failed,
             "summary failed": failed_case,
             "missing, extra or unassigned binary": dict(good, results=[]),

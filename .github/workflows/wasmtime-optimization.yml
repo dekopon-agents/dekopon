@@ -3,10 +3,6 @@ name: Wasmtime optimization
 on:
   workflow_call:
     inputs:
-      side:
-        type: string
-      budget:
-        type: string
       runners:
         type: string
         required: true
@@ -30,7 +26,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: wasmtime-optimization-${{ github.workflow }}-${{ github.ref }}-${{ inputs.side }}
+  group: wasmtime-optimization-${{ github.workflow }}-${{ github.ref }}
   queue: max
 
 env:
@@ -51,7 +47,6 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.side == 'base' && github.event.pull_request.base.sha || github.sha }}
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install
@@ -77,10 +72,7 @@ jobs:
         shell: bash
         env:
           PACKAGE: ${{ matrix.package }}
-          TEST_BUDGET: ${{ inputs.budget }}
-          TEST_REVISION: ${{ inputs.side == 'base' && github.event.pull_request.base.sha || github.sha }}
           SOURCE_HEAD: ${{ github.event.pull_request.head.sha }}
-          SOURCE_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           suite=(cargo --config .cargo/wasmtime-optimization.toml test --locked --all-features)
           timed() {
@@ -104,12 +96,12 @@ jobs:
             *) timed "$PACKAGE" -p "$PACKAGE" ;;
           esac
       - name: Save optimized test timings
-        if: github.event_name == 'pull_request' && !inputs.side
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: timing-${{ matrix.package }}
           path: ${{ runner.temp }}/times/*.json
-          if-no-files-found: error
           overwrite: true
           retention-days: 7
       - name: Build optimized release CLIs

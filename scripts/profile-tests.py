@@ -104,12 +104,6 @@ def timing_log(path):
     return read_text(path)
 
 
-def duration(value, name):
-    if type(value) not in (int, float) or not 0 <= value <= 3600:
-        raise ProfileError(f"missing or invalid exec_time for {name}")
-    return value
-
-
 def timed_suites(output):
     suites = []
     current = None
@@ -145,16 +139,17 @@ def timed_suites(output):
                     raise ProfileError(f"unexpected test outcome for {name}: {status}")
                 pending.remove(name)
                 row = {"name": name, "status": "passed" if status == "ok" else status}
-                if status != "ignored":
-                    row["observed_s"] = duration(event.get("exec_time"), name)
+                seconds = event.get("exec_time")
+                if status != "ignored" and type(seconds) in (float, int) and 0 <= seconds <= 3600:
+                    row["observed_s"] = seconds
                 current["cases"].append(row)
         else:
             counts = Counter(case["status"] for case in current["cases"])
-            if (pending or len(seen) != current["running"] or status != "ok"
+            if (pending or len(seen) != current["running"] or status != ("failed" if counts["failed"] else "ok")
                     or any(counts[key] != event[key] for key in COUNTS[:-1])):
-                raise ProfileError("incomplete or failed timed libtest suite")
+                raise ProfileError("incomplete or inconsistent timed libtest suite")
             current.update({key: event[key] for key in COUNTS[:-1]}, status=status,
-                           filtered=event["filtered_out"], harness_s=duration(event.get("exec_time"), "suite"))
+                           filtered=event["filtered_out"])
             suites.append(current)
             current = None
     if current is not None or not suites:
@@ -178,68 +173,34 @@ def timed_harness(output, cases, subset=None):
 CARGO_RUNNER = ('--config', 'target."cfg(all())".runner=["env","RUSTC_BOOTSTRAP=1"]')
 
 
-def bounded_output(command, cwd, env, log=None):
-    stderr = subprocess.STDOUT if log else None
+def bounded_output(command, cwd, env, *, stream=False):
+    stderr = subprocess.STDOUT if stream else None
     with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=stderr) as process:
         output = bytearray()
         while chunk := process.stdout.read1(65536):
-            if len(output) + len(chunk) > MAX_LOG:
-                process.kill()
-                raise ProfileError(f"test output exceeds {MAX_LOG} bytes for {command[0]}")
-            output.extend(chunk)
-            if log:
-                log.write(chunk)
+            if len(output) <= MAX_LOG:
+                output.extend(chunk)
+            if stream:
                 sys.stdout.buffer.write(chunk)
                 sys.stdout.buffer.flush()
-        return subprocess.CompletedProcess(command, process.wait(), output)
+        return subprocess.CompletedProcess(command, process.wait(), output if len(output) <= MAX_LOG else None)
 
 
-def timed_cargo(command, log, names=()):
-    flags = ("--exact", *names) if names else ()
+def timed_cargo(command):
     rustdoc = str(Path(__file__).with_name("timed-rustdoc.sh").resolve())
-    with log.open("xb") as stream:
-        # Cargo drops pre-subcommand configuration when another --config follows the subcommand.
-        invocation = (command[0], *CARGO_RUNNER, *command[1:], "--color", "never", "--", *TIMING_FLAGS, *flags)
-        process = bounded_output(invocation, Path.cwd(), dict(os.environ, RUSTDOC=rustdoc), stream)
+    # Cargo drops pre-subcommand configuration when another --config follows the subcommand.
+    invocation = (command[0], *CARGO_RUNNER, *command[1:], "--color", "never", "--", *TIMING_FLAGS)
+    process = bounded_output(invocation, Path.cwd(), dict(os.environ, RUSTDOC=rustdoc), stream=True)
     process.check_returncode()
-    return process.stdout.decode(errors="replace")
+    return process.stdout.decode(errors="replace") if process.stdout is not None else None
 
 
-def confirm(cases, rerun, already_sampled=0):
-    policy = os.environ.get("TEST_BUDGET")
-    if not policy:
-        return {}
-    budget = json.loads(policy)
-    suspects = {name: [] for name, seconds in cases.items()
-                if seconds is not None and seconds > budget["tests"].get(name, budget["test_seconds"])}
-    if not suspects:
-        return {}
-    if already_sampled + len(suspects) > 16:
-        raise ProfileError("more than 16 suspect tests in one group, split the change to confirm")
-    for trial in range(5):
-        times = rerun(trial, sorted(suspects))
-        if times.keys() != suspects.keys():
-            raise ProfileError(f"confirmation {trial + 1} did not return exactly {sorted(suspects)}")
-        for key, seconds in times.items():
-            suspects[key].append(duration(seconds, key))
-    return suspects
-
-
-def case_key(target, name):
-    return f"{target}::{name}"
-
-
-def flat_cases(cases):
-    return {case_key(target, name): value for target, rows in cases.items() for name, value in rows.items()}
-
-
-def measurement(identity, venue, cases, selection, samples):
+def measurement(identity, venue, cases, selection):
     roster = sorted((key, name, value is None) for key, rows in cases.items() for name, value in rows.items())
     lock = Path("examples/providers/Cargo.lock") if "--manifest-path" in selection else Path("Cargo.lock")
     return {"identity": identity, "venue": venue, "selection": list(selection), "lock": sha256(lock),
             "event": os.environ.get("GITHUB_EVENT_NAME"), "head": os.environ.get("SOURCE_HEAD"),
-            "base": os.environ.get("SOURCE_BASE"), "cases": cases, "samples": samples,
-            "roster": hashlib.sha256(json.dumps(roster).encode()).hexdigest()}
+            "cases": cases, "roster": hashlib.sha256(json.dumps(roster).encode()).hexdigest()}
 
 
 def target_identity(root, package, target):

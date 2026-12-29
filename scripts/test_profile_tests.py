@@ -109,8 +109,9 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 48 filtered outtest 
         result = profile.timed_harness(output, roster)
         self.assertEqual({row["name"]: row["observed_s"] for row in result["cases"]}, {"one": .3, "two": .1})
         for broken in ("null", "true", "-1", "NaN", "1e90"):
-            with self.subTest(broken=broken), self.assertRaisesRegex(profile.ProfileError, "exec_time for one"):
-                profile.timed_harness(output.replace("0.3}", broken + "}"), roster)
+            with self.subTest(broken=broken):
+                result = profile.timed_harness(output.replace("0.3}", broken + "}"), roster)
+                self.assertEqual(result["cases"][1], {"name": "one", "status": "passed"})
         for damaged in (output.replace("two", "one"), output.splitlines()[0], output.replace("two", "new")):
             with self.assertRaises(profile.ProfileError):
                 profile.timed_harness(damaged, roster)
@@ -205,9 +206,16 @@ class TimingTests(unittest.TestCase):
 
     def test_attribution_retains_timings_only_for_passing_cases(self):
         binary = {"id": "demo", "cases": [case("slow"), case("failed"), case("ignored", ignored=True)]}
-        job = {"case": None, "exit_code": 101,
-               "outer": {"cases": [{"name": "slow", "status": "passed", "observed_s": 10},
-                                   {"name": "failed", "status": "failed", "observed_s": 0.01}]}}
+        output = """{"type":"suite","event":"started","test_count":3}
+{"type":"test","event":"started","name":"slow"}
+{"type":"test","event":"ok","name":"slow","exec_time":10}
+{"type":"test","event":"started","name":"failed"}
+{"type":"test","event":"failed","name":"failed","exec_time":0.01}
+{"type":"test","event":"started","name":"ignored"}
+{"type":"test","event":"ignored","name":"ignored"}
+{"type":"suite","event":"failed","passed":1,"ignored":1,"failed":1,"measured":0,"filtered_out":0}
+"""
+        job = {"case": None, "exit_code": 101, "outer": profile.timed_harness(output, binary["cases"])}
         report = {"kind": "attribute", "status": "incomplete", "errors": [], "binaries": [binary],
                   "runs": [{"binaries": [{"id": "demo", "jobs": [job]}]}]}
         self.assertEqual(profile.timing_rows(report),

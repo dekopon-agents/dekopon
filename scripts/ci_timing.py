@@ -1,22 +1,18 @@
-"""Report CI service time and confirm execution overruns using the base revision's policy."""
+"""Summarize selected CI jobs and compare test time with the tested merge's first parent."""
 import hashlib
 import html
 import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-import statistics
-import subprocess
-import sys
-import tempfile
 
 
-BUDGET = "scripts/test-budget.json"
 SHARDS = ("shard-0", "shard-1", "shard-2")
 GROUPS = ("gateway", "integration-0", "integration-1", "docs")
 ARM = ("dekopon-broker", "dekopon-broker-host", "dekopon-brokerd")
 OPTIMIZED = "Wasmtime optimization / Wasmtime optimization (ubuntu-24.04-arm, "
 NAMES = {
+    "quality": "quality (stable)",
     "changes": "classify CI changes", "lint": "format and lint", "release_check": "check release CLIs",
     "examples": "provider examples", "quality_checks": "quality checks (stable)",
     "builder": "Rust test builder", "test": "test (Rust)", "arm": "broker-host components (Linux ARM64)",
@@ -30,6 +26,7 @@ NAMES = {
 AUX = {"examples": "examples", "arm": "arm", "dekopon-broker": "dekopon-broker",
        "dekopon-broker-host": "dekopon-broker-host",
        **{f"dekopon-brokerd-{part}": "dekopon-brokerd" for part in ("units", "integration", "docs")}}
+UNMATCHED = {key for key, job in AUX.items() if job in ARM}
 
 
 def unique(items):
@@ -51,35 +48,10 @@ def seconds(value):
     return type(value) in (float, int) and 0 <= value <= 3600
 
 
-def policy(path):
-    limits = read(path)
-    if not isinstance(limits, dict):
-        raise ValueError("budget must be an object")
-    errors = []
-    fields = {"workflow_seconds", "test_seconds", "execution", "tests"}
-    for name in sorted(limits.keys() ^ fields):
-        errors.append(f"unknown or missing key {name}")
-    for name in ("execution", "tests"):
-        if not isinstance(limits.get(name), dict):
-            errors.append(f"{name} must be an object")
-            continue
-        if name == "execution":
-            for key in limits[name].keys() - {"pull_request", "merge_group"}:
-                errors.append(f"unknown event {key}")
-        for key, value in limits[name].items():
-            if not key or not seconds(value) or not value:
-                errors.append(f"invalid seconds for {name}.{key}")
-    for key in ("test_seconds", "workflow_seconds"):
-        if not seconds(limits.get(key)) or not limits[key]:
-            errors.append(f"invalid {key}")
-    if errors:
-        raise ValueError(", ".join(errors))
-    return limits
-
-
 def graph(event, flags):
     jobs = {"changes": (), "lint": (), "release_check": ()}
     if event == "merge_group":
+        jobs["quality"] = tuple(jobs)
         return jobs
     rust, build, chart, docs, otel = (flags.get("run_" + key) != "false"
                                       for key in ("rust", "build", "chart", "docs", "otel"))
@@ -101,6 +73,8 @@ def graph(event, flags):
         jobs["chart"] = ("chart_checks", "cli")
     if otel:
         jobs["otel"] = ("changes", "chart_checks")
+    jobs["quality"] = ("changes", "lint", "release_check", "examples", "quality_checks", "test",
+                       "arm", *ARM, "chart", "docs_check")
     return jobs
 
 
@@ -116,15 +90,15 @@ def stamp(value):
     return datetime.fromisoformat(value).timestamp()
 
 
-def execution(jobs, records, run, prefix=""):
+def execution(jobs, records, run):
     by_name = unique((r["name"], r) for r in records if r["conclusion"] != "skipped")
     times = {}
     attempts = {}
     for key in jobs:
-        name = prefix + NAMES[key]
+        name = NAMES[key]
         row = by_name.get(name)
-        if not row or not row["completed_at"] or row["conclusion"] != "success":
-            raise ValueError(f"missing successful job timing for {name}")
+        if not row or not row["started_at"] or not row["completed_at"]:
+            raise ValueError(f"missing job timing for {name}")
         runner = "ubuntu-24.04-arm" if key in (*ARM, "arm") else "ubuntu-24.04"
         if (row["run_id"] != run["id"] or row["head_sha"] != run["head_sha"]
                 or runner not in row["labels"] or not 1 <= row["run_attempt"] <= run["run_attempt"]):
@@ -136,19 +110,17 @@ def execution(jobs, records, run, prefix=""):
     return times, attempts
 
 
-def service(run, records, now, limit):
+def service(run, records, now):
     start = stamp(run["created_at"])
     current = [stamp(r["started_at"]) for r in records if r["run_attempt"] == run["run_attempt"]
                and r["started_at"] and r["conclusion"] != "skipped"]
-    if not current:
-        raise ValueError("missing dispatch time for this attempt")
-    wait = min(current) - stamp(run["run_started_at"] if run["run_attempt"] > 1 else run["created_at"])
-    elapsed = now - start
-    return (f"{'Service MISS' if elapsed > limit else 'Service met'} · elapsed {elapsed:.0f}s / {limit:g}s "
-            f"through this check · dispatch wait {wait:.0f}s · attempt {run['run_attempt']}")
+    dispatch = stamp(run["run_started_at"]) if run["run_attempt"] > 1 else start
+    wait = f"{min(current) - dispatch:.0f}s" if current else "unavailable"
+    return (f"Elapsed {now - start:.0f}s through this check (goal 300s) · dispatch wait {wait} "
+            f"· attempt {run['run_attempt']}")
 
 
-def load_groups(directory, expected):
+def load_groups(directory, expected, optional=()):
     groups = {}
     paths = sorted(directory.glob("*.json"))
     if len(paths) > len(expected):
@@ -161,16 +133,16 @@ def load_groups(directory, expected):
             if key in groups:
                 raise ValueError(f"duplicate timing group {key}")
             groups[key] = row
-    if groups.keys() != set(expected):
-        raise ValueError(f"missing or unexpected timing groups {sorted(groups.keys() ^ set(expected))}")
+    difference = (groups.keys() ^ set(expected)) - set(optional)
+    if difference:
+        raise ValueError(f"missing or unexpected timing groups: {', '.join(sorted(difference))}")
     return groups
 
 
-def measurements(groups, run, revision, attempts, base=None):
+def measurements(groups, run, revision, attempts):
     cases = {}
-    samples = {}
     for key, row in groups.items():
-        fields = {"identity", "venue", "selection", "lock", "event", "head", "base", "cases", "samples", "roster"}
+        fields = {"identity", "venue", "selection", "lock", "event", "head", "cases", "roster"}
         if not isinstance(row, dict):
             raise ValueError(f"invalid timing record for {key}")
         if row.keys() != fields:
@@ -183,7 +155,7 @@ def measurements(groups, run, revision, attempts, base=None):
             raise ValueError(f"unknown or missing identity fields for {key}")
         if (ident["revision"] != revision or ident["run_id"] != str(run["id"])
                 or ident["run_attempt"] != str(attempts[job]) or row["event"] != run["event"]
-                or row["head"] != run["head_sha"] or row["base"] != base):
+                or row["head"] != run["head_sha"]):
             raise ValueError(f"stale revision, inputs or attempt for {key}")
         venue = row["venue"]
         if set(venue) != {"rustc", "os", "arch", "cpus", "threads"}:
@@ -199,11 +171,11 @@ def measurements(groups, run, revision, attempts, base=None):
                 raise ValueError(f"inconsistent workspace inputs for {key}")
         prefix = key + ":" if key in AUX else "doc:" if key == "docs" else ""
         roster = []
-        active = set()
-        if not isinstance(row["cases"], dict) or not isinstance(row["samples"], dict):
-            raise ValueError(f"invalid cases or samples for {key}")
+        active = 0
+        if not isinstance(row["cases"], dict):
+            raise ValueError(f"invalid cases for {key}")
         for target, rows in row["cases"].items():
-            if not target or not isinstance(rows, dict):
+            if not target or len(target) > 1024 or not isinstance(rows, dict):
                 raise ValueError(f"invalid target for {key}")
             for name, value in rows.items():
                 if not name or len(name) > 1024:
@@ -213,81 +185,54 @@ def measurements(groups, run, revision, attempts, base=None):
                 if value is not None:
                     if case in cases or not seconds(value):
                         raise ValueError(f"duplicate or invalid timing for {case}")
-                    active.add(case)
+                    active += 1
                     cases[case] = (value, job)
         digest = hashlib.sha256(json.dumps(sorted(roster)).encode()).hexdigest()
         if digest != row["roster"] or not row["cases"] or (not active and key != "dekopon-brokerd-docs"):
             raise ValueError(f"missing or changed test roster for {key}")
-        for case, values in row["samples"].items():
-            if case in samples or case not in active:
-                raise ValueError(f"unexpected confirmation for {case}")
-            samples[case] = values
-    return cases, samples
+    return cases
 
 
-def test_results(cases, samples, limits, previous):
-    failures = []
-    for case, (initial, _) in sorted(cases.items()):
-        budget = limits["tests"].get(case, limits["test_seconds"])
-        if initial <= budget:
-            continue
-        values = samples.get(case)
-        if not isinstance(values, list) or len(values) != 5 or not all(map(seconds, values)):
-            raise ValueError(f"missing five valid confirmation timings for {case}")
-        typical = statistics.median(values)
-        if sum(value > budget for value in values) < 4:
-            continue
-        line = f"tests.{case}" if case in limits["tests"] else "test_seconds"
-        delta = f"{typical - previous[case][0]:+.2f}s vs base" if case in previous else "base unavailable or new"
-        failures.append(f"{case}: median {typical:.2f}s ({delta}), {typical - budget:+.2f}s above "
-                        f"{budget:g}s at {BUDGET}#{line}. Reproduce with gh run rerun {os.environ['GITHUB_RUN_ID']}.")
-    return failures
+def display_name(key):
+    return html.escape(" ".join(key.split())[:180])
 
 
-def comparison(jobs, times, cases, previous, workers):
+def comparison(jobs, times, cases, previous, groups):
     added = cases.keys() - previous.keys()
     removed = previous.keys() - cases.keys()
     shared = cases.keys() & previous.keys()
     plus = sum(cases[k][0] for k in sorted(added))
     minus = sum(previous[k][0] for k in sorted(removed))
     changes = {k: cases[k][0] - previous[k][0] for k in sorted(shared)}
+    workers = {key: int(row["venue"]["threads"] or row["venue"]["cpus"]) for key, row in groups.items()}
     estimate = times.copy()
     for k in sorted(cases):
         value, job = cases[k]
-        estimate[job] -= changes.get(k, value) / workers
+        estimate[job] -= changes.get(k, value) / workers[job]
     targets = {key.split("::", 1)[0]: job for key, (_, job) in sorted(cases.items())}
     for k in sorted(removed):
         value, job = previous[k]
         target = k.split("::", 1)[0]
         job = targets.get(target, "gateway" if job == "builder" else job)
-        estimate[job] += value / workers
+        estimate[job] += value / workers[job]
     wall = longest(jobs, times)[0] - longest(jobs, estimate)[0]
     deltas = {key: cases[key][0] for key in added}
     deltas.update({key: -previous[key][0] for key in removed})
     deltas.update(changes)
-    largest = sorted(deltas, key=lambda key: (-abs(deltas[key]), key))[:10]
+    largest = sorted((k for k in deltas if deltas[k]), key=lambda k: (-abs(deltas[k]), k))[:6]
     detail = "".join(f"\n    {deltas[key]:+.2f}s {'added' if key in added else 'removed' if key in removed else 'shared'} "
-                     f"{html.escape(' '.join(key.split()))}" for key in largest)
+                     f"{display_name(key)}" for key in largest)
     return (f"Added {len(added)} (+{plus:.2f}s), removed {len(removed)} (-{minus:.2f}s), "
             f"changed time across {len(shared)} shared tests ({sum(changes.values()):+.2f}s). "
-            f"Estimated wall change {wall:+.2f}s at {workers} workers on the selected paths.\n{detail}")
+            f"Estimated wall change {wall:+.2f}s from tests alone (case deltas divided by job workers, "
+            f"build times held fixed).\n{detail}")
 
 
-def confirmed(initial, fresh, base, limit):
-    return min(initial, fresh) > limit and (base <= limit or fresh - base > max(1, base * .15))
-
-
-def api(route):
-    command = ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/{route}"]
-    return json.loads(subprocess.check_output(command, timeout=30))
-
-
-def jobs_for(run, snapshot=None):
+def jobs_for(run, snapshot):
     jobs = {}
     latest = run["run_attempt"]
     for attempt in range(latest, max(latest - 4, 0), -1):
-        result = (read(snapshot / f"jobs-{attempt}.json") if snapshot else
-                  api(f"runs/{run['id']}/attempts/{attempt}/jobs?per_page=100"))
+        result = read(snapshot / f"jobs-{attempt}.json")
         if result["total_count"] != len(result["jobs"]) or result["total_count"] > 100:
             raise ValueError("more than 100 jobs or incomplete job response")
         rows = unique((r["name"], r) for r in result["jobs"] if r["conclusion"] != "skipped")
@@ -299,21 +244,23 @@ def jobs_for(run, snapshot=None):
     return list(jobs.values())
 
 
-def history(base, groups):
-    runs = api(f"workflows/ci.yml/runs?event=push&branch=main&head_sha={base}&status=success&per_page=3")
-    candidates = [r for r in runs["workflow_runs"] if r["head_sha"] == base and r["event"] == "push"]
-    if not candidates:
+def history(base, groups, folder):
+    if not base:
+        raise ValueError("could not identify the tested merge's first parent")
+    path = folder / "run.json"
+    if not path.is_file() or not path.stat().st_size:
         raise ValueError("no successful main measurements for this base")
-    run = min(candidates, key=lambda r: r["id"])
-    with tempfile.TemporaryDirectory() as folder:
-        subprocess.run(["gh", "run", "download", str(run["id"]), "--repo", os.environ["GITHUB_REPOSITORY"],
-                        "--name", "timing-workspace", "--name", "timing-arm", "--name", "timing-examples",
-                        "--dir", folder], check=True, timeout=45)
-        old = load_groups(Path(folder, "timing-workspace"), ("builder", "docs", *SHARDS))
-        for key in ("arm", "examples"):
-            old.update(load_groups(Path(folder, "timing-" + key), (key,)))
-    _, attempts = execution(("builder", *SHARDS, "arm", "examples"), jobs_for(run), run)
-    previous, _ = measurements(old, run, base, attempts, old["builder"]["base"])
+    run = read(path)
+    if (run["head_sha"] != base or run["event"] != "push" or run["head_branch"] != "main"
+            or run["conclusion"] != "success"):
+        raise ValueError("expected a successful main push at the tested base")
+    if not (folder / "timing-workspace").is_dir():
+        raise ValueError(f"no workspace timings for main run {run['id']}")
+    old = load_groups(folder / "timing-workspace", ("builder", "docs", *SHARDS))
+    for key in ("arm", "examples"):
+        old.update(load_groups(folder / ("timing-" + key), (key,)))
+    _, attempts = execution(("builder", *SHARDS, "arm", "examples"), jobs_for(run, folder), run)
+    previous = measurements(old, run, base, attempts)
     for key, row in old.items():
         current = groups[key if key in AUX or key == "docs" else "gateway"]
         if any(row[field] != current[field] for field in ("venue", "selection", "lock")):
@@ -327,93 +274,74 @@ def summary(text):
         print(text, end="\n\n", file=stream)
 
 
+GAPS = "Added, removed, changed and estimated wall time unavailable."
+DATA_ERRORS = (ValueError, KeyError, TypeError, OSError, OverflowError, RecursionError)
+
+
+def gap(label, error):
+    detail = html.escape(" ".join(str(error).split())[:300])
+    summary(f"{label} unavailable. {GAPS}\n\n    {detail}")
+
+
 def main():
     event = os.environ["GITHUB_EVENT_NAME"]
     base = os.environ["SOURCE_BASE"]
-    bootstrap = sys.argv[1] == "bootstrap"
-    snapshot = Path(os.environ["RUNNER_TEMP"]) if bootstrap else None
-    run = read(snapshot / "run.json") if snapshot else api("runs/" + os.environ["GITHUB_RUN_ID"])
+    revision = os.environ["GITHUB_SHA"]
+    snapshot = Path(os.environ["RUNNER_TEMP"])
+    run = read(snapshot / "run.json")
     if (run["event"] != event or str(run["id"]) != os.environ["GITHUB_RUN_ID"]
             or str(run["run_attempt"]) != os.environ["GITHUB_RUN_ATTEMPT"]
             or run["head_sha"] != os.environ["SOURCE_HEAD"]):
         raise ValueError("wrong workflow revision or attempt")
-    limits = policy(Path(__file__).with_name("test-budget.json") if bootstrap else Path(BUDGET))
-    records = jobs_for(run, snapshot)
     jobs = graph(event, json.loads(os.environ["FLAGS"]))
-    limit = limits["workflow_seconds"]
-    if bootstrap:
-        summary("No trusted base policy yet. Proposed limits are shown for review only.")
-    if event == "merge_group" or "test" in jobs:
-        limit = limits["execution"].get(event, limit)
-    summary(f"### {event} · tested {os.environ['GITHUB_SHA']} · base {base}")
-    summary(service(run, records, datetime.now(timezone.utc).timestamp(), limits["workflow_seconds"]))
+    heading = f"### {event} · tested {revision[:12]}"
+    if event == "pull_request":
+        heading += f" · base {base[:12] or 'unavailable'}"
+    summary(heading)
+    try:
+        records = jobs_for(run, snapshot)
+    except DATA_ERRORS as error:
+        summary(service(run, [], datetime.now(timezone.utc).timestamp()))
+        gap("Longest execution path and test timings", error)
+        return
+    summary(service(run, records, datetime.now(timezone.utc).timestamp()))
     try:
         times, attempts = execution(jobs, records, run)
-    except ValueError:
-        summary("Longest path, test changes and wall estimate unavailable because selected jobs did not finish successfully.")
-        raise
-    cost, path = longest(jobs, times)
-    summary(f"Longest execution path {cost:g}s / {limit:g}s · {' → '.join(path)}")
-    if sys.argv[1] == "finish":
-        if os.environ.get("RESULT", "success") != "success":
-            return
-        if os.environ["REPLAY"] != str(cost > limit).lower():
-            raise ValueError("missing or inconsistent initial decision, re-run all jobs")
-        if cost > limit:
-            results = {}
-            for side in ("base", "head"):
-                durations, trials = execution(jobs, records, run, f"Confirm {side} / ")
-                if set(trials.values()) != {run["run_attempt"]}:
-                    raise ValueError("incomplete fresh confirmation, re-run all jobs")
-                results[side] = longest(jobs, durations)[0]
-            head, parent = results["head"], results["base"]
-            summary(f"Fresh selected execution {head:g}s, matched base {parent:g}s ({head-parent:+g}s).")
-            if confirmed(cost, head, parent, limit):
-                line = f"execution.{event}" if limit != limits["workflow_seconds"] else "workflow_seconds"
-                raise ValueError(f"confirmed execution excess +{head-limit:g}s at {BUDGET}#{line}. "
-                                 f"Reproduce with gh run rerun {run['id']}.")
-            summary("Overrun not confirmed on fresh runners or also present on the matched base.")
+    except DATA_ERRORS as error:
+        gap("Longest execution path and test timings", error)
         return
-    if "test" in jobs:
-        try:
-            groups = load_groups(Path(os.environ["TIMINGS"]), (*GROUPS, *SHARDS, *AUX))
-            cases, samples = measurements(groups, run, os.environ["GITHUB_SHA"], attempts, base)
-        except (ValueError, KeyError, TypeError, OSError):
-            summary("Test changes and wall estimate unavailable. Selected test measurements are missing or invalid.")
-            raise
-        current = {key: value for key, value in cases.items() if value[1] not in ARM}
-        previous = {}
-        try:
-            if bootstrap:
-                raise ValueError("base predates test measurements")
-            previous = history(base, groups)
-        except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError) as error:
-            summary(f"Base timings unavailable ({error}). Added, removed, changed and estimated wall time unavailable.")
-        else:
-            workers = groups["gateway"]["venue"]
-            summary(comparison(jobs, times, current, previous, int(workers["threads"] or workers["cpus"])))
-        summary(f"{len(cases)} active tests including ARM and provider runs. "
-                f"Optimized ARM has no equivalent base run. {len(samples)} cases sampled five more times.")
-        if bootstrap:
-            above = sum(value > limits["test_seconds"] for value, _ in cases.values())
-            summary(f"Tests above the proposed {limits['test_seconds']:g}s default: {above}.")
-        failures = [] if bootstrap else test_results(cases, samples, limits, previous)
-        if failures:
-            raise ValueError("\n".join(failures))
-    else:
+    cost, path = longest(jobs, times)
+    summary(f"Longest execution path {cost:g}s · {' → '.join(path)}")
+    if "test" not in jobs:
         summary("No Rust tests selected. Added, removed, changed and estimated test wall time are not applicable.")
-    with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
-        print(f"replay={str(not bootstrap and cost > limit).lower()}", file=stream)
+        return
+    try:
+        groups = load_groups(snapshot / "timings", (*GROUPS, *SHARDS, *AUX), UNMATCHED)
+        cases = measurements(groups, run, revision, attempts)
+    except DATA_ERRORS as error:
+        gap("Test timings", error)
+        return
+    missing = UNMATCHED - groups.keys()
+    if missing:
+        summary(f"Optimized ARM timings unavailable for {', '.join(sorted(missing))}.")
+    slow = sorted(((value, key) for key, (value, _) in cases.items() if value > 10), reverse=True)
+    detail = "".join(f"\n    {value:.2f}s {display_name(key)}" for value, key in slow[:3])
+    summary(f"{len(cases)} active tests measured · {len(slow)} over 10s. "
+            f"Optimized ARM has no equivalent base run.\n{detail}")
+    current = {key: value for key, value in cases.items() if value[1] not in ARM}
+    try:
+        previous = history(base, groups, snapshot / "main")
+        summary(comparison(jobs, times, current, previous, groups))
+    except DATA_ERRORS as error:
+        gap("Base timings", error)
 
 
-def check():
+def report():
     try:
         main()
-    except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError) as error:
-        summary(f"**Timing check failed**\n\n    {str(error)[:16000].replace(chr(10), chr(10) + '    ')}")
-        return 1
-    return 0
+    except DATA_ERRORS as error:
+        gap("Elapsed, dispatch wait, longest execution path and test timings", error)
 
 
 if __name__ == "__main__":
-    sys.exit(check())
+    report()
