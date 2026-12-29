@@ -13,10 +13,7 @@ use super::{
 
 #[test]
 fn a_bash_call_runs_its_command_and_names_the_arguments_it_ignored_on_the_span() {
-    use dekopon_test_support::CaptureLayer;
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    let capture = CaptureLayer::workspace();
+    let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
     let model = ScriptedModel::new([
         tool_call(
             "call-1",
@@ -27,39 +24,38 @@ fn a_bash_call_runs_its_command_and_names_the_arguments_it_ignored_on_the_span()
         answer("done"),
     ]);
     let runtime = RecordingRuntime::new(0);
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(capture.clone()), || {
-        run_prompt_session(
-            &model,
-            &runtime,
-            SessionInputs::new("go", limits(3, 4)),
-            &[],
-        )
-        .0
-    })
+    run_prompt_session(
+        &model,
+        &runtime,
+        SessionInputs::new("go", limits(3, 4)),
+        &[],
+    )
+    .0
     .expect("extra arguments do not end the session");
 
     assert_eq!(*runtime.scripts.lock(), ["echo hi", "echo again"]);
-    let scripts = capture
-        .spans()
-        .into_iter()
-        .filter(|(name, _)| *name == "prompt.script")
-        .map(|(_, fields)| fields)
-        .collect::<Vec<_>>();
-    assert_eq!(scripts.len(), 2, "{}", capture.spans_text());
-    assert!(
-        scripts[0].contains(r#"tool_call.ignored_arguments="cwd,timeout""#),
-        "{}",
-        scripts[0]
-    );
-    assert!(!scripts[1].contains("ignored_arguments"), "{}", scripts[1]);
-    let records = capture.records();
-    let script_records = records.iter().filter(|record| match record {
-        dekopon_test_support::Record::Span { name, .. } => *name == "prompt.script",
-        dekopon_test_support::Record::Event { .. } => false,
-    });
-    for (record, id) in script_records.zip(["call-1", "call-2"]) {
-        assert_eq!(record.field("gen_ai.tool.call.id"), Some(id));
-        assert_eq!(record.field(concat!("tool_call", ".index")), None);
+    assert_eq!(spans.statuses("tool.call").len(), 2);
+    for (id, bytes, ignored) in [("call-1", "7", Some("cwd,timeout")), ("call-2", "10", None)] {
+        let span = spans
+            .find(
+                "tool.call",
+                &[
+                    ("gen_ai.tool.name", "bash"),
+                    ("gen_ai.tool.call.id", id),
+                    ("script.bytes", bytes),
+                    ("script.max_capability_calls", "4"),
+                    ("tool_call.exit_code", "0"),
+                ],
+            )
+            .unwrap();
+        let field = |key: &str| {
+            span.attributes
+                .iter()
+                .find(|item| item.key.as_str() == key)
+                .map(|item| item.value.as_str())
+        };
+        assert_eq!(field("tool_call.ignored_arguments").as_deref(), ignored);
+        assert_eq!(field(concat!("tool_call", ".index")), None);
     }
 }
 

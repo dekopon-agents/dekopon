@@ -925,6 +925,8 @@ async fn run_child(
 ) -> Result<String, (StatusCode, String)> {
     let span = tracing::info_span!(
         "gateway.subagent",
+        prompt.max_steps = tracing::field::Empty,
+        prompt.max_capability_calls = tracing::field::Empty,
         subagent.model = %model,
         subagent.parent_invocation = %scope.invocation,
         subagent.outcome = tracing::field::Empty,

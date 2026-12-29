@@ -2325,14 +2325,20 @@ pub(crate) mod tests {
 
         assert!(answer.is_ok());
         let spans = exported.0.lock();
-        let trace = |name: &str| {
-            spans
-                .iter()
-                .find(|span| span.name == name)
-                .map(|span| span.span_context.trace_id())
-                .unwrap()
-        };
-        assert_eq!(trace("prompt.session"), trace("gateway.subagent"));
+        let handler = spans
+            .iter()
+            .find(|span| span.name == "gateway.subagent")
+            .unwrap();
+        let turn = spans
+            .iter()
+            .find(|span| span.name == "prompt.model_turn")
+            .unwrap();
+        assert_eq!(
+            turn.span_context.trace_id(),
+            handler.span_context.trace_id()
+        );
+        assert_eq!(turn.parent_span_id, handler.span_context.span_id());
+        assert!(spans.iter().all(|span| span.name != "prompt.session"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

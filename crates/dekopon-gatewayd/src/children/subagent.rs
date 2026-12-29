@@ -774,12 +774,12 @@ mod tests {
             (
                 Comes::InterruptingAReply,
                 8,
-                ("read".to_owned(), Some("prompt.session")),
+                ("read".to_owned(), Some("gateway.subagent")),
             ),
             (
                 Comes::BeforeTheStepLimit,
                 1,
-                ("read".to_owned(), Some("prompt.session")),
+                ("read".to_owned(), Some("gateway.subagent")),
             ),
             (
                 Comes::DuringTheLastReply,
@@ -793,15 +793,15 @@ mod tests {
                 .set_default();
             let sent = sent("job 1");
             let start = || {
-                tracing::info_span!("gateway.subagent").in_scope(|| {
-                    Subagent::start(
-                        "reviewer",
-                        Instant::now() + Duration::from_secs(265),
-                        Duration::from_secs(265),
-                    )
-                })
+                Subagent::start(
+                    "reviewer",
+                    Instant::now() + Duration::from_secs(265),
+                    Duration::from_secs(265),
+                )
             };
-            let (running, stopped) = (start(), start());
+            let handler = tracing::info_span!("gateway.subagent");
+            let running = handler.in_scope(start);
+            let stopped = tracing::info_span!("gateway.subagent").in_scope(start);
             let scene = Noted {
                 child: Arc::clone(&running.child),
                 sent: sent.clone(),
@@ -822,7 +822,11 @@ mod tests {
             let inputs = SessionInputs::new("review", limits)
                 .with_steering(scene.child.as_ref())
                 .with_cancellation(scene.child.as_ref());
-            let outcome = run_prompt_session(&scene, &scene, inputs, &[]).0.unwrap();
+            let outcome = handler
+                .in_scope(|| run_prompt_session(&scene, &scene, inputs, &[]))
+                .0
+                .unwrap();
+            drop(handler);
             assert_eq!(outcome.answer, "done");
             let pending = running.child.unread();
             drop((scene, running));
@@ -838,6 +842,19 @@ mod tests {
             provider.force_flush().unwrap();
 
             let messages = Messages::of(std::mem::take(&mut *exported.0.lock()));
+            let turns = messages.named("prompt.model_turn");
+            let expected = match comes {
+                Comes::InterruptingAReply | Comes::BeforeTheStepLimit => 2,
+                Comes::DuringTheLastReply => 1,
+            };
+            assert_eq!(turns.len(), expected, "{comes:?}");
+            for turn in &turns {
+                assert_eq!(messages.parent(turn), Some("gateway.subagent"));
+                assert_eq!(turn.parent_span_id, turns[0].parent_span_id);
+            }
+            if let [first, next] = turns.as_slice() {
+                assert!(first.end_time <= next.start_time);
+            }
             let sends = messages.sends();
             assert_eq!(attribute(sends[0], "agent.message.to").unwrap(), "job 1");
             assert_eq!(
