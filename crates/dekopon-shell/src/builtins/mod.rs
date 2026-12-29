@@ -256,6 +256,7 @@ builtins! {
     TestBracket => "[", misc::TEST_HELP;
     True => "true", "";
     False => "false", "";
+    Record => "record", "conversation history. In a journaled chat, run record --help for available actions.";
     Ask => "ask", crate::question::HELP;
     Wake => "wake", crate::wake::HELP;
     Progress => "progress", "--eta";
@@ -369,6 +370,7 @@ impl Builtin {
             | Self::TestBracket
             | Self::True
             | Self::False
+            | Self::Record
             | Self::Ask
             | Self::Wake
             | Self::Progress
@@ -385,6 +387,7 @@ impl Builtin {
         match self {
             Self::Ask => &[crate::question::CAPABILITY],
             Self::Wake => crate::wake::CAPABILITIES,
+            Self::Record => &[],
             Self::Awk
             | Self::Echo
             | Self::Printf
@@ -448,6 +451,39 @@ pub(crate) fn names() -> Vec<&'static str> {
     let mut names: Vec<_> = BUILTINS.iter().map(|(_, name, _)| *name).collect();
     names.sort_unstable();
     names
+}
+
+pub(crate) fn record(
+    context: &mut BuiltinContext<'_>,
+    arguments: &[String],
+    _: Option<Value>,
+) -> Result<CommandResult, CommandFailure> {
+    use dekopon_process::RecordFailure;
+    if let Some(gateway) = context.budget.gateway() {
+        return gateway.act(
+            crate::script_process::HostWord::Record,
+            arguments,
+            context.budget.tree(),
+        );
+    }
+    let Some(run) = &context.budget.tree().records else {
+        if arguments == ["--help"] {
+            return Ok(help_result(
+                Builtin::Record.name(),
+                Builtin::Record.help(),
+                None,
+            ));
+        }
+        return Err(CommandFailure::usage(
+            "record: no journal in this turn. Use the visible conversation.",
+        ));
+    };
+    (run.0)(arguments)
+        .map(|text| CommandResult::value(text.into()))
+        .map_err(|error| match error {
+            RecordFailure::Usage(message) => CommandFailure::usage(message),
+            RecordFailure::Failed(message) => CommandFailure::failed(message),
+        })
 }
 
 pub(crate) type Run =
@@ -703,6 +739,7 @@ mod tests {
             "nl",
             "printf",
             "progress",
+            "record",
             "sed",
             "sh",
             "sleep",
@@ -1026,6 +1063,7 @@ impl Builtin {
             | Self::TestBracket
             | Self::True
             | Self::False
+            | Self::Record
             | Self::Ask
             | Self::Wake
             | Self::Progress
@@ -1093,6 +1131,7 @@ impl Builtin {
             | Self::TestBracket
             | Self::True
             | Self::False
+            | Self::Record
             | Self::Ask
             | Self::Wake
             | Self::Progress

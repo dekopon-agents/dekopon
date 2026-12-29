@@ -94,17 +94,10 @@ pub(crate) fn journal_records(path: &Path) -> Vec<(Value, Value)> {
 }
 
 pub(crate) fn read_record(id: &str, record: u64) -> AssistantTurn {
-    AssistantTurn::new(
-        None,
-        vec![ModelToolCall {
-            id: id.into(),
-            kind: "function".to_owned(),
-            function: ModelFunctionCall {
-                name: "read_memory_record".to_owned(),
-                arguments: json!({"recordId": record, "representationId": "native"}).to_string(),
-            },
-        }],
-        None,
+    tool_call(
+        id,
+        "bash",
+        json!({"command":format!("record read {record} native")}),
     )
 }
 

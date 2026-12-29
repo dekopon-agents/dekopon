@@ -5,7 +5,7 @@ use tools::ForgetGrant;
 
 const OTHER: &str = "reviewer/fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
-fn forgetful<'a>(journal: &'a Journal, stem: &str) -> JournalMemoryTools<'a> {
+fn forgetful(journal: &Arc<Journal>, stem: &str) -> JournalMemoryTools {
     JournalMemoryTools::new(
         journal,
         stem.to_owned(),
@@ -80,7 +80,7 @@ fn recalled_users(journal: &Journal, stem: &str) -> Vec<String> {
 #[test]
 fn a_search_lists_exactly_the_records_that_mention_a_term_in_text_or_summary() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     ten_records(&journal, STEM);
     let tools = forgetful(&journal, STEM);
     let result = tools.find(&["deploy".to_owned()]).unwrap();
@@ -97,7 +97,7 @@ fn a_search_lists_exactly_the_records_that_mention_a_term_in_text_or_summary() {
 #[test]
 fn forgotten_records_leave_with_their_summaries_and_pins_and_stay_gone_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     ten_records(&journal, STEM);
     journal
         .write_pin(
@@ -148,7 +148,7 @@ fn forgotten_records_leave_with_their_summaries_and_pins_and_stay_gone_after_a_r
 #[test]
 fn an_id_this_turn_did_not_list_is_refused_and_another_pool_is_untouched() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     let now = SystemTime::now();
     for user in ["deploy one", "unrelated", "deploy three"] {
         append_user(&journal, STEM, now, user);
@@ -181,7 +181,7 @@ fn an_id_this_turn_did_not_list_is_refused_and_another_pool_is_untouched() {
 #[test]
 fn a_pin_set_earlier_in_the_turn_follows_its_record_across_the_renumbering() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     let now = SystemTime::now();
     for user in ["keep me", "deploy", "newest"] {
         append_user(&journal, STEM, now, user);
@@ -192,7 +192,7 @@ fn a_pin_set_earlier_in_the_turn_follows_its_record_across_the_renumbering() {
     tools.find(&["deploy".to_owned()]).unwrap();
     tools.forget("deploy", &[2]).unwrap();
     let written: Vec<bool> = tools
-        .into_pins()
+        .take_pins()
         .into_iter()
         .map(|(turn, line)| journal.write_pin_for(STEM, line, turn).unwrap())
         .collect();
@@ -203,7 +203,7 @@ fn a_pin_set_earlier_in_the_turn_follows_its_record_across_the_renumbering() {
 #[test]
 fn a_choice_made_before_a_forget_lands_on_the_record_it_was_made_for() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     let now = SystemTime::now();
     for user in ["keep me", "deploy", "newest"] {
         append_user(&journal, STEM, now, user);
@@ -245,7 +245,7 @@ fn a_choice_made_before_a_forget_lands_on_the_record_it_was_made_for() {
 #[test]
 fn a_warm_conversation_still_replays_the_record_that_takes_a_forgotten_ones_number() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     let now = SystemTime::now();
     append_user(&journal, STEM, now, "the deploy freeze starts Monday");
     let summarized = append_turn(
@@ -307,7 +307,7 @@ fn a_warm_conversation_still_replays_the_record_that_takes_a_forgotten_ones_numb
 #[test]
 fn a_search_matches_a_term_split_across_reads_and_folds_case() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     let now = SystemTime::now();
     let filler = "é".repeat(64 * 1024);
     for lead in 0..8 {
@@ -363,7 +363,7 @@ fn a_forget_traces_its_count_and_ids_but_no_text() {
         .with(ids.clone())
         .set_default();
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     ten_records(&journal, STEM);
     let tools = forgetful(&journal, STEM);
     tools.find(&["deploy".to_owned()]).unwrap();

@@ -7,7 +7,8 @@ use std::{
 };
 
 use dekopon_agent::memory_tools::{
-    AttachmentTargets, Forgetting, Forgotten, MemoryRead, MemoryRefusal, MemoryTools, Rung, Target,
+    AttachmentTargets, Forgetting, Forgotten, MAX_READ_BYTES, MemoryRead, MemoryRefusal,
+    MemoryTools, Rung, Target,
 };
 use dekopon_concurrency::Mutex;
 
@@ -20,16 +21,14 @@ use crate::memory::engine::Sender;
 use crate::memory::record::{PinLine, RecordId, Slot, Subject, TurnId};
 use crate::session::quotes::{REMINDER, Reminder};
 
-const MAX_READ_BYTES: u64 = 16 * 1024;
-
 #[derive(Clone, Debug)]
 pub(crate) struct Admission {
     pub audience: Audience,
     pub horizon_ms: u64,
 }
 
-pub(crate) struct ForgetGrant<'a> {
-    pub summaries: Option<&'a Sender>,
+pub(crate) struct ForgetGrant {
+    pub summaries: Option<Sender>,
 }
 
 #[derive(Clone, Copy)]
@@ -38,22 +37,22 @@ struct Found {
     at_ms: u64,
 }
 
-pub(crate) struct JournalMemoryTools<'a> {
-    journal: &'a Journal,
+pub(crate) struct JournalMemoryTools {
+    journal: Arc<Journal>,
     stem: String,
     admission: Admission,
     queued: Mutex<Vec<(TurnId, PinLine)>>,
-    turn: Option<&'a crate::session::TurnFile>,
-    assets: Option<MemoryAssets<'a>>,
-    forget: Option<ForgetGrant<'a>>,
+    turn: Option<Arc<crate::session::TurnFile>>,
+    assets: Option<MemoryAssets>,
+    forget: Option<ForgetGrant>,
     found: Mutex<BTreeMap<RecordId, Found>>,
     reminder: Arc<OnceLock<Reminder>>,
 }
 
-impl<'a> JournalMemoryTools<'a> {
-    pub(crate) fn new(journal: &'a Journal, stem: String, admission: Admission) -> Self {
+impl JournalMemoryTools {
+    pub(crate) fn new(journal: &Arc<Journal>, stem: String, admission: Admission) -> Self {
         Self {
-            journal,
+            journal: Arc::clone(journal),
             stem,
             admission,
             queued: Mutex::new("tools.queued", Vec::new()),
@@ -80,6 +79,7 @@ impl<'a> JournalMemoryTools<'a> {
 
     fn quoted_summary(
         &self,
+        target: Target,
         head: &Head,
         rung: Rung,
         text: &str,
@@ -100,7 +100,7 @@ impl<'a> JournalMemoryTools<'a> {
         } else {
             let continuation = |next| {
                 format!(
-                    "[gateway: To continue, call read_memory_record with the same target and representationId and range [{next},{end}].]\n"
+                    "[gateway: To continue, run record read {target} {rung} --range {next} {end}.]\n"
                 )
             };
             let mut cut = text.floor_char_boundary(room.saturating_sub(continuation(start).len()));
@@ -120,30 +120,30 @@ impl<'a> JournalMemoryTools<'a> {
         Ok(MemoryRead::Quoted(self.marked(head, label)))
     }
 
-    pub(crate) fn with_assets(mut self, assets: MemoryAssets<'a>) -> Self {
+    pub(crate) fn with_assets(mut self, assets: MemoryAssets) -> Self {
         self.assets = Some(assets);
         self
     }
 
-    pub(crate) fn kept_in(mut self, turn: &'a crate::session::TurnFile) -> Self {
-        self.turn = Some(turn);
+    pub(crate) fn kept_in(mut self, turn: &Arc<crate::session::TurnFile>) -> Self {
+        self.turn = Some(Arc::clone(turn));
         self
     }
 
     fn queue(&self, pins: Vec<(TurnId, PinLine)>) {
-        if let Some(turn) = self.turn {
+        if let Some(turn) = &self.turn {
             turn.pins(&pins);
         }
         self.queued.lock().extend(pins);
     }
 
-    pub(crate) fn with_forgetting(mut self, grant: ForgetGrant<'a>) -> Self {
+    pub(crate) fn with_forgetting(mut self, grant: ForgetGrant) -> Self {
         self.forget = Some(grant);
         self
     }
 
-    pub(crate) fn into_pins(self) -> Vec<(TurnId, PinLine)> {
-        self.queued.into_inner()
+    pub(crate) fn take_pins(&self) -> Vec<(TurnId, PinLine)> {
+        std::mem::take(&mut *self.queued.lock())
     }
 
     fn lookup(&self, target: Target) -> Result<Located, MemoryRefusal> {
@@ -484,7 +484,7 @@ impl Representation<'_> {
     }
 }
 
-impl JournalMemoryTools<'_> {
+impl JournalMemoryTools {
     fn rung<'a>(
         &self,
         located: &'a Located,
@@ -497,6 +497,7 @@ impl JournalMemoryTools<'_> {
             (Some(_), Purpose::Read) => false,
             (Some(asset), Purpose::Pin) => self
                 .assets
+                .as_ref()
                 .is_some_and(|assets| assets.native_eligible(asset.number, asset.kind)),
         };
         let available = match asset {
@@ -553,7 +554,7 @@ fn asset_metadata(head: &Head, asset: &crate::memory::record::ArrivedAsset) -> S
     )
 }
 
-impl MemoryTools for JournalMemoryTools<'_> {
+impl MemoryTools for JournalMemoryTools {
     fn attachment_targets(&self) -> AttachmentTargets {
         match self.assets {
             Some(_) => AttachmentTargets::On,
@@ -603,7 +604,7 @@ impl MemoryTools for JournalMemoryTools<'_> {
             .ok_or(MemoryRefusal::Range { len: total })?;
         match rung {
             Rung::Summary(_) if mixed(&located.head) => {
-                self.quoted_summary(&located.head, rung, selected, (start, end))
+                self.quoted_summary(target, &located.head, rung, selected, (start, end))
             }
             Rung::Summary(_) | Rung::Metadata | Rung::Native => {
                 Ok(MemoryRead::Replay(selected.to_owned()))
@@ -725,7 +726,7 @@ impl MemoryTools for JournalMemoryTools<'_> {
         }
         self.found.lock().extend(found);
         Ok(format!(
-            "{} records mention a term. Pass forget_memory_records only the recordIds that are about what the person asked to forget.\n{}",
+            "{} records mention a term. Pass record forget --topic TOPIC only the numbers that are about what the person asked to forget.\n{}",
             lines.len(),
             lines.join("\n")
         ))
@@ -753,7 +754,10 @@ impl MemoryTools for JournalMemoryTools<'_> {
             });
         }
         let turns = chosen.values().map(|found| found.turn).collect();
-        let summaries = self.forget.as_ref().and_then(|grant| grant.summaries);
+        let summaries = self
+            .forget
+            .as_ref()
+            .and_then(|grant| grant.summaries.as_ref());
         let mut overflowed = Vec::new();
         let removed = self
             .journal
@@ -808,7 +812,9 @@ impl MemoryTools for JournalMemoryTools<'_> {
             ));
         }
         text.push_str(" Slack and the trace keep their own copies of these messages.");
-        text.push_str(" Older record numbers have shifted; call find_memory_records again before another removal.");
+        text.push_str(
+            " Older record numbers have shifted; run record find again before another removal.",
+        );
         Ok(Forgotten {
             text,
             removed: gone.len(),

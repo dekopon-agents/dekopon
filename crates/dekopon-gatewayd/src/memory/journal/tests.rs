@@ -114,7 +114,7 @@ fn pin(record: RecordId, rung: Option<Rung>) -> PinLine {
     }
 }
 
-fn tools_for<'a>(journal: &'a Journal, grant: GrantDigest) -> JournalMemoryTools<'a> {
+fn tools_for(journal: &Arc<Journal>, grant: GrantDigest) -> JournalMemoryTools {
     JournalMemoryTools::new(
         journal,
         STEM.to_owned(),
@@ -125,8 +125,8 @@ fn tools_for<'a>(journal: &'a Journal, grant: GrantDigest) -> JournalMemoryTools
     )
 }
 
-fn persist_pins(journal: &Journal, tools: JournalMemoryTools<'_>) {
-    for (turn, line) in tools.into_pins() {
+fn persist_pins(journal: &Journal, tools: JournalMemoryTools) {
+    for (turn, line) in tools.take_pins() {
         assert!(journal.write_pin_for(STEM, line, turn).unwrap());
     }
 }
@@ -706,7 +706,7 @@ fn an_unlocked_reader_never_resets_a_journal() {
 #[test]
 fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
     let dir = tempfile::tempdir().unwrap();
-    let mut journal = open(dir.path());
+    let mut journal = Arc::new(open(dir.path()));
     let now = SystemTime::now();
     append_user(&journal, STEM, now - Duration::from_secs(1), "evicted turn");
     let kept = append_user(&journal, STEM, now, "kept turn");
@@ -757,7 +757,10 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
         assert!(matches!(read.unwrap(), MemoryRead::Replay(text) if text.contains("kept turn")));
     });
     let len = fs::metadata(&path).unwrap().len();
-    journal.agent_bytes.insert("reviewer".to_owned(), len - 1);
+    Arc::get_mut(&mut journal)
+        .unwrap()
+        .agent_bytes
+        .insert("reviewer".to_owned(), len - 1);
     journal.maintain(STEM, now, 1, &mut |_| {});
     assert_ne!(fs::metadata(&path).unwrap().ino(), inode);
     let after: Vec<_> = projected.messages.iter().map(message_text).collect();
@@ -916,7 +919,7 @@ fn no_reader_decodes_a_body() {
     let capped = bodies(&journal);
     assert_eq!(capped.as_slice(), &swept[1..]);
     drop(journal);
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     let recalled = journal
         .recall(STEM, &Audience::Grant(grant()), window(), now)
         .unwrap()
@@ -963,7 +966,7 @@ fn no_reader_decodes_a_body() {
 #[test]
 fn pin_ids_map_to_rungs() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     let now = SystemTime::now();
     let other = append_user(&journal, STEM, now - Duration::from_secs(1), "other");
     let record = append_turn(
@@ -1078,8 +1081,8 @@ fn a_full_summary_read_reserves_room_for_attribution_and_guidance() {
         (Target::Asset(number), &caption, None),
     ] {
         let tools = tools_for(&world.journal, record.grant.clone()).with_assets(MemoryAssets {
-            store: &world.store,
-            access: &world.access,
+            store: Arc::clone(&world.store),
+            access: world.access.clone(),
             native_inputs: NativeInputs::ALL,
         });
         let read = |range| {
@@ -1094,17 +1097,23 @@ fn a_full_summary_read_reserves_room_for_attribution_and_guidance() {
         let first = read(range);
         assert!(first.starts_with(REMINDER));
         let (header, prefix) = first.split_once(&format!("{}\n", by.header())).unwrap();
-        let next = header.lines().find_map(|line| {
-            line.strip_prefix("[gateway: To continue, call read_memory_record with the same target and representationId and range ")
+        let next = header
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(&format!(
+                    "[gateway: To continue, run record read {target} summary-1 --range "
+                ))
                 .and_then(|range| range.strip_suffix(".]"))
-        }).expect("missing continuation");
-        let (from, to): (u64, u64) = serde_json::from_str(next).unwrap();
+            })
+            .expect("missing continuation");
+        let (from, to) = next.split_once(' ').unwrap();
+        let (from, to) = (from.parse::<u64>().unwrap(), to.parse::<u64>().unwrap());
         let (start, end) = range.unwrap_or((0, part.len() as u64));
         assert_eq!((from, to), (start + prefix.len() as u64, end));
         assert!(prefix.ends_with('🛳'));
         let last = read(Some((from, to)));
         assert!(!last.contains(REMINDER));
-        assert!(!last.contains("read_memory_record"));
+        assert!(!last.contains("record read"));
         let (_, suffix) = last.split_once(&format!("{}\n", by.header())).unwrap();
         assert_eq!(
             format!("{prefix}{suffix}"),
@@ -1116,10 +1125,10 @@ fn a_full_summary_read_reserves_room_for_attribution_and_guidance() {
 #[test]
 fn a_summary_read_refuses_to_drop_attribution_when_no_character_fits() {
     use dekopon_agent::memory::{Quote, Unregistered};
-    use dekopon_agent::memory_tools::{Dispatched, Target, dispatch};
+    use dekopon_agent::memory_tools::Target;
 
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     let tools = tools_for(&journal, grant());
     let add = |speaker: String| {
         let mut turn = captured("question", None);
@@ -1147,24 +1156,14 @@ fn a_summary_read_refuses_to_drop_attribution_when_no_character_fits() {
     };
     assert!(page.starts_with(crate::session::quotes::REMINDER));
     assert!(page.ends_with("\n🛳"));
-    assert!(!page.contains("read_memory_record"));
+    assert!(!page.contains("record read"));
 
     let exact = 16384 - page.len() + "Nemi".len();
     for width in [exact + 1, 16384] {
-        let call = crate::tests::tool_call(
-            "read",
-            "read_memory_record",
-            json!({"recordId": add("x".repeat(width)), "representationId": "summary-1"}),
-        );
-        let mut messages = Vec::new();
         assert!(matches!(
-            dispatch(&mut messages, &tools, &call.tool_calls[0]),
-            Ok(Dispatched::Refused)
+            tools.read(Target::Record(add("x".repeat(width))), "summary-1", None),
+            Err(dekopon_agent::memory_tools::MemoryRefusal::SummaryAttributionTooLarge)
         ));
-        assert_eq!(
-            message_text(&messages[0]).1,
-            "No summary character fits with attribution. Try another representation."
-        );
     }
     assert_eq!(
         tools.read(short, "summary-1", None).unwrap(),
@@ -1175,7 +1174,7 @@ fn a_summary_read_refuses_to_drop_attribution_when_no_character_fits() {
 #[test]
 fn a_summary_that_is_not_generated_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     let now = SystemTime::now();
     let record = append_turn(
         &journal,
@@ -1216,7 +1215,7 @@ fn a_summary_that_is_not_generated_is_refused() {
             ));
         }
     }
-    assert!(tools.into_pins().is_empty());
+    assert!(tools.take_pins().is_empty());
     let tools = tools_for(&journal, grant());
     assert!(matches!(
         tools.read(
@@ -1264,7 +1263,7 @@ fn a_summary_that_is_not_generated_is_refused() {
 #[test]
 fn reading_metadata_returns_the_envelope() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     let record = append_user(&journal, STEM, SystemTime::now(), "user canary");
     let (header, _) = journal_records(&journal.path(STEM)).remove(0);
     let at = UNIX_EPOCH + Duration::from_millis(header["atMs"].as_u64().unwrap());
@@ -2231,4 +2230,72 @@ fn historical_wake_exchanges_still_replay_after_reopening_the_journal() {
         ModelMessage::Journal {message: ReplayMessage::Assistant {calls, ..}}
         if calls.iter().any(|call| call.name == "wake")
     )));
+}
+
+#[test]
+fn historical_memory_exchanges_and_pins_survive_reopening_the_journal() {
+    use dekopon_agent::memory::Tool;
+    use dekopon_model::replay::ReplayMessage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let calls = [
+        (
+            Tool::ReadMemoryRecord,
+            "read_memory_record",
+            json!({"recordId":1,"representationId":"native"}),
+        ),
+        (
+            Tool::SetMemoryPin,
+            "set_memory_pin",
+            json!({"recordId":1,"representationId":"native"}),
+        ),
+        (
+            Tool::ClearMemoryPin,
+            "clear_memory_pin",
+            json!({"recordId":2}),
+        ),
+        (
+            Tool::FindMemoryRecords,
+            "find_memory_records",
+            json!({"terms":["invoice"]}),
+        ),
+        (
+            Tool::ForgetMemoryRecords,
+            "forget_memory_records",
+            json!({"topic":"invoice","recordIds":[2]}),
+        ),
+    ];
+    let root = append_user(&journal, STEM, SystemTime::now(), "keep this");
+    for (tool, name, args) in &calls {
+        let mut turn = spool_turn("example");
+        let Item::Exchange(exchange) = &mut turn.original[1] else {
+            panic!("missing tool exchange");
+        };
+        exchange.call.tool = tool.clone();
+        exchange.call.id = (*name).into();
+        exchange.call.arguments = Kept::new(&args.to_string(), 256);
+        exchange.result.receipt = None;
+        exchange.result.text = Kept::new("done", 64);
+        append_turn(&journal, STEM, SystemTime::now(), &turn, None);
+    }
+    assert!(
+        journal
+            .write_pin(STEM, pin(root, Some(Rung::Native)))
+            .unwrap()
+    );
+    drop(journal);
+
+    let reopened = open(dir.path());
+    let messages = project_native(&reopened);
+    for (_, name, _) in calls {
+        assert!(
+            messages.iter().any(|message| matches!(message,
+                ModelMessage::Journal {message: ReplayMessage::Assistant {calls, ..}}
+                if calls.iter().any(|call| call.name == name)
+            )),
+            "{name}"
+        );
+    }
+    assert_eq!(recalled_pins(&reopened)[0], Some(Rung::Native));
 }

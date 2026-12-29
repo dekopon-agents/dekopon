@@ -293,6 +293,7 @@ pub(super) enum Line {
     Turn(Box<Opening>),
     Model(ModelKey),
     Item(Item),
+    RecordRead(Item),
     Instruction(Option<Kept>),
     Script(Call),
     Helper(crate::children::HelperId),
@@ -331,6 +332,7 @@ impl Line {
             | Self::Told(_)
             | Self::Saved => false,
             Self::Model(_)
+            | Self::RecordRead(_)
             | Self::Item(_)
             | Self::Instruction(_)
             | Self::Script(_)
@@ -807,6 +809,7 @@ impl TurnFile {
     pub(super) fn observe(&self, line: TurnLine<'_>, inventory: &[asset::AssetRef]) {
         let line = match line {
             TurnLine::Began { model, opening } => return self.begin(model, opening, inventory),
+            TurnLine::RecordRead(item) => Line::RecordRead(item.clone()),
             TurnLine::Item { item, .. } => Line::Item(item.clone()),
             TurnLine::Instruction(text) => Line::Instruction(text.cloned()),
             TurnLine::Script(call) => Line::Script(call.clone()),

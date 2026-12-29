@@ -59,14 +59,14 @@ It offers no isolation. Everyone in a Slack room thread shares it.
 
 ## Reading back and pinning
 
-The model can read any rung of a retained record and pin the rung a record or attachment replays
-at. A pin survives restarts but forces nothing: a repack can still step a pinned record down. Reads
-enforce expiry and the same [audience](#who-the-history-replays-to) as replay.
+`record` reads retained history and pins how records and attachments replay. Pins survive restarts.
+A repack can still step a pinned record down. Reads enforce expiry and the same
+[audience](#who-the-history-replays-to) as replay.
 
-`forgetting: on` in a route's `memory` block lets the model remove records it judges about a topic,
-with summaries and pins, for every thread sharing the journal. Records withhold search results, and
-reads from a turn that forgets. Slack, the trace and replies quoting a record keep
-copies. Anyone the route answers, or injected text, can trigger it.
+Forgetting removes whole records, summaries and pins for every thread sharing the journal.
+History withholds the entire output of scripts that search or read quoted posts, and of scripts
+that read records in a turn that forgets. Slack, traces and replies quoting a record keep copies.
+Where forgetting is enabled, anyone the route answers or injected text can prompt the model to forget.
 
 ## The decider
 

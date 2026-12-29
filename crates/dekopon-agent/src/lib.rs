@@ -85,16 +85,27 @@ impl<I: CapabilityInvoker> ShellRuntime<I> {
         script: &str,
         strategy: Arc<dekopon_core::tool_output::Strategy>,
     ) -> ScriptOutcome {
-        self.execute(script, Some(strategy))
+        self.execute(script, Some(strategy), None)
+    }
+
+    pub fn run_for_model_with_records(
+        &self,
+        script: &str,
+        strategy: Arc<dekopon_core::tool_output::Strategy>,
+        records: Option<dekopon_process::RecordCommand>,
+    ) -> ScriptOutcome {
+        self.execute(script, Some(strategy), records)
     }
 
     fn execute(
         &self,
         script: &str,
         strategy: Option<Arc<dekopon_core::tool_output::Strategy>>,
+        records: Option<dekopon_process::RecordCommand>,
     ) -> ScriptOutcome {
         let mut tree = TreeContext::new(self.limits, self.calls.clone(), self.threads.clone())
             .with_cancel(self.invoker.cancel_signals());
+        tree.records = records;
         self.invoker.script_started(&mut tree);
         let mut shell = Interpreter::new(self.limits, self.threads.clone());
         if let Some(strategy) = strategy {
@@ -135,6 +146,15 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
     }
 
     fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome {
+        self.run_script_with_records(script, participant, None)
+    }
+
+    fn run_script_with_records(
+        &self,
+        script: &str,
+        participant: Option<&str>,
+        records: Option<dekopon_process::RecordCommand>,
+    ) -> ScriptOutcome {
         if participant.is_some() {
             tracing::info!(
                 tool_call.ignored_arguments = "as",
@@ -142,7 +162,7 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
                 "Ignoring participant selection on an unmapped route"
             );
         }
-        self.execute(script, None)
+        self.execute(script, None, records)
     }
 
     fn capability_calls_used(&self) -> u32 {

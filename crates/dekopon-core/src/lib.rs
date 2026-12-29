@@ -125,9 +125,9 @@ pub const RESERVED_COMMAND_WORDS: &[&str] = &[
     ".", ":", "[", "[[", "]]", "ask", "awk", "base64", "bash", "bg", "break", "cap", "case", "cat",
     "command", "continue", "cut", "declare", "do", "done", "echo", "elif", "else", "esac", "eval",
     "exec", "exit", "export", "false", "fg", "fi", "for", "function", "grep", "head", "if", "in",
-    "jobs", "jq", "kill", "local", "nl", "printf", "progress", "read", "return", "sed", "select",
-    "set", "sh", "shift", "sleep", "sort", "source", "tail", "test", "then", "tr", "trap", "true",
-    "type", "uniq", "unset", "until", "wait", "wake", "wc", "while", "xargs",
+    "jobs", "jq", "kill", "local", "nl", "printf", "progress", "read", "record", "return", "sed",
+    "select", "set", "sh", "shift", "sleep", "sort", "source", "tail", "test", "then", "tr",
+    "trap", "true", "type", "uniq", "unset", "until", "wait", "wake", "wc", "while", "xargs",
 ];
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]

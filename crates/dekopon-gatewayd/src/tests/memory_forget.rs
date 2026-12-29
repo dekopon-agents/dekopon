@@ -1,5 +1,5 @@
 use super::*;
-use dekopon_agent::memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME, Forgetting};
+use dekopon_agent::memory_tools::Forgetting;
 
 const DECISION: &str = "the Friday deploy is approved";
 const KEPT: &str = "the deploy freeze starts Monday";
@@ -13,15 +13,18 @@ fn forgetting_route(forgetting: Forgetting) -> crate::routes::BoundRoute {
 }
 
 fn find(terms: &[&str]) -> AssistantTurn {
-    tool_call("find", FIND_TOOL_NAME, json!({ "terms": terms }))
+    script_call(&format!("record find '{}'", terms.join("' '")))
 }
 
 fn forget(records: &[u64]) -> AssistantTurn {
-    tool_call(
-        "forget",
-        FORGET_TOOL_NAME,
-        json!({"topic": "the Friday deploy decision", "recordIds": records}),
-    )
+    let ids = records
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    script_call(&format!(
+        "record forget --topic 'the Friday deploy decision' {ids}"
+    ))
 }
 
 fn sent(prompt: &[(String, String)]) -> String {
@@ -69,9 +72,18 @@ async fn a_forgotten_record_never_replays_again_even_after_a_restart() {
     }
     let driver = say(&runner, &route, "forget the Friday deploy decision").await;
     assert_eq!(driver.replies(), ["I forgot the Friday deploy decision."]);
-    let tools = model.tool_names(3);
-    assert!(tools.iter().any(|name| name == FIND_TOOL_NAME));
-    assert!(tools.iter().any(|name| name == FORGET_TOOL_NAME));
+    for request in 0..model.requests() {
+        let tools = model.tool_names(request);
+        for old in [
+            "read_memory_record",
+            "set_memory_pin",
+            "clear_memory_pin",
+            "find_memory_records",
+            "forget_memory_records",
+        ] {
+            assert!(!tools.iter().any(|name| name == old));
+        }
+    }
     let found = model.prompt(4);
     let (_, listing) = found.last().unwrap();
     assert!(
@@ -86,10 +98,7 @@ async fn a_forgotten_record_never_replays_again_even_after_a_restart() {
     let next = sent(&model.prompt(6));
     assert!(!next.contains(DECISION), "{next}");
     assert!(next.contains(KEPT), "{next}");
-    assert!(
-        next.contains("find_memory_records results are not kept"),
-        "{next}"
-    );
+    assert!(next.contains("record find results are not kept"), "{next}");
 
     let directory = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
@@ -102,28 +111,49 @@ async fn a_forgotten_record_never_replays_again_even_after_a_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_page_of_a_long_record_replays_when_the_turn_forgets_nothing() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(3, &["cli-probe.upper"])).await;
+    let model = ModelScript::new([
+        answer(&format!(
+            "{}blue door{}",
+            "a".repeat(5000),
+            "b".repeat(5000)
+        )),
+        script_call("record read 1 native --range 16384 20480"),
+        answer("found it"),
+        answer("done"),
+    ]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
+    let route = forgetting_route(Forgetting::On);
+    say(&runner, &route, &"x".repeat(12000)).await;
+    say(&runner, &route, "read the next page").await;
+    say(&runner, &route, "what did you read?").await;
+    let page = model.prompt(2).pop().unwrap().1;
+    assert!(page.contains("blue door"), "{page}");
+    assert_eq!(page.lines().next().unwrap().len(), 4096);
+    assert!(
+        model
+            .prompt(3)
+            .iter()
+            .any(|(role, result)| role == "tool" && result.contains("blue door"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_record_read_before_it_is_forgotten_leaves_no_copy_in_the_forgetting_turn() {
     let directory = temporary();
     let journal = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(4, &["cli-probe.upper"])).await;
-    let read = |id: &str, arguments: Value| {
-        tool_call(id, "read_memory_record", arguments)
-            .tool_calls
-            .remove(0)
-    };
-    let reads = AssistantTurn::new(
-        None,
-        vec![
-            read(
-                "whole",
-                json!({"recordId": 1, "representationId": "native"}),
-            ),
-            read(
-                "range",
-                json!({"recordId": 1, "representationId": "native", "range": [32, 61]}),
-            ),
-        ],
-        None,
+    let mut reads = script_call("record read 1 native | cat");
+    reads.tool_calls.extend(
+        tool_call(
+            "range",
+            "bash",
+            json!({"command":"echo $(record read 1 native --range 32 61)"}),
+        )
+        .tool_calls,
     );
     let model = ModelScript::new([
         answer("noted"),
@@ -202,12 +232,13 @@ async fn a_forgotten_record_stays_gone_after_an_idle_conversation_is_rebuilt() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn without_the_key_neither_tool_is_offered_and_a_direct_call_is_refused() {
+async fn disabling_forgetting_hides_find_and_forget_and_refuses_both() {
     let directory = temporary();
     let journal = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let model = ModelScript::new([
         answer("noted"),
+        script_call("record --help"),
         find(&["deploy"]),
         forget(&[1]),
         answer("done"),
@@ -216,21 +247,80 @@ async fn without_the_key_neither_tool_is_offered_and_a_direct_call_is_refused() 
     let route = forgetting_route(Forgetting::Off);
     say(&runner, &route, DECISION).await;
     say(&runner, &route, "forget the Friday deploy decision").await;
-    let tools = model.tool_names(1);
-    assert!(tools.iter().any(|name| name == "read_memory_record"));
+    let help = model.prompt(2).pop().unwrap().1;
     assert!(
-        !tools
-            .iter()
-            .any(|name| name == FIND_TOOL_NAME || name == FORGET_TOOL_NAME)
+        help.contains("record read")
+            && !help.contains("record find")
+            && !help.contains("record forget"),
+        "{help}"
     );
-    for request in [2, 3] {
+    for request in [3, 4] {
         let prompt = model.prompt(request);
         let (role, result) = prompt.last().unwrap();
         assert_eq!(role, "tool");
-        assert!(result.contains("no tool by that name"), "{result}");
+        assert!(result.contains("forgetting is off"), "{result}");
     }
     let stem =
         private_conversation_key("dev", &message("").conversation.key(), SUBJECT).journal_stem();
     let path = journal.path().join(format!("{stem}.jsonl"));
     assert!(std::fs::read_to_string(path).unwrap().contains(DECISION));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn record_numbers_must_be_found_again_in_each_turn_and_after_a_removal() {
+    let directory = temporary();
+    let journal = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(5, &["cli-probe.upper"])).await;
+    let model = ModelScript::new([
+        answer("noted"),
+        answer("noted"),
+        find(&["FRIDAY deploy", "never present"]),
+        answer("found"),
+        forget(&[1]),
+        script_call(
+            "record find 'Friday deploy' 'deploy freeze'; record read 1 native; record forget --topic Friday 1; record forget --topic Friday 1",
+        ),
+        answer("done"),
+        answer("hello"),
+    ]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
+    let route = forgetting_route(Forgetting::On);
+    for text in [
+        DECISION,
+        KEPT,
+        "look it up",
+        "forget Friday",
+        "what remains?",
+    ] {
+        say(&runner, &route, text).await;
+    }
+    let before = model.prompt(5);
+    assert!(
+        before
+            .last()
+            .unwrap()
+            .1
+            .contains("record find did not list record 1")
+    );
+    let after = model.prompt(6);
+    let result = &after.last().unwrap().1;
+    assert!(
+        result.contains(DECISION)
+            && result.contains("Removed 1 records")
+            && result.contains("record find did not list record 1"),
+        "{result}"
+    );
+    let kept = sent(&model.prompt(7));
+    assert!(kept.contains(KEPT) && !kept.contains(DECISION), "{kept}");
+    let tools = model.tools.lock();
+    let mut guidance = tools.iter().map(|request| {
+        &request
+            .iter()
+            .find(|tool| tool.name == "bash")
+            .unwrap()
+            .description
+    });
+    let first = guidance.next().unwrap();
+    assert!(first.contains("record --help"));
+    assert!(guidance.all(|description| description == first));
 }

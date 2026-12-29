@@ -3070,7 +3070,7 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn forgetting_a_record_drops_pickup_before_the_parent_turn_ends() {
-    use dekopon_agent::memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME, Forgetting};
+    use dekopon_agent::memory_tools::Forgetting;
 
     let directory = temporary();
     let journal = temporary();
@@ -3078,15 +3078,9 @@ async fn forgetting_a_record_drops_pickup_before_the_parent_turn_ends() {
     let writer = Arc::new(Steps::default());
     writer
         .then(|_| answer("Noted."))
-        .then(|_| tool_call("find", FIND_TOOL_NAME, json!({"terms":["draft"]})))
+        .then(|_| script_call("record find draft"))
         .then(|_| script_call("dekopon agent spawn --model local-qwen 'review the draft'"))
-        .then(|_| {
-            tool_call(
-                "forget",
-                FORGET_TOOL_NAME,
-                json!({"topic":"the draft","recordIds":[1]}),
-            )
-        })
+        .then(|_| script_call("record forget --topic 'the draft' 1"))
         .then(|prompt| {
             let id = prompt
                 .iter()
@@ -3972,7 +3966,7 @@ async fn private_room(root: &Path, writer: &Arc<Steps>, reviewer: &Arc<Steps>) -
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forgetting_the_opening_post_in_a_private_room_removes_its_helper_across_restart() {
     use crate::children::{HelperId, Histories};
-    use dekopon_agent::memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME, Forgetting};
+    use dekopon_agent::memory_tools::Forgetting;
     let directory = temporary();
     let root = directory.path();
     let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
@@ -3985,14 +3979,8 @@ async fn forgetting_the_opening_post_in_a_private_room_removes_its_helper_across
         .then(|_| answer("Checked."))
         .then(|_| script_call("dekopon agent list"))
         .then(|_| answer("Listed."))
-        .then(|_| tool_call("find", FIND_TOOL_NAME, json!({"terms":["draft"]})))
-        .then(|_| {
-            tool_call(
-                "forget",
-                FORGET_TOOL_NAME,
-                json!({"topic":"draft","recordIds":[1]}),
-            )
-        })
+        .then(|_| script_call("record find draft"))
+        .then(|_| script_call("record forget --topic 'draft' 1"))
         .then(|_| answer("Removed."));
     reviewer
         .then(|_| answer("Done."))
@@ -4502,7 +4490,7 @@ async fn waiting_in_a_job_passes_the_subagent_summary_to_its_parent_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forgetting_across_pooled_threads_drops_a_thread_owned_subagent() {
-    use dekopon_agent::memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME, Forgetting};
+    use dekopon_agent::memory_tools::Forgetting;
     let directory = temporary();
     let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
     let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
@@ -4540,14 +4528,8 @@ async fn forgetting_across_pooled_threads_drops_a_thread_owned_subagent() {
             let send = send.clone();
             move |_| script_call(&send)
         })
-        .then(|_| tool_call("find", FIND_TOOL_NAME, json!({"terms":["draft"]})))
-        .then(|_| {
-            tool_call(
-                "forget",
-                FORGET_TOOL_NAME,
-                json!({"topic":"draft","recordIds":[1]}),
-            )
-        })
+        .then(|_| script_call("record find draft"))
+        .then(|_| script_call("record forget --topic 'draft' 1"))
         .then(|_| answer("Removed."))
         .then(move |_| script_call(&send))
         .then({

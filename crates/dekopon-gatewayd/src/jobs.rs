@@ -2344,6 +2344,7 @@ impl JobContext {
                 )
                 .with_usage(seed.tree().usage().clone());
                 tree.tool_output = seed.tree().tool_output.clone();
+                tree.records = seed.tree().records.clone();
                 tree
             }
             Origin::Tree(_) => seed.tree().clone(),
