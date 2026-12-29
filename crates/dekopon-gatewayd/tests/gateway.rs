@@ -150,12 +150,8 @@ fn gateway_config_with(
                 "server": "acme",
                 "bot": "udekopon",
                 "indicators": {
-                    "mode": "native",
                     "reaction": {"working": "on", "seen": "on"},
-                    "progress": "message",
-                    "stream": stream,
-                    "cancelButton": progress_detail != "off" || stream,
-                    "keepAlive": {"atSeconds": [15, 45], "everySeconds": 60, "max": 10}
+                    "stream": stream
                 }
             }
         ],
@@ -1138,9 +1134,6 @@ async fn boot_with(
         if timing.fauxlack.is_none() {
             config["sessions"]["wakes"]["minWatchIntervalMs"] = json!(4_000);
         }
-    }
-    if progress_detail == "off" {
-        config["transports"][0]["indicators"]["progress"] = json!("off");
     }
     configure_limits(&mut config["routes"][0], timing);
     write_owner_only(

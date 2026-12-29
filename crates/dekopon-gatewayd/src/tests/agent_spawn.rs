@@ -2360,15 +2360,103 @@ fn costing(mut turn: AssistantTurn, dollars: f64) -> AssistantTurn {
 }
 
 struct Priced {
+    case: &'static str,
     script: &'static str,
     helper: Vec<AssistantTurn>,
     helper_outlives_turn: bool,
     line: &'static str,
 }
 
+#[derive(Debug, PartialEq)]
+enum SpawnFailure {
+    MissingToolResult(&'static str),
+    Tool(&'static str, String),
+    ReviewerRequests {
+        case: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    Job(
+        &'static str,
+        Result<dekopon_shell::JobWait, dekopon_shell::JobRefusal>,
+    ),
+    ReviewerTimedOut(&'static str),
+}
+
+fn check_spawn(
+    case: &'static str,
+    prompt: &[(String, String)],
+    reviewer: &Steps,
+    expected: usize,
+    background: Option<(&crate::jobs::Jobs, &crate::jobs::JobOwner)>,
+) -> Result<(), SpawnFailure> {
+    let (_, tool) = prompt
+        .iter()
+        .rfind(|(role, _)| role == "tool")
+        .ok_or(SpawnFailure::MissingToolResult(case))?;
+    if let Some((jobs, owner)) = background {
+        if tool != "[1]\n[exit code: 0]" {
+            return Err(SpawnFailure::Tool(case, tool.clone()));
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let job = jobs
+            .wait(owner, &[dekopon_process::JobId::new(1)], &|| {
+                reviewer.asked() == 0 && Instant::now() < deadline
+            })
+            .pop()
+            .unwrap();
+        return match job {
+            Ok(dekopon_shell::JobWait::Interrupted) if reviewer.asked() > 0 => Ok(()),
+            Ok(dekopon_shell::JobWait::Interrupted) => Err(SpawnFailure::ReviewerTimedOut(case)),
+            other => Err(SpawnFailure::Job(case, other)),
+        };
+    }
+
+    let prompts = reviewer.prompts.lock();
+    for (_, result) in prompts
+        .iter()
+        .flatten()
+        .chain(prompt)
+        .filter(|(role, _)| role == "tool")
+    {
+        if !result.lines().any(|line| line == "[exit code: 0]") || !result.contains(" completed · ")
+        {
+            return Err(SpawnFailure::Tool(case, result.clone()));
+        }
+    }
+    if prompts.len() != expected {
+        return Err(SpawnFailure::ReviewerRequests {
+            case,
+            expected,
+            actual: prompts.len(),
+        });
+    }
+    Ok(())
+}
+
+struct AfterTool {
+    writer: Arc<Steps>,
+    reviewer: Arc<Steps>,
+}
+
+impl ModelFactory for AfterTool {
+    fn build_bound(
+        &self,
+        model: &Arc<ModelConfig>,
+        runtime: tokio::runtime::Handle,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<SharedModel, SessionError> {
+        wait_for("the writer receives the job id", || {
+            self.writer.asked() >= 2
+        });
+        self.reviewer.build_bound(model, runtime, cancel)
+    }
+}
+
 impl Priced {
-    async fn assert_line_and_silent_next_prompt(self) {
+    async fn assert_line_and_silent_next_prompt(self) -> Result<(), SpawnFailure> {
         let Self {
+            case,
             script,
             helper,
             helper_outlives_turn,
@@ -2377,14 +2465,7 @@ impl Priced {
         let directory = temporary();
         let mounted = Mounted::new(directory.path()).await;
         let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
-        let started = Arc::clone(&reviewer);
-        writer
-            .then(move |_| costing(script_call(script), 0.01))
-            .then(move |_| {
-                wait_for("the helper starts", || started.asked() > 0);
-                costing(answer("Reviewed."), 0.02)
-            })
-            .then(|_| answer("You're welcome."));
+        let requests = helper.len();
         let spawns = 1 + helper
             .iter()
             .filter(|turn| !turn.tool_calls.is_empty())
@@ -2402,7 +2483,14 @@ impl Priced {
             mounted.broker.clone(),
             Arc::new(Models {
                 writer: Arc::new(Arc::clone(&writer)),
-                reviewer: Arc::new(Arc::clone(&reviewer)),
+                reviewer: if helper_outlives_turn {
+                    Arc::new(AfterTool {
+                        writer: Arc::clone(&writer),
+                        reviewer: Arc::clone(&reviewer),
+                    })
+                } else {
+                    Arc::new(Arc::clone(&reviewer))
+                },
             }),
             &directory.path().join("journal"),
         );
@@ -2429,10 +2517,7 @@ impl Priced {
         bound.memory_knobs = journal_route().memory_knobs;
         let http = spawn_http_mock(slack_handler(Vec::new()));
         let driver = slack(&http.base).driver();
-        for (id, text) in [
-            ("1700000000.000001", "Review this."),
-            ("1700000000.000002", "Thanks."),
-        ] {
+        let message = |id: &str, text: &str| {
             let mut inbound = message_from(SUBJECT, text);
             inbound.transport_kind = dekopon_broker_protocol::ChatTransportKind::Slack;
             inbound.message_id = MessageId::Native(id.into());
@@ -2442,6 +2527,9 @@ impl Priced {
                 channel: "d0123abc".into(),
                 thread_ts: None,
             };
+            inbound
+        };
+        let run = |inbound| {
             run_session_serving(
                 Arc::clone(&runner),
                 bound.clone(),
@@ -2450,8 +2538,31 @@ impl Priced {
                 generation.load().serving(Some(&calls)),
                 |_, _| None,
             )
-            .await;
+        };
+        let first = message("1700000000.000001", "Review this.");
+        let owner = crate::jobs::JobOwner::of(&first);
+        let jobs = Arc::clone(&runner.jobs);
+        let started = Arc::clone(&reviewer);
+        let (report, mut checked) = tokio::sync::oneshot::channel();
+        writer
+            .then(move |_| costing(script_call(script), 0.01))
+            .then(move |prompt| {
+                let job = helper_outlives_turn.then_some((jobs.as_ref(), &owner));
+                report
+                    .send(check_spawn(case, prompt, &started, requests, job))
+                    .unwrap();
+                costing(answer("Reviewed."), 0.02)
+            })
+            .then(|_| answer("You're welcome."));
+        run(first).await;
+        if let Err(failure) = checked
+            .try_recv()
+            .unwrap_or_else(|error| panic!("{case}: missing writer response: {error}"))
+        {
+            serving.stop().await;
+            return Err(failure);
         }
+        run(message("1700000000.000002", "Thanks.")).await;
         runner.thread_owner.drain().await;
         let posts = http
             .calls()
@@ -2459,20 +2570,20 @@ impl Priced {
             .filter(|(path, _)| path == "/api/chat.postMessage")
             .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(posts.len(), 2, "{script}");
+        assert_eq!(posts.len(), 2, "{case}");
         assert_eq!(
             posts[0]["blocks"][1]["elements"][0]["text"],
             format!("› 1 step · {line}"),
-            "{script}"
+            "{case}"
         );
-        assert_eq!(posts[1]["blocks"].as_array().unwrap().len(), 1, "{script}");
+        assert_eq!(posts[1]["blocks"].as_array().unwrap().len(), 1, "{case}");
         for asked in [&writer, &reviewer] {
             for prompt in &*asked.prompts.lock() {
                 assert!(
                     prompt
                         .iter()
                         .all(|(_, text)| !text.contains("$0.") && !text.contains("subagents")),
-                    "{prompt:?}"
+                    "{case}: {prompt:?}"
                 );
             }
         }
@@ -2480,30 +2591,58 @@ impl Priced {
             writer
                 .prompt(2)
                 .iter()
-                .any(|(_, text)| text.contains("Reviewed."))
+                .any(|(_, text)| text.contains("Reviewed.")),
+            "{case}"
         );
         serving
             .finish(&vec![("POST", "/v1/subagents/local-qwen"); spawns])
             .await;
+        Ok(())
     }
 }
 
 const SPAWN: &str = "dekopon agent spawn --model local-qwen review";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_denied_helper_reports_the_cost_case_and_tool_failure_even_when_the_script_succeeds() {
+    let failure = Priced {
+        case: "denied background",
+        script: "dekopon agent spawn --model second-model review & wait; true",
+        helper: vec![answer("Fine.")],
+        helper_outlives_turn: false,
+        line: "$0.03+",
+    }
+    .assert_line_and_silent_next_prompt()
+    .await
+    .unwrap_err();
+    assert_eq!(
+        failure,
+        SpawnFailure::Tool(
+            "denied background",
+            format!(
+                "[1]\n{ACTION}: denied: a rule here refuses POST /v1/subagents/second-model\nrun `dekopon agent models` to see what you can use\n[exit code: 0]"
+            )
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_answer_line_adds_every_helpers_cost_and_the_next_request_never_sees_it() {
-    for (script, helper, line) in [
+    for (case, script, helper, line) in [
         (
+            "foreground",
             SPAWN,
             vec![costing(answer("Fine."), 0.09)],
             "$0.12, subagents $0.09",
         ),
         (
+            "background wait",
             "dekopon agent spawn --model local-qwen review & wait",
             vec![costing(answer("Fine."), 0.09)],
             "$0.12, subagents $0.09",
         ),
         (
+            "nested",
             SPAWN,
             vec![
                 costing(script_call(SPAWN), 0.04),
@@ -2512,8 +2651,9 @@ async fn the_answer_line_adds_every_helpers_cost_and_the_next_request_never_sees
             ],
             "$0.12, subagents $0.09",
         ),
-        (SPAWN, vec![answer("Fine.")], "$0.03+"),
+        ("unpriced helper", SPAWN, vec![answer("Fine.")], "$0.03+"),
         (
+            "unpriced nested helper",
             SPAWN,
             vec![
                 costing(script_call(SPAWN), 0.04),
@@ -2524,26 +2664,30 @@ async fn the_answer_line_adds_every_helpers_cost_and_the_next_request_never_sees
         ),
     ] {
         Priced {
+            case,
             script,
             helper,
             helper_outlives_turn: false,
             line,
         }
         .assert_line_and_silent_next_prompt()
-        .await;
+        .await
+        .unwrap();
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_still_working_is_left_out_and_the_line_says_so_far() {
     Priced {
+        case: "still working",
         script: "dekopon agent spawn --model local-qwen review &",
         helper: vec![costing(answer("Fine."), 0.09)],
         helper_outlives_turn: true,
         line: "$0.03, subagents so far $0.00",
     }
     .assert_line_and_silent_next_prompt()
-    .await;
+    .await
+    .unwrap();
 }
 
 pub(super) fn git_file(directory: &Path, path: &str) -> ConfigFile {

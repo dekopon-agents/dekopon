@@ -503,12 +503,9 @@ async fn deliver_with_failed_footer(
         transport: "chat".into(),
         detail: ProgressDetail::Plain,
         settings: LivenessSettings::default(),
-        keep_alive: KeepAlive::default(),
-        liveness: Arc::new(ResolvedLiveness::default()),
         cancellation: crate::session::SessionCancellation::new(),
         max_duration: None,
         visibility: Visibility::Normal,
-        answer: crate::progress::AnswerPlace::Progress,
         sign: None,
     });
     let text = answer.text.clone();

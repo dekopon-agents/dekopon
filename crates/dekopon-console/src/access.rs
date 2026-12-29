@@ -16,7 +16,7 @@ use dekopon_core::{
     AgentId, AttestedSubject, CapabilityId, Namespace, PrincipalKind, SecretDrn, Subject,
     github::GithubEventName,
 };
-use dekopon_gatewayd::{CheckedRoutes, ResolvedRoute, SlackExperience, TransportConfig};
+use dekopon_gatewayd::{CheckedRoutes, ResolvedRoute, TransportConfig};
 use thiserror::Error;
 
 #[derive(Clone, Debug, clap::Args)]
@@ -487,13 +487,6 @@ impl Case {
         let mut conversation = sample_conversation(chat, kind, subject);
         let mut unknown = Vec::new();
         match transport {
-            TransportConfig::SlackSocketMode { experience, .. } => {
-                if kind == ConversationKind::DirectMessage
-                    && *experience == SlackExperience::Classic
-                {
-                    conversation.thread = None;
-                }
-            }
             TransportConfig::Fauxlack { server, .. } => {
                 conversation.container = Some(server.clone())
             }
@@ -518,7 +511,9 @@ impl Case {
                 "check".clone_into(&mut conversation.id);
                 conversation.thread = None;
             }
-            TransportConfig::DiscordGateway { .. } | TransportConfig::TelegramLongPoll { .. } => {}
+            TransportConfig::SlackSocketMode { .. }
+            | TransportConfig::DiscordGateway { .. }
+            | TransportConfig::TelegramLongPoll { .. } => {}
         }
         if conversation.thread.is_some() {
             unknown.push(Unknown::Thread);

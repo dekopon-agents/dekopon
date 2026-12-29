@@ -71,8 +71,8 @@ impl AnthropicClient {
         span.record("model.stream", true);
         span.record("cache.style", "explicitPrefix");
         span.record(
-            "generation.max_output_tokens",
-            DEFAULT_MAX_OUTPUT_TOKENS.get(),
+            "gen_ai.request.max_tokens",
+            i64::from(DEFAULT_MAX_OUTPUT_TOKENS.get()),
         );
         let secrets = DiagnosticSecrets::new(Some(&self.key));
         let chunks = control.run(request::encode(&self.model, request)).await??;
@@ -129,7 +129,7 @@ impl Provider for AnthropicClient {
         self.http
             .generation(
                 (&self.name, &self.model),
-                "anthropic",
+                Backend::Anthropic,
                 "messages",
                 request.options,
                 async {

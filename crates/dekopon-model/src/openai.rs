@@ -247,7 +247,7 @@ impl Provider for OpenAiClient {
         self.http
             .generation(
                 (&self.name, &self.model),
-                "openai-compatible",
+                crate::model::Backend::OpenAiCompatible,
                 "chat-completions",
                 request.options,
                 async {
@@ -327,7 +327,7 @@ pub(crate) fn stream_failure(error: WireError, secrets: DiagnosticSecrets<'_>) -
 }
 
 fn record_model(id: Option<&str>, model: Option<&str>, secrets: DiagnosticSecrets<'_>) {
-    for (field, value) in [("gen_ai.response.id", id), ("model.returned", model)] {
+    for (field, value) in [("gen_ai.response.id", id), ("gen_ai.response.model", model)] {
         if let Some(value) = value {
             tracing::Span::current().record(field, secrets.sanitize(value));
         }
@@ -409,7 +409,7 @@ impl ChatRequest<'_> {
                     (b",\"max_completion_tokens\":".as_slice(), limit)
                 }
             };
-            tracing::Span::current().record("generation.max_output_tokens", limit);
+            tracing::Span::current().record("gen_ai.request.max_tokens", i64::from(limit.get()));
             body.raw(field);
             body.value(&limit)?;
         }
@@ -874,7 +874,7 @@ impl ChatStream {
     ) -> Result<ControlFlow<()>, InferenceError> {
         for (field, slot, value) in [
             ("gen_ai.response.id", &mut self.response_id, chunk.id),
-            ("model.returned", &mut self.model, chunk.model),
+            ("gen_ai.response.model", &mut self.model, chunk.model),
         ] {
             if let Some(value) = value
                 && slot.as_ref() != Some(&value)
@@ -1164,7 +1164,7 @@ mod tests {
             let (result, ()) = tokio::join!(call, async {
                 ready.await.unwrap();
                 tokio::time::timeout(Duration::from_secs(2), async {
-                    while trace.field("http.status").is_none() {
+                    while trace.field("http.response.status_code").is_none() {
                         tokio::task::yield_now().await;
                     }
                 })
@@ -1216,7 +1216,7 @@ mod tests {
             trace.assert_exchange("openai-compatible", "chat-completions");
             for (field, value) in [
                 ("model.name", "\"compatible-trace\""),
-                ("model.returned", "\"[REDACTED]\""),
+                ("gen_ai.response.model", "\"[REDACTED]\""),
                 ("gen_ai.response.id", "\"chatcmpl-trace\""),
                 ("finish.reason", "\"stop\""),
                 ("model.stream", if stream { "true" } else { "false" }),
@@ -1602,16 +1602,23 @@ mod tests {
         };
         assert_eq!(attribute("outcome").as_deref(), Some("succeeded"));
         assert_eq!(attribute("stream.deltas"), Some(DELTAS.to_string()));
-        for (key, value) in [
-            ("usage.input_tokens", "11"),
-            ("usage.output_tokens", "300"),
-            ("usage.total_tokens", "311"),
-            ("usage.cached_input_tokens", "3"),
-            ("usage.reasoning_output_tokens", "2"),
-        ] {
-            assert_eq!(attribute(key).as_deref(), Some(value), "{key}");
-        }
-        assert!(attribute("usage.cache_write_tokens").is_none());
+        crate::trace_capture::assert_answer(
+            &span,
+            "openai-compatible",
+            "openai-compatible",
+            ("fixture", "fixture"),
+            &[
+                ("gen_ai.usage.input_tokens", 11),
+                ("gen_ai.usage.output_tokens", 300),
+                ("usage.total_tokens", 311),
+                ("gen_ai.usage.cache_read.input_tokens", 3),
+                ("gen_ai.usage.reasoning.output_tokens", 2),
+            ],
+        );
+        assert_eq!(
+            attribute("gen_ai.response.model").as_deref(),
+            Some("reported-model")
+        );
         crate::trace_capture::assert_tool_options(&span, &request_body(&server.requests()[0]));
         assert_eq!(span.dropped_attributes_count, 0);
         assert_eq!(attribute("output.partial").as_deref(), Some("false"));
@@ -1750,7 +1757,7 @@ mod tests {
             .unwrap_err();
             assert!(matches!(error, InferenceError::Protocol(_)));
             let fields = trace.text();
-            assert!(fields.contains("http.status=200"), "{fields}");
+            assert!(fields.contains("http.response.status_code=200"), "{fields}");
             assert!(
                 fields.contains("provider.request_id=\"[REDACTED]\""),
                 "{fields}"
@@ -1795,7 +1802,7 @@ mod tests {
             .await;
         assert!(matches!(result, Err(InferenceError::Cancelled)));
         let fields = trace.text();
-        assert!(fields.contains("http.status=200"), "{fields}");
+        assert!(fields.contains("http.response.status_code=200"), "{fields}");
         assert!(
             fields.contains("provider.request_id=\"[REDACTED]\""),
             "{fields}"

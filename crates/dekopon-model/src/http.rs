@@ -7,7 +7,7 @@ use crate::{
         RequestError, TransportFailure, Upstream, WireError,
     },
     inference::{Attempt, AttemptTiming, StreamEvent},
-    model::{AssistantTurn, CompletionOptions, MAX_ERROR_BODY_BYTES},
+    model::{AssistantTurn, Backend, CompletionOptions, MAX_ERROR_BODY_BYTES},
     sse::{SseEvent, SseFramer, read_async_stream},
 };
 pub(crate) use dekopon_model_auth::http::MAX_BUFFERED_BYTES;
@@ -100,7 +100,10 @@ impl InferenceHttp {
             .and_then(|value| value.to_str().ok())
             .map(|value| secrets.sanitize(value));
         let span = tracing::Span::current();
-        span.record("http.status", response.status().as_u16());
+        span.record(
+            "http.response.status_code",
+            i64::from(response.status().as_u16()),
+        );
         if let Some(request_id) = &context.request_id {
             span.record("provider.request_id", request_id);
         }
@@ -111,15 +114,19 @@ impl InferenceHttp {
     pub(crate) async fn generation(
         &self,
         (name, model): (&str, &str),
-        provider: &str,
+        backend: Backend,
         dialect: &str,
         options: &CompletionOptions,
         operation: impl Future<Output = (Result<AssistantTurn, InferenceError>, Progress)> + Send,
     ) -> Attempt {
+        let (backend, provider) = backend.trace_names();
         let session = options.session.as_ref();
         let conversation = session.map(|session| &session.conversation);
         let span = tracing::info_span!(
             "model.complete",
+            otel.kind = "client",
+            gen_ai.operation.name = "chat",
+            gen_ai.provider.name = provider,
             gen_ai.agent.name = session.map(|session| session.agent.as_str()),
             conversation.id = conversation.map(|conversation| conversation.id.as_str()),
             conversation.kind = conversation.map(|conversation| conversation.kind),
@@ -128,15 +135,15 @@ impl InferenceHttp {
                 .map(|conversation| conversation.container.as_deref().unwrap_or_default()),
             conversation.thread =
                 conversation.map(|conversation| conversation.thread.as_deref().unwrap_or_default()),
-            model = model,
+            gen_ai.request.model = model,
             model.name = name,
-            model.backend = provider,
+            model.backend = backend,
             model.dialect = dialect,
             model.stream = tracing::field::Empty,
             cache.style = tracing::field::Empty,
             tool_choice = tracing::field::Empty,
             parallel_tool_calls = tracing::field::Empty,
-            model.returned = tracing::field::Empty,
+            gen_ai.response.model = tracing::field::Empty,
             model.upstream = tracing::field::Empty,
             model.upstream_code = tracing::field::Empty,
             gen_ai.response.id = tracing::field::Empty,
@@ -151,23 +158,23 @@ impl InferenceHttp {
             stream.deltas = tracing::field::Empty,
             response.bytes = tracing::field::Empty,
             tool_call.count = tracing::field::Empty,
-            usage.input_tokens = tracing::field::Empty,
-            usage.cached_input_tokens = tracing::field::Empty,
-            usage.cache_write_tokens = tracing::field::Empty,
+            gen_ai.usage.input_tokens = tracing::field::Empty,
+            gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
+            gen_ai.usage.cache_write.input_tokens = tracing::field::Empty,
             usage.cost = tracing::field::Empty,
             usage.upstream_inference_cost = tracing::field::Empty,
             usage.upstream_inference_prompt_cost = tracing::field::Empty,
             usage.upstream_inference_completions_cost = tracing::field::Empty,
-            generation.max_output_tokens = tracing::field::Empty,
-            generation.temperature = tracing::field::Empty,
-            generation.top_p = tracing::field::Empty,
-            model.effort = options.effort.map(dekopon_core::Effort::label),
+            gen_ai.request.max_tokens = tracing::field::Empty,
+            gen_ai.request.temperature = tracing::field::Empty,
+            gen_ai.request.top_p = tracing::field::Empty,
+            gen_ai.request.reasoning.level = options.effort.map(dekopon_core::Effort::label),
             routing.allow_fallbacks = tracing::field::Empty,
             routing.require_parameters = tracing::field::Empty,
             routing.only = tracing::field::Empty,
             cache.ttl = tracing::field::Empty,
-            usage.output_tokens = tracing::field::Empty,
-            usage.reasoning_output_tokens = tracing::field::Empty,
+            gen_ai.usage.output_tokens = tracing::field::Empty,
+            gen_ai.usage.reasoning.output_tokens = tracing::field::Empty,
             usage.total_tokens = tracing::field::Empty,
             outcome = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
@@ -175,7 +182,7 @@ impl InferenceHttp {
             error.type = tracing::field::Empty,
             error.class = tracing::field::Empty,
             error.phase = tracing::field::Empty,
-            http.status = tracing::field::Empty,
+            http.response.status_code = tracing::field::Empty,
             provider.code = tracing::field::Empty,
             provider.error_type = tracing::field::Empty,
             provider.request_id = tracing::field::Empty,
@@ -268,18 +275,24 @@ impl InferenceHttp {
 
 fn record_usage(span: &tracing::Span, usage: dekopon_model_token_governor::ModelUsage) {
     for (key, value) in [
-        ("usage.input_tokens", usage.input_tokens),
-        ("usage.cached_input_tokens", usage.cached_input_tokens),
-        ("usage.cache_write_tokens", usage.cache_write_tokens),
-        ("usage.output_tokens", usage.output_tokens),
+        ("gen_ai.usage.input_tokens", usage.input_tokens),
         (
-            "usage.reasoning_output_tokens",
+            "gen_ai.usage.cache_read.input_tokens",
+            usage.cached_input_tokens,
+        ),
+        (
+            "gen_ai.usage.cache_write.input_tokens",
+            usage.cache_write_tokens,
+        ),
+        ("gen_ai.usage.output_tokens", usage.output_tokens),
+        (
+            "gen_ai.usage.reasoning.output_tokens",
             usage.reasoning_output_tokens,
         ),
         ("usage.total_tokens", usage.total_tokens),
     ] {
         if let Some(value) = value {
-            span.record(key, value);
+            span.record(key, i64::try_from(value).unwrap_or(i64::MAX));
         }
     }
 }
@@ -287,7 +300,7 @@ fn record_usage(span: &tracing::Span, usage: dekopon_model_token_governor::Model
 fn record_provider_failure(span: &tracing::Span, context: &ProviderFailure) {
     span.record("error.phase", context.phase.as_str());
     if let Some(status) = context.status {
-        span.record("http.status", status);
+        span.record("http.response.status_code", i64::from(status));
     }
     if let Some(code) = &context.code {
         span.record("provider.code", code);
@@ -770,7 +783,7 @@ mod tests {
         let attempt = http
             .generation(
                 ("refusal", "fixture"),
-                "fixture",
+                Backend::OpenAiCompatible,
                 "fixture",
                 &CompletionOptions::default(),
                 async {
@@ -827,7 +840,7 @@ mod tests {
             TurnControl::new(tokio::sync::watch::channel(false).1, Duration::from_secs(2)).unwrap();
         let (attempt, span) = crate::trace_capture::exported_model_span(http.generation(
             ("tls", "fixture"),
-            "fixture",
+            Backend::OpenAiCompatible,
             "fixture",
             &CompletionOptions::default(),
             async {
@@ -895,7 +908,7 @@ mod tests {
             let call = http
                 .generation(
                     ("stall", "fixture"),
-                    "fixture",
+                    Backend::OpenAiCompatible,
                     "fixture",
                     &options,
                     async {

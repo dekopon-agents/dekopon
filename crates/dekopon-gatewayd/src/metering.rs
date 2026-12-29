@@ -12,7 +12,7 @@ use dekopon_core::AgentId;
 use dekopon_model::{
     TurnEvent,
     error::InferenceError,
-    inference::{CallBudget, GenerateRequest},
+    inference::{AttemptOutcome, CallBudget, GenerateRequest},
     model::{AssistantTurn, ChatModel, CompletionOptions, ContentPart, ModelMessage, ModelTool},
 };
 use dekopon_model_token_governor::{
@@ -24,6 +24,7 @@ use thiserror::Error;
 
 use crate::{
     config::ModelConfig,
+    jobs::ScriptDelivery,
     session::SharedModel,
     store::{DurableStore, StoreError, StoreFailed},
 };
@@ -369,6 +370,7 @@ impl ModelConfig {
 
 pub(crate) enum Reports {
     Answering {
+        steers: Arc<crate::session::SessionSteers>,
         progress: Arc<crate::progress::ProgressAdapter>,
         news: Option<Arc<crate::wake::store::NewsAdmission>>,
     },
@@ -502,10 +504,24 @@ impl ChatModel for ChatProviderGovernor {
                     news.admit(&selected)
                         .map_err(|StoreFailed| InferenceError::Unsaved(Unsaved))?;
                 }
+                if let Some(Reports::Answering { steers, .. }) = &self.reports {
+                    steers.script_delivery(ScriptDelivery::Admitted);
+                }
                 Ok(())
             },
             report: &|outcome, timing, wait| match &self.reports {
-                Some(Reports::Answering { progress, .. }) => {
+                Some(Reports::Answering {
+                    steers, progress, ..
+                }) => {
+                    let delivery = match outcome {
+                        AttemptOutcome::Failed(None) if timing.first_content.is_none() => {
+                            ScriptDelivery::Refused
+                        }
+                        AttemptOutcome::Succeeded(_)
+                        | AttemptOutcome::Cancelled(_)
+                        | AttemptOutcome::Failed(_) => ScriptDelivery::Done,
+                    };
+                    steers.script_delivery(delivery);
                     progress.attempt(outcome, timing, wait, options.effort);
                 }
                 Some(Reports::Listening(progress)) => progress.listened(outcome, timing),
@@ -701,9 +717,12 @@ mod tests {
             .unwrap();
         let charges = capture.events_where("meter", &[("message", "model call charged")]);
         assert_eq!(charges.len(), 1);
-        for record in [span, &charges[0]] {
+        for (record, effort) in [
+            (span, "gen_ai.request.reasoning.level"),
+            (&charges[0], "model.effort"),
+        ] {
             assert_eq!(record.field("model.name"), Some("local"), "{kind}");
-            assert_eq!(record.field("model.effort"), expected, "{kind}");
+            assert_eq!(record.field(effort), expected, "{kind}");
         }
         assert!(
             records

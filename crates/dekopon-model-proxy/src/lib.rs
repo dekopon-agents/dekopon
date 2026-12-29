@@ -298,10 +298,10 @@ impl CallSpan {
                 vm.session = session.as_ref().map_or("", VmSession::as_str),
                 agent = Empty,
                 model.name = Empty,
-                model.effort = Empty,
-                http.status = Empty,
-                usage.input_tokens = Empty,
-                usage.output_tokens = Empty,
+                gen_ai.request.reasoning.level = Empty,
+                http.response.status_code = Empty,
+                gen_ai.usage.input_tokens = Empty,
+                gen_ai.usage.output_tokens = Empty,
                 outcome = Empty,
             ),
             session,
@@ -325,10 +325,16 @@ impl CallSpan {
 
     fn end(&mut self, outcome: &'static str) {
         self.settled = true;
-        let tokens = |count: Option<u64>| i64::try_from(count.unwrap_or(0)).unwrap_or(i64::MAX);
+        let tokens = |count| i64::try_from(count).unwrap_or(i64::MAX);
         self.inner
-            .record("usage.input_tokens", tokens(self.usage.input_tokens))
-            .record("usage.output_tokens", tokens(self.usage.output_tokens))
+            .record(
+                "gen_ai.usage.input_tokens",
+                self.usage.input_tokens.map(tokens),
+            )
+            .record(
+                "gen_ai.usage.output_tokens",
+                self.usage.output_tokens.map(tokens),
+            )
             .record("outcome", outcome);
     }
 }
@@ -488,8 +494,10 @@ async fn call(
         }
     };
     let effort = effort.map(|(_, level)| level);
-    span.inner
-        .record("model.effort", effort.map(dekopon_core::Effort::label));
+    span.inner.record(
+        "gen_ai.request.reasoning.level",
+        effort.map(dekopon_core::Effort::label),
+    );
     drop(body);
     let admission = if dialect == Dialect::CountTokens {
         None
@@ -681,7 +689,8 @@ async fn respond(
     mut span: CallSpan,
 ) -> Response {
     let status = upstream.status();
-    span.inner.record("http.status", status.as_u16());
+    span.inner
+        .record("http.response.status_code", i64::from(status.as_u16()));
     let mut headers = HeaderMap::new();
     for name in RETURNED_HEADERS {
         if let Some(value) = upstream.headers().get(name) {

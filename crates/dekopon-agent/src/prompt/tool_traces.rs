@@ -57,6 +57,7 @@ fn assert_calls(spans: &ExportedSpans, turns: &[(&AssistantTurn, &[Option<&str>]
                     "tool.call",
                     &[
                         ("model.turn", &number),
+                        ("gen_ai.operation.name", "execute_tool"),
                         (
                             "gen_ai.tool.name",
                             &dekopon_core::bounded_attribute(&call.function.name),
@@ -68,6 +69,7 @@ fn assert_calls(spans: &ExportedSpans, turns: &[(&AssistantTurn, &[Option<&str>]
                     ],
                 )
                 .unwrap_or_else(|| panic!("missing span for {call:?}"));
+            assert_eq!(span.span_kind, opentelemetry::trace::SpanKind::Internal);
             assert_eq!(span.parent_span_id, parent.span_context.span_id());
             assert!(parent.start_time <= span.start_time && span.end_time <= parent.end_time);
             assert_eq!(field(&span, "error.type").as_deref(), *expected, "{call:?}");

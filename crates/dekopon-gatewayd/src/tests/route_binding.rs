@@ -50,20 +50,20 @@ async fn routes_bind_to_a_catalog_agent_and_a_class_matched_model() {
 }
 
 #[tokio::test]
-async fn only_agent_slack_dm_routes_bind_private_thread_models() {
+async fn only_slack_dm_routes_bind_private_thread_models() {
     let root = temporary();
     let mut config = document(root.path());
     let mut alternate = config["models"][0].clone();
     alternate["name"] = json!("alternate");
     config["models"].as_array_mut().unwrap().push(alternate);
     config["privateThreadModels"] = json!({"reviewer":["alternate"]});
-    let table = |experience, kind| {
+    let table = |kind| {
         let mut config = config.clone();
         let root = root.path();
         async move {
             config["transports"][0] = json!({
                 "name":"dev", "kind":"slackSocketMode", "appTokenEnv":"APP",
-                "botTokenEnv":"BOT", "experience":experience
+                "botTokenEnv":"BOT"
             });
             config["routes"][0]["conversation"]["kind"] = json!([kind]);
             RoutingTable::bind(
@@ -73,12 +73,11 @@ async fn only_agent_slack_dm_routes_bind_private_thread_models() {
             .unwrap()
         }
     };
-    let classic = table("classic", "directMessage").await;
-    let shared = table("agent", "channel").await;
-    let private = table("agent", "directMessage").await;
+    let shared = table("channel").await;
+    let private = table("directMessage").await;
     assert_eq!(private.routes()[0].model.name(), "local-qwen");
     assert_eq!(private.bound_models().len(), 2);
-    assert!(private.new_binding("alternate", &classic));
+    assert!(private.new_binding("alternate", &shared));
     assert_eq!(private.serving("alternate"), ["dev:reviewer"]);
     assert!(shared.serving("alternate").is_empty());
 }

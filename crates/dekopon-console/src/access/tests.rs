@@ -236,7 +236,11 @@ async fn a_dm_subject_selector_takes_precedence_over_the_fallback() {
     conversation: {kind: [directMessage]}
     agent: reviewer
 ",
-        "",
+        r#"
+@id("dm-thread")
+forbid(principal == Dekopon::Principal::"bob", action == Dekopon::Action::"agent.prompt", resource)
+unless { context has conversation && context.conversation has thread && context.conversation.thread == "1761900000.000100" };
+"#,
     )
     .await;
     let text = output(&routes, &snapshot);
@@ -249,6 +253,7 @@ async fn a_dm_subject_selector_takes_precedence_over_the_fallback() {
         fallback.contains("-> bob ") && !fallback.contains("-> alice "),
         "{text}"
     );
+    assert!(fallback.contains("prompt=conditional(thread)"), "{text}");
     assert!(!text.contains("other:u3"));
 }
 

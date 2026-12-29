@@ -1,20 +1,22 @@
 use crate::tests::*;
 
+tokio::task_local! {
+    pub(crate) static GATEWAY_STORE: Arc<std::sync::OnceLock<std::sync::Weak<crate::store::DurableStore>>>;
+}
+
+pub(crate) fn observe_store(store: &Arc<crate::store::DurableStore>) {
+    if let Ok(slot) = GATEWAY_STORE.try_with(Arc::clone) {
+        slot.set(Arc::downgrade(store)).unwrap();
+    }
+}
+
 pub(crate) fn fixture_liveness() -> BTreeMap<ConversationKind, Arc<ResolvedLiveness>> {
     let liveness = Arc::new(ResolvedLiveness {
         settings: LivenessSettings {
-            mode: LivenessMode::Native,
             working: WorkingReaction::Auto,
             seen: SeenReaction::On,
-            progress: ProgressSurface::Message,
+            progress: ProgressSurface::Off,
             stream: true,
-            cancel_button: true,
-            ..LivenessSettings::default()
-        },
-        keep_alive: KeepAlive {
-            at: vec![Duration::from_secs(3_600)],
-            every: Duration::from_secs(3_600),
-            max: 10,
         },
         ..ResolvedLiveness::default()
     });

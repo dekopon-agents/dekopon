@@ -8,7 +8,7 @@ pub(crate) struct SignInputs {
     reply: ReplyTarget,
     transport: String,
     detail: ProgressDetail,
-    liveness: Arc<ResolvedLiveness>,
+    settings: LivenessSettings,
 }
 
 impl SignInputs {
@@ -18,11 +18,10 @@ impl SignInputs {
             reply: message.reply.clone(),
             transport: message.transport.clone(),
             detail: route.progress_detail,
-            liveness: route
+            settings: route
                 .indicators
                 .get(&message.conversation.kind)
-                .cloned()
-                .unwrap_or_default(),
+                .map_or_else(LivenessSettings::default, |resolved| resolved.settings),
         })
     }
 }
@@ -63,9 +62,9 @@ impl WaitingSign {
 
 impl Shown {
     pub(crate) async fn show(mut self, driver: Arc<dyn ChatDriver>) {
-        let settings = self.inputs.liveness.settings;
+        let settings = self.inputs.settings;
         let counters = Arc::new(ProgressCounters {
-            session_renewal: session_status_renewal(driver.as_ref(), &settings),
+            session_renewal: driver.session_status_renewal(),
             ..ProgressCounters::default()
         });
         let (_no_text, text) = watch::channel(StreamedText::default());
@@ -78,12 +77,9 @@ impl Shown {
                 detail: self.inputs.detail,
                 turn: Arc::default(),
                 settings,
-                keep_alive: self.inputs.liveness.keep_alive.clone(),
-                liveness: self.inputs.liveness,
                 cancellation: SessionCancellation::new(),
                 max_duration: None,
                 visibility: Visibility::Normal,
-                answer: AnswerPlace::Progress,
                 sign: None,
             },
             Arc::default(),
@@ -92,7 +88,6 @@ impl Shown {
             Instant::now(),
         ));
         live.open_indicators().await;
-        live.render(Line::Status, true).await;
         let over = tokio::select! {
             biased;
             over = &mut self.over => over,
@@ -132,8 +127,6 @@ impl Live {
             shown.cleanup().await;
             return;
         }
-        self.message = shown.message.take();
-        self.edits = shown.edits;
         self.reaction = std::mem::replace(&mut shown.reaction, Reaction::Idle);
         self.indicator_active = shown.indicator_active;
         self.status_attempted = shown.status_attempted;

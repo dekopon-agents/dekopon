@@ -643,27 +643,6 @@ impl Server {
                     row.state = MessageState::Progress;
                 }
             }
-            Progress::Finalize { files, context } => {
-                let already = state
-                    .messages
-                    .get(&number)
-                    .is_some_and(|row| match row.state {
-                        MessageState::Final(_) => true,
-                        MessageState::Posted | MessageState::Progress => false,
-                    });
-                if already {
-                    return false;
-                }
-                state.completion += 1;
-                let completion = state.completion;
-                if let Some(row) = state.messages.get_mut(&number) {
-                    row.message.text = text.into();
-                    row.message.files = files;
-                    row.message.context = context;
-                    row.state = MessageState::Final(completion);
-                }
-                state.trim(number);
-            }
         }
         drop(state);
         self.bump();
@@ -688,10 +667,6 @@ pub(crate) enum Publication {
 pub(crate) enum Progress {
     Edit,
     Delete,
-    Finalize {
-        files: Vec<Arc<File>>,
-        context: Option<String>,
-    },
 }
 impl User {
     pub async fn post(&self, container: &str, text: &str) -> Result<Posted, PostError> {

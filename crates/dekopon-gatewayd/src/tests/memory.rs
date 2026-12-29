@@ -1606,7 +1606,6 @@ async fn openrouter_calls_export_known_cache_counts_and_one_count_per_thread() {
         return;
     }
 
-    use opentelemetry::{Value as SpanValue, logs::AnyValue};
     use opentelemetry_sdk::logs::SdkLoggerProvider;
 
     let (provider, exported) = exporting_provider();
@@ -1702,46 +1701,66 @@ async fn openrouter_calls_export_known_cache_counts_and_one_count_per_thread() {
     assert_eq!(completions.len(), 3);
     assert_eq!(logs.len(), 3);
     for (index, (span, log)) in completions.iter().zip(logs.iter()).enumerate() {
-        let span_field = |name| {
-            span.attributes
-                .iter()
-                .find(|attribute| attribute.key.as_str() == name)
-                .map(|attribute| &attribute.value)
-        };
-        let log_field = |name| {
-            log.attributes_iter()
-                .find(|(key, _)| key.as_str() == name)
-                .map(|(_, value)| value)
-        };
-        let expected_cache = cases.get(index).map(|&(_, cached, _)| cached);
-        for (name, expected) in [
-            ("usage.cached_input_tokens", expected_cache),
-            ("usage.cache_write_tokens", expected_cache.map(|_| 0)),
-            ("usage.reasoning_output_tokens", expected_cache.map(|_| 0)),
-        ] {
-            assert_eq!(
-                span_field(name),
-                expected
-                    .map(|count| SpanValue::String(count.to_string().into()))
-                    .as_ref(),
-            );
-            assert_eq!(log_field(name), expected.map(AnyValue::Int).as_ref());
-        }
-        if let Some(&(thread, _, _)) = cases.get(index) {
-            for (key, value) in [
-                ("gen_ai.agent.name", "reviewer"),
-                ("conversation.kind", "channel"),
-                ("conversation.container", "T0123ABCD"),
-                ("conversation.id", "C0123ABCD"),
-                ("conversation.thread", thread),
-            ] {
-                assert_eq!(span_field(key), Some(&SpanValue::String(value.into())));
-            }
-        }
+        let reported = cases
+            .get(index)
+            .map(|&(thread, cached, _)| (thread, cached));
+        assert_completion_fields(span, log, reported);
     }
 
     for (thread, _, completion) in cases {
         assert_thread_counted_once(&spans, &completions, thread, (100, completion));
+    }
+}
+
+fn assert_completion_fields(
+    span: &opentelemetry_sdk::trace::SpanData,
+    log: &opentelemetry_sdk::logs::SdkLogRecord,
+    reported: Option<(&'static str, i64)>,
+) {
+    use opentelemetry::{Value as SpanValue, logs::AnyValue};
+
+    let span_field = |name| {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key.as_str() == name)
+            .map(|attribute| &attribute.value)
+    };
+    let log_field = |name| {
+        log.attributes_iter()
+            .find(|(key, _)| key.as_str() == name)
+            .map(|(_, value)| value)
+    };
+    let expected_cache = reported.map(|(_, cached)| cached);
+    for (span_key, log_key, expected) in [
+        (
+            "gen_ai.usage.cache_read.input_tokens",
+            "usage.cached_input_tokens",
+            expected_cache,
+        ),
+        (
+            "gen_ai.usage.cache_write.input_tokens",
+            "usage.cache_write_tokens",
+            expected_cache.map(|_| 0),
+        ),
+        (
+            "gen_ai.usage.reasoning.output_tokens",
+            "usage.reasoning_output_tokens",
+            expected_cache.map(|_| 0),
+        ),
+    ] {
+        assert_eq!(span_field(span_key), expected.map(SpanValue::I64).as_ref());
+        assert_eq!(log_field(log_key), expected.map(AnyValue::Int).as_ref());
+    }
+    if let Some((thread, _)) = reported {
+        for (key, value) in [
+            ("gen_ai.agent.name", "reviewer"),
+            ("conversation.kind", "channel"),
+            ("conversation.container", "T0123ABCD"),
+            ("conversation.id", "C0123ABCD"),
+            ("conversation.thread", thread),
+        ] {
+            assert_eq!(span_field(key), Some(&SpanValue::String(value.into())));
+        }
     }
 }
 
@@ -1756,11 +1775,10 @@ fn assert_thread_counted_once(
             .iter()
             .find(|attribute| attribute.key.as_str() == name)
             .map_or(0, |attribute| {
-                attribute
-                    .value
-                    .as_str()
-                    .parse::<u64>()
-                    .expect("token count")
+                let opentelemetry::Value::I64(count) = attribute.value else {
+                    panic!("{name} must be an integer");
+                };
+                u64::try_from(count).expect("nonnegative token count")
             })
     };
     let provider_total = input + output;
@@ -1796,7 +1814,10 @@ fn assert_thread_counted_once(
         let repeated = wrapper
             .attributes
             .iter()
-            .filter(|attribute| attribute.key.as_str().starts_with("usage."))
+            .filter(|attribute| {
+                let key = attribute.key.as_str();
+                key.starts_with("usage.") || key.starts_with("gen_ai.usage.")
+            })
             .map(|attribute| attribute.key.as_str())
             .collect::<Vec<_>>();
         assert!(
@@ -1805,8 +1826,8 @@ fn assert_thread_counted_once(
         );
     }
     for (name, provider) in [
-        ("usage.input_tokens", input),
-        ("usage.output_tokens", output),
+        ("gen_ai.usage.input_tokens", input),
+        ("gen_ai.usage.output_tokens", output),
         ("usage.total_tokens", provider_total),
     ] {
         let summed: u64 = turn.iter().map(|span| tokens(span, name)).sum();
@@ -3623,11 +3644,16 @@ fn replayed_output(vendor: &Vendor, script: &str) -> String {
         serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(),
         json!({"command": script})
     );
-    next.iter()
-        .find(|message| message["tool_call_id"] == "cut-off")
-        .and_then(|message| message["content"].as_str())
+    cut_off_output(next)
         .expect("the stopped script's output is replayed")
         .to_owned()
+}
+
+fn cut_off_output(messages: &[Value]) -> Option<&str> {
+    messages
+        .iter()
+        .find(|message| message["tool_call_id"] == "cut-off")
+        .and_then(|message| message["content"].as_str())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3670,7 +3696,15 @@ async fn unanswered_write(directory: &Path) -> (ResolvedBroker, Arc<HeldRun>) {
         ))
     };
     let late = plain_response(rendered("", "", 0));
-    let write = Arc::new(HeldRun::default());
+    let write = Arc::new(HeldRun {
+        command: Some((
+            "probe",
+            ["save", "note-1"]
+                .map(|arg| dekopon_broker_protocol::Arg::Text(arg.into()))
+                .into(),
+        )),
+        ..HeldRun::default()
+    });
     let (broker, _) = scripted_broker(
         directory,
         vec![listing(), late, listing()],
@@ -3681,66 +3715,109 @@ async fn unanswered_write(directory: &Path) -> (ResolvedBroker, Arc<HeldRun>) {
     (broker, write)
 }
 
-const LONG_THEN_SAVE: &str =
-    r#"awk 'BEGIN { for (i = 0; i < 3000; i++) printf "%033d\n", i }'; probe save note-1"#;
-
 const READ_39_KB: &str = r#"awk 'BEGIN { for (i = 0; i < 1150; i++) printf "%033d\n", i }'"#;
 
-async fn next_turn_after_a_stopped_write(reads: usize, script: &str, strategy: &str) -> String {
+enum InterruptWrite {
+    Stop { reads: usize },
+    Deadline,
+}
+
+#[derive(Debug)]
+struct BeforeWrite {
+    output: Option<String>,
+    replies: Vec<String>,
+}
+
+async fn interrupted_write(
+    interrupt: InterruptWrite,
+    script: &str,
+    strategy: &str,
+) -> Result<String, BeforeWrite> {
     let directory = temporary();
     let journal = temporary();
     let (broker, write) = unanswered_write(directory.path()).await;
-    let mut responses: Vec<_> = (0..reads)
-        .map(|read| router_call(&format!("read-{read}"), READ_39_KB))
-        .collect();
+    let mut route = router_route(window());
+    route.tool_output = Arc::new(dekopon_core::tool_output::builtins()[strategy].clone());
+    let mut responses = Vec::new();
+    match interrupt {
+        InterruptWrite::Stop { reads } => {
+            responses
+                .extend((0..reads).map(|read| router_call(&format!("read-{read}"), READ_39_KB)));
+        }
+        InterruptWrite::Deadline => route.script_timeout = Duration::from_secs(2),
+    }
     responses.extend([router_call("cut-off", script), router_answer("recalled")]);
     let vendor = vendor(responses).await;
     let runner = journaled_runner(broker, Arc::new(Router::new(&vendor)), journal.path());
-    let mut route = router_route(window());
-    route.tool_output = Arc::new(dekopon_core::tool_output::builtins()[strategy].clone());
-    stop_first_turn(&runner, &route, message("save a note"), async {
-        tokio::time::timeout(Duration::from_secs(20), write.reached.notified())
-            .await
-            .expect("the write reaches the broker");
-    })
-    .await
-    .await
-    .unwrap();
+    let first = message("save a note");
+    let stop = native_stop(&first);
+    let driver = Arc::new(RecordingDriver::default());
+    let turn = run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        first,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    );
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    tokio::pin!(turn);
+    tokio::select! {
+        biased;
+        () = &mut turn => {
+            let bodies = vendor.bodies.lock();
+            let output = bodies.last()
+                .and_then(|body| body["messages"].as_array())
+                .and_then(|messages| cut_off_output(messages))
+                .map(str::to_owned);
+            return Err(BeforeWrite { output, replies: driver.replies() });
+        }
+        entered = tokio::time::timeout_at(until, write.reached.notified()) => {
+            entered.expect("turn still running without reaching the write");
+        }
+    }
+    match interrupt {
+        InterruptWrite::Stop { .. } => {
+            assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);
+        }
+        InterruptWrite::Deadline => {
+            tokio::time::pause();
+            tokio::time::advance(route.script_timeout + Duration::from_secs(1)).await;
+            tokio::time::resume();
+        }
+    }
+    tokio::time::timeout_at(until, turn)
+        .await
+        .expect("turn ends while the broker still holds the write");
     write.release.notify_one();
-    run_session(
-        runner,
-        route,
-        message("go on"),
-        Arc::new(RecordingDriver::default()),
-    )
-    .await;
-    replayed_output(&vendor, script)
+    match interrupt {
+        InterruptWrite::Stop { .. } => {
+            run_session(runner, route, message("go on"), driver).await;
+        }
+        InterruptWrite::Deadline => {}
+    }
+    Ok(replayed_output(&vendor, script))
 }
 
-async fn next_request_after_a_write_out_of_time(script: &str, strategy: &str) -> String {
-    let directory = temporary();
-    let journal = temporary();
-    let (broker, write) = unanswered_write(directory.path()).await;
-    let vendor = vendor(vec![
-        router_call("cut-off", script),
-        router_answer("checked"),
-    ])
-    .await;
-    let runner = journaled_runner(broker, Arc::new(Router::new(&vendor)), journal.path());
-    let mut route = router_route(window());
-    route.tool_output = Arc::new(dekopon_core::tool_output::builtins()[strategy].clone());
-    route.script_timeout = Duration::from_secs(2);
-    run_session(
-        runner,
-        route,
-        message("save a note"),
-        Arc::new(RecordingDriver::default()),
-    )
-    .await;
-    tokio::time::timeout(Duration::from_secs(20), write.reached.notified())
-        .await
-        .expect("the write reached the broker");
-    replayed_output(&vendor, script)
+#[tokio::test]
+async fn a_turn_ending_before_the_write_reports_the_script_error() {
+    for (interrupt, script) in [
+        (
+            InterruptWrite::Stop { reads: 0 },
+            "printf && probe save note-1",
+        ),
+        (
+            InterruptWrite::Deadline,
+            "probe check; printf && probe save note-1",
+        ),
+    ] {
+        let early = interrupted_write(interrupt, script, "claude")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            early.output.as_deref(),
+            Some("printf: a format argument is required\n[exit code: 2]")
+        );
+        assert_eq!(early.replies, ["recalled"]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3752,7 +3829,9 @@ async fn a_stopped_script_names_the_command_that_may_have_gone_through() {
         "{ probe save note-1 | cat; } >/dev/null 2>&1",
     ] {
         assert_eq!(
-            next_turn_after_a_stopped_write(0, script, "codex").await,
+            interrupted_write(InterruptWrite::Stop { reads: 0 }, script, "codex")
+                .await
+                .expect("turn ended before probe save"),
             "probe: stopped while running; it may have completed\ndekopon-shell: script cancelled\n[exit code: 130]",
             "{script}"
         );
@@ -3797,35 +3876,55 @@ async fn a_stopped_write_after_long_reads_is_still_named_within_the_history_budg
     assert_eq!(window().limits.max_bytes, 64 * 1024);
     for reads in [2, 3] {
         assert_eq!(
-            next_turn_after_a_stopped_write(reads, "probe save note-1", "codex").await,
+            interrupted_write(InterruptWrite::Stop { reads }, "probe save note-1", "codex")
+                .await
+                .expect("turn ended before probe save"),
             "probe: stopped while running; it may have completed\ndekopon-shell: script cancelled\n[exit code: 130]",
             "{reads} reads"
         );
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_script_out_of_time_names_the_command_that_may_have_gone_through() {
     assert_eq!(
-        next_request_after_a_write_out_of_time("probe save note-1", "codex").await,
+        interrupted_write(InterruptWrite::Deadline, "probe save note-1", "codex")
+            .await
+            .expect("turn ended before probe save"),
         "probe: stopped while running; it may have completed\ndekopon-shell: script exceeded its 2000ms deadline\n[exit code: 124]"
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn output_cut_to_its_beginning_still_names_the_command_that_may_have_gone_through() {
+    use std::fmt::Write as _;
+    let mut block = String::new();
+    for row in 0..100 {
+        tokio::time::advance(Duration::from_millis(30)).await;
+        writeln!(block, "{row:033}").unwrap();
+    }
+    tokio::time::resume();
+    let script = format!(
+        "block='{block}'; printf '%s' start-of-prefix {}end-of-prefix && probe save note-1",
+        r#""$block" "#.repeat(30)
+    );
     let said =
         "\n</persisted-output>\nprobe: stopped while running; it may have completed\n[incomplete: ";
-    for (output, exit) in [
-        (
-            next_turn_after_a_stopped_write(0, LONG_THEN_SAVE, "claude").await,
-            "\n[exit code: 130]",
-        ),
-        (
-            next_request_after_a_write_out_of_time(LONG_THEN_SAVE, "claude").await,
-            "\n[exit code: 124]",
-        ),
+    for (interrupt, exit) in [
+        (InterruptWrite::Stop { reads: 0 }, "\n[exit code: 130]"),
+        (InterruptWrite::Deadline, "\n[exit code: 124]"),
     ] {
+        let output = interrupted_write(interrupt, &script, "claude")
+            .await
+            .expect("turn ended before probe save");
+        assert!(output.starts_with("<persisted-output>"), "{output}");
+        assert!(output.contains("start-of-prefix"), "{output}");
+        assert!(!output.contains("end-of-prefix"), "{output}");
+        assert_eq!(
+            output.matches("stopped while running").count(),
+            1,
+            "{output}"
+        );
         assert!(output.contains(said), "{output}");
         assert!(output.ends_with(exit), "{output}");
     }

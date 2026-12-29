@@ -48,12 +48,11 @@ use crate::{
     cache_key::CacheKeySecret,
     config::{
         self, ConfigError, ConfigProblem, DEFAULT_FORGET_AFTER, DEFAULT_SCRIPT_TIMEOUT_MS,
-        IndicatorSurface, LivenessConfig, LivenessMode, LivenessSettings, MemoryPolicy,
-        MemoryWindow, ModelConfig, ProgressSurface, ResolvedBroker, ResolvedLiveness, SeenReaction,
-        SlackExperience, WorkingReaction,
+        LivenessConfig, LivenessSettings, MemoryPolicy, MemoryWindow, ModelConfig, ProgressSurface,
+        ResolvedBroker, ResolvedLiveness, SeenReaction, WorkingReaction,
     },
     conversation::{ConversationKey, ConversationSeed, ConversationStore, EvictionReason},
-    progress::{KeepAlive, ProgressDetail, ProgressText},
+    progress::{ProgressDetail, ProgressText},
     routes::{RouteError, RouteProblem, RoutingTable},
     session::{
         CAPACITY_REPLY, CancelOutcome, FAILURE_REPLY, ModelCache, ModelFactory, SessionError,
@@ -61,12 +60,12 @@ use crate::{
         model_bearer_token, model_credential, run_session,
     },
     transport::{
-        AssetFetcher, CancelButton, CancelPress, ChatDriver, ChatTransport, InboundMessage,
-        InboundReaction, LivenessTarget, MAX_INBOUND_TEXT_BYTES, MAX_OUTBOUND_TEXT_BYTES,
-        MessageId, MessageRef, NativeStatus, OutboundReply, ProgressLimits, ProgressMessage,
-        ReplyTarget, Status, SteerAck, StreamLimits, StreamedText, TextStream, ThreadClaim,
-        ThreadContinuation, ThreadOwnership, TransportError, TransportEvent, TransportIdentity,
-        TypingLease, bound_inbound, bound_outbound, credential_value, discord::MessageContent,
+        AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, LivenessTarget,
+        MAX_INBOUND_TEXT_BYTES, MAX_OUTBOUND_TEXT_BYTES, MessageId, MessageRef, NativeStatus,
+        OutboundReply, ProgressLimits, ProgressMessage, ReplyTarget, Status, SteerAck,
+        StreamLimits, StreamedText, TextStream, ThreadClaim, ThreadContinuation, ThreadOwnership,
+        TransportError, TransportEvent, TransportIdentity, TypingLease, bound_inbound,
+        bound_outbound, credential_value, discord::MessageContent,
     },
 };
 

@@ -1639,13 +1639,16 @@ fn passed(run: u64, attempt: u64) -> Value {
     body
 }
 
-async fn ask_watch(chat: &Fauxlack, reply: &str) -> Posted {
-    let root = chat
-        .server("acme")
+async fn post_watch(chat: &Fauxlack) -> Posted {
+    chat.server("acme")
         .user("ualice")
         .post("cteam", "<@udekopon> follow these links")
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn ask_watch(chat: &Fauxlack, reply: &str) -> Posted {
+    let root = post_watch(chat).await;
     assert_eq!(root.thread().next_from("udekopon", WAIT).await.text, reply);
     root
 }
@@ -2476,15 +2479,32 @@ async fn a_run_named_by_two_links_is_told_once_and_an_issue_alias_ends_on_merge(
         Timing::default(),
     )
     .await;
-    let root = ask_watch(&chat, "Watching.").await;
-    assert!(
-        fixture
-            .prompt(2)
-            .pop()
-            .unwrap()
-            .1
-            .contains("Removed the link from subscription 1.")
-    );
+    let root = post_watch(&chat).await;
+    let reply = root.thread().next_from("udekopon", WAIT).await.text;
+    {
+        let requests = fixture.model_prompts.lock();
+        for (index, call, expected) in [
+            (1, "watch", "Subscription 1 ends in"),
+            (2, "remove", "Removed the link from subscription 1."),
+        ] {
+            let Some(result) = requests
+                .get(index)
+                .and_then(|request| request["messages"].as_array()?.last())
+                .filter(|message| message["role"] == "tool" && message["tool_call_id"] == call)
+                .and_then(|message| message["content"].as_str())
+            else {
+                panic!(
+                    "{call}: no tool result observed, recorded model requests: {}, reply {reply:?}",
+                    requests.len()
+                );
+            };
+            assert!(
+                result.contains(expected) && result.ends_with("[exit code: 0]"),
+                "{call}: {result}\nreply {reply:?}"
+            );
+        }
+    }
+    assert_eq!(reply, "Watching.", "final reply after watch and removal");
     deliver(address, "issues", closed_issue("other", 42), "removed").await;
     deliver(
         address,
@@ -2499,7 +2519,7 @@ async fn a_run_named_by_two_links_is_told_once_and_an_issue_alias_ends_on_merge(
     );
     let text = fixture.prompt(3).pop().unwrap().1;
     assert!(
-        text.contains(PR) && text.contains(run) && !text.contains(alias),
+        text.contains(PR) && text.contains(run) && !text.contains(alias) && !text.contains(ISSUE),
         "{text}"
     );
     assert_eq!(text.matches("finished:").count(), 1);

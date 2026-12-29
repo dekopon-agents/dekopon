@@ -96,14 +96,12 @@ pub(crate) async fn idle_routing_loop(directory: &Path) -> (Arc<SessionRunner>, 
     idle_routing_loop_from(directory, document(directory)).await
 }
 
-pub(crate) const HALTED: &str = "Halted. Anything I already did was not undone.";
+pub(crate) use crate::session::STOPPED_REPLY as HALTED;
 
 pub(crate) async fn halting_routing_loop(
     directory: &Path,
 ) -> (Arc<SessionRunner>, Arc<RoutingTable>) {
-    let mut document = document(directory);
-    document["transports"][0]["indicators"] = json!({ "templates": { "stopped": HALTED } });
-    idle_routing_loop_from(directory, document).await
+    idle_routing_loop(directory).await
 }
 
 pub(crate) async fn idle_routing_loop_from(

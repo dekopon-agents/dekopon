@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn explicit_progress_requires_the_component_and_a_cedar_permit_even_when_auto_is_off() {
+async fn a_hidden_note_still_requires_the_component_and_a_cedar_permit() {
     use tokio::io::AsyncWriteExt as _;
     const NOTE: &str = "Checking the sources";
     for grant in [Some(true), Some(false), None] {
@@ -29,11 +29,6 @@ async fn explicit_progress_requires_the_component_and_a_cedar_permit_even_when_a
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(
-                audit
-                    .wait_for_gateway_event("gateway_progress_rendered")
-                    .await
-            );
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
                 .await
@@ -62,7 +57,7 @@ async fn explicit_progress_requires_the_component_and_a_cedar_permit_even_when_a
                 && has(&record, "primitive", "\"progress\"")
                 && has(&record, "outcome", "\"ok\"")
         });
-        assert_eq!(rendered, grant == Some(true), "{grant:?}");
+        assert!(!rendered, "{grant:?}");
     }
 }
 
@@ -93,11 +88,6 @@ async fn the_trace_carries_one_progress_record_per_event_and_no_prompt_script_or
     let asking =
         tokio::task::spawn_blocking(move || post(&socket, "alice", "dalice", None, PLANTED_PROMPT));
     first_delta.wait_until_entered().await;
-    assert!(
-        audit
-            .wait_for_gateway_event("gateway_progress_rendered")
-            .await
-    );
     first_delta.release();
     let lines = asking.await.unwrap();
     assert_eq!(answer(&lines), "Upper-cased.");
@@ -158,14 +148,6 @@ async fn the_trace_carries_one_progress_record_per_event_and_no_prompt_script_or
             &scripted_deltas(&responses).to_string()
         ),
         "the count is the scripted one: {terminal}"
-    );
-    assert!(
-        records
-            .iter()
-            .any(|record| record.contains("gateway_progress_rendered")
-                && has(record, "primitive", "\"finalize\"")
-                && has(record, "outcome", "\"ok\"")),
-        "the progress message became the answer: {records:#?}"
     );
     let answered = records
         .iter()
