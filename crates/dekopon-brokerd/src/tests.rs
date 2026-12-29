@@ -5608,14 +5608,17 @@ async fn each_distinct_lock_change_drains_once_an_identical_rewrite_never_and_a_
         serde_json::to_value(dekopon_storage_host::StorageLimits::default()).unwrap();
     document["storage"]["rootPath"] = json!("storage");
     write_config(&broker.config(), &document);
-    let workspace = broker.directory.path().join("storage/workspace");
-    let counts = workspace.join("counts");
+    let storage = broker.directory.path().join("storage");
+    drop(dekopon_storage_host::StorageHost::open(&storage, Default::default()).unwrap());
+    let pool = storage.join("workspace/pools/example/channel/shared/local/local/channel");
+    fs::create_dir_all(pool.join("tree")).unwrap();
+    fs::write(pool.join("tree/file"), b"stored").unwrap();
+    let counts = pool.join("stage/counts");
     broker.publish_lock('1');
     for next in ['2', '3'] {
         let task = broker.serve(std::future::pending());
         broker.ready(&task).await;
         assert!(!counts.exists());
-        fs::create_dir_all(workspace.join("pools")).unwrap();
         broker.publish_lock(next);
         stopped_within(task)
             .await

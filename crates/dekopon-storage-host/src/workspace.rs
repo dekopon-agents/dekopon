@@ -256,16 +256,24 @@ impl Workspace {
         let records = root.join("retired");
         reclaim::recover(&trash, &records)?;
         let mut found = Vec::new();
-        if pools_root.is_dir() {
+        if pools_root.try_exists().map_err(io_error(&pools_root))? {
             discover(&pools_root, &mut Vec::new(), &mut found).map_err(io_error(&pools_root))?;
         }
+        let first = found.iter().map(|(_, dir)| dir).min();
+        let mut file = Err(io::Error::from(io::ErrorKind::NotFound));
         let mut trees = Vec::with_capacity(found.len());
         let mut stale = 0_u64;
         let prepared = found.iter().try_for_each(|(_, dir)| {
             let stage = dir.join("stage");
             private_dir(&stage).map_err(io_error(&stage))?;
-            for file in fs::read_dir(&stage).map_err(io_error(&stage))? {
-                let path = file.map_err(io_error(&stage))?.path();
+            for entry in fs::read_dir(&stage).map_err(io_error(&stage))? {
+                let path = entry.map_err(io_error(&stage))?.path();
+                if path.ends_with(COUNTS) && Some(dir) == first {
+                    file = File::options()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(&path);
+                }
                 if fs::symlink_metadata(&path)
                     .map_err(io_error(&path))?
                     .is_dir()
@@ -275,26 +283,18 @@ impl Workspace {
                     fs::remove_file(&path)
                 }
                 .map_err(io_error(&path))?;
-                stale += 1;
+                if path.ends_with(COUNTS) {
+                    dekopon_core::private_file::sync_directory(&stage).map_err(io_error(&stage))?;
+                } else {
+                    stale += 1;
+                }
             }
             let tree = dir.join("tree");
             private_dir(&tree).map_err(io_error(&tree))?;
             trees.push((tree, Ok((0, 0))));
             Ok::<_, StorageHostError>(())
         });
-        let path = root.join(COUNTS);
-        let file = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path);
-        let saved = match fs::remove_file(&path) {
-            Ok(()) => {
-                dekopon_core::private_file::sync_directory(root).map_err(io_error(root))?;
-                file.and_then(|file| restore_counts(file, &found, &mut trees))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound || path.is_dir() => Err(error),
-            Err(error) => return Err(io_error(&path)(error)),
-        };
+        let saved = file.and_then(|file| restore_counts(file, &found, &mut trees));
         if saved.is_err() {
             Self::recount_trees(&mut trees).map_err(io_error(&pools_root))?;
         }
@@ -592,17 +592,18 @@ impl Workspace {
     }
 
     pub(crate) fn save_counts(&mut self) -> io::Result<()> {
-        if !self.pools_root.is_dir() {
+        self.flush()?;
+        let pools = self.pools.get_mut();
+        // A rollback must invalidate the save too, and older brokers empty every stage at boot.
+        let Some(first) = pools.values().map(|pool| &pool.dir).min() else {
             return Ok(());
-        }
-        let counts = self
-            .pools
-            .get_mut()
+        };
+        let counts = pools
             .iter()
             .map(|(id, pool)| (id.token(), (pool.ledger.used(), pool.ledger.files())))
             .collect();
         dekopon_core::private_file::replace_private_file_with(
-            &self.pools_root.with_file_name(COUNTS),
+            &first.join("stage").join(COUNTS),
             |file| {
                 let mut writer = io::BufWriter::new(file);
                 serde_json::to_writer(&mut writer, &SavedCounts::V1(counts))?;
@@ -614,7 +615,7 @@ impl Workspace {
 
     // Publishes never sync, so this flushes workspace file data as well as the renames.
     pub(crate) fn flush(&self) -> io::Result<()> {
-        if !self.pools_root.is_dir() {
+        if !self.pools_root.try_exists()? {
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -2553,17 +2554,17 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut workspace =
             Workspace::boot(root.path(), &StorageLimits::default(), writer_lock()).unwrap();
-        drop(pool(&workspace));
+        let counts = pool(&workspace).stage.join(COUNTS);
         Arc::get_mut(&mut workspace).unwrap().save_counts().unwrap();
         drop(workspace);
-        assert!(root.path().join(COUNTS).is_file());
+        assert!(counts.is_file());
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "workspace::tests::a_process_exit_between_steps_leaves_whole_trees_and_boot_discards_staging"])
             .env(ROOT, root.path())
             .output()
             .unwrap();
         assert_eq!(child.status.code(), Some(86), "{child:?}");
-        assert!(!root.path().join(COUNTS).exists());
+        assert!(!counts.exists());
         for _ in 0..2 {
             let workspace =
                 Workspace::boot(root.path(), &StorageLimits::default(), writer_lock()).unwrap();

@@ -225,17 +225,17 @@ where
             self_reload::Drained::Failed(_) | self_reload::Drained::Elapsed => false,
         };
         let used = workspace.workspace_used_bytes();
-        let flushed = dekopon_concurrency::offload(move || {
-            workspace.flush_workspace()?;
+        let stopped = dekopon_concurrency::offload(move || {
             if clean {
-                workspace.save_workspace_counts()?;
+                workspace.save_workspace_counts()
+            } else {
+                workspace.flush_workspace()
             }
-            Ok::<_, std::io::Error>(())
         })
         .await;
-        if let Err(error) = flushed.map_err(std::io::Error::other).flatten() {
+        if let Err(error) = stopped.map_err(std::io::Error::other).flatten() {
             dekopon_core::warn_event!(
-                event: "storage_fs_flush_failed",
+                event: "storage_fs_shutdown_failed",
                 class: error.kind(),
                 error: &error,
                 storage.fs.used_bytes = used

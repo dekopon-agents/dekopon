@@ -233,7 +233,7 @@ fn unusable_counts_force_a_full_recount_even_for_unchanged_pool_names() {
     put(&pool_of(&host), "f", b"a").unwrap();
     let tree = stage_dir(&fixture).with_file_name("tree");
     let other = tree.parent().unwrap().with_file_name("other");
-    let counts = fixture.root.join("workspace/counts");
+    let counts = tree.with_file_name("stage").join("counts");
     let different = other.with_file_name("different");
     for i in 1..=6 {
         host.save_workspace_counts().unwrap();
@@ -249,7 +249,17 @@ fn unusable_counts_force_a_full_recount_even_for_unchanged_pool_names() {
             _ => fs::remove_dir_all(&different).unwrap(),
         }
         fs::write(tree.join("f"), vec![0; i + 1]).unwrap();
+        let capture = CaptureLayer::new();
+        let _subscriber = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
         host = open();
+        let boot = capture.events_where(
+            "dekopon_storage_host",
+            &[("storage.fs.count_source", "counted")],
+        );
+        assert_eq!(boot.len(), 1);
+        assert!(boot[0].field("storage.fs.recount_reason").is_some());
         assert_eq!(held(&pool_of(&host)), (i as u64 + 1, 1));
         assert_eq!(host.workspace_used_bytes(), i as u64 + 1);
     }
@@ -2078,7 +2088,7 @@ fn the_root_cannot_reopen_while_any_one_holder_survives() {
                 host.save_workspace_counts().unwrap_err().kind(),
                 std::io::ErrorKind::ResourceBusy
             );
-            assert!(!fixture.root.join("workspace/counts").exists());
+            assert!(!stage_dir(&fixture).join("counts").exists());
         }
         assert!(matches!(
             StorageHost::open(&fixture.root, limits(FsConfig::default())),
@@ -2426,6 +2436,32 @@ fn the_newest_retirement_of_a_workspace_is_kept_across_restarts_and_names_no_oth
             ..last
         }]
     );
+}
+
+#[test]
+fn a_rollback_that_frees_space_spares_the_idle_workspace_on_upgrade() {
+    let fixture = Fixture::new();
+    let host = fixture.open(budget(10));
+    put(&channel(&host, "idle"), "keep", b"123456789").unwrap();
+    put(&channel(&host, "active"), "remove", b"x").unwrap();
+    host.save_workspace_counts().unwrap();
+
+    // Older brokers empty every stage at boot and unlink published files without saving counts.
+    let files = walk(&fixture.root.join("workspace/pools"));
+    for path in &files {
+        if path.parent().unwrap().ends_with("stage") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    std::fs::remove_file(files.iter().find(|p| p.ends_with("tree/remove")).unwrap()).unwrap();
+
+    let host = fixture.open(budget(10));
+    put(&channel(&host, "active"), "new", b"y").unwrap();
+    assert_eq!(
+        read_all(&channel(&host, "idle"), "keep").unwrap(),
+        b"123456789"
+    );
+    assert_eq!(host.workspace_used_bytes(), 10);
 }
 
 #[test]
