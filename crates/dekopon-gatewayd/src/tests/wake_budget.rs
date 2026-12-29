@@ -662,17 +662,24 @@ async fn news_too_large_for_the_whole_budget_waits_with_one_notice() {
     followed(&limited.store, anchor());
     let serving = limited.serve().await;
     limited.offered(4).await;
-    assert_eq!(models.requests(), 0);
-    assert_eq!(limited.chat.posted().len(), 1);
     serving.stop().await;
+    assert_eq!(models.requests(), 0);
+    let posted = limited.chat.posted();
+    assert_eq!(posted.len(), 1);
+    assert!(posted[0].contains("whole 1-token budget"), "{posted:?}");
 
+    // A blocking take_due can outlive shutdown, so drop the last store reference here.
+    let mut durable = Arc::clone(&limited.durable);
     let directory = limited.into_directory();
+    wait_until(|| Arc::get_mut(&mut durable).is_some()).await;
+    drop(durable);
+
     let mut next = room(socket(directory.path()), directory, &models);
     let serving = next.serve().await;
     next.posted_once_and_settled(&["done"]).await;
-    assert_eq!(models.requests(), 1);
-    assert!(request(&models, 0).contains("#1 finished"));
     serving.stop().await;
+    assert_eq!(models.requests(), 1);
+    assert_eq!(request(&models, 0).matches("#1 finished").count(), 1);
 }
 
 type Offered = (InboundMessage, Option<crate::wake::DeliveryTicket>);
