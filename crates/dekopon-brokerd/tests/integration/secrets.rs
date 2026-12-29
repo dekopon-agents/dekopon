@@ -655,6 +655,54 @@ async fn a_deployment_whose_secrets_are_all_good_passes_the_check_and_boots_with
 }
 
 #[test]
+fn check_reports_each_unmounted_login_without_reading_the_files() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.bind(
+        GOOD,
+        host,
+        json!({"kind":"secureFile", "path":"/run/private/key"}),
+    );
+    for drn in [REFUSED, UNANSWERED] {
+        fixture.bind(
+            drn,
+            host,
+            json!({
+                "kind": "vaultKv1", "endpoint": "https://vault.example.test",
+                "tokenFile": "/run/bootstrap", "mount": "secret", "path": "app", "key": "value",
+            }),
+        );
+    }
+    let config = fixture.finish(host);
+    let list = fixture.path("mounts");
+    let check = |paths: &[u8]| {
+        write_owner_only(&list, paths);
+        fixture
+            .check_with(&config, &["--mounted-files", list.to_str().unwrap()])
+            .0
+    };
+    let ordinary = fixture.check_with(&config, &[]).0;
+    assert_eq!(ordinary["ok"], true, "{ordinary}");
+    let listed = check(b"/run/private/key\n/run/bootstrap\n/run/spare\n");
+    for key in ["ok", "problems", "warnings"] {
+        assert_eq!(listed[key], ordinary[key], "{listed}");
+    }
+    let missing = |drn, path| format!("{drn} reads {path}, which is not mounted");
+    let key = missing(GOOD, "/run/private/key");
+    let partial = check(b"/run/bootstrap");
+    assert_eq!(partial["ok"], false);
+    assert_eq!(partial["problems"], json!([key]));
+    assert_eq!(
+        check(b"")["problems"],
+        json!([
+            key,
+            missing(REFUSED, "/run/bootstrap"),
+            missing(UNANSWERED, "/run/bootstrap"),
+        ])
+    );
+}
+
+#[test]
 fn both_checks_refuse_the_same_map_revisions_as_boot() {
     let mut fixture = Fixture::new();
     let host = "api.example.test";

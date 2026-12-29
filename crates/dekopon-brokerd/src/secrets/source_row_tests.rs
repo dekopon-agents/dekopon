@@ -261,6 +261,41 @@ const FAULTS: &[(&str, &str, &str)] = &[
 ];
 
 #[test]
+fn mounted_files_check_keeps_literal_paths_in_templated_sources() {
+    use super::SourceShape;
+
+    for (base, field, expected) in [
+        (GITHUB_APP, "appId", "/run/key"),
+        (ONE_PASSWORD, "timeoutMs", "/run/op"),
+        (VAULT_KV1, "timeoutMs", "/run/vault"),
+        (VAULT_KV2, "version", "/run/vault"),
+        (AWS_SECRETS, "timeoutMs", "/run/aws"),
+        (AWS_SSM, "timeoutMs", "/run/aws"),
+        (GCP, "timeoutMs", "/run/gcp"),
+        (AZURE, "timeoutMs", "/run/azure"),
+        (KUBERNETES_API, "timeoutMs", "/run/kube"),
+        (OAUTH2, "timeoutMs", "/run/seed"),
+    ] {
+        let mut source: serde_yaml::Value = serde_yaml::from_str(base).unwrap();
+        if base == OAUTH2 {
+            source["seedPath"] = "/run/seed".into();
+        }
+        let resolved: SourceShape = serde_yaml::from_value(source.clone()).unwrap();
+        source[field] = "{{ .number }}".into();
+        let template: SourceShape = serde_yaml::from_value(source).unwrap();
+        assert_eq!(
+            resolved.login_file().as_deref(),
+            Some(Path::new(expected)),
+            "{base}"
+        );
+        assert_eq!(template.login_file(), resolved.login_file(), "{base}");
+    }
+    let unresolved: SourceShape =
+        serde_yaml::from_str("kind: secureFile\npath: '/run/{{ .file }}'").unwrap();
+    assert_eq!(unresolved.login_file(), None);
+}
+
+#[test]
 fn every_source_reports_its_first_fault_in_row_order() {
     for base in BASES {
         assert_eq!(changed(base, "{}").validate(), Ok(()), "{base}");

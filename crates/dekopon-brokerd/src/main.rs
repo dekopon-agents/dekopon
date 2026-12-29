@@ -213,6 +213,9 @@ struct CheckArgs {
     /// Validate local secret material and fail when a check cannot run.
     #[arg(long)]
     materialized: bool,
+    /// Compare secret map paths with a file listing one mounted path per line, without opening logins.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["diff", "materialized"])]
+    mounted_files: Option<PathBuf>,
     #[arg(
         long,
         value_name = "N",
@@ -897,6 +900,9 @@ fn diff_problem(problem: &dekopon_brokerd::BrokerdError) -> String {
         | BrokerdError::RelaxedVerificationSkipped { .. }
         | BrokerdError::Credentials { .. }
         | BrokerdError::CredentialAccess(_)
+        | BrokerdError::Unmounted { .. }
+        | BrokerdError::MountList(_)
+        | BrokerdError::MountListEncoding { .. }
         | BrokerdError::CheckDirectory { .. }
         | BrokerdError::WorkflowFile(_)
         | BrokerdError::Workflow(_) => problem.to_string(),
@@ -967,7 +973,12 @@ async fn execute_check(check: CheckArgs) -> Result<(), AppError> {
             download_concurrency: check.download_concurrency,
             verification: check.provider_verification,
         });
-    let config = if check.materialized {
+    let config = if let Some(list) = &check.mounted_files {
+        dekopon_brokerd::CheckConfig::MountedFiles {
+            config: &check.config,
+            list,
+        }
+    } else if check.materialized {
         dekopon_brokerd::CheckConfig::Materialized(&check.config)
     } else {
         dekopon_brokerd::CheckConfig::Shapes(&check.config)

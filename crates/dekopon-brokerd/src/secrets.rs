@@ -158,10 +158,24 @@ fn entry_drn<'de, D: serde::Deserializer<'de>>(input: D) -> Result<SecretDrn, D:
 
 enum SourceShape {
     Resolved(SecretSource),
-    Template { persona: bool, subscription: bool },
+    Template {
+        persona: bool,
+        subscription: bool,
+        file: Option<PathBuf>,
+    },
 }
 
 impl SourceShape {
+    fn login_file(&self) -> Option<PathBuf> {
+        let path = match self {
+            Self::Template { file, .. } => file.clone(),
+            Self::Resolved(source @ SecretSource::SecureFile { .. }) => source.material_file(),
+            Self::Resolved(SecretSource::KubernetesTokenRequest { .. }) => None,
+            Self::Resolved(source) => source.bootstrap_path(),
+        }?;
+        (!path.to_string_lossy().contains("{{")).then_some(path)
+    }
+
     fn is_persona(&self) -> bool {
         match self {
             Self::Resolved(source) => source.is_persona(),
@@ -217,10 +231,23 @@ impl<'de> Deserialize<'de> for SourceShape {
                     && value.get("helper").is_none()
                     && value.get("menu").is_none() =>
             {
+                let kind = value.get("kind").and_then(serde_yaml::Value::as_str);
+                let file = match kind {
+                    Some("secureFile") => value.get("path"),
+                    _ => [
+                        "tokenFile",
+                        "credentialsFile",
+                        "privateKey",
+                        "authFile",
+                        "seedPath",
+                    ]
+                    .into_iter()
+                    .find_map(|field| value.get(field)),
+                };
                 Ok(Self::Template {
                     persona,
-                    subscription: value.get("kind").and_then(serde_yaml::Value::as_str)
-                        == Some("chatgptSubscription"),
+                    subscription: kind == Some("chatgptSubscription"),
+                    file: file.and_then(serde_yaml::Value::as_str).map(PathBuf::from),
                 })
             }
             Err(error) => Err(serde::de::Error::custom(error)),
@@ -2131,9 +2158,13 @@ fn material_findings(entry: &SecretEntry, bytes: Vec<u8>) -> Result<Vec<Finding>
     Ok(crate::secret_lints::run(&view).collect())
 }
 
-enum ShapeMode<'a> {
+pub(super) enum ShapeMode<'a> {
     References,
     Check(Option<&'a mut Vec<SecretMapError>>),
+    MountedFiles {
+        paths: &'a BTreeSet<PathBuf>,
+        problems: &'a mut Vec<crate::BrokerdError>,
+    },
 }
 
 pub(super) async fn load_references(
@@ -2144,7 +2175,8 @@ pub(super) async fn load_references(
     read_shapes(path, expected_uid, ShapeMode::References, lints).await
 }
 
-pub(crate) async fn load_shapes(
+#[cfg(test)]
+async fn load_shapes(
     path: &Path,
     expected_uid: u32,
     material_problems: Option<&mut Vec<SecretMapError>>,
@@ -2159,15 +2191,16 @@ pub(crate) async fn load_shapes(
     .await
 }
 
-async fn read_shapes(
+pub(super) async fn read_shapes(
     path: &Path,
     expected_uid: u32,
-    mode: ShapeMode<'_>,
+    mut mode: ShapeMode<'_>,
     lints: &mut Vec<String>,
 ) -> Result<(SecretCatalog, Vec<u8>), SecretMapError> {
-    let (check_structure, mut material_problems) = match mode {
+    let (check_structure, mut material_problems) = match &mut mode {
         ShapeMode::References => (false, None),
-        ShapeMode::Check(problems) => (true, problems),
+        ShapeMode::Check(problems) => (true, problems.take()),
+        ShapeMode::MountedFiles { .. } => (true, None),
     };
     let bytes = read_map_bytes(path, expected_uid, MountedFile::resolve).await?;
     let templated = material_problems.is_none()
@@ -2205,6 +2238,18 @@ async fn read_shapes(
         }
         problems.extend(binding_count_problem(&entry.drn, entry.bindings.len()));
         problems.extend(source_problem(&entry));
+        let mut checked_file = false;
+        if let ShapeMode::MountedFiles { paths, problems } = &mut mode
+            && let Some(path) = entry.source.as_ref().and_then(SourceShape::login_file)
+        {
+            checked_file = true;
+            if !paths.contains(&path) {
+                problems.push(crate::BrokerdError::Unmounted {
+                    drn: entry.drn.clone(),
+                    path,
+                });
+            }
+        }
         if entry.source.as_ref().is_some_and(SourceShape::is_persona) {
             personas.insert(entry.drn.clone());
         }
@@ -2219,8 +2264,13 @@ async fn read_shapes(
             None => BoundSource::Absent,
             Some(SourceShape::Resolved(source)) => BoundSource::Resolved(source),
             Some(SourceShape::Template { .. }) => {
+                let checked = if checked_file {
+                    "its file path, destinations and bindings"
+                } else {
+                    "only its destinations and bindings"
+                };
                 lints.push(format!(
-                    "{} has a templated source here; only its destinations and bindings were checked",
+                    "{} has a templated source here; {checked} were checked",
                     entry.drn
                 ));
                 BoundSource::Templated

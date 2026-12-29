@@ -338,6 +338,7 @@ impl CheckPhase {
 
 pub enum CheckConfig<P> {
     Shapes(P),
+    MountedFiles { config: P, list: P },
     Materialized(P),
 }
 
@@ -353,8 +354,14 @@ pub async fn check<P: AsRef<Path>>(
     workflows: Option<&Path>,
 ) -> CheckReport {
     let started = Instant::now();
-    let (config_path, materialized) = match config.into() {
+    let config = config.into();
+    let mut mounted_files = None;
+    let (config_path, materialized) = match &config {
         CheckConfig::Shapes(path) => (path, false),
+        CheckConfig::MountedFiles { config, list } => {
+            mounted_files = Some(list.as_ref());
+            (config, false)
+        }
         CheckConfig::Materialized(path) => (path, true),
     };
     let mut report = load_candidate(
@@ -362,6 +369,7 @@ pub async fn check<P: AsRef<Path>>(
         Mode::Check {
             providers,
             workflows,
+            mounted_files,
             materialized,
         },
     )
@@ -472,6 +480,7 @@ enum Mode<'a> {
     Check {
         providers: Option<CheckProviders>,
         workflows: Option<&'a Path>,
+        mounted_files: Option<&'a Path>,
         materialized: bool,
     },
     Diff,
@@ -774,6 +783,15 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             None
         }
     };
+    let mounts = if let Mode::Check {
+        mounted_files: Some(path),
+        ..
+    } = mode
+    {
+        keep(&mut report.problems, mounted_files(path, uid).await)
+    } else {
+        None
+    };
     let mut provider_lock_file = None;
     let Some(mut config) = (match config::load_in(config_path, uid, load_mode).await {
         Ok((config, refusal)) => {
@@ -919,7 +937,8 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             .await
         }
         Residents::Check(storage) => {
-            let secrets = check_secrets(&mut config, uid, &mut report, storage).await;
+            let secrets =
+                check_secrets(&mut config, uid, &mut report, storage, mounts.as_ref()).await;
             let storage = match (storage, &config.storage) {
                 (CheckStorage::Scratch, _) => scratch_host(&config, &mut scratch),
                 (CheckStorage::ReadOnly, Some(storage)) => {
@@ -1151,29 +1170,42 @@ impl CheckReport {
     }
 }
 
+async fn mounted_files(path: &Path, uid: u32) -> Result<BTreeSet<PathBuf>, BrokerdError> {
+    let bytes = config::read_not_world_writable(path, uid, config::HARD_MAX_CONFIG_BYTES)
+        .await
+        .map_err(BrokerdError::MountList)?;
+    let list = std::str::from_utf8(&bytes).map_err(|source| BrokerdError::MountListEncoding {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(list.lines().map(PathBuf::from).collect())
+}
+
 async fn check_secrets(
     config: &mut ResolvedConfig,
     uid: u32,
     report: &mut CheckReport,
     storage: CheckStorage,
+    mounted_files: Option<&BTreeSet<PathBuf>>,
 ) -> Option<Secrets> {
     let Some(path) = config.secret_map_path.as_deref() else {
         return Some(Secrets::Shapes(dekopon_broker::SecretCatalog::empty()));
     };
     let mut material_problems = Vec::new();
     let mut lints = Vec::new();
-    let shapes = match storage {
-        CheckStorage::Scratch => {
-            secrets::load_shapes(
-                path,
-                uid,
-                report.materialized.then_some(&mut material_problems),
-                &mut lints,
-            )
-            .await
+    let mode = match storage {
+        CheckStorage::Scratch if let Some(paths) = mounted_files => {
+            secrets::ShapeMode::MountedFiles {
+                paths,
+                problems: &mut report.problems,
+            }
         }
-        CheckStorage::ReadOnly => secrets::load_references(path, uid, &mut lints).await,
+        CheckStorage::Scratch => {
+            secrets::ShapeMode::Check(report.materialized.then_some(&mut material_problems))
+        }
+        CheckStorage::ReadOnly => secrets::ShapeMode::References,
     };
+    let shapes = secrets::read_shapes(path, uid, mode, &mut lints).await;
     report
         .warnings
         .extend(lints.into_iter().map(StartupWarning::SecretLint));
@@ -1181,7 +1213,7 @@ async fn check_secrets(
         .problems
         .extend(material_problems.into_iter().map(BrokerdError::from));
     let (record_references, allow_unreadable) = match storage {
-        CheckStorage::Scratch => (false, !report.materialized),
+        CheckStorage::Scratch => (false, !report.materialized && mounted_files.is_none()),
         CheckStorage::ReadOnly => (true, false),
     };
     match shapes {
@@ -2215,6 +2247,16 @@ pub enum BrokerdError {
     Capabilities {
         problems: Vec<capabilities::CapabilityProblem>,
     },
+    #[error("invalid --mounted-files list")]
+    MountList(#[source] dekopon_core::FileHygieneError),
+    #[error("--mounted-files {path} is not UTF-8")]
+    MountListEncoding {
+        path: PathBuf,
+        #[source]
+        source: std::str::Utf8Error,
+    },
+    #[error("{drn} reads {path}, which is not mounted")]
+    Unmounted { drn: SecretDrn, path: PathBuf },
     #[error("broker private secret map is unavailable or invalid")]
     Secrets(#[from] SecretMapError),
     #[error("broker provider storage could not start")]

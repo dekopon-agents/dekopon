@@ -38,18 +38,25 @@ sticky. Those above `--env-file` and `--log-file` must belong to root or the dae
 
 ## When dekopon refuses its settings
 
-A refused start exits 1; a refused reload keeps the running settings. Both log the reason, and a
-refused start also prints it. Telemetry, when configured, gets it too, unless a start couldn't read
-the settings. Dekopon raises no alarms: that's for whoever runs it. Two cover this:
+A refused start prints the reason and exits 1. A refused reload keeps the running settings.
+Both log the reason and send it to configured telemetry unless startup couldn't read the settings.
+Set two alerts:
 
-- **The process isn't up.** Ask what started it, such as systemd or Kubernetes' available replicas.
-  A broker that never came up can't always say so.
+- **The process isn't up.** Monitor systemd or Kubernetes' available replicas.
 - **The log says `broker.reload.refused` or `gateway.reload.refused`**, until
   `broker.reload.recovered` or `gateway.reload.recovered`; the gateway's never reaches telemetry.
 
-Run both `check`s before a deploy to catch most refusals.
+Run both `check`s before deploying.
 
 ## Kubernetes
+
+In CI, list the broker's mounted paths, one per line. Check them against the secret map
+without installing credentials.
+
+```console
+printf '%s\n' /etc/dekopon/bootstrap /etc/dekopon/private/key > mounts.txt
+dekopon-brokerd check broker.yaml --mounted-files mounts.txt
+```
 
 ```console
 helm upgrade --install dekopon oci://ghcr.io/dekopon-agents/charts/dekopon \
