@@ -2233,6 +2233,14 @@ async fn command_broker(
     )
     .await
     .expect("command fixtures");
+    broker_with_commands(registry, sets, policy)
+}
+
+fn broker_with_commands(
+    registry: dekopon_broker_host::BrokerProviderRegistry,
+    sets: &[(&str, ConstraintSet)],
+    policy: &str,
+) -> Broker {
     let world = PolicyWorld::new(
         ["maintainer", "reader"].map(|id| id.parse().unwrap()),
         registry
@@ -2344,6 +2352,134 @@ async fn running_a_word_matches_the_full_vocabulary_for_each_principal_agent_and
                 }
             }
         }
+    }
+}
+
+async fn wide_broker(granted: &[String], missing: &[String]) -> Broker {
+    let manifest = serde_json::json!({
+        "apiVersion": "dekopon.dev/provider/v1alpha1",
+        "id": "wide",
+        "description": "Many actions",
+        "commandWords": ["wide"],
+        "capabilities": granted.iter().chain(missing).rev().map(|id| serde_json::json!({
+            "id": id,
+            "description": "one",
+            "inputSchema": {"type": "object"},
+        })).collect::<Vec<_>>(),
+    });
+    let provider = command_provider(
+        &manifest.to_string(),
+        r#"{"outcome":"rendered","stdout":"Wide help\n","stderr":"","status":0}"#,
+    );
+    let registry = dekopon_broker_host::BrokerProviderRegistry::load(
+        [provider.path()],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .expect("wide provider");
+    let set = ConstraintSet {
+        provider: "wide".parse().unwrap(),
+        ..cli_probe_set()
+    };
+    let sets = granted
+        .iter()
+        .map(|id| (id.as_str(), set.clone()))
+        .collect::<Vec<_>>();
+    broker_with_commands(
+        registry,
+        &sets,
+        r#"@id("all") permit(principal, action, resource);"#,
+    )
+}
+
+fn action_names(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| format!("wide.action-{index:03}"))
+        .collect()
+}
+
+fn boundary_actions(bytes: usize) -> Vec<String> {
+    let mut names = action_names(90);
+    let padding = bytes - names.join(", ").len();
+    names[0].push_str(&"x".repeat(padding));
+    assert_eq!(names.join(", ").len(), bytes);
+    names
+}
+
+#[tokio::test]
+async fn chat_help_counts_missing_actions_only_above_1536_bytes() {
+    use dekopon_broker_host::CommandRunOutcome;
+
+    let granted = ["wide.get", "wide.list", "wide.show"].map(str::to_owned);
+    let listed = |names: &[String]| {
+        format!(
+            "Wide help\nIn this plugin but not granted in this chat: {}.\n",
+            names.join(", ")
+        )
+    };
+    let counted = |missing: usize, total: usize| {
+        format!(
+            "Wide help\n{missing} of this plugin's {total} actions aren't granted in this chat. `cap --list` shows what is.\n"
+        )
+    };
+    let sixty = action_names(60);
+    let at_limit = boundary_actions(1536);
+    for (missing, expected) in [
+        (&action_names(197), counted(197, 200)),
+        (&sixty, listed(&sixty)),
+        (&at_limit, listed(&at_limit)),
+        (&boundary_actions(1537), counted(90, 93)),
+    ] {
+        let broker = wide_broker(&granted, missing).await;
+        let context = member_context();
+        let (_, _, pages) = broker.capability_view(&context);
+        assert_eq!(pages["wide"], expected);
+        assert_eq!(
+            broker
+                .run_command(&context, None, None, "wide", &["--help".to_owned()], false)
+                .await
+                .unwrap(),
+            CommandRunOutcome::Rendered {
+                stdout: expected,
+                stderr: String::new(),
+                status: 0,
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn proposal_refusal_counts_granted_actions_only_above_1536_bytes() {
+    let denied = "wide.write".parse().unwrap();
+    let at_limit = boundary_actions(1536);
+    for (granted, others) in [
+        (
+            &action_names(131),
+            "131 other actions are: `cap --list` shows them.".to_owned(),
+        ),
+        (
+            &action_names(3),
+            "Granted here: wide.action-000, wide.action-001, wide.action-002.".to_owned(),
+        ),
+        (&at_limit, format!("Granted here: {}.", at_limit.join(", "))),
+        (
+            &boundary_actions(1537),
+            "90 other actions are: `cap --list` shows them.".to_owned(),
+        ),
+    ] {
+        let broker = wide_broker(granted, &["wide.write".to_owned()]).await;
+        let refusal = broker
+            .proposal_refusal(&member_context(), None, None, "wide", &denied)
+            .unwrap();
+        if granted.len() == 131 {
+            assert!(refusal.len() < 400);
+        }
+        assert_eq!(
+            refusal,
+            format!(
+                "dekopon-shell: wide: wide.write isn't granted in this chat. {others} `wide --help` shows command syntax.\n"
+            )
+        );
     }
 }
 
@@ -2460,15 +2596,19 @@ fn aliased_fs_provider() -> tempfile::NamedTempFile {
     })
     .to_string();
     let proposed = r#"{"outcome":"proposed","capability":"fs.list","input":{}}"#;
+    command_provider(&manifest, proposed)
+}
+
+fn command_provider(manifest: &str, outcome: &str) -> tempfile::NamedTempFile {
     let wat = format!(
         r#"(component
             (core module $m
                 (memory (export "memory") 1)
                 (data (i32.const 0) "{manifest_at}")
-                (data (i32.const 8) "{proposed_at}")
+                (data (i32.const 8) "{outcome_at}")
                 (data (i32.const 64) "{manifest}")
-                (data (i32.const 2048) "{proposed}")
-                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096)
+                (data (i32.const 32768) "{outcome}")
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 36864)
                 (func (export "describe") (result i32) i32.const 0)
                 (func (export "invoke") (param i32 i32 i32 i32) (result i32) i32.const 16)
                 (func (export "command") (param i32 i32 i32) (result i32) i32.const 8))
@@ -2480,9 +2620,9 @@ fn aliased_fs_provider() -> tempfile::NamedTempFile {
             (func (export "run-command") (param "argv" (list string)) (param "stdin-piped" bool) (result string)
                 (canon lift (core func $i "command") (memory (core memory $i "memory")) (realloc (core func $i "realloc")))))"#,
         manifest_at = manifest_descriptor(64, manifest.len()),
-        proposed_at = manifest_descriptor(2048, proposed.len()),
+        outcome_at = manifest_descriptor(32768, outcome.len()),
         manifest = hex(manifest.as_bytes()),
-        proposed = hex(proposed.as_bytes()),
+        outcome = hex(outcome.as_bytes()),
     );
     let mut provider = tempfile::NamedTempFile::new().unwrap();
     std::io::Write::write_all(
