@@ -89,18 +89,17 @@ locator, and is evicted with its record.
 
 ## Who the history replays to
 
-`chatMemory.continuityPolicy` governs every agent's journal replay and record reads.
-Direct messages belong to their sender. Ordinary channels share history.
-Both require matching grants under `paranoid`.
+Direct messages belong to their sender. Ordinary channels share history. Both require matching
+grants under `paranoid`. With `relaxed`, even speakers with fewer grants see shared results and files.
 
-With `relaxed`, conversations and files survive grant changes. Even participants with fewer tools
-can see others' results and files in shared threads. Fetched text can steer later turns.
-
-With storage, registered participants in Slack group DMs and invited or followed private threads
-share turns, tool results and record reads across grants. Quoted posts from unregistered speakers
-can steer how the model uses a member's grants. Tool-step reasoning requires matching grants.
+With storage, registered speakers in Slack group DMs and invited or followed private threads share
+turns, tool results and record reads across grants. Quoted posts from unregistered speakers can
+steer how the agent uses members' grants. Tool-step reasoning requires matching grants.
 Private threads stay separate. Group DMs share by thread unless `memory.level: channel` pools them.
 Only the current file list identifies usable files.
+
+Anyone sharing history can continue a finished subagent with what it read for the first speaker.
+Under `paranoid`, grants must match even in Slack rooms.
 
 ## Big script results
 

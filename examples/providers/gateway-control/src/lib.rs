@@ -22,9 +22,9 @@ use spawn::{Spawn, SpawnInput};
 const MODELS_HINT: &str =
     "[if agent.models] run `dekopon agent models` to see what you can use (one request)";
 
-const LOGS: &str = "[if agent.logs] Run `dekopon agent list`, then `dekopon agent logs s7` with an ID it shows. Each costs one call and returns up to 64 KiB. Pipe through grep or tail to keep less in chat.";
+const LOGS: &str = "[if agent.logs] `dekopon agent list` shows subagents in this chat. `dekopon agent logs s7` shows only runs you started. Each costs one call and returns up to 64 KiB. Pipe through grep or tail to keep less in chat.";
 
-const PICKUP: &str = "[if agent.message] Find the ID under the answer or in `jobs`. Run `dekopon agent message s7 \"Which test covers it?\"` to steer its next step or continue on the same model with your remaining budget. Use & for a background answer.";
+const PICKUP: &str = "[if agent.message] If a finished subagent here already looked into this, message its ID whoever started it. It keeps what it read. Find the ID under the answer or in `jobs`. Run `dekopon agent message s7 \"Which test covers it?\"` to steer its next step or continue on the same model with your remaining budget. Use & for a background answer.";
 
 struct Control;
 
@@ -58,10 +58,10 @@ enum Resource {
 
 #[derive(Subcommand)]
 enum AgentOperation {
-    /// [if agent.logs] List your running and ended subagents in this chat, newest first
+    /// [if agent.logs] List running and ended subagents in this chat, newest first
     #[command(after_help = LOGS)]
     List,
-    /// [if agent.logs] Read a subagent's messages, commands, results and replies, including completed steps while it runs
+    /// [if agent.logs] Read messages, commands, results and replies from your runs, including completed steps while running
     #[command(after_help = format!("{LOGS}\n[if agent.logs] For older steps, follow the first line, for example `dekopon agent logs s7 --before 41`."))]
     Logs(logs::Log),
     /// [if agent.inspect] Show this route's model and limits or check which config files are live

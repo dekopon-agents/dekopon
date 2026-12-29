@@ -419,6 +419,11 @@ impl ModelClient {
                 return Err(InferenceError::Cancelled);
             }
             let waiting = Instant::now();
+            #[cfg(feature = "test-support")]
+            tracing::debug!(
+                event = "model_retry_wait",
+                delay_ms = (wake - now).as_millis() as u64
+            );
             control.run(sleep_until(wake.min(deadline))).await?;
             if Instant::now() >= deadline {
                 return Err(error);

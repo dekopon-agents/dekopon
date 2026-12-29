@@ -275,7 +275,7 @@ async fn discord_uses_each_send_name_in_the_payload_and_multipart_upload() {
         json!({
             "id": "444444444444444444",
             "channel_id": DISCORD_CHANNEL,
-            "attachments": DELIVERY_NAMES.map(|name| json!({"id": "555555555555555555", "filename": name})),
+            "attachments": [{"id": "555555555555555555"}],
         })
     });
     let mut inbound = message("Send files");
@@ -289,24 +289,21 @@ async fn discord_uses_each_send_name_in_the_payload_and_multipart_upload() {
         .iter()
         .filter(|(_, body)| body.contains("name=\"files["))
         .collect();
-    let [(_, body)] = uploads.as_slice() else {
-        panic!("expected one Discord upload: {calls:?}")
-    };
-    let mut payload =
-        serde_json::Deserializer::from_str(&body[body.find('{').unwrap()..]).into_iter::<Value>();
-    let payload = payload.next().unwrap().unwrap();
-    assert_eq!(
-        payload["attachments"].as_array().unwrap().len(),
-        DELIVERY_NAMES.len()
-    );
-    for (index, name) in DELIVERY_NAMES.iter().enumerate() {
-        assert_eq!(payload["attachments"][index]["filename"], *name);
+    assert_eq!(uploads.len(), DELIVERY_NAMES.len());
+    for ((_, body), name) in uploads.iter().zip(DELIVERY_NAMES) {
+        let mut payload = serde_json::Deserializer::from_str(&body[body.find('{').unwrap()..])
+            .into_iter::<Value>();
+        let payload = payload.next().unwrap().unwrap();
+        assert_eq!(
+            payload["attachments"],
+            json!([{"id":0,"filename":name,"description":"Attachment"}])
+        );
         assert!(
-            body.contains(&format!("name=\"files[{index}]\"; filename=\"{name}\"")),
+            body.contains(&format!("name=\"files[0]\"; filename=\"{name}\"")),
             "{body}"
         );
     }
-    assert!(body.contains("image/svg+xml"));
+    assert!(uploads[2].1.contains("image/svg+xml"));
     assert_eq!(dispatched(&capture, "true"), ids(1..=3));
 }
 
@@ -368,13 +365,17 @@ async fn discord_delivers_the_whole_answer_when_it_rewrites_a_filename() {
         .iter()
         .filter(|(path, _)| path.ends_with("/messages"))
         .collect();
-    assert_eq!(posts.len(), 2);
+    assert_eq!(posts.len(), 3);
     assert!(
         posts[0]
             .1
             .contains("name=\"files[0]\"; filename=\"June notes.txt\"")
     );
-    assert!(!posts[1].1.contains("name=\"files["));
+    assert!(
+        posts[1..]
+            .iter()
+            .all(|(_, body)| !body.contains("name=\"files["))
+    );
     let text: String = posts
         .iter()
         .filter_map(|(_, body)| answer_text(body))
@@ -835,8 +836,7 @@ enum FailedPart {
     FirstPhoto,
     BeforeLongText,
     PhotoUnconfirmed,
-    PhotoRefused,
-    PhotoRefusedAtRestart,
+    PhotoRefused(Option<usize>),
     TextUnconfirmed,
 }
 
@@ -844,7 +844,7 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
     let (attempt, response) = match failure {
         FailedPart::FirstPhoto | FailedPart::BeforeLongText => (1, Reply::Silence),
         FailedPart::PhotoUnconfirmed => (2, Reply::Silence),
-        FailedPart::PhotoRefused | FailedPart::PhotoRefusedAtRestart => (2, Reply::Refuses),
+        FailedPart::PhotoRefused(_) => (2, Reply::Refuses),
         FailedPart::TextUnconfirmed => (4, Reply::Silence),
     };
     let (capture, _guard) = capture_spans();
@@ -854,10 +854,9 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
     let (broker, _observed) = stub_broker_assets(directory.path(), replies).await;
     let text = match failure {
         FailedPart::BeforeLongText | FailedPart::TextUnconfirmed => "Three kittens. ".repeat(80),
-        FailedPart::FirstPhoto
-        | FailedPart::PhotoUnconfirmed
-        | FailedPart::PhotoRefused
-        | FailedPart::PhotoRefusedAtRestart => "Three kittens.".to_owned(),
+        FailedPart::FirstPhoto | FailedPart::PhotoUnconfirmed | FailedPart::PhotoRefused(_) => {
+            "Three kittens.".to_owned()
+        }
     };
     let models = three_image_models(&text);
     let journal = temporary();
@@ -878,13 +877,16 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
         let method = path.rsplit('/').next().unwrap();
         calls.push((method.to_owned(), body.to_owned()));
         let sent = calls.iter().filter(|(method, _)| method != "media").count();
+        if let FailedPart::PhotoRefused(Some(at)) = failure
+            && method != "media"
+            && sent == at
+        {
+            let folder = running.directory().unwrap();
+            assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+            running.leave_files();
+            assert!(gate.stop_for_shutdown().is_empty());
+        }
         let reply = if method != "media" && sent == attempt {
-            if matches!(failure, FailedPart::PhotoRefusedAtRestart) {
-                let folder = running.directory().unwrap();
-                assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
-                running.leave_files();
-                assert!(gate.stop_for_shutdown().is_empty());
-            }
             response
         } else {
             Reply::Takes
@@ -902,17 +904,14 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
         Arc::clone(&driver),
     )
     .await;
-    if matches!(
-        failure,
-        FailedPart::PhotoRefused | FailedPart::PhotoRefusedAtRestart
-    ) {
+    if matches!(failure, FailedPart::PhotoRefused(_)) {
         let delivered = capture.events_where(
             "dekopon_gatewayd::audit",
             &[("audit.event", "reply.delivered"), ("outcome", "answered")],
         );
         assert_eq!(delivered.len(), 1);
     }
-    let runner = if matches!(failure, FailedPart::PhotoRefusedAtRestart) {
+    let runner = if matches!(failure, FailedPart::PhotoRefused(Some(_))) {
         drop(runner);
         assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
         start(broker)
@@ -924,7 +923,15 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
 
     let case = format!("{service:?} {failure:?}");
     let calls = calls.lock();
-    check_photo_requests(&calls, attempt, &case);
+    check_photo_requests(
+        &calls,
+        if matches!(failure, FailedPart::PhotoRefused(_)) {
+            3
+        } else {
+            attempt
+        },
+        &case,
+    );
     let (errors, notices): ([_; 3], &[_]) = match failure {
         FailedPart::TextUnconfirmed => {
             let first_text = calls
@@ -952,9 +959,9 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
                 "may not have arrived: asset-2.png (chat-asset:2)",
             ],
         ),
-        FailedPart::PhotoRefused | FailedPart::PhotoRefusedAtRestart => (
-            [None, Some("upload failed"), Some("upload failed")],
-            &["did not complete: asset-2.png (chat-asset:2), asset-3.png (chat-asset:3)"],
+        FailedPart::PhotoRefused(_) => (
+            [None, Some("upload failed"), None],
+            &["did not complete: asset-2.png (chat-asset:2)"],
         ),
     };
     assert_eq!(models.requests(), 4, "{case}");
@@ -986,15 +993,15 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
 fn check_photo_requests(calls: &[(String, String)], attempt: usize, case: &str) {
     let files: Vec<_> = calls
         .iter()
-        .filter(|(method, _)| matches!(method.as_str(), "sendPhoto" | "media"))
+        .filter(|(_, body)| body.contains("filename="))
         .collect();
     assert_eq!(files.len(), attempt.min(3), "{case}");
     for (index, (_, body)) in files.iter().enumerate() {
         assert!(body.contains(&format!("image {}", index + 1)), "{case}");
     }
-    let sends = calls.iter().filter(|(method, body)| {
-        method == "sendPhoto" || (method == "messages" && answer_text(body).is_none())
-    });
+    let sends = calls
+        .iter()
+        .filter(|(method, body)| method != "media" && answer_text(body).is_none());
     assert_eq!(sends.count(), files.len(), "{case}");
 }
 
@@ -1014,6 +1021,13 @@ fn check_photo_answer(
         ),
         "{case}"
     );
+    if matches!(failure, FailedPart::PhotoRefused(_)) {
+        assert_eq!(
+            calls.iter().filter(|(_, body)| body.contains(text)).count(),
+            1,
+            "{case}"
+        );
+    }
     let mut lines: Vec<_> = calls
         .iter()
         .filter_map(|(_, body)| answer_text(body))
@@ -1021,18 +1035,13 @@ fn check_photo_answer(
     assert!(lines.pop().unwrap().starts_with("next"));
     let opening = &prompt.last().unwrap().1;
     match failure {
-        FailedPart::PhotoRefused
-        | FailedPart::PhotoRefusedAtRestart
-        | FailedPart::PhotoUnconfirmed => {
-            let line = if matches!(
-                failure,
-                FailedPart::PhotoRefused | FailedPart::PhotoRefusedAtRestart
-            ) {
-                "Not attached: asset-2.png, asset-3.png"
+        FailedPart::PhotoRefused(_) | FailedPart::PhotoUnconfirmed => {
+            let expected: &[&str] = if matches!(failure, FailedPart::PhotoRefused(_)) {
+                &["Not attached: asset-2.png"]
             } else {
-                "Not attached: asset-3.png\nI may not have attached: asset-2.png."
+                &["Not attached: asset-3.png\nI may not have attached: asset-2.png."]
             };
-            assert_eq!(lines, [line], "{case}");
+            assert_eq!(lines, expected, "{case}");
             assert!(
                 prompt
                     .iter()
@@ -1049,11 +1058,19 @@ fn check_photo_answer(
             );
         }
         FailedPart::BeforeLongText => {
-            assert_eq!(lines, ["I couldn't deliver my answer."], "{case}");
-            assert!(
-                opening.contains("Your previous answer was not delivered"),
-                "{case}: {opening}"
+            assert_eq!(lines.len(), 2, "{case}");
+            assert!(lines[0].starts_with(text.trim_end()), "{case}");
+            assert_eq!(
+                lines[1],
+                "Not attached: asset-2.png, asset-3.png\nI may not have attached: asset-1.png."
             );
+            assert!(
+                prompt
+                    .iter()
+                    .any(|(role, kept)| role == "assistant" && kept.trim_end() == text.trim_end()),
+                "{case}"
+            );
+            assert!(!opening.contains("previous answer"), "{case}: {opening}");
         }
         FailedPart::TextUnconfirmed => {}
     }
@@ -1067,7 +1084,7 @@ async fn silence_on_the_first_photo_leaves_later_files_unsent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn silence_on_the_first_photo_does_not_make_unsent_words_uncertain() {
+async fn silence_on_a_photo_without_a_caption_still_sends_the_words() {
     for service in [Service::WhatsApp, Service::Telegram] {
         partial_final_reply(service, FailedPart::BeforeLongText).await;
     }
@@ -1091,13 +1108,15 @@ async fn a_text_failure_after_every_photo_still_records_each_photo_dispatched() 
 }
 
 fn answer_text(request: &str) -> Option<String> {
-    let start = request.find('{')?;
-    let mut json = serde_json::Deserializer::from_str(&request[start..]).into_iter::<Value>();
-    let body = json.next()?.ok()?;
+    if request.starts_with("--") {
+        return None;
+    }
+    let body = serde_json::from_str::<Value>(request).expect("a JSON message or multipart upload");
     [
         &body["text"],
         &body["text"]["body"],
         &body["embeds"][0]["description"],
+        &body["content"],
     ]
     .into_iter()
     .find_map(|text| text.as_str().map(str::to_owned))
@@ -1237,16 +1256,18 @@ async fn kept_answer_with_a_file(reply: ReplyTarget, driver: Arc<dyn ChatDriver>
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_photo_failure_after_an_earlier_photo_records_only_the_delivered_one() {
+async fn a_refusal_after_a_caption_sends_only_the_notice_and_the_next_photo() {
     for service in [Service::Telegram, Service::WhatsApp] {
-        partial_final_reply(service, FailedPart::PhotoRefused).await;
+        partial_final_reply(service, FailedPart::PhotoRefused(None)).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restart_during_the_second_photo_does_not_resume_a_delivered_caption() {
-    for service in [Service::Telegram, Service::WhatsApp] {
-        partial_final_reply(service, FailedPart::PhotoRefusedAtRestart).await;
+async fn a_restart_during_a_photo_finishes_the_caption_remaining_files_and_notice() {
+    for service in [Service::Telegram, Service::WhatsApp, Service::Discord] {
+        for at in [1, 2] {
+            partial_final_reply(service, FailedPart::PhotoRefused(Some(at))).await;
+        }
     }
 }
 

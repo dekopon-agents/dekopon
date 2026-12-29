@@ -369,9 +369,9 @@ pub(crate) struct Subscription {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    conclusions: Vec<GithubWord>,
+    pub(crate) conclusions: Vec<GithubWord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    branches: Vec<GitRefName>,
+    pub(crate) branches: Vec<GitRefName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_heard_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -548,6 +548,10 @@ impl Subscription {
     fn append_runs(&mut self, events: Vec<Waiting>, omitted: usize) {
         self.targets.news.extend(events);
         self.later_omitted = self.later_omitted.saturating_add(omitted);
+    }
+
+    pub(crate) fn has_script(&self) -> bool {
+        self.check.is_some()
     }
 
     pub(crate) fn links(&self) -> &[GithubLink] {

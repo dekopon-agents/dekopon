@@ -13,6 +13,8 @@ description: Use when work could be split up or handed over. Compares doing it y
 
 A few steps are usually cheaper to do than to explain.
 
+If a finished subagent here already looked into this, message its ID whoever started it. It keeps what it read.
+
 ## A subagent that might have questions
 
 Start it as a job and end your script. If you know what it may lack, say so in the task:

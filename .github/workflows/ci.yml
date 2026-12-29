@@ -36,10 +36,10 @@ jobs:
       run_chart: ${{ steps.classify.outputs.run_chart }}
       run_docs: ${{ steps.classify.outputs.run_docs }}
     steps:
-      - name: Check out source and history
+      - name: Check out source and parents
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 2
       - name: Classify changed paths
         id: classify
         shell: bash
@@ -48,6 +48,12 @@ jobs:
           HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
+          for sha in "${BASE_SHA:?}" "${HEAD_SHA:?}"; do
+            if ! git cat-file -e "$sha"; then
+              git fetch --no-tags --depth=1 origin "$sha"
+            fi
+            git cat-file -e "$sha^{commit}"
+          done
           git diff --name-only --no-renames -z "$BASE_SHA" "$HEAD_SHA" >"$RUNNER_TEMP/changed-paths"
           python3 .github/scripts/classify_ci_changes.py <"$RUNNER_TEMP/changed-paths" | tee -a "$GITHUB_OUTPUT"
 
@@ -55,7 +61,7 @@ jobs:
     concurrency:
       group: ci-${{ github.event_name == 'push' && 'main' || github.run_id }}-lint
       queue: max
-    name: lint and check release CLIs
+    name: format and lint
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     env: &quality-env
@@ -91,11 +97,58 @@ jobs:
         run: cargo fmt --all --check
       - name: Lint all targets
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  release_check:
+    concurrency: &release-slot
+      group: ci-${{ github.event_name == 'push' && 'main-shard-1' || format('{0}-release', github.run_id) }}
+      queue: max
+    name: check release CLIs
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    env: *quality-env
+    steps:
+      - *checkout
+      - *install-rust
+      - *configure-sccache
+      - *restore-registry
       # Release-profile compile gate; tag workflows still perform the final linked builds.
       - name: Check release CLIs
         run: cargo check --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console
 
   # Missing classifier output is not false, so classification failures fall back to full CI.
+  examples:
+    concurrency: *release-slot
+    name: provider examples
+    timeout-minutes: 15
+    needs: changes
+    if: &rust-check ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_rust != 'false' }}
+    runs-on: ubuntu-24.04
+    env: *quality-env
+    steps:
+      - *checkout
+      - *install-rust
+      - *configure-sccache
+      - *restore-registry
+      - name: Format, lint, and test Rust provider examples
+        env:
+          CARGO_TARGET_DIR: target/provider-example-native
+        run: |
+          manifest=examples/providers/Cargo.toml
+          cargo fmt --all --manifest-path "$manifest" -- --check
+          cargo clippy --locked --workspace --manifest-path "$manifest" --all-targets -- -D warnings
+          cargo test --locked --workspace --manifest-path "$manifest"
+      - name: Install Rust provider target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Check Rust provider examples
+        env:
+          CARGO_TARGET_DIR: target/provider-example
+        run: |
+          cargo check --locked --workspace --manifest-path examples/providers/Cargo.toml \
+            --target wasm32-unknown-unknown
+      - name: Check guest host-interface bindings for Wasm
+        run: |
+          cargo check --locked -p dekopon-provider-sdk --target wasm32-unknown-unknown
+
   quality_checks:
     concurrency: &checks-slot
       group: ci-${{ github.event_name == 'push' && 'main-lint' || format('{0}-checks', github.run_id) }}
@@ -103,7 +156,7 @@ jobs:
     name: quality checks (stable)
     timeout-minutes: 15
     needs: changes
-    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_rust != 'false' }}
+    if: *rust-check
     runs-on: ubuntu-24.04
     env: *quality-env
     steps:
@@ -142,25 +195,6 @@ jobs:
           fi
       - name: Test daemon dependency boundary gates
         run: python3 .github/scripts/test_daemon_dependency_gates.py
-      - name: Format, lint, and test Rust provider examples
-        env:
-          CARGO_TARGET_DIR: target/provider-example-native
-        run: |
-          manifest=examples/providers/Cargo.toml
-          cargo fmt --all --manifest-path "$manifest" -- --check
-          cargo clippy --locked --workspace --manifest-path "$manifest" --all-targets -- -D warnings
-          cargo test --locked --workspace --manifest-path "$manifest"
-      - name: Install Rust provider target
-        run: rustup target add wasm32-unknown-unknown
-      - name: Check Rust provider examples
-        env:
-          CARGO_TARGET_DIR: target/provider-example
-        run: |
-          cargo check --locked --workspace --manifest-path examples/providers/Cargo.toml \
-            --target wasm32-unknown-unknown
-      - name: Check guest host-interface bindings for Wasm
-        run: |
-          cargo check --locked -p dekopon-provider-sdk --target wasm32-unknown-unknown
       - name: Check dekopon-telemetry without the exporter feature
         run: |
           cargo clippy --locked -p dekopon-telemetry --all-targets -- -D warnings
@@ -429,13 +463,15 @@ jobs:
   quality:
     concurrency: *checks-slot
     name: quality (stable)
-    needs: [changes, lint, quality_checks, test, arm64_components, wasmtime_optimization, chart, docs]
+    needs: [changes, lint, release_check, examples, quality_checks, test, arm64_components, wasmtime_optimization, chart, docs]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - name: Require stable quality lanes
         shell: bash
         env:
+          RELEASE_RESULT: ${{ needs.release_check.result }}
+          EXAMPLES_RESULT: ${{ needs.examples.result }}
           LINT_RESULT: ${{ needs.lint.result }}
           RUN_RUST: ${{ needs.changes.outputs.run_rust }}
           RUN_CHART: ${{ needs.changes.outputs.run_chart }}
@@ -449,10 +485,12 @@ jobs:
         run: |
           set -euo pipefail
           test "$LINT_RESULT" = success
+          test "$RELEASE_RESULT" = success
           if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
             exit 0
           fi
           if [ "$RUN_RUST" != false ]; then
+            test "$EXAMPLES_RESULT" = success
             test "$CHECKS_RESULT" = success
             test "$TESTS_RESULT" = success
             test "$ARM64_RESULT" = success

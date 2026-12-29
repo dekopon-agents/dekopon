@@ -2005,11 +2005,14 @@ impl Live {
         }
         let driver = Arc::clone(&self.driver);
         if let Terminal::Answered(reply) = &terminal
-            && driver.slack().is_some()
             && !in_place
             && !reply.images.is_empty()
         {
-            self.cancellation.start_delivery();
+            if driver.slack().is_some() {
+                self.cancellation.start_delivery();
+            } else {
+                self.cancellation.start_attachment_delivery();
+            }
         }
         if let Terminal::Answered(reply) = &mut terminal
             && driver.slack().is_some()
@@ -2887,8 +2890,30 @@ async fn send_answer(
         slack
             .answer(target, reply, cancellation, &mut Sent::new(&mut receipt))
             .await
-    } else {
+    } else if reply.images.is_empty() {
         driver.send(target, reply, &mut receipt).await
+    } else {
+        receipt.answer_until(cancellation.signal());
+        let result = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(TransportError::AnswerStopped),
+            result = driver.send(target, reply, &mut receipt) => result,
+        };
+        match result {
+            Err(stop @ TransportError::AnswerStopped) => match receipt.rest() {
+                Attempt::Confirmed => {
+                    receipt.dismiss_files_line();
+                    Ok(())
+                }
+                Attempt::Unconfirmed => Err(TransportError::Unclear(Box::new(stop))),
+                Attempt::Held | Attempt::Refused => Err(stop),
+            },
+            Err(error) if error.fate() == PostFate::Refused => Err(error),
+            result => {
+                receipt.refusals_reported();
+                result
+            }
+        }
     };
     Delivery::of(result, receipt, target.service())
 }

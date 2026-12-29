@@ -135,8 +135,11 @@ async fn a_job_whose_process_cannot_hold_the_variables_runs_in_the_foreground_an
     );
     assert!(result.contains("\"outcome\":\"succeeded\""), "{result}");
     assert_eq!(chat.jobs.free_permits(), 3);
+    assert_eq!(
+        chat.notices.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
     assert_eq!(chat.run("echo next & wait").output, "[2]\nnext");
-    assert!(chat.notices.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
