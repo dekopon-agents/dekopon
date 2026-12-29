@@ -1417,3 +1417,102 @@ fn failures_count_repeats_and_list_eight_distinct_exits_in_completion_order() {
         );
     }
 }
+
+#[test]
+fn a_helpers_eight_entries_count_repeats_across_scripts_and_jobs_before_truncation() {
+    let mut counts = dekopon_shell::CommandCounts::default();
+    for script in [
+        "gh 9",
+        "{ for s in 1 2 3 4 5 6 7 8 9 10 1; do gh $s; done; true; } & wait 1; jobs --result 1",
+        "{ gh X | jq . & wait; } & wait",
+    ] {
+        let mut result = interpreter(Limits::default()).run(script, &Provider::default());
+        counts.collect(&mut result.failed_commands);
+    }
+    assert_eq!(
+        counts.summary().as_deref(),
+        Some(
+            "gh exit 9 ×2, gh exit 1 ×2, gh exit 2, gh exit 3, gh exit 4, gh exit 5, gh exit 6, gh exit 7, and 2 more"
+        )
+    );
+}
+
+#[test]
+fn wait_names_only_the_job_exits_the_script_did_not_test_or_return() {
+    for (script, exit, failures) in [
+        ("gh X & wait $!", 3, None),
+        ("gh X & wait $! || echo failed", 0, None),
+        ("gh X & wait 1 1", 3, None),
+        ("gh X & wait 1; wait 1 || true", 0, None),
+        ("gh X & git 4 & wait", 4, Some("job 1 exit 3")),
+        (
+            "gh X & git 4 & wait; echo",
+            0,
+            Some("job 1 exit 3, job 2 exit 4"),
+        ),
+        ("gh X & git 4 & wait 2 1 || true", 0, Some("job 2 exit 4")),
+        ("gh X & wait 1 4 || true", 0, Some("job 1 exit 3")),
+        ("gh X & wait 1 | cat", 0, Some("job 1 exit 3")),
+        (
+            "set -o pipefail; { gh X & git 4; } | cat",
+            4,
+            Some("job 1 exit 3"),
+        ),
+        ("gh X & x=$(wait $!) || true", 0, None),
+        (
+            "{ gh X; exit 4; } & wait || true",
+            0,
+            Some("job 1: gh exit 3"),
+        ),
+        (
+            "{ gh X; exit 4; } & wait; true",
+            0,
+            Some("job 1: gh exit 3, job 1 exit 4"),
+        ),
+        ("{ gh X | jq . & wait; } & wait", 0, None),
+    ] {
+        let outcome = interpreter(Limits::default()).run(script, &Provider::default());
+        assert_eq!(outcome.exit_code.get(), exit, "{script}: {outcome:?}");
+        assert_eq!(
+            outcome.failed_commands.line(),
+            failures.map(|items| format!("[failed, script continued: {items}]")),
+            "{script}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn a_jobs_failures_stay_out_of_wait_output_substitutions_and_result_pipes() {
+    let line = "[failed, script continued: job 1: gh exit 3]";
+    let start = "no background slots here, so this job runs in the foreground";
+    for (script, output) in [
+        (
+            "gh X | jq . & echo ok & wait",
+            format!("{start}\n[1]\n{start}\n[2]\nerror\nok"),
+        ),
+        (
+            r#"gh X | jq . & x=$(wait $!); echo "<$x>""#,
+            format!("{start}\n[1]\nerror\n<>"),
+        ),
+        (
+            "gh X | jq . & wait; jobs --result 1 | jq -r .output",
+            format!("{start}\n[1]\nerror\nerror"),
+        ),
+    ] {
+        let outcome = interpreter(Limits::default()).run(script, &Provider::default());
+        assert_eq!(outcome.output, output, "{script}");
+        assert_eq!(
+            outcome.failed_commands.line().as_deref(),
+            Some(line),
+            "{script}"
+        );
+    }
+    let outcome = interpreter(Limits::default())
+        .run("gh X | jq . & jobs --result 1 | cat", &Provider::default());
+    let json: serde_json::Value =
+        serde_json::from_str(outcome.output.lines().last().unwrap()).unwrap();
+    assert_eq!(json["output"], "error");
+    assert!(!outcome.output.contains("failed_commands"));
+    assert!(!outcome.output.contains(line));
+    assert_eq!(outcome.failed_commands.line().as_deref(), Some(line));
+}

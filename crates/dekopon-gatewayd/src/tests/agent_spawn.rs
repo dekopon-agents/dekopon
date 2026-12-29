@@ -3537,6 +3537,40 @@ async fn a_crashed_worker_cannot_offer_to_continue_from_incomplete_history() {
 }
 
 #[tokio::test]
+async fn a_nested_helpers_failed_commands_reach_only_its_parent() {
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    writer
+        .then(|_| script_call(SPAWN))
+        .then(|_| answer("Done."));
+    reviewer
+        .then(|_| script_call(SPAWN))
+        .then(|_| script_call("dekopon agent spawn --model second-model test; true"))
+        .then(|_| answer("Nested."))
+        .then(|_| answer("Clear."));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
+    let mut bound = route(&room.routes, "writer");
+    bound.limits.max_steps = 8;
+    bound.limits.max_capability_calls = 8;
+    room.turn(&bound, room.inbound.clone()).await;
+    room.runner.thread_owner.drain().await;
+    room.serving
+        .finish(&[("POST", "/v1/subagents/local-qwen"); 2])
+        .await;
+
+    let nested = reviewer.last(3);
+    assert!(
+        nested.ends_with(" · failed in its scripts: dekopon exit 126]"),
+        "{nested}"
+    );
+    let result = writer.last(1);
+    assert!(
+        result.starts_with("Clear.") && !result.contains("failed in its scripts:"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
 async fn retries_and_cancelled_requests_count_once_and_nested_work_stays_with_its_parent() {
     use dekopon_model::inference::{AttemptOutcome, AttemptTiming, CallBudget, GenerateRequest};
 

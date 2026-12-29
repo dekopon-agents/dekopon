@@ -68,6 +68,7 @@ pub(crate) struct JobFile {
     pub(crate) id: JobId,
     pub(super) script_head: String,
     cut_after: Option<Duration>,
+    failure_line: Option<String>,
     helpers: Vec<HelperId>,
     path: PathBuf,
     state: Mutex<State>,
@@ -136,6 +137,7 @@ impl JobFile {
             id,
             script_head: prefix(text),
             cut_after: None,
+            failure_line: None,
             helpers: Vec::new(),
             path,
             state: Mutex::new(
@@ -376,6 +378,7 @@ impl Recovered {
                 .unwrap_or_default()
                 .min(record.limit);
             let result = Arc::new(JobResult {
+                failed_commands: Default::default(),
                 subagents: record
                     .helpers
                     .iter()
@@ -393,6 +396,7 @@ impl Recovered {
             id,
             path,
             script_head: prefix(&record.script),
+            failure_line: result.failed_commands.line(),
             helpers: record.helpers.iter().map(|(id, _)| *id).collect(),
             cut_after: (result.outcome == JobOutcome::Interrupted).then_some(after),
             state: Mutex::new(
@@ -645,6 +649,10 @@ pub(super) fn notice(now: SystemTime, jobs: &[Arc<JobFile>], histories: &Histori
                 "job {id}, ended before that: `jobs --result {id}`\n"
             ));
         }
+        if let Some(line) = &job.failure_line {
+            text.push_str(line);
+            text.push('\n');
+        }
     }
     text.push_str("Read them, then start again what's missing.]");
     text
@@ -702,6 +710,7 @@ mod tests {
             )
             .unwrap();
         let done = Ended {
+            failed_commands: super::super::tests::failed_search(),
             subagents: vec![dekopon_process::SubagentSummary {
                 details: dekopon_process::SubagentDetails {
                     id: "s7".into(),
@@ -724,20 +733,28 @@ mod tests {
         let file = admitted.run.file.clone().unwrap();
         jobs.seal();
         admitted.run.finish(done);
-        let job = Recovered::read(
-            file.path.clone(),
-            JobId::new(1),
-            SystemTime::now(),
-            &Histories::default(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            job.result.subagents[0].to_string(),
-            "[s7 out of steps · reviewer high · 20 s · 10 tokens · cannot continue: the gateway restarted]"
-        );
-        assert_eq!(job.result.outcome, JobOutcome::Succeeded);
-        assert_eq!(job.result.output.fit(|_| true).unwrap().0, "done");
+        let line = "[failed, script continued: gh exit 3]";
+        for _ in 0..2 {
+            let now = SystemTime::now();
+            let job = Recovered::read(file.path.clone(), file.id, now, &Histories::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                job.result.subagents[0].to_string(),
+                "[s7 out of steps · reviewer high · 20 s · 10 tokens · cannot continue: the gateway restarted]"
+            );
+            assert_eq!(job.result.outcome, JobOutcome::Succeeded);
+            assert_eq!(job.result.output.fit(|_| true).unwrap().0, "done");
+            assert_eq!(job.result.failed_commands.line().as_deref(), Some(line));
+            let text = notice(now, &[job.file], &Histories::default());
+            assert!(
+                text.contains(&format!(
+                    "job 1, ended before that: `jobs --result 1`\n{line}\n"
+                )),
+                "{text}"
+            );
+            assert_eq!(text.matches(line).count(), 1);
+        }
     }
 
     #[test]
@@ -787,6 +804,13 @@ mod tests {
         );
         assert_eq!(job.result.output.fit(|_| true).unwrap().0, "done");
         assert!(job.result.subagents.is_empty());
+        assert_eq!(job.result.failed_commands.line(), None);
+        assert!(
+            serde_json::to_value(job.result)
+                .unwrap()
+                .get("failed_commands")
+                .is_none()
+        );
     }
 
     #[test]

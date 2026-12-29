@@ -644,7 +644,7 @@ async fn a_job_cannot_follow_or_show_notes_and_needs_slack_for_import() {
     check_nested_output(
         &tool_message(&model, 1),
         "attachment import requires a Slack conversation",
-        "",
+        "[failed, script continued: job 1: follow exit 126 ×2]\n",
     );
 }
 

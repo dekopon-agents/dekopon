@@ -924,7 +924,6 @@ fn execute(
     let (exit_code, _) = conclude(&mut evaluator, &Execution::Root, |evaluator| {
         evaluator.execute_program(&script.program)
     });
-    evaluator.failures.tested();
     evaluator.output.finish();
     (
         evaluator.output,
@@ -998,7 +997,7 @@ pub(crate) struct JobRan {
     pub(crate) subagents: Vec<dekopon_process::SubagentSummary>,
     pub(crate) assets: Vec<u64>,
     pub(crate) files: Option<Stored>,
-    pub(crate) exit_code: ExitCode,
+    pub(crate) end: crate::ScriptEnd,
     pub(crate) output: OutputBuffer,
 }
 
@@ -1097,7 +1096,10 @@ fn evaluate_job(
             assets: artifacts.take(),
             subagents: artifacts.subagents(),
             files,
-            exit_code,
+            end: crate::ScriptEnd {
+                exit: exit_code,
+                failed_commands: evaluator.failures.finish_job(),
+            },
             output: evaluator.output,
         },
         limit,
@@ -2440,7 +2442,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn run_foreground(
-        &self,
+        &mut self,
         control: &dyn crate::JobControl,
         background: &Background,
         files: &ReturnedFiles,
@@ -2464,8 +2466,10 @@ impl<'a> Evaluator<'a> {
         if let Some(stored) = ran.files {
             files.get_or_init(|| stored);
         }
-        let exit = ran.exit_code;
+        let exit = ran.end.exit;
+        self.failures.foreground(ran.end.failed_commands.own);
         let result = crate::JobResult {
+            failed_commands: ran.end.failed_commands.continued,
             subagents: ran.subagents,
             exit,
             outcome: match limit {
@@ -2564,7 +2568,9 @@ impl<'a> Evaluator<'a> {
             .map(|(id, _)| id.to_string())
             .collect();
         if !writers.is_empty() {
+            let stage = self.failures.current;
             self.wait_for_jobs(&writers)?;
+            self.failures.current = stage;
         }
         Ok(())
     }
@@ -3440,6 +3446,7 @@ impl<'a> Evaluator<'a> {
             invoker: self.invoker,
             budget: &mut self.budget,
             jobs: &mut self.jobs,
+            failures: &mut self.failures,
         };
         let outcome = run(&mut context, arguments, None);
         self.completed(outcome)

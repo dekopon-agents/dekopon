@@ -127,6 +127,7 @@ fn concurrent_stages_cannot_overrun_the_call_budget() {
             let job = self.job.lock().take().unwrap();
             let outcome = job.join().unwrap();
             vec![Ok(JobWait::Exited(Arc::new(JobResult {
+                failed_commands: outcome.failed_commands,
                 subagents: Vec::new(),
                 outcome: dekopon_process::JobOutcome::Succeeded,
                 exit: outcome.exit_code,

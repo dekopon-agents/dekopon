@@ -1498,6 +1498,7 @@ mod tests {
         use dekopon_core::spool::{CopyStatus, Receipt};
         let mut buffer = spooling();
         let result = std::sync::Arc::new(crate::JobResult {
+            failed_commands: Default::default(),
             subagents: Vec::new(),
             outcome: dekopon_process::JobOutcome::Succeeded,
             exit: dekopon_process::ExitCode::SUCCESS,

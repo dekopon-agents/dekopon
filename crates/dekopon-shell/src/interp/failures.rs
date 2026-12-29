@@ -3,67 +3,193 @@ use super::*;
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Completion(u64);
 
+enum Failure {
+    Command(String, ExitCode),
+    Foreground(Vec<Entry>),
+    Read(JobId, FailedCommands),
+    Exit(JobId, ExitCode),
+}
+
 #[derive(Default)]
-pub(super) struct Failures {
+pub(crate) struct Failures {
     pub(super) previous: Option<Completion>,
     pub(super) current: Option<Completion>,
-    calls: BTreeMap<Completion, (String, ExitCode)>,
+    calls: BTreeMap<Completion, Failure>,
+    tested_jobs: BTreeSet<JobId>,
 }
 
 impl Failures {
-    pub(super) fn record(&mut self, word: &str, status: ExitCode) {
+    fn insert(&mut self, failure: Failure) -> Completion {
         static NEXT: atomic::AtomicU64 = atomic::AtomicU64::new(0);
         let id = Completion(NEXT.fetch_add(1, atomic::Ordering::Relaxed));
-        self.calls.insert(id, (word.to_owned(), status));
-        self.current = Some(id);
+        self.calls.insert(id, failure);
+        id
+    }
+
+    pub(super) fn record(&mut self, word: &str, status: ExitCode) {
+        self.current = Some(self.insert(Failure::Command(word.to_owned(), status)));
+    }
+
+    pub(super) fn foreground(&mut self, failures: Vec<Entry>) {
+        if !failures.is_empty() {
+            self.insert(Failure::Foreground(failures));
+        }
+    }
+
+    pub(crate) fn read(&mut self, id: JobId, result: &crate::JobResult) {
+        if !result.failed_commands.is_empty() {
+            self.insert(Failure::Read(id, result.failed_commands.clone()));
+        }
+    }
+
+    pub(crate) fn waited(&mut self, id: JobId, result: &crate::JobResult) {
+        self.read(id, result);
+        self.current =
+            (result.exit != ExitCode::SUCCESS).then(|| self.insert(Failure::Exit(id, result.exit)));
+    }
+
+    pub(crate) fn discard_status(&mut self) {
+        self.current = None;
     }
 
     pub(super) fn tested(&mut self) {
         self.previous = None;
-        if let Some(id) = self.current.take() {
-            self.calls.remove(&id);
+        if let Some(id) = self.current.take()
+            && let Some(Failure::Exit(job, _)) = self.calls.remove(&id)
+        {
+            self.tested_jobs.insert(job);
         }
     }
 
     pub(super) fn join(&mut self, stage: &mut Self) {
         self.calls.extend(std::mem::take(&mut stage.calls));
+        self.tested_jobs.append(&mut stage.tested_jobs);
     }
 
-    pub(super) fn finish(self) -> FailedCommands {
-        let mut positions = BTreeMap::new();
-        let mut result = FailedCommands::default();
-        for (word, status) in self.calls.values() {
-            let next = positions.len();
-            let index = *positions.entry((word, *status)).or_insert(next);
-            if let Some(entry) = result.entries.get_mut(index) {
-                entry.count += 1;
-            } else if index < 8 {
-                result.entries.push(Entry {
-                    word: word.clone(),
-                    status: *status,
-                    count: 1,
-                });
+    pub(super) fn finish(self) -> ScriptFailures {
+        let mut continued = CommandCounts::default();
+        let mut own = CommandCounts::default();
+        let mut more = 0;
+        let mut read = BTreeSet::new();
+        let mut exits = self.tested_jobs;
+        if let Some(Failure::Exit(job, _)) = self.current.and_then(|id| self.calls.get(&id)) {
+            exits.insert(*job);
+        }
+        for (id, failure) in self.calls {
+            match failure {
+                Failure::Command(word, status) => {
+                    if Some(id) != self.current {
+                        continued.add(word.clone(), status, 1);
+                    }
+                    own.add(word, status, 1);
+                }
+                Failure::Foreground(commands) => own.merge(commands),
+                Failure::Read(job, commands) => {
+                    if read.insert(job) {
+                        for entry in commands.entries {
+                            continued.add(
+                                format!("job {job}: {}", entry.word),
+                                entry.status,
+                                entry.count,
+                            );
+                        }
+                        more += commands.more;
+                    }
+                }
+                Failure::Exit(job, status) => {
+                    if exits.insert(job) {
+                        continued.add(format!("job {job}"), status, 1);
+                    }
+                }
             }
         }
-        result.more = positions.len() - result.entries.len();
-        result
+        ScriptFailures {
+            continued: continued.finish(more),
+            own: own.entries,
+        }
+    }
+
+    pub(super) fn finish_job(mut self) -> ScriptFailures {
+        self.calls.retain(|_, failure| match failure {
+            Failure::Command(..) => true,
+            Failure::Foreground(_) | Failure::Read(..) | Failure::Exit(..) => false,
+        });
+        self.finish()
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-struct Entry {
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct ScriptFailures {
+    pub(crate) continued: FailedCommands,
+    pub(super) own: Vec<Entry>,
+}
+
+impl ScriptFailures {
+    pub fn line(&self) -> Option<String> {
+        self.continued.line()
+    }
+}
+
+#[derive(Default)]
+pub struct CommandCounts {
+    positions: BTreeMap<(String, ExitCode), usize>,
+    entries: Vec<Entry>,
+}
+
+impl CommandCounts {
+    fn add(&mut self, word: String, status: ExitCode, count: usize) {
+        let next = self.positions.len();
+        let index = *self.positions.entry((word.clone(), status)).or_insert(next);
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.count += count;
+        } else {
+            self.entries.push(Entry {
+                word,
+                status,
+                count,
+            });
+        }
+    }
+
+    fn merge(&mut self, commands: Vec<Entry>) {
+        for entry in commands {
+            self.add(entry.word, entry.status, entry.count);
+        }
+    }
+
+    pub fn collect(&mut self, script: &mut ScriptFailures) {
+        self.merge(std::mem::take(&mut script.own));
+    }
+
+    fn finish(mut self, more: usize) -> FailedCommands {
+        let more = more + self.entries.len().saturating_sub(FailedCommands::LIMIT);
+        self.entries.truncate(FailedCommands::LIMIT);
+        FailedCommands {
+            entries: self.entries,
+            more,
+        }
+    }
+
+    pub fn summary(&self) -> Option<String> {
+        summary(&self.entries, 0)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct Entry {
     word: String,
     status: ExitCode,
     count: usize,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FailedCommands {
     entries: Vec<Entry>,
     more: usize,
 }
 
 impl FailedCommands {
+    const LIMIT: usize = 8;
     const PREFIX: &str = "[failed, script continued: ";
 
     pub fn shorten_result(
@@ -90,21 +216,30 @@ impl FailedCommands {
         cut(text, room)
     }
 
-    pub fn line(&self) -> Option<String> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let mut entries = Vec::new();
-        for entry in &self.entries {
-            let mut item = format!("{} exit {}", entry.word, entry.status);
-            if entry.count > 1 {
-                item.push_str(&format!(" ×{}", entry.count));
-            }
-            entries.push(item);
-        }
-        if self.more > 0 {
-            entries.push(format!("and {} more", self.more));
-        }
-        Some(format!("{}{}]", Self::PREFIX, entries.join(", ")))
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
+
+    pub fn line(&self) -> Option<String> {
+        summary(&self.entries, self.more).map(|items| format!("{}{items}]", Self::PREFIX))
+    }
+}
+
+fn summary(commands: &[Entry], more: usize) -> Option<String> {
+    if commands.is_empty() {
+        return None;
+    }
+    let mut entries = Vec::new();
+    for entry in commands.iter().take(FailedCommands::LIMIT) {
+        let mut item = format!("{} exit {}", entry.word, entry.status);
+        if entry.count > 1 {
+            item.push_str(&format!(" ×{}", entry.count));
+        }
+        entries.push(item);
+    }
+    let more = more + (commands.len() - entries.len());
+    if more > 0 {
+        entries.push(format!("and {more} more"));
+    }
+    Some(entries.join(", "))
 }

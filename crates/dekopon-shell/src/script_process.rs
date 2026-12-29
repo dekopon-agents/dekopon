@@ -727,6 +727,7 @@ impl<'env> Host<'env> {
             invoker: self.invoker,
             budget: &mut budget,
             jobs: &mut ScriptJobs::default(),
+            failures: &mut Default::default(),
         };
         match word {
             HostWord::Wake => wake::wake(&mut context, argv, None),
@@ -1148,6 +1149,7 @@ impl StartedSeed {
         }
         SeedOutcome {
             assets,
+            failed_commands: end.failed_commands.continued,
             exit_code: end.exit,
             output,
         }

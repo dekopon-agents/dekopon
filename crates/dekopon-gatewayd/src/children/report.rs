@@ -93,6 +93,7 @@ impl Started {
         let ending = Ending::of(outcome);
         let usage = self.tally.usage();
         tracing::Span::current().record("subagent.elapsed_ms", elapsed.as_millis() as u64);
+        let failures = child.notes.lock().failures.summary();
         let mut note = child.note.lock();
         let details = &note.details;
         let mut line = ending.label().to_owned();
@@ -163,6 +164,10 @@ impl Started {
             let total = u128::from(total);
             let percent = (u128::from(cached) * 100 + total / 2) / total;
             line.push_str(&format!(", {percent}% cached"));
+        }
+        if let Some(failures) = failures {
+            line.push_str(" · failed in its scripts: ");
+            line.push_str(&failures);
         }
         note.report = Some(match unavailable {
             Some(reason) => SubagentReport::Unavailable {
