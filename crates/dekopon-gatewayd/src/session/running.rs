@@ -355,7 +355,6 @@ impl Folder {
         Arc::new(TurnFile {
             folder: Arc::clone(self),
             asked: AtomicBool::new(Attendance::of(message) == Attendance::Person),
-            said: AtomicBool::new(false),
             resumes: message
                 .message_id
                 .resumed()
@@ -705,7 +704,6 @@ pub(crate) struct TurnFile {
     pub(super) opening_room: OnceLock<OpeningRoom>,
     folder: Arc<Folder>,
     asked: AtomicBool,
-    said: AtomicBool,
     resumes: Option<Arc<CutFile>>,
     tracking: Tracking,
     state: Mutex<State>,
@@ -719,7 +717,6 @@ impl Default for TurnFile {
         Self {
             folder: Folder::new(None),
             asked: AtomicBool::default(),
-            said: AtomicBool::default(),
             resumes: None,
             tracking: Tracking::default(),
             state: Mutex::new("running.file", State::Ended),
@@ -907,8 +904,9 @@ impl TurnFile {
         }
     }
 
-    pub(crate) fn said_restart_line(&self) {
-        self.said.store(true, Ordering::Release);
+    pub(crate) async fn said_restart_line(self: &Arc<Self>, line: PickUp) {
+        let turn = Arc::clone(self);
+        in_file(move || turn.write(Line::Told(line))).await;
     }
 
     // From here on the chat's mark may have moved past the request.
@@ -935,14 +933,9 @@ impl TurnFile {
     }
 
     pub(super) fn cut(&self, shown: Shown) {
-        let told = self
-            .restart_line()
-            .filter(|_| self.said.load(Ordering::Acquire));
         if let State::Open(open) = &mut *self.state.lock() {
             open.cut = true;
-            let mut lines = vec![Line::Cut(shown)];
-            lines.extend(told.map(Line::Told));
-            open.write(&lines);
+            open.write(&[Line::Cut(shown)]);
         }
     }
 

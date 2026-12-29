@@ -1891,7 +1891,7 @@ impl Live {
         if let Some(cause) = &cause
             && delivered.accepted()
         {
-            self.said(cause);
+            self.said(cause).await;
         }
         if let Some(text) = reminder
             && !delivered.may_have_landed()
@@ -2102,14 +2102,14 @@ impl Live {
                     {
                         return delivery;
                     }
-                    self.said(cause);
+                    self.said(cause).await;
                     partial
                 }
                 Preview::Stopped(message, partial) => {
                     let reply = OutboundReply::text(ended(&partial, &line));
                     let told = self.edit_stopped_stream(&message, reply, line).await;
                     if told.accepted() {
-                        self.said(cause);
+                        self.said(cause).await;
                     }
                     partial
                 }
@@ -2140,15 +2140,15 @@ impl Live {
             if let Some(cause) = cause
                 && told.accepted()
             {
-                self.said(&cause);
+                self.said(&cause).await;
             }
         }
         delivery
     }
 
-    fn said(&self, cause: &StopCause) {
+    async fn said(&mut self, cause: &StopCause) {
         match cause {
-            StopCause::Restarted(_) => self.turn.said_restart_line(),
+            StopCause::Restarted(line) => self.turn.said_restart_line(*line).await,
             StopCause::Cancelled(_)
             | StopCause::Model(..)
             | StopCause::EmptyAnswer
@@ -2504,7 +2504,9 @@ impl Live {
                 return Err(reply);
             }
         };
-        self.discard().await;
+        if finalizing == Finalizing::Answer {
+            self.discard().await;
+        }
         let below = Self::images_thread(&message, &reply);
         let images = std::mem::take(&mut reply.images);
         self.sent = Some(reply.text);
