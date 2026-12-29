@@ -5673,6 +5673,7 @@ async fn session_turn(
         let mut helpers = cancellation.helper_turn(&memory_stem, Arc::downgrade(&turn));
         helpers.shared = window.is_some() && (shared_state || room.is_some());
         calls.turn = Arc::new(helpers);
+        calls.assets = Some(Arc::clone(&assets));
         if let Some(opens) = &opens {
             turn.opening_room.get_or_init(|| running::OpeningRoom {
                 helpers: Arc::clone(&calls.turn),

@@ -190,6 +190,8 @@ struct Message {
     text: String,
     #[serde(default)]
     steer: When,
+    #[serde(default)]
+    assets: Vec<String>,
 }
 
 impl Message {
@@ -272,7 +274,39 @@ struct Taken {
 const FINISHING: &str = "the subagent is finishing. Send the message again when it ends";
 const ACCESS_CHANGED: &str = "the subagent's access changed. Check its work before starting again";
 
+async fn select_files(
+    parent: &ParentCall,
+    names: &[String],
+) -> Result<crate::asset::Selection, Unsent> {
+    use dekopon_agent::attachment::{ChatAssetRefusal, RunRefusal};
+    let mut args = Vec::with_capacity(names.len());
+    for name in names {
+        let number = dekopon_core::AssetNumber::parse(name).ok_or(Unsent::InvalidAsset)?;
+        args.push(dekopon_shell::Arg::Asset(number));
+    }
+    let Some(dekopon_shell::Arg::Asset(first)) = args.first() else {
+        return Ok(Default::default());
+    };
+    let assets = parent
+        .origin
+        .assets
+        .as_ref()
+        .ok_or(Unsent::Files(RunRefusal::File {
+            id: first.get(),
+            reason: ChatAssetRefusal::UnknownAsset,
+        }))?;
+    tokio::select! {
+        biased;
+        () = parent.tree.cancelled() => Err(Unsent::Interrupted),
+        () = tokio::time::sleep(parent.tree.remaining()) => Err(Unsent::Interrupted),
+        result = assets.select(&args) => result.map_err(Unsent::Files),
+    }
+}
+
 enum Unsent {
+    InvalidAsset,
+    Files(dekopon_agent::attachment::RunRefusal),
+    Interrupted,
     Unavailable(HelperId),
     Changed(String, &'static str),
     Admitted(StatusCode, String),
@@ -311,6 +345,8 @@ impl Unsent {
             Self::Check(_) => "check-failed",
             Self::Child(..) | Self::Admitted(..) => "helper-failed",
             Self::Address | Self::Job(_) | Self::Zero => "invalid-address",
+            Self::InvalidAsset | Self::Files(_) => "invalid-asset",
+            Self::Interrupted => "interrupted",
             Self::Body => "invalid-body",
             Self::TooLong => "too-long",
             Self::Refused(reason) => reason.name(),
@@ -369,6 +405,17 @@ impl IntoResponse for Unsent {
                 "to ask the agent that started you, use `dekopon agent message parent \"...\"`",
             ),
             Self::Job(hint) => text(StatusCode::BAD_REQUEST, hint),
+            Self::InvalidAsset => usage(
+                "use --asset chat-asset:1001 with a number from `asset ls` and a subagent target",
+            ),
+            Self::Files(error) => text(
+                StatusCode::BAD_REQUEST,
+                format!("{error}. Check `asset ls` or omit --asset"),
+            ),
+            Self::Interrupted => text(
+                StatusCode::REQUEST_TIMEOUT,
+                "file selection interrupted. Try again next turn".to_owned(),
+            ),
             Self::Body => usage(r#"send {"text": string} with an optional boolean "steer""#),
             Self::TooLong => usage("the message is over 8192 bytes as JSON; shorten it"),
             Self::Refused(reason) => refused(&reason),
@@ -577,6 +624,7 @@ impl Sending {
                     .instrument(self.span.clone())
                     .await
             }
+            (Target::Parent, _) if !message.assets.is_empty() => Err(Unsent::InvalidAsset),
             (Target::Parent, _) => {
                 let landed = self.ask(jobs, message, sent).await?;
                 Ok(Taken {
@@ -607,7 +655,7 @@ impl Sending {
         &self,
         state: &Control,
         id: HelperId,
-        message: Message,
+        mut message: Message,
         sent: Option<Sent>,
     ) -> Result<Taken, Unsent> {
         if message.text.trim().is_empty() {
@@ -622,6 +670,13 @@ impl Sending {
                 dekopon_core::warn_event!(event: "gateway_helper_lookup_failed", class: "broker", error: &error);
                 Unsent::Unavailable(id)
             })?.ok_or(Unsent::Unavailable(id))?;
+        let selection = select_files(&parent, &message.assets).await?;
+        if !selection.files.is_empty() {
+            message.text.push_str(&format!(
+                "\n\n[gateway: files shared with you: {}]",
+                selection.note()
+            ));
+        }
         let histories = &state.calls.histories;
         let spawn = match histories
             .lookup(
@@ -636,6 +691,7 @@ impl Sending {
             }
             Destination::Live(spawn) => {
                 let arrival = crate::session::FromParent {
+                    selection,
                     who: RunsAs {
                         person: self.scope.subject.clone(),
                         agent: self.scope.agent.clone(),
@@ -709,7 +765,8 @@ impl Sending {
             return Err(Unsent::Unavailable(id));
         }
         let receipt = sent.map(|sent| ReadReceipt::offered(sent, &self.span));
-        let task = Assignment::Continue(Arc::clone(&spawn), message.text, receipt.clone());
+        let task =
+            Assignment::Continue(Arc::clone(&spawn), message.text, receipt.clone(), selection);
         let report = run_child(
             state,
             parent,
@@ -832,6 +889,10 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
             "spawn a subagent from a turn or a job".to_owned(),
         );
     };
+    let selection = match select_files(&parent, &task.assets).await {
+        Ok(files) => files,
+        Err(error) => return error.into_response(),
+    };
     let body = match String::from_utf8(bytes.to_vec()) {
         Ok(body) => body,
         Err(error) => {
@@ -844,7 +905,7 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
         parent,
         &scope,
         &model,
-        Assignment::Start(task, body),
+        Assignment::Start(task, body, selection),
         trace_parent,
     )
     .await

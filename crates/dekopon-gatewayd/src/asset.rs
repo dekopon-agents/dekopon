@@ -4,7 +4,7 @@ use storage::{RefetchOutcome, StoreFailure};
 
 use dekopon_concurrency::{AsyncMutex, Backpressure, Deadline, Mutex, Semaphore};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt,
     io::Read,
     os::{fd::OwnedFd, unix::fs::FileExt},
@@ -1295,7 +1295,31 @@ struct Allowance {
     download: Duration,
 }
 
+pub(crate) type SharedFiles = BTreeMap<u64, ChatFile>;
+
+#[derive(Default)]
+pub(crate) struct Selection {
+    pub(crate) files: SharedFiles,
+    sources: HashMap<u64, ScopedBlob>,
+}
+
+impl Selection {
+    pub(crate) fn note(&self) -> String {
+        self.files
+            .keys()
+            .map(|id| format!("chat-asset:{id}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+enum InventoryScope {
+    Chat,
+    Selected,
+}
+
 pub(crate) struct SessionAssets {
+    scope: InventoryScope,
     store: Arc<AssetStore>,
     access: AssetAccess,
     fetcher: Option<Arc<dyn AssetFetcher>>,
@@ -1358,6 +1382,7 @@ impl SessionAssets {
         native_inputs: NativeInputs,
     ) -> Self {
         Self {
+            scope: InventoryScope::Chat,
             store,
             access,
             fetcher,
@@ -1384,6 +1409,76 @@ impl SessionAssets {
 impl SessionAssets {
     pub(crate) fn access(&self) -> &AssetAccess {
         &self.access
+    }
+
+    pub(crate) fn helper(&self, model: &crate::config::ModelConfig, stop: CancelSignal) -> Self {
+        let inputs = NativeInputs {
+            images: model.accepts_images(),
+            documents: model.accepts_binary_documents(),
+            audio: model.audio_formats(),
+            listener: AudioFormats::NONE,
+        };
+        Self {
+            scope: InventoryScope::Selected,
+            ..Self::new(
+                Arc::clone(&self.store),
+                self.access.clone(),
+                self.fetcher.clone(),
+                self.runtime.clone(),
+                inputs,
+            )
+            .requested_by(self.requester.clone())
+            .stopped_by(stop)
+        }
+    }
+
+    fn file(&self, id: u64) -> Result<(ChatFile, ScopedBlob), AssetFailure> {
+        let mut asset = self.asset(id)?;
+        let source = self.scoped(id);
+        asset.id = source.id;
+        Ok((
+            storage::Sought::of(&source.access.key, &asset).file(),
+            source,
+        ))
+    }
+
+    pub(crate) async fn select(
+        self: &Arc<Self>,
+        args: &[dekopon_shell::Arg],
+    ) -> Result<Selection, dekopon_agent::attachment::RunRefusal> {
+        use dekopon_agent::attachment::{ChatAssetInputs, RunRefusal};
+        let run = ChatAssetInputs::new(Arc::<Self>::clone(self))
+            .prepare_run_offering(args, 0, dekopon_broker_protocol::Reuse::Never)
+            .await?;
+        let mut selection = Selection::default();
+        for row in run.assets.rows {
+            let id = row.id;
+            let (file, source) = self.file(id).map_err(|error| RunRefusal::File {
+                id,
+                reason: error.for_capability(id),
+            })?;
+            selection.files.insert(id, file);
+            selection.sources.insert(id, source);
+        }
+        Ok(selection)
+    }
+
+    pub(crate) fn restore_files(&self, parent: &Self, files: &SharedFiles) {
+        let mut inventory = self.inventory.lock();
+        for (&id, expected) in files {
+            match parent.file(id) {
+                Ok((file, source)) if &file == expected => {
+                    inventory.job_assets.insert(id, source);
+                }
+                Ok(_) => tracing::debug!(id, "helper.asset.changed"),
+                Err(error) => tracing::debug!(id, ?error, "helper.asset.unavailable"),
+            }
+        }
+    }
+
+    pub(crate) fn accept(&self, selection: Selection, files: &mut SharedFiles) {
+        files.extend(selection.files);
+        self.inventory.lock().job_assets.extend(selection.sources);
     }
 
     pub(crate) fn job_asset(&self, source: &AssetAccess, id: u64) -> Result<u64, BlobError> {
@@ -1437,6 +1532,10 @@ impl SessionAssets {
 
     fn command_inventory(&self) -> Vec<AssetRef> {
         let Some(mut assets) = self.access.with_active(|key| {
+            match self.scope {
+                InventoryScope::Selected => return Vec::new(),
+                InventoryScope::Chat => {}
+            }
             let mut entries = self.store.entries.lock();
             let mut retention = self.store.retention.lock();
             let now = Instant::now();
@@ -1464,12 +1563,17 @@ impl SessionAssets {
             source.access.with_active(|key| {
                 let mut entries = self.store.entries.lock();
                 if let Some(row) = row_mut(&mut entries, key, source.id)
-                    && let Attachment::Resident(digest) = &row.state
-                    && self
-                        .store
-                        .retention
-                        .lock()
-                        .is_bound(key, &row.asset, digest)
+                    && match (&self.scope, &row.state) {
+                        (_, Attachment::Resident(digest)) => self
+                            .store
+                            .retention
+                            .lock()
+                            .is_bound(key, &row.asset, digest),
+                        (InventoryScope::Selected, _) => {
+                            self.can_use(row, &self.store.retention.lock())
+                        }
+                        (InventoryScope::Chat, _) => false,
+                    }
                 {
                     let mut asset = row.asset.clone();
                     asset.id = alias;
@@ -1541,7 +1645,8 @@ impl AssetSource for SessionAssets {
             })
         {
             if let std::collections::hash_map::Entry::Vacant(entry) = residents.entry(data.id())
-                && let Ok(Some(pin)) = self.store.pin(&self.access, data.id(), Recency::Keep)
+                && let source = self.scoped(data.id())
+                && let Ok(Some(pin)) = self.store.pin(&source.access, source.id, Recency::Keep)
             {
                 entry.insert(pin);
             }
@@ -1709,6 +1814,10 @@ impl ChatAssetSource for SessionAssets {
     }
 
     fn derivation_lock(&self, source: u64) -> Option<Arc<AsyncMutex<(), Deadline>>> {
+        match self.scope {
+            InventoryScope::Selected => return None,
+            InventoryScope::Chat => {}
+        }
         self.access
             .with_active(|key| {
                 let mut entries = self.store.entries.lock();
@@ -1861,7 +1970,16 @@ impl SessionAssets {
     }
 
     fn asset(&self, id: u64) -> Result<AssetRef, AssetFailure> {
-        let source = self.scoped(id);
+        let source = match self.scope {
+            InventoryScope::Chat => self.scoped(id),
+            InventoryScope::Selected => self
+                .inventory
+                .lock()
+                .job_assets
+                .get(&id)
+                .cloned()
+                .ok_or(AssetFailure::Unknown)?,
+        };
         let mut asset = self
             .store
             .get_access(&source.access, source.id, Instant::now())
@@ -1923,17 +2041,20 @@ impl SessionAssets {
     ) -> Fetched {
         let data = match self.locate(asset, recency)? {
             Located::Resident(data) => Ok(data),
-            Located::Remote { source, fetcher } => match AssetStore::join(
-                &self.store,
-                &self.access,
-                asset.id,
-                source,
-                fetcher,
-                &self.runtime,
-            )? {
-                Download::Ready(data) => Ok(data),
-                Download::Pending(waiter) => waiter.wait(allowance).await,
-            },
+            Located::Remote { source, fetcher } => {
+                let scoped = self.scoped(asset.id);
+                match AssetStore::join(
+                    &self.store,
+                    &scoped.access,
+                    scoped.id,
+                    source,
+                    fetcher,
+                    &self.runtime,
+                )? {
+                    Download::Ready(data) => Ok(data),
+                    Download::Pending(waiter) => waiter.wait(allowance).await,
+                }
+            }
         }?;
         if asset.is_untyped() {
             self.settle_type(asset, &data)?;

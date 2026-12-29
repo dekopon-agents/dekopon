@@ -58,6 +58,10 @@ pub(super) struct SpawnInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<Effort>,
     task: String,
+    /// Share a file from `asset ls` with the subagent. Repeat for more files. Reading them uses the subagent's context
+    #[arg(long = "asset", value_name = "chat-asset:N")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    assets: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -66,6 +70,8 @@ struct Body {
     input: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<Effort>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    assets: Vec<String>,
 }
 
 impl Body {
@@ -74,6 +80,7 @@ impl Body {
     fn encode(
         task: String,
         effort: Option<Effort>,
+        assets: Vec<String>,
         reader: impl io::Read,
     ) -> Result<Vec<u8>, ControlError> {
         let mut input = String::new();
@@ -88,6 +95,7 @@ impl Body {
             task,
             input,
             effort,
+            assets,
         })
         .map_err(ControlError::Encode)?;
         if bytes.len() > Self::MAX_BYTES {
@@ -114,13 +122,14 @@ impl Capability for Spawn {
             model,
             task,
             effort,
+            assets,
         }: SpawnInput,
         (http, settings): Self::Needs,
         out: &mut Stdout,
     ) -> Result<(), Self::Error> {
         let body = match stdin() {
-            Some(reader) => Body::encode(task, effort, reader)?,
-            None => Body::encode(task, effort, io::empty())?,
+            Some(reader) => Body::encode(task, effort, assets, reader)?,
+            None => Body::encode(task, effort, assets, io::empty())?,
         };
         let path = format!("/v1/subagents/{}", model.0);
         let request = json_request("POST", &path, settings, body)?;
@@ -133,7 +142,7 @@ pub(super) fn refusal(response: Response) -> ControlError {
     let reason = match status {
         401 => "gateway rejected the broker assertion".to_owned(),
         503 => "gateway verifier unavailable".to_owned(),
-        400 | 403 | 404 | 409 | 413 | 415 | 429 | 502 | 504 => {
+        400 | 403 | 404 | 408 | 409 | 413 | 415 | 429 | 502 | 504 => {
             let text = String::from_utf8_lossy(&response.body);
             let line = text.lines().next().unwrap_or_default().trim();
             if line.is_empty() {
@@ -153,18 +162,18 @@ mod tests {
     #[test]
     fn spawn_checks_utf8_and_the_encoded_size_before_sending() {
         assert!(matches!(
-            Body::encode("review".into(), None, &[0xff][..]),
+            Body::encode("review".into(), None, vec![], &[0xff][..]),
             Err(ControlError::Input(io::ErrorKind::InvalidData))
         ));
         let mut oversized = io::repeat(b'a').take(Body::MAX_BYTES as u64 + 100);
         assert!(matches!(
-            Body::encode("review".into(), None, &mut oversized),
+            Body::encode("review".into(), None, vec![], &mut oversized),
             Err(ControlError::TooLarge)
         ));
         assert_eq!(oversized.limit(), 99);
         let escaped = io::repeat(b'"').take(Body::MAX_BYTES as u64 / 2);
         assert!(matches!(
-            Body::encode("review".into(), None, escaped),
+            Body::encode("review".into(), None, vec![], escaped),
             Err(ControlError::TooLarge)
         ));
     }

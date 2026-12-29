@@ -41,11 +41,16 @@ impl DurableStore {
         })
     }
 
-    pub(crate) fn helper_message(&self, id: HelperId, text: &str) -> Result<(), StoreFailed> {
+    pub(crate) fn helper_message(
+        &self,
+        id: HelperId,
+        text: &str,
+        files: &crate::asset::SharedFiles,
+    ) -> Result<(), StoreFailed> {
         self.serving(|db| {
             db.execute(
-                "UPDATE helper_histories SET pending = json_insert(pending, '$[#]', ?2), updated_ms = ?3 WHERE id = ?1",
-                params![id.to_string(), text, timestamp(SystemTime::now())],
+                "UPDATE helper_histories SET pending = json_insert(pending, '$[#]', ?2), updated_ms = ?3, identity = json_set(identity, '$.files', json(?4)) WHERE id = ?1",
+                params![id.to_string(), text, timestamp(SystemTime::now()), serde_json::to_string(files)?],
             )?;
             Ok(())
         })

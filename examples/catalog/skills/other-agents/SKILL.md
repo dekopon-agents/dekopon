@@ -8,7 +8,7 @@ description: Use when work could be split up or handed over. Compares doing it y
 | | What you get | What it costs |
 | --- | --- | --- |
 | Do it yourself | Everything you already know is in reach | Your steps, and every result stays in your context |
-| Start a subagent with `dekopon agent spawn` | Several pieces at once, or another model's eye. Only the answer comes back to you | It knows nothing but the task you write, and sends your instructions and tools again at every step. It has the access you have, no more, and a time limit |
+| Start a subagent with `dekopon agent spawn` | Several pieces at once, or another model's eye. Only the answer comes back to you | It gets your task and only the files you share. Pick numbers from `asset ls` and repeat `--asset chat-asset:1001` on spawn or message. Each step resends your instructions and tools. It has the access you have, no more, and a time limit |
 | Message a running one with `dekopon agent message` | It keeps what it has learned and can change course within seconds | One line in its context. A script it is running finishes first |
 
 A few steps are usually cheaper to do than to explain.

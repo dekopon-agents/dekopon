@@ -114,6 +114,26 @@ fn spawn_help_explains_the_effort_tradeoff_and_lists_the_accepted_levels() {
     }
 }
 
+#[test]
+fn spawn_and_message_send_only_named_files_in_order() {
+    for mut args in [
+        vec!["agent", "spawn", "--model", "reviewer"],
+        vec!["agent", "message", "s7"],
+    ] {
+        args.extend([
+            "--asset",
+            "chat-asset:2",
+            "--asset",
+            "chat-asset:1",
+            "review",
+        ]);
+        let CommandRunOutcome::Proposed { input, .. } = propose(&args, false) else {
+            panic!("expected a proposal")
+        };
+        assert_eq!(input["assets"], json!(["chat-asset:2", "chat-asset:1"]));
+    }
+}
+
 struct Gateway {
     status: u16,
     reason: &'static str,
@@ -142,10 +162,7 @@ impl Port for Gateway {
                 request.headers,
                 [Header::text("content-type", "application/json").unwrap()]
             );
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
-                json!({"text":"wrap it up","steer":false})
-            );
+            assert_eq!(request.body, br#"{"text":"wrap it up","steer":false}"#);
             if self.status == 0 {
                 return Err(HttpError {
                     code: HttpErrorCode::Timeout,
@@ -163,8 +180,8 @@ impl Port for Gateway {
                 [Header::text("content-type", "application/json").unwrap()]
             );
             assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
-                json!({"task":"review", "input":"line one\n\"two\" €\n"})
+                request.body,
+                r#"{"task":"review","input":"line one\n\"two\" €\n"}"#.as_bytes()
             );
         }
         Ok(Response {
@@ -199,6 +216,12 @@ fn native_spawn_reports_gateway_refusals_on_stderr() {
             Some("gateway rejected the broker assertion"),
         ),
         (404, "unknown model", 1, None),
+        (
+            408,
+            "file selection interrupted. Try again next turn",
+            1,
+            None,
+        ),
         (409, "unbudgeted model reviewer", 1, None),
         (429, "busy", 1, None),
         (502, "token budget exhausted", 1, None),
@@ -475,6 +498,8 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         (&["--help"][..], PICKUP),
         (&["agent", "message", "--help"], PICKUP),
         (&["agent", "spawn", "--help"], PICKUP),
+        (&["agent", "spawn", "--help"], "--asset <chat-asset:N>"),
+        (&["agent", "message", "--help"], "--asset <chat-asset:N>"),
         (
             &["agent", "spawn", "--help"],
             "If a finished subagent here already looked into this, message its ID whoever started it. It keeps what it read.",
@@ -567,6 +592,7 @@ fn native_message_preserves_the_refusal_or_reports_uncertain_delivery() {
         "job 3 has s41 \"Check the docs\" and s42 \"Check the tests\"; message one by its ID";
     for (job, status, expected) in [
         ("3", 400, reason),
+        ("s7", 408, "file selection interrupted. Try again next turn"),
         (
             "s7",
             0,

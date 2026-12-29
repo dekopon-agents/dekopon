@@ -181,9 +181,9 @@ impl Subagent {
         text: &Shown,
         sent: Option<&Sent>,
     ) -> Result<(), Refused> {
-        let accept = || self.enqueue(lands, text, sent);
+        let accept = || self.enqueue(lands, text, sent, || {});
         match &self.durable {
-            Some(histories) => histories.receive(self, text, accept),
+            Some(histories) => histories.receive(self, text, |_| accept()),
             None => accept(),
         }
     }
@@ -203,7 +203,13 @@ impl Subagent {
         }
     }
 
-    fn enqueue(&self, lands: &Lands, text: &Shown, sent: Option<&Sent>) -> Result<(), Refused> {
+    pub(super) fn enqueue(
+        &self,
+        lands: &Lands,
+        text: &Shown,
+        sent: Option<&Sent>,
+        accept: impl FnOnce(),
+    ) -> Result<(), Refused> {
         let mut state = self.state.lock();
         let (waiting, interrupts) = match &mut *state {
             State::Open {
@@ -217,6 +223,7 @@ impl Subagent {
         if waiting.len() >= MAILBOX_CAPACITY {
             return Err(Refused::Full);
         }
+        accept();
         let receipt = sent.map(|sent| ReadReceipt::accepted(sent.clone(), &self.span));
         waiting.push(text.clone().with_receipt(receipt));
         self.note.lock().details.unread = waiting.len();
@@ -871,7 +878,7 @@ mod tests {
             assert!(child.arrive(&next, &note, None).is_ok());
         }
         assert!(matches!(
-            child.arrive(&next, &note, None),
+            child.enqueue(&next, &note, None, || panic!("accepted a refused message")),
             Err(Refused::Full)
         ));
         assert!(!*child.model_watch().borrow());
@@ -882,7 +889,7 @@ mod tests {
             }
         );
         assert!(matches!(
-            child.arrive(&next, &note, None),
+            child.enqueue(&next, &note, None, || panic!("accepted a refused message")),
             Err(Refused::Finished)
         ));
     }

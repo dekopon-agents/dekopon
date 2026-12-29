@@ -903,7 +903,13 @@ impl Subagents {
             .clone()
     }
 
-    async fn post(&self, scope: Scope, model: &str, body: &[u8], signed: &[u8]) -> (u16, String) {
+    pub(crate) async fn post(
+        &self,
+        scope: Scope,
+        model: &str,
+        body: &[u8],
+        signed: &[u8],
+    ) -> (u16, String) {
         let response = self
             .client
             .post(format!("{}{SUBAGENTS_PATH}/{model}", self.origin))
