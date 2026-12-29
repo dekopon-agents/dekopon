@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use dekopon_capability::HttpConstraints;
@@ -168,26 +168,52 @@ fn renders_ipv6_literal_authorities_with_exactly_one_pair_of_brackets() {
 
 #[test]
 fn rejects_private_and_special_addresses() {
-    for ip in [
-        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
-        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-        "fd00::1".parse().expect("valid fixture"),
-        "2001:db8::1".parse().expect("valid fixture"),
-        "2002:7f00:1::1".parse().expect("valid fixture"),
-        "3fff::1".parse().expect("valid fixture"),
-        "64:ff9b::127.0.0.1".parse().expect("valid fixture"),
-    ] {
-        assert!(is_forbidden_public_destination(ip), "{ip}");
+    let ranges = [
+        ("0.0.0.0", "0.255.255.255"),
+        ("10.0.0.0", "10.255.255.255"),
+        ("100.64.0.0", "100.127.255.255"),
+        ("127.0.0.0", "127.255.255.255"),
+        ("169.254.0.0", "169.254.255.255"),
+        ("172.16.0.0", "172.31.255.255"),
+        ("192.0.0.0", "192.0.0.255"),
+        ("192.0.2.0", "192.0.2.255"),
+        ("192.88.99.0", "192.88.99.255"),
+        ("192.168.0.0", "192.168.255.255"),
+        ("198.18.0.0", "198.19.255.255"),
+        ("198.51.100.0", "198.51.100.255"),
+        ("203.0.113.0", "203.0.113.255"),
+        ("224.0.0.0", "255.255.255.255"),
+        ("::", "1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+        ("2001::", "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff"),
+        ("2001:db8::", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"),
+        ("2002::", "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+        ("3fff::", "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff"),
+        ("4000::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+    ]
+    .map(|(first, last)| first.parse::<IpAddr>().unwrap()..=last.parse().unwrap());
+
+    for range in &ranges {
+        for (ip, step) in [(*range.start(), -1_i32), (*range.end(), 1)] {
+            assert!(is_forbidden_public_destination(ip), "{ip}");
+            let neighbor = match ip {
+                IpAddr::V4(v4) => v4
+                    .to_bits()
+                    .checked_add_signed(step)
+                    .map(|bits| IpAddr::V4(bits.into())),
+                IpAddr::V6(v6) => v6
+                    .to_bits()
+                    .checked_add_signed(step.into())
+                    .map(|bits| IpAddr::V6(bits.into())),
+            };
+            if let Some(neighbor) = neighbor {
+                assert_eq!(
+                    is_forbidden_public_destination(neighbor),
+                    ranges.iter().any(|other| other.contains(&neighbor)),
+                    "{neighbor}"
+                );
+            }
+        }
     }
-    assert!(!is_forbidden_public_destination(
-        "93.184.216.34".parse().expect("valid fixture")
-    ));
-    assert!(!is_forbidden_public_destination(
-        "2606:4700:4700::1111".parse().expect("valid fixture")
-    ));
 }
 
 #[test]

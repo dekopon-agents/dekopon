@@ -1223,14 +1223,13 @@ impl<'a> SentSecrets<'a> {
             .any(|secret| contains_bytes(bytes, secret.expose()))
     }
 
-    fn scan_stream_chunk(
-        self,
-        window: &mut Vec<u8>,
-        bytes: &[u8],
-        overlap: usize,
-    ) -> Option<usize> {
+    fn scan_stream_chunk(self, window: &mut Vec<u8>, bytes: &[u8]) -> bool {
         window.extend_from_slice(bytes);
-        (!self.within(window)).then(|| window.len() - window.len().min(overlap))
+        if self.within(window) {
+            return true;
+        }
+        window.drain(..window.len().saturating_sub(self.overlap()));
+        false
     }
 
     fn overlap(self) -> usize {
@@ -2853,10 +2852,8 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         return is_forbidden_ipv4(ipv4);
     }
     let segments = ip.segments();
-    ip.is_unspecified()
-        || ip.is_loopback()
-        // Permit only global-unicast 2000::/3, then remove IETF special-purpose 2001::/23.
-        || (segments[0] & 0xe000) != 0x2000
+    // Permit only global-unicast 2000::/3, then remove IETF special-purpose 2001::/23.
+    (segments[0] & 0xe000) != 0x2000
         || (segments[0] == 0x2001 && (segments[1] & 0xfe00) == 0)
         || (segments[0] == 0x2001 && segments[1] == 0x0db8)
         || segments[0] == 0x2002
