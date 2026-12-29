@@ -485,6 +485,7 @@ impl SecretUseGrant {
             SecretSinkKind::Nothing => HostScope::WithSubdomains,
             SecretSinkKind::HttpBearer => bearer,
             SecretSinkKind::HttpBasic
+            | SecretSinkKind::AwsSigV4
             | SecretSinkKind::HttpBot
             | SecretSinkKind::HttpHeader
             | SecretSinkKind::VmPrecondition
@@ -505,6 +506,7 @@ impl SecretUseGrant {
                     SecretSinkKind::HttpBearer
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot
+                    | SecretSinkKind::AwsSigV4
                     | SecretSinkKind::HttpHeader
                     | SecretSinkKind::VmPrecondition
                     | SecretSinkKind::Nothing,
@@ -521,6 +523,7 @@ impl SecretUseGrant {
             (
                 SecretSinkKind::HttpBearer
                 | SecretSinkKind::HttpBot
+                | SecretSinkKind::AwsSigV4
                 | SecretSinkKind::HttpHeader
                 | SecretSinkKind::VmPrecondition
                 | SecretSinkKind::VmEgressProfile
@@ -537,6 +540,7 @@ impl SecretUseGrant {
                 SecretSinkKind::HttpBearer
                 | SecretSinkKind::HttpBasic
                 | SecretSinkKind::HttpBot
+                | SecretSinkKind::AwsSigV4
                 | SecretSinkKind::VmPrecondition
                 | SecretSinkKind::VmEgressProfile
                 | SecretSinkKind::Nothing,
@@ -546,6 +550,7 @@ impl SecretUseGrant {
                 SecretSinkKind::HttpBearer
                 | SecretSinkKind::HttpBasic
                 | SecretSinkKind::HttpBot
+                | SecretSinkKind::AwsSigV4
                 | SecretSinkKind::VmPrecondition
                 | SecretSinkKind::VmEgressProfile
                 | SecretSinkKind::Nothing,

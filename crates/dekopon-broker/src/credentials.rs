@@ -490,8 +490,14 @@ impl SecretCatalog {
         capability: &CapabilityId,
         set: &ConstraintSet,
     ) -> CommandLogin<'a> {
-        let defaults = self.default_bindings(list, capability);
+        let mut defaults = self.default_bindings(list, capability);
+        let bound = !defaults.is_empty();
+        defaults.retain(|binding| binding.sink != SecretSinkKind::AwsSigV4);
         match defaults.as_slice() {
+            [] if bound => CommandLogin::NeedsName {
+                listed: &list.default,
+                open: Vec::new(),
+            },
             [] if set.constraints.http.is_none() => CommandLogin::Anonymous,
             [] if !list.default.is_empty() => CommandLogin::Unbound(&list.default),
             [] if !list.pick.is_empty() => CommandLogin::NeedsName {
@@ -652,6 +658,7 @@ impl SecretUseBinding {
             | SecretSinkKind::HttpBasic
             | SecretSinkKind::HttpBot
             | SecretSinkKind::HttpHeader
+            | SecretSinkKind::AwsSigV4
             | SecretSinkKind::Nothing => true,
             SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => false,
         }
@@ -722,10 +729,18 @@ impl CommandKind {
                     SecretUseForm::HttpBearer
                     | SecretUseForm::HttpBasic { .. }
                     | SecretUseForm::HttpBot
-                    | SecretUseForm::HttpHeader,
+                    | SecretUseForm::HttpHeader
+                    | SecretUseForm::AwsSigV4 { .. },
                 ..
             })
             | None => Self::Http,
+        }
+    }
+
+    pub(crate) fn offers(self, binding: &SecretUseBinding) -> bool {
+        match self {
+            Self::Http => binding.serves_http() && !binding.sends_nothing(),
+            Self::Vm => self.sends(binding),
         }
     }
 
@@ -739,6 +754,7 @@ impl CommandKind {
                 }
             }
             SecretSinkKind::Nothing
+            | SecretSinkKind::AwsSigV4
             | SecretSinkKind::VmPrecondition
             | SecretSinkKind::VmEgressProfile => false,
         }
@@ -847,6 +863,15 @@ impl Broker {
                 let (call, gap) = match self.secrets.unnamed_login(list, capability, set) {
                     CommandLogin::Named | CommandLogin::Anonymous => {
                         (Some(UnnamedCall::Anonymous), None)
+                    }
+                    CommandLogin::NeedsName { listed, .. }
+                        if listed.iter().any(|secret| {
+                            self.secrets
+                                .http_binding(capability, secret)
+                                .is_some_and(|binding| binding.sink == SecretSinkKind::AwsSigV4)
+                        }) =>
+                    {
+                        (Some(UnnamedCall::NeedsName), None)
                     }
                     CommandLogin::NeedsName { .. }
                         if !self

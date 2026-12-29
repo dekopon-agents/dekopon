@@ -2508,7 +2508,7 @@ fn entry_bindings(
         | SecretSource::OAuth2Refresh { .. } => None,
     });
     let (mut control, persona) = match jwt {
-        Some(JwtSource::Control(config)) => (Some(&mut config.operations), None),
+        Some(JwtSource::Control(config)) => (Some(config), None),
         Some(JwtSource::Persona(config)) => (None, Some(config)),
         None => (None, None),
     };
@@ -2554,21 +2554,27 @@ fn entry_bindings(
             allow_query: binding.allow_query,
             max_injections: binding.max_injections,
         };
-        if let Some(operations) = &mut control {
+        if let Some(config) = &mut control {
             let operation = binding.operation.filter(|operation| {
                 !operation.is_empty()
                     && operation
                         .bytes()
                         .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
             });
-            if operation.is_none()
-                || dekopon_http_host::AssertionScope::try_from(&resolved.grant()).is_err()
-            {
-                problems.push(format!("{} binding #{} requires a signedJwt operation of [a-z0-9._-] and an httpBearer sink", drn, position + 1));
+            let sink = config.sink();
+            if operation.is_none() || resolved.sink != sink {
+                problems.push(format!("{} binding #{} requires a signedJwt operation of [a-z0-9._-] and an {sink} sink", drn, position + 1));
             }
             if let Some(operation) = operation {
-                operations.insert(resolved.binding_id.clone(), operation.into());
+                config
+                    .operations
+                    .insert(resolved.binding_id.clone(), operation.into());
             }
+        } else if checks_operation && resolved.sink == SecretSinkKind::AwsSigV4 {
+            problems.push(format!(
+                "{drn} binding #{} awsSigV4 requires a signedJwt exchange with roleArn",
+                position + 1
+            ));
         } else if checks_operation && binding.operation.is_some() {
             problems.push(format!(
                 "{} binding #{} operation requires a control signedJwt",
