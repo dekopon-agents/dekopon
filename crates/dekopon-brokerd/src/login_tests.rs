@@ -1264,7 +1264,7 @@ async fn check_names_every_command_the_broker_would_refuse_and_none_once_fixed()
     }
 }
 
-mod aws;
+pub(crate) mod aws;
 mod exchange;
 mod sites;
 mod tool_lists;
