@@ -7549,18 +7549,7 @@ async fn deliver_stop(
 }
 
 fn shown_part(progress: &ProgressPolicy) -> running::Shown {
-    let shown = progress.shown_answer().unwrap_or_default();
-    let shown = progress
-        .restart_line()
-        .map_or(shown.as_str(), |line| {
-            shown.strip_suffix(line.line()).unwrap_or(&shown)
-        })
-        .trim_end();
-    if shown.is_empty() {
-        running::Shown::Nothing
-    } else {
-        running::Shown::Part(shown.to_owned())
-    }
+    running::Shown::answer(progress.shown_answer(), progress.restart_line())
 }
 
 async fn cut(turn: &Arc<TurnFile>, shown: running::Shown) -> Ended {

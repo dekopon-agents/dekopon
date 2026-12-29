@@ -59,6 +59,7 @@ const DEADLINE_MISSED: &str = "deadline";
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Finalizing {
     Answer,
+    Restart(PickUp),
     Line,
 }
 
@@ -1082,6 +1083,7 @@ struct Live {
     status_text: StatusTextState,
     reaction: Reaction,
     sent: Option<String>,
+    restart_edit: Option<(MessageRef, OutboundReply)>,
     preview: Option<Preview>,
     sign: Option<WaitingSign>,
 }
@@ -1157,6 +1159,7 @@ impl Live {
             status_text: StatusTextState::Waiting,
             reaction: Reaction::Idle,
             sent: None,
+            restart_edit: None,
             preview: None,
             sign: inputs.sign,
         }
@@ -1740,7 +1743,7 @@ impl Live {
         if let Some(cause) = &cause
             && delivered.accepted()
         {
-            self.said(cause);
+            self.said(cause).await;
         }
         if let Some(text) = reminder
             && !delivered.may_have_landed()
@@ -1928,7 +1931,7 @@ impl Live {
             && let Some(preview) = self.preview.take()
         {
             let line = cause.line();
-            let partial = match preview {
+            let (partial, told) = match preview {
                 Preview::Removed(partial) => {
                     let reply = OutboundReply::text(ended(&partial, &line));
                     if !self
@@ -1938,16 +1941,12 @@ impl Live {
                     {
                         return delivery;
                     }
-                    self.said(cause);
-                    partial
+                    (partial, true)
                 }
                 Preview::Stopped(message, partial) => {
                     let reply = OutboundReply::text(ended(&partial, &line));
                     let told = self.edit_stopped_stream(&message, reply, line).await;
-                    if told.accepted() {
-                        self.said(cause);
-                    }
-                    partial
+                    (partial, told.accepted())
                 }
             };
             let kept = Delivery {
@@ -1957,6 +1956,9 @@ impl Live {
                 ..delivery
             };
             self.coordination.accept(&kept, Some(partial));
+            if told {
+                self.said(cause).await;
+            }
             return kept;
         }
         let cause = match &notice {
@@ -1976,15 +1978,18 @@ impl Live {
             if let Some(cause) = cause
                 && told.accepted()
             {
-                self.said(&cause);
+                self.said(&cause).await;
             }
         }
         delivery
     }
 
-    fn said(&self, cause: &StopCause) {
+    async fn said(&mut self, cause: &StopCause) {
         match cause {
-            StopCause::Restarted(_) => self.turn.said_restart_line(),
+            StopCause::Restarted(line) => {
+                let text = self.coordination.accepted.lock().clone();
+                self.turn.said_restart_line(*line, text).await;
+            }
             StopCause::Cancelled(_)
             | StopCause::Model(..)
             | StopCause::EmptyAnswer
@@ -2079,44 +2084,26 @@ impl Live {
             }
             Terminal::Stopped(cause) => {
                 let stopped = cause.line();
-                match (cause, streamed) {
-                    (StopCause::Cancelled(_) | StopCause::Restarted(_), Some(partial)) => {
-                        self.finalize(
-                            OutboundReply::text(ended(partial.as_str(), &stopped)),
-                            generation,
-                            Finalizing::Line,
-                        )
-                        .await
+                let finalizing = match cause {
+                    StopCause::Restarted(line) => Finalizing::Restart(line),
+                    StopCause::Cancelled(_) => Finalizing::Line,
+                    StopCause::Model(..)
+                    | StopCause::EmptyAnswer
+                    | StopCause::MaxSteps
+                    | StopCause::SessionTask => {
+                        if streamed.is_none() {
+                            self.discard().await;
+                            return self.deliver(OutboundReply::text(stopped)).await;
+                        }
+                        Finalizing::Line
                     }
-                    (StopCause::Cancelled(_) | StopCause::Restarted(_), None) => {
-                        self.finalize(OutboundReply::text(stopped), generation, Finalizing::Line)
-                            .await
-                    }
-                    (
-                        StopCause::Model(..)
-                        | StopCause::EmptyAnswer
-                        | StopCause::MaxSteps
-                        | StopCause::SessionTask,
-                        Some(partial),
-                    ) => {
-                        self.finalize(
-                            OutboundReply::text(ended(partial.as_str(), &stopped)),
-                            generation,
-                            Finalizing::Line,
-                        )
-                        .await
-                    }
-                    (
-                        StopCause::Model(..)
-                        | StopCause::EmptyAnswer
-                        | StopCause::MaxSteps
-                        | StopCause::SessionTask,
-                        None,
-                    ) => {
-                        self.discard().await;
-                        self.deliver(OutboundReply::text(stopped)).await
-                    }
-                }
+                };
+                let text = match streamed {
+                    Some(partial) => ended(partial.as_str(), &stopped),
+                    None => stopped,
+                };
+                self.finalize(OutboundReply::text(text), generation, finalizing)
+                    .await
             }
             Terminal::Silent if !self.visibility.keeps_partial_on_silent() => {
                 self.discard().await;
@@ -2212,6 +2199,10 @@ impl Live {
                 self.preview = Some(Preview::Stopped(stop.message, showed.unwrap_or_default()));
                 Delivery::words(Words::Stopped { confirmed: 0 })
             }
+            Finalizing::Restart(line) => {
+                self.edit_stopped_stream(&stop.message, reply, line.line().to_owned())
+                    .await
+            }
             Finalizing::Line => {
                 let line = crate::session::STOPPED_REPLY.to_owned();
                 self.edit_stopped_stream(&stop.message, reply, line).await
@@ -2276,6 +2267,12 @@ impl Live {
                 self.cancellation.finish_delivery();
                 message
             }
+            Finished::RestartShown(message) => {
+                self.cancellation.finish_delivery();
+                self.sent = Some(reply.text.clone());
+                self.restart_edit = Some((message, reply));
+                return Ok(Delivery::words(Words::Arrived));
+            }
             Finished::MayHaveLanded(source) => {
                 return Ok(Delivery::unconfirmed(
                     source.category(),
@@ -2304,7 +2301,9 @@ impl Live {
                 return Err(reply);
             }
         };
-        self.discard().await;
+        if finalizing == Finalizing::Answer {
+            self.discard().await;
+        }
         let below = Self::images_thread(&message, &reply);
         let images = std::mem::take(&mut reply.images);
         self.sent = Some(reply.text);
@@ -2391,10 +2390,16 @@ impl Live {
                             };
                             return Delivery::unconfirmed(failure.category(), said);
                         }
-                        (EditFailure::Unconfirmed(EditCause::Deadline), Finalizing::Line) => {
+                        (
+                            EditFailure::Unconfirmed(EditCause::Deadline),
+                            Finalizing::Line | Finalizing::Restart(_),
+                        ) => {
                             self.message = None;
                         }
-                        (EditFailure::Unconfirmed(EditCause::Reply(_)), Finalizing::Line)
+                        (
+                            EditFailure::Unconfirmed(EditCause::Reply(_)),
+                            Finalizing::Line | Finalizing::Restart(_),
+                        )
                         | (EditFailure::Refused(_), _) => {}
                     }
                 }
@@ -2476,7 +2481,7 @@ impl Live {
                 )
                 .await
             }
-            Finalizing::Line => self.deliver(reply).await,
+            Finalizing::Line | Finalizing::Restart(_) => self.deliver(reply).await,
         }
     }
 
@@ -2557,6 +2562,11 @@ impl Live {
     }
 
     async fn cleanup(&mut self) {
+        if let Some((message, reply)) = self.restart_edit.take()
+            && let Some(slack) = self.driver.slack()
+        {
+            let _formatting = live_answer::traced(slack.finish_stream(&message, &reply)).await;
+        }
         self.withdraw_live_answer().await;
         self.finish_cards(Phase::Stopped).await;
         self.finish_plan(Phase::Stopped).await;

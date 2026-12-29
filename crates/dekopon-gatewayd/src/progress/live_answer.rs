@@ -54,6 +54,7 @@ pub(super) struct StoppedStream {
 
 pub(super) enum Finished {
     InPlace(MessageRef),
+    RestartShown(MessageRef),
     MayHaveLanded(TransportError),
     StoppedByReader(StoppedStream),
     Whole { showed: Option<String> },
@@ -326,7 +327,7 @@ impl LiveAnswer {
                 match traced(slack.stop_stream(&open.message, rest_text)).await {
                     Ok(()) => rest.is_some(),
                     Err(StreamFailure::StoppedByReader) => return stopped(),
-                    Err(StreamFailure::Closed) if finalizing == Finalizing::Line => false,
+                    Err(StreamFailure::Closed) if finalizing != Finalizing::Answer => false,
                     Err(
                         StreamFailure::Closed
                         | StreamFailure::Held(_)
@@ -336,6 +337,10 @@ impl LiveAnswer {
                 }
             }
         };
+        if shows_all && let Finalizing::Restart(_) = finalizing {
+            slack.remember_streamed(&open.message, reply);
+            return Finished::RestartShown(open.message.clone());
+        }
         match traced(slack.finish_stream(&open.message, reply)).await {
             Ok(()) => {}
             Err(StreamFailure::MayHaveLanded(_)) if shows_all => {}

@@ -232,20 +232,37 @@ impl Chats {
                 }
                 json!({"ok": true, "ts": edit["ts"]})
             }
-            "chat.postMessage" => {
+            "chat.appendStream" | "chat.stopStream" => {
+                let piece: Value = serde_json::from_str(body).unwrap();
+                let message = self
+                    .messages
+                    .iter_mut()
+                    .find(|msg| msg["ts"] == piece["ts"])
+                    .unwrap();
+                if let Some(more) = piece["markdown_text"].as_str() {
+                    message["text"] = json!(format!("{}{more}", message["text"].as_str().unwrap()));
+                }
+                json!({"ok": true})
+            }
+            "chat.postMessage" | "chat.startStream" => {
                 let post: Value = serde_json::from_str(body).unwrap();
                 let channel = post["channel"].as_str().unwrap().to_ascii_uppercase();
                 let mut message = said(
                     &channel,
                     post["thread_ts"].as_str(),
                     BOT,
-                    post["text"].as_str().unwrap_or_default(),
+                    post["text"]
+                        .as_str()
+                        .or_else(|| post["markdown_text"].as_str())
+                        .unwrap_or_default(),
                 );
                 message["bot_id"] = json!("B0BOTBOT");
                 message["blocks"] = post["blocks"].clone();
                 let answer = json!({"ok": true, "channel": channel, "ts": message["ts"]});
                 self.messages.push(message);
-                self.posts.push(post);
+                if method == "chat.postMessage" {
+                    self.posts.push(post);
+                }
                 answer
             }
             _ => json!({"ok": true, "ts": ago(0)}),
@@ -351,6 +368,16 @@ impl FakeSlack {
                 answer(&format!("answer {turn}"))
             }
         };
+        if request["stream"] == true {
+            let events = super::failover::answer_events(reply.content.as_deref().unwrap());
+            let partial = futures_util::stream::once(async { Ok::<_, std::io::Error>(events) });
+            return Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(
+                    partial.chain(futures_util::stream::pending()),
+                ))
+                .unwrap();
+        }
         answered(
             200,
             &json!({"choices": [{"message": reply, "finish_reason": "stop"}]}),

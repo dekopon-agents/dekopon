@@ -811,6 +811,15 @@ async fn discord_continues_a_cut_script_once_with_its_completed_result() {
             taken
         };
         assert_eq!(world.marks()["chats"][channel]["threads"][""], taken);
+        let mut files = fs::read_dir(world.directory.path().join("state/running")).unwrap();
+        let lines = journal_lines(&files.next().unwrap().unwrap().path());
+        assert!(files.next().is_none());
+        let told: Vec<_> = lines.iter().filter_map(|line| line.get("told")).collect();
+        if kill {
+            assert!(told.is_empty());
+        } else {
+            assert_eq!(told, [&json!(crate::session::PickUp::ByItself)]);
+        }
         world.restore_marks(before);
         world.logs.clear();
         let second = world.start().await;
