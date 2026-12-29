@@ -101,6 +101,34 @@ fn rules_fields_and_functions_run_over_a_real_reader() {
             "Élan\n",
         ),
         ("BEGIN{print 1 \" \" -1}", "", "1-1\n"),
+        (
+            "BEGIN { x=7; x-=2; print x; x*=3; print x; x%=4; print x; x^=2; print x }",
+            "",
+            "5\n15\n3\n9\n",
+        ),
+        ("BEGIN { print 3*4, !0, !5, 2*3%4 }", "", "12 1 0 2\n"),
+        ("BEGIN { print (1||0), (0||0), (0||1) }", "", "1 0 1\n"),
+        (
+            r#"$0 !~ /a/ { print "no a:", $0 }"#,
+            "ab\ncd\n",
+            "no a: cd\n",
+        ),
+        (
+            r#"BEGIN { ORS="|"; OFS="-" } { print $1, $2 } END { print ORS OFS FS }"#,
+            "a b\nc d\n",
+            "a-b|c-d||- |",
+        ),
+        (
+            r#"BEGIN { print 1e2+0, "1e2"+0, "1E+2"+0, "12abc"+0, "1.5e-1"+0 }"#,
+            "",
+            "100 100 100 12 0.15\n",
+        ),
+        (
+            r#"BEGIN { if ("") print 1; else print 2; if ("a") print 3 }"#,
+            "",
+            "2\n3\n",
+        ),
+        (r#"BEGIN { printf "%+d|% d", 5, 5 }"#, "", "+5| 5"),
     ] {
         let (result, output) = run(&[program], input.as_bytes(), Limits::default());
         assert_eq!(result, Ok(ExitCode::SUCCESS), "{program}");
