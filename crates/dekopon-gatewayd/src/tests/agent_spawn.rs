@@ -2620,7 +2620,7 @@ async fn a_denied_helper_reports_the_cost_case_and_tool_failure_even_when_the_sc
         SpawnFailure::Tool(
             "denied background",
             format!(
-                "[1]\n{ACTION}: denied: a rule here refuses POST /v1/subagents/second-model\nrun `dekopon agent models` to see what you can use\n[exit code: 0]"
+                "[1]\n{ACTION}: denied: a rule here refuses POST /v1/subagents/second-model\nrun `dekopon agent models` to see what you can use\n[failed, script continued: job 1 exit 126]\n[exit code: 0]"
             )
         )
     );
