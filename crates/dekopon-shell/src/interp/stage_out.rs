@@ -744,11 +744,9 @@ impl StageOut {
                     }
                 })?;
                 Ok(CommandResult {
-                    job: None,
                     value: Value::String(text),
-                    status,
                     suppress_newline: true,
-                    merged: CapturedBytes::default(),
+                    ..CommandResult::status(status)
                 })
             }
             Destination::Discard | Destination::Pipe | Destination::Terminal => {

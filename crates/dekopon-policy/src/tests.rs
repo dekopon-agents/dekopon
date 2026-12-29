@@ -95,6 +95,163 @@ fn facts(body: Option<&[u8]>) -> HttpRequestFacts {
     }
 }
 
+pub(super) fn assert_action_decisions(engine: &PolicyEngine, world: &PolicyWorld) {
+    use super::entity_uid;
+    use cedar_policy::{Context, Request};
+
+    let types = &engine.entity_types;
+    let context = Context::from_json_value(
+        json!({
+            "via": "dekopon-gatewayd", "agent": "reviewer", "selection": "default",
+            "sink": SecretSinkKind::HttpBearer.to_string(),
+            "provider": "cli-probe", "capability": "cli-probe.upper"
+        }),
+        None,
+    )
+    .unwrap();
+    let http = context
+        .clone()
+        .merge(facts(Some(b"opaque")).context().unwrap().0)
+        .unwrap();
+    for action in engine.schema.actions() {
+        let name = action.id().unescaped();
+        let resource = match name {
+            AGENT_PROMPT_ACTION => entity_uid(&types.agent, "reviewer"),
+            SECRET_USE_ACTION => entity_uid(&types.secret, "drn:secret:api/token"),
+            _ => match world.capabilities().find(|(id, _)| id.as_str() == name) {
+                Some((id, _)) if world.memory_capabilities.contains(id) => {
+                    entity_uid(&types.memory, "house")
+                }
+                Some((_, provider)) => entity_uid(&types.provider, provider.as_str()),
+                None => entity_uid(&types.provider, "cli-probe"),
+            },
+        };
+        for principal in world.principals() {
+            for facts in [&context, &http] {
+                let request = Request::new(
+                    entity_uid(&types.principal, principal.as_str()),
+                    action.clone(),
+                    resource.clone(),
+                    facts.clone(),
+                    None,
+                )
+                .unwrap();
+                let decide = |policies| {
+                    engine
+                        .authorizer
+                        .is_authorized(&request, policies, &engine.entities)
+                };
+                assert_eq!(
+                    decide(engine.actions.for_action(name)),
+                    decide(&engine.policies),
+                    "{principal} {name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn example_policies_match_full_cedar_for_every_action() {
+    let capabilities = [
+        "http-probe.fetch",
+        "http-probe.conditional-write",
+        "gateway-actions.progress",
+        "gateway-control.agent.logs",
+        "gateway-control.agent.message",
+        "mail.list",
+        "mail.read",
+        "mail.who",
+        "mail.send",
+        "mail.send-across",
+        "dekopon-provider-follow.stay",
+        "dekopon-provider-follow.leave",
+        "vm.exec",
+    ];
+    let world = PolicyWorld::new(
+        ["alice".parse().unwrap()],
+        capabilities.map(|name| {
+            (
+                name.parse().unwrap(),
+                name.split_once('.').unwrap().0.parse().unwrap(),
+            )
+        }),
+    )
+    .unwrap()
+    .with_action_groups(
+        [(
+            "thread:reads".into(),
+            ["http-probe.fetch".parse().unwrap()].into(),
+        )]
+        .into(),
+    )
+    .with_secrets(
+        [
+            "drn:secret:control/assertion",
+            "drn:secret:slack/archive",
+            "drn:secret:anthropic/claude",
+        ]
+        .map(|name| name.parse().unwrap()),
+    );
+    for text in [
+        include_str!("../../../examples/conditional-write/policies.cedar"),
+        include_str!("../../../examples/providers/gateway-actions/progress.cedar"),
+        include_str!("../../../examples/providers/gateway-control/logs.cedar"),
+        include_str!("../../../examples/providers/gateway-control/mail.cedar"),
+        include_str!("../../../examples/providers/gateway-control/message.cedar"),
+        include_str!("../../../examples/slack/follow.cedar"),
+        include_str!("../../../examples/thread-reader/policies.cedar"),
+        include_str!("../../../examples/vm-login/policies.cedar"),
+    ] {
+        PolicyEngine::new(text, &world).unwrap();
+    }
+}
+
+#[test]
+fn only_matching_scopes_reach_cedar_including_overlaps_and_broker_policies() {
+    let (engine, _) = PolicyEngine::build(
+        r#"@id("unscoped") forbid(principal, action, resource is Dekopon::Agent);
+           @id("body") forbid(principal,
+               action in [Dekopon::Action::"cli-probe:reads", Dekopon::Action::"cli-probe.upper"],
+               resource) when { context has request } unless { context.request.body has model };"#,
+        r#"@id("dekopon-broker-tools")
+           permit(principal, action in Dekopon::Action::"cli-probe:*", resource);"#,
+        &grouped_world(),
+        super::Handling::Refuse,
+    )
+    .unwrap();
+    let ids = |action| {
+        engine
+            .actions
+            .for_action(action)
+            .policies()
+            .map(|p| p.id().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids("cli-probe.upper"),
+        ["unscoped", "body", "dekopon-broker-tools"]
+    );
+    assert_eq!(
+        ids("cli-probe.reverse"),
+        ["unscoped", "dekopon-broker-tools"]
+    );
+    assert_eq!(
+        ids(SECRET_USE_ACTION),
+        ["unscoped", DEFAULT_SECRET_USE_POLICY_ID]
+    );
+    assert_eq!(ids(AGENT_PROMPT_ACTION), ["unscoped"]);
+    let prompt = engine.authorize(prompt_request("direct-caller", "reviewer", session()));
+    assert_eq!(prompt.determining_policy_ids, ["unscoped"]);
+    let decision = engine.authorize_http(
+        capability_request("direct-caller", "cli-probe.upper", session()),
+        facts(Some(b"opaque")),
+    );
+    assert!(!decision.allowed);
+    assert_eq!(decision.determining_policy_ids, ["dekopon-broker-tools"]);
+    assert_eq!(decision.erroring_policy_ids, ["body"]);
+}
+
 fn header_decision(facts: HttpRequestFacts, unless: &str) -> PolicyDecision {
     let policy = format!(
         r#"

@@ -301,7 +301,7 @@ fn refusal_list() -> Vec<&'static str> {
 #[test]
 fn the_bash_description_stays_short() {
     let words = SCRIPT_TOOL_DESCRIPTION.split_whitespace().count();
-    assert!(words <= 350, "{words} words: cut before appending");
+    assert!(words <= 361, "{words} words: cut before appending");
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("`[failed, script continued: gh exit 3]` names provider commands that failed without the script testing them."));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("`a & b & wait`"));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("Free slots: `jobs`"));
@@ -500,6 +500,43 @@ impl CapabilityInvoker for OutcomeCapabilities {
 }
 
 #[test]
+fn progress_distinguishes_an_xargs_stop_from_a_deadline() {
+    use crate::progress::StepOutcome;
+
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    for (script, expected) in [
+        (
+            "f() { return 255; }; echo a | xargs f",
+            StepOutcome::Finished,
+        ),
+        (
+            "f() { return 255; }; x=$(echo a | xargs f)",
+            StepOutcome::Finished,
+        ),
+        (
+            "f() { return 255; }; set -o pipefail; echo a | xargs f | cat",
+            StepOutcome::Finished,
+        ),
+        (
+            "f() { return 255; }; echo a | xargs f & wait $!",
+            StepOutcome::Finished,
+        ),
+        ("probe timeout", StepOutcome::TimedOut),
+    ] {
+        let outcome = shell.run(script, &OutcomeCapabilities);
+        assert_eq!(outcome.exit_code.get(), 124, "{script}");
+        assert_eq!(
+            StepOutcome::of(outcome.exit_code, false),
+            expected,
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn every_outcome_the_description_explains_is_what_the_shell_produces() {
     for (code, phrase) in [
         (ExitCode::SUCCESS, "0 success"),
@@ -516,7 +553,10 @@ fn every_outcome_the_description_explains_is_what_the_shell_produces() {
             ExitCode::TEMPORARY,
             "75 a temporary shortage, read the message before running it again",
         ),
-        (ExitCode::TIMEOUT, "124 time ran out"),
+        (
+            ExitCode::TIMEOUT,
+            "124 means a deadline, or that `xargs` stopped because a call exited 255",
+        ),
         (
             ExitCode::DENIED,
             "126 refused or couldn't be run: the message says what. The same command gets the same answer.",

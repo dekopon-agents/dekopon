@@ -6,6 +6,12 @@
 // - Locales other than the fixed UTF-8 locale used by the oracle.
 // - Filesystem pathname expansion: this interpreter has no filesystem globbing.
 
+// Intentional differences from Bash:
+// - Agent diagnostics include [N] after &, failed command names and the reason set -e stopped a script.
+// - Pipeline stderr follows stdout, and a syntax error on any line prevents the entire script from running.
+// - The last stage of a pipe (including while read) keeps its variables.
+// - Outside $(...), nounset exits 1 instead of 127, as does wait for an unknown job.
+
 use super::*;
 use std::{
     io::Read,
@@ -20,7 +26,7 @@ const ORACLE_LOCALE: &str = if cfg!(target_os = "macos") {
     "C.UTF-8"
 };
 
-fn bash(script: &str) -> Vec<Vec<Vec<u8>>> {
+fn bash_output(script: &str) -> std::process::Output {
     let prefix = r#"[[ ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]} == 5.2 ]] || exit 98
 shopt -s lastpipe
 set +m
@@ -70,12 +76,25 @@ probe() { [[ $1 == args ]] || return 99; shift; printf '%s\0' "$#"; for arg in "
             status,
         )
     });
+    assert!(stdout.len() < 64 * 1024, "bounded oracle output");
+    std::process::Output {
+        stdout,
+        stderr,
+        status,
+    }
+}
+
+fn bash(script: &str) -> Vec<Vec<Vec<u8>>> {
+    let std::process::Output {
+        stdout,
+        stderr,
+        status,
+    } = bash_output(script);
     assert!(
         status.success(),
         "Bash 5.2 oracle status {status}: {script}: {stderr:?}"
     );
     assert!(stderr.is_empty(), "Bash diagnostic: {script}: {stderr:?}");
-    assert!(stdout.len() < 64 * 1024, "bounded oracle output");
     let mut parts = stdout.split(|byte| *byte == 0);
     let mut calls = Vec::new();
     while let Some(count) = parts.next().filter(|part| !part.is_empty()) {
@@ -90,6 +109,80 @@ probe() { [[ $1 == args ]] || return 99; shift; printf '%s\0' "$#"; for arg in "
         );
     }
     calls
+}
+
+enum Diagnostics {
+    Compare,
+    AgentOnly,
+}
+
+fn compare_result(script: &str, diagnostics: Diagnostics) {
+    compare_result_pair(script, script, diagnostics);
+}
+
+// Only repeatable scripts can separate stderr by running twice.
+fn compare_result_pair(script: &str, reference: &str, diagnostics: Diagnostics) {
+    let expected = bash_output(reference);
+    let actual = run(script);
+    let stdout = run(&format!("{{ {script}\n}} 2>/dev/null")).output;
+    assert_eq!(
+        stdout.as_bytes(),
+        expected
+            .stdout
+            .strip_suffix(b"\n")
+            .unwrap_or(&expected.stdout),
+        "stdout: {script}"
+    );
+    assert_eq!(
+        Some(i32::from(actual.exit_code.get())),
+        expected.status.code(),
+        "exit code: {script}"
+    );
+    if let Diagnostics::Compare = diagnostics {
+        assert_eq!(
+            actual.output == stdout,
+            expected.stderr.is_empty(),
+            "empty stderr: {script}"
+        );
+    }
+}
+
+#[test]
+fn script_results_match_bash_even_on_failure() {
+    for script in ["false & wait", "set -e; false; echo no"] {
+        compare_result(script, Diagnostics::AgentOnly);
+    }
+    for script in [
+        "false",
+        "false | true",
+        "set -o pipefail; false | true",
+        "exit 3",
+        r#"set -u; x=$(echo $nope); echo "$? on""#,
+        r#"set -u; echo "[$(echo $nope)]"; echo "$? on""#,
+        "set -eu; x=$(echo $nope); echo on",
+        r#"x=$(echo ${nope?gone}); echo "$? on""#,
+        r#"printf 'two\n\n'; exit 3"#,
+    ] {
+        compare_result(script, Diagnostics::Compare);
+    }
+}
+
+#[test]
+#[should_panic(expected = "stdout:")]
+fn the_result_comparison_rejects_different_stdout() {
+    compare_result_pair("echo a", "echo b", Diagnostics::Compare);
+}
+
+#[test]
+#[should_panic(expected = "exit code:")]
+fn the_result_comparison_rejects_different_exits() {
+    compare_result_pair("false", "true", Diagnostics::Compare);
+}
+
+#[test]
+#[should_panic(expected = "empty stderr:")]
+fn the_result_comparison_rejects_extra_stderr() {
+    compare_result_pair("echo error >&2", "true", Diagnostics::Compare);
 }
 
 pub(super) fn compare(script: &str) {

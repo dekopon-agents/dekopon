@@ -703,7 +703,7 @@ impl From<ScriptOutcome> for Verdict {
             ExitCode::FAILURE => Self::Wait {
                 output: outcome.output,
             },
-            exit => Self::Failed {
+            exit @ (ExitCode::XargsStopped | ExitCode::Code(_)) => Self::Failed {
                 exit,
                 output: outcome.output,
             },

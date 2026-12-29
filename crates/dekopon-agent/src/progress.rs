@@ -300,15 +300,15 @@ pub enum StepOutcome {
 }
 
 impl StepOutcome {
-    pub(crate) fn of(exit: dekopon_process::ExitCode, stopped: bool) -> Self {
-        if stopped || exit == dekopon_process::ExitCode::CANCELLED {
-            Self::Stopped
-        } else if exit == dekopon_process::ExitCode::TIMEOUT {
-            Self::TimedOut
-        } else if exit == dekopon_process::ExitCode::DENIED {
-            Self::Refused
-        } else {
-            Self::Finished
+    pub(crate) fn of(exit: ExitCode, stopped: bool) -> Self {
+        if stopped {
+            return Self::Stopped;
+        }
+        match exit {
+            ExitCode::CANCELLED => Self::Stopped,
+            ExitCode::TIMEOUT => Self::TimedOut,
+            ExitCode::DENIED => Self::Refused,
+            ExitCode::XargsStopped | ExitCode::Code(_) => Self::Finished,
         }
     }
 

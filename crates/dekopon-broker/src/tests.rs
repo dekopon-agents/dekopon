@@ -106,10 +106,7 @@ async fn desired_pin_without_a_loaded_artifact_is_not_an_execution_digest() {
     )
     .await
     .expect("a different real component loads");
-    let artifact = registry
-        .loaded_provider_metadata()
-        .find(|loaded| loaded.manifest.id == *pin.provider_id())
-        .map(|loaded| loaded.artifact_sha256);
+    let artifact = registry.artifact_sha256(pin.provider_id());
     assert!(
         artifact.is_none(),
         "a desired pin does not load an artifact"
@@ -142,7 +139,7 @@ async fn desired_pin_without_a_loaded_artifact_is_not_an_execution_digest() {
         "decision-unloaded",
         &[],
         policy.digest(),
-        artifact.as_deref(),
+        artifact,
         &broker,
         &set,
         InvocationOutcome::Failed,

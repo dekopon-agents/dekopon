@@ -302,14 +302,16 @@ async fn each_decision_emits_one_audit_record_inside_its_own_span() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let registry = BrokerProviderRegistry::load([fixture], BrokerHostLimits::default())
-        .await
-        .expect("HTTP provider fixture loads");
-    let artifact_digest = registry
-        .loaded_provider_metadata()
-        .next()
-        .expect("loaded fixture")
-        .artifact_sha256;
+    let registry = BrokerProviderRegistry::load(
+        [provider_fixture("cli-probe-provider.wasm"), fixture],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .expect("CLI and HTTP provider fixtures load");
+    assert_eq!(
+        registry.artifact_sha256(&"http-probe".parse().expect("provider")),
+        Some(expected_digest.as_str())
+    );
     let server = LoopbackServer::once(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
     );
@@ -419,7 +421,6 @@ async fn each_decision_emits_one_audit_record_inside_its_own_span() {
     assert_eq!(request_decision.parent(), Some("http.request"));
     assert_eq!(request_decision.field("decision.allowed"), Some("true"));
 
-    assert_eq!(artifact_digest, expected_digest);
     assert_eq!(expected_digest.len(), 64);
     assert_loaded_execution(&captured, &expected_digest);
 
