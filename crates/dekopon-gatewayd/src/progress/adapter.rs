@@ -38,7 +38,6 @@ pub(crate) struct ProgressCounters {
     pub notes_dropped: AtomicU32,
     pub deltas: AtomicU32,
     pub answered: AtomicBool,
-    pub cooldown_skips: AtomicU32,
     pub note_generation: AtomicU64,
     pub(super) notes: Notes,
     pub live_answer: bool,
@@ -369,13 +368,10 @@ impl ProgressSink for ProgressAdapter {
         {
             self.text.send_modify(StreamedText::restart);
         }
+        super::trace::audit(&event, self.tracks_steps());
         if let ProgressEvent::StepStarted { .. } | ProgressEvent::StepFinished { .. } = event {
-            if self.tracks_steps() {
-                record(&event);
-            }
             return;
         }
-        record(&event);
         if let Err(error) = self.events.try_send(QueuedEvent {
             event,
             note_generation,
@@ -392,156 +388,5 @@ impl ProgressSink for ProgressAdapter {
                 "gateway.progress.dropped"
             );
         }
-    }
-}
-
-pub(crate) fn record(event: &ProgressEvent) {
-    match event {
-        ProgressEvent::Started { agent, max_steps } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "started", agent = agent.as_str(), max_steps = *max_steps },
-            "gateway.progress"
-        ),
-        ProgressEvent::ModelTurn { turn, of } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "model_turn", turn = *turn, of = *of },
-            "gateway.progress"
-        ),
-        ProgressEvent::Retrying { deadline } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "retrying", remaining_ms = deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64 },
-            "gateway.progress"
-        ),
-        ProgressEvent::Steered { turn } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "steered", turn = *turn },
-            "gateway.progress"
-        ),
-        ProgressEvent::Note { text, eta } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "note", note = text.as_str(), note.eta_s = eta.map(|eta| eta.as_secs()) },
-            "gateway.progress"
-        ),
-        ProgressEvent::RetryAnswered | ProgressEvent::TextDelta { .. } => {}
-        ProgressEvent::Answered {
-            turn,
-            tool_calls,
-            duration,
-            first_delta,
-        } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            {
-                audit.event = "gateway.progress",
-                kind = "answered",
-                turn = *turn,
-                tool_calls = *tool_calls,
-                elapsed_ms = duration.as_millis() as u64,
-                first_delta_ms = first_delta.map(|delta| delta.as_millis() as u64),
-            },
-            "gateway.progress"
-        ),
-        ProgressEvent::ToolStarted {
-            word,
-            argument_count,
-            calls_used,
-            calls_max,
-            ..
-        } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            {
-                audit.event = "gateway.progress",
-                kind = "tool_started",
-                word = word.as_str(),
-                argument_count = *argument_count,
-                calls_used = *calls_used,
-                calls_max = *calls_max,
-            },
-            "gateway.progress"
-        ),
-        ProgressEvent::ToolFinished {
-            word,
-            outcome,
-            duration,
-            ..
-        } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            {
-                audit.event = "gateway.progress",
-                kind = "tool_finished",
-                word = word.as_str(),
-                outcome = outcome.label(),
-                elapsed_ms = duration.as_millis() as u64,
-            },
-            "gateway.progress"
-        ),
-        ProgressEvent::StepStarted { doing, .. } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "step_started", doing = doing.as_ref().map(ProgressNote::as_str) },
-            "gateway.progress"
-        ),
-        ProgressEvent::StepFinished { outcome } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "step_finished", outcome = outcome.label() },
-            "gateway.progress"
-        ),
-        ProgressEvent::Attachment {
-            index,
-            media_type,
-            bytes,
-        } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            {
-                audit.event = "gateway.progress",
-                kind = "attachment",
-                index = *index,
-                media_type = media_type.as_str(),
-                bytes = *bytes,
-            },
-            "gateway.progress"
-        ),
-        ProgressEvent::KeepAlive { elapsed, count } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            {
-                audit.event = "gateway.progress",
-                kind = "keep_alive",
-                elapsed_ms = elapsed.as_millis() as u64,
-                count = *count,
-            },
-            "gateway.progress"
-        ),
-        ProgressEvent::Cancelled { by } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "cancelled", by = super::cancel_label(*by) },
-            "gateway.progress"
-        ),
-        ProgressEvent::Failed { class } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "failed", class = class.label() },
-            "gateway.progress"
-        ),
-        ProgressEvent::Finished {
-            models,
-            outcome,
-            elapsed,
-            turns,
-            tool_calls,
-        } => dekopon_telemetry::with_event_string_array(
-            "models",
-            &models.iter().map(String::as_str).collect::<Vec<_>>(),
-            || {
-                tracing::info!(
-                    target: "dekopon_gatewayd::audit",
-                    {
-                        audit.event = "gateway.progress",
-                        kind = "finished",
-                        outcome = outcome.label(),
-                        elapsed_ms = elapsed.as_millis() as u64,
-                        turns = *turns,
-                        tool_calls = *tool_calls,
-                    },
-                    "gateway.progress"
-                )
-            },
-        ),
     }
 }

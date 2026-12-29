@@ -1,11 +1,7 @@
 use crate::receipt::ReadReceipt;
-use dekopon_broker_protocol::EffectKind;
 use dekopon_core::{AgentId, PrincipalId, Subject, github::GithubId};
 use dekopon_process::{JobId, SubagentId};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use std::{collections::BTreeSet, fmt};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunsAs {
@@ -424,26 +420,13 @@ impl Opening {
 }
 
 fn joined(capabilities: Vec<crate::meta::EffectiveCapabilityView>) -> String {
-    let mut providers = BTreeMap::<String, BTreeSet<String>>::new();
-    for capability in capabilities {
-        providers.entry(capability.provider).or_default().insert(
-            match capability.effect {
-                EffectKind::ReadOnly => "read",
-                EffectKind::LocalWrite | EffectKind::ExternalWrite => "write",
-            }
-            .to_owned(),
-        );
-    }
-    let grants = providers
+    let grants = capabilities
         .into_iter()
-        .map(|(provider, effects)| {
-            format!(
-                "{provider}: {}",
-                effects.into_iter().collect::<Vec<_>>().join(", ")
-            )
-        })
+        .map(|capability| capability.provider)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect::<Vec<_>>()
-        .join("; ");
+        .join(", ");
     format!("[gateway: participant joined; channel-downscoped capabilities: {grants}]")
 }
 

@@ -3,16 +3,12 @@ use super::*;
 use crate::session::{Admit, CancelOutcome};
 use crate::{collection::Dispositions, routes::BoundRoute, transport::CancelRequest};
 use dekopon_agent::prompt::CancellationProbe as _;
-use dekopon_broker_protocol::{DeliveryIdentity, EffectKind, SessionRefusal};
+use dekopon_broker_protocol::{DeliveryIdentity, SessionRefusal};
 use tracing::instrument::WithSubscriber as _;
 
 fn listing(principal: &str, mapped: bool) -> ResponseEnvelope {
-    listing_with(principal, mapped, EffectKind::ReadOnly)
-}
-
-fn listing_with(principal: &str, mapped: bool, effect: EffectKind) -> ResponseEnvelope {
     ResponseEnvelope::chat_capabilities(
-        vec![capability_with("cli-probe.upper", effect)],
+        vec![capability("cli-probe.upper")],
         vec!["probe".to_owned()],
         BTreeMap::new(),
         Some(principal.parse().expect("principal")),
@@ -273,7 +269,7 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
     assert!(users[0].starts_with("[gateway: participant joined"));
     assert!(users[1].contains("asker request"));
     assert!(users[2].starts_with("[gateway: participant joined"));
-    assert!(users[2].contains("channel-downscoped capabilities: cli-probe: read"));
+    assert!(users[2].contains("channel-downscoped capabilities: cli-probe]"));
     assert_eq!(&users[3..], ana.as_slice());
     assert!(ana.iter().all(|text| !text.contains("participant joined")));
     assert!(ana[0].contains("Ana's request"));
@@ -953,60 +949,49 @@ async fn unmapped_route_call_with_as_runs_as_the_asker_and_exits_zero() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_participants_own_leg_says_whether_their_call_only_read() {
-    const REPORT: &str = "Here is what happened.";
-    for (asker, participant, replies) in [
-        (EffectKind::LocalWrite, EffectKind::ReadOnly, &[][..]),
-        (EffectKind::ReadOnly, EffectKind::LocalWrite, &[REPORT][..]),
-    ] {
-        let directory = temporary();
-        let (broker, mut observed) = stub_broker(
-            directory.path(),
-            vec![
-                listing_with("asker", true, asker),
-                listing_with("ana", true, participant),
-                upper_proposal("ana"),
-            ],
+async fn a_participants_finished_call_can_end_in_silence() {
+    let directory = temporary();
+    let (broker, mut observed) = stub_broker(
+        directory.path(),
+        vec![
+            listing("asker", true),
+            listing("ana", true),
+            upper_proposal("ana"),
+        ],
+    )
+    .await;
+    let mut selected = script_call("probe upper");
+    selected.tool_calls[0].function.arguments =
+        json!({"command": "probe upper", "as": "p2"}).to_string();
+    let models = InterruptibleModel::new([script_call("true"), selected, decline_reply()]);
+    let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+    let driver = Arc::new(RecordingDriver::default());
+    let run = |index| {
+        let mut line = speaker(index, "which release?");
+        line.addressed = Some(false);
+        line.thread_continuation = Some(slack_thread_continuation(true));
+        run_session(
+            Arc::clone(&runner),
+            shared_route(),
+            line,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
-        .await;
-        let mut selected = script_call("probe upper");
-        selected.tool_calls[0].function.arguments =
-            json!({"command": "probe upper", "as": "p2"}).to_string();
-        let models = InterruptibleModel::new([
-            script_call("true"),
-            selected,
-            decline_reply(),
-            answer(REPORT),
-        ]);
-        let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
-        let driver = Arc::new(RecordingDriver::default());
-        let run = |index| {
-            let mut line = speaker(index, "which release?");
-            line.addressed = Some(false);
-            line.thread_continuation = Some(slack_thread_continuation(true));
-            run_session(
-                Arc::clone(&runner),
-                shared_route(),
-                line,
-                Arc::clone(&driver) as Arc<dyn ChatDriver>,
-            )
-        };
-        let task = tokio::spawn(run(9));
-        models.wait_until_entered().await;
-        run(8).await;
-        models.release();
-        finish(task).await;
-        let handles = std::iter::from_fn(|| observed.try_recv().ok())
-            .filter_map(|request| {
-                let BrokerRequest::Run { attestation, .. } = request.request else {
-                    return None;
-                };
-                attestation?.scope?.participant
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(handles, ["p2"]);
-        assert_eq!(driver.replies(), replies);
-    }
+    };
+    let task = tokio::spawn(run(9));
+    models.wait_until_entered().await;
+    run(8).await;
+    models.release();
+    finish(task).await;
+    let handles = std::iter::from_fn(|| observed.try_recv().ok())
+        .filter_map(|request| {
+            let BrokerRequest::Run { attestation, .. } = request.request else {
+                return None;
+            };
+            attestation?.scope?.participant
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(handles, ["p2"]);
+    assert!(driver.replies().is_empty());
 }
 
 async fn participant_broker(

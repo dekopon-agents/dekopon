@@ -34,8 +34,6 @@ fn manifest() -> String {
         "capabilities": [{
             "id": "stdio-probe.run",
             "description": "Runs the inline body",
-            "effect": dekopon_capability::EffectKind::ReadOnly,
-            "risk": dekopon_core::RiskLevel::Low,
             "inputSchema": {"type": "object"}
         }]
     }))

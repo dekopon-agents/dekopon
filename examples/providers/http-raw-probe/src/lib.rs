@@ -22,8 +22,9 @@ impl bindings::Guest for RawHttp {
             "apiVersion":"dekopon.dev/provider/v1alpha1","id":"http-probe",
             "description":"Raw asset write host boundary fixture","commandWords":["httpprobe"],
             "capabilities":[{"id":"http-probe.fetch","description":"Exercise a raw writer write",
-                "effect":"read-only","risk":"Low","inputSchema":{"type":"object","additionalProperties":false}}]
-        }).to_string()
+                "inputSchema":{"type":"object","additionalProperties":false}}]
+        })
+        .to_string()
     }
     fn invoke(_: String, input: String) -> Result<(), u8> {
         use bindings::dekopon::asset::asset as raw;

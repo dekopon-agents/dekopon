@@ -13,9 +13,7 @@ use dekopon_provider_sdk::provider::{
     Provider, SchemaFault, SdkFailure, Stdout, Usage, command, invoke_native, manifest, stdin,
     with_port,
 };
-use dekopon_provider_sdk::{
-    CommandRunOutcome, ComponentFailure, EffectKind, Reuse, RiskLevel, SecretUseProposal,
-};
+use dekopon_provider_sdk::{CommandRunOutcome, ComponentFailure, Reuse, SecretUseProposal};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -174,8 +172,6 @@ impl Capability for Upper {
     type Provider = Fixture;
     const NAME: &'static str = "upper";
     const DESCRIPTION: &'static str = "Upper-cases text";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = UpperInput;
     type Needs = ();
     type Error = CountFailure;
@@ -207,8 +203,6 @@ impl Capability for Count {
     type Provider = Fixture;
     const NAME: &'static str = "count";
     const DESCRIPTION: &'static str = "Counts characters";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     const REUSE: Reuse = Reuse::Derived;
     type Input = CountInput;
     type Needs = ();
@@ -230,8 +224,6 @@ impl Capability for Stray {
     type Provider = Fixture;
     const NAME: &'static str = "stray";
     const DESCRIPTION: &'static str = "Is not listed by its provider";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = UpperInput;
     type Needs = ();
     type Error = CountFailure;
@@ -266,8 +258,6 @@ impl Capability for ClockRead {
     type Provider = ClockFixture;
     const NAME: &'static str = "read";
     const DESCRIPTION: &'static str = "Reads the clock";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = ClockInput;
     type Needs = dekopon_provider_sdk::provider::Clock;
     type Error = Gone;
@@ -382,8 +372,6 @@ macro_rules! refused_native_import {
             type Provider = $provider;
             const NAME: &'static str = "read";
             const DESCRIPTION: &'static str = "Import request";
-            const EFFECT: EffectKind = EffectKind::ReadOnly;
-            const RISK: RiskLevel = RiskLevel::Low;
             type Input = ClockInput;
             type Needs = $needs;
             type Error = Infallible;
@@ -441,8 +429,6 @@ macro_rules! http_provider {
             type Provider = $provider;
             const NAME: &'static str = "send";
             const DESCRIPTION: &'static str = "Sends a request";
-            const EFFECT: EffectKind = EffectKind::ReadOnly;
-            const RISK: RiskLevel = RiskLevel::Low;
             type Input = ClockInput;
             type Needs = $needs;
             type Error = Gone;
@@ -1032,8 +1018,6 @@ impl<I: Faulted> Capability for Take<I> {
     type Provider = Faulty<I>;
     const NAME: &'static str = "take";
     const DESCRIPTION: &'static str = "Takes the input";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = I;
     type Needs = ();
     type Error = Infallible;
@@ -1111,8 +1095,6 @@ impl Capability for SpawnCall {
     type Provider = SpawnFixture;
     const NAME: &'static str = "run";
     const DESCRIPTION: &'static str = "Runs a child script";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = ClockInput;
     type Needs = SpawnNeeds;
     type Error = Gone;
@@ -1227,8 +1209,6 @@ macro_rules! wide {
             type Provider = WideFixture;
             const NAME: &'static str = $name;
             const DESCRIPTION: &'static str = "Writes its own name";
-            const EFFECT: EffectKind = EffectKind::ReadOnly;
-            const RISK: RiskLevel = RiskLevel::Low;
             type Input = ClockInput;
             type Needs = ();
             type Error = Gone;

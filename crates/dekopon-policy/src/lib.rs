@@ -1,8 +1,6 @@
 //! ```
 //! use dekopon_core::{CapabilityId, PrincipalId, ProviderId};
 //! use dekopon_policy::{PolicyContext, PolicyEngine, PolicyRequest, PolicyTarget, PolicyWorld};
-//! use dekopon_capability::EffectKind;
-//! use dekopon_core::RiskLevel;
 //!
 //! let world = PolicyWorld::new(
 //!     ["alice".parse::<PrincipalId>()?],
@@ -23,8 +21,6 @@
 //!     target: PolicyTarget::Capability {
 //!         capability: "cli-probe.upper".parse()?,
 //!         provider: "cli-probe".parse()?,
-//!         effect: EffectKind::ReadOnly,
-//!         risk: RiskLevel::Low,
 //!     },
 //!     context: PolicyContext {
 //!         via: Some("dekopon-gatewayd".to_owned()),
@@ -57,10 +53,9 @@ use cedar_policy::{
     EntityTypeName, EntityUid, PolicyId, PolicySet, RestrictedExpression, Schema, ValidationMode,
     Validator,
 };
-use dekopon_capability::EffectKind;
 use dekopon_core::{
     AgentId, CapabilityId, GroupId, IdentifierError, MemoryName, Namespace, PrincipalId,
-    PrincipalKind, ProviderId, RiskLevel, SecretDrn, SecretSinkKind, Subject,
+    PrincipalKind, ProviderId, SecretDrn, SecretSinkKind, Subject,
 };
 use miette::Diagnostic as _;
 use serde_json::json;
@@ -105,7 +100,6 @@ pub struct PolicyWorld {
     subjects: BTreeMap<Subject, PrincipalId>,
     providers: BTreeSet<ProviderId>,
     capabilities: BTreeMap<CapabilityId, ProviderId>,
-    read_only: BTreeSet<CapabilityId>,
     configured_groups: BTreeMap<String, BTreeSet<CapabilityId>>,
     bound_secrets: BTreeSet<SecretDrn>,
     listed_secrets: BTreeSet<SecretDrn>,
@@ -207,12 +201,6 @@ impl PolicyWorld {
     }
 
     #[must_use]
-    pub fn with_read_only(mut self, capabilities: impl IntoIterator<Item = CapabilityId>) -> Self {
-        self.read_only.extend(capabilities);
-        self
-    }
-
-    #[must_use]
     pub fn with_action_groups(mut self, groups: BTreeMap<String, BTreeSet<CapabilityId>>) -> Self {
         self.configured_groups = groups;
         self
@@ -265,26 +253,20 @@ impl PolicyWorld {
         self.memberships.values().flatten().collect()
     }
 
-    fn action_groups_of(&self, capability: &CapabilityId, provider: &ProviderId) -> Vec<String> {
-        let mut groups = vec![format!("{provider}{PROVIDER_GROUP_SUFFIX}")];
-        if self.read_only.contains(capability) {
-            groups.push(format!("{provider}{READ_ONLY_GROUP_SUFFIX}"));
-        }
-        groups
-    }
-
     #[must_use]
     pub fn possible_provider_action(value: &str) -> bool {
         !reserved_action(value)
-            && (action_group_provider(value).is_some() || value.parse::<CapabilityId>().is_ok())
+            && (provider_group(value, PROVIDER_GROUP_SUFFIX)
+                || value.parse::<CapabilityId>().is_ok())
     }
 
     pub fn action_groups(&self) -> BTreeMap<String, BTreeSet<&CapabilityId>> {
         let mut groups = BTreeMap::<String, BTreeSet<&CapabilityId>>::new();
         for (capability, provider) in &self.capabilities {
-            for group in self.action_groups_of(capability, provider) {
-                groups.entry(group).or_default().insert(capability);
-            }
+            groups
+                .entry(format!("{provider}{PROVIDER_GROUP_SUFFIX}"))
+                .or_default()
+                .insert(capability);
         }
         for (name, members) in &self.configured_groups {
             groups.insert(
@@ -425,7 +407,7 @@ impl PolicyWorld {
         };
 
         let entity_shape = json!({ "shape": { "type": "Record", "attributes": {} } });
-        let mut capability_context = context(&["effect", "risk"]);
+        let mut capability_context = context(&[]);
         capability_context["attributes"]["event"] = json!({
             "type": "Record", "required": false,
             "attributes": {
@@ -534,14 +516,10 @@ pub enum PolicyTarget {
     Capability {
         capability: CapabilityId,
         provider: ProviderId,
-        effect: EffectKind,
-        risk: RiskLevel,
     },
     Memory {
         memory: MemoryName,
         capability: CapabilityId,
-        effect: EffectKind,
-        risk: RiskLevel,
     },
     AgentPrompt {
         agent: AgentId,
@@ -672,6 +650,7 @@ pub enum Handling {
 
 pub struct PolicyEngine {
     policies: PolicySet,
+    actions: ActionIndex,
     schema: Schema,
     entities: Entities,
     entity_types: EntityTypes,
@@ -681,6 +660,59 @@ pub struct PolicyEngine {
     secret_use: secret_use::SecretUseIndex,
     policy_count: usize,
     digest: String,
+}
+
+struct ActionIndex {
+    named: BTreeMap<String, PolicySet>,
+    any: PolicySet,
+}
+
+impl ActionIndex {
+    fn new(
+        policies: &PolicySet,
+        schema: &Schema,
+        entities: &Entities,
+    ) -> Result<Self, PolicyBuildError> {
+        let scopes = policies
+            .policies()
+            .map(|policy| (policy, policy.action_constraint()))
+            .collect::<Vec<_>>();
+        let select = |action: Option<&EntityUid>| {
+            scopes
+                .iter()
+                .filter(|(_, scope)| match scope {
+                    ActionConstraint::Any => true,
+                    ActionConstraint::Eq(uid) => action == Some(uid),
+                    ActionConstraint::In(uids) => action.is_some_and(|action| {
+                        uids.iter()
+                            .any(|uid| uid == action || entities.is_ancestor_of(uid, action))
+                    }),
+                })
+                .map(|(policy, _)| *policy)
+                .collect::<Vec<_>>()
+        };
+        let subset = |selected: Vec<&cedar_policy::Policy>| {
+            PolicySet::from_policies(selected.into_iter().cloned()).map_err(|source| {
+                PolicyBuildError::Parse {
+                    messages: vec![source.to_string()],
+                    offsets: Vec::new(),
+                }
+            })
+        };
+        let any = subset(select(None))?;
+        let mut named = BTreeMap::new();
+        for action in schema.actions() {
+            let selected = select(Some(action));
+            if selected.len() > any.num_of_policies() {
+                named.insert(action.id().unescaped().to_owned(), subset(selected)?);
+            }
+        }
+        Ok(Self { named, any })
+    }
+
+    fn for_action(&self, action: &str) -> &PolicySet {
+        self.named.get(action).unwrap_or(&self.any)
+    }
 }
 
 enum PermitReach {
@@ -841,22 +873,24 @@ impl PolicyEngine {
 
         let entities = build_entities(&effective, &schema, &secret_use)?;
         let digest = policy_digest(&policies, world, &unresolved)?;
+        let actions = ActionIndex::new(&policies, &schema, &entities)?;
 
-        Ok((
-            Self {
-                policy_count,
-                policies,
-                schema,
-                entities,
-                entity_types: EntityTypes::parse()?,
-                authorizer: Authorizer::new(),
-                referenced_capabilities,
-                permit_reach,
-                secret_use,
-                digest,
-            },
-            unresolved,
-        ))
+        let engine = Self {
+            policy_count,
+            policies,
+            actions,
+            schema,
+            entities,
+            entity_types: EntityTypes::parse()?,
+            authorizer: Authorizer::new(),
+            referenced_capabilities,
+            permit_reach,
+            secret_use,
+            digest,
+        };
+        #[cfg(test)]
+        tests::assert_action_decisions(&engine, &effective);
+        Ok((engine, unresolved))
     }
 
     #[must_use]
@@ -898,6 +932,7 @@ impl PolicyEngine {
         facts: Option<HttpRequestFacts>,
     ) -> PolicyDecision {
         let facts = facts.map_or(RequestFacts::Absent, RequestFacts::Known);
+        let policies = self.actions.for_action(request.target.action());
         let entities = match self.request_entities(&request.target) {
             Ok(entities) => entities,
             Err(error) => return PolicyDecision::refused(&error),
@@ -908,7 +943,13 @@ impl PolicyEngine {
         };
         let response = self
             .authorizer
-            .is_authorized(&cedar_request, &self.policies, &entities);
+            .is_authorized(&cedar_request, policies, &entities);
+        #[cfg(test)]
+        assert_eq!(
+            response,
+            self.authorizer
+                .is_authorized(&cedar_request, &self.policies, &entities)
+        );
         let mut erroring_policy_ids = response
             .diagnostics()
             .errors()
@@ -1090,30 +1131,14 @@ impl PolicyEngine {
         };
         let action = entity_uid(&self.entity_types.action, target.action());
         let principal = entity_uid(&self.entity_types.principal, principal.as_str());
-        let judged = |effect: EffectKind, risk: RiskLevel| {
-            serde_json::Map::from_iter([
-                ("effect".to_owned(), json!(effect.to_string())),
-                ("risk".to_owned(), json!(risk.to_string())),
-            ])
-        };
         let (resource, mut attributes) = match target {
-            PolicyTarget::Capability {
-                provider,
-                effect,
-                risk,
-                ..
-            } => (
+            PolicyTarget::Capability { provider, .. } => (
                 entity_uid(&self.entity_types.provider, provider.as_str()),
-                judged(effect, risk),
+                serde_json::Map::new(),
             ),
-            PolicyTarget::Memory {
-                memory,
-                effect,
-                risk,
-                ..
-            } => (
+            PolicyTarget::Memory { memory, .. } => (
                 entity_uid(&self.entity_types.memory, memory.as_str()),
-                judged(effect, risk),
+                serde_json::Map::new(),
             ),
             PolicyTarget::AgentPrompt { agent } => (
                 entity_uid(&self.entity_types.agent, agent.as_str()),
@@ -1740,42 +1765,31 @@ fn classify_policies(
                         }
                         continue;
                     }
-                    if action_group_provider(&value).is_some() {
-                        if handling == Handling::Refuse {
+                    let kind = match value.parse::<CapabilityId>() {
+                        Ok(capability) if world.capabilities.contains_key(&capability) => {
+                            referenced_capabilities.insert(capability);
+                            continue;
+                        }
+                        Ok(_) if handling == Handling::Tolerate => UnresolvedKind::Capability,
+                        Err(_)
+                            if handling == Handling::Tolerate
+                                && (provider_group(&value, PROVIDER_GROUP_SUFFIX)
+                                    || provider_group(&value, READ_ONLY_GROUP_SUFFIX)) =>
+                        {
+                            UnresolvedKind::ActionGroup
+                        }
+                        Ok(_) | Err(_) => {
                             return Err(PolicyBuildError::UnknownAction {
                                 policy: id.clone(),
                                 action: value,
                             });
                         }
-                        unresolved.push(UnresolvedName {
-                            policy: id.clone(),
-                            name: value,
-                            kind: UnresolvedKind::ActionGroup,
-                        });
-                        continue;
-                    }
-                    let parsed = value.parse::<CapabilityId>().ok();
-                    match parsed
-                        .clone()
-                        .filter(|capability| world.capabilities.contains_key(capability))
-                    {
-                        Some(capability) => {
-                            referenced_capabilities.insert(capability);
-                        }
-                        None => {
-                            if parsed.is_none() || handling == Handling::Refuse {
-                                return Err(PolicyBuildError::UnknownAction {
-                                    policy: id.clone(),
-                                    action: value,
-                                });
-                            }
-                            unresolved.push(UnresolvedName {
-                                policy: id.clone(),
-                                name: value,
-                                kind: UnresolvedKind::Capability,
-                            });
-                        }
-                    }
+                    };
+                    unresolved.push(UnresolvedName {
+                        policy: id.clone(),
+                        name: value,
+                        kind,
+                    });
                 }
                 AGENT_TYPE => {}
                 other => {
@@ -1823,12 +1837,10 @@ fn reserved_action(value: &str) -> bool {
     matches!(value, AGENT_PROMPT_ACTION | SECRET_USE_ACTION)
 }
 
-fn action_group_provider(value: &str) -> Option<ProviderId> {
+fn provider_group(value: &str, suffix: &str) -> bool {
     value
-        .strip_suffix(PROVIDER_GROUP_SUFFIX)
-        .or_else(|| value.strip_suffix(READ_ONLY_GROUP_SUFFIX))?
-        .parse()
-        .ok()
+        .strip_suffix(suffix)
+        .is_some_and(|id| id.parse::<ProviderId>().is_ok())
 }
 
 fn secret_entity(kind: &EntityTypeName, secret: &SecretDrn) -> Entity {
@@ -2099,7 +2111,9 @@ pub enum PolicyBuildError {
     },
     #[error("policy {policy} names undeclared provider {provider:?}")]
     UnknownProvider { policy: String, provider: String },
-    #[error("policy {policy} names undeclared action {action:?}")]
+    #[error(
+        "policy {policy} names undeclared action {action:?}. Define command groups in actionGroups"
+    )]
     UnknownAction { policy: String, action: String },
     #[error("policy {policy} compares a DRN that is not canonical lowercase: {value:?}")]
     NonCanonicalDrn { policy: String, value: String },

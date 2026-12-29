@@ -6,7 +6,6 @@ mod spawn;
 use std::{fmt, io};
 
 use dekopon_provider_sdk::{
-    EffectKind, RiskLevel,
     clap::{Args, Parser, Subcommand},
     provider::{
         Capability, Code, Failure, Header, Http, HttpBuildError, HttpErrorCode, Proposal, Provider,
@@ -176,8 +175,6 @@ impl Capability for Inspect {
     type Provider = Control;
     const NAME: &'static str = "agent.inspect";
     const DESCRIPTION: &'static str = "Inspect the agent admitted for the current conversation";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = InspectInput;
     type Needs = (Http, Settings<Endpoint>);
     type Error = ControlError;
@@ -207,8 +204,6 @@ impl Capability for ReadSettings {
     type Provider = Control;
     const NAME: &'static str = "settings.read";
     const DESCRIPTION: &'static str = "Read the conversation's answer line template and, in Slack, how much progress it shows and what a reaction on an answer does. In a Slack direct message, also the user's effective settings";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Input;
     type Needs = (Http, Settings<Endpoint>);
     type Error = ControlError;
@@ -236,8 +231,6 @@ impl Capability for PatchSettings {
     type Provider = Control;
     const NAME: &'static str = "settings.patch";
     const DESCRIPTION: &'static str = "Set or reset the conversation's answer line template or, in Slack, how much progress it shows. In a Slack direct message, also the user's personal settings";
-    const EFFECT: EffectKind = EffectKind::LocalWrite;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = PatchInput;
     type Needs = (Http, Settings<Endpoint>);
     type Error = ControlError;

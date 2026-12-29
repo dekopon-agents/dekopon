@@ -171,8 +171,6 @@ impl Capability for Message {
     type Provider = Control;
     const NAME: &'static str = "agent.message";
     const DESCRIPTION: &'static str = "Message a running or ended subagent or your parent";
-    const EFFECT: EffectKind = EffectKind::ExternalWrite;
-    const RISK: RiskLevel = RiskLevel::Medium;
     type Input = MessageInput;
     type Needs = (Http, Settings<Endpoint>);
     type Error = ControlError;

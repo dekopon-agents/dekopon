@@ -703,7 +703,7 @@ impl From<ScriptOutcome> for Verdict {
             ExitCode::FAILURE => Self::Wait {
                 output: outcome.output,
             },
-            exit => Self::Failed {
+            exit @ (ExitCode::XargsStopped | ExitCode::Code(_)) => Self::Failed {
                 exit,
                 output: outcome.output,
             },
@@ -949,7 +949,7 @@ impl SessionWakes {
         let run = self
             .job_control
             .as_ref()
-            .map(|(jobs, limits)| (crate::jobs::ReadOnlyRun::begin(Arc::clone(jobs)), limits));
+            .map(|(jobs, limits)| (crate::jobs::ProbeRun::begin(Arc::clone(jobs)), limits));
         if let Some((run, limits)) = &run {
             leg = leg.with_job_control(Arc::new(
                 crate::jobs::JobContext::from_probe(

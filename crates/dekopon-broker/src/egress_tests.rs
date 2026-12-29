@@ -8,12 +8,10 @@ use std::{
 
 use async_trait::async_trait;
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
-use dekopon_capability::{
-    EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
-};
+use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, Redacted, RiskLevel, SecretDrn,
-    SecretSinkKind, Subject,
+    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, Redacted, SecretDrn, SecretSinkKind,
+    Subject,
     base64::{Engine as _, URL_SAFE_NO_PAD},
 };
 use dekopon_test_support::{CaptureLayer, LoopbackServer, Record, provider_fixture};
@@ -150,8 +148,6 @@ fn vm_set(authority: &str) -> ConstraintSet {
             drn: PROFILE.parse().expect("profile DRN"),
         }),
         provider: "http-probe".parse().expect("provider"),
-        effect: EffectKind::ReadOnly,
-        risk: RiskLevel::Low,
         constraints: ExecutionConstraints {
             asset: None,
             timeout_ms: 5_000,

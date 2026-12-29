@@ -570,6 +570,37 @@ mod tests {
     }
 
     #[test]
+    fn only_a_new_or_unfinished_generation_syncs_its_lease_and_directory() {
+        use crate::layout::SYNCED_INODES;
+        use std::{fs, os::unix::fs::MetadataExt as _};
+
+        let (temporary, host) = probe_host(StorageLimits::default());
+        let check_creation = |host: &StorageHost, invocation: &str| {
+            let handle = vfs_transaction(host, invocation);
+            let directory = handle.namespace.directory.path();
+            let lease = directory.join("lease.lock");
+            let expected = [
+                fs::metadata(&lease).unwrap().ino(),
+                fs::metadata(directory).unwrap().ino(),
+            ];
+            assert!(SYNCED_INODES.take().windows(2).any(|pair| pair == expected));
+            lease
+        };
+        let lease = check_creation(&host, "first");
+        drop(vfs_transaction(&host, "second"));
+        assert!(SYNCED_INODES.take().is_empty());
+        drop(host);
+
+        let root = temporary.path().canonicalize().unwrap().join("storage");
+        let host = StorageHost::open(root, StorageLimits::default()).unwrap();
+        SYNCED_INODES.take();
+        drop(vfs_transaction(&host, "reopened"));
+        assert!(SYNCED_INODES.take().is_empty());
+        fs::remove_file(lease).unwrap();
+        check_creation(&host, "unfinished");
+    }
+
+    #[test]
     fn a_missing_vfs_entry_reports_handle_corruption() {
         let (_temporary, host) = probe_host(StorageLimits::default());
         let mut invocation = vfs_transaction(&host, "missing");

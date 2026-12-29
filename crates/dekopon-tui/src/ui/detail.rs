@@ -36,11 +36,8 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let rows = granted.into_iter().map(|view| {
         Row::new(vec![
             Cell::from(sanitize_line(&view.id)),
-            Cell::from(view.effect.to_string()),
-            Cell::from(view.risk.as_str().to_owned()),
             Cell::from(sanitize_line(&view.description)),
         ])
-        .style(Style::default().fg(Theme::effect(view.effect)))
     });
 
     let title = if session.is_empty() {
@@ -53,20 +50,12 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
     };
 
     frame.render_widget(
-        Table::new(
-            rows,
-            [
-                Constraint::Length(34),
-                Constraint::Length(15),
-                Constraint::Length(7),
-                Constraint::Min(10),
-            ],
-        )
-        .header(
-            Row::new(vec!["CAPABILITY", "EFFECT", "RISK", "DESCRIPTION"])
-                .style(Style::default().add_modifier(Modifier::BOLD)),
-        )
-        .block(Block::default().borders(Borders::ALL).title(title)),
+        Table::new(rows, [Constraint::Length(34), Constraint::Min(10)])
+            .header(
+                Row::new(vec!["CAPABILITY", "DESCRIPTION"])
+                    .style(Style::default().add_modifier(Modifier::BOLD)),
+            )
+            .block(Block::default().borders(Borders::ALL).title(title)),
         table_area,
     );
 

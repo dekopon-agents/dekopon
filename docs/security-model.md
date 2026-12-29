@@ -94,8 +94,28 @@ Dekopon neither detects injection nor makes models trustworthy. The broker check
 proposal against the person’s and agent’s grants. Text cannot change constraint sets.
 Injected text can use any permitted role. Separate private reads from public writes
 by agent or fence writes with a request `forbid`. In mapped channels scripts can use any
-current participant’s handle, so one participant can steer another’s grants. Unattended
-watch probes can only read.
+current participant’s handle, so one participant can steer another’s grants.
+
+Watch checks, digests and their jobs can use the scheduler’s grants, including writes.
+In mapped channels they run as the space.
+To restrict their commands, define a group in the broker config and add this Cedar rule.
+Prompt and credential checks still need their own permits.
+
+```yaml
+actionGroups:
+  ops:checks: [gateway-actions.check-watch, gateway-actions.deliver-wake, gh.issue.list]
+```
+
+```cedar
+@id("probe-commands")
+forbid(principal, action, resource)
+when { context has startedBy && context.startedBy == "probe" }
+unless {
+    action in Dekopon::Action::"ops:checks" ||
+    action == Dekopon::Action::"agent.prompt" ||
+    action == Dekopon::Action::"secret.use"
+};
+```
 
 ## Conversation memory as a trust surface
 

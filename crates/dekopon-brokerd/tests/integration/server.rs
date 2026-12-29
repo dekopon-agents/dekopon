@@ -32,12 +32,10 @@ use dekopon_brokerd::{
     BrokerServer, BrokerdError, CONFIG_API_VERSION, MappedPeer, ServerError, ServerLimits,
     ShutdownDeadline, capabilities, current_uid, run,
 };
-use dekopon_capability::{
-    EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
-};
+use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, RiskLevel, SecretDrn,
-    SecretSinkKind, SecretUseProposal, Subject,
+    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, SecretDrn, SecretSinkKind,
+    SecretUseProposal, Subject,
 };
 use dekopon_process::{CallBudget, ExitCode, JobId, JobSummary, Limits, TreeContext};
 use dekopon_shell::{
@@ -124,8 +122,6 @@ fn probe_constraint_set() -> ConstraintSet {
         provider: "cli-probe"
             .parse::<ProviderId>()
             .expect("valid provider fixture"),
-        effect: EffectKind::ReadOnly,
-        risk: RiskLevel::Low,
         constraints: ExecutionConstraints::default(),
     }
 }
@@ -1427,8 +1423,6 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
         ConstraintSet {
             egress_profile: None,
             provider,
-            effect: EffectKind::ExternalWrite,
-            risk: RiskLevel::High,
             constraints: ExecutionConstraints {
                 asset: Some(AssetConstraints {
                     attach: true,
@@ -1634,11 +1628,7 @@ async fn a_capability_the_owner_did_not_list_gets_no_constraint_set() {
         let declared = registry
             .capabilities()
             .filter(|(owner, _)| *owner == provider)
-            .map(|(_, capability)| capabilities::ManifestCapability {
-                id: &capability.id,
-                effect: capability.effect,
-                risk: capability.risk,
-            })
+            .map(|(_, capability)| &capability.id)
             .collect::<Vec<_>>();
         (!declared.is_empty()).then_some(declared)
     });
@@ -1651,12 +1641,9 @@ async fn a_capability_the_owner_did_not_list_gets_no_constraint_set() {
 }
 
 fn spawn_catalog() -> ConstraintCatalog {
-    let mut write = probe_constraint_set();
-    write.effect = EffectKind::ExternalWrite;
-    write.risk = RiskLevel::High;
     ConstraintCatalog::new([
         ("cli-probe.upper".parse().unwrap(), probe_constraint_set()),
-        ("cli-probe.write".parse().unwrap(), write),
+        ("cli-probe.write".parse().unwrap(), probe_constraint_set()),
     ])
     .expect("both fixture capabilities have constraints")
 }
@@ -1677,7 +1664,7 @@ fn spawn_policy() -> PolicyEngine {
         ),
         &world,
     )
-    .expect("write allowed by policy but not by probe")
+    .expect("policy restricts writes to messages")
 }
 
 struct SpawnBroker {
@@ -1990,14 +1977,7 @@ async fn real_broker_refuses_probe_and_job_child_writes_during_spawn_upcalls() {
             .await
             .expect("real broker answers child proposal");
         assert_eq!(result.result.outcome, InvocationOutcome::Denied);
-        assert_eq!(
-            result.result.error.as_deref(),
-            Some(match trigger {
-                Trigger::Probe => "probe-write",
-                Trigger::Job => "policy-denied",
-                Trigger::Message | Trigger::Wake => unreachable!(),
-            })
-        );
+        assert_eq!(result.result.error.as_deref(), Some("policy-denied"));
         drop(stdout);
         answer_upcall(&mut parent, 126, "").await;
         assert_eq!(
@@ -2675,8 +2655,6 @@ fn aliased_fs_component() -> tempfile::NamedTempFile {
         json!({
             "id": id,
             "description": "Alias fixture",
-            "effect": "read-only",
-            "risk": "Low",
             "inputSchema": {"type": "object"}
         })
     };
@@ -3499,8 +3477,6 @@ async fn serve_workspace(
     let set = ConstraintSet {
         egress_profile: None,
         provider: PROVIDER.parse().unwrap(),
-        effect: EffectKind::LocalWrite,
-        risk: RiskLevel::Low,
         constraints: ExecutionConstraints {
             storage: Some(StorageConstraints {
                 isolation: StorageIsolation::Shared,

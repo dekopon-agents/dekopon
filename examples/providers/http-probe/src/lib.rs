@@ -4,7 +4,7 @@ use dekopon_provider_sdk::provider::{
     Assets, Capability, Code, Failure, Header, Http, HttpBuildError, HttpError, Part, Proposal,
     Provider, Request, Stdout, StreamedRequest, Usage,
 };
-use dekopon_provider_sdk::{EffectKind, RiskLevel, SecretDrn, SecretUseProposal};
+use dekopon_provider_sdk::{SecretDrn, SecretUseProposal};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -271,8 +271,6 @@ impl Capability for Fetch {
     type Provider = HttpProbe;
     const NAME: &'static str = "fetch";
     const DESCRIPTION: &'static str = "Fetches one broker-authorized URI";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = FetchInput;
     type Needs = (Http, Assets);
     type Error = ProbeError;
@@ -333,8 +331,6 @@ impl Capability for ConditionalWrite {
     const NAME: &'static str = "conditional-write";
     const DESCRIPTION: &'static str =
         "Reads a resource, then writes only if its observed etag still matches";
-    const EFFECT: EffectKind = EffectKind::ExternalWrite;
-    const RISK: RiskLevel = RiskLevel::High;
     type Input = WriteInput;
     type Needs = Http;
     type Error = ProbeError;
@@ -371,8 +367,6 @@ impl Capability for Purge {
     type Provider = HttpProbe;
     const NAME: &'static str = "purge";
     const DESCRIPTION: &'static str = "Deletes one broker-authorized resource";
-    const EFFECT: EffectKind = EffectKind::ExternalWrite;
-    const RISK: RiskLevel = RiskLevel::High;
     type Input = PurgeInput;
     type Needs = (Http, Assets);
     type Error = ProbeError;
@@ -619,8 +613,6 @@ mod tests {
             type Provider = StreamProbe;
             const NAME: &'static str = "stream";
             const DESCRIPTION: &'static str = "stream request host failure";
-            const EFFECT: EffectKind = EffectKind::ReadOnly;
-            const RISK: RiskLevel = RiskLevel::Low;
             type Input = PurgeInput;
             type Needs = Http;
             type Error = ProbeError;

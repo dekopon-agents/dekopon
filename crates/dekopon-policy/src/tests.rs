@@ -1,5 +1,4 @@
-use dekopon_capability::EffectKind;
-use dekopon_core::{RiskLevel, SecretSinkKind};
+use dekopon_core::SecretSinkKind;
 use serde_json::json;
 
 use super::{
@@ -33,8 +32,6 @@ fn capability_request(principal: &str, capability: &str, context: PolicyContext)
         target: PolicyTarget::Capability {
             capability: capability.parse().expect("valid capability fixture"),
             provider: "cli-probe".parse().expect("valid provider fixture"),
-            effect: EffectKind::ReadOnly,
-            risk: RiskLevel::Low,
         },
         context,
     }
@@ -96,6 +93,163 @@ fn facts(body: Option<&[u8]>) -> HttpRequestFacts {
         body: RequestBody::Buffered(body.map(<[u8]>::to_vec).unwrap_or_default()),
         content_type: Some("application/json; charset=utf-8".into()),
     }
+}
+
+pub(super) fn assert_action_decisions(engine: &PolicyEngine, world: &PolicyWorld) {
+    use super::entity_uid;
+    use cedar_policy::{Context, Request};
+
+    let types = &engine.entity_types;
+    let context = Context::from_json_value(
+        json!({
+            "via": "dekopon-gatewayd", "agent": "reviewer", "selection": "default",
+            "sink": SecretSinkKind::HttpBearer.to_string(),
+            "provider": "cli-probe", "capability": "cli-probe.upper"
+        }),
+        None,
+    )
+    .unwrap();
+    let http = context
+        .clone()
+        .merge(facts(Some(b"opaque")).context().unwrap().0)
+        .unwrap();
+    for action in engine.schema.actions() {
+        let name = action.id().unescaped();
+        let resource = match name {
+            AGENT_PROMPT_ACTION => entity_uid(&types.agent, "reviewer"),
+            SECRET_USE_ACTION => entity_uid(&types.secret, "drn:secret:api/token"),
+            _ => match world.capabilities().find(|(id, _)| id.as_str() == name) {
+                Some((id, _)) if world.memory_capabilities.contains(id) => {
+                    entity_uid(&types.memory, "house")
+                }
+                Some((_, provider)) => entity_uid(&types.provider, provider.as_str()),
+                None => entity_uid(&types.provider, "cli-probe"),
+            },
+        };
+        for principal in world.principals() {
+            for facts in [&context, &http] {
+                let request = Request::new(
+                    entity_uid(&types.principal, principal.as_str()),
+                    action.clone(),
+                    resource.clone(),
+                    facts.clone(),
+                    None,
+                )
+                .unwrap();
+                let decide = |policies| {
+                    engine
+                        .authorizer
+                        .is_authorized(&request, policies, &engine.entities)
+                };
+                assert_eq!(
+                    decide(engine.actions.for_action(name)),
+                    decide(&engine.policies),
+                    "{principal} {name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn example_policies_match_full_cedar_for_every_action() {
+    let capabilities = [
+        "http-probe.fetch",
+        "http-probe.conditional-write",
+        "gateway-actions.progress",
+        "gateway-control.agent.logs",
+        "gateway-control.agent.message",
+        "mail.list",
+        "mail.read",
+        "mail.who",
+        "mail.send",
+        "mail.send-across",
+        "dekopon-provider-follow.stay",
+        "dekopon-provider-follow.leave",
+        "vm.exec",
+    ];
+    let world = PolicyWorld::new(
+        ["alice".parse().unwrap()],
+        capabilities.map(|name| {
+            (
+                name.parse().unwrap(),
+                name.split_once('.').unwrap().0.parse().unwrap(),
+            )
+        }),
+    )
+    .unwrap()
+    .with_action_groups(
+        [(
+            "thread:reads".into(),
+            ["http-probe.fetch".parse().unwrap()].into(),
+        )]
+        .into(),
+    )
+    .with_secrets(
+        [
+            "drn:secret:control/assertion",
+            "drn:secret:slack/archive",
+            "drn:secret:anthropic/claude",
+        ]
+        .map(|name| name.parse().unwrap()),
+    );
+    for text in [
+        include_str!("../../../examples/conditional-write/policies.cedar"),
+        include_str!("../../../examples/providers/gateway-actions/progress.cedar"),
+        include_str!("../../../examples/providers/gateway-control/logs.cedar"),
+        include_str!("../../../examples/providers/gateway-control/mail.cedar"),
+        include_str!("../../../examples/providers/gateway-control/message.cedar"),
+        include_str!("../../../examples/slack/follow.cedar"),
+        include_str!("../../../examples/thread-reader/policies.cedar"),
+        include_str!("../../../examples/vm-login/policies.cedar"),
+    ] {
+        PolicyEngine::new(text, &world).unwrap();
+    }
+}
+
+#[test]
+fn only_matching_scopes_reach_cedar_including_overlaps_and_broker_policies() {
+    let (engine, _) = PolicyEngine::build(
+        r#"@id("unscoped") forbid(principal, action, resource is Dekopon::Agent);
+           @id("body") forbid(principal,
+               action in [Dekopon::Action::"cli-probe:reads", Dekopon::Action::"cli-probe.upper"],
+               resource) when { context has request } unless { context.request.body has model };"#,
+        r#"@id("dekopon-broker-tools")
+           permit(principal, action in Dekopon::Action::"cli-probe:*", resource);"#,
+        &grouped_world(),
+        super::Handling::Refuse,
+    )
+    .unwrap();
+    let ids = |action| {
+        engine
+            .actions
+            .for_action(action)
+            .policies()
+            .map(|p| p.id().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids("cli-probe.upper"),
+        ["unscoped", "body", "dekopon-broker-tools"]
+    );
+    assert_eq!(
+        ids("cli-probe.reverse"),
+        ["unscoped", "dekopon-broker-tools"]
+    );
+    assert_eq!(
+        ids(SECRET_USE_ACTION),
+        ["unscoped", DEFAULT_SECRET_USE_POLICY_ID]
+    );
+    assert_eq!(ids(AGENT_PROMPT_ACTION), ["unscoped"]);
+    let prompt = engine.authorize(prompt_request("direct-caller", "reviewer", session()));
+    assert_eq!(prompt.determining_policy_ids, ["unscoped"]);
+    let decision = engine.authorize_http(
+        capability_request("direct-caller", "cli-probe.upper", session()),
+        facts(Some(b"opaque")),
+    );
+    assert!(!decision.allowed);
+    assert_eq!(decision.determining_policy_ids, ["dekopon-broker-tools"]);
+    assert_eq!(decision.erroring_policy_ids, ["body"]);
 }
 
 fn header_decision(facts: HttpRequestFacts, unless: &str) -> PolicyDecision {
@@ -1247,16 +1401,19 @@ permit(
 
 #[test]
 fn a_retired_or_unguarded_context_attribute_fails_validation() {
-    PolicyEngine::new(
-        r#"@id("upper-checks-effect")
-           permit(principal == Dekopon::Principal::"cpetersen",
-                  action == Dekopon::Action::"cli-probe.upper",
-                  resource == Dekopon::Provider::"cli-probe")
-           when { context.effect == "read-only" };"#,
-        &world(),
-    )
-    .expect("a capability action always carries its classification");
     for (source, why) in [
+        (
+            r#"@id("upper-checks-effect")
+               permit(principal, action == Dekopon::Action::"cli-probe.upper", resource)
+               when { context.effect == "read-only" };"#,
+            "capabilities carry no effect",
+        ),
+        (
+            r#"@id("upper-checks-risk")
+               permit(principal, action == Dekopon::Action::"cli-probe.upper", resource)
+               when { context.risk == "Low" };"#,
+            "capabilities carry no risk",
+        ),
         (
             r#"@id("prompt-checks-effect")
                permit(principal == Dekopon::Principal::"cpetersen",
@@ -1379,9 +1536,6 @@ fn every_action_declares_exactly_these_context_attributes() {
         }
     });
     let mut capability_context = prompt_context.clone();
-    for name in ["effect", "risk"] {
-        capability_context["attributes"][name] = json!({ "type": "String" });
-    }
     capability_context["attributes"]["event"] = json!({
         "type": "Record", "required": false,
         "attributes": {
@@ -1681,8 +1835,6 @@ fn memory_request(principal: &str, memory: &str) -> PolicyRequest {
         target: PolicyTarget::Memory {
             memory: memory.parse().unwrap(),
             capability: "cli-probe.upper".parse().unwrap(),
-            effect: EffectKind::ReadOnly,
-            risk: RiskLevel::Low,
         },
         ..capability_request(principal, "cli-probe.upper", session())
     }
@@ -1809,7 +1961,13 @@ fn grouped_world() -> PolicyWorld {
                 "family".parse().expect("group"),
             ),
         ])
-        .with_read_only(["cli-probe.upper".parse().expect("capability")])
+        .with_action_groups(
+            [(
+                "cli-probe:reads".into(),
+                ["cli-probe.upper".parse().unwrap()].into(),
+            )]
+            .into(),
+        )
 }
 
 #[test]
@@ -1941,28 +2099,17 @@ fn configured_action_groups_limit_permits_and_forbid_exceptions() {
 }
 
 #[test]
-fn the_read_only_group_holds_reads_and_never_writes() {
-    let engine = PolicyEngine::new(
-        r#"@id("reads")
-        permit(principal == Dekopon::Principal::"cpetersen",
-               action in Dekopon::Action::"cli-probe:read-only",
-               resource);"#,
-        &grouped_world(),
-    )
-    .expect("read-only group loads");
-    let read = engine.authorize(capability_request(
-        "cpetersen",
-        "cli-probe.upper",
-        session(),
-    ));
-    let write = engine.authorize(capability_request(
-        "cpetersen",
-        "cli-probe.reverse",
-        session(),
-    ));
-    assert!(read.allowed);
-    assert!(!write.allowed);
-    assert_eq!(engine.referenced_capabilities().count(), 0);
+fn strict_policy_directs_retired_read_only_groups_to_action_groups() {
+    let source = r#"@id("reads")
+        permit(principal, action in Dekopon::Action::"cli-probe:read-only", resource);"#;
+    let error = PolicyEngine::new(source, &grouped_world()).unwrap_err();
+    assert!(
+        matches!(&error, PolicyBuildError::UnknownAction { action, .. } if action == "cli-probe:read-only")
+    );
+    assert_eq!(
+        error.to_string(),
+        "policy reads names undeclared action \"cli-probe:read-only\". Define command groups in actionGroups"
+    );
 }
 
 #[test]
@@ -2538,7 +2685,7 @@ fn only_a_permit_naming_a_capability_or_its_group_or_any_action_reaches_it() {
         named(
             r#"@id("reads")
             permit(principal == Dekopon::Principal::"cpetersen",
-                   action in Dekopon::Action::"cli-probe:read-only",
+                   action in Dekopon::Action::"cli-probe:reads",
                    resource);"#,
             &grouped_world(),
         ),

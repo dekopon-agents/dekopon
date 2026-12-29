@@ -18,12 +18,9 @@ use dekopon_broker_protocol::{
     gateway_control::{ConfirmedKey, SETTINGS_PATH},
 };
 use dekopon_capability::{
-    EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
-    InvocationResult,
+    ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome, InvocationResult,
 };
-use dekopon_core::{
-    Actor, AttestedSubject, CapabilityId, PrincipalId, RiskLevel, SecretDrn, SecretSinkKind,
-};
+use dekopon_core::{Actor, AttestedSubject, CapabilityId, PrincipalId, SecretDrn, SecretSinkKind};
 use dekopon_http_host::LoopbackHttpsPin;
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use serde_json::{Value, json};
@@ -453,13 +450,10 @@ async fn broker(
         .parse::<dekopon_core::ProviderId>()
         .unwrap();
     let actor = "alice".parse::<PrincipalId>().unwrap();
-    let cases = [
-        (READ, READ_SECRET, "GET", EffectKind::ReadOnly),
-        (PATCH, PATCH_SECRET, "PATCH", EffectKind::LocalWrite),
-    ];
+    let cases = [(READ, READ_SECRET, "GET"), (PATCH, PATCH_SECRET, "PATCH")];
     let mut bindings = Vec::new();
     let mut constraints = Vec::new();
-    for (capability, secret, method, effect) in cases {
+    for (capability, secret, method) in cases {
         let capability = capability.parse::<CapabilityId>().unwrap();
         let secret = secret.parse::<SecretDrn>().unwrap();
         bindings.push(SecretUseBinding {
@@ -482,8 +476,6 @@ async fn broker(
             ConstraintSet {
                 provider: provider.clone(),
                 egress_profile: None,
-                effect,
-                risk: RiskLevel::Low,
                 constraints: ExecutionConstraints {
                     timeout_ms: 5_000,
                     http: Some(HttpConstraints {

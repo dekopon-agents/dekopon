@@ -23,9 +23,9 @@ use std::{
 use dekopon_broker_protocol::TraceParent;
 #[cfg(unix)]
 use dekopon_broker_protocol::{
-    Attestation, BrokerClient, ChildUsage, ClientError, ERROR_UNAUTHENTICATED, EffectKind,
-    InvocationOutcome, InvocationRequest, SessionParticipant, SessionSurface, Upcall, UpcallExit,
-    UpcallStreams, gateway_control::SPAWN_CAPABILITY, pre_execution_denial,
+    Attestation, BrokerClient, ChildUsage, ClientError, ERROR_UNAUTHENTICATED, InvocationOutcome,
+    InvocationRequest, SessionParticipant, SessionSurface, Upcall, UpcallExit, UpcallStreams,
+    gateway_control::SPAWN_CAPABILITY, pre_execution_denial,
 };
 #[cfg(unix)]
 use dekopon_core::{CallUsage, CapabilityId, InvocationId, PrincipalId, TraceId};
@@ -150,7 +150,7 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
     }
 
     fn calls_to_report(&self) -> u32 {
-        self.calls.used_beyond_reads()
+        self.calls.unfinished()
     }
 
     fn command_words(&self) -> Vec<String> {
@@ -436,16 +436,6 @@ impl BrokerLeg {
         self
     }
 
-    fn only_reads(&self, capability: &str) -> bool {
-        self.effective_capabilities
-            .iter()
-            .find(|granted| granted.id == capability)
-            .is_some_and(|granted| match granted.effect {
-                EffectKind::ReadOnly => true,
-                EffectKind::LocalWrite | EffectKind::ExternalWrite => false,
-            })
-    }
-
     fn work_started(&self) {
         if let Some(sink) = &self.progress {
             sink.work_started();
@@ -594,8 +584,6 @@ fn snapshot(
             id: id.clone(),
             provider: available.provider.to_string(),
             description: available.capability.description.clone(),
-            effect: available.capability.effect,
-            risk: available.capability.risk.to_string(),
         });
         descriptions.insert(
             id.clone(),
@@ -699,14 +687,8 @@ impl CapabilityInvoker for BrokerLeg {
                 reason: "stopped while running; it may have completed".to_owned(),
             })
         });
-        // A command can return help without invoking a capability, leaving decline available.
         match &outcome {
-            dekopon_shell::RunResult::Invoked { capability, .. } => {
-                self.work_started();
-                if self.only_reads(capability) {
-                    tree.calls().record_read_only();
-                }
-            }
+            dekopon_shell::RunResult::Invoked { .. } => self.work_started(),
             dekopon_shell::RunResult::Uncertain(_) => {
                 self.uncertain.store(true, Ordering::Release);
                 self.work_started();
@@ -2167,7 +2149,10 @@ mod tests {
                     Limits::default(),
                     dekopon_test_support::shell_threads(),
                 )
-                .run("command -v probe | nl; command probe", &leg)
+                .run(
+                    "command -v probe | nl; echo a b | xargs command probe",
+                    &leg,
+                )
             })
             .await
             .unwrap();
@@ -2177,6 +2162,7 @@ mod tests {
                 observed.try_recv().unwrap().request,
                 BrokerRequest::Run { .. }
             ));
+            assert!(observed.try_recv().is_err());
             assert_eq!(
                 outcome.output,
                 "     1\tprobe\ndekopon-shell: probe: command not found"
@@ -2627,8 +2613,6 @@ mod tests {
                     id: CAPABILITY.to_owned(),
                     provider: "http-probe".to_owned(),
                     description: "Fetches one broker-authorized URI".to_owned(),
-                    effect: dekopon_broker_protocol::EffectKind::ReadOnly,
-                    risk: "Low".to_owned(),
                 }],
                 command_words: BTreeSet::new(),
                 command_word_help: BTreeMap::new(),
@@ -4422,8 +4406,6 @@ mod tests {
                 "capability": {
                     "id": id,
                     "description": "Fetches one broker-authorized URI",
-                    "effect": "read-only",
-                    "risk": "Low",
                     "inputSchema": {"type": "object"}
                 }
             }))

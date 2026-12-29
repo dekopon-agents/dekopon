@@ -14,17 +14,32 @@ pub(super) fn configure_broker(config: &mut Value, policies: &mut String, api: O
     });
     config["principals"]["random-space"] =
         json!({"subjects":["drn:fauxlack:channel:acme:crandom"]});
+    let mut checks = vec![
+        "cli-probe.upper",
+        "gateway-actions.check-watch",
+        "gateway-actions.deliver-wake",
+    ];
+    if let Some(api) = api {
+        configure_gh(config, policies, api, &["gh.issue.list"]);
+        checks.push("gh.issue.list");
+    }
+    config["actionGroups"]["ops:checks"] = json!(checks);
     policies.push_str(&format!(r#"
 @id("digest-space-write")
 permit(principal == Dekopon::Principal::"team", action == Dekopon::Action::"http-probe.purge", resource == Dekopon::Provider::"http-probe") when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
+@id("probe-commands")
+forbid(principal, action, resource)
+when {{ context has startedBy && context.startedBy == "probe" }}
+unless {{
+    action in Dekopon::Action::"ops:checks" ||
+    action == Dekopon::Action::"agent.prompt" ||
+    action == Dekopon::Action::"secret.use"
+}};
 @id("digest-other-space-prompt")
 permit(principal == Dekopon::Principal::"random-space", action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"{AGENT}") when {{ context.via == "{GATEWAY_PRINCIPAL}" }};
 @id("digest-other-space-read")
 permit(principal == Dekopon::Principal::"random-space", action == Dekopon::Action::"cli-probe.upper", resource == Dekopon::Provider::"cli-probe") when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
 "#));
-    if let Some(api) = api {
-        configure_gh(config, policies, api, &["gh.issue.list"]);
-    }
 }
 
 async fn boot_digests(
@@ -714,7 +729,7 @@ async fn a_digest_whose_channel_got_another_agent_says_so_once_and_starts_no_mod
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unattended_digest_cannot_cancel_itself_and_renew_its_fixed_horizon() {
+async fn the_probe_fence_prevents_a_digest_renewing_its_own_horizon() {
     let audit = Audit::exclusive().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let call = request("digest", "probe upper --text waiting | jq -r .text");
@@ -914,7 +929,7 @@ forbid(principal, action == Dekopon::Action::"gateway-actions.deliver-wake", res
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fired_digest_cannot_write_and_can_decline_after_reads() {
+async fn a_fired_digest_obeys_the_probe_fence_and_can_decline_after_reads() {
     use dekopon_broker_protocol::{
         Attestation, BrokerClient, ChatScopeClaim, InvocationOutcome, InvocationRequest,
         TraceParent, Trigger,
@@ -1032,7 +1047,7 @@ async fn a_fired_digest_cannot_write_and_can_decline_after_reads() {
         .await
         .unwrap();
     assert_eq!(refused.result.outcome, InvocationOutcome::Denied);
-    assert_eq!(refused.result.error.as_deref(), Some("probe-write"));
+    assert_eq!(refused.result.error.as_deref(), Some("policy-denied"));
     assert_eq!(trigger, Trigger::Probe);
     assert_eq!(root.thread().transcript().authors(), ["ualice", "udekopon"]);
     fixture.shutdown().await;
