@@ -58,7 +58,7 @@ use crate::{
         quiet::Activity,
         stop::{StoppedChildren, names_requests, request_name},
     },
-    jobs::{JobContext, JobFile, TurnQuestions},
+    jobs::{JobContext, JobFile, ScriptDelivery, TurnQuestions},
     journal::{self, Journal},
     memory::{
         generation::{Deferred, PostReply},
@@ -3819,10 +3819,19 @@ pub(crate) struct SessionSteers {
 }
 
 impl SessionSteers {
-    pub(crate) fn script_reported(&self) {
-        let waited = self.turn.endings.lock().waited.as_mut().map(std::mem::take);
+    pub(crate) fn script_delivery(&self, delivery: ScriptDelivery) {
+        let waited = self
+            .turn
+            .endings
+            .lock()
+            .waited
+            .as_mut()
+            .map(|ids| match delivery {
+                ScriptDelivery::Admitted | ScriptDelivery::Refused => ids.clone(),
+                ScriptDelivery::Done => std::mem::take(ids),
+            });
         if let Some(ids) = waited {
-            self.jobs.script_reported(&ids);
+            self.jobs.script_delivery(&ids, delivery);
         }
     }
 
@@ -6565,7 +6574,7 @@ async fn session_turn(
         None => WatchNews::None,
     };
     if !matches!(cancellation.source(), Some(CancelSource::User { .. })) {
-        steers.script_reported();
+        steers.script_delivery(ScriptDelivery::Done);
     }
     let never_reached_a_model = match &result {
         Ok(turn) => turn.request.is_some(),

@@ -12,7 +12,7 @@ use dekopon_core::AgentId;
 use dekopon_model::{
     TurnEvent,
     error::InferenceError,
-    inference::{CallBudget, GenerateRequest},
+    inference::{AttemptOutcome, CallBudget, GenerateRequest},
     model::{AssistantTurn, ChatModel, CompletionOptions, ContentPart, ModelMessage, ModelTool},
 };
 use dekopon_model_token_governor::{
@@ -24,6 +24,7 @@ use thiserror::Error;
 
 use crate::{
     config::ModelConfig,
+    jobs::ScriptDelivery,
     session::SharedModel,
     store::{DurableStore, StoreError, StoreFailed},
 };
@@ -504,12 +505,23 @@ impl ChatModel for ChatProviderGovernor {
                         .map_err(|StoreFailed| InferenceError::Unsaved(Unsaved))?;
                 }
                 if let Some(Reports::Answering { steers, .. }) = &self.reports {
-                    steers.script_reported();
+                    steers.script_delivery(ScriptDelivery::Admitted);
                 }
                 Ok(())
             },
             report: &|outcome, timing, wait| match &self.reports {
-                Some(Reports::Answering { progress, .. }) => {
+                Some(Reports::Answering {
+                    steers, progress, ..
+                }) => {
+                    let delivery = match outcome {
+                        AttemptOutcome::Failed(None) if timing.first_content.is_none() => {
+                            ScriptDelivery::Refused
+                        }
+                        AttemptOutcome::Succeeded(_)
+                        | AttemptOutcome::Cancelled(_)
+                        | AttemptOutcome::Failed(_) => ScriptDelivery::Done,
+                    };
+                    steers.script_delivery(delivery);
                     progress.attempt(outcome, timing, wait, options.effort);
                 }
                 Some(Reports::Listening(progress)) => progress.listened(outcome, timing),

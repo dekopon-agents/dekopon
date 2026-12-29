@@ -1923,6 +1923,114 @@ async fn an_interrupted_wait_leaves_one_report_even_if_stop_cuts_the_script() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn stop_reports_a_waited_foreground_job_when_both_slots_are_full() {
+    let directory = temporary();
+    let broker = broker_back(directory.path(), Vec::new());
+    let models = ModelScript::new([
+        script_call("sleep 600 & sleep 600 & echo done & wait $!; echo after & sleep 600"),
+        answer("on it"),
+        answer("still on it"),
+    ]);
+    let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+    room.document["routes"][0]["memory"] = json!({"mode": "oneShot"});
+    let runner = Arc::get_mut(&mut room.runner).unwrap();
+    runner.jobs = Arc::new(
+        crate::jobs::Jobs::new(2, Arc::clone(&runner.thread_owner))
+            .with_ended_jobs(Arc::clone(&room.store)),
+    );
+    let serving = room.serve().await;
+    let inbound = wakes::slack_message("start");
+    let owner = crate::jobs::JobOwner::of(&inbound);
+    serving.send(inbound.clone()).await;
+    room.until(|| ended(&room.runner.jobs.list(&owner), 4))
+        .await;
+    assert_eq!(room.runner.jobs.free_permits(), 0);
+    assert!(room.store.reserved_job_ids().is_none());
+    serving.stop_work_of(&inbound).await;
+    room.posted_once_and_settled(&[HALTED]).await;
+    assert_eq!(models.requests(), 1);
+    serving.send(wakes::slack_message("go on")).await;
+    room.posted_once_and_settled(&[HALTED, "on it"]).await;
+    let heard = models.prompt(1).pop().unwrap().1;
+    for part in [&format!("job 3 {DROPPED}"), "jobs --result 3"] {
+        assert_eq!(heard.matches(part).count(), 1, "{heard}");
+    }
+    assert!(!heard.contains("echo"), "{heard}");
+    assert!(!heard.contains("jobs --result 4"), "{heard}");
+    serving.send(wakes::slack_message("and then")).await;
+    room.posted_once_and_settled(&[HALTED, "on it", "still on it"])
+        .await;
+    assert!(!models.prompt(2).pop().unwrap().1.contains(DROPPED));
+    serving.stop().await;
+}
+
+#[tokio::test]
+async fn stop_during_rate_limit_backoff_reports_the_waited_job_once() {
+    let (capture, _guard) = capture_spans();
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let observed = Arc::clone(&requests);
+    let base = serve_http(move |_, _, body| {
+        let mut requests = observed.lock();
+        requests.push(serde_json::from_str(body).unwrap());
+        match requests.len() {
+            1 => failover::response(200, json!({"choices":[{
+                "message":script_call(r"printf '%s%s\n' job report & wait"),
+                "finish_reason":"tool_calls"
+            }]})),
+            2 => b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            _ => failover::response(200, json!({"choices":[{
+                "message":answer("on it"),"finish_reason":"stop"
+            }]})),
+        }
+    });
+    let directory = temporary();
+    let broker = broker_back(directory.path(), Vec::new());
+    let mut room = Room::new(
+        directory,
+        broker,
+        Arc::new(crate::session::ConfiguredModels::default()),
+        (4, 16),
+    );
+    room.document["models"][0]["endpoint"] = json!(format!("{base}/v1"));
+    room.document["models"][0]["stream"] = json!(false);
+    let serving = room.serve().await;
+    let inbound = wakes::slack_message("start");
+    serving.send(inbound.clone()).await;
+    room.until(|| {
+        !capture
+            .events_where("dekopon_model", &[("event", "model_retry_wait")])
+            .is_empty()
+    })
+    .await;
+    serving.stop_work_of(&inbound).await;
+    room.posted_once_and_settled(&[HALTED]).await;
+    assert_eq!(requests.lock().len(), 2);
+    for (count, text) in [(2, "go on"), (3, "and then")] {
+        serving.send(wakes::slack_message(text)).await;
+        room.until(|| room.chat.posted().len() == count).await;
+    }
+    room.posted_once_and_settled(&[HALTED, "on it", "on it"])
+        .await;
+    serving.stop().await;
+    let requests = requests.lock();
+    assert_eq!(requests.len(), 4);
+    let last = |index: usize| {
+        requests[index]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+    };
+    assert!(last(1).contains("jobreport"));
+    for part in [DROPPED, "jobs --result 1"] {
+        assert_eq!(last(2).matches(part).count(), 1, "{}", last(2));
+        assert!(!last(3).contains(part));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_stop_between_finish_and_the_waits_final_scan_reports_the_result_once() {
     for already_finished in [false, true] {
         let directory = temporary();

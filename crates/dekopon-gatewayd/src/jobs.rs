@@ -171,8 +171,10 @@ pub(crate) struct Starter<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Report {
     NotOwed,
+    Foreground,
     Owed,
     WithScript,
+    WithModel,
     // That turn can still be refused, and then the report is owed again.
     WithTurn,
 }
@@ -181,9 +183,26 @@ impl Report {
     const fn is_owed(self) -> bool {
         match self {
             Self::Owed => true,
-            Self::NotOwed | Self::WithScript | Self::WithTurn => false,
+            Self::NotOwed
+            | Self::Foreground
+            | Self::WithScript
+            | Self::WithModel
+            | Self::WithTurn => false,
         }
     }
+
+    const fn awaiting_collection(self) -> bool {
+        match self {
+            Self::Owed | Self::Foreground => true,
+            Self::NotOwed | Self::WithScript | Self::WithModel | Self::WithTurn => false,
+        }
+    }
+}
+
+pub(crate) enum ScriptDelivery {
+    Admitted,
+    Refused,
+    Done,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1033,7 +1052,7 @@ impl Jobs {
                     row.waiters += 1;
                     // Stop can see the finished row while the waiter has the table unlocked.
                     if let Recording::Turn(turn) = recording
-                        && (row.is_running() || row.report.is_owed())
+                        && (row.is_running() || row.report.awaiting_collection())
                         && turn.waiting_for(id)
                     {
                         row.report = Report::WithScript;
@@ -1071,7 +1090,7 @@ impl Jobs {
                             }
                             if row.report != Report::WithTurn {
                                 collected.push(id);
-                                if row.report.is_owed() {
+                                if row.report.awaiting_collection() {
                                     row.report = Report::NotOwed;
                                 }
                             }
@@ -1234,13 +1253,22 @@ impl Jobs {
         (stopped, untold)
     }
 
-    pub(crate) fn script_reported(&self, ids: &BTreeSet<JobId>) {
+    pub(crate) fn script_delivery(&self, ids: &BTreeSet<JobId>, delivery: ScriptDelivery) {
         if ids.is_empty() {
             return;
         }
         for row in &mut self.table.lock().rows {
-            if row.report == Report::WithScript && ids.contains(&row.id) {
-                row.report = Report::NotOwed;
+            if ids.contains(&row.id) {
+                match row.report {
+                    Report::WithScript | Report::WithModel => {
+                        row.report = match delivery {
+                            ScriptDelivery::Admitted => Report::WithModel,
+                            ScriptDelivery::Refused => Report::WithScript,
+                            ScriptDelivery::Done => Report::NotOwed,
+                        };
+                    }
+                    Report::NotOwed | Report::Foreground | Report::Owed | Report::WithTurn => {}
+                }
             }
         }
     }
@@ -2456,7 +2484,7 @@ impl JobControl for JobContext {
         let mut table = self.jobs.table.lock();
         let ended = Instant::now();
         let id = table.allocate()?;
-        table.insert(
+        let row = table.insert(
             (id, text),
             (self.owner.clone(), self.turn_received_at),
             &self.anchor,
@@ -2467,6 +2495,8 @@ impl JobControl for JobContext {
                 ended,
             },
         );
+        row.history.clone_from(&self.history);
+        row.report = Report::Foreground;
         table.trim_results();
         drop(table);
         record_finish(
