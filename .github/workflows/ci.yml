@@ -19,6 +19,7 @@ concurrency:
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
+  CHART_KUBERNETES_VERSION: 1.33.0
 
 # Main shares the three shard runners with smoke, components and chart work so pushes
 # can overlap without exceeding five CI runners plus the two optimized architectures.
@@ -1003,40 +1004,27 @@ jobs:
           assert_refused "set drainBudget.assumedGatewayShutdownGraceMs" \
             -f charts/dekopon/ci/values-config-directory.yaml \
             --set drainBudget.assumedGatewayShutdownGraceMs=null
+      - name: Fetch strict Kubernetes schemas
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: yannh/kubernetes-json-schema
+          ref: d1c4696e4196b30341bd6831f1eaead0585ce936
+          path: kubernetes-json-schema
+          sparse-checkout: v${{ env.CHART_KUBERNETES_VERSION }}-standalone-strict
+          persist-credentials: false
       - name: Validate rendered manifests against Kubernetes schemas
+        shell: bash
         run: |
-          docker run --rm -i \
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/manifests"
+          cp "$RUNNER_TEMP"/{default,realistic,chatgpt,provider-storage,gateway-service,provider-set,config-check,config-directory}.yaml \
+            "$RUNNER_TEMP/manifests/"
+          docker run --rm --network none \
+            -v "$GITHUB_WORKSPACE/kubernetes-json-schema:/schemas:ro" \
+            -v "$RUNNER_TEMP/manifests:/manifests:ro" \
             ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e \
-            -strict -summary -kubernetes-version 1.33.0 \
-            < "$RUNNER_TEMP/default.yaml"
-          docker run --rm -i \
-            ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e \
-            -strict -summary -kubernetes-version 1.33.0 \
-            < "$RUNNER_TEMP/realistic.yaml"
-          docker run --rm -i \
-            ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e \
-            -strict -summary -kubernetes-version 1.33.0 \
-            < "$RUNNER_TEMP/chatgpt.yaml"
-          docker run --rm -i \
-            ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e \
-            -strict -summary -kubernetes-version 1.33.0 \
-            < "$RUNNER_TEMP/provider-storage.yaml"
-          docker run --rm -i \
-            ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e \
-            -strict -summary -kubernetes-version 1.33.0 \
-            < "$RUNNER_TEMP/gateway-service.yaml"
-          docker run --rm -i \
-            ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e \
-            -strict -summary -kubernetes-version 1.33.0 \
-            < "$RUNNER_TEMP/provider-set.yaml"
-          docker run --rm -i \
-            ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e \
-            -strict -summary -kubernetes-version 1.33.0 \
-            < "$RUNNER_TEMP/config-check.yaml"
-          docker run --rm -i \
-            ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e \
-            -strict -summary -kubernetes-version 1.33.0 \
-            < "$RUNNER_TEMP/config-directory.yaml"
+            -strict -summary -verbose -kubernetes-version "$CHART_KUBERNETES_VERSION" \
+            -schema-location /schemas /manifests
       # chart-publish.yml ships a tarball, not the working tree, and .helmignore decides what
       # goes in it. Package the chart and prove the archive renders byte-identically to the
       # source directory, so a file dropped from the package is a CI failure rather than a
