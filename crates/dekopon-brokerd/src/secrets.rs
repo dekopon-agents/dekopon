@@ -17,6 +17,7 @@ use dekopon_broker::{
     SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding, SignedLogin,
     VmLoginError,
 };
+use dekopon_broker_protocol::gateway_control::jwks::Location;
 use dekopon_capability::{HostScope, HttpPathRule, SecretUseGrantError};
 use dekopon_concurrency::{OffloadTrace, offload};
 use dekopon_core::{
@@ -161,19 +162,89 @@ enum SourceShape {
     Template {
         persona: bool,
         subscription: bool,
-        file: Option<PathBuf>,
+        file: Option<(&'static str, PathBuf)>,
+        control_jwks: Option<String>,
     },
 }
 
 impl SourceShape {
-    fn login_file(&self) -> Option<PathBuf> {
-        let path = match self {
-            Self::Template { file, .. } => file.clone(),
-            Self::Resolved(source @ SecretSource::SecureFile { .. }) => source.material_file(),
-            Self::Resolved(SecretSource::KubernetesTokenRequest { .. }) => None,
-            Self::Resolved(source) => source.bootstrap_path(),
-        }?;
-        (!path.to_string_lossy().contains("{{")).then_some(path)
+    fn login_file(&self) -> Option<(&'static str, &Path)> {
+        let file = match self {
+            Self::Template { file, .. } => {
+                file.as_ref().map(|(field, path)| (*field, path.as_path()))
+            }
+            Self::Resolved(SecretSource::SecureFile { path }) => Some(("path", path.as_path())),
+            Self::Resolved(source) => source.bootstrap_file(),
+        };
+        file.filter(|(_, path)| !path.to_string_lossy().contains("{{"))
+    }
+
+    fn control_jwks(&self) -> Option<&str> {
+        match self {
+            Self::Template { control_jwks, .. } => control_jwks.as_deref(),
+            Self::Resolved(source) => {
+                if let SecretSource::SignedJwt(jwt) = source
+                    && let JwtSource::Control(config) = jwt.as_ref()
+                {
+                    Some(config.jwks_uri.as_str())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn check_mounts(
+        &self,
+        drn: &SecretDrn,
+        paths: &BTreeSet<PathBuf>,
+        problems: &mut Vec<crate::BrokerdError>,
+    ) -> bool {
+        use crate::BrokerdError;
+
+        let file = self.login_file();
+        let uri = self.control_jwks().filter(|uri| !uri.contains("{{"));
+        let checked = file.is_some() || uri.is_some();
+        let missing = file.and_then(|(field, path)| {
+            if !reportable_path(path) {
+                problems.push(BrokerdError::InvalidLoginPath {
+                    drn: drn.clone(),
+                    field,
+                });
+                None
+            } else {
+                (!paths.contains(path)).then(|| path.to_path_buf())
+            }
+        });
+        let keys = uri.and_then(|uri| {
+            match Location::parse(uri).filter(|_| !uri.contains(char::is_control)) {
+                Some(Location::File(path)) if reportable_path(&path) => {
+                    (!paths.contains(&path)).then_some(path)
+                }
+                Some(Location::Remote(_)) => None,
+                Some(Location::File(_)) | None => {
+                    problems.push(BrokerdError::InvalidJwksUri { drn: drn.clone() });
+                    None
+                }
+            }
+        });
+        match (missing, keys) {
+            (Some(path), Some(keys)) if path != keys => {
+                problems.push(BrokerdError::UnmountedPair {
+                    drn: drn.clone(),
+                    path,
+                    keys,
+                });
+            }
+            (Some(path), _) | (None, Some(path)) => {
+                problems.push(BrokerdError::Unmounted {
+                    drn: drn.clone(),
+                    path,
+                });
+            }
+            (None, None) => {}
+        }
+        checked
     }
 
     fn is_persona(&self) -> bool {
@@ -232,8 +303,10 @@ impl<'de> Deserialize<'de> for SourceShape {
                     && value.get("menu").is_none() =>
             {
                 let kind = value.get("kind").and_then(serde_yaml::Value::as_str);
+                let text = |name: &str| value.get(name).and_then(serde_yaml::Value::as_str);
+                let file = |field| text(field).map(|path| (field, PathBuf::from(path)));
                 let file = match kind {
-                    Some("secureFile") => value.get("path"),
+                    Some("secureFile") => file("path"),
                     _ => [
                         "tokenFile",
                         "credentialsFile",
@@ -242,12 +315,17 @@ impl<'de> Deserialize<'de> for SourceShape {
                         "seedPath",
                     ]
                     .into_iter()
-                    .find_map(|field| value.get(field)),
+                    .find_map(file),
                 };
                 Ok(Self::Template {
                     persona,
                     subscription: kind == Some("chatgptSubscription"),
-                    file: file.and_then(serde_yaml::Value::as_str).map(PathBuf::from),
+                    file,
+                    control_jwks: if kind == Some("signedJwt") && !persona {
+                        text("jwksUri").map(str::to_owned)
+                    } else {
+                        None
+                    },
                 })
             }
             Err(error) => Err(serde::de::Error::custom(error)),
@@ -1632,29 +1710,40 @@ impl SecretSource {
     }
 
     fn bootstrap_path(&self) -> Option<PathBuf> {
+        if let Self::KubernetesTokenRequest {
+            bootstrap_root,
+            token_key,
+            ..
+        } = self
+        {
+            return Some(bootstrap_root.join(token_key));
+        }
+        self.bootstrap_file().map(|(_, path)| path.to_path_buf())
+    }
+
+    fn bootstrap_file(&self) -> Option<(&'static str, &Path)> {
         match self {
             Self::OnePasswordConnect { token_file, .. }
             | Self::VaultKv1 { token_file, .. }
             | Self::VaultKv2 { token_file, .. }
             | Self::GcpSecretManager { token_file, .. }
             | Self::AzureKeyVault { token_file, .. }
-            | Self::KubernetesApi { token_file, .. } => Some(token_file.clone()),
-            Self::KubernetesTokenRequest {
-                bootstrap_root,
-                token_key,
-                ..
-            } => Some(bootstrap_root.join(token_key)),
+            | Self::KubernetesApi { token_file, .. } => Some(("tokenFile", token_file)),
             Self::AwsSecretsManager {
                 credentials_file, ..
             }
             | Self::AwsSsmParameter {
                 credentials_file, ..
-            } => Some(credentials_file.clone()),
-            Self::OAuth2Refresh { seed_path, .. } => seed_path.clone(),
-            Self::GithubApp { private_key, .. } => Some(private_key.clone()),
-            Self::SignedJwt(config) => Some(config.private_key().to_path_buf()),
-            Self::ChatgptSubscription { auth_file } => Some(auth_file.clone()),
-            Self::SecureFile { .. } | Self::KubernetesProjection { .. } => None,
+            } => Some(("credentialsFile", credentials_file)),
+            Self::OAuth2Refresh { seed_path, .. } => {
+                seed_path.as_deref().map(|path| ("seedPath", path))
+            }
+            Self::GithubApp { private_key, .. } => Some(("privateKey", private_key)),
+            Self::SignedJwt(config) => Some(("privateKey", config.private_key())),
+            Self::ChatgptSubscription { auth_file } => Some(("authFile", auth_file)),
+            Self::SecureFile { .. }
+            | Self::KubernetesTokenRequest { .. }
+            | Self::KubernetesProjection { .. } => None,
         }
     }
 
@@ -2162,7 +2251,7 @@ pub(super) enum ShapeMode<'a> {
     References,
     Check(Option<&'a mut Vec<SecretMapError>>),
     MountedFiles {
-        paths: &'a BTreeSet<PathBuf>,
+        paths: Option<&'a BTreeSet<PathBuf>>,
         problems: &'a mut Vec<crate::BrokerdError>,
     },
 }
@@ -2197,10 +2286,10 @@ pub(super) async fn read_shapes(
     mut mode: ShapeMode<'_>,
     lints: &mut Vec<String>,
 ) -> Result<(SecretCatalog, Vec<u8>), SecretMapError> {
-    let (check_structure, mut material_problems) = match &mut mode {
-        ShapeMode::References => (false, None),
-        ShapeMode::Check(problems) => (true, problems.take()),
-        ShapeMode::MountedFiles { .. } => (true, None),
+    let (display, mut material_problems) = match &mut mode {
+        ShapeMode::References => (None, None),
+        ShapeMode::Check(problems) => (Some(Path::display as PathDisplay), problems.take()),
+        ShapeMode::MountedFiles { .. } => (Some(display_login_path as PathDisplay), None),
     };
     let bytes = read_map_bytes(path, expected_uid, MountedFile::resolve).await?;
     let templated = material_problems.is_none()
@@ -2210,13 +2299,13 @@ pub(super) async fn read_shapes(
         decode_map::<SecretMapFile<SourceShape>>(path, &bytes)?.secrets
     } else {
         let file = decode_map::<SecretMapFile>(path, &bytes)?;
-        if check_structure {
+        if let Some(display) = display {
             let resolved = crate::config::resolve_map_path(path).await;
             let map_path = resolved.as_deref().unwrap_or_else(|error| {
                 problems.push(dekopon_core::error_chain(error));
                 path
             });
-            problems.extend(file.structure_problems(map_path));
+            problems.extend(file.structure_problems(map_path, display));
         }
         let secrets = file.secrets;
         if let Some(problems) = material_problems.as_deref_mut() {
@@ -2238,18 +2327,18 @@ pub(super) async fn read_shapes(
         }
         problems.extend(binding_count_problem(&entry.drn, entry.bindings.len()));
         problems.extend(source_problem(&entry));
-        let mut checked_file = false;
-        if let ShapeMode::MountedFiles { paths, problems } = &mut mode
-            && let Some(path) = entry.source.as_ref().and_then(SourceShape::login_file)
-        {
-            checked_file = true;
-            if !paths.contains(&path) {
-                problems.push(crate::BrokerdError::Unmounted {
-                    drn: entry.drn.clone(),
-                    path,
-                });
-            }
-        }
+        let checked_file = match &mut mode {
+            ShapeMode::MountedFiles {
+                paths: Some(paths),
+                problems,
+            } => entry
+                .source
+                .as_ref()
+                .is_some_and(|source| source.check_mounts(&entry.drn, paths, problems)),
+            ShapeMode::References
+            | ShapeMode::Check(_)
+            | ShapeMode::MountedFiles { paths: None, .. } => false,
+        };
         if entry.source.as_ref().is_some_and(SourceShape::is_persona) {
             personas.insert(entry.drn.clone());
         }
@@ -2774,8 +2863,22 @@ fn removed_signed_jwt_field_error(path: &Path, bytes: &[u8]) -> Option<SecretMap
     })
 }
 
+type PathDisplay = fn(&Path) -> std::path::Display<'_>;
+
+fn reportable_path(path: &Path) -> bool {
+    path.is_absolute() && path.to_str().is_some_and(|s| !s.contains(char::is_control))
+}
+
+fn display_login_path(path: &Path) -> std::path::Display<'_> {
+    if reportable_path(path) {
+        path.display()
+    } else {
+        Path::new("[redacted]").display()
+    }
+}
+
 impl SecretMapFile {
-    fn structure_problems(&self, map_path: &Path) -> Vec<String> {
+    fn structure_problems(&self, map_path: &Path, display: PathDisplay) -> Vec<String> {
         let mut problems = Vec::new();
         if self.map_revision.is_empty()
             || self.map_revision.len() > 128
@@ -2825,7 +2928,7 @@ impl SecretMapFile {
             if bootstrap_paths.contains(&path) {
                 problems.push(format!(
                     "secret material path {} is also a backend bootstrap credential",
-                    path.display()
+                    display(&path)
                 ));
             }
         }
@@ -2833,7 +2936,7 @@ impl SecretMapFile {
             if self_rotated_paths.contains(path) && owners.len() > 1 {
                 problems.push(format!(
                     "secret path {} is used by secret-map entries {}",
-                    path.display(),
+                    display(path),
                     owners
                         .iter()
                         .map(ToString::to_string)
@@ -2856,7 +2959,7 @@ async fn validate_map(
     map_path: &Path,
     expected_uid: u32,
 ) -> Result<ValidatedMap, SecretMapError> {
-    let mut problems = file.structure_problems(map_path);
+    let mut problems = file.structure_problems(map_path, Path::display);
     problems.extend(entry_count_problem(&file.secrets));
     let mut seen = BTreeSet::new();
     let mut ledger = BindingLedger::default();

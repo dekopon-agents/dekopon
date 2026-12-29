@@ -788,7 +788,9 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         ..
     } = mode
     {
-        keep(&mut report.problems, mounted_files(path, uid).await)
+        Some(MountList {
+            paths: keep(&mut report.problems, mounted_files(path, uid).await),
+        })
     } else {
         None
     };
@@ -1170,6 +1172,10 @@ impl CheckReport {
     }
 }
 
+struct MountList {
+    paths: Option<BTreeSet<PathBuf>>,
+}
+
 async fn mounted_files(path: &Path, uid: u32) -> Result<BTreeSet<PathBuf>, BrokerdError> {
     let bytes = config::read_not_world_writable(path, uid, config::HARD_MAX_CONFIG_BYTES)
         .await
@@ -1186,7 +1192,7 @@ async fn check_secrets(
     uid: u32,
     report: &mut CheckReport,
     storage: CheckStorage,
-    mounted_files: Option<&BTreeSet<PathBuf>>,
+    mounted_files: Option<&MountList>,
 ) -> Option<Secrets> {
     let Some(path) = config.secret_map_path.as_deref() else {
         return Some(Secrets::Shapes(dekopon_broker::SecretCatalog::empty()));
@@ -1194,9 +1200,9 @@ async fn check_secrets(
     let mut material_problems = Vec::new();
     let mut lints = Vec::new();
     let mode = match storage {
-        CheckStorage::Scratch if let Some(paths) = mounted_files => {
+        CheckStorage::Scratch if let Some(list) = mounted_files => {
             secrets::ShapeMode::MountedFiles {
-                paths,
+                paths: list.paths.as_ref(),
                 problems: &mut report.problems,
             }
         }
@@ -2254,6 +2260,16 @@ pub enum BrokerdError {
         path: PathBuf,
         #[source]
         source: std::str::Utf8Error,
+    },
+    #[error("{drn} {field} must be a single-line absolute path")]
+    InvalidLoginPath { drn: SecretDrn, field: &'static str },
+    #[error("{drn} jwksUri must name a local file, HTTPS URL or loopback HTTP URL on one line")]
+    InvalidJwksUri { drn: SecretDrn },
+    #[error("{drn} reads {path} and {keys}, which are not mounted")]
+    UnmountedPair {
+        drn: SecretDrn,
+        path: PathBuf,
+        keys: PathBuf,
     },
     #[error("{drn} reads {path}, which is not mounted")]
     Unmounted { drn: SecretDrn, path: PathBuf },

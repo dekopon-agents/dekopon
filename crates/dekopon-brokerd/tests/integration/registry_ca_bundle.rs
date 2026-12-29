@@ -30,7 +30,7 @@ fn check_provider_set_refuses_an_unusable_registry_ca_bundle() {
 }
 
 #[path = "../../src/test_tls.rs"]
-mod test_tls;
+pub(super) mod test_tls;
 
 fn write_check_config(config: &std::path::Path) {
     use dekopon_brokerd::CONFIG_API_VERSION;
@@ -55,22 +55,23 @@ fn write_check_config(config: &std::path::Path) {
     fs::set_permissions(config, fs::Permissions::from_mode(0o600)).expect("config permissions");
 }
 
+pub(super) fn responses(name: &str) -> (Vec<u8>, Vec<u8>) {
+    let bytes = std::fs::read(dekopon_test_support::provider_fixture(name)).expect("component");
+    let (manifest, _) = manifest_response(&bytes);
+    let mut blob = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    )
+    .into_bytes();
+    blob.extend_from_slice(&bytes);
+    (manifest, blob)
+}
+
 #[test]
 fn strict_check_resolves_a_moved_tag_equally_in_fresh_and_reused_stores() {
     use serde_json::{Value, json};
     use std::{fs, path::Path, process::Command};
 
-    let responses = |name| {
-        let bytes = fs::read(dekopon_test_support::provider_fixture(name)).expect("component");
-        let (manifest, _) = manifest_response(&bytes);
-        let mut blob = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            bytes.len()
-        )
-        .into_bytes();
-        blob.extend_from_slice(&bytes);
-        (manifest, blob)
-    };
     let (old, clock) = responses("clock-probe-provider.wasm");
     let (current, cli) = responses("cli-probe-provider.wasm");
     let tls = test_tls::TestTls::new();

@@ -284,11 +284,27 @@ fn mounted_files_check_keeps_literal_paths_in_templated_sources() {
         source[field] = "{{ .number }}".into();
         let template: SourceShape = serde_yaml::from_value(source).unwrap();
         assert_eq!(
-            resolved.login_file().as_deref(),
+            resolved.login_file().map(|(_, path)| path),
             Some(Path::new(expected)),
             "{base}"
         );
         assert_eq!(template.login_file(), resolved.login_file(), "{base}");
+    }
+    let chatgpt: SourceShape = serde_yaml::from_str(CHATGPT).unwrap();
+    assert_eq!(
+        chatgpt.login_file(),
+        Some(("authFile", Path::new("/run/auth")))
+    );
+    for issuer in ["https://broker.example", "{{ .issuer }}"] {
+        let source: SourceShape = serde_yaml::from_str(&format!(
+            "kind: signedJwt\nprivateKey: /run/key\njwksUri: /run/keys.json\niss: {issuer}"
+        ))
+        .unwrap();
+        assert_eq!(
+            source.login_file(),
+            Some(("privateKey", Path::new("/run/key")))
+        );
+        assert_eq!(source.control_jwks(), Some("/run/keys.json"));
     }
     let unresolved: SourceShape =
         serde_yaml::from_str("kind: secureFile\npath: '/run/{{ .file }}'").unwrap();

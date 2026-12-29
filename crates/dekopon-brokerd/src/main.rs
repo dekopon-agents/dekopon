@@ -900,6 +900,9 @@ fn diff_problem(problem: &dekopon_brokerd::BrokerdError) -> String {
         | BrokerdError::RelaxedVerificationSkipped { .. }
         | BrokerdError::Credentials { .. }
         | BrokerdError::CredentialAccess(_)
+        | BrokerdError::InvalidLoginPath { .. }
+        | BrokerdError::InvalidJwksUri { .. }
+        | BrokerdError::UnmountedPair { .. }
         | BrokerdError::Unmounted { .. }
         | BrokerdError::MountList(_)
         | BrokerdError::MountListEncoding { .. }
