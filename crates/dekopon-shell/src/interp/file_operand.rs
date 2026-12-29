@@ -210,7 +210,7 @@ impl Evaluator<'_> {
                 }
             });
 
-            let (_, returned) = called(result);
+            let (capability, returned) = called(result);
             let status = ExitCode::from(returned);
             span.record("shell.command.exit_code", status.get());
             let stopped = match result {
@@ -223,7 +223,24 @@ impl Evaluator<'_> {
                 Some(limit) => {
                     telemetry::record_fatal(&span, &FatalError::Limit(limit));
                 }
-                None => telemetry::record_exit(&span, status),
+                None => {
+                    match returned {
+                        CapabilityCallResult::Exited { stderr, .. } => {
+                            telemetry::record_error(&span, status, stderr)
+                        }
+                        CapabilityCallResult::Denied { .. }
+                        | CapabilityCallResult::Unanswered { .. }
+                        | CapabilityCallResult::Failed { .. } => telemetry::record_error(
+                            &span,
+                            status,
+                            &ended_call(capability, returned),
+                        ),
+                        CapabilityCallResult::Succeeded
+                        | CapabilityCallResult::SucceededWithStderr(_)
+                        | CapabilityCallResult::NotFound => {}
+                    }
+                    telemetry::record_exit(&span, status);
+                }
             }
             self.counters.record_status(status);
             if let CapabilityCallResult::SucceededWithStderr(stderr) = returned {

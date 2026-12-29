@@ -8,6 +8,7 @@ use crate::transport::{
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Delivery {
+    pub(crate) reply_id: Option<String>,
     pub(crate) words: Words,
     pub(crate) files: Vec<Attempt>,
     pub(crate) owed: Option<String>,
@@ -83,7 +84,15 @@ impl Delivery {
         Self {
             words,
             files: receipt.files(),
+            reply_id: receipt.reply_id,
             owed,
+        }
+    }
+
+    pub(super) fn arrived(id: String) -> Self {
+        Self {
+            reply_id: Some(id),
+            ..Self::words(Words::Arrived)
         }
     }
 
@@ -91,6 +100,7 @@ impl Delivery {
         Self {
             words,
             files: Vec::new(),
+            reply_id: None,
             owed: None,
         }
     }

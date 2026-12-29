@@ -497,8 +497,15 @@ impl ChatModel for ChatProviderGovernor {
             call: &self.call,
             estimate,
             admitted: &|| {
-                if let Some(Reports::Helping { tally, .. }) = &self.reports {
+                if let Some(reports) = &self.reports {
+                    let tally = match reports {
+                        Reports::Helping { tally, .. } => tally,
+                        Reports::Listening(progress) | Reports::Answering { progress, .. } => {
+                            &progress.tally
+                        }
+                    };
                     tally.admitted();
+                    tally.update(|activity| activity.model(self.inner.model_key().upstream()));
                 }
                 if let Some(news) = news {
                     news.admit(&selected)

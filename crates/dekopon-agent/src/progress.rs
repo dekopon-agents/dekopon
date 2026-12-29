@@ -430,6 +430,10 @@ pub trait ProgressSink: Send + Sync {
 
     fn helper_model(&self, _duration: Duration) {}
 
+    fn tool_ended(&self, _outcome: dekopon_core::SpanOutcome) {}
+
+    fn commands(&self, _summary: dekopon_shell::CommandSummary) {}
+
     fn tools_done(&self) {}
 }
 

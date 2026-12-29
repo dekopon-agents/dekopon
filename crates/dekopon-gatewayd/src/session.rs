@@ -2186,7 +2186,8 @@ impl SessionGate {
                 };
                 let span = message_span(&queued.route, &queued.message, &queued.receipts);
                 let entries = if takes_a_waiting_place(&queued.message) {
-                    span.in_scope(|| record_wait(why.label(), queued.admitted_at));
+                    span.span
+                        .in_scope(|| record_wait(why.label(), queued.admitted_at));
                     let thread = places::Thread::of(key, &queued.route, &queued.message);
                     mailbox.take_thread(&thread)
                 } else {
@@ -2924,7 +2925,7 @@ fn message_span(
     route: &BoundRoute,
     message: &InboundMessage,
     receipts: &Dispositions,
-) -> tracing::Span {
+) -> Arc<crate::summary::Message> {
     let span = tracing::info_span!(
         parent: &message.receive_span,
         "gateway.message",
@@ -2940,7 +2941,7 @@ fn message_span(
     for receipt in &receipts.spans {
         dekopon_telemetry::link_span(&span, receipt);
     }
-    span
+    crate::summary::Message::new(span, &message.text)
 }
 
 #[cfg(test)]
@@ -3024,7 +3025,9 @@ pub(crate) fn run_session_serving(
     // Admission runs before the task is spawned, so a later event for this message finds it in
     // the gate instead of racing the task's first poll.
     let span = message_span(&route, &message, &receipts);
-    let admitting = span.in_scope(|| admit(&runner, &route, message, receipts, (asker, stop)));
+    let admitting = span
+        .span
+        .in_scope(|| admit(&runner, &route, message, receipts, (asker, stop)));
     let ready = vec![(Work::Admitted(Box::new((route, admitting, serving))), span)];
     run_turns(runner, driver, ready, resolve)
 }
@@ -3048,21 +3051,25 @@ pub(crate) fn run_ready(
 async fn run_turns(
     runner: Arc<SessionRunner>,
     driver: Arc<dyn ChatDriver>,
-    mut ready: Vec<(Work, tracing::Span)>,
+    mut ready: Vec<(Work, Arc<crate::summary::Message>)>,
     resolve: impl Fn(&mut InboundMessage, &BoundRoute) -> Option<(BoundRoute, Serving)> + Send + 'static,
 ) {
     let mut turns = futures_util::stream::FuturesUnordered::new();
     loop {
         for (work, span) in ready.drain(..) {
-            turns.push(work_on(&runner, &driver, work).instrument(span));
+            let task = work_on(&runner, &driver, work).instrument(span.span.clone());
+            turns.push(async move {
+                let done = crate::summary::CURRENT.scope(Arc::clone(&span), task).await;
+                (done, span)
+            });
         }
-        let Some(done) = turns.next().await else {
+        let Some((done, span)) = turns.next().await else {
             break;
         };
         let (next, held_by, mut sign) = match done {
             Done::Over => continue,
-            Done::Waiting(waiting, span) => {
-                ready.extend(Work::wait(waiting).map(|work| (work, span.clone())));
+            Done::Waiting(waiting) => {
+                ready.extend(Work::wait(waiting).map(|work| (work, Arc::clone(&span))));
                 continue;
             }
             Done::Ended(admission, held_by) => {
@@ -3071,7 +3078,9 @@ async fn run_turns(
                 (next, held_by, None)
             }
             Done::Seated(waiting, sign, held_by) => {
-                let next = waiting.begin(&resolve, |message| withholds(&runner, message));
+                let next = crate::summary::CURRENT.sync_scope(span, || {
+                    waiting.begin(&resolve, |message| withholds(&runner, message))
+                });
                 (next, held_by, sign)
             }
         };
@@ -3087,19 +3096,19 @@ impl Next<Serving> {
         self,
         held_by: SpanParts,
         sign: &mut Option<WaitingSign>,
-        ready: &mut Vec<(Work, tracing::Span)>,
+        ready: &mut Vec<(Work, Arc<crate::summary::Message>)>,
     ) {
         match self {
             Self::Turn(resolved) => {
                 let followup = &resolved.followup;
                 let span = message_span(&followup.route, &followup.message, &followup.receipts);
                 if let Some(parts) = held_by {
-                    dekopon_telemetry::link_remote(&span, parts);
+                    dekopon_telemetry::link_remote(&span.span, parts);
                 }
                 ready.push((Work::Turn(resolved, sign.take()), span));
             }
             Self::Wait(waiting, span) => {
-                ready.extend(Work::wait(waiting).map(|work| (work, span.clone())));
+                ready.extend(Work::wait(waiting).map(|work| (work, Arc::clone(&span))));
             }
             Self::TurnedAway(why, entries, span) => {
                 ready.push((Work::TurnedAway(why, entries), span));
@@ -3130,7 +3139,7 @@ type SpanParts = Option<dekopon_telemetry::TraceContextParts>;
 
 enum Done {
     Over,
-    Waiting(Waiting, tracing::Span),
+    Waiting(Waiting),
     Seated(Waiting, Option<WaitingSign>, SpanParts),
     Ended(SessionAdmission, SpanParts),
 }
@@ -3169,7 +3178,8 @@ async fn work_on(runner: &SessionRunner, driver: &Arc<dyn ChatDriver>, work: Wor
                 sign.clear().await;
             }
             match seated {
-                Seated::Place | Seated::Stopped => {}
+                Seated::Place => {}
+                Seated::Stopped => crate::summary::outcome(MessageOutcome::Cancelled),
                 Seated::TurnedAway(why, entries) => {
                     turn_away(
                         runner,
@@ -3258,7 +3268,7 @@ async fn turn_away(
                 told = true;
             }
         }
-        tracing::Span::current().record("outcome", MessageOutcome::Busy.label());
+        crate::summary::outcome(MessageOutcome::Busy);
         message.tracking.finished(MessageOutcome::Busy);
         receipts.finish(MessageOutcome::Busy);
     }
@@ -3419,7 +3429,7 @@ async fn execute(
             if let Some(notice) = &notice {
                 notice.record("steered");
             }
-            tracing::Span::current().record("outcome", MessageOutcome::Steered.label());
+            crate::summary::outcome(MessageOutcome::Steered);
             acknowledge_steer(driver.as_ref(), liveness.as_ref(), route, message_kind).await;
             Done::Over
         }
@@ -3427,17 +3437,13 @@ async fn execute(
             if let Some(notice) = &notice {
                 notice.record("queued");
             }
-            tracing::Span::current().record("outcome", MessageOutcome::Queued.label());
+            crate::summary::outcome(MessageOutcome::Queued);
             if attendance == Attendance::Person {
                 acknowledge_steer(driver.as_ref(), liveness.as_ref(), route, message_kind).await;
             }
             Done::Over
         }
-        Admit::Waiting(waiting) => {
-            let span = tracing::Span::current();
-            span.record("outcome", MessageOutcome::Queued.label());
-            Done::Waiting(waiting, span)
-        }
+        Admit::Waiting(waiting) => Done::Waiting(waiting),
         Admit::Full(message, receipts) | Admit::Saturated(message, receipts) => {
             turn_away(runner, driver, Unserved::LineFull, [(message, receipts)]).await;
             Done::Over
@@ -3547,7 +3553,7 @@ async fn run_admitted(
             failure,
             stopped_by,
         });
-        tracing::Span::current().record("outcome", outcome.label());
+        crate::summary::outcome(outcome);
         receipts.finish(outcome);
         return admission;
     }
@@ -3591,7 +3597,7 @@ async fn run_admitted(
         failure,
         stopped_by,
     });
-    span.record("outcome", outcome.label());
+    crate::summary::outcome(outcome);
     if outcome == MessageOutcome::Unauthorized
         && let Some(id) = message.message_id.wake_id()
     {
@@ -5698,10 +5704,7 @@ async fn session_turn(
             fields,
             template,
             timing,
-            tally: turn_calls
-                .as_ref()
-                .map(TurnCalls::tally)
-                .unwrap_or_default(),
+            tally: Arc::clone(&sink.tally),
         });
     }
     let _started = StartedTurn(Arc::clone(&runner.gate.last_turn));
@@ -5748,6 +5751,7 @@ async fn session_turn(
     let running = if let Some(calls) = &mut turn_calls {
         let mut helpers = cancellation.helper_turn(&memory_stem, Arc::downgrade(&turn));
         helpers.shared = window.is_some() && (shared_state || room.is_some());
+        calls.tally = Arc::clone(&sink.tally);
         calls.turn = Arc::new(helpers);
         calls.assets = Some(Arc::clone(&assets));
         if let Some(opens) = &opens {
@@ -7586,7 +7590,15 @@ async fn end_reply(
     cancellation: &SessionCancellation,
     terminal: Terminal,
 ) -> Delivery {
+    let answered = match &terminal {
+        Terminal::Answered(reply) => Some(crate::summary::excerpt(&reply.text)),
+        Terminal::Question(task) => Some(crate::summary::excerpt(&task.question.question)),
+        Terminal::Stopped(cause) => Some(crate::summary::excerpt(&cause.line())),
+        Terminal::Failed(line) => Some(crate::summary::excerpt(line)),
+        Terminal::Silent => None,
+    };
     let delivery = progress.terminal(terminal).await;
+    crate::summary::reply(answered, &delivery);
     runner
         .gate
         .reply_posted(&admission_key(message), cancellation);
@@ -8173,7 +8185,10 @@ async fn answer(driver: &Arc<dyn ChatDriver>, message: &InboundMessage, text: &s
 }
 
 async fn post(driver: &Arc<dyn ChatDriver>, reply: &ReplyTarget, text: &str) -> Delivery {
-    Delivery::send(&**driver, reply, OutboundReply::text(bound_outbound(text))).await
+    let delivery =
+        Delivery::send(&**driver, reply, OutboundReply::text(bound_outbound(text))).await;
+    crate::summary::reply(Some(crate::summary::excerpt(text)), &delivery);
+    delivery
 }
 
 async fn post_failure(

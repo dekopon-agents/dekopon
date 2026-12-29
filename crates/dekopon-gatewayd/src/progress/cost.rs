@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use dekopon_concurrency::Mutex;
 use dekopon_model::inference::{AttemptOutcome, AttemptTiming};
@@ -108,31 +108,93 @@ impl Reported {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Sums {
+    activity: crate::summary::Activity,
     pending: bool,
     reported: Reported,
     cached: Reported,
     own: Spent,
     helpers: Spent,
     working: u32,
+    children: Spent,
+    pending_helpers: u32,
 }
 
-pub(crate) struct Tally(Mutex<Sums>);
+pub(crate) struct Tally {
+    sums: Mutex<Sums>,
+    job: Option<Job>,
+}
+
+struct Job {
+    parent: Weak<Tally>,
+    footer: Weak<Tally>,
+}
 
 impl Default for Tally {
     fn default() -> Self {
-        Self(Mutex::new("progress.cost", Sums::default()))
+        Self {
+            sums: Mutex::new("progress.cost", Sums::default()),
+            job: None,
+        }
     }
 }
 
 impl Tally {
+    pub(crate) fn update(&self, f: impl FnOnce(&mut crate::summary::Activity)) {
+        f(&mut self.sums.lock().activity);
+    }
+
+    pub(crate) fn job(self: &Arc<Self>) -> Arc<Self> {
+        Arc::new(Self {
+            job: Some(Job {
+                parent: Arc::downgrade(self),
+                footer: self
+                    .job
+                    .as_ref()
+                    .map_or_else(|| Arc::downgrade(self), |job| Weak::clone(&job.footer)),
+            }),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn summary(&self) -> crate::summary::Activity {
+        self.finish(None)
+    }
+
+    fn finish(&self, helper_of: Option<&Self>) -> crate::summary::Activity {
+        let mut sums = self.sums.lock();
+        let mut activity = std::mem::take(&mut sums.activity);
+        let spent = sums.own.and(sums.children);
+        activity.cost = spent.dollars();
+        activity.incomplete |= spent.unpriced || sums.pending || sums.pending_helpers > 0;
+        drop(sums);
+        let starter = self.job.as_ref().and_then(|job| job.parent.upgrade());
+        if let Some(parent) = helper_of.or(starter.as_deref()) {
+            let mut parent = parent.sums.lock();
+            parent.children = parent.children.and(spent);
+            parent.activity.add_tokens(activity.tokens);
+            parent.activity.incomplete |= activity.incomplete;
+            for model in &activity.models {
+                parent.activity.model(model);
+            }
+            if helper_of.is_some() {
+                parent.pending_helpers = parent.pending_helpers.saturating_sub(1);
+                parent
+                    .activity
+                    .child_traces
+                    .append(&mut activity.child_traces);
+            }
+        }
+        activity
+    }
+
     pub(crate) fn admitted(&self) {
-        self.0.lock().pending = true;
+        self.sums.lock().pending = true;
     }
 
     pub(crate) fn usage(&self) -> Usage {
-        let sums = self.0.lock();
+        let sums = self.sums.lock();
         Usage {
             tokens: sums.reported.total(),
             cached: sums.cached.total(),
@@ -142,20 +204,35 @@ impl Tally {
     }
 
     pub(crate) fn call(&self, outcome: AttemptOutcome, timing: AttemptTiming) {
-        let mut sums = self.0.lock();
+        let mut sums = self.sums.lock();
         sums.pending = false;
         let Some((spent, usage)) = Spent::of(outcome, timing) else {
+            sums.activity.incomplete = true;
             return;
         };
         sums.own = sums.own.and(spent);
+        sums.activity.add_tokens(usage.and_then(tokens));
         sums.reported.add(usage.and_then(tokens));
         sums.cached.add(usage.and_then(|u| u.cached_input_tokens));
     }
 
     pub(crate) fn helper(self: &Arc<Self>) -> Helper {
-        let mut sums = self.0.lock();
-        sums.working = sums.working.saturating_add(1);
+        {
+            let mut sums = self.sums.lock();
+            sums.pending_helpers = sums.pending_helpers.saturating_add(1);
+        }
+        // The footer counts helpers as they run, even in jobs that outlive the summary.
+        let footer = self
+            .job
+            .as_ref()
+            .and_then(|job| job.footer.upgrade())
+            .unwrap_or_else(|| Arc::clone(self));
+        {
+            let mut sums = footer.sums.lock();
+            sums.working = sums.working.saturating_add(1);
+        }
         Helper {
+            footer,
             parent: Arc::clone(self),
             tally: Arc::default(),
         }
@@ -167,7 +244,7 @@ impl Tally {
             helpers,
             working,
             ..
-        } = *self.0.lock();
+        } = *self.sums.lock();
         Bill {
             total: own.and(helpers),
             helpers,
@@ -177,6 +254,7 @@ impl Tally {
 }
 
 pub(crate) struct Helper {
+    footer: Arc<Tally>,
     parent: Arc<Tally>,
     pub(crate) tally: Arc<Tally>,
 }
@@ -184,7 +262,8 @@ pub(crate) struct Helper {
 impl Drop for Helper {
     fn drop(&mut self) {
         let Bill { total, working, .. } = self.tally.bill();
-        let mut sums = self.parent.0.lock();
+        self.tally.finish(Some(&self.parent));
+        let mut sums = self.footer.sums.lock();
         sums.working = sums.working.saturating_sub(1);
         sums.helpers = sums.helpers.and(Spent {
             unpriced: total.unpriced || working,

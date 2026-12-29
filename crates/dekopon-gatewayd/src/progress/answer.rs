@@ -243,10 +243,12 @@ impl<'a> Answer<'a> {
                     (self.chat.inputs.driver.slack(), &self.chat.inputs.target)
                 {
                     self.sent = Some(task.question.text());
-                    Delivery::single(
-                        slack.ask(target, task).await,
-                        self.chat.inputs.reply.service(),
-                    )
+                    match slack.ask(target, task).await {
+                        Ok(id) => Delivery::arrived(id),
+                        Err(error) => {
+                            Delivery::single(Err(error), self.chat.inputs.reply.service())
+                        }
+                    }
                 } else {
                     Delivery::words(Words::Unsaid)
                 }
@@ -488,7 +490,7 @@ impl<'a> Answer<'a> {
                 Ok(()) => {
                     slack.remember_streamed(message, &reply);
                     self.sent = Some(reply.text);
-                    return Delivery::words(Words::Arrived);
+                    return Delivery::arrived(message.id.clone());
                 }
                 Err(StreamFailure::MayHaveLanded(source)) => {
                     return Delivery::unconfirmed(
@@ -524,8 +526,9 @@ impl<'a> Answer<'a> {
             }
             Finished::RestartShown(message) => {
                 self.sent = Some(reply.text.clone());
+                let delivery = Delivery::arrived(message.id.clone());
                 self.restart_edit = Some((message, reply));
-                return Ok(Delivery::words(Words::Arrived));
+                return Ok(delivery);
             }
             Finished::MayHaveLanded(source) => {
                 return Ok(Delivery::unconfirmed(
@@ -560,10 +563,12 @@ impl<'a> Answer<'a> {
             .flatten();
         let images = std::mem::take(&mut reply.images);
         self.sent = Some(reply.text);
-        Ok(match below {
+        let mut delivery = match below {
             Some(thread) => self.deliver_images(&thread, images).await,
             None => Delivery::words(Words::Arrived),
-        })
+        };
+        delivery.reply_id = Some(message.id);
+        Ok(delivery)
     }
 
     async fn discard(&mut self) -> Option<Instant> {

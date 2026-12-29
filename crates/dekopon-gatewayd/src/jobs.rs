@@ -717,7 +717,7 @@ impl Jobs {
         let slot = self.reserve(&starter, &owner.0)?;
         self.admit_to(
             (slot, starter.tree.remaining()),
-            starter,
+            (starter, Arc::default()),
             owner,
             anchor,
             printed,
@@ -734,7 +734,7 @@ impl Jobs {
             },
             limit,
         ): (Slot, Duration),
-        starter: Starter<'_>,
+        (starter, tally): (Starter<'_>, Arc<crate::progress::Tally>),
         (owner, turn_received_at): (JobOwner, Instant),
         anchor: Anchor,
         (text, progress): (Arc<str>, JobProgress),
@@ -777,6 +777,7 @@ impl Jobs {
         drop(table);
         Ok(Admitted {
             run: JobRun {
+                tally,
                 jobs: Arc::clone(self),
                 id,
                 keeper,
@@ -794,6 +795,7 @@ impl Jobs {
     }
 
     fn finish(&self, run: &JobRun, ended: Ended, permit: Permit) {
+        let activity = run.tally.summary();
         let id = run.id;
         let mut table = self.table.lock();
         let finished = table.rows.iter_mut().find(|row| row.id == id).map(|row| {
@@ -886,9 +888,11 @@ impl Jobs {
         self.ended.notify_all();
         if let Some((result, (waited, _), text, after, (turn_received_at, invitation))) = finished {
             let outcome = result.outcome;
-            ended.ending.span_outcome(outcome).record(&run.span);
+            let ending = ended.ending.span_outcome(outcome);
+            ending.record(&run.span);
             run.span.in_scope(|| {
                 record_finish(&run.anchor, id, &result, after, Execution::Background);
+                crate::summary::job(&text, result.output.last_line(), ending, activity);
             });
             tracing::debug!(
                 event = "gateway_job_finished",
@@ -2010,6 +2014,7 @@ impl Ended {
 }
 
 pub(crate) struct JobRun {
+    tally: Arc<crate::progress::Tally>,
     jobs: Arc<Jobs>,
     id: JobId,
     keeper: Keeper,
@@ -2103,6 +2108,7 @@ struct Helper {
 
 #[derive(Clone)]
 pub(crate) struct JobContext {
+    tally: Arc<crate::progress::Tally>,
     turn_received_at: Instant,
     job: Option<JobId>,
     recording: Recording,
@@ -2135,6 +2141,7 @@ impl JobContext {
         let participant_delivery = message.message_id.native_id().map(DeliveryIdentity::new);
         Self {
             jobs,
+            tally: crate::summary::tally(),
             owner: JobOwner::of(message),
             turn_received_at: message.asked_at().into_std(),
             job: None,
@@ -2212,6 +2219,9 @@ impl JobContext {
     }
 
     pub(crate) fn with_calls(mut self, calls: Option<(TurnCalls, BoundRoute)>) -> Self {
+        if let Some((calls, _)) = &calls {
+            self.tally = calls.tally();
+        }
         self.calls = calls;
         self
     }
@@ -2242,6 +2252,7 @@ impl JobContext {
         };
         Self {
             jobs: Arc::clone(&run.jobs),
+            tally: Arc::default(),
             owner,
             turn_received_at,
             job: None,
@@ -2426,6 +2437,8 @@ impl JobContext {
         }
         let expired = tree.expired();
         let script = outcome.span_outcome();
+        self.tally
+            .update(|activity| activity.commands.append(outcome.failed_commands.commands));
         Ended {
             failed_commands: outcome.failed_commands.continued,
             subagents: self
@@ -2497,7 +2510,7 @@ impl JobControl for JobContext {
             thread,
         } = self.jobs.admit_to(
             (slot, tree.remaining()),
-            starter,
+            (starter, self.tally.job()),
             (self.owner.clone(), self.turn_received_at),
             self.anchor.clone(),
             (Arc::clone(text), started.seed().progress()),
@@ -2545,10 +2558,15 @@ impl JobControl for JobContext {
             subject = %subject,
         }, "job.started");
         let mut context = self.clone();
+        if let Some(job) = run.trace {
+            self.tally
+                .update(|activity| activity.child_traces.push(job.trace().to_string()));
+        }
+        context.tally = Arc::clone(&run.tally);
         context.job = Some(id);
         context.recording = run.file.clone().map_or(Recording::None, Recording::Job);
         if let Some((calls, _)) = &mut context.calls {
-            calls.freeze_for_job(id);
+            calls.freeze_for_job(id, Arc::clone(&run.tally));
         }
         let started = Started {
             context,

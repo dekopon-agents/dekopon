@@ -2461,9 +2461,11 @@ impl SlackReplier {
         sent: &mut Sent<'_>,
     ) -> Result<(), TransportError> {
         let result = self.send_reply(target, reply, stop, sent).await;
-        if let Some(file) = &sent.share {
-            self.find_share(target, file).await;
-        }
+        let share = match &sent.share {
+            Some(file) => self.find_share(target, file).await,
+            None => None,
+        };
+        sent.receipt.reply_id = sent.messages.first().cloned().or(share);
         result
     }
 

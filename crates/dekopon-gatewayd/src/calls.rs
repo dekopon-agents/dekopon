@@ -197,7 +197,7 @@ pub(crate) struct TurnCalls {
     running: Running,
     caller: Caller,
     parent: Option<HelperId>,
-    tally: Arc<Tally>,
+    pub(crate) tally: Arc<Tally>,
 }
 
 impl TurnCalls {
@@ -250,7 +250,8 @@ impl TurnCalls {
         sender
     }
 
-    pub(crate) fn freeze_for_job(&mut self, id: JobId) {
+    pub(crate) fn freeze_for_job(&mut self, id: JobId, tally: Arc<Tally>) {
+        self.tally = tally;
         self.caller = Caller::Job(id);
         let notes = self.notes.lock().for_job();
         self.notes = Arc::new(Mutex::new("job.notes", notes));

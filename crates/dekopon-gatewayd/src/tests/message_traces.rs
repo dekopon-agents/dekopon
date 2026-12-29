@@ -178,7 +178,7 @@ fn a_queued_message_links_the_message_that_held_it() {
                     Vec::new(),
                     BTreeMap::new(),
                 ),
-                ResponseEnvelope::capabilities(Vec::new(), Vec::new(), BTreeMap::new()),
+                probe_listing(),
             ],
         )
         .await;
@@ -203,7 +203,7 @@ fn a_queued_message_links_the_message_that_held_it() {
         run_session(
             runner,
             route(model_config()),
-            message_from("drn:tel:number::999", "second"),
+            received(message_from("drn:tel:number::999", "second")),
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
         .await;
@@ -220,6 +220,30 @@ fn a_queued_message_links_the_message_that_held_it() {
             .cloned()
             .collect::<Vec<_>>();
         messages.sort_by_key(|span| span.start_time);
+        for span in &messages {
+            summary(span);
+        }
+        let receipt = exported
+            .0
+            .lock()
+            .iter()
+            .find(|span| span.name == "transport.receive")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            messages[2].span_context.trace_id(),
+            receipt.span_context.trace_id()
+        );
+        assert_eq!(
+            field(summary(&messages[2]), "summary.answered"),
+            Some(&"first turn".into())
+        );
+        let disposition = receipt
+            .events
+            .iter()
+            .find(|event| event.name == "gateway.input.disposition")
+            .unwrap();
+        assert!(field(disposition, "answered_by.trace_id").is_none());
         let messages = messages
             .iter()
             .map(|span| {
@@ -666,4 +690,265 @@ async fn a_fauxlack_message_opens_its_trace_at_receipt() {
         .unwrap();
     let message = next_message(&mut transport).await;
     assert_trace_opens_at_receipt(&capture, message, "fauxlack", post.id()).await;
+}
+
+pub(super) fn summary(span: &opentelemetry_sdk::trace::SpanData) -> &opentelemetry::trace::Event {
+    let events: Vec<_> = span
+        .events
+        .iter()
+        .filter(|event| event.name.ends_with(".summary"))
+        .collect();
+    let [event] = events.as_slice() else {
+        panic!("expected one summary for {}: {events:?}", span.name)
+    };
+    assert_eq!(event.name, format!("{}.summary", span.name));
+    assert_eq!(
+        field(event, "summary.outcome").unwrap().to_string(),
+        attribute(span, "outcome").unwrap()
+    );
+    event
+}
+
+pub(super) fn field<'a>(
+    event: &'a opentelemetry::trace::Event,
+    name: &str,
+) -> Option<&'a opentelemetry::Value> {
+    event
+        .attributes
+        .iter()
+        .find(|kv| kv.key.as_str() == name)
+        .map(|kv| &kv.value)
+}
+
+pub(super) fn strings(event: &opentelemetry::trace::Event, name: &str) -> Vec<String> {
+    let Some(opentelemetry::Value::Array(opentelemetry::Array::String(values))) =
+        field(event, name)
+    else {
+        panic!("{name} missing from {event:?}")
+    };
+    values.iter().map(ToString::to_string).collect()
+}
+
+fn priced(mut turn: AssistantTurn, tokens: u64, dollars: f64) -> AssistantTurn {
+    use dekopon_model_token_governor::{Cost, ModelUsage};
+    turn.usage = Some(ModelUsage {
+        total_tokens: Some(tokens),
+        cost: Cost::from_dollars(dollars),
+        ..Default::default()
+    });
+    turn
+}
+
+#[test]
+fn the_summary_counts_checked_failures_and_points_to_the_commands_that_ended_first() {
+    let spans = traced(async {
+        let directory = temporary();
+        let mut responses = vec![ResponseEnvelope::capabilities(
+            Vec::new(),
+            vec!["gh".into(), "rg".into()],
+            BTreeMap::new(),
+        )];
+        for line in ["one\nnext", "two", "three", "four", "five"] {
+            responses.push(rendered("", line, 3));
+        }
+        responses.push(rendered("", "", 1));
+        responses.push(rendered("", "stopped", 130));
+        responses.push(rendered("", "reader closed", 141));
+        let (broker, _observed) = jobs_e2e::host_stub_broker(directory.path(), responses).await;
+        let mut tools = script_call("gh X || true; gh Y; gh Z; true");
+        tools.tool_calls.extend(
+            tool_call(
+                "second",
+                "bash",
+                json!({"command":"gh A; gh B; rg missing; gh stopped; gh pipe; true"}),
+            )
+            .tool_calls,
+        );
+        let model = ModelScript::new([
+            priced(tools, 12, 0.25),
+            priced(answer("the\nanswer"), 8, 0.5),
+        ]);
+        run_settled(
+            runner(broker, model, 4),
+            route(model_config()),
+            message("the\nquestion"),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+    });
+    let row = summary(spans.iter().find(|s| s.name == "gateway.message").unwrap());
+    let delivered = spans
+        .iter()
+        .flat_map(|span| span.events.iter())
+        .find(|event| event.name == "reply.delivered")
+        .unwrap();
+    assert!(row.timestamp >= delivered.timestamp);
+    for (name, value) in [
+        ("asked", "the question".into()),
+        ("answered", "the answer".into()),
+        ("outcome", "answered".into()),
+        ("delivered", true.into()),
+        ("steps", 2_i64.into()),
+        ("tool_calls", 2_i64.into()),
+        ("failed_tool_calls", 0_i64.into()),
+        ("failed_commands", 5_i64.into()),
+        ("exited_nonzero", 1_i64.into()),
+        ("tokens", 20_i64.into()),
+        ("cost_usd", 0.75.into()),
+        ("cost_complete", true.into()),
+    ] {
+        assert_eq!(
+            field(row, &format!("summary.{name}")),
+            Some(&value),
+            "{row:?}"
+        );
+    }
+    assert_eq!(strings(row, "summary.models"), ["portable"]);
+    assert_eq!(
+        strings(row, "summary.failure.commands"),
+        ["gh X", "gh Y", "gh Z"]
+    );
+    assert_eq!(
+        strings(row, "summary.failure.reasons"),
+        ["exit 3: one", "exit 3: two", "exit 3: three"]
+    );
+    let ids = strings(row, "summary.failure.spans");
+    assert_eq!(ids.len(), 3);
+    for (id, arg) in ids.iter().zip(["X", "Y", "Z"]) {
+        let cmd = spans
+            .iter()
+            .find(|s| s.name == "shell.command" && s.span_context.span_id().to_string() == *id)
+            .unwrap();
+        assert!(cmd.end_time <= delivered.timestamp);
+        assert_eq!(
+            attribute(cmd, "shell.command.arguments").unwrap(),
+            json!([arg]).to_string()
+        );
+    }
+}
+
+#[test]
+fn slack_summaries_keep_the_first_post_and_distinguish_unknown_usage_from_zero() {
+    use super::slack_removals::{Reply, ScriptedSlack};
+    for (size, posts) in [(12, 1), (13_000, 2), (0, 0)] {
+        let spans = traced(async {
+            let http = ScriptedSlack::start(move |_, _| {
+                if posts == 0 {
+                    Reply::Refused("channel_not_found")
+                } else {
+                    Reply::Taken
+                }
+            });
+            let directory = temporary();
+            let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+            let response = answer(&"a".repeat(size.max(1)));
+            let model = match posts {
+                2 => ModelScript::new([
+                    priced(script_call("false"), 6, 0.25),
+                    fetch_asset_call(1),
+                    response,
+                ]),
+                1 => ModelScript::new([priced(response, 0, 0.0)]),
+                _ => ModelScript::new([response]),
+            };
+            run_settled(
+                runner(broker, model, 4),
+                route(model_config()),
+                wakes::slack_message("hello"),
+                slack(&http.base).driver(),
+            )
+            .await;
+            let attempts = http.of("chat.postMessage").len();
+            if posts == 0 {
+                assert!(attempts > 0);
+            } else {
+                assert_eq!(attempts, posts);
+            }
+        });
+        let row = summary(spans.iter().find(|s| s.name == "gateway.message").unwrap());
+        assert_eq!(
+            field(row, "summary.reply_id")
+                .map(ToString::to_string)
+                .as_deref(),
+            (posts > 0).then_some("1700000000.000100")
+        );
+        assert_eq!(field(row, "summary.delivered"), Some(&(posts > 0).into()));
+        assert_eq!(
+            field(row, "summary.cost_complete"),
+            Some(&(posts == 1).into())
+        );
+        let (tokens, cost) = match posts {
+            2 => {
+                assert_eq!(field(row, "summary.tool_calls"), Some(&2_i64.into()));
+                assert_eq!(field(row, "summary.failed_tool_calls"), Some(&2_i64.into()));
+                assert_eq!(
+                    field(row, "summary.answered").unwrap().to_string(),
+                    format!("{}…", "a".repeat(199))
+                );
+                (Some(6_i64.into()), Some(0.25.into()))
+            }
+            1 => (Some(0_i64.into()), Some(0.0.into())),
+            _ => (None, None),
+        };
+        assert_eq!(field(row, "summary.tokens"), tokens.as_ref());
+        assert_eq!(field(row, "summary.cost_usd"), cost.as_ref());
+    }
+}
+
+fn received(mut incoming: InboundMessage) -> InboundMessage {
+    incoming.receive_span = tracing::info_span!(parent: None,"transport.receive");
+    incoming
+}
+
+#[test]
+fn a_steered_receipt_names_the_turn_that_took_it() {
+    let spans = traced(async {
+        let directory = temporary();
+        let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let models = InterruptibleModel::new([answer("final")]);
+        let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+        let driver = Arc::new(RecordingDriver::default());
+        let running = tokio::spawn(run_session(
+            Arc::clone(&runner),
+            route(model_config()),
+            received(message("first")),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        ));
+        models.wait_until_entered().await;
+        let mut follow = received(message("second"));
+        follow.message_id = MessageId::Native("second".into());
+        run_session(runner, route(model_config()), follow, driver).await;
+        running.await.unwrap();
+    });
+    let find = |word| {
+        spans
+            .iter()
+            .find(|s| {
+                s.name == "gateway.message" && attribute(s, "outcome").as_deref() == Some(word)
+            })
+            .unwrap()
+    };
+    let answered = find("answered");
+    let steered = find("steered");
+    assert_eq!(
+        field(summary(steered), "summary.asked"),
+        Some(&"second".into())
+    );
+    assert_eq!(
+        field(summary(answered), "summary.answered"),
+        Some(&"final".into())
+    );
+    let receipt = spans
+        .iter()
+        .find(|s| s.span_context.span_id() == steered.parent_span_id)
+        .unwrap();
+    let event = receipt
+        .events
+        .iter()
+        .find(|event| event.name == "gateway.input.disposition")
+        .unwrap();
+    assert_eq!(
+        field(event, "answered_by.trace_id").unwrap().to_string(),
+        answered.span_context.trace_id().to_string()
+    );
 }

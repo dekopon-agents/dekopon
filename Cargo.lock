@@ -1867,6 +1867,7 @@ dependencies = [
  "dekopon-concurrency",
  "dekopon-core",
  "dekopon-process",
+ "dekopon-telemetry",
  "dekopon-test-support",
  "getrandom 0.4.4",
  "hifijson",

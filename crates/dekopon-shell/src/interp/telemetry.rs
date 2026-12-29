@@ -210,6 +210,7 @@ fn labelled_command_span(
         shell.command.output = tracing::field::Empty,
         shell.command.output.bytes = tracing::field::Empty,
         shell.command.exit_code = tracing::field::Empty,
+        shell.command.error = tracing::field::Empty,
         shell.command.pipeline_id = tracing::field::Empty,
         shell.command.stage_index = tracing::field::Empty,
         shell.command.input.bytes = tracing::field::Empty,
@@ -329,8 +330,35 @@ pub(crate) fn fatal_outcome(fatal: &FatalError) -> &'static str {
     fatal_ending(fatal).1
 }
 
+pub(crate) fn record_error(span: &tracing::Span, status: ExitCode, message: &str) {
+    if !message.is_empty() && !matches!(status.get(), 0 | 130 | 141) {
+        let first = message.lines().next().unwrap_or_default();
+        span.record(
+            "shell.command.error",
+            dekopon_core::display_with_limit(&format_args!("exit {status}: {first}"), 1024),
+        );
+    }
+}
+
+fn fatal_reason(fatal: &FatalError) -> Option<String> {
+    matches!(
+        fatal_ending(fatal).0,
+        SpanOutcome::TimedOut | SpanOutcome::OverLimit
+    )
+    .then(|| {
+        format!(
+            "exit {}: {}",
+            fatal_exit_code(fatal),
+            super::fatal_message(fatal)
+        )
+    })
+}
+
 pub(crate) fn record_fatal(span: &tracing::Span, fatal: &FatalError) -> SpanOutcome {
     let (outcome, reason) = fatal_ending(fatal);
+    if let Some(message) = fatal_reason(fatal) {
+        span.record("shell.command.error", message);
+    }
     span.record("error.type", reason);
     outcome.record(span);
     outcome

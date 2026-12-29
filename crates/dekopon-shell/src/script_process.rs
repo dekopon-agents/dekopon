@@ -1020,7 +1020,7 @@ impl Script<'_> {
                 ended
             })
         });
-        let end = match ended {
+        let mut end = match ended {
             Ok(end) => end,
             Err(fatal) => {
                 replay.close_all(&fatal);
@@ -1032,6 +1032,7 @@ impl Script<'_> {
                 }
             }
         };
+        end.failed_commands.commands = replay.commands;
         output.finish();
         (end, returned)
     }

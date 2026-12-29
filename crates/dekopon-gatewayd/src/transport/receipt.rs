@@ -15,6 +15,7 @@ pub(crate) enum Part {
 
 #[derive(Debug, Default)]
 pub(crate) struct Receipt {
+    pub(crate) reply_id: Option<String>,
     stop: Option<dekopon_process::CancelSignal>,
     length: usize,
     confirmed: usize,

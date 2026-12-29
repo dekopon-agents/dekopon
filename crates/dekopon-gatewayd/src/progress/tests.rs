@@ -3457,7 +3457,9 @@ fn a_helper_that_ends_before_its_own_helper_makes_a_floor() {
     let tally = Arc::clone(&footer.tally);
     adapter.custom_footer(footer);
     let helper = tally.helper();
-    helper.tally.call(Succeeded(priced(0.09)), untimed());
+    let mut usage = priced(0.09).unwrap();
+    usage.total_tokens = Some(7);
+    helper.tally.call(Succeeded(Some(usage)), untimed());
     let _nested = helper.tally.helper();
     drop(helper);
     adapter.emit(finished());
@@ -3465,6 +3467,36 @@ fn a_helper_that_ends_before_its_own_helper_makes_a_floor() {
         adapter.take_footer().unwrap().line(),
         "$0.09+, subagents $0.09+"
     );
+    let activity = tally.summary();
+    assert_eq!(activity.tokens, Some(7));
+    assert_eq!(activity.cost, Some(0.09));
+    assert!(activity.incomplete);
+}
+
+#[test]
+fn jobs_contribute_usage_only_when_finished() {
+    use dekopon_model::inference::AttemptOutcome::Succeeded;
+
+    let parent = Arc::new(super::Tally::default());
+    let job = parent.job();
+    let helper = job.helper();
+    let mut usage = priced(0.25).unwrap();
+    usage.total_tokens = Some(7);
+    helper.tally.call(Succeeded(Some(usage)), untimed());
+    drop(helper);
+    job.admitted();
+    assert_eq!(parent.bill().total.dollars(), Some(0.25));
+    let early = parent.summary();
+    assert!(!early.incomplete);
+    assert_eq!(early.cost, None);
+    job.call(Succeeded(None), untimed());
+    let finished = job.summary();
+    assert_eq!(finished.cost, Some(0.25));
+    assert_eq!(parent.bill().total.dollars(), Some(0.25));
+    let late = parent.summary();
+    assert!(late.incomplete);
+    assert_eq!(late.tokens, Some(7));
+    assert_eq!(late.cost, Some(0.25));
 }
 
 #[test]

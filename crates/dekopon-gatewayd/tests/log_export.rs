@@ -53,6 +53,7 @@ async fn gateway_logs_export_causes_audits_jobs_meters_and_sync_sites() {
     dekopon_telemetry::with_event_string_array("github.deliveries", &["first"], || {
         tracing::info!(target: "dekopon_gatewayd::audit", {audit.event = "gateway.admission"}, "admission");
     });
+    tracing::info!(name: "gateway.message.summary", target: "dekopon_gatewayd::summary", parent: None, "gateway.message.summary");
     tracing::debug!(target: "job", "job.started");
     tracing::info!(target: "meter", "meter");
     let report = dekopon_concurrency::report();
@@ -77,11 +78,18 @@ async fn gateway_logs_export_causes_audits_jobs_meters_and_sync_sites() {
             "model",
             "dekopon_agent",
             "dekopon_gatewayd::audit",
+            "dekopon_gatewayd::summary",
             "job",
             "meter",
             "sync"
         ]
     );
+    let summary = &records[5];
+    assert_eq!(
+        summary.body(),
+        Some(&AnyValue::from("gateway.message.summary"))
+    );
+    assert_eq!(summary.severity_number(), Some(Severity::Info));
     let row = records.last().expect("sync site");
     assert_eq!(row.body(), Some(&AnyValue::from("sync.site")));
     assert_eq!(row.severity_number(), Some(Severity::Trace));
