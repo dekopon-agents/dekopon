@@ -734,13 +734,10 @@ impl World {
     }
 
     async fn blocked_script(&self) {
-        let dir = self.directory.path().join("state/running");
         self.until("second script starts", || {
-            fs::read_dir(&dir).unwrap().any(|entry| {
-                fs::read_to_string(entry.unwrap().path())
-                    .unwrap()
-                    .contains("sleep 60")
-            })
+            running_rows(&self.directory.path().join("state"))
+                .values()
+                .any(|lines| lines.contains("sleep 60"))
         })
         .await;
     }
@@ -778,7 +775,7 @@ enum OtherTurn {
 }
 
 impl World {
-    async fn interrupt_request(&mut self, channel: &str) -> PathBuf {
+    async fn interrupt_request(&mut self, channel: &str) -> String {
         dekopon_test_support::supply_worker();
         let first = self.start().await;
         {
@@ -796,14 +793,17 @@ impl World {
         first.stop().await;
         self.discord.chats.lock().park_model = false;
         self.discord.changed.notify_waiters();
-        let dir = self.directory.path().join("state/running");
-        fs::read_dir(dir).unwrap().next().unwrap().unwrap().path()
+        running_rows(&self.directory.path().join("state"))
+            .into_keys()
+            .next()
+            .unwrap()
     }
 
-    fn owe_turns(&self, file: &Path, other: OtherTurn) {
+    fn owe_turns(&self, file: &str, other: OtherTurn) {
         use crate::wake::{Anchor, WakeStore, store::Schedule};
 
-        let opening = journal_lines(file).remove(0);
+        let lines = &running_rows(&self.directory.path().join("state"))[file];
+        let opening: Value = serde_json::from_str(lines.lines().next().unwrap()).unwrap();
         let row: crate::store::AnchorRow =
             serde_json::from_value(opening["turn"]["anchor"].clone()).unwrap();
         let anchor = Anchor::restored(row.clone()).unwrap();
@@ -853,16 +853,15 @@ impl World {
 }
 
 async fn discord_recovery(channel: &str, other: OtherTurn) {
-    use std::io::Write as _;
-
     let mut world = World::new(vec![vec![]; 3]).await;
     world.config["sessions"]["maxConcurrent"] = json!(1);
     let path = world.interrupt_request(channel).await;
     let partial = "The notes are published";
     let (instruction, notice) = match other {
         OtherTurn::PendingReminder => {
-            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-            writeln!(file, "{}", json!({"cut":{"part":partial}})).unwrap();
+            durable_store(world.directory.path())
+                .running(path.clone())
+                .append(&json!({"cut":{"part":partial}}));
             ("finish the answer above", "water the basil")
         }
         OtherTurn::NewReminder => ("go on with the request above", "water the basil"),
@@ -998,9 +997,15 @@ async fn discord_continues_a_cut_script_once_with_its_completed_result() {
             taken
         };
         assert_eq!(world.marks()["chats"][channel]["threads"][""], taken);
-        let mut files = fs::read_dir(world.directory.path().join("state/running")).unwrap();
-        let lines = journal_lines(&files.next().unwrap().unwrap().path());
-        assert!(files.next().is_none());
+        let files = running_rows(&world.directory.path().join("state"));
+        assert_eq!(files.len(), 1);
+        let lines: Vec<Value> = files
+            .values()
+            .next()
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
         let told: Vec<_> = lines.iter().filter_map(|line| line.get("told")).collect();
         if kill {
             assert!(told.is_empty());

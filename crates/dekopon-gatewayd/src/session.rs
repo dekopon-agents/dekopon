@@ -3484,7 +3484,7 @@ async fn run_admitted(
     (admission, serving, sign): (SessionAdmission, &Serving, Option<WaitingSign>),
 ) -> SessionAdmission {
     let turn = runner.running.turn(&message);
-    let _closing = running::Closing(Arc::clone(&turn));
+    let closing = running::Closing(Arc::clone(&turn));
     if matches!(message.message_id, MessageId::Github(_))
         || message.trigger_instructions.is_some()
         || crate::wake::space_wake(&message)
@@ -3555,6 +3555,7 @@ async fn run_admitted(
         });
         crate::summary::outcome(outcome);
         receipts.finish(outcome);
+        running::in_file(move || drop(closing)).await;
         return admission;
     }
     if !outcome.is_answer() {
@@ -4074,6 +4075,10 @@ impl SessionSteers {
             let began = matches!(line, dekopon_agent::memory::TurnLine::Began { .. });
             let files = steers.store.inventory(&steers.access);
             steers.turn.observe(line, &files);
+            if steers.turn.store_failed() {
+                steers.cancellation.cancel(CancelSource::Operator);
+                return;
+            }
             if began {
                 steers.mark_taken();
             }
@@ -4083,7 +4088,6 @@ impl SessionSteers {
         })
     }
 
-    // A line that joined is in the turn's file before the chat's mark moves past it.
     fn keep(&self, before: usize, shown: &[Shown]) {
         let took: Vec<_> = self
             .raw_texts
@@ -7243,6 +7247,9 @@ async fn session_turn(
     if answered && let Ok(outcome) = &outcome {
         let (file, answer) = (Arc::clone(&turn), outcome.answer.clone());
         running::in_file(move || file.answers(answer)).await;
+        if turn.store_failed() {
+            return cut(&turn, shown_part(&progress)).await;
+        }
     }
     let delivery = end_reply(runner, message, &mut progress, &cancellation, terminal).await;
     if cancellation.source() == Some(CancelSource::Restart) && !delivery.accepted() {
@@ -7406,15 +7413,12 @@ async fn session_turn(
                 }
                 crate::follow::LeaveTarget::Invitation(id) => id,
             };
-            let left = invited.filter(|&id| {
-                runner
-                    .end_invitation(&table, &key, id, &CancelRequest::of(message))
-                    .is_some()
-            });
-            if left.is_some() {
+            if let Some(id) = invited
+                && let Some(stopped) =
+                    runner.end_invitation(&table, &key, id, &CancelRequest::of(message))
+            {
+                running::in_file(move || drop(stopped)).await;
                 release_thread_ownership(runner, message).await;
-            }
-            if let Some(id) = left {
                 match offload(move || table.finish_group_stop(&key, id)).await {
                     Ok(Ok(())) => tracing::info!(
                         audit.event = "gateway.follow",

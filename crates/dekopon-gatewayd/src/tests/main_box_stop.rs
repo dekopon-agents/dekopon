@@ -958,10 +958,7 @@ async fn a_main_box_stop_counts_every_job_in_one_restart_report_and_replies_once
     let jobs = || {
         Arc::new(
             Jobs::new(2, Arc::clone(&runner.thread_owner))
-                .with_folder(
-                    crate::session::Folder::beside(&path.join("state.sqlite")),
-                    None,
-                )
+                .with_folder(crate::session::Folder::new(Some(durable_store(path))), None)
                 .with_ended_jobs(crate::wake::WakeStore::in_memory(
                     crate::config::WakeBounds::default(),
                 )),

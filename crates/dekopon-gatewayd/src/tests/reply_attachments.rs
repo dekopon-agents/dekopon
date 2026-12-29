@@ -848,10 +848,11 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
     let models = three_image_models(&text);
     let journal = temporary();
     let folder = temporary();
+    let db = durable_store(folder.path());
     let start = |broker| {
         let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
         Arc::get_mut(&mut runner).unwrap().running =
-            crate::session::Folder::new(Some(folder.path().to_owned()));
+            crate::session::Folder::new(Some(Arc::clone(&db)));
         runner
     };
     let runner = start(broker.clone());
@@ -868,8 +869,7 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
             && method != "media"
             && sent == at
         {
-            let folder = running.directory().unwrap();
-            assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+            assert_eq!(running.store.as_ref().unwrap().names("*").len(), 1);
             running.leave_files();
             assert!(gate.stop_for_shutdown().is_empty());
         }
@@ -900,7 +900,7 @@ async fn partial_final_reply(service: Service, failure: FailedPart) {
     }
     let runner = if matches!(failure, FailedPart::PhotoRefused(Some(_))) {
         drop(runner);
-        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+        assert_eq!(db.names("*").len(), 0);
         start(broker)
     } else {
         runner
@@ -3565,7 +3565,7 @@ async fn recover_room_turn(room: (ConversationKind, crate::config::MemoryLevel),
             journal.path(),
         );
         Arc::get_mut(&mut runner).unwrap().running =
-            crate::session::Folder::new(Some(running.path().to_owned()));
+            crate::session::Folder::new(Some(durable_store(running.path())));
         runner
     };
     let runner = start();
@@ -3602,7 +3602,7 @@ async fn recover_room_turn(room: (ConversationKind, crate::config::MemoryLevel),
 
     let runner = start();
     for _ in 0..2 {
-        fs::write(&path, &file).unwrap();
+        put_running(runner.running.store.as_ref().unwrap(), &path, &file);
         let recovered = crate::session::Start {
             histories: &crate::children::Histories::default(),
             folder: &runner.running,
@@ -3615,7 +3615,7 @@ async fn recover_room_turn(room: (ConversationKind, crate::config::MemoryLevel),
         .unwrap();
         assert!(recovered.going_on.is_empty());
         assert!(recovered.told.is_empty());
-        assert!(!path.exists());
+        assert!(runner.running.store.as_ref().unwrap().names("*").is_empty());
     }
     run_session(runner, route, other, Arc::<RecordingDriver>::clone(&driver)).await;
     assert_eq!(driver.replies(), [reply, "other".into()]);
@@ -3653,7 +3653,7 @@ async fn before_room_append(
     route: &crate::routes::BoundRoute,
     message: InboundMessage,
     driver: Arc<dyn ChatDriver>,
-) -> (PathBuf, Vec<u8>) {
+) -> (String, String) {
     let store = runner.journal.as_ref().unwrap();
     let held = super::memory::hold_journal(store);
     store.fail_next_append();
@@ -3668,14 +3668,14 @@ async fn before_room_append(
         .await
         .unwrap()
         .unwrap();
-    let mut files = fs::read_dir(runner.running.directory().unwrap()).unwrap();
-    let path = files.next().unwrap().unwrap().path();
-    assert!(files.next().is_none());
-    let file = fs::read(&path).unwrap();
-    assert_eq!(
-        journal_lines(&path).last().unwrap()["over"]["delivered"],
-        true
-    );
+    let db = runner.running.store.as_ref().unwrap();
+    let mut names = db.names("*");
+    assert_eq!(names.len(), 1);
+    let path = names.pop().unwrap();
+    let lines = db.running(path.clone()).read().unwrap().1;
+    let last: Value = serde_json::from_slice(lines.last().unwrap()).unwrap();
+    assert_eq!(last["over"]["delivered"], true);
+    let file = String::from_utf8(lines.join(&b'\n')).unwrap();
     held.release();
     task.await.unwrap();
     (path, file)

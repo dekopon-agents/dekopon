@@ -1481,7 +1481,11 @@ impl WakeStore {
         self.retire_jobs(&mut state, |job| job.id() == report)
     }
 
-    pub(crate) fn withdraw_jobs(&self, withdrawn: impl Fn(&JobReport) -> bool) -> Vec<JobReport> {
+    pub(crate) fn withdraw_jobs(
+        &self,
+        retired: &mut BTreeMap<JobId, Arc<crate::jobs::JobFile>>,
+        withdrawn: impl Fn(&JobReport) -> bool,
+    ) -> Vec<JobReport> {
         let reports: Vec<_> = self
             .state
             .lock()
@@ -1493,7 +1497,7 @@ impl WakeStore {
             .cloned()
             .collect();
         for file in reports.iter().flat_map(JobReport::files) {
-            file.remove();
+            retired.insert(file.id, Arc::clone(file));
         }
         reports
     }

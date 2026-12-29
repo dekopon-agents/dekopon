@@ -2669,7 +2669,7 @@ async fn a_job_a_check_leaves_running_stops_with_it_starts_no_turn_and_is_not_st
         answer("watching"),
     ]);
     let store = super::wakes::wake_store(directory.path());
-    let folder = crate::session::Folder::beside(&directory.path().join("state.sqlite"));
+    let folder = crate::session::Folder::new(store.durable_for_test().cloned());
     let mut runner = Arc::into_inner(watching(broker, &models, &store)).unwrap();
     runner.jobs =
         Arc::new(Jobs::new(3, Arc::clone(&runner.thread_owner)).with_folder(folder, None));
@@ -2680,11 +2680,7 @@ async fn a_job_a_check_leaves_running_stops_with_it_starts_no_turn_and_is_not_st
     let mut route = routes.route(&inbound).cloned().expect("routed");
     route.memory = journal_route().memory;
     route.memory_knobs = journal_route().memory_knobs;
-    let stored = || {
-        std::fs::read_dir(directory.path().join("running"))
-            .unwrap()
-            .count()
-    };
+    let stored = || store.durable_for_test().unwrap().names("*").len();
     tool_output_of(&runner, &models, route, inbound).await;
     let ended = |count| {
         capture

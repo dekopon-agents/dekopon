@@ -460,7 +460,10 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
                         match grant {
                             Grant::Nothing => vec![capability("cli-probe.upper")],
                             Grant::Follow => vec![capability(STAY)],
-                            Grant::Repeat => vec![capability("gateway-actions.repeat")],
+                            Grant::Repeat => vec![
+                                capability("gateway-actions.repeat"),
+                                capability("gateway-actions.schedule-wake"),
+                            ],
                             Grant::PicturesOnly => {
                                 vec![capability("gpt-image.edit"), capability("gpt-image.send")]
                             }
@@ -498,7 +501,10 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
             ),
             BrokerRequest::Invoke { invocation, .. }
                 if grant == Grant::Repeat
-                    && invocation.capability.as_str() == "gateway-actions.repeat" =>
+                    && matches!(
+                        invocation.capability.as_str(),
+                        "gateway-actions.repeat" | "gateway-actions.schedule-wake"
+                    ) =>
             {
                 ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new())
             }

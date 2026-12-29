@@ -755,13 +755,10 @@ fn a_migration_writes_one_backup_per_old_schema_version() {
         .filter(|name| name.ends_with(".bak"))
         .collect();
     backups.sort();
-    assert_eq!(
-        backups,
-        [
-            format!("state.sqlite.schema-{first}.bak"),
-            format!("state.sqlite.schema-{}.bak", first + 1),
-        ]
-    );
+    let mut expected =
+        [first, first + 1].map(|version| format!("state.sqlite.schema-{version}.bak"));
+    expected.sort();
+    assert_eq!(backups, expected);
 }
 
 #[test]
@@ -894,8 +891,10 @@ fn surviving_jobs_after_shutdown(owner_stops_first: bool) -> usize {
     let path = directory.path().join("state.sqlite");
     {
         let jobs = Arc::new(
-            crate::jobs::Jobs::new(1, crate::threads::Owner::new(4))
-                .with_folder(crate::session::Folder::beside(&path), None),
+            crate::jobs::Jobs::new(1, crate::threads::Owner::new(4)).with_folder(
+                crate::session::Folder::new(Some(acquire(&path).store)),
+                None,
+            ),
         );
         let message = wakes::slack_message("anchor");
         let admitted = jobs
@@ -923,9 +922,7 @@ fn surviving_jobs_after_shutdown(owner_stops_first: bool) -> usize {
         jobs.seal();
         drop(admitted);
     }
-    fs::read_dir(directory.path().join("running"))
-        .unwrap()
-        .count()
+    acquire(&path).store.names("job-*.jsonl").len()
 }
 
 #[test]
@@ -1358,6 +1355,53 @@ fn first_served_is_recorded_once_after_a_migration() {
     let unmigrated = acquire_with(&settings(&path), &steps).unwrap();
     unmigrated.store.first_served(SystemTime::now()).unwrap();
     assert_eq!(unmigrated.store.meta_for_test("first-served").len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_step_rolls_back_the_whole_write_and_ends_service() {
+    use crate::store::Write;
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let mut acquired = acquire(&path);
+    let log = acquired.store.running("turn-1.jsonl".into());
+    assert_eq!(
+        log.write(Write::Step, |rows| {
+            rows.start(&1)?;
+            rows.start(&2)
+        }),
+        Err(StoreFailed)
+    );
+    assert!(matches!(
+        acquired.fatal.failed().await,
+        StoreError::Sqlite { .. }
+    ));
+    assert_eq!(
+        log.write(Write::Step, |rows| rows.start(&3)),
+        Err(StoreFailed)
+    );
+    drop(log);
+    drop(acquired);
+    assert!(acquire(&path).store.names("*").is_empty());
+}
+
+#[test]
+fn import_skips_an_unreadable_file_and_never_replaces_a_committed_record() {
+    let (logs, _guard) = capture_spans();
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let name = "turn-1.jsonl";
+    put_running(&acquire(&path).store, name, "1\n2\n");
+    let folder = directory.path().join("running");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join(name), "3\n").unwrap();
+    let unreadable = folder.join("job-2.jsonl");
+    symlink("missing", &unreadable).unwrap();
+    let acquired = acquire(&path);
+    assert!(unreadable.is_symlink());
+    assert!(logs.events_text().contains("job-2.jsonl"));
+    assert!(!folder.join(name).exists());
+    let log = acquired.store.running(name.into());
+    assert_eq!(log.read().unwrap().1, [b"1".to_vec(), b"2".to_vec()]);
 }
 
 #[tokio::test]

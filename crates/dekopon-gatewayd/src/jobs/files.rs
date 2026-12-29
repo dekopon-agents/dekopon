@@ -1,10 +1,4 @@
-use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, BufRead as _, BufReader, Write as _},
-    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
-    path::PathBuf,
-    time::SystemTime,
-};
+use std::{io, time::SystemTime};
 
 use dekopon_agent::memory::{Item, TurnLine, TurnObserver};
 use dekopon_shell::limits::{JobPrint, JobTranscript};
@@ -14,7 +8,9 @@ use super::*;
 use crate::{
     children::{HelperId, Histories},
     session::Folder,
-    store::{AnchorRow, CameDue, Durability, Owed, millis},
+    store::{
+        AnchorRow, CameDue, Durability, DurableStore, Owed, Running, StoreFailed, Write, millis,
+    },
     wake::SlackRoom,
 };
 
@@ -52,7 +48,6 @@ enum Line {
 }
 
 struct Writer {
-    file: File,
     record: Record,
     appended: usize,
 }
@@ -70,7 +65,7 @@ pub(crate) struct JobFile {
     cut_after: Option<Duration>,
     failure_line: Option<String>,
     helpers: Vec<HelperId>,
-    path: PathBuf,
+    log: Running,
     state: Mutex<State>,
 }
 
@@ -83,13 +78,6 @@ fn failed(operation: &'static str, error: &io::Error) {
     );
 }
 
-fn append(file: &mut File, data: &impl Serialize) -> io::Result<usize> {
-    let mut bytes = serde_json::to_vec(data)?;
-    bytes.push(b'\n');
-    file.write_all(&bytes)?;
-    Ok(bytes.len())
-}
-
 impl JobFile {
     pub(super) fn start(
         folder: &Folder,
@@ -98,7 +86,7 @@ impl JobFile {
         (text, progress): (&Arc<str>, &JobProgress),
         limit: Duration,
     ) -> Result<Option<Arc<Self>>, JobRefusal> {
-        let Some(dir) = folder.directory() else {
+        let Some(store) = &folder.store else {
             return Ok(None);
         };
         if anchor.durability() == Durability::Memory {
@@ -115,36 +103,20 @@ impl JobFile {
             helper: false,
             helpers: Vec::new(),
         };
-        let path = dir.join(format!("job-{id}.jsonl"));
-        let create = || -> io::Result<File> {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .append(true)
-                .mode(0o600)
-                .open(&path)?;
-            append(&mut file, &record)?;
-            Ok(file)
-        };
-        let file = create().map_err(|error| {
-            failed("create", &error);
-            JobRefusal::Unserved
-        })?;
+        let log = store.running(format!("job-{id}.jsonl"));
+        log.write(Write::Step, |rows| rows.start(&record))
+            .map_err(|StoreFailed| JobRefusal::Unserved)?;
         Ok(Some(Arc::new(Self {
             id,
             script_head: prefix(text),
             cut_after: None,
             failure_line: None,
             helpers: Vec::new(),
-            path,
+            log,
             state: Mutex::new(
                 "job.file",
                 State {
                     writer: Some(Writer {
-                        file,
                         record,
                         appended: 0,
                     }),
@@ -167,25 +139,30 @@ impl JobFile {
         let Some(writer) = current.writer.as_mut() else {
             return;
         };
-        let mut write = || -> io::Result<()> {
-            writer.record.add(&line);
-            writer.appended += append(&mut writer.file, &line)?;
-            if writer.appended > writer.record.output.capacity().max(64 * 1024) {
-                let mut next = tempfile::NamedTempFile::new_in(self.path.with_file_name("."))?;
-                append(next.as_file_mut(), &writer.record)?;
-                writer.file = next.persist(&self.path)?;
-                writer.appended = 0;
-            }
-            Ok(())
+        let kind = match line {
+            Line::Printed(_) => Write::Output,
+            Line::Helper(..)
+            | Line::Step(_)
+            | Line::End { .. }
+            | Line::Pending { .. }
+            | Line::FailurePosted => Write::Step,
         };
-        if let Err(error) = write() {
-            failed("write", &error);
-            current.writer = None;
-        }
+        writer.record.add(&line);
+        self.log
+            .write(kind, |rows| {
+                writer.appended += rows.append(&line)?;
+                if writer.appended > writer.record.output.capacity().max(64 * 1024) {
+                    rows.remove()?;
+                    rows.start(&writer.record)?;
+                    writer.appended = 0;
+                }
+                Ok(())
+            })
+            .unwrap_or(());
     }
 
     pub(super) fn end(&self, result: &JobResult, after: Duration) {
-        let Some(mut writer) = self.state.lock().writer.take() else {
+        let Some(writer) = self.state.lock().writer.take() else {
             return;
         };
         let mut result = result.clone();
@@ -193,15 +170,10 @@ impl JobFile {
             result.output = writer.record.output.output("gateway restarted");
         }
         result.assets.clear();
-        if let Err(error) = append(
-            &mut writer.file,
-            &Line::End {
-                result: Arc::new(result),
-                after,
-            },
-        ) {
-            failed("end", &error);
-        }
+        self.log.append(&Line::End {
+            result: Arc::new(result),
+            after,
+        });
     }
 
     pub(crate) fn failure_posted(&self) -> bool {
@@ -212,21 +184,11 @@ impl JobFile {
         if std::mem::replace(&mut self.state.lock().failure_posted, true) {
             return;
         }
-        self.append(&Line::FailurePosted);
-    }
-
-    fn append(&self, line: &Line) {
-        if let Err(error) = OpenOptions::new()
-            .append(true)
-            .open(&self.path)
-            .and_then(|mut file| append(&mut file, line))
-        {
-            failed("delivery", &error);
-        }
+        self.log.append(&Line::FailurePosted);
     }
 
     pub(crate) fn pending(&self, report: JobId, due: CameDue, owed: &Owed) {
-        self.append(&Line::Pending {
+        self.log.append(&Line::Pending {
             report,
             due,
             owed: owed.clone(),
@@ -249,22 +211,16 @@ impl JobFile {
         ids.extend_from_slice(&self.state.lock().waited);
     }
 
-    pub(crate) fn retire(dir: &std::path::Path, id: JobId) {
-        if let Err(error) = fs::remove_file(dir.join(format!("job-{id}.jsonl")))
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            failed("remove", &error);
-        }
+    pub(crate) fn retire(store: &Arc<DurableStore>, id: JobId) {
+        store.running(format!("job-{id}.jsonl")).remove();
     }
 
     pub(crate) fn remove(&self) {
         let state = std::mem::take(&mut *self.state.lock());
-        drop(state.writer);
-        if let Some(dir) = self.path.parent() {
-            for id in state.waited.into_iter().chain([self.id]) {
-                Self::retire(dir, id);
-            }
+        for id in state.waited {
+            Self::retire(&self.log.store, id);
         }
+        self.log.remove();
     }
 }
 
@@ -298,17 +254,18 @@ struct Recovered {
 
 impl Recovered {
     fn read(
-        path: PathBuf,
+        log: Running,
         id: JobId,
         now: SystemTime,
         histories: &Histories,
     ) -> io::Result<Option<Self>> {
-        let input = File::open(&path)?;
-        let written = input.metadata()?.modified()?;
-        let mut lines = BufReader::new(input);
-        let mut bytes = Vec::new();
-        lines.read_until(b'\n', &mut bytes)?;
-        let mut record: Record = serde_json::from_slice(&bytes)?;
+        let (written, lines) = match log.read() {
+            Ok(read) => read,
+            Err(StoreFailed) => return Ok(None),
+        };
+        let mut lines = lines.into_iter();
+        let mut record: Record =
+            serde_json::from_slice(&lines.next().ok_or(io::ErrorKind::InvalidData)?)?;
         if record.id != id {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -317,13 +274,7 @@ impl Recovered {
         let mut owed = Owed::Turn;
         let mut post = None;
         let mut failure_posted = false;
-        let mut complete = bytes.ends_with(b"\n");
-        loop {
-            bytes.clear();
-            if lines.read_until(b'\n', &mut bytes)? == 0 {
-                break;
-            }
-            complete = bytes.ends_with(b"\n");
+        for bytes in lines {
             let line = match serde_json::from_slice(&bytes) {
                 Ok(line) => line,
                 Err(error) => {
@@ -394,7 +345,7 @@ impl Recovered {
         });
         let file = Arc::new(JobFile {
             id,
-            path,
+            log,
             script_head: prefix(&record.script),
             failure_line: result.failed_commands.line(),
             helpers: record.helpers.iter().map(|(id, _)| *id).collect(),
@@ -417,20 +368,11 @@ impl Recovered {
                 return Ok(None);
             }
         }
-        if interrupted || !complete {
-            let mut out = OpenOptions::new().append(true).open(&file.path)?;
-            if !complete {
-                out.write_all(b"\n")?;
-            }
-            if interrupted {
-                append(
-                    &mut out,
-                    &Line::End {
-                        after,
-                        result: Arc::clone(&result),
-                    },
-                )?;
-            }
+        if interrupted {
+            file.log.append(&Line::End {
+                after,
+                result: Arc::clone(&result),
+            });
         }
         Ok(Some(Self {
             record,
@@ -489,7 +431,7 @@ impl Jobs {
         routes: Arc<crate::routes::RoutingTable>,
         paired: BTreeMap<JobId, dekopon_agent::wake::WakeId>,
     ) -> Vec<crate::wake::JobNotice> {
-        if self.folder.directory().is_none() {
+        if self.folder.store.is_none() {
             return Vec::new();
         }
         let jobs = Arc::clone(self);
@@ -513,30 +455,14 @@ impl Jobs {
         paired: &BTreeMap<JobId, dekopon_agent::wake::WakeId>,
         histories: &Histories,
     ) -> Vec<crate::wake::JobNotice> {
-        let (Some(dir), Some(store)) = (self.folder.directory(), &self.ended_jobs) else {
+        let (Some(durable), Some(store)) = (&self.folder.store, &self.ended_jobs) else {
             return Vec::new();
         };
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Vec::new(),
-            Err(error) => {
-                failed("list", &error);
-                return Vec::new();
-            }
-        };
         let mut found = BTreeMap::new();
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    failed("list", &error);
-                    continue;
-                }
-            };
-            let name = entry.file_name();
+        for name in durable.names("job-*.jsonl") {
             let Some(number) = name
-                .to_str()
-                .and_then(|name| name.strip_prefix("job-")?.strip_suffix(".jsonl"))
+                .strip_prefix("job-")
+                .and_then(|n| n.strip_suffix(".jsonl"))
             else {
                 continue;
             };
@@ -550,7 +476,7 @@ impl Jobs {
                 continue;
             }
             drop(table);
-            match Recovered::read(entry.path(), id, now, histories) {
+            match Recovered::read(durable.running(name), id, now, histories) {
                 Ok(Some(job)) => {
                     found.insert(id, job);
                 }
@@ -672,7 +598,7 @@ mod tests {
     #[test]
     fn shutdown_keeps_prints_drained_after_cancellation() {
         let directory = crate::tests::temporary();
-        let folder = Folder::beside(&directory.path().join("state.sqlite"));
+        let folder = Folder::new(Some(crate::tests::durable_store(directory.path())));
         let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(4)).with_folder(folder, None));
         let (anchor, message) = super::super::tests::asked(crate::children::tests::SUBJECT);
         let admitted = jobs
@@ -690,7 +616,7 @@ mod tests {
         file.print(JobPrint::bytes(b"last".to_vec()));
         drop(admitted);
         let job = Recovered::read(
-            file.path.clone(),
+            file.log.clone(),
             JobId::new(1),
             SystemTime::now(),
             &Histories::default(),
@@ -704,7 +630,7 @@ mod tests {
     #[test]
     fn an_exit_already_returned_when_shutdown_seals_the_table_stays_finished() {
         let directory = crate::tests::temporary();
-        let folder = Folder::beside(&directory.path().join("state.sqlite"));
+        let folder = Folder::new(Some(crate::tests::durable_store(directory.path())));
         let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(4)).with_folder(folder, None));
         let (anchor, message) = super::super::tests::asked(crate::children::tests::SUBJECT);
         let admitted = jobs
@@ -746,7 +672,7 @@ mod tests {
         let line = "[failed, script continued: gh exit 3]";
         for _ in 0..2 {
             let now = SystemTime::now();
-            let job = Recovered::read(file.path.clone(), file.id, now, &Histories::default())
+            let job = Recovered::read(file.log.clone(), file.id, now, &Histories::default())
                 .unwrap()
                 .unwrap();
             assert_eq!(
@@ -770,7 +696,7 @@ mod tests {
     #[test]
     fn a_completed_job_without_subagent_metadata_keeps_its_exit_output_and_receipt() {
         let directory = crate::tests::temporary();
-        let folder = Folder::beside(&directory.path().join("state.sqlite"));
+        let folder = Folder::new(Some(crate::tests::durable_store(directory.path())));
         let (anchor, _) = super::super::tests::asked(crate::children::tests::SUBJECT);
         let id = JobId::new(1);
         let file = JobFile::start(
@@ -782,23 +708,18 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let path = file.path.clone();
+        let path = file.log.clone();
         drop(file);
-        let mut output = OpenOptions::new().append(true).open(&path).unwrap();
-        append(
-            &mut output,
-            &serde_json::json!({"End": {
-                "after": {"secs": 7, "nanos": 0},
-                "result": {
-                    "outcome": "Succeeded", "exit": 0, "assets": [], "asset_errors": [],
-                    "output": {
-                        "text": {"Inline": ["done", null]}, "channels": "Combined",
-                        "receipt": {"bytes": 4, "lines": 1, "copy": {"Whole": {"id": "sample"}}}
-                    }
+        path.append(&serde_json::json!({"End": {
+            "after": {"secs": 7, "nanos": 0},
+            "result": {
+                "outcome": "Succeeded", "exit": 0, "assets": [], "asset_errors": [],
+                "output": {
+                    "text": {"Inline": ["done", null]}, "channels": "Combined",
+                    "receipt": {"bytes": 4, "lines": 1, "copy": {"Whole": {"id": "sample"}}}
                 }
-            }}),
-        )
-        .unwrap();
+            }
+        }}));
         let job = Recovered::read(path, id, SystemTime::now(), &Histories::default())
             .unwrap()
             .unwrap();
@@ -824,9 +745,47 @@ mod tests {
     }
 
     #[test]
+    fn ten_thousand_prints_wait_for_the_disk_as_often_as_ten() {
+        use crate::store::{DurableSettings, SyncMode};
+        for count in [10, 10_000] {
+            let directory = crate::tests::temporary();
+            let store = DurableStore::acquire(&DurableSettings {
+                path: directory.path().join("state.sqlite"),
+                sync: SyncMode::Full,
+            })
+            .unwrap()
+            .store;
+            let (anchor, _) = super::super::tests::asked(crate::children::tests::SUBJECT);
+            let file = JobFile::start(
+                &Folder::new(Some(Arc::clone(&store))),
+                JobId::new(1),
+                &anchor,
+                (&Arc::from("build"), &JobProgress::default()),
+                Duration::from_secs(60),
+            )
+            .unwrap()
+            .unwrap();
+            for _ in 0..count {
+                file.print(JobPrint::bytes(b"still running\n".to_vec()));
+            }
+            let job = Recovered::read(
+                file.log.clone(),
+                file.id,
+                SystemTime::now(),
+                &Histories::default(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(job.result.output.receipt.bytes, count * 14);
+            file.remove();
+            assert_eq!(store.waiting.load(std::sync::atomic::Ordering::Relaxed), 3);
+        }
+    }
+
+    #[test]
     fn a_cut_job_keeps_its_output_window_and_elapsed_time_across_restarts() {
         let directory = crate::tests::temporary();
-        let folder = Folder::beside(&directory.path().join("state.sqlite"));
+        let folder = Folder::new(Some(crate::tests::durable_store(directory.path())));
         let (anchor, _) = super::super::tests::asked(crate::children::tests::SUBJECT);
         let id = JobId::new(1);
         let file = JobFile::start(
@@ -859,9 +818,9 @@ mod tests {
             file.print(JobPrint::bytes(vec![b'x'; 16_384]));
         }
         file.print(JobPrint::bytes(b"\nlast\n".to_vec()));
-        let path = file.path.clone();
+        let path = file.log.clone();
         drop(file);
-        assert!(path.metadata().unwrap().len() < 1_048_576);
+        assert!(path.read().unwrap().1.iter().map(Vec::len).sum::<usize>() < 1_048_576);
         let now = SystemTime::now();
         let first = Recovered::read(path.clone(), id, now, &Histories::default())
             .unwrap()

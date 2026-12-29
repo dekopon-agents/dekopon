@@ -3826,13 +3826,12 @@ async fn a_stopped_script_names_the_command_that_may_have_gone_through() {
 async fn a_turn_the_gateways_end_cuts_leaves_what_its_script_printed_and_the_command_it_was_in() {
     let directory = temporary();
     let journal = temporary();
-    let running = directory.path().join("running");
-    fs::create_dir(&running).unwrap();
+    let running = durable_store(directory.path());
     let (broker, write) = unanswered_write(directory.path()).await;
     let models = ModelScript::new([script_call("echo before-it; probe save note-1")]);
     let mut runner = journaled_runner(broker, Arc::new(models), journal.path());
     Arc::get_mut(&mut runner).unwrap().running =
-        crate::session::Folder::beside(&directory.path().join("state.sqlite"));
+        crate::session::Folder::new(Some(Arc::clone(&running)));
     let turn = tokio::spawn(run_session(
         Arc::clone(&runner),
         persistent_route(model_config(), window()),
@@ -3845,8 +3844,10 @@ async fn a_turn_the_gateways_end_cuts_leaves_what_its_script_printed_and_the_com
     runner.running.leave_files();
     assert!(runner.gate.stop_for_shutdown().is_empty());
     turn.await.unwrap();
-    let left = fs::read_dir(&running).unwrap().next().unwrap().unwrap();
-    let left = fs::read_to_string(left.path()).unwrap();
+    let left = running_rows(&directory.path().join("state"))
+        .into_values()
+        .next()
+        .unwrap();
     for text in [
         "before-it",
         "probe: stopped while running; it may have completed",

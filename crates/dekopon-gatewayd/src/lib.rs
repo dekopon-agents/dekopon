@@ -268,10 +268,7 @@ async fn serve_with_service(
         }
     }
 
-    let running = match &config.durable {
-        Some(durable) => session::Folder::beside(&durable.path),
-        None => session::Folder::new(None),
-    };
+    let running = session::Folder::new(durable.clone());
     // Before a chat is read, so what is read finds the marks past a cut turn's own messages, and
     // before the assets are attached, which deletes every file that no saved turn names.
     let (mut cut, histories) = {

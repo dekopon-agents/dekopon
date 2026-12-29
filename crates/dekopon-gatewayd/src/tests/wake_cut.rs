@@ -44,16 +44,13 @@ fn open_with(
     let mut room = Room::new(directory, broker, models, (4, 16));
     room.document["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
     room.remembers();
-    let running = crate::session::Folder::beside(&room.directory.path().join("state.sqlite"));
+    let running = crate::session::Folder::new(Some(Arc::clone(&room.durable)));
     Arc::get_mut(&mut room.runner).unwrap().running = running;
     room
 }
 
 fn running(directory: &Path) -> Vec<String> {
-    fs::read_dir(directory.join("running"))
-        .unwrap()
-        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
-        .collect()
+    running_rows(directory).into_values().collect()
 }
 
 // A turn whose first command ran and whose second model call was open when the gateway ended.
@@ -342,8 +339,12 @@ async fn a_cut_comment_leaves_the_subscribers_job_report_for_the_subscriber() {
     let (before, working) = cut_before_admission(subscriptions::comment(42, "alice")).await;
     working.end(End::Kill).await;
     let build = cut_build(ReportIn::Alone, &format!("{BUILD} &")).await;
-    let job = "running/job-1.jsonl";
-    fs::copy(build.path().join(job), before.path().join(job)).unwrap();
+    let job = "job-1.jsonl";
+    put_running(
+        &acquire(&before.path().join("state.sqlite")).store,
+        job,
+        &running_rows(build.path())[job],
+    );
 
     let room = open(before, Arc::new(ModelScript::new([])));
     let mut row = wakes::stored_wakes(&room.store).remove(0);
@@ -1077,7 +1078,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for KillAfterPost {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
         if event.metadata().target() == "dekopon_gatewayd::audit"
             && event.metadata().fields().field("outcome").is_some()
-            && !self.to.join("running").exists()
+            && !self.to.join("state.sqlite").exists()
             && running(&self.from)
                 .iter()
                 .any(|file| file.contains(r#""over":{"delivered":true"#))
@@ -1131,7 +1132,10 @@ async fn unread_report(in_turn: ReportIn, how: End) {
         ReportIn::Reminder => assert!(prompt.contains("is due again"), "{prompt}"),
     }
     match how {
-        End::Kill => room.until(|| killed.path().join("running").exists()).await,
+        End::Kill => {
+            room.until(|| killed.path().join("state.sqlite").exists())
+                .await
+        }
         End::Stop => {
             room.until(|| room.owed_jobs() == 0 || models.requests() >= 3)
                 .await
@@ -1152,7 +1156,7 @@ async fn unread_report(in_turn: ReportIn, how: End) {
         End::Kill => killed,
         End::Stop => room.into_directory(),
     };
-    assert!(directory.path().join("running/job-1.jsonl").exists());
+    assert!(running_rows(directory.path()).contains_key("job-1.jsonl"));
     let (last, post) = match how {
         End::Kill => (Err(InferenceError::DeadlineExceeded), MODEL_DEADLINE_REPLY),
         End::Stop => (Ok(answer("checked")), "checked"),
@@ -1270,15 +1274,12 @@ async fn the_cut_reminder_omits_each_job_collected_during_the_budget_wait() {
 #[tokio::test]
 async fn an_earlier_job_failure_does_not_silence_a_new_request_or_reminder() {
     use crate::session::MODEL_DEADLINE_REPLY;
-    use std::io::Write as _;
-
     for turn in [ReportIn::Continued, ReportIn::Reminder] {
         let directory = cut_build(turn, &format!("{BUILD} &")).await;
-        let mut job = fs::OpenOptions::new()
-            .append(true)
-            .open(directory.path().join("running/job-1.jsonl"))
-            .unwrap();
-        writeln!(job, r#""FailurePosted""#).unwrap();
+        acquire(&directory.path().join("state.sqlite"))
+            .store
+            .running("job-1.jsonl".into())
+            .append(&"FailurePosted");
         let models = ModelScript::results([
             Err(InferenceError::DeadlineExceeded),
             Err(InferenceError::DeadlineExceeded),
@@ -1365,7 +1366,7 @@ async fn a_route_timeout_posts_once_for_an_unread_job_across_restarts() {
             tokio::time::resume();
             if expected == 1 {
                 serving.stop().await;
-                assert!(room.directory.path().join("running/job-1.jsonl").exists());
+                assert!(!room.durable.names("job-1.jsonl").is_empty());
             } else {
                 room.until(|| !room.chat.posted().is_empty()).await;
                 serving.stop().await;

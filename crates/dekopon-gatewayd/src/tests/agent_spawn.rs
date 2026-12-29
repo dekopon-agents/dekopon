@@ -3968,9 +3968,7 @@ async fn private_room(root: &Path, writer: &Arc<Steps>, reviewer: &Arc<Steps>) -
         Vec::new(),
         SystemTime::now(),
     )));
-    let running = root.join("running");
-    fs::create_dir(&running).unwrap();
-    session.running = crate::session::Folder::new(Some(running));
+    session.running = crate::session::Folder::new(Some(Arc::clone(&store)));
     session.durable = Some(Arc::clone(&store));
     let calls = Arc::new(LiveCalls::new(
         crate::children::Histories::restore(store, SystemTime::now()).unwrap(),
@@ -4123,7 +4121,7 @@ async fn job_room(root: &Path, writer: &Arc<Steps>, reviewer: &Arc<Steps>) -> As
     let session = Arc::get_mut(&mut runner).unwrap();
     let offers = super::wakes::wake_store(root);
     let store = Arc::clone(offers.durable_for_test().unwrap());
-    session.running = crate::session::Folder::new(Some(root.join("running")));
+    session.running = crate::session::Folder::new(Some(Arc::clone(&store)));
     session.jobs = Arc::new(
         crate::jobs::Jobs::new(2, Arc::clone(&session.thread_owner))
             .with_folder(Arc::clone(&session.running), offers.reserved_job_ids())

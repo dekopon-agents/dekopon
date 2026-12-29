@@ -240,7 +240,42 @@ struct Untold {
 }
 
 #[derive(Default)]
-pub(crate) struct UntoldStops(BTreeMap<JobId, Untold>);
+pub(crate) struct UntoldStops {
+    jobs: BTreeMap<JobId, Untold>,
+    retired: Retire,
+}
+
+#[derive(Default)]
+pub(crate) struct Retire(BTreeMap<JobId, Arc<JobFile>>);
+
+impl Retire {
+    pub(crate) fn finish(self) -> impl Future<Output = ()> {
+        let write = (!self.0.is_empty()).then(|| dekopon_concurrency::offload(move || drop(self)));
+        async move {
+            if let Some(write) = write
+                && let Err(error) = write.await
+            {
+                dekopon_core::warn_event!(
+                    event: "gateway_job_file_failed",
+                    class: dekopon_core::TaskOutcome::from(error).category(),
+                    operation = "retire"
+                );
+            }
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Drop for Retire {
+    fn drop(&mut self) {
+        for file in self.0.values() {
+            file.remove();
+        }
+    }
+}
 
 impl UntoldStops {
     // The conversation's key outlives a change of speaker or grants, so a job's script goes only to
@@ -251,7 +286,7 @@ impl UntoldStops {
         speaker: &JobOwner,
     ) -> impl Iterator<Item = Opening> {
         let (mut stopped, mut readable, mut kept) = (Vec::new(), Vec::new(), Vec::new());
-        for (&id, job) in &self.0 {
+        for (&id, job) in &self.jobs {
             let named = match job.caught {
                 Caught::Running => &mut stopped,
                 Caught::Unreported if job.owner == *speaker => &mut readable,
@@ -324,21 +359,36 @@ impl Row {
         }
     }
 
-    fn caught_by_stop(&mut self, children: Option<&mut StoppedChildren>) -> Option<Caught> {
-        if self.stop_running(Stop::Cancelled, children) {
+    fn caught_by_stop(
+        &mut self,
+        children: Option<&mut StoppedChildren>,
+        retired: &mut Retire,
+    ) -> Option<Caught> {
+        if self.stop_with(Stop::Cancelled, children, |file| {
+            retired.0.insert(file.id, file);
+        }) {
             return Some(Caught::Running);
         }
         // The store may not hold this job's notice yet, so `announce` reads the stop here.
         self.report.is_owed().then(|| {
             self.report = Report::NotOwed;
-            if let Some(file) = &self.file {
-                file.remove();
+            if let Some(file) = self.file.take() {
+                retired.0.insert(file.id, file);
             }
             Caught::Unreported
         })
     }
 
-    fn stop_running(&mut self, stop: Stop, children: Option<&mut StoppedChildren>) -> bool {
+    fn stop_running(&mut self, stop: Stop) -> bool {
+        self.stop_with(stop, None, |file| file.remove())
+    }
+
+    fn stop_with(
+        &mut self,
+        stop: Stop,
+        children: Option<&mut StoppedChildren>,
+        retire: impl FnOnce(Arc<JobFile>),
+    ) -> bool {
         match self.state {
             RowState::Running { .. } => {
                 if let Some(children) = children {
@@ -349,9 +399,9 @@ impl Row {
                     }
                 }
                 if *self.stop.get_or_insert(stop) != Stop::Shutdown
-                    && let Some(file) = &self.file
+                    && let Some(file) = self.file.take()
                 {
-                    file.remove();
+                    retire(file);
                 }
                 if let Some(handle) = &self.cancel {
                     handle.cancel();
@@ -800,7 +850,7 @@ impl Jobs {
         let mut table = self.table.lock();
         let finished = table.rows.iter_mut().find(|row| row.id == id).map(|row| {
             if row.stop.is_none() && row.invitation_ended() {
-                row.stop_running(Stop::Cancelled, None);
+                row.stop_running(Stop::Cancelled);
                 row.ended_by_invitation = true;
             }
             let outcome = match (row.stop, ended.ending) {
@@ -1147,7 +1197,7 @@ impl Jobs {
             invited.insert(row.id);
             let ended_by_invitation = std::mem::take(&mut row.ended_by_invitation);
             let Some(caught) = row
-                .caught_by_stop(None)
+                .caught_by_stop(None, &mut untold.retired)
                 .or(ended_by_invitation.then_some(Caught::Running))
             else {
                 continue;
@@ -1158,7 +1208,7 @@ impl Jobs {
                 }
                 Caught::Unreported => {}
             }
-            untold.0.extend(row.untold(caught, Some(key)));
+            untold.jobs.extend(row.untold(caught, Some(key)));
         }
         drop(table);
         // The person's own stop runs first and names a finished job to their next turn only.
@@ -1168,7 +1218,7 @@ impl Jobs {
             }
         }
         if let Some(store) = &self.ended_jobs {
-            store.withdraw_jobs(|report| match report {
+            store.withdraw_jobs(&mut untold.retired.0, |report| match report {
                 JobReport::Finished(job) => job
                     .invitation
                     .as_ref()
@@ -1197,7 +1247,7 @@ impl Jobs {
             let mut children = StoppedChildren::default();
             let show = !was_ending && request.via == dekopon_agent::CancelVia::MainBox;
             let caught = row
-                .caught_by_stop(show.then_some(&mut children))
+                .caught_by_stop(show.then_some(&mut children), &mut untold.retired)
                 .or_else(|| {
                     (row.report == Report::WithScript).then(|| {
                         row.report = Report::NotOwed;
@@ -1218,11 +1268,11 @@ impl Jobs {
                 // The person's line counts it only if the store holds its notice.
                 Caught::Unreported => {}
             }
-            untold.0.extend(row.untold(caught, None));
+            untold.jobs.extend(row.untold(caught, None));
         }
         drop(table);
         if let Some(store) = &self.ended_jobs {
-            let withdrawn = store.withdraw_jobs(|report| {
+            let withdrawn = store.withdraw_jobs(&mut untold.retired.0, |report| {
                 let in_scope = match report {
                     JobReport::Finished(job) => {
                         scope.includes(job.turn_received_at, job.invitation.is_some())
@@ -1311,24 +1361,28 @@ impl Jobs {
                 TellTo::Chat(told) => told == chat,
             })
             .collect();
-        (!stops.is_empty()).then_some(UntoldStops(stops))
+        (!stops.is_empty()).then_some(UntoldStops {
+            jobs: stops,
+            ..Default::default()
+        })
     }
 
-    pub(crate) fn keep_untold_stops(&self, stops: UntoldStops) {
-        self.untold_stops.lock().extend(stops.0);
+    pub(crate) fn keep_untold_stops(&self, stops: UntoldStops) -> Retire {
+        self.untold_stops.lock().extend(stops.jobs);
+        stops.retired
     }
 
     pub(crate) fn seal(&self) {
         let mut table = self.table.lock();
         table.sealed = true;
         for row in &mut table.rows {
-            row.stop_running(Stop::Shutdown, None);
+            row.stop_running(Stop::Shutdown);
         }
     }
 
     pub(crate) fn kill(&self, owner: &JobOwner, id: JobId) -> Result<(), JobRefusal> {
         let mut table = self.table.lock();
-        if !table.owned(owner, id)?.stop_running(Stop::Killed, None) {
+        if !table.owned(owner, id)?.stop_running(Stop::Killed) {
             return Err(JobRefusal::Finished(id));
         }
         let mut group = BTreeSet::from([id]);
@@ -1336,7 +1390,7 @@ impl Jobs {
         for row in &mut table.rows {
             if row.starter.is_some_and(|starter| group.contains(&starter)) {
                 group.insert(row.id);
-                row.stop_running(Stop::Killed, None);
+                row.stop_running(Stop::Killed);
             }
         }
         Ok(())
@@ -2080,7 +2134,7 @@ impl Drop for ScopedRun {
         table.runs.remove(&self.id);
         for row in &mut table.rows {
             if row.owner.keeper == Keeper::Run(self.id) {
-                row.stop_running(Stop::Cancelled, None);
+                row.stop_running(Stop::Cancelled);
             }
         }
         table.trim_results();
@@ -3162,7 +3216,8 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cut_helpers_steps_are_readable_only_by_its_job_owner() {
         let directory = crate::tests::temporary();
-        let folder = crate::session::Folder::beside(&directory.path().join("state.sqlite"));
+        let folder =
+            crate::session::Folder::new(Some(crate::tests::durable_store(directory.path())));
         let job = Job::start_in(quiet(), |context| context, Arc::clone(&folder)).await;
         let (claim, invocation) = job.run();
         let parent = job.parent(&claim, &invocation);
