@@ -852,6 +852,13 @@ impl Drop for Subagents {
 
 impl Subagents {
     pub(crate) async fn serve(fixture: &crate::children::tests::Fixture) -> Self {
+        Self::serve_generation(fixture, routes().await).await
+    }
+
+    async fn serve_generation(
+        fixture: &crate::children::tests::Fixture,
+        generation: CurrentGeneration,
+    ) -> Self {
         let directory = crate::tests::temporary();
         let tls = rcgen::generate_simple_self_signed(vec!["control.test".to_owned()]).unwrap();
         let certificate = tls.cert.pem();
@@ -869,7 +876,7 @@ impl Subagents {
         let origin = format!("https://control.test:{}", address.port());
         let (signer, verifier) = signing_fixture(directory.path(), &origin).await;
         let router = router(
-            routes().await,
+            generation,
             verifier,
             stores(None),
             crate::session::MailRoom::idle(),
@@ -2813,6 +2820,110 @@ async fn paranoid_refuses_changed_tool_access_and_one_shot_cannot_continue_next_
         );
     }
     assert_eq!(fixture.script.calls(), 2);
+}
+
+#[tokio::test]
+async fn model_pickup_and_mail_questions_follow_the_request_span_or_the_origin() {
+    use dekopon_broker_protocol::{
+        BrokerRequest, TraceParent, gateway_control::MAIL_WHO_OPERATION,
+    };
+
+    let fixture = crate::children::tests::Fixture::new(false, Vec::new(), 1).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    let mut scope = parent.scope.clone();
+    scope.provider = Some("gateway-control".parse().unwrap());
+    let generation = routes().await;
+    generation.replace_people_for_test([scope.principal.clone()].into());
+    let listener = Subagents::serve_generation(&fixture, generation).await;
+    let origin = parent.identifiers.trace_parent();
+    let incoming = TraceParent::new(origin.trace_id(), [2; 8], 1).unwrap();
+    let template = json!({
+        "capability": "gateway-control.mail.send",
+        "method": "POST", "url": "https://gateway.example/send/{agent}", "body": ""
+    });
+    let post = |path: &str, operation: &str, body: serde_json::Value| {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        listener
+            .client
+            .post(format!("{}{path}", listener.origin))
+            .bearer_auth(listener.token(operation, scope.clone(), &bytes))
+            .header("content-type", "application/json")
+            .body(bytes)
+    };
+    for (header, expected) in [
+        (None, origin),
+        (Some("malformed".to_owned()), origin),
+        (Some(incoming.to_string()), incoming),
+    ] {
+        let (status, line) = listener
+            .spawn(parent.scope.clone(), "local-qwen", "[fail]")
+            .await;
+        assert_eq!(status, 502, "{line}");
+        fixture.drain().await;
+        let id = helper_failure(&line).0;
+        let now = unix_seconds();
+        let token = listener
+            .signer
+            .sign_http(
+                &listener.origin,
+                MODELS_OPERATION,
+                &scope,
+                now..now + 15,
+                None,
+            )
+            .unwrap();
+        let models = listener
+            .client
+            .get(format!("{}{SUBAGENTS_PATH}", listener.origin))
+            .bearer_auth(token.expose());
+        let mail = post(
+            MAIL_WHO_PATH,
+            MAIL_WHO_OPERATION,
+            json!({"samePerson":template,"across":template}),
+        );
+        let pickup = post(
+            &format!("{MESSAGE_PATH}/{id}"),
+            MESSAGE_OPERATION,
+            json!({"text":"Finish."}),
+        );
+        for (operation, mut request) in [
+            (MODELS_OPERATION, models),
+            (MAIL_WHO_OPERATION, mail),
+            (MESSAGE_OPERATION, pickup),
+        ] {
+            if let Some(value) = &header {
+                request = request.header("traceparent", value);
+            }
+            fixture.broker.requests.lock().clear();
+            let response = request.send().await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{operation}: {}",
+                response.text().await.unwrap()
+            );
+            let requests = fixture.broker.requests.lock();
+            let questions = requests
+                .iter()
+                .filter_map(|envelope| {
+                    if let BrokerRequest::WouldPass {
+                        trace_parent,
+                        invocation,
+                        ..
+                    } = &envelope.request
+                    {
+                        Some((*trace_parent, invocation))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(questions, [(expected, &parent.invocation)], "{operation}");
+        }
+        fixture.drain().await;
+    }
 }
 
 #[test]

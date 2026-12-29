@@ -442,6 +442,7 @@ fn invocation_span(
         otel.status_code = tracing::field::Empty,
         invocation = %id,
         capability = tracing::field::Empty,
+        broker.refusal = tracing::field::Empty,
         trace = %trace_parent.trace(),
         subject = attestation.map(|claim| tracing::field::display(&claim.subjects)),
         agent = attestation.map(|claim| tracing::field::display(&claim.agent)),
@@ -839,12 +840,8 @@ async fn handle(
                     .await;
                 }
             };
-            let refusal = tracing::info_span!(
-                parent: &span,
-                "broker.command_grant",
-                capability = %capability
-            )
-            .in_scope(|| {
+            span.record("capability", capability.as_str());
+            let refusal = span.in_scope(|| {
                 broker.proposal_refusal(
                     context,
                     peer.attestor.as_ref(),
@@ -855,6 +852,10 @@ async fn handle(
             });
             if let Some(stderr) = refusal {
                 SpanOutcome::RefusedByPolicy.record(&span);
+                span.record(
+                    "broker.refusal",
+                    dekopon_core::bounded_attribute(&stderr).as_ref(),
+                );
                 return answer_run(
                     &mut stream,
                     limits,
@@ -866,7 +867,6 @@ async fn handle(
                 )
                 .await;
             }
-            span.record("capability", capability.as_str());
             let reported = (capability.clone(), input.clone(), secret_use.clone());
             let invocation = dekopon_broker_protocol::InvocationRequest {
                 id: invocation,
@@ -1094,7 +1094,7 @@ async fn handle(
             }
             let span = tracing::info_span!(
                 "broker.question",
-                invocation = %invocation,
+                question.asked_by = %invocation,
                 capability = %question.capability,
                 trace = %trace_parent.trace(),
                 subject = %attestation.subjects,
@@ -1822,11 +1822,12 @@ mod generation_tests {
                 .unwrap(),
             "chat-agent".parse::<dekopon_core::AgentId>().unwrap(),
         );
+        let parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            .parse::<TraceParent>()
+            .unwrap();
         let question = |attestation: &Attestation, provider: &str| BrokerRequest::WouldPass {
             attestation: attestation.clone(),
-            trace_parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-                .parse()
-                .unwrap(),
+            trace_parent: parent,
             invocation: invocation.clone(),
             question: dekopon_broker_protocol::SendQuestion {
                 provider: provider.parse().unwrap(),
@@ -1846,11 +1847,27 @@ mod generation_tests {
         for stranger in [&console, &peer("caller", None)] {
             unauthenticated(ask(stranger, question(&bound, "cli-probe")).await);
         }
+        let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
         assert_eq!(
             ask(&gateway, question(&bound, "cli-probe")).await,
             BrokerResponse::WouldPass {
                 passes: vec![false]
             }
+        );
+        assert!(spans.statuses("broker.invocation").is_empty());
+        let asked = spans
+            .find(
+                "broker.question",
+                &[("question.asked_by", invocation.as_str())],
+            )
+            .expect("question names the caller");
+        assert_eq!(asked.span_context.trace_id().to_bytes(), parent.trace_id());
+        assert_eq!(asked.parent_span_id.to_bytes(), parent.parent_id());
+        assert!(
+            !asked
+                .attributes
+                .iter()
+                .any(|a| a.key.as_str() == "invocation")
         );
         for (request, refusal) in [
             (question(&claim, "cli-probe"), ERROR_INVALID_REQUEST),

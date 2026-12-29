@@ -2599,30 +2599,26 @@ impl Broker {
         request: InvocationRequest,
         assets: dekopon_broker_host::asset::AssetInputs,
     ) -> Result<AssetInvocationResult, BrokerError> {
-        let (context, refusal) = tracing::info_span!("broker.admit", invocation = %request.id)
-            .in_scope(|| {
-                let (context, mut refusal) = match attestation {
-                    Some(claim) => self.resolve_context(peer, grant, claim),
-                    None => (peer.clone(), None),
-                };
-                let chat = attestation.filter(|claim| claim.scope.is_some());
-                if chat.is_some() {
-                    refusal = refusal.map(|refusal| {
-                        if refusal.reason == CONSOLE_REAL_SCOPE_REASON {
-                            refusal
-                        } else {
-                            refusal.opaque()
-                        }
-                    });
+        let (context, mut refusal) = match attestation {
+            Some(claim) => self.resolve_context(peer, grant, claim),
+            None => (peer.clone(), None),
+        };
+        let chat = attestation.filter(|claim| claim.scope.is_some());
+        if chat.is_some() {
+            refusal = refusal.map(|refusal| {
+                if refusal.reason == CONSOLE_REAL_SCOPE_REASON {
+                    refusal
+                } else {
+                    refusal.opaque()
                 }
-                if let Some(claim) = chat
-                    && refusal.is_none()
-                    && !claim.binds(&request.id)
-                {
-                    refusal = Some(unevaluated_refusal(CHAT_REFUSAL));
-                }
-                (context, refusal)
             });
+        }
+        if let Some(claim) = chat
+            && refusal.is_none()
+            && !claim.binds(&request.id)
+        {
+            refusal = Some(unevaluated_refusal(CHAT_REFUSAL));
+        }
         let mut outputs = dekopon_broker_host::asset::AssetOutputs::default();
         let (result, span_outcome) = self
             .invoke_inner(&context, request, refusal, assets, &mut outputs)
@@ -3561,8 +3557,13 @@ impl Broker {
             self.identities.principal_kind(context.principal()),
             space,
         );
-        let mut storage_preparation = tracing::info_span!("broker.storage_grant")
-            .in_scope(|| self.prepare_storage_grant(context, &request, &set))?;
+        let mut storage_preparation = self
+            .prepare_storage_grant(context, &request, &set)
+            .inspect_err(|error| {
+                let cause = dekopon_core::error_chain(error);
+                tracing::Span::current()
+                    .record("error", dekopon_core::bounded_attribute(&cause).as_ref());
+            })?;
         if let Some(preparation) = &storage_preparation {
             tracing::Span::current().record("storage.namespace", preparation.namespace());
         }

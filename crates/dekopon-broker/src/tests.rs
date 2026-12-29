@@ -3046,7 +3046,7 @@ async fn agent_and_workspace_storage_open_at_their_recorded_paths() {
 }
 
 #[tokio::test]
-async fn each_step_between_execute_and_the_provider_has_its_own_span() {
+async fn storage_materialization_and_credentials_stay_under_execution() {
     use dekopon_test_support::{CaptureLayer, Record};
     use tracing_subscriber::prelude::*;
 
@@ -3099,19 +3099,57 @@ async fn each_step_between_execute_and_the_provider_has_its_own_span() {
         })
         .collect::<Vec<_>>();
     for name in [
-        "broker.storage_grant",
         "broker.storage_materialize",
         "broker.credential",
+        "provider.invoke",
     ] {
         assert!(
             spans.contains(&(name, Some("broker.execute".to_owned()))),
             "{name}: {spans:?}"
         );
     }
-    assert!(
-        spans.iter().any(|(name, _)| *name == "broker.admit"),
-        "{spans:?}"
-    );
+    for removed in ["broker.storage_grant", "broker.admit"] {
+        assert!(!spans.iter().any(|(name, _)| *name == removed), "{spans:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_storage_preparation_error_ends_execution_before_materialization() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let mut broker = SurfaceBroker::new(root.path(), &[("storage-probe.run", "storage-probe")])
+        .build()
+        .await;
+    let request =
+        invocation_with_capability("invalid-storage", "storage-probe.run".parse().unwrap());
+    let set = broker
+        .constraints
+        .sets
+        .get_mut(&request.capability)
+        .unwrap();
+    set.constraints.storage.as_mut().unwrap().isolation =
+        dekopon_capability::StorageIsolation::Provider;
+    let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
+    let result = broker
+        .invoke(&member_context(), None, None, request, Default::default())
+        .await;
+    let Err(
+        error @ super::BrokerError::Storage {
+            source: dekopon_storage_host::StorageHostError::InvalidArgument,
+        },
+    ) = result
+    else {
+        panic!("expected invalid storage isolation");
+    };
+    spans.assert_outcome("broker.execute", "failed");
+    let cause = dekopon_core::error_chain(&error);
+    assert!(spans.find("broker.execute", &[("error", &cause)]).is_some());
+    for name in [
+        "broker.storage_grant",
+        "broker.storage_materialize",
+        "provider.invoke",
+    ] {
+        assert!(spans.statuses(name).is_empty(), "{name}");
+    }
 }
 
 #[tokio::test]
