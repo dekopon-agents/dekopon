@@ -119,6 +119,15 @@ impl InboundMessage {
         )
     }
 
+    pub(crate) fn state_owner(&self) -> crate::conversation::StateOwner {
+        let principal = self
+            .message_id
+            .writer()
+            .map(|writer| &writer.principal)
+            .or_else(|| self.comment.as_ref().map(|origin| &origin.principal));
+        crate::conversation::StateOwner::new(self.state_subject(), principal)
+    }
+
     pub(crate) fn reaction_agent(&self) -> Option<&dekopon_core::AgentId> {
         match &self.trigger_instructions {
             Some(slack::SlackTrigger::ThumbsUp(agent)) => Some(agent),

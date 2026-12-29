@@ -232,8 +232,26 @@ impl Anchor {
         Some(anchor)
     }
 
+    pub(crate) fn state_owner(&self) -> crate::conversation::StateOwner {
+        crate::conversation::StateOwner::new(
+            self.subject(),
+            self.comment.as_ref().map(|origin| &origin.principal),
+        )
+    }
+
+    fn same_owner(&self, other: &Self) -> bool {
+        self.subject() == other.subject()
+            && self.comment.as_ref().map(|origin| &origin.principal)
+                == other.comment.as_ref().map(|origin| &origin.principal)
+    }
+
     pub(crate) fn same_channel(&self, other: &Self) -> bool {
-        self.same_chat(other) && self.subject == other.subject
+        self.same_chat(other)
+            && if self.comment.is_none() && other.comment.is_none() {
+                self.subject == other.subject
+            } else {
+                self.same_owner(other)
+            }
     }
 
     pub(crate) fn same_chat(&self, other: &Self) -> bool {

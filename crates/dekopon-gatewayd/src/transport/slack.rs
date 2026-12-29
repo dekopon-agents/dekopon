@@ -9553,7 +9553,7 @@ mod driver_tests {
                     &"reviewer".parse().expect("agent id"),
                     &ingress.transport,
                     &ingress.conversation,
-                    Some(ingress.subject.name()),
+                    Some(ingress.state_owner()),
                 );
                 let registered =
                     store.assets_for(&key, ingress.assets.clone(), std::time::Instant::now());

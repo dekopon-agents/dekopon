@@ -31,8 +31,8 @@ and all matches must agree.
 Pin `context.via` and `context.agent` so grants cannot cross gateways or agents.
 Direct peers lack the required `via` and fail Cedar's schema check.
 
-Mapped channels require Cedar permits for person and space. For watched comments the
-person is the writer. Other wakes run as the space alone.
+Mapped channels require Cedar permits for space and person (the writer for watched
+comments). Other wakes there run as the space.
 
 ## Tool lists
 
@@ -97,20 +97,21 @@ when { context has event
       && ["widget", "tools"].contains(context.event.repo)) };
 ```
 
-Delivery requires the watch owner's grant. Everyone in the watching chat or thread can
-read replies, even in another person's DM. The note and shared history can steer the
+Delivery requires the watch owner's grant. Everyone in the watching chat or thread
+sees replies, even in someone else's DM. Notes and shared history can steer the
 writer's credentials. GitHub posts require separate permission.
 
 Upgrade broker, [gateway actions](../examples/providers/gateway-actions/broker.yaml) and gateway
 together. Enable issue comments in the webhook and `receives`. Add `drn:github:user::*` and
-`drn:github:user-id::*` to gateway attestation. Map writers by ID so reused logins grant nothing.
+`drn:github:user-id::*` to gateway attestation. Map writers by ID. Reassignment
+never transfers jobs or private history.
 
 ```yaml
 principals:
   alice: {subjects: ["drn:github:user-id::42"]}
 ```
 
-Keep ordinary watch and room grants. Apply the writer's prompt conditions to tools too.
+Keep watch and room grants. Apply prompt conditions to tools too.
 
 ```cedar
 @id("widget-comments")
@@ -132,8 +133,8 @@ when { context.via == "gateway" && context.agent == "reviewer"
     && context.comment.repo == "widget" && context.comment.number == 17 };
 ```
 
-Opt in by renewing with `--comments`. Older gateways cannot read queued comments or
-remembered IDs. Drain replies and jobs, cancel every watch that ever enabled comments,
+Renew with `--comments`. Older gateways cannot read queued comments or remembered
+IDs. Drain replies and jobs, cancel every watch that ever enabled comments,
 remove the new grants and declaration, then roll back all three together.
 
 ## Limit reads to the current thread

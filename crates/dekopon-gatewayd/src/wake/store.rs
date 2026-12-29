@@ -330,7 +330,7 @@ impl Wake {
 
     fn owned_by(&self, person: &Anchor, space: Option<&Anchor>) -> bool {
         match self.run_as {
-            None => self.anchor.subject() == person.subject(),
+            None => self.anchor.same_owner(person),
             Some(RunAs::Space) => space.is_some_and(|space| self.anchor.same_channel(space)),
         }
     }

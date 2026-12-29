@@ -534,6 +534,100 @@ async fn personal_watches_use_the_writers_private_state_in_a_dm_and_an_unmapped_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_rebound_comment_account_cannot_read_the_previous_writers_jobs_or_dm_history() {
+    let audit = Audit::exclusive().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let mut settings = Settings::new(vec![]);
+    settings.receives = Some(comment_sources());
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        temporary(),
+        vec![
+            bash_tool_call(
+                "watch",
+                "wake on https://github.com/acme/widget/issues/780 --comments note --asked",
+            ),
+            final_answer("Watching."),
+            bash_tool_call("start", "{ echo private-job; sleep 60; } &"),
+            final_answer("Started."),
+            bash_tool_call("renamed", "jobs -p"),
+            final_answer("Still running."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    let asked = chat
+        .server("acme")
+        .user("ualice")
+        .post("dalice", "Follow this issue including comments.")
+        .await
+        .unwrap();
+    assert_eq!(
+        asked.thread().next_from("udekopon", WAIT).await.text,
+        "Watching."
+    );
+    let mut body = comment_body();
+    body["comment"]["user"]["login"] = json!("oldname");
+    body["comment"]["body"] = json!("private-request");
+    deliver(address, "issue_comment", body.clone(), "original").await;
+    assert_eq!(
+        asked.thread().next_from("udekopon", WAIT).await.text,
+        "Started."
+    );
+    body["comment"]["id"] = json!(502);
+    body["comment"]["user"]["login"] = json!("renamed");
+    body["comment"]["body"] = json!("Check my jobs.");
+    deliver(address, "issue_comment", body.clone(), "rename").await;
+    assert_eq!(
+        asked.thread().next_from("udekopon", WAIT).await.text,
+        "Still running."
+    );
+    assert!(text_of(&fixture, 4).contains("private-request"));
+    assert_eq!(fixture.tool_result("renamed").lines().next(), Some("1"));
+    let directory = fixture.shutdown().await;
+    assert!(directory.path().join("state/running/job-1.jsonl").is_file());
+
+    audit.capture.clear();
+    let mut settings = Settings::resumed();
+    settings.receives = Some(comment_sources());
+    settings.writer = "alice";
+    let address = settings.address;
+    let fixture = boot_subscriptions(
+        &chat,
+        directory,
+        vec![
+            bash_tool_call("rebound", "jobs -p; jobs --result 1"),
+            final_answer("Checked."),
+        ],
+        settings,
+        Timing::default(),
+    )
+    .await;
+    assert!(
+        audit
+            .wait_for_gateway_event("gateway_session_rejected")
+            .await
+    );
+    body["comment"]["id"] = json!(503);
+    body["comment"]["body"] = json!("Show me the result.");
+    deliver(address, "issue_comment", body, "rebound").await;
+    assert_eq!(
+        asked.thread().next_from("udekopon", WAIT).await.text,
+        "Checked."
+    );
+    let request = text_of(&fixture, 0);
+    let result = fixture.tool_result("rebound");
+    fixture.shutdown().await;
+    assert!(request.contains("Show me the result."));
+    assert!(!request.contains("private-request"));
+    assert!(!result.lines().any(|line| line == "1"), "{result}");
+    assert!(!result.contains("private-job"), "{result}");
+    assert!(result.contains("no job 1 of yours"), "{result}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_queued_comment_survives_an_outage_but_loses_delivery_on_revocation_or_rebinding() {
     let audit = Audit::exclusive().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();

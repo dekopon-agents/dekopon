@@ -2863,7 +2863,7 @@ async fn the_memory_notice_keeps_each_request_a_prefix_of_the_next_from_the_firs
         &route.agent,
         &route.transport,
         &first.conversation,
-        Some(first.subject.name()),
+        Some(first.state_owner()),
     )
     .journal_stem();
     for record in 1..=5 {
@@ -5630,7 +5630,7 @@ async fn a_new_speaker_edits_unsent_work_after_the_last_room_slot_expires() {
         &first.conversation,
         None,
     )
-    .slack_room_participant(first.subject.name());
+    .slack_room_participant(first.state_owner());
     room.turn(first).await;
     assert!(
         room.runner
@@ -5744,7 +5744,7 @@ async fn a_followed_private_thread_keeps_a_posted_file_after_idle_and_restart() 
         &first.conversation,
         None,
     )
-    .slack_room_participant(first.subject.name());
+    .slack_room_participant(first.state_owner());
     room.turn(first).await;
     assert!(
         room.runner

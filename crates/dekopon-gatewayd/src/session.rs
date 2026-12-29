@@ -4333,7 +4333,6 @@ async fn session_turn(
         }
     };
     let writer = message.message_id.writer().cloned();
-    let state_subject = message.state_subject();
     let shared_room = slack_history::enabled(route, message);
     let shared_state = route.memory.window().is_some()
         && message.conversation.kind != ConversationKind::DirectMessage
@@ -4342,10 +4341,10 @@ async fn session_turn(
         &route.agent,
         &route.transport,
         &message.conversation,
-        (!shared_state && !shared_room).then_some(state_subject),
+        (!shared_state && !shared_room).then(|| message.state_owner()),
     );
     if shared_room {
-        key = key.slack_room_participant(state_subject);
+        key = key.slack_room_participant(message.state_owner());
     }
     let room_key = key.slack_room(route.session_thread(&message.conversation));
     let is_follow = message.message_id.is_followed_line();

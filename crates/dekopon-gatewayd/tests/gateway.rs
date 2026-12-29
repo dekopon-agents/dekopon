@@ -902,6 +902,7 @@ when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" && ({
             .as_array_mut()
             .unwrap()
             .extend([json!("drn:github:user::*"), json!("drn:github:user-id::*")]);
+        broker["principals"][settings.writer]["use"] = broker["principals"]["bob"]["use"].clone();
         broker["principals"][settings.writer]["subjects"]
             .as_array_mut()
             .unwrap()

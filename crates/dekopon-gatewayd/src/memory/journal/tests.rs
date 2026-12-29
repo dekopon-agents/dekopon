@@ -459,7 +459,7 @@ async fn boot_names_the_unknown_field_and_the_chat_can_start_again() {
         &route.agent,
         &route.transport,
         &inbound.conversation,
-        Some(inbound.subject.name()),
+        Some(inbound.state_owner()),
     )
     .journal_stem();
     let now = SystemTime::now();

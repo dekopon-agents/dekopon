@@ -582,8 +582,21 @@ fn restored_jobs_keep_the_comment_destination_and_numeric_owner_across_renames()
     assert_eq!(job.reply, message.reply);
     job.subject = AttestedSubject::github_user("new", 42).unwrap();
     assert_eq!(crate::jobs::JobOwner::of(&job), owner);
+    assert!(restored.same_thread(&Anchor::for_job(&job, &journal_route()).unwrap()));
     job.subject = AttestedSubject::github_user("old", 43).unwrap();
     assert_ne!(crate::jobs::JobOwner::of(&job), owner);
+    job.subject = message.subject;
+    job.comment.as_mut().unwrap().principal = "other".parse().unwrap();
+    let rebound = Anchor::for_job(&job, &journal_route()).unwrap();
+    assert!(!restored.same_thread(&rebound));
+    let saved_owner = serde_json::to_string(&owner).unwrap();
+    let helper = serde_json::from_str::<crate::jobs::JobOwner>(&saved_owner).unwrap();
+    assert_eq!(helper, owner);
+    assert_ne!(crate::jobs::JobOwner::of(&job), helper);
+    assert_eq!(
+        crate::jobs::JobOwner::from_claim(&rebound.claim(Trigger::Job)),
+        Some(crate::jobs::JobOwner::of(&job))
+    );
 }
 
 #[test]
