@@ -49,14 +49,18 @@ fn missing_login<'a>(
     }
 }
 
+fn login_name(secret: &SecretDrn) -> String {
+    match secret.family_prefix() {
+        Some(prefix) => format!("{prefix}/ROLE"),
+        None => secret.to_string(),
+    }
+}
+
 fn among(sentence: &str, open: &[&SecretDrn]) -> String {
     if open.is_empty() {
         return sentence.to_owned();
     }
-    let open = open.iter().map(|secret| match secret.family_prefix() {
-        Some(prefix) => format!("{prefix}/ROLE"),
-        None => secret.to_string(),
-    });
+    let open = open.iter().copied().map(login_name);
     format!("{sentence}: {}", open.collect::<Vec<_>>().join(", "))
 }
 
@@ -559,7 +563,7 @@ impl Broker {
         let covering = self
             .open_logins(context, capability, set, kind)
             .filter(|binding| asked.covered_by(&binding.grant()))
-            .map(|binding| binding.secret.as_str())
+            .map(|binding| login_name(&binding.secret))
             .collect::<Vec<_>>();
         let mut way_on = match (denial.outside_login(), login) {
             (None | Some(AskedLogin::SendsNothing), _)
