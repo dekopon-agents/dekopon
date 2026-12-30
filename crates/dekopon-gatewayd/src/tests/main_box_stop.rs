@@ -566,6 +566,105 @@ impl StopBy {
 }
 
 #[tokio::test]
+async fn an_unreadable_job_reserves_its_number_until_it_can_be_imported() {
+    let dir = temporary();
+    let (broker, _observed) = stub_broker(dir.path(), Vec::new()).await;
+    let folder = dir.path().join("state/running");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("job-7.jsonl");
+    std::os::unix::fs::symlink("missing", &file).unwrap();
+    {
+        let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
+        let store = durable_store(dir.path());
+        let folder = crate::session::Folder::new(Some(Arc::clone(&store)));
+        runner.jobs =
+            Arc::new(Jobs::new(1, Arc::clone(&runner.thread_owner)).with_folder(folder, None));
+        let _job = held_job(&runner);
+        assert_eq!(store.names("job-*"), ["job-8.jsonl"]);
+        assert!(file.is_symlink());
+    }
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, "7\n").unwrap();
+    let store = durable_store(dir.path());
+    assert_eq!(
+        store.running("job-7.jsonl".into()).read().unwrap().1,
+        [b"7"]
+    );
+    assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn dropping_an_unstarted_continuation_retires_it_off_the_chat_thread() {
+    let dir = temporary();
+    let store = durable_store(dir.path());
+    put_running(&store, "turn-1.jsonl", include_str!("cut-turn.jsonl"));
+    let routes = slack_routes(dir.path(), &["directMessage"]).await;
+    let mut cut = crate::session::Start {
+        histories: &crate::children::Histories::default(),
+        folder: &crate::session::Folder::new(Some(Arc::clone(&store))),
+        journal: None,
+        follow: None,
+        routes: &routes,
+        now: SystemTime::now(),
+    }
+    .recover(&BTreeMap::new())
+    .unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    cut.retire_dropped(&mut tasks);
+    let message = cut.going_on.pop().unwrap().inbound();
+    drop(message);
+    assert_eq!(store.names("*"), ["turn-1.jsonl"]);
+    tasks.join_all().await;
+    assert!(store.names("*").is_empty());
+}
+
+#[tokio::test]
+async fn a_silent_stop_finishes_tracking_only_after_retiring_the_job() {
+    for active in [true, false] {
+        let directory = temporary();
+        let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
+        let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
+        let store = durable_store(directory.path());
+        let folder = crate::session::Folder::new(Some(Arc::clone(&store)));
+        runner.jobs =
+            Arc::new(Jobs::new(1, Arc::clone(&runner.thread_owner)).with_folder(folder, None));
+        let runner = Arc::new(runner);
+        let routes = slack_routes(directory.path(), &["directMessage"]).await;
+        let job = held_job(&runner);
+        assert_eq!(store.names("job-*"), ["job-1.jsonl"]);
+        let mut desk = Desk::new(&runner, &routes);
+        let _turn = active.then(|| {
+            let Admit::Admitted(turn, ..) = runner.gate.admit(
+                &journal_route(),
+                direct(ALICE, FIRST, FIRST, "build"),
+                crate::collection::Dispositions::new(Vec::new()),
+            ) else {
+                panic!("turn admitted")
+            };
+            turn
+        });
+        let _permits: Vec<_> = std::iter::from_fn(|| runner.gate.refusal()).collect();
+        let (stop, mut end) = follow_dispatch::watched(direct(ALICE, STOP, FIRST, "stop"));
+        {
+            let _locked = store.hold_for_test();
+            desk.hear(stop);
+            assert!(job.signal.is_cancelled());
+            assert_eq!(
+                end.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
+        }
+        desk.dispatcher.finish_sessions().await;
+        assert_eq!(
+            end.await.unwrap().outcome,
+            crate::session::MessageOutcome::Cancelled
+        );
+        assert!(store.names("job-*").is_empty());
+        assert!(desk.driver.said().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn a_second_stop_is_quiet_while_the_job_is_still_ending() {
     for (first, second) in [
         (StopBy::Button, StopBy::Button),

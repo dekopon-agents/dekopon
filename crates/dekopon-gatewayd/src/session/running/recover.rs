@@ -15,12 +15,30 @@ pub(crate) struct CutTurns {
     pub(crate) going_on: Vec<GoesOn>,
     pub(crate) job_rooms: BTreeMap<dekopon_process::JobId, SlackRoom>,
     pub(crate) told: Vec<Telling>,
+    retiring: Vec<tokio::sync::oneshot::Receiver<Running>>,
     cut: usize,
     unread: usize,
     expired: usize,
 }
 
 impl CutTurns {
+    fn defer(&mut self, mut file: CutFile) -> CutFile {
+        let (retire, dropped) = tokio::sync::oneshot::channel();
+        file.retire = Some(retire);
+        self.retiring.push(dropped);
+        file
+    }
+
+    pub(crate) fn retire_dropped(&mut self, sessions: &mut tokio::task::JoinSet<()>) {
+        for dropped in self.retiring.drain(..) {
+            sessions.spawn(async move {
+                if let Ok(record) = dropped.await {
+                    in_file(move || record.remove()).await;
+                }
+            });
+        }
+    }
+
     pub(crate) fn report(&self) {
         tracing::info!(
             name: "gateway.cut_turns",
@@ -522,7 +540,7 @@ impl Start<'_> {
                         at: self.now,
                         asked: cut.opening.asked,
                         may_follow: cut.opening.may_follow,
-                        file: Arc::new(file),
+                        file: Arc::new(turns.defer(file)),
                         jobs: None,
                         owes_line: cut.opening.asked && cut.told.is_none(),
                         carried,
@@ -551,6 +569,7 @@ impl Start<'_> {
             Some(PickUp::WhenTold | PickUp::NothingKept) => false,
         };
         if cut.opening.asked && owed && cut.opening.has_address() {
+            let file = turns.defer(file);
             turns.told.push(Telling {
                 transport,
                 reply: cut.opening.anchor.reply,

@@ -54,22 +54,86 @@ impl Drop for Disk {
     }
 }
 
+enum Cut {
+    Quote,
+    Forget,
+    Normal,
+    Opening,
+    Script,
+    BeforeJournal,
+    Delivered,
+    Job,
+    Reminder,
+}
+
+impl Cut {
+    async fn recover(self, world: &World) {
+        match self {
+            Cut::Normal | Cut::Delivered => assert!(world.running().is_empty()),
+            Cut::Job => world.see(|chats| chats.scripted.push_back(script_call("jobs --result 1"))),
+            Cut::Forget => {
+                check_forgotten(world).await;
+                return;
+            }
+            Cut::BeforeJournal | Cut::Opening | Cut::Quote | Cut::Script | Cut::Reminder => {
+                assert_eq!(world.running().len(), 1)
+            }
+        }
+        let second = world.start().await;
+        match self {
+            Cut::Normal => world.caught_up(1).await,
+            Cut::BeforeJournal | Cut::Delivered => {
+                world.caught_up(1).await;
+                assert_eq!(world.asked().len(), 1);
+                assert_eq!(world.posted(), ["answer 1"]);
+            }
+            Cut::Forget => unreachable!(),
+            Cut::Opening | Cut::Quote | Cut::Script | Cut::Job | Cut::Reminder => {
+                world.answers(2).await;
+                assert_eq!(world.posted()[0], GOES_ON);
+                let shown = world.shown();
+                in_order(&shown, &["check the notes", NOTE, GO_ON]);
+                match self {
+                    Cut::Forget => unreachable!(),
+                    Cut::Quote => assert_eq!(shown.matches("ferry-7").count(), 1, "{shown}"),
+                    Cut::Script => in_order(&shown, &["first-step-42", CUT, NOTE]),
+                    Cut::Job => {
+                        assert_eq!(shown.matches("job 1, cut after").count(), 1, "{shown}");
+                        assert!(
+                            shown.contains("interrupted") && shown.contains("first-22"),
+                            "{shown}"
+                        );
+                    }
+                    Cut::Normal
+                    | Cut::Opening
+                    | Cut::BeforeJournal
+                    | Cut::Delivered
+                    | Cut::Reminder => {}
+                }
+            }
+        }
+        second.stop().await;
+        if matches!(self, Cut::Reminder) {
+            let rows = durable_store(world.directory.path())
+                .restore(SystemTime::now())
+                .unwrap();
+            assert_eq!(rows.wakes.len(), 1);
+            assert_eq!(rows.wakes[0].1.note, "Review the notes");
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires Linux root and a loop-mounted ext4 filesystem"]
 async fn full_sync_survives_power_loss() {
-    enum Cut {
-        Normal,
-        Opening,
-        Script,
-        Delivered,
-        Job,
-        Reminder,
-    }
     dekopon_test_support::supply_worker();
     for cut in [
+        Cut::Forget,
+        Cut::Quote,
         Cut::Normal,
         Cut::Opening,
         Cut::Script,
+        Cut::BeforeJournal,
         Cut::Delivered,
         Cut::Job,
         Cut::Reminder,
@@ -81,11 +145,19 @@ async fn full_sync_survives_power_loss() {
         } else {
             "full"
         });
+        let request = said(DIRECT, None, ASKER, "check the notes");
+        if matches!(cut, Cut::Quote) {
+            waiting_quote(&world, ts(&request));
+        }
+        if matches!(cut, Cut::Forget) {
+            world.config["routes"][0]["memory"]["forgetting"] = json!("on");
+        }
+        let mut blocked = None;
         let child = world.start_child().await;
         disk.sync();
-        let request = said(DIRECT, None, ASKER, "check the notes");
         match cut {
-            Cut::Opening | Cut::Normal | Cut::Delivered => {
+            Cut::Forget => forget_during_script(&world).await,
+            Cut::Opening | Cut::Normal | Cut::Delivered | Cut::BeforeJournal | Cut::Quote => {
                 world.see(|chats| chats.parked.insert(("model", "")));
                 world.say(&request);
                 world
@@ -93,11 +165,36 @@ async fn full_sync_survives_power_loss() {
                         w.asked().len() == 1 && !w.running().is_empty()
                     })
                     .await;
-                if matches!(cut, Cut::Delivered) {
+                if matches!(cut, Cut::Quote) {
+                    assert!(world.shown().contains("ferry-7"), "{}", world.shown());
+                }
+                if matches!(cut, Cut::BeforeJournal | Cut::Delivered) {
+                    if matches!(cut, Cut::BeforeJournal) {
+                        let lines = world.lines();
+                        let stem = lines[0]["turn"]["history"]["stem"].as_str().unwrap();
+                        let path = world
+                            .directory
+                            .path()
+                            .join("journal")
+                            .join(format!("{stem}.jsonl"));
+                        fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        run(Command::new("mkfifo").arg(&path));
+                        blocked = Some(path);
+                    }
                     disk.sync();
                     world.see(|chats| chats.parked.clear());
                     world.wait_for_posts(1).await;
-                    world.turn_closed().await;
+                    if blocked.is_some() {
+                        world
+                            .until("answer recorded before journal append", |w| {
+                                w.lines()
+                                    .iter()
+                                    .any(|line| line["over"]["delivered"] == true)
+                            })
+                            .await;
+                    } else {
+                        world.turn_closed().await;
+                    }
                 }
             }
             Cut::Script => world.asleep_in(&request).await,
@@ -144,47 +241,21 @@ async fn full_sync_survives_power_loss() {
             child.terminate().unwrap();
         });
         world.see(|chats| chats.parked.clear());
-        match cut {
-            Cut::Normal | Cut::Delivered => assert!(world.running().is_empty()),
-            Cut::Job => world.see(|chats| chats.scripted.push_back(script_call("jobs --result 1"))),
-            Cut::Opening | Cut::Script | Cut::Reminder => assert_eq!(world.running().len(), 1),
+        if let Some(path) = blocked {
+            fs::remove_file(path).unwrap();
+            assert!(
+                world
+                    .lines()
+                    .iter()
+                    .any(|line| line["over"]["delivered"] == true)
+            );
         }
-        let second = world.start().await;
-        match cut {
-            Cut::Normal => world.caught_up(1).await,
-            Cut::Delivered => {
-                world.caught_up(1).await;
-                assert_eq!(world.asked().len(), 1);
-                assert_eq!(world.posted(), ["answer 1"]);
-            }
-            Cut::Opening | Cut::Script | Cut::Job | Cut::Reminder => {
-                world.answers(2).await;
-                assert_eq!(world.posted()[0], GOES_ON);
-                let shown = world.shown();
-                in_order(&shown, &["check the notes", NOTE, GO_ON]);
-                match cut {
-                    Cut::Script => in_order(&shown, &["first-step-42", CUT, NOTE]),
-                    Cut::Job => {
-                        assert_eq!(shown.matches("job 1, cut after").count(), 1, "{shown}");
-                        assert!(
-                            shown.contains("interrupted") && shown.contains("first-22"),
-                            "{shown}"
-                        );
-                    }
-                    Cut::Normal | Cut::Opening | Cut::Delivered | Cut::Reminder => {}
-                }
-            }
-        }
-        second.stop().await;
-        if matches!(cut, Cut::Reminder) {
-            let rows = durable_store(world.directory.path())
-                .restore(SystemTime::now())
-                .unwrap();
-            assert_eq!(rows.wakes.len(), 1);
-            assert_eq!(rows.wakes[0].1.note, "Review the notes");
-        }
+        cut.recover(&world).await;
     }
+    cut_during_import().await;
+}
 
+async fn cut_during_import() {
     let world = World::new().await;
     let disk = Disk::new(&world);
     let folder = legacy_folder(&world).await;

@@ -217,10 +217,14 @@ impl JobFile {
 
     pub(crate) fn remove(&self) {
         let state = std::mem::take(&mut *self.state.lock());
-        for id in state.waited {
-            Self::retire(&self.log.store, id);
-        }
-        self.log.remove();
+        self.log
+            .write(Write::Step, |rows| {
+                for id in state.waited {
+                    rows.remove_named(&format!("job-{id}.jsonl"))?;
+                }
+                rows.remove()
+            })
+            .unwrap_or(());
     }
 }
 
@@ -460,13 +464,7 @@ impl Jobs {
         };
         let mut found = BTreeMap::new();
         for name in durable.names("job-*.jsonl") {
-            let Some(number) = name
-                .strip_prefix("job-")
-                .and_then(|n| n.strip_suffix(".jsonl"))
-            else {
-                continue;
-            };
-            let Ok(number) = number.parse::<u64>() else {
+            let Some(number) = Running::job_number(&name) else {
                 continue;
             };
             let id = JobId::new(number);
@@ -745,44 +743,6 @@ mod tests {
     }
 
     #[test]
-    fn ten_thousand_prints_wait_for_the_disk_as_often_as_ten() {
-        use crate::store::{DurableSettings, SyncMode};
-        for count in [10, 10_000] {
-            let directory = crate::tests::temporary();
-            let store = DurableStore::acquire(&DurableSettings {
-                path: directory.path().join("state.sqlite"),
-                sync: SyncMode::Full,
-            })
-            .unwrap()
-            .store;
-            let (anchor, _) = super::super::tests::asked(crate::children::tests::SUBJECT);
-            let file = JobFile::start(
-                &Folder::new(Some(Arc::clone(&store))),
-                JobId::new(1),
-                &anchor,
-                (&Arc::from("build"), &JobProgress::default()),
-                Duration::from_secs(60),
-            )
-            .unwrap()
-            .unwrap();
-            for _ in 0..count {
-                file.print(JobPrint::bytes(b"still running\n".to_vec()));
-            }
-            let job = Recovered::read(
-                file.log.clone(),
-                file.id,
-                SystemTime::now(),
-                &Histories::default(),
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(job.result.output.receipt.bytes, count * 14);
-            file.remove();
-            assert_eq!(store.waiting.load(std::sync::atomic::Ordering::Relaxed), 3);
-        }
-    }
-
-    #[test]
     fn a_cut_job_keeps_its_output_window_and_elapsed_time_across_restarts() {
         let directory = crate::tests::temporary();
         let folder = Folder::new(Some(crate::tests::durable_store(directory.path())));
@@ -847,3 +807,7 @@ mod tests {
         assert!(text.contains("\nlast\n"));
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/job_writes.rs"]
+mod job_writes;

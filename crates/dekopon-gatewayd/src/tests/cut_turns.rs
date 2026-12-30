@@ -1011,10 +1011,17 @@ async fn a_picture_the_cut_turn_made_is_still_there_to_send() {
 
 #[tokio::test]
 async fn a_record_the_cut_turn_forgot_does_not_come_back_from_its_file() {
-    const DECISION: &str = "the friday deploy is approved";
     let mut world = World::new().await;
     world.config["routes"][0]["memory"]["forgetting"] = json!("on");
     let first = world.begin(End::Kill).await;
+    forget_during_script(&world).await;
+    first.end().await;
+    check_forgotten(&world).await;
+}
+
+const DECISION: &str = "the friday deploy is approved";
+
+async fn forget_during_script(world: &World) {
     let decided = said(DIRECT, None, ASKER, DECISION);
     world.say(&decided);
     world.answers(1).await;
@@ -1034,7 +1041,12 @@ async fn a_record_the_cut_turn_forgot_does_not_come_back_from_its_file() {
     ));
     world.asleep(4).await;
     assert!(world.written().contains(DECISION));
-    first.end().await;
+    world
+        .until("forget recorded", |w| w.written().contains("\"forgot\""))
+        .await;
+}
+
+async fn check_forgotten(world: &World) {
     let second = world.start().await;
     world.answers(3).await;
     let shown = world.shown();
@@ -1523,6 +1535,68 @@ async fn check_import(world: &World, folder: &Path) {
     );
 }
 
+fn waiting_quote(world: &World, root: &str) {
+    use crate::wake::{Anchor, WakeStore};
+    let message = main_box_stop::direct((ASKER, "d0123abc"), root, root, "watch");
+    let anchor = Anchor::from_inbound(&message, &journal_route()).unwrap();
+    let (store, _) = WakeStore::restored(
+        Some(&durable_store(world.directory.path())),
+        vec![],
+        None,
+        vec![],
+        Default::default(),
+    );
+    let now = SystemTime::now();
+    let mut watch = subscriptions::request(
+        subscriptions::subscription_target("acme/widget", 17),
+        "watch".into(),
+    );
+    watch.comments = true;
+    store
+        .subscribe(anchor, watch, now, subscriptions::FOLLOWED)
+        .unwrap();
+    store.quote(&subscriptions::visitor(7), now).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_quote_write_leaves_the_comment_on_the_subscription() {
+    let world = World::with_repeats().await;
+    let request = said(DIRECT, None, ASKER, "check the notes");
+    waiting_quote(&world, ts(&request));
+    durable_store(world.directory.path())
+        .hold_for_test()
+        .execute_batch(
+            "CREATE TRIGGER refuse_quote BEFORE INSERT ON running
+         WHEN instr(CAST(NEW.line AS TEXT), 'ferry-7') > 0
+         BEGIN SELECT RAISE(ABORT, 'quote refused'); END;",
+        )
+        .unwrap();
+    let running = world.start().await;
+    world.say(&request);
+    assert_store_failure(running).await;
+    let rows = durable_store(world.directory.path())
+        .restore(SystemTime::now())
+        .unwrap();
+    let crate::store::WakeRowKind::Subscription(watch) = &rows.wakes[0].1.kind else {
+        panic!("subscription lost");
+    };
+    assert_eq!(watch.quotes.len(), 1);
+    assert_eq!(watch.quotes[0].body, "ferry-7");
+}
+
+async fn assert_store_failure(running: Running) {
+    let ended = tokio::time::timeout(Duration::from_secs(20), running.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ended,
+        Err(crate::GatewaydError::Store(
+            crate::store::StoreError::Sqlite { .. }
+        ))
+    ));
+}
+
 #[tokio::test]
 async fn a_failed_opening_stops_the_gateway_before_the_model_runs() {
     let world = World::new().await;
@@ -1535,16 +1609,7 @@ async fn a_failed_opening_stops_the_gateway_before_the_model_runs() {
         .unwrap();
     let running = world.start().await;
     world.say(&said(DIRECT, None, ASKER, "check the notes"));
-    let ended = tokio::time::timeout(Duration::from_secs(20), running.task)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        ended,
-        Err(crate::GatewaydError::Store(
-            crate::store::StoreError::Sqlite { .. }
-        ))
-    ));
+    assert_store_failure(running).await;
     assert!(world.asked().is_empty());
     assert!(world.running().is_empty());
 }

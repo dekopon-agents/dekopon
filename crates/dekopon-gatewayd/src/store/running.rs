@@ -40,6 +40,13 @@ impl DurableStore {
 }
 
 impl Running {
+    pub(crate) fn job_number(name: &str) -> Option<u64> {
+        name.strip_prefix("job-")?
+            .strip_suffix(".jsonl")?
+            .parse()
+            .ok()
+    }
+
     pub(crate) fn read(&self) -> Result<(SystemTime, Vec<Vec<u8>>), StoreFailed> {
         self.store.serving(|db| {
             let mut query =
@@ -53,6 +60,14 @@ impl Running {
             }
             Ok((written, lines))
         })
+    }
+
+    pub(crate) fn rows<'a>(&'a self, db: &'a rusqlite::Transaction<'_>) -> Rows<'a> {
+        Rows {
+            db,
+            name: &self.name,
+            at: i64::try_from(millis(SystemTime::now())).unwrap_or(i64::MAX),
+        }
     }
 
     pub(crate) fn write(
@@ -69,11 +84,7 @@ impl Running {
                 db.pragma_update(None, "synchronous", SyncMode::Normal.pragma())?;
             }
             let tx = db.transaction()?;
-            change(&Rows {
-                db: &tx,
-                name: &self.name,
-                at: i64::try_from(millis(SystemTime::now())).unwrap_or(i64::MAX),
-            })?;
+            change(&self.rows(&tx))?;
             #[cfg(test)]
             if tx.pragma_query_value(None, "synchronous", |row| row.get::<_, i32>(0))? == 2 {
                 self.store
@@ -100,8 +111,12 @@ impl Running {
 
 impl Rows<'_> {
     pub(crate) fn remove(&self) -> Result<(), StoreError> {
+        self.remove_named(self.name)
+    }
+
+    pub(crate) fn remove_named(&self, name: &str) -> Result<(), StoreError> {
         self.db
-            .execute("DELETE FROM running WHERE name=?1", [self.name])?;
+            .execute("DELETE FROM running WHERE name=?1", [name])?;
         Ok(())
     }
 
@@ -154,6 +169,7 @@ pub(super) fn transfer(
     db: &mut rusqlite::Connection,
     path: &Path,
     sync: SyncMode,
+    reserved_job: &mut u64,
 ) -> Result<Vec<PathBuf>, StoreError> {
     let dir = path.with_file_name("running");
     let entries = match fs::read_dir(&dir) {
@@ -196,6 +212,9 @@ pub(super) fn transfer(
             };
             if let Err(error) = copy() {
                 if let StoreError::Io { kind, .. } = error {
+                    if let Some(id) = Running::job_number(name) {
+                        *reserved_job = (*reserved_job).max(id);
+                    }
                     dekopon_core::warn_event!(event: "gateway_running_import_failed", class: kind, path = %path.display());
                     continue;
                 }

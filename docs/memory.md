@@ -7,7 +7,7 @@ Outside Slack rooms it keeps requests and opening notes as sent, delivered repli
 and tool exchanges. File lists outlive expired files.
 Slack room records keep authored text, delivered replies, tool exchanges and room notices.
 They exclude unsent drafts and keep messages as sent only without forwarded text.
-Records and running turns are unencrypted files under the gateway's UID, removed whole by age, per-agent size or
+Records are unencrypted files under the gateway's UID, removed whole by age, per-agent size or
 [forgetting](#reading-back-and-pinning).
 
 History preserves stops and uncertain or failed delivery across restarts.

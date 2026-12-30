@@ -117,6 +117,16 @@ enum FollowAtStop {
 }
 
 impl Stopped {
+    fn had_work(&self) -> bool {
+        match self.running {
+            CancelOutcome::Cancelled
+            | CancelOutcome::AlreadyCancelled
+            | CancelOutcome::FinishingStream
+            | CancelOutcome::Completing => true,
+            CancelOutcome::NoSession | CancelOutcome::OtherSubject => self.still_ending,
+        }
+    }
+
     fn needs_answer(&self) -> bool {
         !self.running.turn_answers()
             && (!self.dropped.is_empty() || !self.jobs.is_empty() || self.questions != 0)
@@ -828,7 +838,8 @@ impl Gateway {
         {
             dekopon_core::error_event!(event: "gateway_store_failed", class: "first-served");
         }
-        let cut = std::mem::take(&mut self.cut);
+        let mut cut = std::mem::take(&mut self.cut);
+        cut.retire_dropped(&mut sessions);
         for telling in cut.told {
             if let Some(driver) = self.drivers.get(telling.transport.as_str()) {
                 sessions.spawn(session::tell(Arc::clone(driver), telling));
@@ -1442,40 +1453,33 @@ impl Gateway {
             if let Some(route) = followable.filter(|_| !room_stop) {
                 for_chat = self.stop_follow(sessions, route, &message, cause);
             }
-            if missed || (withdrew && !main_box) {
-                self.say(sessions, &request.transport, Vec::new(), effects);
-                message.tracking.taken();
-                return;
-            } else if main_box {
+            let transport = &request.transport;
+            if !missed && main_box {
                 if let Some((summary, quiet)) = stopped.by_thread() {
                     let mut lines = vec![(message, OutsideReply::Literal(summary))];
                     lines.extend(quiet.into_iter().map(stop::line));
-                    self.say(sessions, &request.transport, lines, effects);
+                    self.say(sessions, transport, lines, effects, || {});
                     return;
                 }
-                self.say(sessions, &request.transport, Vec::new(), effects);
-                if withdrew {
-                    message.tracking.taken();
-                    return;
-                }
-            } else {
+            } else if !missed && !withdrew {
                 if stopped.needs_answer() {
                     self.say_stopped(sessions, message, effects);
                     return;
                 }
-                self.say(sessions, &request.transport, Vec::new(), effects);
-                let had_work = match stopped.running {
-                    CancelOutcome::Cancelled
-                    | CancelOutcome::AlreadyCancelled
-                    | CancelOutcome::FinishingStream
-                    | CancelOutcome::Completing => true,
-                    CancelOutcome::NoSession | CancelOutcome::OtherSubject => stopped.still_ending,
-                };
-                if had_work {
-                    message.tracking.finished(MessageOutcome::Cancelled);
+                if stopped.had_work() {
+                    self.say(sessions, transport, Vec::new(), effects, move || {
+                        message.tracking.finished(MessageOutcome::Cancelled)
+                    });
                     return;
                 }
             }
+            if missed || withdrew {
+                self.say(sessions, transport, Vec::new(), effects, move || {
+                    message.tracking.taken()
+                });
+                return;
+            }
+            self.say(sessions, transport, Vec::new(), effects, || {});
             if for_chat || (room_stop && message.addressed == Some(false)) {
                 return;
             }
@@ -1486,6 +1490,7 @@ impl Gateway {
                     &request.transport,
                     vec![(message, reply)],
                     StopEffects::default(),
+                    || {},
                 );
                 return;
             }
@@ -1592,7 +1597,7 @@ impl Gateway {
     pub(crate) fn stop_by_button(&self, tasks: &mut JoinSet<()>, request: &CancelRequest) {
         if let StopPlace::Stream { through, .. } = request.place {
             let (_, effects) = self.stop(request, transport::OwnerStop::Through(through));
-            self.say(tasks, &request.transport, Vec::new(), effects);
+            self.say(tasks, &request.transport, Vec::new(), effects, || {});
             return;
         }
         let (stopped, effects) = self.stop(request, transport::OwnerStop::All);
@@ -1601,7 +1606,7 @@ impl Gateway {
         {
             self.say_stopped(tasks, message, effects);
         } else {
-            self.say(tasks, &request.transport, Vec::new(), effects);
+            self.say(tasks, &request.transport, Vec::new(), effects, || {});
         }
     }
 
@@ -1611,10 +1616,12 @@ impl Gateway {
             running,
             cancelled,
             dropped,
+            retiring,
         } = self.runner.gate.cancel_owner_work(request, scope);
         let dropped = dropped.into_iter().map(|queued| queued.message).collect();
         let (jobs, untold) = self.runner.jobs.cancel_owner_work(request, scope);
-        let retired = self.runner.jobs.keep_untold_stops(untold);
+        let mut retired = self.runner.jobs.keep_untold_stops(untold);
+        retired.replies = retiring;
         let (ending, jobs): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| job.was_ending);
         let (questions, edits) = self
             .drivers
@@ -1653,7 +1660,7 @@ impl Gateway {
     fn say_stopped(&self, tasks: &mut JoinSet<()>, message: InboundMessage, effects: StopEffects) {
         let transport = message.transport.clone();
         let line = stop::line(message);
-        self.say(tasks, &transport, vec![line], effects);
+        self.say(tasks, &transport, vec![line], effects, || {});
     }
 
     // One stop takes one permit whatever it ended, so a nearly full pool still tells every thread.
@@ -1663,6 +1670,7 @@ impl Gateway {
         transport: &str,
         lines: Vec<(InboundMessage, OutsideReply)>,
         StopEffects { retired, edits }: StopEffects,
+        after: impl FnOnce() + Send + 'static,
     ) {
         if (!lines.is_empty() || !edits.is_empty())
             && let Some(driver) = self.drivers.get(transport).cloned()
@@ -1673,6 +1681,7 @@ impl Gateway {
                 async move {
                     let _permit = permit;
                     done.await;
+                    after();
                     for (message, reply) in lines {
                         session::deliver_outside_session(&driver, &message, reply)
                             .instrument(message.receive_span.clone())
@@ -1687,11 +1696,20 @@ impl Gateway {
                 .instrument(tracing::Span::current()),
             );
         } else {
-            if !retired.is_empty() {
-                tasks.spawn(retired.finish());
-            }
-            for (message, _) in lines {
-                message.tracking.finished(MessageOutcome::Cancelled);
+            let finish = move || {
+                after();
+                for (message, _) in lines {
+                    message.tracking.finished(MessageOutcome::Cancelled);
+                }
+            };
+            if retired.is_empty() {
+                finish();
+            } else {
+                let done = retired.finish();
+                tasks.spawn(async move {
+                    done.await;
+                    finish();
+                });
             }
             if !edits.is_empty() {
                 dekopon_core::warn_event!(event: "slack_question_edit_failed", class: "busy");

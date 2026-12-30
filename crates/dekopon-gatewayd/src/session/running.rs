@@ -329,21 +329,21 @@ impl Line {
             | Self::Saved
             | Self::Jobs(_)
             | Self::Took(_)
+            | Self::Forgot
+            | Self::Follow(_)
+            | Self::Leave(_)
+            | Self::Pin(..)
+            | Self::Choice(..)
             | Self::Helper(_) => true,
             Self::Item(_)
             | Self::RecordRead(_)
             | Self::Model(_)
             | Self::Instruction(_)
-            | Self::Forgot
             | Self::PreviewsSent(_)
             | Self::Posts(_)
             | Self::Asked
             | Self::MayFollow(_)
-            | Self::File(_)
-            | Self::Follow(_)
-            | Self::Leave(_)
-            | Self::Pin(..)
-            | Self::Choice(..) => false,
+            | Self::File(_) => false,
         }
     }
 
@@ -416,6 +416,7 @@ impl Folder {
 pub(crate) struct CutFile {
     folder: Arc<Folder>,
     record: Running,
+    retire: Option<tokio::sync::oneshot::Sender<Running>>,
     settled: AtomicBool,
 }
 
@@ -438,6 +439,7 @@ impl CutFile {
         Self {
             folder: Arc::clone(folder),
             record,
+            retire: None,
             settled: AtomicBool::new(false),
         }
     }
@@ -460,8 +462,13 @@ impl CutFile {
 
 impl Drop for CutFile {
     fn drop(&mut self) {
-        if !self.folder.leaving.load(Ordering::Acquire) {
-            self.remove();
+        if self.folder.leaving.load(Ordering::Acquire) || self.settled.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(retire) = self.retire.take() {
+            drop(retire.send(self.record.clone()));
+        } else {
+            self.record.remove();
         }
     }
 }
@@ -846,6 +853,13 @@ impl TurnFile {
 
     pub(crate) fn helper(&self, id: crate::children::HelperId) {
         self.write(Line::Helper(id));
+    }
+
+    pub(super) fn history_record(&self) -> Option<Running> {
+        match &*self.state.lock() {
+            State::Open(open) if open.history => Some(open.record.clone()),
+            State::Waiting(..) | State::Open(_) | State::Unkept | State::Ended => None,
+        }
     }
 
     pub(super) fn write(&self, line: Line) {

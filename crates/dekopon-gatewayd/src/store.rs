@@ -225,6 +225,7 @@ pub(crate) struct DurableStore {
     path: PathBuf,
     connection: Mutex<rusqlite::Connection>,
     sync: SyncMode,
+    pub(crate) reserved_job: u64,
     #[cfg(test)]
     pub(crate) waiting: std::sync::atomic::AtomicUsize,
     migrated: bool,
@@ -329,7 +330,8 @@ impl DurableStore {
         )?;
         lock::own(&mut connection, path, settings.sync)?;
         let (schema, migration) = upgrade(&mut connection, path, steps)?;
-        let files = running::transfer(&mut connection, path, settings.sync)?;
+        let mut reserved_job = 0;
+        let files = running::transfer(&mut connection, path, settings.sync, &mut reserved_job)?;
         let (sender, receiver) = oneshot::channel();
         Ok((
             Acquired {
@@ -337,6 +339,7 @@ impl DurableStore {
                     path: path.clone(),
                     connection: Mutex::new("gateway.store", connection),
                     sync: settings.sync,
+                    reserved_job,
                     #[cfg(test)]
                     waiting: Default::default(),
                     migrated: migration.is_some(),
@@ -421,16 +424,35 @@ impl DurableStore {
         &self,
         changes: Vec<(ConversationKey, Change)>,
     ) -> Result<(), StoreFailed> {
+        self.commit_with(changes, |_| Ok(()))
+    }
+
+    pub(crate) fn commit_with(
+        &self,
+        changes: Vec<(ConversationKey, Change)>,
+        extra: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
+    ) -> Result<(), StoreFailed> {
         if changes.is_empty() {
             return Ok(());
         }
-        if self.has_failed() {
-            return Err(StoreFailed);
+        let now_ms = millis(SystemTime::now());
+        let mut grouped: BTreeMap<ConversationKey, Vec<Change>> = BTreeMap::new();
+        for (key, change) in changes {
+            grouped.entry(key).or_default().push(change);
         }
-        let result = self.apply(changes);
-        result.map_err(|error| {
-            self.failed(error);
-            StoreFailed
+        self.serving(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (key, changes) in grouped {
+                let mut snapshot = read_record(&transaction, &key)?.unwrap_or_default();
+                for change in changes {
+                    snapshot.apply(change);
+                }
+                write_record(&transaction, &key, &snapshot, now_ms)?;
+            }
+            extra(&transaction)?;
+            transaction.commit()?;
+            Ok(())
         })
     }
 
@@ -523,25 +545,6 @@ impl DurableStore {
             self.failed(error);
             StoreFailed
         })
-    }
-
-    fn apply(&self, changes: Vec<(ConversationKey, Change)>) -> Result<(), StoreError> {
-        let now_ms = millis(SystemTime::now());
-        let mut grouped: BTreeMap<ConversationKey, Vec<Change>> = BTreeMap::new();
-        for (key, change) in changes {
-            grouped.entry(key).or_default().push(change);
-        }
-        let mut connection = self.connection.lock();
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (key, changes) in grouped {
-            let mut snapshot = read_record(&transaction, &key)?.unwrap_or_default();
-            for change in changes {
-                snapshot.apply(change);
-            }
-            write_record(&transaction, &key, &snapshot, now_ms)?;
-        }
-        transaction.commit()?;
-        Ok(())
     }
 
     pub(crate) fn first_served(&self, at: SystemTime) -> Result<(), StoreFailed> {
