@@ -103,8 +103,12 @@ through as sent, so a VM can use your key for anything the vendor offers on a mo
 
 ## Threat-model limits
 
-- Dekopon isn't hardened for production. Organizations that share one deployment are kept apart by
-  grants and logins, not by processes.
+- Dekopon isn't hardened for production.
+- Share one deployment only with people you trust. Grants and logins keep groups apart, but a gateway
+  break-in exposes every group's chats and a broker break-in exposes every group's provider logins.
+  Otherwise, reading another group's chat or using its login without permission is a bug.
+- Rate-limit each public webhook address upstream. A flood can block GitHub or WhatsApp deliveries
+  there. One message that stops Dekopon for everybody is a bug.
 - A provider is pinned by digest, which proves which bytes run, not who made them. There's no check
   of origin and no way to revoke one.
 - Wasmtime bounds a provider's memory, fuel and time. It isn't claimed to be a production sandbox. A
