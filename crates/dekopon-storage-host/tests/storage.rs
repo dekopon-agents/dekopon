@@ -1991,63 +1991,6 @@ fn a_generation_lease_timeout_releases_the_base_for_retry() {
     drop(take().unwrap());
 }
 
-#[test]
-fn every_contender_for_a_held_namespace_times_out_within_one_lock_timeout() {
-    const TIMEOUT_MS: u64 = 200;
-    let (_temporary, root) = fixture();
-    let host = Arc::new(
-        StorageHost::open_with_bounds(
-            &root,
-            StorageLimits::default(),
-            StorageBounds {
-                lock_timeout: std::time::Duration::from_millis(TIMEOUT_MS),
-                ..StorageBounds::default()
-            },
-        )
-        .expect("host"),
-    );
-    let held = host
-        .grant(scoped_request(
-            "lease-held",
-            StorageAccess::ReadOnly,
-            "c0123abc:1712345678.000100",
-        ))
-        .expect("held grant");
-    let held = host.begin(held).expect("held transaction");
-
-    let contenders = 3;
-    let barrier = Arc::new(Barrier::new(contenders + 1));
-    let workers = (0..contenders)
-        .map(|index| {
-            let host = Arc::clone(&host);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                let started = std::time::Instant::now();
-                let result = host.grant(scoped_request(
-                    &format!("lease-contender-{index}"),
-                    StorageAccess::ReadOnly,
-                    "c0123abc:1712345678.000100",
-                ));
-                (result.map(|_| ()), started.elapsed())
-            })
-        })
-        .collect::<Vec<_>>();
-    barrier.wait();
-    for worker in workers {
-        let (result, elapsed) = worker.join().expect("contender");
-        assert!(
-            matches!(result, Err(StorageHostError::Timeout)),
-            "{result:?}"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_millis(2 * TIMEOUT_MS),
-            "a contender waited {elapsed:?}, past one {TIMEOUT_MS} ms deadline"
-        );
-    }
-    held.finish_read().expect("held transaction finishes");
-}
-
 fn layout_version(root: &Path) -> String {
     let layout: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("layout")).expect("layout")).expect("json");

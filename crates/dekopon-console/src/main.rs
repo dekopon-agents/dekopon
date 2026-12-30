@@ -487,22 +487,30 @@ mod mode_tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            runtime.block_on(async {
-                let (started, ready) = tokio::sync::oneshot::channel();
-                tokio::task::spawn_blocking(move || {
-                    assert!(started.send(()).is_ok());
-                    std::thread::sleep(Duration::from_secs(2)); // deliberately ignores cancel
-                });
-                ready.await.unwrap();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let worker = runtime.spawn_blocking(move || {
+                assert!(started.send(()).is_ok());
+                std::thread::sleep(Duration::from_secs(2)); // deliberately ignores cancel
             });
+            ready.blocking_recv().unwrap();
+            let start = Instant::now();
             shutdown_console_runtime(runtime, Duration::from_millis(20));
+            assert!(
+                start.elapsed() < Duration::from_millis(700),
+                "shutdown took {:?}",
+                start.elapsed()
+            );
+            assert!(
+                !worker.is_finished(),
+                "shutdown waited for the blocking worker"
+            );
             return;
         }
-        let start = Instant::now();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "mode_tests::a_stuck_blocking_worker_cannot_hold_the_process_open",
+                "--nocapture",
             ])
             .env(CHILD, "1")
             .output()
@@ -511,11 +519,6 @@ mod mode_tests {
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            start.elapsed() < Duration::from_millis(700),
-            "blocking worker held process open: {:?}",
-            start.elapsed()
         );
     }
 

@@ -550,23 +550,83 @@ mod tests {
         (temporary, host)
     }
 
+    fn vfs_request(invocation: &str, access: StorageAccess) -> StorageGrantRequest {
+        StorageGrantRequest::new(
+            invocation.parse().expect("invocation"),
+            "probe.vfs".parse().expect("capability"),
+            "storage-probe".parse().expect("provider"),
+            StorageInterface::DurableFiles,
+            access,
+            StorageScope::SharedConversation,
+            "reviewer".parse().expect("agent"),
+            "slack",
+            "test-slack",
+            "c0123abc",
+            "c0123abc:1712345678.000100",
+        )
+    }
+
     fn vfs_transaction(host: &StorageHost, invocation: &str) -> StorageHandle {
         let grant = host
-            .grant(StorageGrantRequest::new(
-                invocation.parse().expect("invocation"),
-                "probe.vfs".parse().expect("capability"),
-                "storage-probe".parse().expect("provider"),
-                StorageInterface::DurableFiles,
-                StorageAccess::ReadWrite,
-                StorageScope::SharedConversation,
-                "reviewer".parse().expect("agent"),
-                "slack",
-                "scientist-slack",
-                "c0123abc",
-                "c0123abc:1712345678.000100",
-            ))
+            .grant(vfs_request(invocation, StorageAccess::ReadWrite))
             .expect("grant");
         host.begin(grant).expect("transaction")
+    }
+
+    #[test]
+    fn every_contender_for_a_held_namespace_times_out_within_one_lock_timeout() {
+        use crate::{
+            StorageBounds,
+            namespace::{GRANT_DEADLINE, LEASE_DEADLINE},
+        };
+        use std::{sync::Barrier, thread, time::Duration};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let host = StorageHost::open_with_bounds(
+            temporary.path().canonicalize().unwrap().join("storage"),
+            StorageLimits::default(),
+            StorageBounds {
+                lock_timeout: Duration::from_millis(200),
+                ..StorageBounds::default()
+            },
+        )
+        .unwrap();
+        let grant = host
+            .grant(vfs_request("lease-held", StorageAccess::ReadOnly))
+            .unwrap();
+        let held = host.begin(grant).unwrap();
+
+        const CONTENDERS: usize = 3;
+        let barrier = Barrier::new(CONTENDERS);
+        thread::scope(|scope| {
+            let workers = (0..CONTENDERS)
+                .map(|index| {
+                    let request =
+                        vfs_request(&format!("lease-contender-{index}"), StorageAccess::ReadOnly);
+                    let host = &host;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let result = host.grant(request).map(|_| ());
+                        assert!(
+                            matches!(result, Err(StorageHostError::Timeout)),
+                            "{result:?}"
+                        );
+                        (GRANT_DEADLINE.get().unwrap(), LEASE_DEADLINE.get())
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut leases = 0;
+            for worker in workers {
+                let (deadline, lease) = worker.join().unwrap();
+                if let Some(lease) = lease {
+                    assert_eq!(lease, deadline);
+                    leases += 1;
+                }
+            }
+            assert!(leases > 0, "no contender reached the file lock");
+        });
+        held.finish_read().unwrap();
     }
 
     #[test]

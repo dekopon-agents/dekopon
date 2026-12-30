@@ -290,20 +290,20 @@ async fn a_second_check_while_one_runs_is_refused_as_busy() {
     Arc::into_inner(check).unwrap().shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_check_past_its_limit_answers_timeout_and_stops_the_turn() {
     let directory = temporary();
     let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
     let models = InterruptibleModel::new([]);
-    let check = Check::start(
-        directory,
-        broker,
-        Arc::new(Arc::clone(&models)),
-        Duration::from_millis(300),
-    )
-    .await;
+    let limit = Duration::from_millis(300);
+    let check = Check::start(directory, broker, Arc::new(Arc::clone(&models)), limit).await;
 
-    let (status, body) = check.send(signed(&body(now()))).await;
+    tokio::time::pause();
+    let ((status, body), ()) = tokio::join!(check.send(signed(&body(now()))), async {
+        yield_until("the check reached the model", || models.requests() == 1).await;
+        tokio::time::advance(limit).await;
+        tokio::time::resume();
+    });
 
     assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY);
     assert_eq!(body, json!({"outcome": "timeout"}));
