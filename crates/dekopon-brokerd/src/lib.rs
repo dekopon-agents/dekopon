@@ -2055,7 +2055,7 @@ fn policy_world(
     .with_listed_secrets(listed_secrets(agents).cloned());
     Ok(match secrets {
         Secrets::Loaded(catalog, _) | Secrets::Shapes(catalog) => {
-            world.with_secrets(catalog.policy_drns().cloned())
+            world.with_secrets(catalog.drns().cloned())
         }
         Secrets::Unchecked => world,
     })

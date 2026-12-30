@@ -503,7 +503,7 @@ async fn serve_with_service(
     if let Some((sender, dispatcher)) = engine {
         dispatcher.start(
             generation.clone(),
-            (models, metering),
+            models,
             Arc::clone(&thread_owner),
             runner_threads,
             &mut owned_tasks,
@@ -893,7 +893,7 @@ pub enum CheckWarning {
     )]
     MemoryWithoutJournal,
     #[error(
-        "sessions.durable is unset. Token budgets are counted in memory, so a restart gives every agent its whole budget back. Set sessions.durable.path to keep the count"
+        "sessions.durable is unset. Token budgets are counted in memory, so a restart resets all token budgets. Set sessions.durable.path to keep the count"
     )]
     BudgetsWithoutStore,
     #[error(
@@ -952,7 +952,13 @@ pub struct CheckedRoutes {
 }
 
 impl CheckedRoutes {
-    pub fn aws_logins(&self) -> Vec<(&str, dekopon_broker_protocol::aws::AwsTarget)> {
+    pub fn aws_logins(
+        &self,
+    ) -> Vec<(
+        &str,
+        Option<&dekopon_core::AgentId>,
+        dekopon_broker_protocol::aws::AwsTarget,
+    )> {
         let mut logins = Vec::new();
         for config in self.routes.models.values() {
             if let config::ModelConfig::Bedrock {
@@ -964,7 +970,26 @@ impl CheckedRoutes {
             } = config.as_ref()
             {
                 let target = dekopon_model::bedrock::target(login.clone(), region, model);
-                logins.push((name.as_str(), target));
+                let agents = self
+                    .routes
+                    .routes()
+                    .iter()
+                    .filter(|route| {
+                        route.binds(name)
+                            || memory::generation::plan(route, None)
+                                .is_some_and(|plan| plan.model == *name)
+                    })
+                    .map(|route| &route.agent)
+                    .collect::<std::collections::BTreeSet<_>>();
+                if agents.is_empty() {
+                    logins.push((name.as_str(), None, target));
+                } else {
+                    logins.extend(
+                        agents
+                            .into_iter()
+                            .map(|agent| (name.as_str(), Some(agent), target.clone())),
+                    );
+                }
             }
         }
         logins
@@ -1066,6 +1091,7 @@ pub(crate) async fn load_candidate_against(
 }
 
 struct ReadSources {
+    meter_errors: Vec<config::ConfigProblem>,
     settings: config::SourceSnapshot,
     catalog_sources: config::SourceSnapshot,
     config: Option<ResolvedConfig>,
@@ -1084,10 +1110,17 @@ fn read_sources(
     let mut reader = service.reader(uid);
     let mut report = CheckReport::default();
     let settings = reader.settings(config_path);
+    let mut meter_errors = Vec::new();
     let mut config = match &settings {
         Ok(sources) => {
-            let (config, refusals) =
-                config::load_settings(config_path, sources, uid, mode, service);
+            let (config, refusals) = config::load_settings(
+                config_path,
+                sources,
+                uid,
+                mode,
+                service,
+                (mode == config::LoadMode::Check).then_some(&mut meter_errors),
+            );
             report
                 .problems
                 .extend(refusals.into_iter().map(GatewaydError::from));
@@ -1096,6 +1129,7 @@ fn read_sources(
         Err(_) => None,
     };
     if probing
+        && meter_errors.is_empty()
         && mode == config::LoadMode::Check
         && let Some(candidate) = &mut config
         && let Err(error) = candidate.load_model_ca_bundles()
@@ -1127,6 +1161,7 @@ fn read_sources(
         config::SourceSnapshot::default()
     });
     ReadSources {
+        meter_errors,
         settings,
         catalog_sources,
         config,
@@ -1212,6 +1247,7 @@ async fn load_candidate_with_service(
     })
     .await;
     let ReadSources {
+        meter_errors,
         settings,
         catalog_sources,
         config,
@@ -1234,6 +1270,19 @@ async fn load_candidate_with_service(
             None
         }
     };
+    let config = if meter_errors.is_empty() {
+        config
+    } else {
+        report.problems.insert(
+            0,
+            config::ConfigError::Invalid {
+                path: config_path,
+                problems: meter_errors,
+            }
+            .into(),
+        );
+        None
+    };
     let prepared = match (&config, &routes) {
         (Some(config), Some(routes)) => {
             if mode == config::LoadMode::Check
@@ -1244,7 +1293,9 @@ async fn load_candidate_with_service(
             }
             if mode == config::LoadMode::Check {
                 report.warnings.extend(guest_model_warnings(config));
-                if config.durable.is_none() && !config.metering.budgets.is_empty() {
+                if config.durable.is_none()
+                    && (!config.metering.budgets.is_empty() || !config.metering.models.is_empty())
+                {
                     report.warnings.push(CheckWarning::BudgetsWithoutStore);
                 }
             }

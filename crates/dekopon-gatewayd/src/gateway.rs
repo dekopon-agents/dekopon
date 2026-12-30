@@ -2947,12 +2947,10 @@ impl ReloadState {
         self.credentials.set_active_models(&candidate.config.models);
         self.gate.resize(candidate.config.sessions.max_concurrent);
         for budget in &candidate.config.metering.budgets {
-            let specs = budget
-                .meters
-                .iter()
-                .map(|(spec, _)| *spec)
-                .collect::<Vec<_>>();
-            self.metering.reload_limits(&budget.agent, &specs);
+            self.metering.reload_limits(&budget.agent, &budget.meters);
+        }
+        for (model, meters) in &candidate.config.metering.models {
+            self.metering.reload_model_limits(model, meters);
         }
         self.config = candidate.config;
         self.sources = sources;

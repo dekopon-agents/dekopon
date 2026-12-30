@@ -10,20 +10,10 @@
 #       roleArn: arn:aws:iam::123456789012:role/Inference
 #   destinations: [bedrock-runtime.us-east-1.amazonaws.com]
 #   gatewayAws:
+#     agents: [starter]
 #     service: bedrock
 #     region: us-east-1
 #     paths: [/model/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream]
-#
-# Broker policy
-# @id("inference")
-# permit(principal == Dekopon::Principal::"alice",
-#        action == Dekopon::Action::"secret.use",
-#        resource == Dekopon::Secret::"drn:secret:example/inference")
-# when { context.via == "dekopon-gatewayd" && context.agent == "starter"
-#     && context.selection == "model"
-#     && context has transport && context.transport == "pretend"
-#     && context has conversation && context.conversation.kind == "directMessage"
-#     && context.conversation has container && context.conversation.container == "acme" };
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 catalogPath: catalog.yaml
 broker:
@@ -54,11 +44,10 @@ routes:
     agent: starter
     memory: {mode: persistent}
 metering:
-  budgets:
-    starter:
+  models:
+    bedrock:
       meters:
-        - {kind: rolling, limit: 200000, period: 5h}
-        - {kind: rolling, limit: 1000000, period: 30d, meteredModels: [bedrock]}
+        - {kind: rolling, limit: 10000000, period: 30d}
 sessions:
   maxConcurrent: 1
   memory: {path: /home/you/dekopon/journal}

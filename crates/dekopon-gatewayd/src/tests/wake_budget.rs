@@ -9,7 +9,7 @@ const LATE: &str = "[gateway: this was due at ";
 
 fn refusal(retry: Retry) -> Refusal {
     Refusal {
-        agent: "reviewer".parse().unwrap(),
+        owner: dekopon_model_token_governor::BudgetOwner::Agent("reviewer".parse().unwrap()),
         meter: MeterKind::Rolling {
             period: Duration::from_secs(5 * 3_600),
         },
@@ -133,7 +133,7 @@ async fn what_comes_due_over_budget_says_so_once_and_runs_late_once_the_budget_h
             let (due, rest) = due.split_once(" and starts ").unwrap();
             let due = humantime::parse_rfc3339(due).unwrap();
             assert!(due >= before - Duration::from_secs(1) && due <= SystemTime::now());
-            let reason = "late. It waited because your token budget was spent.]";
+            let reason = "late. It waited because a token budget was spent.]";
             assert!(
                 rest.contains(&format!("{reason}\n[gateway: {opening}")),
                 "{late}"
@@ -171,7 +171,7 @@ async fn a_job_that_ends_over_budget_says_so_once_and_its_result_is_read_late() 
         assert!(notice.contains("make build"), "{notice}");
         assert!(
             late.ends_with(&format!(
-                "It waited because your token budget was spent.]\n[gateway: job 1 finished{notice}"
+                "It waited because a token budget was spent.]\n[gateway: job 1 finished{notice}"
             )),
             "{late}"
         );
@@ -212,7 +212,7 @@ async fn a_restart_in_the_wait_posts_no_second_line_and_keeps_the_due_time() {
         room.posted_once_and_settled(&["done"]).await;
         assert_eq!(models.requests(), 2);
         let late = request(&models, 1);
-        assert!(late.contains("your token budget was spent"), "{late}");
+        assert!(late.contains("a token budget was spent"), "{late}");
         if is_job {
             assert!(
                 late.contains("job 1, ended before that: `jobs --result 1`"),

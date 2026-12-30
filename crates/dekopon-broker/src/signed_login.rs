@@ -15,8 +15,6 @@ use dekopon_core::{
     Actor, AgentId, CapabilityId, InvocationId, SecretDrn, SecretSinkKind, SecretUseForm,
 };
 
-use dekopon_policy::{PolicyTarget, SecretSelection};
-
 use crate::{AuthenticatedContext, Broker, CONSOLE_SMOKE_TRANSPORT, CredentialFailure};
 
 #[derive(Clone)]
@@ -122,6 +120,7 @@ impl AttestedCaller {
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct GatewayAws {
+    pub agents: BTreeSet<AgentId>,
     pub service: String,
     pub region: String,
     pub paths: BTreeSet<String>,
@@ -131,15 +130,6 @@ pub struct GatewayAws {
 pub struct GatewayLogins(BTreeMap<SecretDrn, Option<(GatewayAws, Vec<String>)>>);
 
 impl crate::SecretCatalog {
-    pub fn policy_drns(&self) -> impl Iterator<Item = &SecretDrn> {
-        self.drns().chain(
-            self.gateway_logins
-                .0
-                .iter()
-                .filter_map(|(name, binding)| binding.as_ref().map(|_| name)),
-        )
-    }
-
     #[must_use]
     pub fn with_gateway_logins(mut self, logins: GatewayLogins) -> Self {
         self.gateway_logins = logins;
@@ -153,13 +143,17 @@ impl GatewayLogins {
             .insert(login, scope.map(|scope| (scope, hosts.to_vec())));
     }
 
-    pub fn problems(&self, target: &AwsTarget) -> Vec<AwsRefusal> {
+    pub fn problems(&self, target: &AwsTarget, agent: Option<&AgentId>) -> Vec<AwsRefusal> {
         let (scope, hosts) = match self.0.get(&target.login) {
             None => return vec![AwsRefusal::Missing],
             Some(None) => return vec![AwsRefusal::Role],
             Some(Some(binding)) => binding,
         };
         [
+            (
+                agent.is_some_and(|id| !scope.agents.contains(id)),
+                AwsRefusal::Agent,
+            ),
             (
                 !hosts
                     .iter()
@@ -194,39 +188,11 @@ impl Broker {
         if let Some(reason) = self
             .secrets
             .gateway_logins
-            .problems(target)
+            .problems(target, Some(&scope.agent))
             .into_iter()
             .next()
         {
             return Err(reason);
-        }
-        const GATEWAY_POST: &str = "gateway.post";
-        let invalid = |error: dekopon_core::IdentifierError| {
-            dekopon_core::warn_event!(event: "broker_aws_policy_failed", class: "identifier", error: &error);
-            AwsRefusal::Policy
-        };
-        let decision = self.authorize_in_context(
-            &context,
-            PolicyTarget::SecretUse {
-                secret: target.login.clone(),
-                capability: GATEWAY_POST.parse().map_err(invalid)?,
-                provider: "gateway".parse().map_err(invalid)?,
-                sink: SecretSinkKind::AwsSigV4,
-                selection: SecretSelection::Model,
-            },
-        );
-        let span = tracing::Span::current();
-        span.record(
-            "policy.ids",
-            crate::joined(&decision.policy.determining_policy_ids),
-        );
-        span.record(
-            "policy.error_ids",
-            crate::joined(&decision.policy.erroring_policy_ids),
-        );
-        span.record("policy.allowed", decision.policy.allowed);
-        if !decision.policy.allowed {
-            return Err(AwsRefusal::Policy);
         }
         let material = self
             .secrets
@@ -249,7 +215,7 @@ impl Broker {
         let token = key
             .sign_web_identity(
                 &exchange.audience(),
-                GATEWAY_POST,
+                "gateway.post",
                 &scope,
                 now.as_secs()..now.saturating_add(remaining).as_secs(),
             )

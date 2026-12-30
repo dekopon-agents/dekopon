@@ -797,7 +797,7 @@ fn signing_retries_and_fails_over_only_on_temporary_failures() {
         ),
         (refused(AwsRefusal::Refused), false),
         (refused(AwsRefusal::Invalid), false),
-        (refused(AwsRefusal::Policy), false),
+        (refused(AwsRefusal::Agent), false),
         (refused(AwsRefusal::Path), false),
     ] {
         let error = InferenceError::Authentication(AuthError::Aws(cause));

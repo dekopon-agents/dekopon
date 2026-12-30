@@ -644,7 +644,7 @@ async fn retry_listening() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_spent_budget_refuses_the_listening_call_before_it_is_sent() {
     const LIMIT: u64 = 20_000;
-    for (already, requests) in [(1, 1), (15_000, 0)] {
+    for (already, requests, shared) in [(1, 1, false), (15_000, 0, false), (1, 0, true)] {
         let ear = Ear::voice().await;
         let (agent, asked) = model_server(vec![
             spending(listen_call(json!({"id": 1})), 1, already),
@@ -652,8 +652,12 @@ async fn a_spent_budget_refuses_the_listening_call_before_it_is_sent() {
         ]);
         let (listener, heard) = model_server(vec![spending(answer("A cat."), 10, 1)]);
         let journal = temporary();
+        let mut runner = ear.runner(journal.path(), LIMIT);
+        if shared {
+            Arc::get_mut(&mut runner).unwrap().metering = model_limit("listener", 10);
+        }
         run_session(
-            ear.runner(journal.path(), LIMIT),
+            runner,
             listening_route(&agent, &listener),
             ear.note.clone(),
             Arc::new(RecordingDriver::default()),
@@ -663,7 +667,9 @@ async fn a_spent_budget_refuses_the_listening_call_before_it_is_sent() {
         let [result] = &tool_results(&asked.lock()[1])[..] else {
             panic!("one tool result");
         };
-        if requests == 0 {
+        if shared {
+            assert!(result.contains("model listener"), "{result}");
+        } else if requests == 0 {
             assert!(
                 result.starts_with("chat-asset:1 was not heard: ") && result.contains("budget"),
                 "{result}"

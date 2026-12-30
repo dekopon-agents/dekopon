@@ -3016,7 +3016,7 @@ fn stopped_turns_keep_specific_model_failures_and_the_default_reply() {
         InferenceError::Attachment(dekopon_model::asset::BlobError::Unknown),
         InferenceError::Cancelled,
         InferenceError::OverBudget(Refusal {
-            agent: "reviewer".parse().unwrap(),
+            owner: dekopon_model_token_governor::BudgetOwner::Agent("reviewer".parse().unwrap()),
             meter: MeterKind::Credit,
             limit: Tokens(10),
             remaining: 0,
@@ -3030,7 +3030,7 @@ fn stopped_turns_keep_specific_model_failures_and_the_default_reply() {
     use dekopon_broker_protocol::aws::AwsRefusal;
     for reason in [
         AwsRefusal::Host,
-        AwsRefusal::Policy,
+        AwsRefusal::Agent,
         AwsRefusal::Path,
         AwsRefusal::Region,
         AwsRefusal::Service,

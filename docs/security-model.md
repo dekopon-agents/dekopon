@@ -93,7 +93,7 @@ that the body repeats gets through.
 ## The guest model proxy trusts the jail to name its VM
 
 The proxy's certificate identifies the jail, not the VM in it. So a guest that escapes into the jail
-can name any VM you configured, and spend that agent's budget on that agent's models. That's
+can name any configured VM and spend both agent and model budgets. That's
 accepted: an escape already owns the jail. It gets neither the model key nor any authority at the
 broker.
 

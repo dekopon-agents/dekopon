@@ -15,12 +15,11 @@ use dekopon_concurrency::{OffloadError, OffloadTrace, offload};
 use dekopon_core::{AgentId, AssetNumber, TaskOutcome};
 use dekopon_model::{
     error::{InferenceError, TransportFailure},
-    inference::{CallBudget, GenerateRequest},
     model::{AssistantTurn, ChatModel, CompletionOptions, ModelKey, ModelMessage},
     replay::ReplayMessage,
     text::Text,
 };
-use dekopon_model_token_governor::{Call, Estimate, Metering, Sizes, Tokens, Via};
+use dekopon_model_token_governor::{Call, Estimate, Metering, Outcome, Sizes, Tokens, Via};
 use tokio::{
     sync::{Notify, watch},
     task::{AbortHandle, Id, JoinSet},
@@ -128,7 +127,6 @@ pub(crate) struct Resources {
     pub assets: Arc<AssetStore>,
     pub current: CurrentGeneration,
     pub models: Arc<ModelCache>,
-    pub metering: Arc<Metering>,
     pub counts: Arc<Counts>,
     pub thread_owner: Arc<crate::threads::Owner>,
     pub shell_threads: dekopon_process::ShellThreads,
@@ -231,7 +229,7 @@ impl Dispatcher {
     pub(crate) fn start(
         self,
         current: CurrentGeneration,
-        (models, metering): (Arc<ModelCache>, Arc<Metering>),
+        models: Arc<ModelCache>,
         thread_owner: Arc<crate::threads::Owner>,
         shell_threads: dekopon_process::ShellThreads,
         owned_tasks: &mut JoinSet<()>,
@@ -241,7 +239,6 @@ impl Dispatcher {
             assets: Arc::clone(&self.sender.assets),
             current,
             models,
-            metering,
             thread_owner,
             shell_threads,
             counts: Arc::clone(&self.sender.counts),
@@ -271,7 +268,7 @@ pub(crate) fn spawn(
     );
     dispatcher.start(
         resources.current,
-        (resources.models, resources.metering),
+        resources.models,
         resources.thread_owner,
         resources.shell_threads,
         owned_tasks,
@@ -651,6 +648,9 @@ fn summarize(
         }
     }
     let current = resources.current.load();
+    if current.routes.limited_models.contains(&plan.model) {
+        return unconfigured(journal, task, "summary model now has a token limit");
+    }
     let Some(model) = current.routes.models.get(&plan.model) else {
         return unconfigured(journal, task, "summary model is no longer configured");
     };
@@ -703,13 +703,8 @@ fn summarize(
         via: Via::Summary,
         effort: model.effort(),
     };
-    let summary = SummaryCall {
-        client: client.as_ref(),
-        metering: &resources.metering,
-        call,
-    };
     let completed = match asset_input {
-        Some(input) => assets::complete(&summary, task, input, &slots[..part], plan),
+        Some(input) => assets::complete(client.as_ref(), call, task, input, &slots[..part], plan),
         None => {
             let input = match input(&snapshot, head, plan.max_input_bytes.get() as usize) {
                 Ok(input) => input,
@@ -724,7 +719,7 @@ fn summarize(
                     );
                 }
             };
-            complete_summary(&summary, input, previous, task.part, *limit)
+            complete_summary(client.as_ref(), call, input, previous, task.part, *limit)
         }
     };
     finish(resources, task, completed, expected, next)
@@ -822,14 +817,9 @@ enum Completed {
     Cancelled,
 }
 
-struct SummaryCall<'a> {
-    client: &'a dyn ChatModel,
-    metering: &'a Arc<Metering>,
-    call: Call,
-}
-
 fn complete_summary(
-    summary: &SummaryCall<'_>,
+    client: &dyn ChatModel,
+    call: Call,
     mut input: Vec<Text>,
     previous: String,
     part: NonZeroU8,
@@ -848,11 +838,12 @@ fn complete_summary(
             message: ReplayMessage::User(input),
         },
     ];
-    complete_request(summary, &messages, input_bytes, 0, limit)
+    complete_request(client, call, &messages, input_bytes, 0, limit)
 }
 
 fn complete_request(
-    summary: &SummaryCall<'_>,
+    client: &dyn ChatModel,
+    call: Call,
     messages: &[ModelMessage],
     input_bytes: usize,
     images: usize,
@@ -866,28 +857,37 @@ fn complete_request(
         None,
         Tokens::from_bytes(limit.get() as usize),
     );
-    let options = CompletionOptions::default().with_effort(summary.call.effort);
-    let result = summary.client.complete_metered(
-        GenerateRequest {
-            messages,
-            tools: &[],
-            options: &options,
-        },
-        &mut |_| ControlFlow::Continue(()),
-        CallBudget {
-            first: None,
-            metering: summary.metering,
-            call: &summary.call,
-            estimate,
-            admitted: &|| Ok(()),
-            report: &|_, _, _| {},
-        },
-    );
+    let options = CompletionOptions::default().with_effort(call.effort);
+    let mut meter = Metering::unadmitted(call, estimate);
+    let result = client.complete(messages, &[], &options, &mut |event| {
+        match event {
+            dekopon_model::TurnEvent::TextDelta(text) => meter.observe_text(text.len()),
+            dekopon_model::TurnEvent::Retrying { .. } | dekopon_model::TurnEvent::RetryAnswered => {
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    let (usage, bytes, outcome, kind) = match &result {
+        Ok(turn) => (
+            turn.usage,
+            turn.content.as_ref().map_or(0, String::len),
+            Outcome::Succeeded,
+            None,
+        ),
+        Err(error) => (
+            None,
+            0,
+            if matches!(error, InferenceError::Cancelled) {
+                Outcome::Cancelled
+            } else {
+                Outcome::Failed
+            },
+            Some(error.kind().as_str()),
+        ),
+    };
+    meter.finish(usage, bytes, outcome, kind);
     let span = tracing::Span::current();
-    if let Ok(AssistantTurn {
-        usage: Some(usage), ..
-    }) = &result
-    {
+    if let Some(usage) = usage {
         let count = |tokens| i64::try_from(tokens).unwrap_or(i64::MAX);
         span.record("gen_ai.usage.input_tokens", usage.input_tokens.map(count));
         span.record(

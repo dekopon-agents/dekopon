@@ -263,12 +263,20 @@ pub struct ResolvedSummaries {
 }
 
 impl ResolvedSummaries {
-    pub(crate) fn validate_attachments(
+    pub(crate) fn validate_model(
         &self,
         model: Option<&super::ModelConfig>,
+        metering: &crate::metering::ResolvedMetering,
         queue: NonZeroUsize,
     ) -> Vec<PolicyProblem> {
         let mut problems = Vec::new();
+        if let Some(model) = model
+            && metering.models.contains_key(model.name())
+        {
+            problems.push(PolicyProblem::LimitedSummaryModel {
+                model: model.name().to_owned(),
+            });
+        }
         let enabled = match (self.attachments.images, self.attachments.documents) {
             (Toggle::Off, Toggle::Off) => false,
             (Toggle::Summarize, Toggle::Off | Toggle::Summarize)
@@ -338,6 +346,10 @@ pub enum PolicyProblem {
     HotTurns { hot_turns: usize, max_turns: usize },
     #[error("summaries.parts must hold 1 to 255 entries")]
     Parts,
+    #[error(
+        "{model:?} has a token limit. Summaries run outside budgets. Set summaries.model to a model without a limit in metering.models"
+    )]
+    LimitedSummaryModel { model: String },
     #[error("summaries.model names an unknown model")]
     UnknownModel,
     #[error("image attachment summaries need an image-capable summaries model: {model}")]

@@ -348,15 +348,12 @@ fn summarizing(
     broker: ResolvedBroker,
     models: Arc<dyn ModelFactory>,
     journal: &Path,
-    (endpoint, timeout_ms): (&str, u64),
+    endpoint: &str,
+    timeout_ms: u64,
     (queue, concurrency): (usize, usize),
-    reply_budget: Option<(u64, u64)>,
 ) -> Summarizing {
     let mut runner =
         Arc::into_inner(journaled_runner(broker, models, journal)).expect("a fresh runner");
-    if let Some((limit, spent)) = reply_budget {
-        runner.metering = reply_metering(limit, spent);
-    }
     let journal = Arc::clone(runner.journal.as_ref().expect("journaled"));
     let counts = Arc::<Counts>::default();
     let (sender, dispatcher) = crate::memory::engine::channel(
@@ -377,12 +374,9 @@ fn summarizing(
     let mut owned = tokio::task::JoinSet::new();
     dispatcher.start(
         crate::gateway::CurrentGeneration::boot(Arc::new(routes), Arc::default()),
-        (
-            Arc::new(ModelCache::new(Arc::new(
-                crate::session::ConfiguredModels::default(),
-            ))),
-            Arc::clone(&runner.metering),
-        ),
+        Arc::new(ModelCache::new(Arc::new(
+            crate::session::ConfiguredModels::default(),
+        ))),
         Arc::clone(&runner.thread_owner),
         runner.shell_threads.clone(),
         &mut owned,
@@ -439,13 +433,14 @@ fn timed_out(slot: &Slot) -> bool {
     matches!(slot, Slot::Error(error) if error.kind == SummaryFailure::Timeout)
 }
 
-fn reply_metering(limit: u64, spent: u64) -> Arc<dekopon_model_token_governor::Metering> {
+fn with_budget(runner: Arc<SessionRunner>, limit: u64, spent: u64) -> Arc<SessionRunner> {
+    let mut runner = Arc::into_inner(runner).expect("a fresh runner");
     let now = dekopon_model_token_governor::UnixMillis::now();
     let agent: AgentId = "reviewer".parse().unwrap();
     let metering = dekopon_model_token_governor::Metering::new(
         vec![dekopon_model_token_governor::Budget::new(
             agent.clone(),
-            Some(["local-qwen".into()].into()),
+            None,
             &[dekopon_model_token_governor::MeterSpec::Rolling {
                 limit: dekopon_model_token_governor::Tokens(limit),
                 period: Duration::from_secs(5 * 3_600),
@@ -463,7 +458,8 @@ fn reply_metering(limit: u64, spent: u64) -> Arc<dekopon_model_token_governor::M
             tokens: dekopon_model_token_governor::Tokens(spent),
         }],
     );
-    Arc::new(metering)
+    runner.metering = Arc::new(metering);
+    Arc::new(runner)
 }
 
 fn used(runner: &SessionRunner) -> u64 {
@@ -487,9 +483,9 @@ async fn a_hanging_summarizer_never_delays_a_reply() {
         broker,
         Arc::new(Arc::clone(&models)),
         journal_dir.path(),
-        (&listener.endpoint, 5_000),
+        &listener.endpoint,
+        5_000,
         (4, 1),
-        None,
     );
     let route = summarized_route(1);
     let driver = Arc::new(RecordingDriver::default());
@@ -565,10 +561,11 @@ async fn no_reply_waits_on_a_summary() {
         broker,
         Arc::new(Arc::clone(&models)),
         journal_dir.path(),
-        (&listener.endpoint, 3_000),
+        &listener.endpoint,
+        3_000,
         (8, 1),
-        Some((LIMIT, LIMIT - ROOM)),
     );
+    let runner = with_budget(runner, LIMIT, LIMIT - ROOM);
     let stem = dev_stem();
     let original = "1 MiB original ".repeat(64 * 1024 / 15 * 16);
     assert!(original.len() >= 1024 * 1024 - 64);
@@ -670,9 +667,9 @@ async fn shutdown_aborts_summaries_within_the_drain() {
         broker,
         Arc::new(Arc::clone(&models)),
         journal_dir.path(),
-        (&listener.endpoint, 60_000),
+        &listener.endpoint,
+        60_000,
         (4, 1),
-        None,
     );
     let driver = Arc::new(RecordingDriver::default());
     run_session(
@@ -725,9 +722,9 @@ async fn a_flood_of_big_tool_turns_overflows_and_counts() {
         broker,
         Arc::new(Arc::clone(&models)),
         journal_dir.path(),
-        (&listener.endpoint, 60_000),
+        &listener.endpoint,
+        60_000,
         (2, 1),
-        None,
     );
     let route = large_output_route();
     let driver = Arc::new(RecordingDriver::default());
@@ -919,11 +916,12 @@ async fn large_reply_turn(limit: u64) -> LargeReply {
         broker,
         Arc::new(factory),
         journal_dir.path(),
-        (&summarizer.endpoint, 5_000),
+        &summarizer.endpoint,
+        5_000,
         (4, 1),
-        Some((limit, 0)),
     );
     assert!(observed.set(Arc::clone(&journal)).is_ok());
+    let runner = with_budget(runner, limit, 0);
     let header = journal
         .append(
             &stem,
@@ -976,7 +974,7 @@ async fn large_reply_turn(limit: u64) -> LargeReply {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_summary_outside_the_budget_leaves_room_for_a_large_reply() {
+async fn summaries_leave_room_for_a_large_reply() {
     let measured = large_reply_turn(1_000_000_000).await;
     assert_eq!(measured.replies, ["carried the output"]);
     let limit = measured.used + model_config().output_reserve().0 + 2_000;
@@ -3162,12 +3160,9 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
     let mut owned = tokio::task::JoinSet::new();
     dispatcher.start(
         crate::gateway::CurrentGeneration::boot(Arc::new(routes), Arc::default()),
-        (
-            Arc::new(ModelCache::new(Arc::new(
-                crate::session::ConfiguredModels::default(),
-            ))),
-            Arc::clone(&runner.metering),
-        ),
+        Arc::new(ModelCache::new(Arc::new(
+            crate::session::ConfiguredModels::default(),
+        ))),
         Arc::clone(&runner.thread_owner),
         runner.shell_threads.clone(),
         &mut owned,

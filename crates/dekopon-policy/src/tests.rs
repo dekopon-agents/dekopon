@@ -2782,11 +2782,7 @@ fn the_broker_permit_admits_only_a_default_selection_and_an_owner_forbid_still_r
         [DEFAULT_SECRET_USE_POLICY_ID]
     );
     assert_eq!(empty.policy_count(), 0);
-    for selection in [
-        SecretSelection::Proposed,
-        SecretSelection::Egress,
-        SecretSelection::Model,
-    ] {
+    for selection in [SecretSelection::Proposed, SecretSelection::Egress] {
         let refused = empty.authorize(selected_secret_request("cpetersen", selection, session()));
         assert!(!refused.allowed, "{selection:?}: {refused:?}");
     }

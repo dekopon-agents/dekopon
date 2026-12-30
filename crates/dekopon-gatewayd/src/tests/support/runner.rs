@@ -81,6 +81,21 @@ pub(crate) fn metered_runner(
     Arc::new(runner)
 }
 
+pub(crate) fn model_limit(name: &str, limit: u64) -> Arc<dekopon_model_token_governor::Metering> {
+    use dekopon_model_token_governor::{Budget, MeterSpec, Metering, Tokens, UnixMillis};
+    Arc::new(Metering::new(
+        vec![Budget::for_model(
+            name.into(),
+            &[MeterSpec::Rolling {
+                limit: Tokens(limit),
+                period: Duration::from_secs(5 * 3600),
+            }],
+            UnixMillis::now(),
+        )],
+        Metering::system_clock(),
+    ))
+}
+
 pub(crate) fn serving_threads() -> dekopon_process::ShellThreads {
     dekopon_test_support::supply_worker();
     match tokio::runtime::Handle::try_current() {

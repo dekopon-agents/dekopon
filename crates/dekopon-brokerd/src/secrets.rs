@@ -2236,7 +2236,11 @@ fn material_findings(entry: &SecretEntry, bytes: Vec<u8>) -> Result<Vec<Finding>
     Ok(crate::secret_lints::run(&view).collect())
 }
 
-type GatewayTarget<'a> = (&'a str, dekopon_broker_protocol::aws::AwsTarget);
+type GatewayTarget<'a> = (
+    &'a str,
+    Option<&'a dekopon_core::AgentId>,
+    dekopon_broker_protocol::aws::AwsTarget,
+);
 
 pub async fn check_gateway_logins(
     broker: &Path,
@@ -2264,9 +2268,13 @@ fn gateway_problems(
     targets: &[GatewayTarget<'_>],
 ) -> Vec<String> {
     let mut faults = Vec::new();
-    for (name, target) in targets {
-        for reason in logins.problems(target) {
-            faults.push(format!("{name} (login {}): {reason}", target.login));
+    for (name, agent, target) in targets {
+        for reason in logins.problems(target, *agent) {
+            faults.push(format!(
+                "{name} (agent {}, login {}): {reason}",
+                agent.map_or("unbound", dekopon_core::AgentId::as_str),
+                target.login
+            ));
         }
     }
     faults
@@ -2597,6 +2605,11 @@ fn gateway_login(
     scope.region.make_ascii_lowercase();
     if let Err(error) = dekopon_http_host::AssertionScope::aws(&scope.service, &scope.region) {
         problems.push(format!("{drn} gatewayAws: {error}"));
+    }
+    if scope.agents.is_empty() {
+        problems.push(format!(
+            "{drn} gatewayAws.agents must list the agents allowed to sign"
+        ));
     }
     if scope.paths.is_empty() {
         problems.push(format!("{drn} gatewayAws.paths must list exact URL paths"));

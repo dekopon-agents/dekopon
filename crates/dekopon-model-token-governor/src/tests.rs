@@ -180,13 +180,6 @@ fn time_going_backwards_does_not_unspend() {
     assert!(matches!(meter.check(at(0), Tokens(1)), Verdict::Wait(_)));
 }
 
-impl Budget {
-    fn spend(&mut self, at: UnixMillis, tokens: Tokens) {
-        let held = self.reserve_past_limit("local", tokens);
-        self.settle("local", held, at, tokens);
-    }
-}
-
 fn budget(specs: &[MeterSpec]) -> Budget {
     Budget::new(agent(), None, specs, at(0))
 }
@@ -209,45 +202,45 @@ fn a_budget_refuses_when_any_meter_refuses_and_names_the_longest_wait() {
             initial: Tokens(1_000),
         },
     ]);
-    let reservation = budget.reserve("local", at(0), Tokens(100)).unwrap();
-    budget.settle("local", reservation, at(0), Tokens(100));
-    let refusal = budget.explain("local", at(0), Tokens(10)).unwrap();
+    let reservation = budget.reserve(at(0), Tokens(100)).unwrap();
+    budget.settle(reservation, at(0), Tokens(100));
+    let refusal = budget.explain(at(0), Tokens(10)).unwrap();
     assert_eq!(refusal.meter, MeterKind::Session { length: hours(5) });
     assert_eq!(refusal.retry, Retry::After(hours(5)));
-    let never = budget.explain("local", at(0), Tokens(500)).unwrap();
+    let never = budget.explain(at(0), Tokens(500)).unwrap();
     assert_eq!(never.retry, Retry::Never);
 }
 
 #[test]
 fn a_second_caller_sees_the_first_callers_reservation() {
     let mut budget = budget(&specs()[1..2]);
-    let first = budget.reserve("local", at(0), Tokens(70)).unwrap();
-    assert!(budget.reserve("local", at(0), Tokens(31)).is_err());
-    budget.settle("local", first, at(0), Tokens(20));
-    assert!(budget.reserve("local", at(0), Tokens(80)).is_ok());
+    let first = budget.reserve(at(0), Tokens(70)).unwrap();
+    assert!(budget.reserve(at(0), Tokens(31)).is_err());
+    budget.settle(first, at(0), Tokens(20));
+    assert!(budget.reserve(at(0), Tokens(80)).is_ok());
 }
 
 #[test]
 fn a_refusal_counts_reservations_in_flight_as_spent() {
     let mut budget = budget(&specs()[1..2]);
-    let _first = budget.reserve("local", at(0), Tokens(70)).unwrap();
-    let refusal = budget.reserve("local", at(0), Tokens(40)).unwrap_err();
+    let _first = budget.reserve(at(0), Tokens(70)).unwrap();
+    let refusal = budget.reserve(at(0), Tokens(40)).unwrap_err();
     assert_eq!(refusal.remaining, 30);
 }
 
 #[test]
 fn settling_under_the_estimate_frees_the_difference() {
     let mut budget = budget(&specs()[1..2]);
-    let reservation = budget.reserve("local", at(0), Tokens(90)).unwrap();
-    budget.settle("local", reservation, at(0), Tokens(30));
+    let reservation = budget.reserve(at(0), Tokens(90)).unwrap();
+    budget.settle(reservation, at(0), Tokens(30));
     assert_eq!(budget.statuses(at(0))[0].1.remaining, 70);
-    assert!(budget.explain("local", at(0), Tokens(70)).is_none());
+    assert!(budget.explain(at(0), Tokens(70)).is_none());
 }
 
 #[test]
 fn credit_refills_at_each_rate_only_while_it_is_active() {
     let mut budget = budget(&[specs()[3]]);
-    budget.spend(at(0), Tokens(80));
+    budget.charge(at(0), Tokens(80));
     let change = at(15 * MINUTE);
     budget.reload_limits(
         change,
@@ -260,12 +253,12 @@ fn credit_refills_at_each_rate_only_while_it_is_active() {
     );
     assert_eq!(budget.statuses(change)[0].1.remaining, 5);
     let later = at(30 * MINUTE);
-    assert!(budget.explain("local", later, Tokens(10)).is_none());
+    assert!(budget.explain(later, Tokens(10)).is_none());
     assert_eq!(
-        budget.explain("local", later, Tokens(11)).unwrap().retry,
+        budget.explain(later, Tokens(11)).unwrap().retry,
         Retry::After(Duration::from_secs(180))
     );
-    budget.spend(later, Tokens(14));
+    budget.charge(later, Tokens(14));
     let status = budget.statuses(later)[0].1;
     assert_eq!(status.limit, Tokens(60));
     assert_eq!(status.remaining, -4);
@@ -289,9 +282,9 @@ fn restore_never_clamps_history_to_boot() {
     let boot = 10 * HOUR;
     let mut budget = budget(&specs()[1..2]);
     let old = boot - 4 * HOUR;
-    budget.restore(at(boot), &[], &[(at(old), Tokens(50), "local")]);
-    let reservation = budget.reserve("local", at(boot), Tokens(10)).unwrap();
-    budget.settle("local", reservation, at(boot), Tokens(10));
+    budget.restore(at(boot), &[], &[(at(old), Tokens(50))]);
+    let reservation = budget.reserve(at(boot), Tokens(10)).unwrap();
+    budget.settle(reservation, at(boot), Tokens(10));
     assert_eq!(budget.statuses(at(boot))[0].1.used, Tokens(60));
     let expires = old + 5 * HOUR + 5 * MINUTE;
     assert_eq!(budget.statuses(at(expires - 1))[0].1.used, Tokens(60));
@@ -338,19 +331,18 @@ fn restored_history_plus_the_live_tail_matches_live_charging_within_tolerance() 
                 let spent = Tokens(random.next() % 40);
                 live.charge(at(now), spent);
                 if now < boot {
-                    history.push((at(now), spent, "local"));
+                    history.push((at(now), spent));
                 } else {
                     tail.push((at(now), spent));
                 }
             }
             let since = boot - i64::try_from(restored.horizon(at(boot)).as_millis()).unwrap();
-            let kept = history.partition_point(|(time, _, _)| time.0 < since);
-            let started = restored.openings_after(at(0), &[], &[], UnixMillis(i64::MAX));
-            let openings =
-                restored.openings_after(at(boot), &started, &history[..kept], UnixMillis(i64::MAX));
+            let kept = history.partition_point(|(time, _)| time.0 < since);
+            let started = restored.openings_after(at(0), &[], &[]);
+            let openings = restored.openings_after(at(boot), &started, &history[..kept]);
             restored.restore(at(boot), &openings, &history[kept..]);
             for (time, spent) in tail {
-                restored.spend(time, spent);
+                restored.charge(time, spent);
             }
             assert_eq!(
                 restored.statuses(at(now))[0].1,
@@ -370,13 +362,8 @@ fn a_restored_credit_meter_keeps_what_is_owed_when_its_capacity_or_period_change
         initial: Tokens(capacity),
     };
     let mut live = budget(&[credit(100, 10, 1)]);
-    live.spend(at(0), Tokens(130));
-    let openings = live.openings_after(
-        at(0),
-        &[],
-        &[(at(0), Tokens(130), "local")],
-        UnixMillis(i64::MAX),
-    );
+    live.charge(at(0), Tokens(130));
+    let openings = live.openings_after(at(0), &[], &[(at(0), Tokens(130))]);
     for (spec, remaining) in [
         (credit(100, 10, 1), -10),
         (credit(400, 10, 1), 290),
@@ -395,14 +382,9 @@ fn each_restored_meter_takes_the_opening_of_its_own_kind_and_length() {
         length: hours(length),
     };
     let first = budget(&[session(1), specs()[3], session(5)]);
-    let openings = first.openings_after(
-        at(0),
-        &[],
-        &[(at(0), Tokens(60), "local")],
-        UnixMillis(i64::MAX),
-    );
+    let openings = first.openings_after(at(0), &[], &[(at(0), Tokens(60))]);
     let mut restored = budget(&[session(5), session(2), specs()[3]]);
-    restored.restore(at(HOUR), &openings, &[(at(4 * HOUR), Tokens(30), "local")]);
+    restored.restore(at(HOUR), &openings, &[(at(4 * HOUR), Tokens(30))]);
     let used = |now| {
         restored
             .statuses(at(now))
@@ -417,17 +399,14 @@ fn each_restored_meter_takes_the_opening_of_its_own_kind_and_length() {
 #[test]
 fn a_call_settled_after_the_clock_goes_back_is_recorded_when_it_was_charged() {
     let mut budget = budget(&specs()[1..2]);
-    budget.spend(at(HOUR), Tokens(10));
-    let reservation = budget.reserve("local", at(0), Tokens(10)).unwrap();
-    assert_eq!(
-        budget.settle("local", reservation, at(0), Tokens(10)),
-        at(HOUR)
-    );
+    budget.charge(at(HOUR), Tokens(10));
+    let reservation = budget.reserve(at(0), Tokens(10)).unwrap();
+    assert_eq!(budget.settle(reservation, at(0), Tokens(10)), at(HOUR));
 }
 
 fn refusal(meter: MeterKind, limit: u64, remaining: i64, requested: u64, retry: Retry) -> Refusal {
     Refusal {
-        agent: agent(),
+        owner: crate::BudgetOwner::Agent(agent()),
         meter,
         limit: Tokens(limit),
         remaining,
@@ -831,8 +810,8 @@ fn restore_applies_only_matching_rows_beneath_the_live_calls() {
     assert_eq!(used(&metering), 400);
     clock.store(2 * HOUR, Ordering::Relaxed);
     assert_eq!(
-        metering.lookback(at(2 * HOUR)),
-        hours(5) + Duration::from_secs(300)
+        metering.advance_windows(at(2 * HOUR)),
+        [at(i64::MIN)..at(2 * HOUR).saturating_sub(hours(5) + Duration::from_secs(300))]
     );
 }
 
@@ -862,10 +841,20 @@ enum Saved {
 }
 
 fn with_ledger(limit: u64, refuse: bool) -> (Arc<Metering>, Arc<Mutex<Vec<Saved>>>) {
-    let (metering, _) = metering(limit);
+    let meter = MeterSpec::Rolling {
+        limit: Tokens(limit),
+        period: hours(5),
+    };
+    let metering = Metering::new(
+        vec![
+            Budget::new(agent(), Some(["astra".to_owned()].into()), &[meter], at(0)),
+            Budget::for_model("astra".into(), &[meter], at(0)),
+        ],
+        Arc::new(|| at(HOUR)),
+    );
     let saved = Arc::new(Mutex::new(Vec::new()));
     let (admitted, settled) = (Arc::clone(&saved), Arc::clone(&saved));
-    let metering = Arc::into_inner(metering).unwrap().with_ledger(Ledger {
+    let metering = metering.with_ledger(Ledger {
         admitted: Box::new(move |call| {
             if refuse {
                 return Err(Unsaved);
@@ -889,7 +878,7 @@ fn only_a_call_that_holds_a_reservation_is_saved_and_it_settles_once() {
     drop(metering.admit(call("terra"), estimate(50)).unwrap());
     let stranger = Call {
         agent: "other".parse().unwrap(),
-        ..call("astra")
+        ..call("terra")
     };
     drop(metering.admit(stranger, estimate(50)).unwrap());
     admission.settle(Outcome::NotSent);
@@ -948,21 +937,54 @@ fn the_estimate_takes_the_larger_of_the_bytes_and_the_hint() {
 }
 
 #[test]
-fn a_summary_panic_or_cancel_still_records_exactly_once() {
-    let summary = || Call {
-        via: Via::Summary,
-        ..call("astra")
-    };
+fn a_summary_call_writes_one_meter_record_and_is_never_admitted() {
+    let (metering, _) = metering(100);
+    let (records, _subscriber) = capture();
+    let mut summary = call("astra");
+    summary.via = Via::Summary;
+    let mut guard = Metering::unadmitted(summary, estimate(1_000_000));
+    guard.observe_text(7);
+    guard.finish(
+        Some(ModelUsage {
+            input_tokens: Some(1_000_000),
+            output_tokens: Some(20),
+            ..ModelUsage::default()
+        }),
+        7,
+        Outcome::Succeeded,
+        None,
+    );
+    assert_eq!(records.len(), 1);
+    assert_eq!(records.field(0, "meter.via"), "summary");
+    assert_eq!(records.field(0, "usage.input_tokens"), "i64:1000000");
+    assert_eq!(used(&metering), 0);
+    assert!(metering.admit(call("astra"), estimate(10)).is_ok());
+}
+
+#[test]
+fn an_unadmitted_panic_or_cancel_still_records_exactly_once() {
     let (records, _subscriber) = capture();
     let panic = std::panic::catch_unwind(|| {
-        let _guard = metering(100).0.admit(summary(), estimate(10)).unwrap();
+        let _guard = Metering::unadmitted(
+            Call {
+                via: Via::Summary,
+                ..call("astra")
+            },
+            estimate(10),
+        );
         panic!("synthetic summary panic");
     });
     assert!(panic.is_err());
     assert_eq!(records.len(), 1);
     assert_eq!(records.field(0, "outcome"), "failed");
     assert_eq!(records.field(0, "error.kind"), "panicked");
-    let guard = metering(100).0.admit(summary(), estimate(10)).unwrap();
+    let mut guard = Metering::unadmitted(
+        Call {
+            via: Via::Summary,
+            ..call("astra")
+        },
+        estimate(10),
+    );
     guard.observe_text(7);
     drop(guard);
     assert_eq!(records.len(), 2);

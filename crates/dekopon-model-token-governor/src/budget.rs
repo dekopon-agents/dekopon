@@ -4,16 +4,24 @@ use dekopon_core::AgentId;
 
 use crate::meter::{Meter, MeterKind, MeterSpec, Opening, Tokens, UnixMillis, Verdict, grouped};
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BudgetOwner {
+    Agent(AgentId),
+    Model(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct Budget {
-    agent: AgentId,
+    pub(crate) owner: BudgetOwner,
     models: Option<BTreeSet<String>>,
     meters: Vec<Meter>,
+    reserved: Tokens,
+    pub(crate) retained_since: UnixMillis,
 }
 
 #[must_use]
 #[derive(Debug)]
-pub(crate) struct Reservation {
+pub struct Reservation {
     tokens: Tokens,
 }
 
@@ -25,34 +33,39 @@ impl Budget {
         specs: &[MeterSpec],
         now: UnixMillis,
     ) -> Self {
-        Self::from_meters(agent, models, specs.iter().map(|spec| (*spec, None)), now)
+        Self::build(BudgetOwner::Agent(agent), models, specs, now)
     }
 
     #[must_use]
-    pub fn from_meters(
-        agent: AgentId,
+    pub fn for_model(name: String, specs: &[MeterSpec], now: UnixMillis) -> Self {
+        Self::build(BudgetOwner::Model(name), None, specs, now)
+    }
+
+    fn build(
+        owner: BudgetOwner,
         models: Option<BTreeSet<String>>,
-        specs: impl IntoIterator<Item = (MeterSpec, Option<BTreeSet<String>>)>,
+        specs: &[MeterSpec],
         now: UnixMillis,
     ) -> Self {
-        let meters = specs
-            .into_iter()
-            .map(|(spec, models)| {
-                let mut meter = Meter::new(spec, now);
-                meter.models = models;
-                meter
-            })
-            .collect();
         Self {
-            agent,
+            owner,
             models,
-            meters,
+            meters: specs.iter().map(|spec| Meter::new(*spec, now)).collect(),
+            reserved: Tokens(0),
+            retained_since: UnixMillis(i64::MIN),
         }
     }
 
-    #[must_use]
-    pub const fn agent(&self) -> &AgentId {
-        &self.agent
+    pub(crate) fn last_seen(&self) -> UnixMillis {
+        self.meters
+            .iter()
+            .map(Meter::last_seen)
+            .max()
+            .unwrap_or(UnixMillis(i64::MIN))
+    }
+
+    pub(crate) fn limit(&self) -> Option<Tokens> {
+        self.meters.iter().map(|meter| meter.spec().limit()).min()
     }
 
     #[must_use]
@@ -60,54 +73,36 @@ impl Budget {
         self.models
             .as_ref()
             .is_none_or(|models| models.contains(model))
-            && self.meters.iter().any(|meter| meter.covers(model))
     }
 
-    pub(crate) fn reserve(
-        &mut self,
-        model: &str,
-        now: UnixMillis,
-        estimate: Tokens,
-    ) -> Result<Reservation, Refusal> {
-        if let Some(refusal) = self.explain(model, now, estimate) {
+    pub fn reserve(&mut self, now: UnixMillis, estimate: Tokens) -> Result<Reservation, Refusal> {
+        if let Some(refusal) = self.explain(now, estimate) {
             return Err(refusal);
         }
-        Ok(self.reserve_past_limit(model, estimate))
+        Ok(self.reserve_past_limit(estimate))
     }
 
-    pub(crate) fn reserve_past_limit(&mut self, model: &str, estimate: Tokens) -> Reservation {
-        for meter in self.meters.iter_mut().filter(|meter| meter.covers(model)) {
-            meter.reserved = meter.reserved.saturating_add(estimate);
-        }
+    pub fn reserve_past_limit(&mut self, estimate: Tokens) -> Reservation {
+        self.reserved = self.reserved.saturating_add(estimate);
         Reservation { tokens: estimate }
     }
 
-    pub(crate) fn settle(
+    pub fn settle(
         &mut self,
-        model: &str,
         reservation: Reservation,
         at: UnixMillis,
         actual: Tokens,
     ) -> UnixMillis {
-        // Charge every matching meter at the one time the ledger can replay after a clock rollback.
-        let at = self
-            .meters
-            .iter()
-            .filter(|meter| meter.covers(model))
-            .fold(at, |at, meter| at.max(meter.last_seen()));
-        for meter in self.meters.iter_mut().filter(|meter| meter.covers(model)) {
-            meter.reserved = Tokens(meter.reserved.0.saturating_sub(reservation.tokens.0));
-            meter.charge(at, actual);
-        }
-        at
+        self.reserved = Tokens(self.reserved.0.saturating_sub(reservation.tokens.0));
+        self.charge(at, actual)
     }
 
-    pub(crate) fn limit(&self, model: &str) -> Option<Tokens> {
-        self.meters
-            .iter()
-            .filter(|meter| meter.covers(model))
-            .map(|meter| meter.spec().limit())
-            .min()
+    // The time returned is the one charged, which a clock set back does not move back.
+    pub(crate) fn charge(&mut self, at: UnixMillis, actual: Tokens) -> UnixMillis {
+        self.meters.iter_mut().fold(at, |charged, meter| {
+            meter.charge(at, actual);
+            charged.max(meter.last_seen())
+        })
     }
 
     pub(crate) fn reload_limits(&mut self, now: UnixMillis, specs: &[MeterSpec]) {
@@ -120,33 +115,27 @@ impl Budget {
     }
 
     #[must_use]
-    pub(crate) fn explain(&self, model: &str, now: UnixMillis, want: Tokens) -> Option<Refusal> {
+    pub fn explain(&self, now: UnixMillis, want: Tokens) -> Option<Refusal> {
         let mut worst: Option<(&Meter, Retry)> = None;
-        for meter in self.meters.iter().filter(|meter| meter.covers(model)) {
-            let retry = match meter.verdict(now, meter.reserved, want) {
+        for meter in &self.meters {
+            let retry = match meter.verdict(now, self.reserved, want) {
                 Verdict::Allow => continue,
                 Verdict::Never => Retry::Never,
                 Verdict::Wait(wait) => Retry::After(wait),
             };
-            let worse = match (&worst, retry) {
-                (None, _) => true,
-                (Some((_, Retry::Never)), _) => false,
-                (Some((_, Retry::After(_))), Retry::Never) => true,
-                (Some((_, Retry::After(current))), Retry::After(wait)) => wait > *current,
-            };
-            if worse {
+            if worst.is_none_or(|(_, current)| retry > current) {
                 worst = Some((meter, retry));
             }
         }
         worst.map(|(meter, retry)| {
             let status = meter.status(now);
             Refusal {
-                agent: self.agent.clone(),
+                owner: self.owner.clone(),
                 meter: meter.spec().kind(),
                 limit: status.limit,
                 remaining: status
                     .remaining
-                    .saturating_sub(i64::try_from(meter.reserved.0).unwrap_or(i64::MAX)),
+                    .saturating_sub(i64::try_from(self.reserved.0).unwrap_or(i64::MAX)),
                 requested: want,
                 retry,
             }
@@ -174,9 +163,9 @@ impl Budget {
         &mut self,
         now: UnixMillis,
         openings: &[Opening],
-        history: &[(UnixMillis, Tokens, &str)],
+        history: &[(UnixMillis, Tokens)],
     ) {
-        self.meters = self.replayed(now, openings, history, UnixMillis(i64::MAX));
+        self.meters = self.replayed(now, openings, history);
     }
 
     #[must_use]
@@ -184,12 +173,13 @@ impl Budget {
         &self,
         now: UnixMillis,
         openings: &[Opening],
-        history: &[(UnixMillis, Tokens, &str)],
-        before: UnixMillis,
+        history: &[(UnixMillis, Tokens)],
     ) -> Vec<Opening> {
-        self.replayed(now, openings, history, before)
+        // A model can keep rows already folded into agent credit, including ties at the last millisecond.
+        let after = history.iter().map(|(at, _)| at.0.saturating_add(1)).max();
+        self.replayed(now, openings, history)
             .iter()
-            .filter_map(Meter::opening)
+            .filter_map(|meter| meter.opening(after))
             .collect()
     }
 
@@ -197,50 +187,36 @@ impl Budget {
         &self,
         now: UnixMillis,
         openings: &[Opening],
-        history: &[(UnixMillis, Tokens, &str)],
-        before: UnixMillis,
+        history: &[(UnixMillis, Tokens)],
     ) -> Vec<Meter> {
-        let mut openings = openings.iter().collect::<Vec<_>>();
+        let mut openings = openings.to_vec();
         let mut history = history.to_vec();
-        history.sort_by_key(|(at, _, _)| *at);
-        let end = history.partition_point(|(at, _, _)| *at < before);
+        history.sort_by_key(|(at, _)| *at);
         self.meters
             .iter()
             .map(|meter| {
+                let spec = *meter.spec();
                 let resumed = openings.iter().enumerate().find_map(|(index, opening)| {
-                    meter.resumed(opening).map(|meter| (index, meter))
+                    Meter::resumed(spec, *opening).map(|meter| (index, meter))
                 });
-                let mut restored = match resumed {
+                let mut meter = match resumed {
                     Some((index, meter)) => {
                         openings.remove(index);
                         meter
                     }
-                    None => {
-                        let since = if meter.models.is_some() {
-                            history
-                                .iter()
-                                .find(|(_, _, model)| meter.covers(model))
-                                .map_or(now, |(at, _, _)| now.min(*at))
-                        } else {
-                            now
-                        };
-                        Meter::unrecorded(*meter.spec(), since)
-                    }
+                    None => Meter::unrecorded(spec, now),
                 };
-                restored.models.clone_from(&meter.models);
-                let opened = restored.last_seen();
-                for &(at, spent, model) in &history[..end] {
-                    if at >= opened && meter.covers(model) {
-                        restored.charge(at, spent);
-                    }
+                let opened = meter.last_seen();
+                for (at, spent) in history.iter().filter(|(at, _)| *at >= opened) {
+                    meter.charge(*at, *spent);
                 }
-                restored
+                meter
             })
             .collect()
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Retry {
     After(Duration),
     Never,
@@ -248,7 +224,7 @@ pub enum Retry {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Refusal {
-    pub agent: AgentId,
+    pub owner: BudgetOwner,
     pub meter: MeterKind,
     pub limit: Tokens,
     pub remaining: i64,
@@ -277,23 +253,26 @@ impl Refusal {
         WaitingRefusal(self)
     }
 
-    fn render(&self, formatter: &mut fmt::Formatter<'_>, voice: Voice<'_>) -> fmt::Result {
+    fn render(&self, formatter: &mut fmt::Formatter<'_>, voice: Voice) -> fmt::Result {
         let window = WindowName(self.meter);
-        let (subject, has, its, whole) = match voice {
-            Voice::First | Voice::Waiting => {
-                ("I'm".to_owned(), "I've".to_owned(), "my", "my".to_owned())
-            }
-            Voice::Third(agent) => (
-                format!("The agent {agent} is"),
-                format!("The agent {agent} has"),
+        let named = match (&self.owner, voice) {
+            (BudgetOwner::Agent(_), Voice::First | Voice::Waiting) => None,
+            (BudgetOwner::Agent(agent), Voice::Third) => Some(format!("agent {agent}")),
+            (BudgetOwner::Model(name), _) => Some(format!("model {name}")),
+        };
+        let (subject, has, its, whole) = match named {
+            None => ("I'm".to_owned(), "I've".to_owned(), "my", "my".to_owned()),
+            Some(name) => (
+                format!("The {name} is"),
+                format!("The {name} has"),
                 "its",
-                format!("the agent {agent}'s"),
+                format!("the {name}'s"),
             ),
         };
         let (item, again) = match voice {
             Voice::First => ("message", "Try again"),
             Voice::Waiting => ("work", "It has room again"),
-            Voice::Third(_) => ("request", "Try again"),
+            Voice::Third => ("request", "Try again"),
         };
         match self.retry {
             Retry::Never => write!(
@@ -328,10 +307,10 @@ impl Refusal {
 }
 
 #[derive(Clone, Copy)]
-enum Voice<'a> {
+enum Voice {
     First,
     Waiting,
-    Third(&'a AgentId),
+    Third,
 }
 
 impl fmt::Display for Refusal {
@@ -344,7 +323,7 @@ pub struct GuestRefusal<'a>(&'a Refusal);
 
 impl fmt::Display for GuestRefusal<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.render(formatter, Voice::Third(&self.0.agent))
+        self.0.render(formatter, Voice::Third)
     }
 }
 

@@ -509,17 +509,9 @@ async fn check_pairs_only_aws_signing_with_a_role_and_reports_both_invalid_field
 }
 
 fn gateway_target(deployment: &mut Deployment, service: &Service) -> AwsTarget {
-    deployment.policies.push_str(r#"
-@id("model") permit(principal == Dekopon::Principal::"alice",
-    action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"drn:secret:example/service-a")
-when { context.agent == "reader" && context.selection == "model"
-    && context has transport && context.transport == "work"
-    && context has conversation && context.conversation.kind == "directMessage"
-    && context has startedBy && context.startedBy == "person" };
-"#);
     let path = "/model/profile%2Fdemo%3A0/converse-stream";
     deployment.secrets[0]["gatewayAws"] =
-        json!({"service":"bedrock","region":"us-east-1","paths":[path]});
+        json!({"service":"bedrock","region":"us-east-1","paths":[path],"agents":["reader"]});
     AwsTarget {
         login: LOGIN_A.parse().unwrap(),
         service: "bedrock".into(),
@@ -570,19 +562,7 @@ async fn gateway_post_checks_the_entire_scope_before_sts_and_keeps_failures_dist
             )
             .await
     };
-    let channel = tool_lists::claim(
-        "drn:slack:user:t0123abc:u0123abc",
-        "first",
-        dekopon_broker::ConversationKind::Channel,
-    );
-    let mut elsewhere = claim.clone();
-    elsewhere.scope.as_mut().unwrap().transport = "other".parse().unwrap();
-    let mut job = claim.clone();
-    job.scope.as_mut().unwrap().trigger = dekopon_broker_protocol::Trigger::Job;
     for (caller, request, why) in [
-        (&channel, target.clone(), AwsRefusal::Policy),
-        (&elsewhere, target.clone(), AwsRefusal::Policy),
-        (&job, target.clone(), AwsRefusal::Policy),
         (
             &claim,
             AwsTarget {
@@ -623,7 +603,7 @@ async fn gateway_post_checks_the_entire_scope_before_sts_and_keeps_failures_dist
             },
             AwsRefusal::Path,
         ),
-        (&other, target.clone(), AwsRefusal::Policy),
+        (&other, target.clone(), AwsRefusal::Agent),
         (&denied, target.clone(), AwsRefusal::Caller),
     ] {
         assert_eq!(sign(caller, &request).await, Err(why));
@@ -643,56 +623,4 @@ async fn gateway_post_checks_the_entire_scope_before_sts_and_keeps_failures_dist
     let debug = format!("{signed:?}");
     assert!(!debug.contains(TOKEN_A) && !debug.contains(SECRET) && !debug.contains(ACCESS));
     assert_eq!(sts.requests.try_iter().count(), 5);
-}
-
-#[tokio::test]
-async fn plugin_and_model_permits_for_the_same_login_do_not_cross() {
-    let tls = TestTls::new();
-    for plugin in [false, true] {
-        let service = Service::ok(&tls, usize::from(plugin));
-        let sts = TokenApi::serving(&tls, vec![response("200 OK", &credentials(TOKEN_A))]);
-        let mut deployment = deployment(&tls, &service, &sts.endpoint);
-        let target = gateway_target(&mut deployment, &service);
-        deployment.list("http-probe", json!({"pick":[LOGIN_A]}));
-        if plugin {
-            deployment.policies = deployment
-                .policies
-                .replace(r#"selection == "model""#, r#"selection == "proposed""#);
-        }
-        let broker = deployment.serving().await;
-        let active = broker.active();
-        let peer = &active.ready.identities[&crate::current_uid()];
-        let signed = active
-            .ready
-            .broker
-            .sign_aws_post(
-                (&peer.context, peer.attestor.as_ref()),
-                &chat_claim(),
-                TraceParent::new([1; 16], [1; 8], 1).unwrap(),
-                (&target, [1; 32]),
-                Duration::from_secs(10),
-            )
-            .await;
-        if plugin {
-            assert_eq!(signed, Err(AwsRefusal::Policy));
-            assert!(sts.requests.try_recv().is_err());
-        } else {
-            signed.unwrap();
-        }
-        let result = run_proposal(
-            &active,
-            FETCH,
-            json!({"uri":format!("https://{}/items", service.authority)}),
-            Some(proposal("s3", "us-east-1")),
-            chat_claim(),
-        )
-        .await
-        .0;
-        assert_eq!(
-            result.result.outcome,
-            if plugin { Succeeded } else { Denied }
-        );
-        assert_eq!(service.api.requests.try_iter().count(), usize::from(plugin));
-        assert_eq!(sts.requests.try_iter().count(), 1);
-    }
 }

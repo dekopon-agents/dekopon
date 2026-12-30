@@ -23,6 +23,8 @@ grows. Nothing promises a cache hit, or how long one lasts.
 
 Summary and metadata rungs are plain text, never tool calls, so replay can't run anything again.
 
+- **Summaries cost money outside the agent's token budget.** They're metered, but no budget stops
+  them.
 - **Everyone in a Slack room's thread shares one cache key.** It tells the vendor which turns belong
   together, and keeps nobody's text apart.
 - **Some models refuse their own earlier reasoning once anything before it has changed.** Dekopon's

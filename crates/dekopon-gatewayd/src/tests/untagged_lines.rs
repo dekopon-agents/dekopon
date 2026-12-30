@@ -767,7 +767,6 @@ async fn a_short_capture_keeps_the_quote_whole_and_only_members_reach_the_summar
     let mut owned = tokio::task::JoinSet::new();
     let sender = engine::spawn(
         engine::Resources {
-            metering: Arc::clone(&runner.metering),
             journal: Arc::clone(journal),
             assets: Arc::clone(&runner.assets),
             current: CurrentGeneration::boot(Arc::clone(&chat.routes), Arc::default()),

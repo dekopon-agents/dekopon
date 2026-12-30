@@ -54,6 +54,8 @@ async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
         ])
     };
     config["metering"]["budgets"]["reviewer"]["meters"] = meters(100);
+    config["metering"]["models"]["local-qwen"]["meters"] =
+        json!([{"kind":"fixed","period":"1d","limit":120}]);
     let path = write_config(root.path(), &config);
     let (candidate, _) = crate::boot_candidate(&path).await.unwrap();
     let mut broker = BrokerFixture::answering(
@@ -114,6 +116,7 @@ async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
     first.settle(Outcome::Succeeded);
     assert_eq!(remaining(20), -10);
 
+    config["metering"]["models"]["local-qwen"]["meters"][0]["limit"] = json!(145);
     config["metering"]["budgets"]["reviewer"]["meters"] = meters(150);
     write_config(root.path(), &config);
     reconcile_to_observe(&mut gateway, &mut broker).await;
@@ -121,7 +124,7 @@ async fn token_limit_reloads_preserve_spending_and_in_flight_calls() {
     reconcile_to_observe(&mut gateway, &mut broker).await;
     let held = admit(30).unwrap();
     assert_eq!(balances(), [(150, 110); 4]);
-    assert_eq!(remaining(20), 10);
+    assert_eq!(remaining(20), 5);
 
     let digest = gateway.digest_for_test();
     fs::write(&path, "metering: [").unwrap();

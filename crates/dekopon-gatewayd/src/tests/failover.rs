@@ -685,7 +685,11 @@ async fn failover_never_bypasses_the_local_budget() {
     use super::slack_removals::{Reply, ScriptedSlack, target};
     use dekopon_model_token_governor::{Budget, MeterSpec, Metering, Tokens, UnixMillis};
 
-    for (model, requests) in [("first", 0), ("second", 1)] {
+    for (model, requests, shared) in [
+        ("first", 0, false),
+        ("second", 1, false),
+        ("second", 1, true),
+    ] {
         let directory = temporary();
         let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
         let script = ModelScript::results([
@@ -699,19 +703,20 @@ async fn failover_never_bypasses_the_local_budget() {
             .unwrap()
             .push(json!({"model":"first"}));
         let mut route = chain(config);
-        let meter = |limit| MeterSpec::Rolling {
-            limit: Tokens(limit),
+        let meters = [MeterSpec::Rolling {
+            limit: Tokens(10),
             period: Duration::from_secs(3600),
+        }];
+        let budget = if shared {
+            Budget::for_model(model.into(), &meters, UnixMillis::now())
+        } else {
+            Budget::new(
+                route.agent.clone(),
+                Some(BTreeSet::from([model.to_owned()])),
+                &meters,
+                UnixMillis::now(),
+            )
         };
-        let budget = Budget::from_meters(
-            route.agent.clone(),
-            None,
-            [
-                (meter(1_000_000), None),
-                (meter(10), Some(BTreeSet::from([model.to_owned()]))),
-            ],
-            UnixMillis::now(),
-        );
         Arc::get_mut(&mut runner).unwrap().metering =
             Arc::new(Metering::new(vec![budget], Metering::system_clock()));
         let mut inbound = owned_slack_message("Review", false);
@@ -732,12 +737,11 @@ async fn failover_never_bypasses_the_local_budget() {
         );
         let thread = http.thread();
         assert_eq!(thread.len(), 1, "{thread:?}");
-        assert!(
-            thread[0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("10-token budget")
-        );
+        assert!(thread[0]["text"].as_str().unwrap().contains(if shared {
+            "the model second's whole 10-token budget"
+        } else {
+            "my whole 10-token budget"
+        }));
     }
 }
 

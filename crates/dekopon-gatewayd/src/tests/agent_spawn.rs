@@ -4974,7 +4974,7 @@ async fn the_card_counts_only_known_helper_outcomes_and_never_posts_helper_text(
     reviewer.left.lock().push_back(Box::new(move |_| {
         held.recv_timeout(Duration::from_secs(30)).unwrap();
         Err(InferenceError::OverBudget(Refusal {
-            agent: "reviewer".parse().unwrap(),
+            owner: dekopon_model_token_governor::BudgetOwner::Agent("reviewer".parse().unwrap()),
             meter: MeterKind::Credit,
             limit: Tokens(10),
             remaining: 0,

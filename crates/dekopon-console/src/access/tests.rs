@@ -609,6 +609,7 @@ routes:"#,
     write(
         "map.yaml",
         &map.replace("us-east-1", "us-west-2")
+            .replace("agents: [starter]", "agents: [another]")
             .replace("v1%3A0", "v1%3A1"),
     );
     let conflicts = async || {
@@ -622,7 +623,7 @@ routes:"#,
     };
     let gaps = [("missing", "login"), ("plain", "roleArn")];
     let problems = conflicts().await;
-    assert_eq!(problems.len(), 5, "{problems:?}");
+    assert_eq!(problems.len(), 6, "{problems:?}");
     let expect_gap = |problems: &[String], (name, field): (&str, &str)| {
         assert!(
             problems
@@ -634,7 +635,7 @@ routes:"#,
     for gap in gaps {
         expect_gap(&problems, gap);
     }
-    for field in ["destinations", "region", "paths"] {
+    for field in ["agents", "destinations", "region", "paths"] {
         expect_gap(&problems, ("bedrock", field));
     }
     let mut invalid: serde_json::Value = serde_yaml::from_str(&map).unwrap();
