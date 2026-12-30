@@ -1,9 +1,12 @@
 # Follow in Slack
 
-[One-to-one DMs](../../docs/deploy.md#slack) can't use Follow. For threads, use a journal,
-thread events and a `channel` route. Mount the [provider](follow-broker.yaml).
-Scope both [Cedar actions](follow.cedar) to participants, agent and parent channel.
-Thread-opening mentions have kind `channel`.
+Follow lets an agent stay in a thread without being mentioned again.
+[One-to-one direct messages](../../docs/deploy.md#slack) can't use it.
 
-Answering someone granted `stay` sends the agent everybody's messages for a day.
-`follow leave` or any human's thumbs-down on the bot's reply ends Follow.
+Use a `channel` route with thread events and a journal. Mount the Follow provider, copy its
+[registration](follow-broker.yaml) and limit both [Cedar actions](follow.cedar) to participants,
+an agent and the parent channel. A mention that opens a thread counts as `channel`.
+
+**Once the agent answers a mention from someone granted `stay`, it can read everybody's messages
+there until a day passes without an answer.** `follow leave` or any human's thumbs-down on the
+bot's reply ends Follow.

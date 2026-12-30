@@ -1,7 +1,4 @@
 # dekopon-shell
 
-## Output
-
-[Route strategies](../dekopon-gatewayd/README.md#tool-output) fit script and job output.
-`jobs --result N` reserves JSON metadata and the receipt before shrinking both ends proportionally.
-Check `kept.whole` before reading `kept.spool`.
+Dekopon's sandboxed, Bash-like interpreter runs agent scripts with built-in tools such as `jq`.
+Scripts can't launch arbitrary host programs. The broker authorizes each provider call.

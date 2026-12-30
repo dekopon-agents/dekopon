@@ -1,8 +1,12 @@
 # dekopon-console
 
-A model-free shell for broker operators: `run` sends a whole script as a catalog agent,
-the full-screen view runs single lines, `access` checks configuration offline.
-Naming a subject grants nothing; the broker must map it.
-Code under the console's UID can propose any subject the broker lets it attest.
+A shell for [Dekopon](https://github.com/dekopon-agents/dekopon) broker operators. It shows who
+may do what and runs scripts as a catalog agent without a model. Effects are real.
 
-Run `dekopon-console --help` ([guide](https://github.com/dekopon-agents/dekopon/blob/main/docs/deploy.md), [design](https://github.com/dekopon-agents/dekopon/blob/main/docs/design.md)).
+Naming a subject grants nothing. Anyone running programs under the console's user ID can speak for
+any subject the broker maps and lets that user attest. Keep that grant narrow.
+
+Start with `dekopon-console --help`. See the
+[deployment guide](https://github.com/dekopon-agents/dekopon/blob/main/docs/deploy.md) for setup
+and the [design](https://github.com/dekopon-agents/dekopon/blob/main/docs/design.md) for why user
+IDs matter.

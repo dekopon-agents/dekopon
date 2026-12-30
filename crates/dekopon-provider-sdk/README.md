@@ -1,67 +1,71 @@
 # dekopon-provider-sdk
 
-Write a Dekopon provider: a Wasm component that gives agents new shell commands. The broker runs it
-once per authorized invocation, in a fresh memory-bounded store, unless it replays a derived result.
-Its stdout is the result; a failure
-exits with the capability's code and writes its message to stderr.
+[Dekopon](https://github.com/dekopon-agents/dekopon) runs AI agents that act on real systems without
+holding the keys. A provider gives those agents a new shell command. It's a WebAssembly component,
+and this crate is how you write one in Rust.
 
-## The model
+## Write one
 
-A `Provider` declares command words, a clap grammar and a tuple of `Capability` types.
-Use a `Table` instead when all rows share one input type, set of needs and runner.
-`propose` turns arguments into a proposal without host imports. Only broker-authorized calls reach
-the runner. `Alias { name: "ls", word: "fs", args: &["ls"] }` in `ALIASES` runs `ls -l` as
-`fs ls -l`.
+A `Provider` declares command words, a clap grammar and capabilities, usually a tuple of
+`Capability` types. `propose` turns untrusted arguments into a proposal without host access.
+Only calls the broker authorizes reach `run`.
+Stdout is the result. On failure the capability sets the exit status and writes its message to stderr.
 
-A capability whose stdout and one attached asset depend only on its input, its one input asset's
-bytes, its settings and the component declares `const REUSE: Reuse = Reuse::Derived`. The broker
-still authorizes every call, but when the gateway still holds an earlier result from the same bytes,
-it replays that stdout and names the retained asset instead of running the capability.
+Copy the [`cli-probe` directory](https://github.com/dekopon-agents/dekopon/tree/main/examples/providers/cli-probe)
+outside the repository. Keep the `cdylib` and `dekopon_provider_sdk::export!(CliProbe);`. In
+`Cargo.toml`, remove the local `dekopon-provider-sdk` dependency and replace the whole `[lints]`
+section with an empty `[workspace]`. In the copy, set the shell variable `version` to the SDK
+version on crates.io so the testkit matches it exactly. Then run
 
-Each capability declares its `Needs`: handles the SDK constructs only inside an authorized call.
-`Spawn` runs a child script through the gateway under the same person, agent and budget. The host
-links no WASI: a provider has no filesystem, sockets or environment beyond its `Needs`.
-
-Never set an `Authorization` header. The broker's HTTP engine refuses one from the guest, holds each
-request to the operator's grant and a Cedar check, then adds the operator's credential for that
-destination. Trust the endpoint: it receives the credential.
-
-[`cli-probe`](../../examples/providers/cli-probe/src/lib.rs) is a complete provider.
-
-## Build
-
-A provider is a `cdylib` crate that ends with `dekopon_provider_sdk::export!(MyProvider);`.
-
-```console
-cargo build --release --target wasm32-unknown-unknown
-wasm-tools component new target/wasm32-unknown-unknown/release/my_provider.wasm -o my-provider.wasm
+```sh
+cargo add "dekopon-provider-sdk@=$version"
+cargo add --dev "dekopon-provider-sdk-testkit@=$version"
+rustup target add wasm32-unknown-unknown
+cargo install wasm-tools --locked
+cargo build --locked --release --target wasm32-unknown-unknown
+wasm-tools component new target/wasm32-unknown-unknown/release/dekopon_cli_probe_provider.wasm -o cli-probe-provider.wasm
 ```
 
-`dekopon_provider_sdk::skills!("my-provider/SKILL.md")` embeds Agent Skills from `skills/`.
-They are model text and grant nothing.
+- **There is no WASI.** A provider has no ambient access to files, sockets or the environment.
+  It gets the handles it declares, such as `Http`, only during an authorized call in a fresh,
+  memory-bounded sandbox.
+- **Never set an `Authorization` header.** The broker refuses yours and adds the operator's login
+  only after checking each request against the grant and Cedar policy. Trust the destination.
+  It receives the login.
+- **`Reuse::Derived` can skip your code.** After authorization the broker can replay stdout and
+  name the file the gateway retained. Use it only when stdout and the one attached file depend
+  solely on the input, the one input file's bytes, your settings and the component.
+- **Skills you embed** with `dekopon_provider_sdk::skills!("my-provider/SKILL.md")` come from
+  your crate's `skills/` directory. They are text for the model and grant nothing.
 
-## Test
+## Test it
 
-Add `dekopon-provider-sdk-testkit` as a dev-dependency at exactly the SDK's version. `Native::<P>`
-runs a capability in-process against scripted HTTP, clocks, children and a workspace pool on the
-real broker host. `Harness::<P>::get(path)` runs the built component on the real broker host
-against a loopback HTTPS script.
-`conformance::<P>(path)` checks that the component's manifest, help, imports and input schemas match
-the Rust declaration.
+Append this test to `src/lib.rs` and run `cargo test --locked --lib built_component`. The testkit
+runs your component on the real broker host. For web calls you can script replies. `Native` runs a
+capability without building the component.
 
 ```rust
-conformance::<MyProvider>("my-provider.wasm").expect("component matches its declaration");
-let out = Harness::<MyProvider>::get("my-provider.wasm")
-    .call("my-provider.upper", serde_json::json!({ "text": "hi" }))
-    .expect("component runs");
-assert_eq!(out.status, 0);
+#[test]
+fn built_component() {
+    use dekopon_provider_sdk_testkit::{Harness, conformance};
+    let path = "cli-probe-provider.wasm";
+    conformance::<CliProbe>(path).expect("component matches its declaration");
+    let out = Harness::<CliProbe>::get(path)
+        .call("cli-probe.upper", json!({"text": "hi"}))
+        .expect("component runs");
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON output");
+    assert_eq!(result, json!({"text": "HI"}));
+}
 ```
 
-## Install
+## Install it
 
-A provider does nothing until the operator grants it. In the broker configuration, list the
-component, or pin it in a provider set that `dekopon-brokerd provider sync` resolves; give each
-capability you want reachable a constraint set; and permit it in Cedar. The broker denies a
-capability without a constraint set before Cedar is asked, and no policy widens a constraint set.
-[`conditional-write`](../../examples/conditional-write/broker.yaml) grants two of the `http-probe`
-provider's three capabilities. Run `dekopon-brokerd check` before restarting the broker.
+List the component under `providers` in the broker's configuration, give each capability you want
+to use a constraint set and permit it in Cedar. The
+[conditional writer](https://github.com/dekopon-agents/dekopon/tree/main/examples/conditional-write)
+grants two of `http-probe`'s three capabilities. Run `dekopon-brokerd check broker.yaml` before
+restarting the broker.
+
+Licensed under MIT or Apache-2.0, at your option. [Report a vulnerability
+privately](https://github.com/dekopon-agents/dekopon/security/advisories/new).
