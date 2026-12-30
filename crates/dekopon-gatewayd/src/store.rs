@@ -40,6 +40,7 @@ pub use schema::SchemaVersion;
 use schema::{STEPS, Step};
 
 const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const FOLLOW_STOP: &str = "follow-stop/";
 const FIRST_SERVED: &str = "first-served";
 
 #[derive(Debug, Error)]
@@ -456,28 +457,63 @@ impl DurableStore {
         })
     }
 
+    pub(crate) fn stop_bids(&self, key: &str, at: SystemTime) -> Result<(), StoreFailed> {
+        self.serving(|db| save_follow_stop(db, key, at))
+    }
+
+    pub(crate) fn recover_follow_stops(
+        &self,
+        mut apply: impl FnMut(&str, u64) -> bool,
+    ) -> Result<(), StoreError> {
+        let mut read = || -> Result<(), StoreError> {
+            let mut connection = self.connection.lock();
+            let prune = !self.has_failed();
+            let tx = connection.transaction()?;
+            let mut query = tx.prepare("SELECT name, value FROM meta WHERE name GLOB ?1")?;
+            let mut rows = query.query([format!("{FOLLOW_STOP}*")])?;
+            let mut stale = Vec::new();
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(0)?;
+                let at =
+                    serde_json::from_str(&row.get::<_, String>(1)?).map_err(io::Error::from)?;
+                if !apply(name.trim_start_matches(FOLLOW_STOP), at) && prune {
+                    stale.push(name);
+                }
+            }
+            drop(rows);
+            drop(query);
+            for name in stale {
+                tx.execute("DELETE FROM meta WHERE name = ?1", [name])?;
+            }
+            tx.commit()?;
+            Ok(())
+        };
+        read().map_err(|error| error.at(&self.path))
+    }
+
     /// Remove every durable copy, including markers skipped at the resident ticket limit.
     pub(crate) fn leave_follow(
         &self,
         follow: &str,
         owner: Option<&ConversationKey>,
+        stopped_at: Option<SystemTime>,
     ) -> Result<(), StoreFailed> {
-        if self.has_failed() {
-            return Err(StoreFailed);
-        }
-        self.erase_follow(follow, owner).map_err(|error| {
-            self.failed(error);
-            StoreFailed
+        self.serving(|db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            Self::erase_follow(&transaction, follow, owner)?;
+            if let Some(at) = stopped_at {
+                save_follow_stop(&transaction, follow, at)?;
+            }
+            transaction.commit()?;
+            Ok(())
         })
     }
 
     fn erase_follow(
-        &self,
+        transaction: &rusqlite::Transaction<'_>,
         follow: &str,
         owner: Option<&ConversationKey>,
     ) -> Result<(), StoreError> {
-        let mut connection = self.connection.lock();
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut statement = transaction.prepare(
             "SELECT key FROM conversations WHERE EXISTS (
                 SELECT 1 FROM json_each(snapshot, '$.follows') AS marker
@@ -496,7 +532,7 @@ impl DurableStore {
         }
         let now = millis(SystemTime::now());
         for home in homes {
-            if let Some(mut snapshot) = read_record(&transaction, &home)? {
+            if let Some(mut snapshot) = read_record(transaction, &home)? {
                 let change = if Some(&home) == owner {
                     Change::Leave {
                         follow: follow.to_owned(),
@@ -507,11 +543,10 @@ impl DurableStore {
                     }
                 };
                 snapshot.apply(change);
-                write_record(&transaction, &home, &snapshot, now)?;
+                write_record(transaction, &home, &snapshot, now)?;
             }
         }
         transaction.execute("DELETE FROM retained_follows WHERE key = ?1", [follow])?;
-        transaction.commit()?;
         Ok(())
     }
 
@@ -858,6 +893,20 @@ fn write_record(
             serde_json::to_string(snapshot).map_err(io::Error::from)?,
             i64::try_from(now_ms).unwrap_or(i64::MAX),
         ],
+    )?;
+    Ok(())
+}
+
+fn save_follow_stop(
+    db: &rusqlite::Connection,
+    key: &str,
+    at: SystemTime,
+) -> Result<(), StoreError> {
+    db.execute(
+        "INSERT INTO meta (name, value) VALUES (?1, ?2)
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value
+         WHERE CAST(meta.value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+        params![format!("{FOLLOW_STOP}{key}"), millis(at).to_string()],
     )?;
     Ok(())
 }

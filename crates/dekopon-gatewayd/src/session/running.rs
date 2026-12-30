@@ -626,7 +626,6 @@ pub(super) async fn in_file(work: impl FnOnce() + Send + 'static) {
 enum State {
     Waiting(Option<Box<Opening>>, Vec<Line>),
     Open(Open),
-    Left(Running),
     Unkept,
     Ended,
 }
@@ -863,9 +862,7 @@ impl TurnFile {
     pub(super) fn history_record(&self) -> Option<Running> {
         match &*self.state.lock() {
             State::Open(open) if open.history => Some(open.record.clone()),
-            State::Waiting(..) | State::Open(_) | State::Left(_) | State::Unkept | State::Ended => {
-                None
-            }
+            State::Waiting(..) | State::Open(_) | State::Unkept | State::Ended => None,
         }
     }
 
@@ -873,7 +870,7 @@ impl TurnFile {
         match &mut *self.state.lock() {
             State::Waiting(_, early) => early.push(line),
             State::Open(open) => open.write(&[line]),
-            State::Left(_) | State::Unkept | State::Ended => {}
+            State::Unkept | State::Ended => {}
         }
     }
 
@@ -883,32 +880,15 @@ impl TurnFile {
         match &mut *state {
             State::Waiting(_, early) => early.extend(lines),
             State::Open(open) => open.write(&lines),
-            State::Left(_) | State::Unkept | State::Ended => {}
+            State::Unkept | State::Ended => {}
         }
     }
 
-    pub(crate) fn follows(&self, key: &str, invitation: &CancelSignal) {
+    pub(crate) fn follows(&self, key: &str) {
         if let Some(room) = self.opening_room.get() {
             room.histories.open_room(&room.helpers, &room.stem);
         }
-        if let State::Open(open) = &*self.state.lock()
-            && !invitation.is_cancelled()
-        {
-            open.write(&[Line::Follow(key.to_owned())]);
-        }
-    }
-
-    pub(crate) fn stop_follow(&self) {
-        let mut state = self.state.lock();
-        let record = match &mut *state {
-            State::Open(open) => {
-                open.may_follow = MayFollow::Stopped;
-                &open.record
-            }
-            State::Left(record) => record,
-            State::Waiting(..) | State::Unkept | State::Ended => return,
-        };
-        record.append(&Line::MayFollow(MayFollow::Stopped));
+        self.write(Line::Follow(key.to_owned()));
     }
 
     pub(crate) fn leaves(&self, key: &str) {
@@ -935,13 +915,13 @@ impl TurnFile {
         }
     }
 
-    pub(super) fn may_follow(&self, current: impl FnOnce() -> MayFollow) {
-        if let State::Open(open) = &mut *self.state.lock() {
-            let may = current();
-            if open.may_follow != may {
-                open.may_follow = may;
-                open.write(&[Line::MayFollow(may)]);
-            }
+    pub(super) fn may_follow(&self, may: MayFollow) {
+        if let State::Open(open) = &mut *self.state.lock()
+            && may != MayFollow::Stopped
+            && open.may_follow != may
+        {
+            open.may_follow = may;
+            open.write(&[Line::MayFollow(may)]);
         }
     }
 
@@ -954,7 +934,7 @@ impl TurnFile {
                 early.push(Line::Told(line));
                 return;
             }
-            State::Left(_) | State::Unkept | State::Ended => return,
+            State::Unkept | State::Ended => return,
         }
         let turn = Arc::clone(self);
         in_file(move || {
@@ -969,7 +949,7 @@ impl TurnFile {
     pub(crate) fn began(&self) -> bool {
         match &*self.state.lock() {
             State::Open(_) | State::Unkept => true,
-            State::Waiting(..) | State::Left(_) | State::Ended => false,
+            State::Waiting(..) | State::Ended => false,
         }
     }
 
@@ -983,9 +963,7 @@ impl TurnFile {
             State::Waiting(..) if self.resumes.is_some() || self.tracking.leave_for_readback() => {
                 None
             }
-            State::Waiting(..) | State::Left(_) | State::Unkept | State::Ended => {
-                Some(PickUp::NothingKept)
-            }
+            State::Waiting(..) | State::Unkept | State::Ended => Some(PickUp::NothingKept),
         }
     }
 
@@ -1000,10 +978,10 @@ impl TurnFile {
 
     pub(super) fn leave(&self) {
         let mut state = self.state.lock();
-        if let State::Open(mut open) = std::mem::replace(&mut *state, State::Ended) {
+        if let State::Open(open) = &mut *state {
             open.record_notice();
-            *state = State::Left(open.record);
         }
+        *state = State::Ended;
     }
 
     pub(super) fn over(
@@ -1026,8 +1004,8 @@ impl TurnFile {
     }
 
     pub(super) fn close(&self) {
-        let mut state = self.state.lock();
-        if let State::Open(open) = std::mem::replace(&mut *state, State::Ended) {
+        let state = std::mem::replace(&mut *self.state.lock(), State::Ended);
+        if let State::Open(open) = state {
             open.record.remove();
         }
     }
@@ -1053,7 +1031,7 @@ impl Opening {
     pub(super) fn of(
         route: &BoundRoute,
         message: &InboundMessage,
-        may_follow: MayFollow,
+        may_follow: impl FnOnce() -> MayFollow,
         history: Option<History>,
     ) -> Option<Self> {
         let anchor = Anchor::for_job(message, route)?;
@@ -1064,7 +1042,7 @@ impl Opening {
             room: anchor.room(),
             anchor: anchor.row(),
             asked: false,
-            may_follow,
+            may_follow: may_follow(),
             resumes: message
                 .message_id
                 .resumed()
@@ -1153,7 +1131,6 @@ mod tests {
                     Inviter::Answer {
                         tagged_at: tokio::time::Instant::now(),
                     },
-                    Some(&turn),
                 )
                 .unwrap()
         };
@@ -1163,23 +1140,19 @@ mod tests {
         assert!(table.suspend_invitation(&key, id));
         table.finish_group_stop(&key, id).unwrap();
         let later = invite();
-        turn.follows(&key, &first.signal());
         first.write();
-        let record = turn.history_record().unwrap();
-        let last = || {
-            let lines = record.read().unwrap().1;
-            serde_json::from_slice::<Line>(lines.last().unwrap()).unwrap()
-        };
-        assert!(matches!(last(), Line::MayFollow(MayFollow::Stopped)));
-        turn.follows(&key, &later.signal());
+        assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+        turn.follows(&key);
         later.write();
-        assert!(matches!(last(), Line::Follow(saved) if saved == key));
+        let lines = turn.history_record().unwrap().read().unwrap().1;
+        let last = serde_json::from_slice::<Line>(lines.last().unwrap()).unwrap();
+        assert!(matches!(last, Line::Follow(saved) if saved == key));
         assert_eq!(store.restore(SystemTime::now()).unwrap().follows.len(), 1);
         let id = table.invited(&key).unwrap().0;
         assert!(table.suspend_invitation(&key, id));
         turn.leave();
         table.finish_group_stop(&key, id).unwrap();
-        assert!(matches!(last(), Line::MayFollow(MayFollow::Stopped)));
+        assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Weak, atomic::Ordering},
+    sync::{Arc, atomic::Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use crate::{
     asset::{AssetSourceRef, PendingAsset, UNNAMED_FILE},
     journal::FollowMarker,
-    session::{Invites, TurnFile},
+    session::Invites,
     store::{Change, ConversationKey, DurableStore, FollowRow, StoreFailed},
     transport::{InboundMessage, MessageId},
 };
@@ -106,7 +106,6 @@ struct Marked {
     since: tokio::time::Instant,
     cancel: CancelHandle,
     signal: CancelSignal,
-    turns: Vec<Weak<TurnFile>>,
 }
 
 impl Marked {
@@ -116,20 +115,13 @@ impl Marked {
         self.since = earlier.since;
         self.cancel.clone_from(&earlier.cancel);
         self.signal.clone_from(&earlier.signal);
-        self.turns.extend(
-            earlier
-                .turns
-                .iter()
-                .filter(|turn| turn.strong_count() > 0)
-                .cloned(),
-        );
     }
 }
 
 struct Leaving {
     invitation: MarkerSeq,
     home: FollowHome,
-    turns: Vec<Arc<TurnFile>>,
+    stopped_at: Option<SystemTime>,
     save: Save,
 }
 
@@ -272,10 +264,6 @@ pub(crate) struct PendingFollow {
 }
 
 impl PendingFollow {
-    pub(crate) fn signal(&self) -> CancelSignal {
-        self.marked.signal.clone()
-    }
-
     pub(crate) fn write(self) {
         let table = &self.table;
         let _disk = table.disk.lock();
@@ -373,7 +361,6 @@ impl FollowTable {
                     since,
                     cancel,
                     signal,
-                    turns: Vec::new(),
                 },
             );
             written.insert(row.key, seq);
@@ -430,7 +417,6 @@ impl FollowTable {
             since: tokio::time::Instant::now(),
             cancel,
             signal,
-            turns: Vec::new(),
         })
     }
 
@@ -483,14 +469,13 @@ impl FollowTable {
         home: FollowHome,
         route: usize,
         by: Inviter,
-        turn: Option<&Arc<TurnFile>>,
     ) -> Result<PendingFollow, FollowError> {
         let now = SystemTime::now();
         let operation = match by {
             Inviter::Answer { .. } if self.ticket(key, now).invitation().is_some() => "refreshed",
             Inviter::Agent { .. } | Inviter::Answer { .. } => "invited",
         };
-        let invited = self.stay(key, home, now, route, (by, turn));
+        let invited = self.stay(key, home, now, route, by);
         match &invited {
             Ok(_) => tracing::info!(
                 name: "gateway.follow",
@@ -511,7 +496,7 @@ impl FollowTable {
         home: FollowHome,
         now: SystemTime,
         route: usize,
-        (by, turn): (Inviter, Option<&Arc<TurnFile>>),
+        by: Inviter,
     ) -> Result<PendingFollow, FollowError> {
         let mut marked = self.mark(now, home)?;
         let expected = match by {
@@ -554,12 +539,6 @@ impl FollowTable {
         }
         if let Some(active) = resident.get(key) {
             marked.continues(active);
-        }
-        if let Some(turn) = turn {
-            let turn = Arc::downgrade(turn);
-            if !marked.turns.iter().any(|other| other.ptr_eq(&turn)) {
-                marked.turns.push(turn);
-            }
         }
         if let Some(since) = by.since() {
             marked.since = marked.since.min(since);
@@ -626,29 +605,35 @@ impl FollowTable {
         self.persist_leave(key, None)
     }
 
+    pub(crate) fn stop_bids(&self, key: &str, at: SystemTime) -> Result<(), FollowError> {
+        if let Some(store) = &self.store {
+            store
+                .stop_bids(key, at)
+                .map_err(|StoreFailed| FollowError::Store)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish_group_stop(&self, key: &str, invitation: u64) -> Result<(), FollowError> {
         let _disk = self.disk.lock();
         self.persist_leave(key, Some(invitation))
     }
 
     fn persist_leave(&self, key: &str, expected: Option<u64>) -> Result<(), FollowError> {
-        let pending = self.leaving.lock().get_mut(key).and_then(|leaving| {
+        let pending = self.leaving.lock().get(key).and_then(|leaving| {
             expected
                 .is_none_or(|id| id == leaving.invitation.0)
-                .then(|| (leaving.home.clone(), std::mem::take(&mut leaving.turns)))
+                .then(|| (leaving.home.clone(), leaving.stopped_at))
         });
-        let Some((home, turns)) = pending else {
+        let Some((home, stopped_at)) = pending else {
             return Ok(());
         };
         if let Some(store) = &self.store {
-            for turn in turns {
-                turn.stop_follow();
-            }
             let owner = match &home {
                 FollowHome::Conversation(owner) => Some(owner),
                 FollowHome::Retained | FollowHome::Memory => None,
             };
-            if let Err(StoreFailed) = store.leave_follow(key, owner) {
+            if let Err(StoreFailed) = store.leave_follow(key, owner, stopped_at) {
                 if let Some(leaving) = self.leaving.lock().get_mut(key) {
                     leaving.save = Save::Failed;
                 }
@@ -693,11 +678,7 @@ impl FollowTable {
             Leaving {
                 invitation: marked.invitation,
                 home: marked.home,
-                turns: if marked.signal.is_cancelled() {
-                    marked.turns.iter().filter_map(Weak::upgrade).collect()
-                } else {
-                    Vec::new()
-                },
+                stopped_at: marked.signal.is_cancelled().then(SystemTime::now),
                 save: Save::Running(watch::Sender::new(())),
             },
         );
@@ -999,7 +980,7 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
             let expected = target.invitation().or(self.admission);
             let invite = |asked_at| {
                 let by = Inviter::Agent { expected, asked_at };
-                table.invite(key, home.clone(), *route, by, self.file.as_ref())
+                table.invite(key, home.clone(), *route, by)
             };
             let invited = match turn {
                 Some(turn) => turn.stay(*route, invite),
@@ -1008,7 +989,7 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
             match invited {
                 Ok(pending) => {
                     if let Some(file) = &self.file {
-                        file.follows(key, &pending.marked.signal);
+                        file.follows(key);
                     }
                     self.pending.lock().push(pending);
                 }
@@ -1033,7 +1014,7 @@ impl FollowTable {
         home: FollowHome,
         now: SystemTime,
     ) -> Result<(), FollowError> {
-        self.stay(key, home, now, 0, (AGENT, None))?.write();
+        self.stay(key, home, now, 0, AGENT)?.write();
         Ok(())
     }
 
@@ -1299,7 +1280,6 @@ mod tests {
                 since: tokio::time::Instant::now(),
                 cancel,
                 signal,
-                turns: Vec::new(),
             },
         );
         table.written.lock().insert(key.to_owned(), seq);
@@ -1578,6 +1558,43 @@ mod tests {
         );
         table.leave(&key).unwrap();
         assert!(table.stay_and_write(&key, home(), now).is_ok());
+    }
+
+    #[test]
+    fn a_failed_stop_time_rolls_back_the_removal_and_can_be_retried_after_restart() {
+        let (dir, store, table) = follow_table();
+        let now = SystemTime::now();
+        let key = "a".repeat(64);
+        table
+            .stay_and_write(&key, FollowHome::Retained, now)
+            .unwrap();
+        let id = table.invited(&key).unwrap().0;
+        assert!(table.suspend_invitation(&key, id));
+        store.hold_for_test().execute_batch(
+            "CREATE TEMP TRIGGER fail_stop BEFORE INSERT ON meta WHEN NEW.name GLOB 'follow-stop/*'
+             BEGIN SELECT RAISE(ABORT, 'denied'); END;",
+        ).unwrap();
+        assert_eq!(table.finish_group_stop(&key, id), Err(FollowError::Store));
+        assert!(store.has_failed());
+        drop((table, store));
+
+        let store = acquire(dir.path());
+        assert!(store.meta_for_test("follow-stop/").is_empty());
+        let restored = store.restore(now).unwrap();
+        let table = FollowTable::restored(
+            Some(Arc::clone(&store)),
+            restored
+                .follows
+                .into_iter()
+                .map(|(_, row)| (FollowHome::Retained, row))
+                .collect(),
+            now,
+        );
+        let id = table.invited(&key).unwrap().0;
+        assert!(table.suspend_invitation(&key, id));
+        table.finish_group_stop(&key, id).unwrap();
+        assert!(store.restore(now).unwrap().follows.is_empty());
+        assert_eq!(store.meta_for_test("follow-stop/").len(), 1);
     }
 
     #[tokio::test]
@@ -1895,7 +1912,7 @@ mod tests {
         }
         let fresh = "f".repeat(64);
         let (capture, _guard) = crate::tests::capture_spans();
-        let pending = table.stay(&fresh, home(), now, 0, (AGENT, None)).unwrap();
+        let pending = table.stay(&fresh, home(), now, 0, AGENT).unwrap();
         let swept = capture.events_where(
             "dekopon_gatewayd",
             &[("audit.event", "gateway.follow"), ("cause", "lapse")],
@@ -1921,10 +1938,8 @@ mod tests {
         let now = SystemTime::now();
         let key = "a".repeat(64);
         lapse(&table, &key, now);
-        let first = table
-            .stay(&"b".repeat(64), home(), now, 0, (AGENT, None))
-            .unwrap();
-        let second = table.stay(&key, home(), now, 1, (AGENT, None)).unwrap();
+        let first = table.stay(&"b".repeat(64), home(), now, 0, AGENT).unwrap();
+        let second = table.stay(&key, home(), now, 1, AGENT).unwrap();
         second.write();
         first.write();
         assert!(matches!(
@@ -1957,7 +1972,7 @@ mod tests {
             let (sent, stayed) = std::sync::mpsc::sync_channel(1);
             let (staying, staying_key) = (&table, &key);
             let staying = scope.spawn(move || {
-                sent.send(staying.stay(staying_key, home(), now, 0, (AGENT, None)))
+                sent.send(staying.stay(staying_key, home(), now, 0, AGENT))
                     .unwrap()
             });
             let pending = stayed.recv_timeout(Duration::from_secs(2));

@@ -1467,8 +1467,10 @@ impl Gateway {
             if let Some(route) = followable {
                 session::join_followed_room(self.runner.follow.as_deref(), route, &mut message);
                 room_stop = message.is_slack_room();
-                self.runner.gate.stop_bids(
-                    (&message.transport, message.transport_kind),
+                self.stop_bids(
+                    &mut effects,
+                    route,
+                    message.transport_kind,
                     &message.conversation,
                     message.received_at,
                 );
@@ -1811,6 +1813,29 @@ impl Gateway {
         }
     }
 
+    fn stop_bids(
+        &self,
+        effects: &mut StopEffects,
+        route: &crate::routes::BoundRoute,
+        kind: ChatTransportKind,
+        conversation: &Conversation,
+        received_at: tokio::time::Instant,
+    ) {
+        if self
+            .runner
+            .gate
+            .stop_bids((&route.transport, kind), conversation, received_at)
+            && let Some(table) = &self.runner.follow
+        {
+            effects.leave = Some(Leave {
+                table: Arc::clone(table),
+                key: route.follow_key(conversation),
+                route: route.route_index,
+                target: LeaveAction::Bids(SystemTime::now()),
+            });
+        }
+    }
+
     fn stop_follow(
         &self,
         effects: &mut StopEffects,
@@ -1843,12 +1868,15 @@ impl Gateway {
         received_at: tokio::time::Instant,
     ) {
         let generation = self.active.load();
-        self.runner.gate.stop_bids(
-            (transport, ChatTransportKind::Slack),
-            conversation,
-            received_at,
-        );
         for route in generation.routes.follow_routes(transport, conversation) {
+            let mut effects = StopEffects::new(None);
+            self.stop_bids(
+                &mut effects,
+                route,
+                ChatTransportKind::Slack,
+                conversation,
+                received_at,
+            );
             let invitation = invitation.or_else(|| {
                 let (invitation, since) = self
                     .runner
@@ -1859,11 +1887,10 @@ impl Gateway {
             });
             if let Some(invitation) = invitation {
                 let ended = (invitation, follow::LeaveCause::Reaction);
-                let mut effects = StopEffects::new(None);
                 self.stop_group_follow(&mut effects, route, conversation, subject, ended);
-                if let Some(done) = effects.finish() {
-                    stops.spawn(done.in_current_span());
-                }
+            }
+            if let Some(done) = effects.finish() {
+                stops.spawn(done.in_current_span());
             }
         }
     }
@@ -1900,7 +1927,7 @@ impl Gateway {
             key,
             route.route_index,
             cause,
-            Some(invitation),
+            LeaveAction::Invitation(invitation),
         ));
     }
 
@@ -1921,7 +1948,7 @@ impl Gateway {
             key,
             route,
             follow::LeaveCause::Lapse,
-            None,
+            LeaveAction::Lapse,
         ));
         if let Some(done) = effects.finish() {
             sessions.spawn(done.in_current_span());
@@ -2402,11 +2429,17 @@ fn owed_by_job(mut message: InboundMessage, owes: wake::Owed) -> InboundMessage 
     message
 }
 
+enum LeaveAction {
+    Lapse,
+    Invitation(u64),
+    Bids(SystemTime),
+}
+
 struct Leave {
     table: Arc<follow::FollowTable>,
     key: String,
     route: usize,
-    invitation: Option<u64>,
+    target: LeaveAction,
 }
 
 impl Leave {
@@ -2415,7 +2448,7 @@ impl Leave {
         key: String,
         route: usize,
         cause: follow::LeaveCause,
-        invitation: Option<u64>,
+        target: LeaveAction,
     ) -> Self {
         tracing::info!(
             name: "gateway.follow",
@@ -2429,14 +2462,15 @@ impl Leave {
             table,
             key,
             route,
-            invitation,
+            target,
         }
     }
 
     fn persist(self) {
-        let result = match self.invitation {
-            Some(id) => self.table.finish_group_stop(&self.key, id),
-            None => self.table.leave(&self.key),
+        let result = match self.target {
+            LeaveAction::Bids(at) => self.table.stop_bids(&self.key, at),
+            LeaveAction::Invitation(id) => self.table.finish_group_stop(&self.key, id),
+            LeaveAction::Lapse => self.table.leave(&self.key),
         };
         if let Err(error) = result {
             dekopon_core::warn_event!(

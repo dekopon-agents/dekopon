@@ -165,21 +165,25 @@ impl BoundRoute {
     }
 
     pub(crate) fn follow_key(&self, conversation: &Conversation) -> String {
-        let scope = if conversation.kind == ConversationKind::GroupDirectMessage {
-            crate::transport::slack::group_scope(
-                conversation.container.as_deref().unwrap_or_default(),
-                &conversation.id,
-            )
-        } else {
-            conversation.key()
-        };
-        crate::follow::follow_key(
-            &self.transport,
-            self.agent.as_str(),
-            conversation.container.as_deref(),
-            &scope,
-        )
+        follow_key(&self.transport, &self.agent, conversation)
     }
+}
+
+pub(crate) fn follow_key(transport: &str, agent: &AgentId, conversation: &Conversation) -> String {
+    let scope = if conversation.kind == ConversationKind::GroupDirectMessage {
+        crate::transport::slack::group_scope(
+            conversation.container.as_deref().unwrap_or_default(),
+            &conversation.id,
+        )
+    } else {
+        conversation.key()
+    };
+    crate::follow::follow_key(
+        transport,
+        agent.as_str(),
+        conversation.container.as_deref(),
+        &scope,
+    )
 }
 
 #[derive(Clone, Debug, Default)]
