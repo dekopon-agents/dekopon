@@ -622,6 +622,7 @@ async fn waiting_and_running_use_native_indicators_without_posting_a_message() {
             max_steps: 8,
         });
         sink.emit(ProgressEvent::StepStarted {
+            remark: None,
             doing: None,
             command: None,
         });

@@ -352,6 +352,57 @@ async fn an_unconfirmed_restart_notice_is_still_owed() {
 }
 
 #[tokio::test]
+async fn restart_closes_the_old_card_and_pickup_belongs_to_the_running_continuation() {
+    for age in [60, 3700] {
+        let mut world = World::new().await;
+        world.config["routes"][0]["indicators"] = json!({"progress":"card"});
+        let cards = || {
+            world.see(|chats| {
+                chats
+                    .messages
+                    .iter()
+                    .filter_map(|msg| msg["blocks"][0]["title"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let request = said(DIRECT, None, ASKER, "file the release notes");
+        world.cut_in(End::Stop, &request).await;
+        let interrupted = cards();
+        assert_eq!(interrupted.len(), 1, "{:?}", world.posted());
+        assert!(
+            interrupted[0].starts_with("Interrupted by restart at step 2"),
+            "{interrupted:?}"
+        );
+        assert!(!world.posted().join(" ").contains("Resumed"));
+        world.age(&world.running()[0], age);
+        world.see(|chats| chats.parked.insert(("model", "")));
+        let second = world.start().await;
+        if age == 3700 {
+            world.answers(3).await;
+            assert_eq!(world.asked().len(), 2);
+            assert_eq!(cards(), interrupted);
+            second.stop().await;
+            continue;
+        }
+        world
+            .until("the continuation asks the model", |w| w.asked().len() == 3)
+            .await;
+        world.wait_for_posts(3).await;
+        let running = cards();
+        assert_eq!(running.len(), 2);
+        assert_eq!(running[0], interrupted[0]);
+        assert!(
+            running[1].starts_with("Resumed after restart"),
+            "{running:?}"
+        );
+        world.see(|chats| chats.parked.remove(&("model", "")));
+        world.answers(4).await;
+        assert_eq!(world.asked().len(), 3);
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn a_cut_turn_goes_on_once_with_its_finished_steps_and_no_command_runs_again() {
     for how in [End::Kill, End::Stop] {
         let world = World::new().await;

@@ -1145,3 +1145,78 @@ fn the_turn_contains_the_completion_then_the_tool_and_its_script() {
     assert!(spans.named("prompt.session").is_empty());
     assert!(spans.named("prompt.script").is_empty());
 }
+
+#[tokio::test]
+async fn the_card_names_the_model_that_took_over_after_retries() {
+    use super::slack_removals::{Reply, ScriptedSlack, target};
+    use super::slack_removals::{pass, settle};
+    use tokio::io::AsyncWriteExt as _;
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let runner = runner_with(broker, Arc::new(ConfiguredModels::default()), 4);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut route = chain(settings(&format!(
+        "http://{}",
+        listener.local_addr().unwrap()
+    )));
+    let mut inbound = owned_slack_message("Review", false);
+    inbound.liveness = Some(target("c0123abc"));
+    route.indicators.insert(
+        inbound.conversation.kind,
+        super::slack_card::liveness_with(ProgressSurface::Card),
+    );
+    let http = ScriptedSlack::start(|_, _| Reply::Taken);
+    let session = tokio::spawn(run_session(
+        runner,
+        route,
+        inbound,
+        slack(&http.base).driver(),
+    ));
+    for (index, expected) in ["first", "first", "first", "second"]
+        .into_iter()
+        .enumerate()
+    {
+        let (mut client, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, _, body) = read_http_request_parts(&mut client).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["model"],
+            expected
+        );
+        if index == 0 {
+            pass(Duration::from_secs(15)).await;
+            http.reached("chat.postMessage", 1).await;
+            let post = &http.of("chat.postMessage")[0];
+            assert!(
+                post["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Waiting for model")
+            );
+        }
+        let reply = if expected == "second" {
+            pass(Duration::from_secs(4)).await;
+            settle().await;
+            let edits = http.of("chat.update");
+            let title = edits.last().unwrap()["blocks"][0]["title"]
+                .as_str()
+                .unwrap();
+            assert!(title.contains("second (switched from first)"), "{title}");
+            assert!(!title.contains("Waiting"));
+            done()
+        } else {
+            assert!(
+                http.calls
+                    .lock()
+                    .iter()
+                    .all(|(_, body)| !body.to_string().contains("switched"))
+            );
+            response(503, json!({}))
+        };
+        client.write_all(&reply).await.unwrap();
+    }
+    session.await.unwrap();
+    assert_eq!(http.thread().len(), 2);
+}

@@ -2115,6 +2115,7 @@ where
             }));
         };
         let mut reports = Vec::new();
+        let mut remark = turn.content.as_deref();
         let mut calls = turn.tool_calls.iter().enumerate();
         let dispatched: Result<(), PromptError> = calls.try_for_each(|(position, call)| {
             if position > 0 {
@@ -2239,6 +2240,7 @@ where
                 emit(
                     progress,
                     ProgressEvent::StepStarted {
+                        remark: remark.take().and_then(ProgressNote::new),
                         doing,
                         command: StepCommand::of(&script),
                     },

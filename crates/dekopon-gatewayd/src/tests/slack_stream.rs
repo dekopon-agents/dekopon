@@ -95,6 +95,7 @@ impl Turn {
             first_delta: None,
         });
         self.sink.emit(ProgressEvent::StepStarted {
+            remark: None,
             doing: Some(ProgressNote::working(&format!("Step {turn}"))),
             command: None,
         });
@@ -132,7 +133,7 @@ impl Turn {
     }
 }
 
-fn delta(text: &str) -> TurnEvent {
+pub(super) fn delta(text: &str) -> TurnEvent {
     let chunk = json!({"choices": [{"index": 0, "delta": {"content": text}}]});
     dekopon_model::events_from_transcript(
         &format!("data: {chunk}\n\ndata: [DONE]\n\n"),

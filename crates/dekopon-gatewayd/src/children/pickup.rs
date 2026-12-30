@@ -359,6 +359,7 @@ type Records = HashMap<HelperId, Record>;
 
 #[derive(Default)]
 pub(crate) struct HelperTurn {
+    pub(crate) progress: Weak<crate::progress::ProgressAdapter>,
     pub(crate) foreground: crate::session::Foreground,
     pub(crate) memory: Arc<str>,
     pub(crate) shared: bool,
@@ -375,6 +376,7 @@ impl HelperTurn {
     ) -> Self {
         Self {
             foreground,
+            progress: Weak::new(),
             memory: Arc::from(memory),
             shared: false,
             room: OnceLock::new(),

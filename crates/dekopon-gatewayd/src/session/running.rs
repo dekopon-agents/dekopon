@@ -750,6 +750,10 @@ impl TurnFile {
         self.folder.leaving.load(Ordering::Acquire)
     }
 
+    pub(crate) fn resumes(&self) -> bool {
+        self.resumes.is_some()
+    }
+
     pub(crate) fn repeats_timeout(&self) -> bool {
         self.endings.lock().repeats_failure()
     }

@@ -69,6 +69,7 @@ pub enum ProgressEvent {
     },
     // One call of the shell tool, whatever its script runs.
     StepStarted {
+        remark: Option<ProgressNote>,
         doing: Option<ProgressNote>,
         command: Option<StepCommand>,
     },

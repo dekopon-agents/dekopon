@@ -5762,6 +5762,7 @@ async fn session_turn(
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
         let mut helpers = cancellation.helper_turn(&memory_stem, Arc::downgrade(&turn));
+        helpers.progress = Arc::downgrade(&sink);
         helpers.shared = window.is_some() && (shared_state || room.is_some());
         calls.tally = Arc::clone(&sink.tally);
         calls.turn = Arc::new(helpers);

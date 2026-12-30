@@ -95,7 +95,7 @@ impl Posted {
             }
             List::Cards(steps) => {
                 let steps = steps.borrow();
-                if steps.cards() == 0 {
+                if steps.cards() == 0 && self.messages.is_empty() {
                     return None;
                 }
                 let every = self
@@ -155,7 +155,7 @@ impl Posted {
                         plan.answered();
                         plan.stop();
                     }
-                    Phase::Stopped => plan.stop(),
+                    Phase::Stopped | Phase::Interrupted => plan.stop(),
                     Phase::Working | Phase::Retrying(_) => {}
                 }
                 Some(ProgressText::Plan {
@@ -167,7 +167,7 @@ impl Posted {
             List::Checklist(_) => None,
             List::Cards(steps) => {
                 let steps = steps.borrow();
-                if index >= steps.cards() {
+                if index >= steps.cards().max(self.messages.len()) {
                     return None;
                 }
                 let card = steps.card(index, phase);
@@ -194,7 +194,9 @@ impl Posted {
             if let Some((message, _)) = self.messages.get(index) {
                 match phase {
                     Phase::Working | Phase::Retrying(_) => slack.edit(message, &text).await?,
-                    Phase::Stopped | Phase::Finished => slack.settle(message, &text).await?,
+                    Phase::Stopped | Phase::Interrupted | Phase::Finished => {
+                        slack.settle(message, &text).await?
+                    }
                 }
                 Ok(None)
             } else {
@@ -309,7 +311,7 @@ impl Posted {
                 }
                 return;
             }
-            List::Cards(steps) => steps.borrow().cards(),
+            List::Cards(steps) => steps.borrow().cards().max(self.messages.len()),
         };
         let Some(phase) = ending else {
             for (message, _) in &self.messages {

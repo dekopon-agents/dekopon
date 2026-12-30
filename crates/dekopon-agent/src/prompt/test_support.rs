@@ -324,7 +324,7 @@ fn progress_label(event: &ProgressEvent) -> String {
         ProgressEvent::ToolFinished { word, outcome, .. } => {
             format!("tool-finished {} {outcome:?}", word.as_str())
         }
-        ProgressEvent::StepStarted { doing, command } => {
+        ProgressEvent::StepStarted { doing, command, .. } => {
             format!(
                 "step-started {:?} {:?}",
                 doing.as_ref().map(crate::ProgressNote::as_str),

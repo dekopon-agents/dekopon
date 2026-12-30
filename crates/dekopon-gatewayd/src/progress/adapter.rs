@@ -114,7 +114,9 @@ impl ProgressAdapter {
     fn update_card(&self, event: &ProgressEvent, count: usize) {
         match &self.counters.notes {
             Notes::Card(steps) => {
-                steps.send_if_modified(|steps| steps.observe(event, count));
+                steps.send_if_modified(|steps| {
+                    steps.observe(event, count, self.counters.live_answer)
+                });
             }
             Notes::Plan(plan) => {
                 plan.send_if_modified(|plan| Plan::observe(plan, event));
@@ -169,7 +171,16 @@ impl ProgressAdapter {
         }
     }
 
+    pub(crate) fn helper(&self, progress: super::HelperProgress) {
+        if let Notes::Card(steps) = &self.counters.notes {
+            steps.send_modify(|steps| steps.helper(progress));
+        }
+    }
+
     pub(crate) fn switched(&self, from: &str, to: &str) {
+        if let Notes::Card(steps) = &self.counters.notes {
+            steps.send_modify(|steps| steps.switched(super::switch(to, from)));
+        }
         self.models.lock().switched = Some(Switch {
             from: from.to_owned(),
             to: to.to_owned(),
@@ -211,6 +222,9 @@ impl ProgressSink for ProgressAdapter {
     }
 
     fn text_overflow(&self, turn: u32, delta: &ModelText, text: &ModelText) {
+        if let Notes::Card(steps) = &self.counters.notes {
+            steps.send_if_modified(Steps::model_activity);
+        }
         self.text.send_if_modified(|stream| {
             let live_answer = self.counters.live_answer;
             if stream.card.is_none() && !live_answer {

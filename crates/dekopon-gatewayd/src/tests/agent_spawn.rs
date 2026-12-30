@@ -1099,13 +1099,13 @@ async fn jobs_lists_live_children_with_or_without_the_brokers_message_grant() {
 type Step = Box<dyn FnOnce(&[(String, String)]) -> Result<AssistantTurn, InferenceError> + Send>;
 
 #[derive(Default)]
-struct Steps {
+pub(super) struct Steps {
     left: Mutex<VecDeque<Step>>,
     prompts: Mutex<Vec<Vec<(String, String)>>>,
 }
 
 impl Steps {
-    fn then(
+    pub(super) fn then(
         &self,
         step: impl FnOnce(&[(String, String)]) -> AssistantTurn + Send + 'static,
     ) -> &Self {
@@ -1115,7 +1115,7 @@ impl Steps {
         self
     }
 
-    fn asked(&self) -> usize {
+    pub(super) fn asked(&self) -> usize {
         self.prompts.lock().len()
     }
 
@@ -4885,5 +4885,95 @@ async fn a_background_spawn_and_pickup_share_only_the_requested_pictures() {
     assert_eq!(
         *reviewer.image_bytes.lock(),
         [b"\x89PNG\r\n\x1a\n".to_vec(), b"\x89PNG\r\n\x1a\n".to_vec()]
+    );
+}
+
+#[tokio::test]
+async fn the_card_counts_only_known_helper_outcomes_and_never_posts_helper_text() {
+    use super::slack_removals::{Reply, ScriptedSlack, pass, settle, target};
+    use dekopon_model_token_governor::{MeterKind, Refusal, Retry};
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
+    let mut bound = route(&room.routes, "writer");
+    let mut inbound = room.inbound.clone();
+    inbound.reply = ReplyTarget::Slack {
+        channel: "c0123abc".into(),
+        thread_ts: Some("1700000000.000001".into()),
+    };
+    inbound.liveness = Some(target("c0123abc"));
+    let mut live = super::slack_card::liveness_with(ProgressSurface::Card);
+    Arc::get_mut(&mut live).unwrap().settings.stream = true;
+    bound.indicators.insert(inbound.conversation.kind, live);
+    bound.progress_detail = ProgressDetail::Plain;
+    writer
+        .then(|_| script_call(&format!("{SPAWN} & {SPAWN}; wait")))
+        .then(|_| answer("Done."));
+    let complete = super::slack_card::hold(&reviewer, answer("Checked."));
+    reviewer.then(|_| {
+        let mut step = script_call("printf check");
+        step.content = Some("Private helper remark".into());
+        step
+    });
+    let (exhaust, held) = std::sync::mpsc::channel();
+    reviewer.left.lock().push_back(Box::new(move |_| {
+        held.recv_timeout(Duration::from_secs(30)).unwrap();
+        Err(InferenceError::OverBudget(Refusal {
+            agent: "reviewer".parse().unwrap(),
+            meter: MeterKind::Credit,
+            limit: Tokens(10),
+            remaining: 0,
+            requested: Tokens(11),
+            retry: Retry::Never,
+        }))
+    }));
+    reviewer.then(|_| answer("Partial review."));
+    let http = ScriptedSlack::start(|_, _| Reply::Taken);
+    let session = tokio::spawn(run_session_serving(
+        Arc::clone(&room.runner),
+        bound,
+        (inbound, Default::default()),
+        slack(&http.base).driver(),
+        room.generation.load().serving(Some(&room.calls)),
+        |_, _| None,
+    ));
+    yield_until("both helpers running", || {
+        reviewer.asked() == 3 || session.is_finished()
+    })
+    .await;
+    for count in [2, 1] {
+        settle().await;
+        pass(Duration::from_secs(4)).await;
+        settle().await;
+        let thread = http.thread();
+        assert_eq!(thread.len(), 1, "{thread:?}");
+        let title = thread[0]["blocks"][0]["title"].as_str().unwrap();
+        assert!(
+            title.ends_with(&format!("Helpers: {count} running")),
+            "{title}"
+        );
+        if count == 2 {
+            complete.send(()).unwrap();
+        }
+    }
+    exhaust.send(()).unwrap();
+    session.await.unwrap();
+    room.runner.thread_owner.drain().await;
+    room.serving
+        .finish(&[("POST", "/v1/subagents/local-qwen"); 2])
+        .await;
+    assert_eq!((writer.asked(), reviewer.asked()), (2, 4));
+    let thread = http.thread();
+    assert_eq!(thread.len(), 2);
+    let title = thread[0]["blocks"][0]["title"].as_str().unwrap();
+    assert!(
+        title.ends_with("Helpers: 0 running, 1 did not finish"),
+        "{title}"
+    );
+    assert!(
+        http.calls
+            .lock()
+            .iter()
+            .all(|(_, body)| !body.to_string().contains("Private helper remark"))
     );
 }
