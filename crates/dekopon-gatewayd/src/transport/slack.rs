@@ -1354,6 +1354,15 @@ impl ChatTransport for SlackTransport {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PlanBlockId(u64);
+
+impl PlanBlockId {
+    fn for_message(self, message_ts: &str) -> String {
+        format!("dekopon-steps-{message_ts}-{}", self.0)
+    }
+}
+
 pub(crate) struct SlackReplier {
     marks: Arc<marks::Marks>,
     name: String,
@@ -2966,6 +2975,11 @@ impl SlackReplier {
             .map(|_| ())
     }
 
+    // Slack recommends a new block_id on edits, but that collapses the plan and open step details on desktop.
+    pub(crate) fn next_plan_block_id(&self) -> PlanBlockId {
+        PlanBlockId(self.cards_drawn.fetch_add(1, Ordering::Relaxed))
+    }
+
     pub(crate) fn working_card(&self) -> WorkingCard {
         self.working_cards.join()
     }
@@ -3029,15 +3043,14 @@ impl SlackReplier {
         };
         let blocks = vec![match text {
             ProgressText::Line(line) => markdown_block(line),
-            ProgressText::Plan { plan, .. } => plan.block(),
-            // A turn and the jobs it started can each draw a card on the same message.
-            ProgressText::Card { card, title } => card.block(
+            ProgressText::Plan { plan, block_id, .. } => {
+                plan.block(&block_id.for_message(message_ts))
+            }
+            ProgressText::Card {
+                card,
                 title,
-                &format!(
-                    "dekopon-steps-{message_ts}-{}",
-                    self.cards_drawn.fetch_add(1, Ordering::Relaxed)
-                ),
-            ),
+                block_id,
+            } => card.block(title, &block_id.for_message(message_ts)),
         }];
         let shown = notification_text(text.as_str());
         Ok(json!({

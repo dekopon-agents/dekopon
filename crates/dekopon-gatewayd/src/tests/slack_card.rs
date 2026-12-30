@@ -150,6 +150,15 @@ fn plan(body: &Value) -> &Value {
     plan
 }
 
+fn block_id(body: &Value) -> &str {
+    assert_eq!(body["blocks"].as_array().map(Vec::len), Some(1));
+    let block = &body["blocks"][0];
+    assert_eq!(block["type"], "plan");
+    let id = block["block_id"].as_str().expect("a plan has a block id");
+    assert!(id.starts_with("dekopon-steps-1700000000.000001-"), "{id}");
+    id
+}
+
 fn title(body: &Value) -> &str {
     plan(body)["title"].as_str().expect("a card has a title")
 }
@@ -215,45 +224,36 @@ async fn a_job_leaves_one_card_of_ticked_steps_above_a_separate_answer() {
     assert!(title(end).starts_with("3 steps · "), "{end}");
     assert_eq!(end["blocks"].as_array().map(Vec::len), Some(1));
     assert!(slack.of("chat.delete").is_empty());
-    let mut block_ids: Vec<_> = posts[..1]
-        .iter()
-        .chain(&edits)
-        .map(|body| {
-            assert_eq!(body["blocks"].as_array().unwrap().len(), 1);
-            plan(body)["block_id"].to_string()
-        })
-        .collect();
-    assert!(
-        block_ids.iter().all(|id| id.contains("1700000000.000001")),
-        "another job's card has other ids: {block_ids:?}"
-    );
-    let drawn = block_ids.len();
-    block_ids.dedup();
-    assert_eq!(block_ids.len(), drawn, "each edit carries a new block_id");
+    assert!(edits.len() >= 3);
+    for edit in &edits {
+        assert_eq!(block_id(edit), block_id(&posts[0]));
+    }
 }
 
 #[tokio::test]
 async fn two_turns_on_one_message_draw_cards_with_different_ids() {
     let slack = taken();
     let driver = driver(&slack.base);
-    for _ in 0..2 {
-        let job = Job::on(&driver, CHANNEL);
+    let jobs = [Job::on(&driver, CHANNEL), Job::on(&driver, CHANNEL)];
+    for (index, job) in jobs.iter().enumerate() {
         job.begin("Reading").await;
+        slack.reached("chat.postMessage", index + 1).await;
         settle().await;
+    }
+    for job in jobs {
         job.end(StepOutcome::Finished);
         job.answer().await;
     }
-    let mut block_ids: Vec<_> = ["chat.postMessage", "chat.update"]
-        .into_iter()
-        .flat_map(|method| slack.of(method))
-        .filter(|body| body["blocks"][0]["type"] == "plan")
-        .map(|body| plan(&body)["block_id"].to_string())
-        .collect();
-    let drawn = block_ids.len();
-    assert_eq!(drawn, 4, "{block_ids:?}");
-    block_ids.sort();
-    block_ids.dedup();
-    assert_eq!(block_ids.len(), drawn, "{block_ids:?}");
+    let posts = slack.of("chat.postMessage");
+    let edits = slack.of("chat.update");
+    assert_eq!(posts.len(), 4);
+    assert_eq!(edits.len(), 2);
+    assert_ne!(block_id(&posts[0]), block_id(&posts[1]));
+    assert_eq!(edits[0]["ts"], "1700000000.000100");
+    assert_eq!(edits[1]["ts"], "1700000000.000101");
+    for (post, edit) in posts[..2].iter().zip(&edits) {
+        assert_eq!(block_id(edit), block_id(post));
+    }
 }
 
 #[tokio::test]
@@ -345,10 +345,17 @@ async fn the_first_card_is_closed_when_a_running_job_opens_its_second() {
     assert_eq!(rows(&first), quick_rows(1..=50));
     assert_eq!(first["blocks"].as_array().map(Vec::len), Some(1));
     job.answer().await;
-    let end = last(&slack, "chat.update");
+    let edits = slack.of("chat.update");
+    assert_eq!(edits.len(), 2);
+    let end = &edits[1];
+    let posts = slack.of("chat.postMessage");
+    assert_eq!(posts.len(), 3);
+    assert_ne!(block_id(&posts[0]), block_id(&posts[1]));
+    assert_eq!(block_id(&first), block_id(&posts[0]));
+    assert_eq!(block_id(end), block_id(&posts[1]));
     assert_eq!(end["ts"], "1700000000.000101");
-    assert_eq!(rows(&end), quick_rows(51..=51));
-    assert!(title(&end).starts_with("51 steps · "));
+    assert_eq!(rows(end), quick_rows(51..=51));
+    assert!(title(end).starts_with("51 steps · "));
 }
 
 #[tokio::test]
@@ -370,7 +377,12 @@ async fn a_thirty_minute_job_still_edits_its_card_at_the_end() {
     );
     job.end(StepOutcome::Finished);
     job.answer().await;
-    assert_eq!(slack.of("chat.update").len(), 121);
+    let edits = slack.of("chat.update");
+    assert_eq!(edits.len(), 121);
+    let posts = slack.of("chat.postMessage");
+    for edit in &edits {
+        assert_eq!(block_id(edit), block_id(&posts[0]));
+    }
     let end = last(&slack, "chat.update");
     assert!(title(&end).starts_with("1 step · 30m "));
     assert_eq!(rows(&end), [row("Reading", "complete")]);
@@ -444,6 +456,10 @@ async fn a_throttled_card_waits_and_then_shows_every_step_it_missed() {
     pass(PAUSE).await;
     slack.reached("chat.update", 2).await;
     assert_eq!(rows(&last(&slack, "chat.update")), quick_rows(1..=6));
+    let posts = slack.of("chat.postMessage");
+    for edit in slack.of("chat.update") {
+        assert_eq!(block_id(&edit), block_id(&posts[0]));
+    }
     job.answer().await;
 }
 
@@ -695,6 +711,7 @@ async fn stopping_a_job_ticks_what_finished_and_marks_the_step_it_cut_short() {
             rows(&end),
             [row("Reading", "complete"), row("Searching", "error")]
         );
+        assert_eq!(block_id(&end), block_id(&slack.of("chat.postMessage")[0]));
         assert!(title(&end).starts_with("Stopped at step 2 · "));
         assert_eq!(slack.of("chat.update").len(), 1);
         assert!(slack.of("chat.delete").is_empty());
@@ -1664,14 +1681,13 @@ async fn a_quiet_child_script_gets_hidden_note_feedback_on_stderr_even_in_a_pipe
 }
 
 #[tokio::test]
-async fn replay_checklist_block_ids() {
+async fn both_checklists_keep_their_block_id_through_two_moves_and_completion() {
     let events = [
         note_event("plan: Read | Compare | Write", None).await,
         note_event("plan: 2", None).await,
         note_event("plan: 3", None).await,
         note_event("plan: done", None).await,
     ];
-    let client = reqwest::Client::new();
     for mode in [ProgressSurface::Card, ProgressSurface::Off] {
         let slack = taken();
         let job = Job::with(
@@ -1708,6 +1724,7 @@ async fn replay_checklist_block_ids() {
         assert_eq!(answer.1["text"], ANSWER);
         for edit in [first, second, last] {
             assert_eq!(edit.0, "chat.update");
+            assert_eq!(block_id(&edit.1), block_id(&post.1));
             assert_eq!(edit.1["ts"], "1700000000.000100");
         }
         assert_eq!(
@@ -1718,40 +1735,5 @@ async fn replay_checklist_block_ids() {
                 {"task_id":"3", "title":"Write · 4s", "status":"complete"},
             ])
         );
-        let current = &calls[..4];
-        let stable_id = format!("plan-{}", first.1["ts"].as_str().unwrap());
-        let replay = taken();
-        let mut ids = std::collections::BTreeSet::new();
-        for (method, original) in current {
-            let mut body = original.clone();
-            let block = &mut body["blocks"][0];
-            assert_eq!(block["type"], "plan");
-            if mode == ProgressSurface::Card {
-                assert!(ids.insert(block["block_id"].as_str().unwrap().to_owned()));
-            } else {
-                assert!(block.get("block_id").is_none());
-            }
-            block["block_id"] = json!(stable_id);
-            let response = client
-                .post(format!("{}/api/{method}", replay.base))
-                .body(body.to_string())
-                .send()
-                .await
-                .unwrap()
-                .bytes()
-                .await
-                .unwrap();
-            let reply: Value = serde_json::from_slice(&response).unwrap();
-            assert_eq!(reply["ok"], true);
-        }
-        let stable = replay.calls.lock();
-        assert_eq!(current.len(), stable.len());
-        for ((method, original), (replayed, body)) in current.iter().zip(stable.iter()) {
-            assert_eq!(method, replayed);
-            let mut expected = original.clone();
-            expected["blocks"][0]["block_id"] = json!(stable_id);
-            assert_eq!(body, &expected);
-        }
-        println!("{mode:?} {}", json!({"current":current, "stable":*stable}));
     }
 }
