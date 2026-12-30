@@ -1798,6 +1798,54 @@ async fn a_request_outside_a_sink_none_default_is_told_of_the_open_login_that_co
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_request_covered_by_a_login_family_shows_where_to_name_the_role() {
+    const FAMILY: &str = "drn:secret:shop/login/*";
+    let upstream = LoopbackServer::stalled();
+    let authority = upstream.authority();
+    let broker = Setup::new(
+        authority,
+        json!({
+            "reader": {"http-probe": {"default": [NOWHERE], "pick": [FAMILY]}},
+            "archivist": {"http-probe": {"default": [NOWHERE], "pick": [FAMILY, AUDIT]}},
+        }),
+    )
+    .with_policy(ANY_SECRET)
+    .with_bindings([
+        SecretUseBinding {
+            sink: SecretSinkKind::Nothing,
+            ..secret_binding("public", NOWHERE, authority, "/public")
+        },
+        SecretUseBinding {
+            secret: SecretDrn::parse_entry(FAMILY.to_owned()).expect("login family"),
+            ..secret_binding("shop", LOGIN, authority, "/items")
+        },
+        secret_binding("audit", AUDIT, authority, "/items"),
+    ])
+    .build(authority)
+    .await
+    .expect("broker");
+
+    for (agent, hint) in [
+        ("reader", "drn:secret:shop/login/ROLE covers it.".to_owned()),
+        (
+            "archivist",
+            format!("drn:secret:shop/login/ROLE, {AUDIT} cover it."),
+        ),
+    ] {
+        let (refused, _) =
+            call_as(&broker, "caller", agent, FETCH, (authority, "/items"), None).await;
+        assert_eq!(refused.result.outcome, Denied);
+        assert_eq!(
+            message(refused),
+            Some(format!(
+                "GET /items is outside what this command may send without a login. {hint}"
+            ))
+        );
+    }
+    assert!(upstream.recorded().is_empty(), "nothing left the broker");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_sink_none_default_sends_no_login_by_name_and_is_refused_like_an_unknown_one_when_closed()
 {
     let upstream = private_upstream(1, r#"{"ok":true}"#);
