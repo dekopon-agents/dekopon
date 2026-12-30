@@ -464,6 +464,46 @@ fn standalone_gateway_examples_pass_check_offline() {
     );
 }
 
+#[test]
+fn check_warns_once_unless_a_connection_folder_or_descendant_has_an_effective_agent() {
+    use serde_json::{Value, json};
+
+    let mut config: Value = serde_yaml::from_str(include_str!(
+        "../../../../examples/standalone-gateways/fauxlack.yaml"
+    ))
+    .unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("gatewayd.yaml");
+    write_gateway_fixture(
+        &temporary.path().join("catalog.yaml"),
+        &read("dekopon.yaml").replace("conditional-writer", "reviewer"),
+    );
+    let warning = dekopon_gatewayd::FolderWarning::NobodyAnswered.to_string();
+    for (routes, expected) in [
+        (json!({}), 1),
+        (json!({"/":{"agent":"reviewer"}}), 1),
+        (json!({"/fauxlack/pretend":{"limits":{"maxSteps":5}}}), 1),
+        (json!({"/":{"agent":"reviewer"}, "/fauxlack/pretend":{}}), 0),
+        (
+            json!({"/fauxlack/pretend/dm/alice":{"id":"dalice","agent":"reviewer"}}),
+            0,
+        ),
+    ] {
+        config["routes"] = routes;
+        write_gateway_fixture(&path, &config.to_string());
+        let output = gateway_check(&path, None);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(output.status.success(), "{report}");
+        let count = report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w.as_str() == Some(&warning))
+            .count();
+        assert_eq!(count, expected, "{}: {report}", config["routes"]);
+    }
+}
+
 fn gateway_diff(
     proposed: &std::path::Path,
     previous: &std::path::Path,

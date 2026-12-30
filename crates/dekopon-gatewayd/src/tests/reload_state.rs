@@ -489,6 +489,9 @@ async fn check_and_applied_generations_agree_on_route_warnings() {
     let mut empty = document(root);
     empty.as_object_mut().unwrap().remove("routes");
     assert_warning_per_generation(root, empty, FolderWarning::NobodyAnswered).await;
+    let mut root_only = document(root);
+    root_only["routes"] = json!({"/":{"agent":"reviewer"}});
+    assert_warning_per_generation(root, root_only, FolderWarning::NobodyAnswered).await;
     let agent = "reviewer".parse::<dekopon_core::AgentId>().unwrap();
     write_source(
         root.join("dekopon.yaml"),

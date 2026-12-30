@@ -1380,6 +1380,19 @@ const MERGE_RULES: MergeRules = MergeRules {
     concatenated: &["transports"],
 };
 
+fn require_route_map(mapping: &serde_yaml::Mapping) -> Result<(), serde_yaml::Error> {
+    if mapping
+        .get("routes")
+        .is_some_and(|value| !value.is_mapping())
+    {
+        return Err(serde::de::Error::custom(format!(
+            "routes: expected {}",
+            folders::MAP
+        )));
+    }
+    Ok(())
+}
+
 fn load_fragments(
     directory: &Path,
     sources: &SourceSnapshot,
@@ -1409,13 +1422,10 @@ fn load_fragments(
                 continue;
             }
         };
-        if mapping
-            .get("routes")
-            .is_some_and(|value| !value.is_mapping())
-        {
+        if let Err(source) = require_route_map(&mapping) {
             refusals.push(ConfigError::DecodeFragment {
                 path: path.clone(),
-                source: serde::de::Error::custom(format!("routes: expected {}", folders::MAP)),
+                source,
             });
             continue;
         }
@@ -1500,9 +1510,13 @@ fn decode_from(path: Option<&Path>, document: &[u8]) -> Result<GatewaydConfig, C
         path: path.map(Path::to_path_buf),
         source,
     };
+    let mapping = serde_yaml::from_slice::<serde_yaml::Mapping>(document);
+    if let Ok(mapping) = &mapping {
+        require_route_map(mapping).map_err(decode_error)?;
+    }
     // Keep typed diagnostics first, then catch duplicate keys that BTreeMap accepts but the serving digest refuses.
     let config = serde_yaml::from_slice(document).map_err(decode_error)?;
-    serde_yaml::from_slice::<serde_yaml::Mapping>(document).map_err(decode_error)?;
+    mapping.map_err(decode_error)?;
     Ok(config)
 }
 
@@ -2338,7 +2352,7 @@ fn resolve_with_service(
         .filter(|(p, _)| p.connection().is_some())
         .filter_map(|(_, f)| f.agent.clone())
         .collect();
-    if written.is_empty() {
+    if agent_ids.is_empty() {
         warnings.insert(FolderWarning::NobodyAnswered);
     }
     let agent_names = agent_ids.iter().map(ToString::to_string).collect();
