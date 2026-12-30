@@ -646,7 +646,14 @@ async fn a_rebound_comment_account_cannot_read_the_previous_writers_jobs_or_dm_h
     assert!(text_of(&fixture, 4).contains("private-request"));
     assert_eq!(fixture.tool_result("renamed").lines().next(), Some("1"));
     let directory = fixture.shutdown().await;
-    assert!(directory.path().join("state/running/job-1.jsonl").is_file());
+    assert!(
+        rusqlite::Connection::open(directory.path().join("state/state.sqlite"))
+            .unwrap()
+            .prepare("SELECT 1 FROM running WHERE name='job-1.jsonl'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
 
     audit.capture.clear();
     let mut settings = Settings::resumed();

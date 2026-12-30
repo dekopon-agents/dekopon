@@ -803,7 +803,7 @@ async fn report_runner(
         restored.follows,
         SystemTime::now(),
     )));
-    runner.running = crate::session::Folder::beside(&config.durable.as_ref().unwrap().path);
+    runner.running = crate::session::Folder::new(offers.durable_for_test().cloned());
     runner.jobs = Arc::new(
         crate::jobs::Jobs::new(4, Arc::clone(&runner.thread_owner))
             .with_folder(Arc::clone(&runner.running), offers.reserved_job_ids())
@@ -856,7 +856,7 @@ async fn restart_during_report(stopper: Option<ReportStop>) {
     lead.slack_room_text = Some(crate::transport::SlackRoomText::Authored(lead.text.clone()));
     let route = &routes.routes()[0];
     let key = route.follow_key(&lead.conversation);
-    let file = dir.join("state/running/job-1.jsonl");
+    let stored = || running_rows(&dir.join("state")).contains_key("job-1.jsonl");
     let mut other = native_message(CAROL, SECOND, SECOND, "Separate job.");
     other.conversation.kind = kind;
     let owner = crate::jobs::JobOwner::of(&other);
@@ -895,7 +895,7 @@ async fn restart_during_report(stopper: Option<ReportStop>) {
         model.wait_until_entered().await;
         let heard = model.prompt(2).pop().unwrap().1;
         assert!(heard.contains("[gateway: job 1 finished"), "{heard}");
-        assert!(file.is_file());
+        assert!(stored());
         if let Some(stop) = stopper {
             let separate = running
                 .jobs
@@ -941,13 +941,13 @@ async fn restart_during_report(stopper: Option<ReportStop>) {
                 model.interrupted.load(Ordering::SeqCst) == 1
             })
             .await;
-            assert!(!file.try_exists().unwrap());
+            assert!(!stored());
         } else {
             assert!(running.gate.stop_for_shutdown().is_empty());
         }
         finish_gateway(sender, task).await;
         assert_eq!(model.interrupted.load(Ordering::SeqCst), 1);
-        assert_eq!(file.try_exists().unwrap(), stopper.is_none());
+        assert_eq!(stored(), stopper.is_none());
     }
 
     let expected = if stopper.is_some() { "carol" } else { "bob" };

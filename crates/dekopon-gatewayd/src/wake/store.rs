@@ -1225,7 +1225,7 @@ impl NewsAdmission {
     pub(crate) fn admit(&self, selected: &[CommentKey]) -> Result<(), StoreFailed> {
         self.turn.admit(|| {
             let keys = self.store.admit_news(self, selected)?;
-            self.offer.record(&keys);
+            self.offer.selected(&keys);
             Ok(keys)
         })
     }
@@ -1481,7 +1481,11 @@ impl WakeStore {
         self.retire_jobs(&mut state, |job| job.id() == report)
     }
 
-    pub(crate) fn withdraw_jobs(&self, withdrawn: impl Fn(&JobReport) -> bool) -> Vec<JobReport> {
+    pub(crate) fn withdraw_jobs(
+        &self,
+        retired: &mut BTreeMap<JobId, Arc<crate::jobs::JobFile>>,
+        withdrawn: impl Fn(&JobReport) -> bool,
+    ) -> Vec<JobReport> {
         let reports: Vec<_> = self
             .state
             .lock()
@@ -1493,7 +1497,7 @@ impl WakeStore {
             .cloned()
             .collect();
         for file in reports.iter().flat_map(JobReport::files) {
-            file.remove();
+            retired.insert(file.id, Arc::clone(file));
         }
         reports
     }
@@ -1803,36 +1807,40 @@ impl WakeStore {
         admission: &NewsAdmission,
         selected: &[CommentKey],
     ) -> Result<Vec<CommentKey>, StoreFailed> {
-        self.mutate(Wake::settled_as, |wakes| {
-            let now = SystemTime::now();
-            let mut consumed = Vec::new();
-            for wake in wakes {
-                if let WakeKind::Subscription(subscription) = &mut wake.kind {
-                    if wake.next_at > now && subscription.comments {
-                        subscription.quotes.retain(|q| {
-                            if selected.contains(&q.key)
-                                && admission.offer.keys.contains(&(wake.id, q.key))
-                            {
-                                consumed.push(q.key);
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                    }
-                    if Some(wake.id) == admission.id
-                        && let Some(pending) = &mut wake.pending
-                        && pending.turn == admission.turn
-                    {
-                        subscription.admit(&admission.links);
-                        pending.delivery.text.clear();
-                        pending.delivery.cut = None;
-                        pending.offer = Offer::Consumed;
+        self.mutate_and_commit(
+            Wake::settled_as,
+            |wakes, _| {
+                let now = SystemTime::now();
+                let mut consumed = Vec::new();
+                for wake in wakes {
+                    if let WakeKind::Subscription(subscription) = &mut wake.kind {
+                        if wake.next_at > now && subscription.comments {
+                            subscription.quotes.retain(|q| {
+                                if selected.contains(&q.key)
+                                    && admission.offer.keys.contains(&(wake.id, q.key))
+                                {
+                                    consumed.push(q.key);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+                        if Some(wake.id) == admission.id
+                            && let Some(pending) = &mut wake.pending
+                            && pending.turn == admission.turn
+                        {
+                            subscription.admit(&admission.links);
+                            pending.delivery.text.clear();
+                            pending.delivery.cut = None;
+                            pending.offer = Offer::Consumed;
+                        }
                     }
                 }
-            }
-            consumed
-        })
+                consumed
+            },
+            |store, changes, keys| admission.offer.commit(store, changes, keys),
+        )
     }
 
     pub(crate) const fn bounds(&self) -> WakeBounds {
@@ -2506,12 +2514,25 @@ impl WakeStore {
         operation: impl Fn(&Wake) -> WakeOperation,
         change: impl FnOnce(&mut Vec<Wake>, &mut NextId) -> T,
     ) -> Result<T, StoreFailed> {
+        self.mutate_and_commit(operation, change, |store, changes, _| store.commit(changes))
+    }
+
+    fn mutate_and_commit<T>(
+        &self,
+        operation: impl Fn(&Wake) -> WakeOperation,
+        change: impl FnOnce(&mut Vec<Wake>, &mut NextId) -> T,
+        commit: impl FnOnce(
+            &DurableStore,
+            Vec<(ConversationKey, Change)>,
+            &T,
+        ) -> Result<(), StoreFailed>,
+    ) -> Result<T, StoreFailed> {
         let mut state = self.state.lock();
         let mut wakes = state.wakes.clone();
         let mut next_id = NextId(state.next_id);
         let result = change(&mut wakes, &mut next_id);
         if let Some(store) = &self.durable {
-            store.commit(changes(&state.wakes, &wakes))?;
+            commit(store, changes(&state.wakes, &wakes), &result)?;
         }
         let retained: std::collections::BTreeSet<_> = wakes.iter().map(|wake| wake.id).collect();
         for wake in &state.wakes {

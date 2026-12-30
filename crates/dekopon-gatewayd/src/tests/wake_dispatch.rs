@@ -984,7 +984,7 @@ impl Room {
         runner.jobs = Arc::new(
             crate::jobs::Jobs::new(4, Arc::clone(&runner.thread_owner))
                 .with_folder(
-                    crate::session::Folder::beside(&directory.path().join("state.sqlite")),
+                    crate::session::Folder::new(Some(Arc::clone(&durable))),
                     store.reserved_job_ids(),
                 )
                 .with_ended_jobs(Arc::clone(&store)),
@@ -1154,18 +1154,7 @@ impl Room {
                 .interrupted_jobs
                 .is_empty()
         );
-        fs::read_dir(self.directory.path().join("running"))
-            .into_iter()
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .as_ref()
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("job-")
-            })
-            .count()
+        self.durable.names("job-*.jsonl").len()
     }
 }
 

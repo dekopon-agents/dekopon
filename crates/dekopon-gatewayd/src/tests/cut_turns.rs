@@ -2,6 +2,10 @@ use super::*;
 use crate::session::PickUp;
 use serde::Deserialize as _;
 
+#[cfg(target_os = "linux")]
+#[path = "power_cut.rs"]
+mod power_cut;
+
 const GOES_ON: &str = "A restart cut this off. I'll pick it up again in a minute.";
 const WHEN_TOLD: &str = "A restart cut this off. Write \"go on\" and I'll pick it up.";
 const SEND_AGAIN: &str = "A restart cut this off. Please send it again.";
@@ -13,8 +17,31 @@ const BEFORE_ANSWER: &str =
 const GO_ON: &str = "[gateway: go on with the request above.";
 
 impl World {
-    fn running(&self) -> Vec<PathBuf> {
-        files_in(&self.directory.path().join("state").join("running"))
+    fn rows(&self) -> BTreeMap<String, String> {
+        let dir = self.directory.path().join("state");
+        if self.config["sessions"]["durable"].is_null() {
+            assert!(!dir.join("state.sqlite").exists());
+            return BTreeMap::new();
+        }
+        running_rows(&dir)
+    }
+
+    fn running(&self) -> Vec<String> {
+        self.rows().into_keys().collect()
+    }
+
+    fn replace(&self, name: &str, lines: &str) {
+        put_running(&durable_store(self.directory.path()), name, lines);
+    }
+
+    fn age(&self, name: &str, seconds: i64) {
+        durable_store(self.directory.path())
+            .hold_for_test()
+            .execute(
+                "UPDATE running SET written_ms=written_ms-?2 WHERE name=?1",
+                rusqlite::params![name, seconds * 1000],
+            )
+            .unwrap();
     }
 
     async fn turn_closed(&self) {
@@ -25,9 +52,14 @@ impl World {
     }
 
     fn written(&self) -> String {
-        self.running()
-            .iter()
-            .map(|path| fs::read_to_string(path).unwrap_or_default())
+        self.rows().into_values().collect()
+    }
+
+    fn lines(&self) -> Vec<Value> {
+        assert_eq!(self.running().len(), 1);
+        self.written()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     }
 
@@ -82,10 +114,7 @@ impl World {
     }
 
     fn told(&self) -> Vec<PickUp> {
-        let [path] = &self.running()[..] else {
-            panic!("one turn was cut");
-        };
-        journal_lines(path)
+        self.lines()
             .iter()
             .filter_map(|line| line.get("told"))
             .map(|line| PickUp::deserialize(line).unwrap())
@@ -130,13 +159,12 @@ impl World {
     }
 
     fn append(&self, lines: &[Value]) {
-        use std::io::Write as _;
-        let [path] = &self.running()[..] else {
+        let [name] = &self.running()[..] else {
             panic!("one turn was cut");
         };
-        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        let record = durable_store(self.directory.path()).running(name.clone());
         for line in lines {
-            writeln!(file, "{line}").unwrap();
+            record.append(line);
         }
     }
 }
@@ -208,11 +236,7 @@ async fn a_confirmed_restart_notice_survives_abandoned_cleanup() {
             1
         );
         assert_eq!(world.told(), [PickUp::ByItself]);
-        assert!(
-            !journal_lines(&world.running()[0])
-                .iter()
-                .any(|line| line.get("cut").is_some())
-        );
+        assert!(!world.lines().iter().any(|line| line.get("cut").is_some()));
         assert_eq!(world.scripts_here(), 2);
         world.see(|chats| {
             let calls: Vec<_> = chats
@@ -472,12 +496,7 @@ async fn a_turn_cut_too_long_ago_waits_for_the_person() {
         let world = World::new().await;
         let request = said(DIRECT, None, ASKER, "file the release notes");
         world.cut_in(how, &request).await;
-        let file = fs::File::options()
-            .append(true)
-            .open(&world.running()[0])
-            .unwrap();
-        file.set_modified(SystemTime::now() - Duration::from_secs(3700))
-            .unwrap();
+        world.age(&world.running()[0], 3700);
         let second = world.start().await;
         let expected = match how {
             End::Kill => vec![WHEN_TOLD],
@@ -731,7 +750,7 @@ async fn only_a_late_preview_taken_by_the_model_marks_its_post_after_a_cut() {
                 })
                 .unwrap();
             let (before, _) = written.split_once(staged).unwrap();
-            fs::write(&world.running()[0], format!("{before}{staged}\n")).unwrap();
+            world.replace(&world.running()[0], &format!("{before}{staged}\n"));
         }
         let check = |replay: String| {
             in_order(
@@ -992,10 +1011,17 @@ async fn a_picture_the_cut_turn_made_is_still_there_to_send() {
 
 #[tokio::test]
 async fn a_record_the_cut_turn_forgot_does_not_come_back_from_its_file() {
-    const DECISION: &str = "the friday deploy is approved";
     let mut world = World::new().await;
     world.config["routes"][0]["memory"]["forgetting"] = json!("on");
     let first = world.begin(End::Kill).await;
+    forget_during_script(&world).await;
+    first.end().await;
+    check_forgotten(&world).await;
+}
+
+const DECISION: &str = "the friday deploy is approved";
+
+async fn forget_during_script(world: &World) {
     let decided = said(DIRECT, None, ASKER, DECISION);
     world.say(&decided);
     world.answers(1).await;
@@ -1015,7 +1041,12 @@ async fn a_record_the_cut_turn_forgot_does_not_come_back_from_its_file() {
     ));
     world.asleep(4).await;
     assert!(world.written().contains(DECISION));
-    first.end().await;
+    world
+        .until("forget recorded", |w| w.written().contains("\"forgot\""))
+        .await;
+}
+
+async fn check_forgotten(world: &World) {
     let second = world.start().await;
     world.answers(3).await;
     let shown = world.shown();
@@ -1058,6 +1089,7 @@ async fn a_stored_file_is_read_with_a_field_and_a_line_that_this_release_does_no
     opening["turn"]["later"] = json!({"new": true});
     lines[0] = opening.to_string();
     lines.insert(1, json!({"later": 7}).to_string());
+    fs::create_dir(&folder).unwrap();
     fs::write(folder.join("turn-stored.jsonl"), lines.join("\n")).unwrap();
     let old = folder.join("turn-old.jsonl");
     fs::write(&old, STORED).unwrap();
@@ -1085,7 +1117,7 @@ async fn a_stored_file_is_read_with_a_field_and_a_line_that_this_release_does_no
     world
         .until("the turn is over", |world| world.running().len() == 1)
         .await;
-    assert_eq!(world.running(), [folder.join("job-3.jsonl")]);
+    assert_eq!(world.running(), ["job-3.jsonl"]);
     let counted: Vec<_> = world
         .logs
         .events_where("dekopon_gatewayd", &[("message", "gateway.cut_turns")])
@@ -1112,6 +1144,7 @@ async fn a_persons_stop_ends_the_turn_that_went_on_for_good() {
         if stored {
             dekopon_test_support::supply_worker();
             world.start().await.stop().await;
+            fs::create_dir(world.directory.path().join("state/running")).unwrap();
             fs::write(
                 world
                     .directory
@@ -1343,30 +1376,25 @@ async fn a_different_jobs_cut_report_does_not_restore_the_room() {
     let running = world
         .running()
         .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("turn-")
-        })
+        .filter(|path| path.starts_with("turn-"))
         .collect::<Vec<_>>();
     let [path] = &running[..] else {
         panic!("one report was cut");
     };
-    let written = fs::read_to_string(path).unwrap();
+    let written = &world.rows()[path];
     let (opening, rest) = written.split_once('\n').unwrap();
     let mut opening: Value = serde_json::from_str(opening).unwrap();
     let id = &mut opening["turn"]["origin"]["job"]["id"];
     assert_eq!(*id, 1);
     *id = json!(2);
-    fs::write(path, format!("{opening}\n{rest}")).unwrap();
-    let job = path.with_file_name("job-1.jsonl");
-    let written = fs::read_to_string(&job).unwrap();
+    world.replace(path, &format!("{opening}\n{rest}"));
+    let job = "job-1.jsonl";
+    let written = &world.rows()[job];
     let (header, rest) = written.split_once('\n').unwrap();
     let mut header: Value = serde_json::from_str(header).unwrap();
     assert_eq!(header["room"], "followed");
     header["room"] = json!("outside");
-    fs::write(job, format!("{header}\n{rest}")).unwrap();
+    world.replace(job, &format!("{header}\n{rest}"));
     let second = world.start().await;
     world.answers(3).await;
     let shown = world.shown();
@@ -1381,88 +1409,216 @@ async fn a_restart_returns_both_jobs_to_the_cut_turn_without_running_them_again(
     for how in [End::Kill, End::Stop] {
         let world = World::new().await;
         let first = world.begin(how).await;
-        let finished = "echo finished-$((10 + 1))";
-        let cut = "{ echo first-$((20 + 2)); echo second-$((30 + 3)); sleep 60; echo never; }";
-        world.see(|chats| {
-            chats
-                .scripted
-                .push_back(script_call(&format!("{finished} & {cut} & sleep 60")));
-        });
-        world.say(&said(DIRECT, None, ASKER, "run both checks"));
-        world
-            .until("both jobs wrote their output", |world| {
-                let written = world.written();
-                written.contains("finished-11")
-                    && written.contains("Succeeded")
-                    && written.contains("second-33")
-            })
-            .await;
+        both_jobs(&world).await;
         first.end().await;
-        world.logs.clear();
-        world.see(|chats| {
-            chats.scripted.extend([
-                script_call("jobs; jobs --result 1; jobs --result 2"),
-                script_call("echo fresh & wait"),
-                answer("only the second check needs work"),
-            ]);
-        });
-        let second = world.start().await;
-        world.answers(2).await;
-        let shown = world.shown();
-        in_order(
-            &shown,
-            &[
-                "run both checks",
-                NOTE,
-                GO_ON,
-                "1 was cut and 1 had ended without your seeing it. Nothing was run again.",
-                "job 1, ended before that: `jobs --result 1`",
-                "job 2, cut after",
-                "`jobs --result 2` has its script and what it had printed",
-                "[1] succeeded exit 0",
-                "[2] interrupted",
-                "[3]",
-                "fresh",
-            ],
-        );
-        assert_eq!(
-            shown
-                .matches("Of the jobs you had started in this chat")
-                .count(),
-            1,
-            "{shown}"
-        );
-        let results = shown
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|value| value.get("outcome").is_some())
-            .collect::<Vec<_>>();
-        let [one, two] = &results[..] else {
-            panic!("{shown}")
-        };
-        assert_eq!(one["script"], finished);
-        assert_eq!(one["outcome"], "succeeded");
-        assert_eq!(one["exit"], 0);
-        assert_eq!(one["output"], "finished-11");
-        assert_eq!(two["script"], cut);
-        assert_eq!(two["outcome"], "interrupted");
-        assert_eq!(two.get("exit"), Some(&Value::Null));
-        let output = two["output"].as_str().unwrap();
-        let printed = match how {
-            End::Kill => output,
-            End::Stop => output
-                .strip_suffix("\ndekopon-shell: script cancelled")
-                .unwrap_or(output),
-        };
-        assert_eq!(printed, "first-22\nsecond-33");
-        assert_eq!(world.scripts_here(), 2);
-        assert_eq!(
-            world.posted(),
-            [GOES_ON, "only the second check needs work"]
-        );
-        world.turn_closed().await;
-        second.stop().await;
+        check_both_jobs(&world, how).await;
     }
+}
+
+const FINISHED: &str = "echo finished-$((10 + 1))";
+const CUT_JOB: &str = "{ echo first-$((20 + 2)); echo second-$((30 + 3)); sleep 60; echo never; }";
+async fn both_jobs(world: &World) {
+    world.see(|chats| {
+        chats
+            .scripted
+            .push_back(script_call(&format!("{FINISHED} & {CUT_JOB} & sleep 60")));
+    });
+    world.say(&said(DIRECT, None, ASKER, "run both checks"));
+    world
+        .until("both jobs wrote their output", |world| {
+            let written = world.written();
+            written.contains("finished-11")
+                && written.contains("Succeeded")
+                && written.contains("second-33")
+        })
+        .await;
+}
+
+async fn check_both_jobs(world: &World, how: End) {
+    world.logs.clear();
+    world.see(|chats| {
+        chats.scripted.extend([
+            script_call("jobs; jobs --result 1; jobs --result 2"),
+            script_call("echo fresh & wait"),
+            answer("only the second check needs work"),
+        ]);
+    });
+    let second = world.start().await;
+    world.answers(2).await;
+    let shown = world.shown();
+    in_order(
+        &shown,
+        &[
+            "run both checks",
+            NOTE,
+            GO_ON,
+            "1 was cut and 1 had ended without your seeing it. Nothing was run again.",
+            "job 1, ended before that: `jobs --result 1`",
+            "job 2, cut after",
+            "`jobs --result 2` has its script and what it had printed",
+            "[1] succeeded exit 0",
+            "[2] interrupted",
+            "[3]",
+            "fresh",
+        ],
+    );
+    assert_eq!(
+        shown
+            .matches("Of the jobs you had started in this chat")
+            .count(),
+        1,
+        "{shown}"
+    );
+    let results = shown
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value.get("outcome").is_some())
+        .collect::<Vec<_>>();
+    let [one, two] = &results[..] else {
+        panic!("{shown}")
+    };
+    assert_eq!(one["script"], FINISHED);
+    assert_eq!(one["outcome"], "succeeded");
+    assert_eq!(one["exit"], 0);
+    assert_eq!(one["output"], "finished-11");
+    assert_eq!(two["script"], CUT_JOB);
+    assert_eq!(two["outcome"], "interrupted");
+    assert_eq!(two.get("exit"), Some(&Value::Null));
+    let output = two["output"].as_str().unwrap();
+    let printed = match how {
+        End::Kill => output,
+        End::Stop => output
+            .strip_suffix("\ndekopon-shell: script cancelled")
+            .unwrap_or(output),
+    };
+    assert_eq!(printed, "first-22\nsecond-33");
+    assert_eq!(world.scripts_here(), 2);
+    assert_eq!(
+        world.posted(),
+        [GOES_ON, "only the second check needs work"]
+    );
+    world.turn_closed().await;
+    second.stop().await;
+}
+
+async fn legacy_folder(world: &World) -> PathBuf {
+    dekopon_test_support::supply_worker();
+    let first = world.begin(End::Kill).await;
+    both_jobs(world).await;
+    first.end().await;
+    let state = world.directory.path().join("state");
+    let folder = state.join("running");
+    fs::create_dir(&folder).unwrap();
+    let rows = world.rows();
+    assert_eq!(rows.len(), 3);
+    for (name, lines) in rows {
+        fs::write(folder.join(name), lines).unwrap();
+    }
+    rusqlite::Connection::open(state.join("state.sqlite"))
+        .unwrap()
+        .execute_batch("DROP TABLE running; PRAGMA user_version=8;")
+        .unwrap();
+    folder
+}
+
+async fn check_import(world: &World, folder: &Path) {
+    check_both_jobs(world, End::Kill).await;
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+    world.logs.clear();
+    let third = world.start().await;
+    world.caught_up(1).await;
+    third.stop().await;
+    assert_eq!(world.asked().len(), 4);
+    assert_eq!(
+        world.posted(),
+        [GOES_ON, "only the second check needs work"]
+    );
+}
+
+fn waiting_quote(world: &World, root: &str) {
+    use crate::wake::{Anchor, WakeStore};
+    let message = main_box_stop::direct((ASKER, "d0123abc"), root, root, "watch");
+    let anchor = Anchor::from_inbound(&message, &journal_route()).unwrap();
+    let (store, _) = WakeStore::restored(
+        Some(&durable_store(world.directory.path())),
+        vec![],
+        None,
+        vec![],
+        Default::default(),
+    );
+    let now = SystemTime::now();
+    let mut watch = subscriptions::request(
+        subscriptions::subscription_target("acme/widget", 17),
+        "watch".into(),
+    );
+    watch.comments = true;
+    store
+        .subscribe(anchor, watch, now, subscriptions::FOLLOWED)
+        .unwrap();
+    store.quote(&subscriptions::visitor(7), now).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_quote_write_leaves_the_comment_on_the_subscription() {
+    let world = World::with_repeats().await;
+    let request = said(DIRECT, None, ASKER, "check the notes");
+    waiting_quote(&world, ts(&request));
+    durable_store(world.directory.path())
+        .hold_for_test()
+        .execute_batch(
+            "CREATE TRIGGER refuse_quote BEFORE INSERT ON running
+         WHEN instr(CAST(NEW.line AS TEXT), 'ferry-7') > 0
+         BEGIN SELECT RAISE(ABORT, 'quote refused'); END;",
+        )
+        .unwrap();
+    let running = world.start().await;
+    world.say(&request);
+    assert_store_failure(running).await;
+    let rows = durable_store(world.directory.path())
+        .restore(SystemTime::now())
+        .unwrap();
+    let crate::store::WakeRowKind::Subscription(watch) = &rows.wakes[0].1.kind else {
+        panic!("subscription lost");
+    };
+    assert_eq!(watch.quotes.len(), 1);
+    assert_eq!(watch.quotes[0].body, "ferry-7");
+}
+
+async fn assert_store_failure(running: Running) {
+    let ended = tokio::time::timeout(Duration::from_secs(20), running.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ended,
+        Err(crate::GatewaydError::Store(
+            crate::store::StoreError::Sqlite { .. }
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn a_failed_opening_stops_the_gateway_before_the_model_runs() {
+    let world = World::new().await;
+    durable_store(world.directory.path())
+        .hold_for_test()
+        .execute_batch(
+            "CREATE TRIGGER refuse_open BEFORE INSERT ON running
+         BEGIN SELECT RAISE(ABORT, 'opening refused'); END;",
+        )
+        .unwrap();
+    let running = world.start().await;
+    world.say(&said(DIRECT, None, ASKER, "check the notes"));
+    assert_store_failure(running).await;
+    assert!(world.asked().is_empty());
+    assert!(world.running().is_empty());
+}
+
+#[tokio::test]
+async fn upgrading_imports_both_jobs_and_the_cut_turn_once() {
+    let world = World::new().await;
+    let folder = legacy_folder(&world).await;
+    check_import(&world, &folder).await;
 }
 
 #[tokio::test]
@@ -1504,7 +1660,6 @@ async fn a_joined_or_waited_result_stays_until_the_turn_that_read_it_is_saved() 
 
 #[tokio::test]
 async fn a_nested_job_keeps_complete_lines_and_an_old_cut_expires() {
-    use std::io::Write as _;
     dekopon_test_support::supply_worker();
     let world = World::new().await;
     let first = world.begin(End::Kill).await;
@@ -1525,18 +1680,13 @@ async fn a_nested_job_keeps_complete_lines_and_an_old_cut_expires() {
         })
         .await;
     first.end().await;
-    let dir = world.running()[0].parent().unwrap().to_owned();
-    let parent = dir.join("job-1.jsonl");
-    fs::File::open(&parent)
-        .unwrap()
-        .set_modified(SystemTime::now() - Duration::from_secs(86_401))
-        .unwrap();
-    let mut child = fs::OpenOptions::new()
-        .append(true)
-        .open(dir.join("job-2.jsonl"))
-        .unwrap();
-    child.write_all(br#"{"Printed":"unfinished"#).unwrap();
-    drop(child);
+    let parent = "job-1.jsonl";
+    world.age(parent, 86_401);
+    let child = "job-2.jsonl";
+    world.replace(
+        child,
+        &format!(r#"{}{{"Printed":"unfinished"#, world.rows()[child]),
+    );
     world.see(|chats| {
         chats
             .scripted
@@ -1545,7 +1695,7 @@ async fn a_nested_job_keeps_complete_lines_and_an_old_cut_expires() {
     let second = world.start().await;
     world.answers(2).await;
     let shown = world.shown();
-    assert!(!parent.exists());
+    assert!(!world.rows().contains_key(parent));
     assert!(!shown.contains("job 1, cut after"), "{shown}");
     in_order(
         &shown,
@@ -1649,7 +1799,6 @@ async fn a_second_restart_reoffers_the_cut_report_in_a_shared_chat() {
 
 #[tokio::test]
 async fn saving_an_answer_after_a_kill_retires_the_jobs_that_turn_read() {
-    use std::io::Write as _;
     dekopon_test_support::supply_worker();
     for finish in ["wait", "sleep 1", "echo started"] {
         let world = World::new().await;
@@ -1675,21 +1824,17 @@ async fn saving_an_answer_after_a_kill_retires_the_jobs_that_turn_read() {
         let turn = world
             .running()
             .into_iter()
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("turn-")
-            })
+            .find(|path| path.starts_with("turn-"))
             .unwrap();
-        let mut file = fs::OpenOptions::new().append(true).open(turn).unwrap();
+        let file = durable_store(world.directory.path()).running(turn);
         for line in [
             json!({"item": {"assistant": {"text": "Done.", "original_bytes": 5}}}),
             json!({"answer": "Done."}),
             json!({"over": {"delivered": true, "said": "Done."}}),
         ] {
-            writeln!(file, "{line}").unwrap();
+            file.append(&line);
         }
+        drop(file);
         let posts = world.posted();
         let second = world.start().await;
         world.settled().await;

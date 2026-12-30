@@ -240,7 +240,46 @@ struct Untold {
 }
 
 #[derive(Default)]
-pub(crate) struct UntoldStops(BTreeMap<JobId, Untold>);
+pub(crate) struct UntoldStops {
+    jobs: BTreeMap<JobId, Untold>,
+    retired: Retire,
+}
+
+#[derive(Default)]
+pub(crate) struct Retire {
+    files: BTreeMap<JobId, Arc<JobFile>>,
+    pub(crate) replies: Vec<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl Retire {
+    pub(crate) fn finish(self) -> impl Future<Output = ()> {
+        let write =
+            (!self.files.is_empty()).then(|| dekopon_concurrency::offload(move || drop(self)));
+        async move {
+            if let Some(write) = write
+                && let Err(error) = write.await
+            {
+                dekopon_core::warn_event!(
+                    event: "gateway_job_file_failed",
+                    class: dekopon_core::TaskOutcome::from(error).category(),
+                    operation = "retire"
+                );
+            }
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+impl Drop for Retire {
+    fn drop(&mut self) {
+        for file in self.files.values() {
+            file.remove();
+        }
+    }
+}
 
 impl UntoldStops {
     // The conversation's key outlives a change of speaker or grants, so a job's script goes only to
@@ -251,7 +290,7 @@ impl UntoldStops {
         speaker: &JobOwner,
     ) -> impl Iterator<Item = Opening> {
         let (mut stopped, mut readable, mut kept) = (Vec::new(), Vec::new(), Vec::new());
-        for (&id, job) in &self.0 {
+        for (&id, job) in &self.jobs {
             let named = match job.caught {
                 Caught::Running => &mut stopped,
                 Caught::Unreported if job.owner == *speaker => &mut readable,
@@ -324,21 +363,30 @@ impl Row {
         }
     }
 
-    fn caught_by_stop(&mut self, children: Option<&mut StoppedChildren>) -> Option<Caught> {
-        if self.stop_running(Stop::Cancelled, children) {
+    fn caught_by_stop(
+        &mut self,
+        children: Option<&mut StoppedChildren>,
+        retired: &mut Retire,
+    ) -> Option<Caught> {
+        if self.stop_running(Stop::Cancelled, children, retired) {
             return Some(Caught::Running);
         }
         // The store may not hold this job's notice yet, so `announce` reads the stop here.
         self.report.is_owed().then(|| {
             self.report = Report::NotOwed;
-            if let Some(file) = &self.file {
-                file.remove();
+            if let Some(file) = self.file.take() {
+                retired.files.insert(file.id, file);
             }
             Caught::Unreported
         })
     }
 
-    fn stop_running(&mut self, stop: Stop, children: Option<&mut StoppedChildren>) -> bool {
+    fn stop_running(
+        &mut self,
+        stop: Stop,
+        children: Option<&mut StoppedChildren>,
+        retired: &mut Retire,
+    ) -> bool {
         match self.state {
             RowState::Running { .. } => {
                 if let Some(children) = children {
@@ -349,9 +397,9 @@ impl Row {
                     }
                 }
                 if *self.stop.get_or_insert(stop) != Stop::Shutdown
-                    && let Some(file) = &self.file
+                    && let Some(file) = self.file.take()
                 {
-                    file.remove();
+                    retired.files.insert(file.id, file);
                 }
                 if let Some(handle) = &self.cancel {
                     handle.cancel();
@@ -616,10 +664,9 @@ impl Jobs {
         folder: Arc<crate::session::Folder>,
         after: Option<JobId>,
     ) -> Self {
+        let reserved = folder.store.as_ref().map_or(0, |store| store.reserved_job);
+        self.table.get_mut().next = reserved.max(after.map_or(0, JobId::get)).saturating_add(1);
         self.folder = folder;
-        if let Some(after) = after {
-            self.table.get_mut().next = after.get().saturating_add(1);
-        }
         self
     }
 
@@ -797,13 +844,15 @@ impl Jobs {
     fn finish(&self, run: &JobRun, ended: Ended, permit: Permit) {
         let activity = run.tally.summary();
         let id = run.id;
+        let mut retired = Retire::default();
         let mut table = self.table.lock();
-        let finished = table.rows.iter_mut().find(|row| row.id == id).map(|row| {
+        let finished = (|| {
+            let row = table.rows.iter_mut().find(|row| row.id == id)?;
             if row.stop.is_none() && row.invitation_ended() {
-                row.stop_running(Stop::Cancelled, None);
+                row.stop_running(Stop::Cancelled, None, &mut retired);
                 row.ended_by_invitation = true;
             }
-            let outcome = match (row.stop, ended.ending) {
+            let outcome = |row: &Row| match (row.stop, ended.ending) {
                 (Some(Stop::Killed), _) => JobOutcome::Killed,
                 (Some(Stop::Cancelled), _) => JobOutcome::Cancelled,
                 (Some(Stop::Shutdown), _) if row.file.is_none() => JobOutcome::Cancelled,
@@ -829,15 +878,22 @@ impl Jobs {
             let mut subagents = dekopon_process::SubagentNotes::default();
             subagents.collect(&row.subagents(now, |entry| entry.id.is_some()));
             subagents.collect(&ended.subagents);
-            let result = Arc::new(JobResult {
+            let mut result = JobResult {
                 failed_commands: ended.failed_commands,
                 subagents: subagents.snapshot(),
-                outcome,
+                outcome: outcome(row),
                 exit: ended.exit,
                 output: ended.output,
                 assets: assets.unwrap_or_default(),
                 asset_errors: Vec::new(),
-            });
+            };
+            let after = now.saturating_duration_since(row.started);
+            if let Some(file) = &run.file {
+                parking_lot::MutexGuard::unlocked(&mut table, || file.end(&result, after));
+            }
+            let row = table.rows.iter_mut().find(|row| row.id == id)?;
+            result.outcome = outcome(row);
+            let result = Arc::new(result);
             if let Some(completion) = &run.completion {
                 completion.publish(&result);
             }
@@ -848,7 +904,7 @@ impl Jobs {
             };
             row.cancel = None;
             let waited = row.waiters > 0;
-            row.report = match (run.keeper, outcome) {
+            row.report = match (run.keeper, result.outcome) {
                 (
                     Keeper::Conversation,
                     JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Deadline,
@@ -865,14 +921,14 @@ impl Jobs {
                 )
                 | (Keeper::Run(_), _) => Report::NotOwed,
             };
-            (
+            Some((
                 result,
                 (waited, row.report.is_owed()),
                 Arc::clone(&row.text),
-                now.saturating_duration_since(row.started),
+                after,
                 (row.turn_received_at, row.invitation.clone()),
-            )
-        });
+            ))
+        })();
         if run.keeper.holds_a_stop() {
             table.last_ended = Some(tokio::time::Instant::now());
         }
@@ -882,9 +938,7 @@ impl Jobs {
         let noticed = finished
             .as_ref()
             .is_some_and(|(_, (_, noticed), ..)| *noticed);
-        if let (Some(file), Some((result, _, _, after, _))) = (&run.file, &finished) {
-            file.end(result, *after);
-        }
+        drop(retired);
         self.ended.notify_all();
         if let Some((result, (waited, _), text, after, (turn_received_at, invitation))) = finished {
             let outcome = result.outcome;
@@ -1078,6 +1132,7 @@ impl Jobs {
         };
         let mut interrupted = false;
         let mut collected = Vec::new();
+        let mut files = Vec::new();
         loop {
             let mut pending = false;
             for (answer, &id) in answers.iter_mut().zip(ids) {
@@ -1090,11 +1145,7 @@ impl Jobs {
                             if row.report != Report::WithTurn
                                 && let Some(file) = row.file.take()
                             {
-                                match recording {
-                                    Recording::Turn(turn) => turn.told_jobs(&[file]),
-                                    Recording::Job(parent) => parent.waited_for(&file),
-                                    Recording::None => file.remove(),
-                                }
+                                files.push(file);
                             }
                             if row.report != Report::WithTurn {
                                 collected.push(id);
@@ -1108,6 +1159,14 @@ impl Jobs {
                     },
                     Err(refusal) => *answer = Some(Err(refusal)),
                 }
+            }
+            if !files.is_empty() {
+                parking_lot::MutexGuard::unlocked(&mut waiters.table, || match recording {
+                    Recording::Turn(turn) => turn.told_jobs(&files),
+                    Recording::Job(parent) => files.iter().for_each(|file| parent.waited_for(file)),
+                    Recording::None => files.iter().for_each(|file| file.remove()),
+                });
+                files.clear();
             }
             if !pending || interrupted {
                 break;
@@ -1147,7 +1206,7 @@ impl Jobs {
             invited.insert(row.id);
             let ended_by_invitation = std::mem::take(&mut row.ended_by_invitation);
             let Some(caught) = row
-                .caught_by_stop(None)
+                .caught_by_stop(None, &mut untold.retired)
                 .or(ended_by_invitation.then_some(Caught::Running))
             else {
                 continue;
@@ -1158,7 +1217,7 @@ impl Jobs {
                 }
                 Caught::Unreported => {}
             }
-            untold.0.extend(row.untold(caught, Some(key)));
+            untold.jobs.extend(row.untold(caught, Some(key)));
         }
         drop(table);
         // The person's own stop runs first and names a finished job to their next turn only.
@@ -1168,7 +1227,7 @@ impl Jobs {
             }
         }
         if let Some(store) = &self.ended_jobs {
-            store.withdraw_jobs(|report| match report {
+            store.withdraw_jobs(&mut untold.retired.files, |report| match report {
                 JobReport::Finished(job) => job
                     .invitation
                     .as_ref()
@@ -1197,7 +1256,7 @@ impl Jobs {
             let mut children = StoppedChildren::default();
             let show = !was_ending && request.via == dekopon_agent::CancelVia::MainBox;
             let caught = row
-                .caught_by_stop(show.then_some(&mut children))
+                .caught_by_stop(show.then_some(&mut children), &mut untold.retired)
                 .or_else(|| {
                     (row.report == Report::WithScript).then(|| {
                         row.report = Report::NotOwed;
@@ -1218,11 +1277,11 @@ impl Jobs {
                 // The person's line counts it only if the store holds its notice.
                 Caught::Unreported => {}
             }
-            untold.0.extend(row.untold(caught, None));
+            untold.jobs.extend(row.untold(caught, None));
         }
         drop(table);
         if let Some(store) = &self.ended_jobs {
-            let withdrawn = store.withdraw_jobs(|report| {
+            let withdrawn = store.withdraw_jobs(&mut untold.retired.files, |report| {
                 let in_scope = match report {
                     JobReport::Finished(job) => {
                         scope.includes(job.turn_received_at, job.invitation.is_some())
@@ -1311,24 +1370,33 @@ impl Jobs {
                 TellTo::Chat(told) => told == chat,
             })
             .collect();
-        (!stops.is_empty()).then_some(UntoldStops(stops))
+        (!stops.is_empty()).then_some(UntoldStops {
+            jobs: stops,
+            ..Default::default()
+        })
     }
 
-    pub(crate) fn keep_untold_stops(&self, stops: UntoldStops) {
-        self.untold_stops.lock().extend(stops.0);
+    pub(crate) fn keep_untold_stops(&self, stops: UntoldStops) -> Retire {
+        self.untold_stops.lock().extend(stops.jobs);
+        stops.retired
     }
 
     pub(crate) fn seal(&self) {
+        let mut retired = Retire::default();
         let mut table = self.table.lock();
         table.sealed = true;
         for row in &mut table.rows {
-            row.stop_running(Stop::Shutdown, None);
+            row.stop_running(Stop::Shutdown, None, &mut retired);
         }
     }
 
     pub(crate) fn kill(&self, owner: &JobOwner, id: JobId) -> Result<(), JobRefusal> {
+        let mut retired = Retire::default();
         let mut table = self.table.lock();
-        if !table.owned(owner, id)?.stop_running(Stop::Killed, None) {
+        if !table
+            .owned(owner, id)?
+            .stop_running(Stop::Killed, None, &mut retired)
+        {
             return Err(JobRefusal::Finished(id));
         }
         let mut group = BTreeSet::from([id]);
@@ -1336,7 +1404,7 @@ impl Jobs {
         for row in &mut table.rows {
             if row.starter.is_some_and(|starter| group.contains(&starter)) {
                 group.insert(row.id);
-                row.stop_running(Stop::Killed, None);
+                row.stop_running(Stop::Killed, None, &mut retired);
             }
         }
         Ok(())
@@ -2076,11 +2144,12 @@ impl ScopedRun {
 
 impl Drop for ScopedRun {
     fn drop(&mut self) {
+        let mut retired = Retire::default();
         let mut table = self.jobs.table.lock();
         table.runs.remove(&self.id);
         for row in &mut table.rows {
             if row.owner.keeper == Keeper::Run(self.id) {
-                row.stop_running(Stop::Cancelled, None);
+                row.stop_running(Stop::Cancelled, None, &mut retired);
             }
         }
         table.trim_results();
@@ -3162,7 +3231,8 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cut_helpers_steps_are_readable_only_by_its_job_owner() {
         let directory = crate::tests::temporary();
-        let folder = crate::session::Folder::beside(&directory.path().join("state.sqlite"));
+        let folder =
+            crate::session::Folder::new(Some(crate::tests::durable_store(directory.path())));
         let job = Job::start_in(quiet(), |context| context, Arc::clone(&folder)).await;
         let (claim, invocation) = job.run();
         let parent = job.parent(&claim, &invocation);

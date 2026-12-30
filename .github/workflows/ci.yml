@@ -274,6 +274,12 @@ jobs:
           python3 scripts/shard-tests.py build "${flags[@]}" --count 3 --output "$RUNNER_TEMP/suite"
           digest=$(sha256sum "$RUNNER_TEMP/suite/manifest.json" | cut -d' ' -f1)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Recover the gateway after ext4 power loss
+        run: |
+          binary=$(jq -er '.binaries["dekopon-gatewayd:lib:dekopon_gatewayd:crates/dekopon-gatewayd/src/lib.rs"].executable' "$RUNNER_TEMP/suite/manifest.json")
+          cd crates/dekopon-gatewayd
+          sudo env CARGO_PKG_NAME=dekopon-gatewayd CARGO_PKG_VERSION=fixture \
+            "$GITHUB_WORKSPACE/$binary" --ignored --exact tests::slack_missed::cut_turns::power_cut::full_sync_survives_power_loss
       - name: Test documentation
         if: github.event_name == 'push'
         run: python3 scripts/shard-tests.py group --group docs --output "$RUNNER_TEMP/docs"

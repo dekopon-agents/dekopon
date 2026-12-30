@@ -15,12 +15,30 @@ pub(crate) struct CutTurns {
     pub(crate) going_on: Vec<GoesOn>,
     pub(crate) job_rooms: BTreeMap<dekopon_process::JobId, SlackRoom>,
     pub(crate) told: Vec<Telling>,
+    retiring: Vec<tokio::sync::oneshot::Receiver<Running>>,
     cut: usize,
     unread: usize,
     expired: usize,
 }
 
 impl CutTurns {
+    fn defer(&mut self, mut file: CutFile) -> CutFile {
+        let (retire, dropped) = tokio::sync::oneshot::channel();
+        file.retire = Some(retire);
+        self.retiring.push(dropped);
+        file
+    }
+
+    pub(crate) fn retire_dropped(&mut self, sessions: &mut tokio::task::JoinSet<()>) {
+        for dropped in self.retiring.drain(..) {
+            sessions.spawn(async move {
+                if let Ok(record) = dropped.await {
+                    in_file(move || record.remove()).await;
+                }
+            });
+        }
+    }
+
     pub(crate) fn report(&self) {
         tracing::info!(
             name: "gateway.cut_turns",
@@ -105,12 +123,9 @@ struct Cut {
 }
 
 impl Cut {
-    fn read(bytes: &[u8], unread: &mut usize) -> Option<Self> {
+    fn read(lines: &[Vec<u8>], unread: &mut usize) -> Option<Self> {
         let mut cut: Option<Self> = None;
-        for line in bytes
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-        {
+        for line in lines.iter().filter(|line| !line.is_empty()) {
             match (serde_json::from_slice::<Line>(line), &mut cut) {
                 (Ok(Line::Turn(opening)), None) => cut = Some(Self::of(*opening)),
                 (Ok(line), Some(cut)) => cut.take(line),
@@ -402,17 +417,10 @@ impl Start<'_> {
         marks: &BTreeMap<String, Arc<crate::transport::marks::Marks>>,
     ) -> Result<CutTurns, crate::GatewaydError> {
         let mut turns = CutTurns::default();
-        let Some(dir) = &self.folder.dir else {
+        let Some(store) = &self.folder.store else {
             return Ok(turns);
         };
-        let mut found = match self.read(dir, &mut turns) {
-            Ok(found) => found,
-            Err(error) => {
-                failed("read", &error);
-                return Ok(turns);
-            }
-        };
-        // A second cut can retire the first file before read-back reaches its posts.
+        let mut found = self.read(store, &mut turns);
         for (_, _, cut) in &mut found {
             let anchor = &cut.opening.anchor;
             if let Some(chat) = marks.get(anchor.transport.as_str()) {
@@ -433,7 +441,7 @@ impl Start<'_> {
             .iter()
             .filter_map(|(_, _, cut)| cut.opening.resumes.clone())
             .collect();
-        found.retain(|(file, _, _)| !taken_up.contains(&file.name));
+        found.retain(|(file, _, _)| !taken_up.contains(&file.record.name));
         found.sort_by_key(|(_, _, cut)| cut.opening.began_ms);
         turns.cut = found
             .iter()
@@ -447,52 +455,28 @@ impl Start<'_> {
 
     fn read(
         &self,
-        dir: &Path,
+        store: &Arc<DurableStore>,
         turns: &mut CutTurns,
-    ) -> io::Result<Vec<(CutFile, SystemTime, Cut)>> {
-        use std::os::unix::fs::DirBuilderExt as _;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+    ) -> Vec<(CutFile, SystemTime, Cut)> {
         let mut found = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    failed("read", &error);
-                    continue;
-                }
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with(PREFIX) || !name.ends_with(SUFFIX) {
-                continue;
-            }
-            let file = CutFile::new(self.folder, name);
-            let read = entry
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .and_then(|written| Ok((written, fs::read(entry.path())?)));
-            let (written, bytes) = match read {
+        for name in store.names("turn-*.jsonl") {
+            let file = CutFile::new(self.folder, store.running(name));
+            let (written, lines) = match file.record.read() {
                 Ok(read) => read,
-                Err(error) => {
-                    failed("read", &error);
-                    file.keep();
-                    continue;
-                }
+                Err(crate::store::StoreFailed) => break,
             };
             if self.since(written) > KEPT_FOR {
                 turns.expired += 1;
                 continue;
             }
-            match Cut::read(&bytes, &mut turns.unread) {
+            match Cut::read(&lines, &mut turns.unread) {
                 Some(cut) => found.push((file, written, cut)),
                 None => {
                     dekopon_core::warn_event!(event: "gateway_turn_file_dropped", class: "unreadable");
                 }
             }
         }
-        Ok(found)
+        found
     }
 
     fn since(&self, written: SystemTime) -> Duration {
@@ -511,12 +495,9 @@ impl Start<'_> {
             if delivered && let Origin::Wake { id } = cut.opening.origin {
                 turns.delivered.insert(id);
             }
-            if delivered
-                && let Saved::InItsChat = saved
-                && let Some(dir) = self.folder.directory()
-            {
+            if delivered && let Saved::InItsChat = saved {
                 for id in cut.jobs {
-                    crate::jobs::JobFile::retire(dir, id);
+                    crate::jobs::JobFile::retire(&file.record.store, id);
                 }
             }
             return;
@@ -525,11 +506,8 @@ impl Start<'_> {
             Saved::InItsChat => (true, Vec::new()),
             Saved::Nowhere(items) => (false, items),
         };
-        if kept
-            && !cut.saved
-            && let Some(path) = self.folder.path(&file.name)
-        {
-            note(&path, &Line::Saved);
+        if kept && !cut.saved {
+            file.record.append(&Line::Saved);
         }
         let own_row = match &cut.opening.origin {
             Origin::Subscription { id } => {
@@ -562,7 +540,7 @@ impl Start<'_> {
                         at: self.now,
                         asked: cut.opening.asked,
                         may_follow: cut.opening.may_follow,
-                        file: Arc::new(file),
+                        file: Arc::new(turns.defer(file)),
                         jobs: None,
                         owes_line: cut.opening.asked && cut.told.is_none(),
                         carried,
@@ -591,6 +569,7 @@ impl Start<'_> {
             Some(PickUp::WhenTold | PickUp::NothingKept) => false,
         };
         if cut.opening.asked && owed && cut.opening.has_address() {
+            let file = turns.defer(file);
             turns.told.push(Telling {
                 transport,
                 reply: cut.opening.anchor.reply,

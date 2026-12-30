@@ -1034,25 +1034,24 @@ impl Running {
         })
     }
 
-    fn stop(
-        &mut self,
-        via: CancelVia,
-        cancelled: &mut BTreeMap<String, StoppedAnswer>,
-    ) -> CancelOutcome {
-        self.cancellation
-            .cancel_with(StopBy::Owner(via), |children| {
-                if via == CancelVia::MainBox {
-                    let answer = cancelled
-                        .entry(self.native_conversation.key())
-                        .or_insert_with(|| StoppedAnswer {
-                            request: std::mem::take(&mut self.request),
-                            children: StoppedChildren::default(),
-                        });
-                    answer
-                        .children
-                        .stop(children.iter().filter_map(Weak::upgrade));
-                }
-            })
+    fn stop(&mut self, via: CancelVia, outcome: &mut StopOutcome) -> CancelOutcome {
+        self.cancellation.cancel_with(StopBy::Owner(via), |status| {
+            let (waiting, release) = tokio::sync::oneshot::channel();
+            status.retiring = Some(waiting);
+            outcome.retiring.push(release);
+            if via == CancelVia::MainBox {
+                let answer = outcome
+                    .cancelled
+                    .entry(self.native_conversation.key())
+                    .or_insert_with(|| StoppedAnswer {
+                        request: std::mem::take(&mut self.request),
+                        children: StoppedChildren::default(),
+                    });
+                answer
+                    .children
+                    .stop(status.children.iter().filter_map(Weak::upgrade));
+            }
+        })
     }
 
     fn new(
@@ -1190,6 +1189,7 @@ pub(crate) struct StoppedAnswer {
 
 pub(crate) struct StopOutcome {
     pub running: CancelOutcome,
+    pub retiring: Vec<tokio::sync::oneshot::Receiver<()>>,
     pub cancelled: BTreeMap<String, StoppedAnswer>,
     pub dropped: Vec<FollowUp>,
 }
@@ -1712,7 +1712,9 @@ impl SessionGate {
 
     #[cfg(test)]
     pub(crate) fn cancel(&self, request: &CancelRequest) -> StopOutcome {
-        self.cancel_owner_work(request, crate::transport::OwnerStop::All)
+        let mut stopped = self.cancel_owner_work(request, crate::transport::OwnerStop::All);
+        stopped.retiring.clear();
+        stopped
     }
 
     pub(crate) fn stop_for_shutdown(&self) -> Vec<FollowUp> {
@@ -1808,6 +1810,7 @@ impl SessionGate {
     ) -> StopOutcome {
         let mut outcome = StopOutcome {
             running: CancelOutcome::NoSession,
+            retiring: Vec::new(),
             cancelled: BTreeMap::new(),
             dropped: Vec::new(),
         };
@@ -1923,7 +1926,7 @@ impl Mailbox {
             } else if running.lead.person.canonical() != request.subject {
                 CancelOutcome::OtherSubject
             } else {
-                let result = running.stop(request.via, &mut outcome.cancelled);
+                let result = running.stop(request.via, outcome);
                 if result == CancelOutcome::AlreadyCancelled
                     && request.via == CancelVia::NativeStop
                     && let crate::transport::OwnerStop::All = scope
@@ -2353,6 +2356,7 @@ enum StopBy {
 }
 
 struct SessionStatus {
+    retiring: Option<tokio::sync::oneshot::Sender<()>>,
     phase: SessionState,
     children: Vec<Weak<Subagent>>,
 }
@@ -2394,6 +2398,7 @@ impl SessionCancellation {
             state: Arc::new(Mutex::new(
                 "session.state",
                 SessionStatus {
+                    retiring: None,
                     phase: SessionState::Running,
                     children: Vec::new(),
                 },
@@ -2520,7 +2525,7 @@ impl SessionCancellation {
         self.cancel_with(by, |_| {})
     }
 
-    fn cancel_with(&self, by: StopBy, caught: impl FnOnce(&[Weak<Subagent>])) -> CancelOutcome {
+    fn cancel_with(&self, by: StopBy, caught: impl FnOnce(&mut SessionStatus)) -> CancelOutcome {
         let mut state = self.state.lock();
         match &mut state.phase {
             SessionState::Cancelled(_) => return CancelOutcome::AlreadyCancelled,
@@ -2543,7 +2548,7 @@ impl SessionCancellation {
             | SessionState::Completing(_) => {}
         }
         let passed_on = state.phase == SessionState::Completing(Completion::StreamStopRequested);
-        caught(&state.children);
+        caught(&mut state);
         self.stop_locked(state, by);
         if passed_on {
             CancelOutcome::AlreadyCancelled
@@ -3485,7 +3490,7 @@ async fn run_admitted(
     (admission, serving, sign): (SessionAdmission, &Serving, Option<WaitingSign>),
 ) -> SessionAdmission {
     let turn = runner.running.turn(&message);
-    let _closing = running::Closing(Arc::clone(&turn));
+    let closing = running::Closing(Arc::clone(&turn));
     if matches!(message.message_id, MessageId::Github(_))
         || message.trigger_instructions.is_some()
         || crate::wake::space_wake(&message)
@@ -3556,6 +3561,7 @@ async fn run_admitted(
         });
         crate::summary::outcome(outcome);
         receipts.finish(outcome);
+        running::in_file(move || drop(closing)).await;
         return admission;
     }
     if !outcome.is_answer() {
@@ -4075,6 +4081,10 @@ impl SessionSteers {
             let began = matches!(line, dekopon_agent::memory::TurnLine::Began { .. });
             let files = steers.store.inventory(&steers.access);
             steers.turn.observe(line, &files);
+            if steers.turn.store_failed() {
+                steers.cancellation.cancel(CancelSource::Operator);
+                return;
+            }
             if began {
                 steers.mark_taken();
             }
@@ -4084,7 +4094,6 @@ impl SessionSteers {
         })
     }
 
-    // A line that joined is in the turn's file before the chat's mark moves past it.
     fn keep(&self, before: usize, shown: &[Shown]) {
         let took: Vec<_> = self
             .raw_texts
@@ -6129,6 +6138,7 @@ async fn session_turn(
         .as_ref()
         .and_then(|store| crate::wake::store::NewsAdmission::for_message(store, message, offer));
     let run = move || {
+        let _probe_run = probe_run;
         tracing::dispatcher::with_default(&subscriber, || {
             let _entered = blocking_span.enter();
             let bind = |config: &Arc<ModelConfig>| {
@@ -7246,6 +7256,9 @@ async fn session_turn(
     if answered && let Ok(outcome) = &outcome {
         let (file, answer) = (Arc::clone(&turn), outcome.answer.clone());
         running::in_file(move || file.answers(answer)).await;
+        if turn.store_failed() {
+            return cut(&turn, shown_part(&progress)).await;
+        }
     }
     let delivery = end_reply(runner, message, &mut progress, &cancellation, terminal).await;
     if cancellation.source() == Some(CancelSource::Restart) && !delivery.accepted() {
@@ -7409,15 +7422,12 @@ async fn session_turn(
                 }
                 crate::follow::LeaveTarget::Invitation(id) => id,
             };
-            let left = invited.filter(|&id| {
-                runner
-                    .end_invitation(&table, &key, id, &CancelRequest::of(message))
-                    .is_some()
-            });
-            if left.is_some() {
+            if let Some(id) = invited
+                && let Some(stopped) =
+                    runner.end_invitation(&table, &key, id, &CancelRequest::of(message))
+            {
+                running::in_file(move || drop(stopped)).await;
                 release_thread_ownership(runner, message).await;
-            }
-            if let Some(id) = left {
                 match offload(move || table.finish_group_stop(&key, id)).await {
                     Ok(Ok(())) => tracing::info!(
                         name: "gateway.follow",
@@ -7602,6 +7612,10 @@ async fn end_reply(
         Terminal::Failed(line) => Some(crate::summary::excerpt(line)),
         Terminal::Silent => None,
     };
+    let retiring = cancellation.state.lock().retiring.take();
+    if let Some(mut pending) = retiring {
+        dekopon_concurrency::wait("stop.retire", pending.closed()).await;
+    }
     let delivery = progress.terminal(terminal).await;
     crate::summary::reply(answered, &delivery);
     runner

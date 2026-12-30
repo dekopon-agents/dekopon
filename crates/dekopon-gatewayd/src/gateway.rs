@@ -102,6 +102,11 @@ struct Stopped {
     jobs: Vec<jobs::StoppedJob>,
     still_ending: bool,
     questions: usize,
+}
+
+#[derive(Default)]
+struct StopEffects {
+    retired: jobs::Retire,
     edits: Vec<serde_json::Value>,
 }
 
@@ -112,6 +117,16 @@ enum FollowAtStop {
 }
 
 impl Stopped {
+    fn had_work(&self) -> bool {
+        match self.running {
+            CancelOutcome::Cancelled
+            | CancelOutcome::AlreadyCancelled
+            | CancelOutcome::FinishingStream
+            | CancelOutcome::Completing => true,
+            CancelOutcome::NoSession | CancelOutcome::OtherSubject => self.still_ending,
+        }
+    }
+
     fn needs_answer(&self) -> bool {
         !self.running.turn_answers()
             && (!self.dropped.is_empty() || !self.jobs.is_empty() || self.questions != 0)
@@ -823,7 +838,8 @@ impl Gateway {
         {
             dekopon_core::error_event!(event: "gateway_store_failed", class: "first-served");
         }
-        let cut = std::mem::take(&mut self.cut);
+        let mut cut = std::mem::take(&mut self.cut);
+        cut.retire_dropped(&mut sessions);
         for telling in cut.told {
             if let Some(driver) = self.drivers.get(telling.transport.as_str()) {
                 sessions.spawn(session::tell(Arc::clone(driver), telling));
@@ -1433,44 +1449,37 @@ impl Gateway {
             } else {
                 transport::OwnerStop::All
             };
-            let mut stopped = self.stop(&request, scope);
-            let edits = std::mem::take(&mut stopped.edits);
+            let (stopped, effects) = self.stop(&request, scope);
             if let Some(route) = followable.filter(|_| !room_stop) {
                 for_chat = self.stop_follow(sessions, route, &message, cause);
             }
-            if missed || (withdrew && !main_box) {
-                self.say(sessions, &request.transport, Vec::new(), edits);
-                message.tracking.taken();
-                return;
-            } else if main_box {
+            let transport = &request.transport;
+            if !missed && main_box {
                 if let Some((summary, quiet)) = stopped.by_thread() {
                     let mut lines = vec![(message, OutsideReply::Literal(summary))];
                     lines.extend(quiet.into_iter().map(stop::line));
-                    self.say(sessions, &request.transport, lines, edits);
+                    self.say(sessions, transport, lines, effects, || {});
                     return;
                 }
-                if withdrew {
-                    message.tracking.taken();
-                    return;
-                }
-            } else {
+            } else if !missed && !withdrew {
                 if stopped.needs_answer() {
-                    self.say_stopped(sessions, message, edits);
+                    self.say_stopped(sessions, message, effects);
                     return;
                 }
-                self.say(sessions, &request.transport, Vec::new(), edits);
-                let had_work = match stopped.running {
-                    CancelOutcome::Cancelled
-                    | CancelOutcome::AlreadyCancelled
-                    | CancelOutcome::FinishingStream
-                    | CancelOutcome::Completing => true,
-                    CancelOutcome::NoSession | CancelOutcome::OtherSubject => stopped.still_ending,
-                };
-                if had_work {
-                    message.tracking.finished(MessageOutcome::Cancelled);
+                if stopped.had_work() {
+                    self.say(sessions, transport, Vec::new(), effects, move || {
+                        message.tracking.finished(MessageOutcome::Cancelled)
+                    });
                     return;
                 }
             }
+            if missed || withdrew {
+                self.say(sessions, transport, Vec::new(), effects, move || {
+                    message.tracking.taken()
+                });
+                return;
+            }
+            self.say(sessions, transport, Vec::new(), effects, || {});
             if for_chat || (room_stop && message.addressed == Some(false)) {
                 return;
             }
@@ -1480,7 +1489,8 @@ impl Gateway {
                     sessions,
                     &request.transport,
                     vec![(message, reply)],
-                    Vec::new(),
+                    StopEffects::default(),
+                    || {},
                 );
                 return;
             }
@@ -1586,31 +1596,32 @@ impl Gateway {
 
     pub(crate) fn stop_by_button(&self, tasks: &mut JoinSet<()>, request: &CancelRequest) {
         if let StopPlace::Stream { through, .. } = request.place {
-            let stopped = self.stop(request, transport::OwnerStop::Through(through));
-            self.say(tasks, &request.transport, Vec::new(), stopped.edits);
+            let (_, effects) = self.stop(request, transport::OwnerStop::Through(through));
+            self.say(tasks, &request.transport, Vec::new(), effects, || {});
             return;
         }
-        let mut stopped = self.stop(request, transport::OwnerStop::All);
-        let edits = std::mem::take(&mut stopped.edits);
+        let (stopped, effects) = self.stop(request, transport::OwnerStop::All);
         if stopped.needs_answer()
             && let Some(message) = stopped.answer_under()
         {
-            self.say_stopped(tasks, message, edits);
+            self.say_stopped(tasks, message, effects);
         } else {
-            self.say(tasks, &request.transport, Vec::new(), edits);
+            self.say(tasks, &request.transport, Vec::new(), effects, || {});
         }
     }
 
-    fn stop(&self, request: &CancelRequest, scope: transport::OwnerStop) -> Stopped {
+    fn stop(&self, request: &CancelRequest, scope: transport::OwnerStop) -> (Stopped, StopEffects) {
         // The turn goes first: once it's cancelled it starts no more jobs, so the jobs found next are all of them.
         let session::StopOutcome {
             running,
             cancelled,
             dropped,
+            retiring,
         } = self.runner.gate.cancel_owner_work(request, scope);
         let dropped = dropped.into_iter().map(|queued| queued.message).collect();
         let (jobs, untold) = self.runner.jobs.cancel_owner_work(request, scope);
-        self.runner.jobs.keep_untold_stops(untold);
+        let mut retired = self.runner.jobs.keep_untold_stops(untold);
+        retired.replies = retiring;
         let (ending, jobs): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| job.was_ending);
         let (questions, edits) = self
             .drivers
@@ -1633,26 +1644,23 @@ impl Gateway {
                 "gateway.session.stop.ignored"
             ),
         }
-        Stopped {
-            running,
-            cancelled,
-            dropped,
-            jobs,
-            still_ending: !ending.is_empty(),
-            questions,
-            edits,
-        }
+        (
+            Stopped {
+                running,
+                cancelled,
+                dropped,
+                jobs,
+                still_ending: !ending.is_empty(),
+                questions,
+            },
+            StopEffects { retired, edits },
+        )
     }
 
-    fn say_stopped(
-        &self,
-        tasks: &mut JoinSet<()>,
-        message: InboundMessage,
-        edits: Vec<serde_json::Value>,
-    ) {
+    fn say_stopped(&self, tasks: &mut JoinSet<()>, message: InboundMessage, effects: StopEffects) {
         let transport = message.transport.clone();
         let line = stop::line(message);
-        self.say(tasks, &transport, vec![line], edits);
+        self.say(tasks, &transport, vec![line], effects, || {});
     }
 
     // One stop takes one permit whatever it ended, so a nearly full pool still tells every thread.
@@ -1661,17 +1669,19 @@ impl Gateway {
         tasks: &mut JoinSet<()>,
         transport: &str,
         lines: Vec<(InboundMessage, OutsideReply)>,
-        edits: Vec<serde_json::Value>,
+        StopEffects { retired, edits }: StopEffects,
+        after: impl FnOnce() + Send + 'static,
     ) {
-        if lines.is_empty() && edits.is_empty() {
-            return;
-        }
-        if let Some(driver) = self.drivers.get(transport).cloned()
+        if (!lines.is_empty() || !edits.is_empty())
+            && let Some(driver) = self.drivers.get(transport).cloned()
             && let Some(permit) = self.runner.gate.refusal()
         {
+            let done = retired.finish();
             tasks.spawn(
                 async move {
                     let _permit = permit;
+                    done.await;
+                    after();
                     for (message, reply) in lines {
                         session::deliver_outside_session(&driver, &message, reply)
                             .instrument(message.receive_span.clone())
@@ -1686,8 +1696,20 @@ impl Gateway {
                 .instrument(tracing::Span::current()),
             );
         } else {
-            for (message, _) in lines {
-                message.tracking.finished(MessageOutcome::Cancelled);
+            let finish = move || {
+                after();
+                for (message, _) in lines {
+                    message.tracking.finished(MessageOutcome::Cancelled);
+                }
+            };
+            if retired.is_empty() {
+                finish();
+            } else {
+                let done = retired.finish();
+                tasks.spawn(async move {
+                    done.await;
+                    finish();
+                });
             }
             if !edits.is_empty() {
                 dekopon_core::warn_event!(event: "slack_question_edit_failed", class: "busy");
@@ -1808,14 +1830,14 @@ impl Gateway {
         else {
             return;
         };
-        self.runner.jobs.keep_untold_stops(untold);
+        let retired = self.runner.jobs.keep_untold_stops(untold);
         stops.spawn(
             persist_follow_leave(
                 Arc::clone(table),
                 key,
                 route.route_index,
                 cause,
-                Some(invitation),
+                Some((invitation, retired)),
             )
             .in_current_span(),
         );
@@ -2323,7 +2345,7 @@ fn persist_follow_leave(
     key: String,
     route: usize,
     cause: follow::LeaveCause,
-    invitation: Option<u64>,
+    invitation: Option<(u64, jobs::Retire)>,
 ) -> impl Future<Output = ()> {
     tracing::info!(
         name: "gateway.follow",
@@ -2333,13 +2355,15 @@ fn persist_follow_leave(
         route },
         "gateway.follow"
     );
+    let leave = offload(move || match invitation {
+        Some((invitation, retired)) => {
+            drop(retired);
+            table.finish_group_stop(&key, invitation)
+        }
+        None => table.leave(&key),
+    });
     async move {
-        match offload(move || match invitation {
-            Some(invitation) => table.finish_group_stop(&key, invitation),
-            None => table.leave(&key),
-        })
-        .await
-        {
+        match leave.await {
             Ok(Ok(())) => {}
             _ => dekopon_core::warn_event!(
                 audit.event = "gateway.follow",

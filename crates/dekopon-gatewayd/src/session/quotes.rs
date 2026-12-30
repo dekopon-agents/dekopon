@@ -131,14 +131,27 @@ impl Offer {
             .collect()
     }
 
-    pub(crate) fn record(&self, keys: &[CommentKey]) {
+    pub(crate) fn commit(
+        &self,
+        store: &crate::store::DurableStore,
+        changes: Vec<(crate::store::ConversationKey, crate::store::Change)>,
+        keys: &[CommentKey],
+    ) -> Result<(), crate::store::StoreFailed> {
+        let record = self.file.as_ref().and_then(|file| file.history_record());
+        store.commit_with(changes, |tx| {
+            if let Some(record) = record {
+                let rows = record.rows(tx);
+                for quote in self.items.iter().filter(|q| keys.contains(&q.key)) {
+                    rows.append(&running::Line::Item(Item::Quote(quote.kept.clone())))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn selected(&self, keys: &[CommentKey]) {
         if !keys.is_empty() {
             self.reminder.get_or_init(|| Reminder::Pending);
-        }
-        if let Some(file) = &self.file {
-            for quote in self.items.iter().filter(|q| keys.contains(&q.key)) {
-                file.write(running::Line::Item(Item::Quote(quote.kept.clone())));
-            }
         }
     }
 
