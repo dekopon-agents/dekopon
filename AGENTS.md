@@ -242,6 +242,10 @@ that line.
 
 ## Rust guidelines
 
+General Rust rules belong in xrl/agents'
+[RUST_STYLE.md](https://github.com/xrl/agents/blob/main/RUST_STYLE.md): open the pull request there.
+Don't edit the copies here.
+
 These rules set the style for any agent that writes Dekopon's Rust. Where a rule and the surrounding
 code disagree, match the code and say so in the PR. Keep the lints in [`Cargo.toml`](Cargo.toml)
 and [`clippy.toml`](clippy.toml). Use a site `#[expect(…, reason)]` for an exception.
