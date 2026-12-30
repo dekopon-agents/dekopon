@@ -216,7 +216,7 @@ impl Plan {
         text
     }
 
-    pub(super) fn block(&self) -> Value {
+    pub(super) fn block(&self, block_id: &str) -> Value {
         let tasks: Vec<_> = self
             .tasks()
             .enumerate()
@@ -228,7 +228,7 @@ impl Plan {
                 })
             })
             .collect();
-        json!({"type": "plan", "title": self.title(), "tasks": tasks})
+        json!({"type": "plan", "block_id": block_id, "title": self.title(), "tasks": tasks})
     }
 }
 
@@ -266,7 +266,7 @@ mod tests {
             {"task_id":"1", "title":"A · 7s", "status":"complete"},
             {"task_id":"2", "title":format!("{title} · 1m 5s"), "status":"complete"},
         ]);
-        assert_eq!(plan.block()["tasks"], tasks);
+        assert_eq!(plan.block("id")["tasks"], tasks);
         assert_eq!(
             steps.card(0, Phase::Finished).block("title", "id")["tasks"],
             tasks
@@ -335,7 +335,7 @@ mod tests {
                 {"task_id":"3", "title":"Write", "status":status},
             ]);
             for _ in 0..2 {
-                assert_eq!(shown.block()["tasks"], tasks);
+                assert_eq!(shown.block("id")["tasks"], tasks);
                 assert_eq!(
                     shown.fallback(),
                     format!(

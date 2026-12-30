@@ -6,7 +6,7 @@ use super::{
 use crate::transport::{
     MessageRef, ProgressMessage as _,
     slack::{
-        WorkingCard,
+        SlackReplier, WorkingCard,
         card::{Phase, Steps},
         plan::Plan,
     },
@@ -133,7 +133,19 @@ impl Posted {
             }
         }
     }
-    fn text(&self, index: usize, phase: Phase, elapsed: Duration) -> Option<ProgressText> {
+    fn text(
+        &self,
+        slack: &SlackReplier,
+        index: usize,
+        phase: Phase,
+        elapsed: Duration,
+    ) -> Option<ProgressText> {
+        let block_id = || match self.messages.get(index).map(|(_, shown)| shown) {
+            Some(ProgressText::Plan { block_id, .. } | ProgressText::Card { block_id, .. }) => {
+                *block_id
+            }
+            Some(ProgressText::Line(_)) | None => slack.next_plan_block_id(),
+        };
         match &self.list {
             List::Hidden => None,
             List::Checklist(plan) if index == 0 => {
@@ -146,7 +158,11 @@ impl Posted {
                     Phase::Stopped => plan.stop(),
                     Phase::Working | Phase::Retrying(_) => {}
                 }
-                Some(plan.into())
+                Some(ProgressText::Plan {
+                    block_id: block_id(),
+                    fallback: plan.fallback(),
+                    plan,
+                })
             }
             List::Checklist(_) => None,
             List::Cards(steps) => {
@@ -156,6 +172,7 @@ impl Posted {
                 }
                 let card = steps.card(index, phase);
                 Some(ProgressText::Card {
+                    block_id: block_id(),
                     title: card.title(elapsed),
                     card,
                 })
@@ -226,12 +243,15 @@ impl Posted {
         }
     }
     pub async fn show(&mut self, chat: &Chat, elapsed: Duration) {
+        let Some(slack) = chat.inputs.driver.slack() else {
+            return;
+        };
         self.dirty = false;
         self.held = None;
         let phase = self.retry.map_or(Phase::Working, Phase::Retrying);
         let last = self.messages.len().saturating_sub(1);
         for index in last..=self.messages.len() {
-            let Some(text) = self.text(index, phase, elapsed) else {
+            let Some(text) = self.text(slack, index, phase, elapsed) else {
                 break;
             };
             if self
@@ -269,7 +289,8 @@ impl Posted {
                 let Some((message, _)) = self.messages.first() else {
                     return;
                 };
-                let Some(text) = self.text(0, ending.unwrap_or(Phase::Stopped), elapsed) else {
+                let Some(text) = self.text(slack, 0, ending.unwrap_or(Phase::Stopped), elapsed)
+                else {
                     return;
                 };
                 if matches!(&text, ProgressText::Plan { plan, .. } if plan.is_complete()) {
@@ -301,7 +322,7 @@ impl Posted {
         let until = Instant::now() + LAST_POSTS;
         for index in self.messages.len().saturating_sub(1)..count {
             loop {
-                let Some(text) = self.text(index, phase, elapsed) else {
+                let Some(text) = self.text(slack, index, phase, elapsed) else {
                     return;
                 };
                 if let Some((_, shown)) = self.messages.get(index) {

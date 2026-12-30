@@ -5,22 +5,21 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use crate::transport::slack::{card::Card, plan::Plan};
+use crate::transport::slack::{PlanBlockId, card::Card, plan::Plan};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ProgressText {
     Line(String),
-    Plan { plan: Plan, fallback: String },
-    Card { card: Card, title: String },
-}
-
-impl From<Plan> for ProgressText {
-    fn from(plan: Plan) -> Self {
-        Self::Plan {
-            fallback: plan.fallback(),
-            plan,
-        }
-    }
+    Plan {
+        plan: Plan,
+        fallback: String,
+        block_id: PlanBlockId,
+    },
+    Card {
+        card: Card,
+        title: String,
+        block_id: PlanBlockId,
+    },
 }
 
 impl ProgressText {
