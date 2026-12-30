@@ -8,7 +8,8 @@
 
 // Intentional differences from Bash:
 // - Agent diagnostics include [N] after &, failed command names and the reason set -e stopped a script.
-// - Pipeline stderr follows stdout, and a syntax error on any line prevents the entire script from running.
+// - Pipeline diagnostics follow stdout unless a redirect joins the streams.
+// - A syntax error on any line prevents the entire script from running.
 // - The last stage of a pipe (including while read) keeps its variables.
 // - Outside $(...), nounset exits 1 instead of 127, as does wait for an unknown job.
 
@@ -172,6 +173,108 @@ fn file_input_and_piping_both_streams_match_bash() {
         compare_result(
             &format!("printf 'b\\na\\n' > f; {script}"),
             Diagnostics::Compare,
+        );
+    }
+}
+
+#[test]
+fn an_inner_pipeline_inherits_the_enclosing_redirect_as_in_bash() {
+    let group = r#"{ printf 'x\ny\n' | while read l; do echo "p $l" >&2; echo "$l"; done; }"#;
+    for script in [
+        format!("{group} 2>&1 | tail -n 1"),
+        format!("f() {group}; f >log 2>&1; cat log"),
+        format!(r#"echo "$({group} 2>&1)""#),
+        format!(r#"echo "$({group} 2>&1 | tail -n 1)""#),
+        format!("{{ {group}; }} 2>&1 | cat"),
+        format!("{group} 2>/dev/null"),
+        format!("{group} 2>err; echo ---; cat err"),
+        r#"{ echo x | { read l; echo progress >&2; echo "$l"; false; }; } 2>&1"#.to_owned(),
+    ] {
+        compare_result(&script, Diagnostics::Compare);
+    }
+}
+
+#[test]
+fn an_inner_pipeline_reports_errors_before_later_inputs_as_in_bash() {
+    for script in [
+        "{ echo result | head -n 1 missing -; } 2>&1 | tail -n 1",
+        r"echo result >ok; { printf 'missing\nok\n' | xargs -n 1 cat; } 2>&1 | tail -n 1",
+        "echo result >ok; { echo x | cat ok missing ok; } >log 2>&1; sed 's/.*missing.*/missing/' log",
+        r#"echo "$({ echo result | head -n 1 missing -; } 2>&1)" | tail -n 1"#,
+        "{ echo x | type echo ./missing true; } 2>&1 | sed 's/.*missing.*/missing/'",
+        r#"declare -A m; k=; { echo x | echo "${m[$k]:-result}"; } 2>&1 | tail -n 1"#,
+    ] {
+        compare_result(script, Diagnostics::Compare);
+    }
+}
+
+#[test]
+fn a_redirected_pipeline_keeps_output_and_file_errors_in_operand_order_as_in_bash() {
+    for command in ["head -n 1", "grep result"] {
+        for operands in ["- missing", "missing -"] {
+            let pipeline = format!("echo result | {command} {operands} >log");
+            compare_result(
+                &format!(
+                    "{pipeline} 2>&1; status=$?; sed 's/.*missing.*/missing/' log; exit $status"
+                ),
+                Diagnostics::Compare,
+            );
+            for separate in [
+                format!("{pipeline} 2>err; status=$?"),
+                format!("{{ {pipeline}; status=$?; }} >err 2>&1"),
+            ] {
+                compare_result(
+                    &format!(
+                        "{separate}; cat log; echo ---; sed 's/.*missing.*/missing/' err; exit $status"
+                    ),
+                    Diagnostics::Compare,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_separate_redirect_inside_a_shared_group_defers_lines_until_all_inputs_are_read() {
+    let result = run("{ echo result | head -n 1 - log >log; } >outer 2>&1; cat log");
+    assert_eq!(
+        result.output,
+        "==> standard input <==\nresult\n\n==> log <=="
+    );
+}
+
+#[test]
+fn xargs_reports_a_child_diagnostic_before_the_next_child_writes() {
+    let result = run("{ echo bogus list | xargs -n 1 probe; } 2>&1");
+    assert_eq!(result.exit_code.get(), 123);
+    assert_eq!(
+        result.output,
+        "error: unrecognized subcommand 'bogus'\n\nUsage: probe <COMMAND>\n[\"a\",\"b\"]"
+    );
+}
+
+#[test]
+fn an_inner_pipeline_spends_one_stderr_budget_across_flushes() {
+    let script = r#"{ printf '1\n2\n3\n' | while read l; do
+        echo "processing input line number #$l" >&2
+        echo "$l"
+    done; } >log 2>&1; sed 's/^processing.*#/p /' log | tr '\n' ':'"#;
+    compare_result(script, Diagnostics::Compare);
+    for limits in [
+        Limits {
+            max_output_lines: 2,
+            ..Limits::default()
+        },
+        Limits {
+            max_output_bytes: 64,
+            ..Limits::default()
+        },
+    ] {
+        let result = run_with(script, limits);
+        assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+        assert_eq!(
+            result.output,
+            "p 1:1:p 2:2:3:... redirected diagnostics truncated ...:"
         );
     }
 }
