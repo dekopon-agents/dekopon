@@ -361,8 +361,6 @@ gateway:
   # job; 0 stops at once. terminationGracePeriodSeconds must cover it.
   shutdownWaitSeconds: 600
 
-  # Size route limits and generation.maxOutputTokens for the work.
-  # See https://github.com/dekopon-agents/dekopon/blob/main/docs/deploy.md#route-and-model-limits
   config:
     inline: ""
     existingSecret: ""

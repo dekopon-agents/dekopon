@@ -1,29 +1,31 @@
 # Development
 
-[`ci.yml`](../.github/workflows/ci.yml) is the gate list; run its steps for what you touched.
+[`ci.yml`](../.github/workflows/ci.yml) is the list of checks.
+[CONTRIBUTING.md](../CONTRIBUTING.md#development-setup) has the everyday commands.
 
 ## Validation
 
-As root, `a_rotated_credential_completes_the_turn_when_the_write_fails` cannot set up its failure.
+Don't run the tests as root. `a_rotated_credential_completes_the_turn_when_the_write_fails` needs a
+folder it can't write to, and root can write anywhere.
 
 ## Provider contract or host
 
-The providers under `examples/providers/` share one Cargo workspace. Root commands don't reach it, nor
-does the root `[patch]` of `tracing-core`. Never edit a checked `.wasm`: rebuild it with its
-`build.sh`, pinned by `rust-toolchain.toml` and `ci/toolchain.env`;
-[`wit-package.yml`](../.github/workflows/wit-package.yml) fails on a changed byte. Git holds neither
-gateway provider, since it can't merge them. WIT mirrors stay byte-identical (the `wit_mirror` and
-`host` tests list them), and a changed contract takes a new package version.
+The providers under `examples/providers/` share a Cargo workspace of their own. Root commands don't
+reach it, and neither does the root `[patch]` of `tracing-core`.
 
-The `gh` and follow providers live in their own repositories;
-`ci/fetch-external-provider-components.sh examples/providers` installs the pinned releases core
-tests read. After a fixture bump a fresh worktree holds stale copies: refetch before bisecting.
+Never edit a checked-in `.wasm`. Rebuild it with its `build.sh`: CI compares the bytes. Git doesn't
+hold the two gateway providers, because it can't merge them.
+`ci/fetch-external-provider-components.sh examples/providers` builds those and downloads the pinned
+`gh` and follow providers, which live in their own repositories. When a pin moves, an older checkout
+still holds the old copies, so run it again before you look for a bug.
+
+A changed WIT contract takes a new package version, in every copy of the file.
 
 ### Memory-optimized Wasmtime
 
-The Raspberry Pi runs an ARM64 build against a [Wasmtime fork](../.cargo/wasmtime-optimization.toml)
-that shrinks compiled-code memory. Cargo features cannot select a `[patch]`, so the build loads its
-own config, and a lock written for it, in a separate worktree:
+The Raspberry Pi runs an ARM64 build on a [Wasmtime fork](../.cargo/wasmtime-optimization.toml) that
+keeps compiled code smaller in memory. Cargo features can't choose a `[patch]`, so this build has
+its own configuration and its own lock file. Build it in a separate worktree:
 
 ```console
 git worktree add --detach ../dekopon-wasmtime-optimization HEAD
@@ -35,46 +37,37 @@ cargo --config .cargo/wasmtime-optimization.toml build --release --locked \
 
 ## Releases
 
-Feature pull requests never edit `CHANGELOG.md`. Each user-visible change is one unwrapped line,
-`Changelog: <Added|Changed|Deprecated|Removed|Fixed|Security>: <text>`, in the squash message's last
-block of such lines.
-
-1. Dispatch [Release from main](../.github/workflows/release-from-main.yml) on `main` with a tested
-   main commit SHA and both versions. Leave `publish_commit` empty. Review the changelog, version
-   diff and file list in the log. To correct a bullet, paste its text without `- ` into `original`,
-   enter the `replacement` and preview again.
-2. To publish, repeat those inputs with the full preview commit ID in `publish_commit`. Both tags
-   point to that child of the tested commit, which holds the versions and changelog; main is
-   unchanged. The next cut takes history from the tag and new changes since its parent.
-3. If prep fails before tagging, run [release prep](../scripts/release-prep.sh) with both versions,
-   the previous tags, pinned tools and warm Cargo caches.
-   Review and merge its edits, then dispatch **Cut release** on the merge with `v<version>` and
-   `dekopon-chart-<version>`, dry run first.
-
-Release tags publish only the [crates plugins need](../.github/release-crates.txt). If crates.io
-hits its daily limit before any crate for that version is published, the release warns and skips
-that version. A partial set fails. To finish it once the limit clears, dispatch **Release** with
-the tag and `publish_to_crates`.
-
-Each public crate needs a crates.io trusted publisher: `dekopon-agents/dekopon`, `release.yml`,
-environment `crates-io`. A new crate name cannot trust-publish its first version: publish once with
-an explicitly authorized scoped token, register the publisher, revoke the token. Tags and published
+Dispatch [Release from main](../.github/workflows/release-from-main.yml) on `main`; its inputs say
+how. Preview first, and read the changelog, the version change and the file list in the log. The
+release is a child of the commit you tested, so `main` itself doesn't change. Tags and published
 versions never move.
+
+If it fails before tagging, run [`scripts/release-prep.sh`](../scripts/release-prep.sh), merge what
+it changes, and dispatch **Cut release** on the merge, as a dry run first.
+
+A release publishes only the [crates that plugins need](../.github/release-crates.txt). crates.io
+limits how many a day:
+
+- If the limit comes before the first crate, the release warns and skips crates.io for that version.
+- If it comes partway, the release fails. Once the limit clears, dispatch **Release** with the tag
+  and `publish_to_crates` to finish.
+
+Each crate needs a trusted publisher on crates.io: `dekopon-agents/dekopon`, `release.yml`,
+environment `crates-io`. That can't publish the first version of a new crate name. Publish it once
+with a token made for that, add the publisher, and revoke the token.
 
 ### Homebrew tap GitHub App
 
-`GITHUB_TOKEN` cannot push to `dekopon-agents/homebrew-tap`, so the tap and website jobs mint a
-token from an organization App. Set it up once:
+`GITHUB_TOKEN` can't push to another repository, so the jobs that update the tap and the website use
+a GitHub App. Set it up once:
 
-1. Create the App, webhook off, with only **Contents: Read and write**.
-2. Generate a private key, shown once.
+1. Create the App in the organization, with its webhook off and only **Contents: Read and write**.
+2. Generate a private key. GitHub shows it once.
 3. Install the App on `homebrew-tap` and `dekopon-agents.github.io`.
-4. Add repository secrets `TAP_APP_ID` and `TAP_APP_PRIVATE_KEY`, the whole `.pem`.
-
-Each token expires within the hour, reaches one repository, and is the organization's.
+4. Add the repository secrets `TAP_APP_ID` and `TAP_APP_PRIVATE_KEY`, the whole `.pem`.
 
 ## Before opening a pull request
 
-Branch from current `main`, fill in the [template](../.github/pull_request_template.md) with the
-validation you ran, and use a conventional commit subject. Check required checks on the exact head
-you pushed.
+Branch from today's `main`, use a conventional commit subject, and fill in the
+[template](../.github/pull_request_template.md) with the checks you ran. After the push, look at the
+required checks on that exact commit.

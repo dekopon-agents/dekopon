@@ -1,167 +1,79 @@
 # Authorization
 
-List route permissions and web calls without a listed login.
+Cedar policies decide who may act. The broker's constraint sets and the secret map decide how far:
+which hosts, methods, sizes and login. No policy can widen them, and a capability without a
+constraint set is refused before Cedar is asked.
+
+To see what your settings add up to, for each person and place, run
 
 ```console
-dekopon-console access gatewayd.yaml broker.yaml --store DIR
+dekopon-console access gatewayd.yaml broker.yaml
 ```
 
-Use the `DIR` from `dekopon-brokerd check --store`. Wildcards exclude earlier routes and named
-rooms. Reminders and jobs may differ. The report ignores login host, method and path limits.
-[Each request is checked again](#each-outbound-request-is-checked-again).
-
-## Cedar decides who; constraint sets decide how far
-
-[Cedar](../crates/dekopon-policy) cannot add hosts, raise limits or bind credentials.
-Missing constraint sets deny access before Cedar runs. Use a [Cedar fence](security-model.md#prompt-injection)
-to limit unattended commands.
-
-Storage requires chat scope. Only mapped channels use space storage. There and in their wakes,
-agent and instance storage require named memories. Reads enter room history.
+The report skips reminders and jobs. A listed login can still refuse a host, method or path.
 
 ## Subjects, attestation and principals
 
-The gateway's Unix UID needs attestation rights for every subject form.
-At least one [mapping](../crates/dekopon-brokerd/src/config.rs) must match. Matches must agree.
+The gateway says who sent a message, and the broker believes it for everyone its `attestor` grant
+covers. Name only the workspaces you serve.
 
-Pin `context.via` and `context.agent` to prevent grants crossing gateways or agents.
-Direct peers lack the required `via`.
+Pin `context.via` and `context.agent` in every permit. Without them, a grant meant for one agent
+holds for every agent that person can reach.
 
-Mapped channels require permits for space and speaker (the writer for watched comments).
-Other wakes there run as the space.
+In a channel mapped to a principal of its own, a call needs a permit for the channel and one for the
+person speaking. Reminders and watches there run as the channel alone, except that a comment a watch
+delivers needs its writer's permits too.
 
-## Tool lists
-
-Define `gh:reads` once for tool lists and Cedar (`action in Dekopon::Action::"gh:reads"`).
-Changing the group changes every rule and login grant that uses it.
-The wildcard `gh:*` includes writes.
-
-Grant `agent.prompt` separately. Lists add Cedar permits. In `team` and its threads,
-only Alice's list changes. `[]` grants nothing.
-
-```yaml
-actionGroups:
-  gh:reads: [gh.repo.read, gh.issue.read, gh.issue.list]
-toolSets:
-  read:    {agents: [reviewer], actions: ["gh:reads"], login: drn:secret:github/public}
-  comment: {agents: [reviewer], actions: [gh.issue.comment]}
-principals:
-  alice: {subjects: ["drn:slack:user:t0123abc:ualice"], use: [read, comment]}
-  bob:   {subjects: ["drn:slack:user:t0123abc:ubob"], use: [read]}
-rooms:
-  team: {transport: work, id: c0123abcd, use: {alice: [read]}}
-```
+A tool list (`toolSets`) writes permits for you, except the one for `agent.prompt`. A group such as
+`gh:reads` is shared by every rule and login that names it, so adding an action widens them all.
+`gh:*` includes writes.
 
 ## Conversation attributes
 
-Cedar requires `has` for optional [conversation attributes](../crates/dekopon-policy/src/lib.rs).
+A policy can pin a chat through `context.conversation`, as
+[`follow.cedar`](../examples/slack/follow.cedar) does. Send one message and copy its
+`conversation.container`, `conversation.id` and `conversation.thread` from the trace: on Slack, the
+workspace, the channel and the thread's first timestamp. Two channels can share a timestamp, so
+never pin a thread without its channel.
 
-| Transport | `container` | `id` | `thread` |
-|---|---|---|---|
-| [Slack](../crates/dekopon-gatewayd/src/transport/slack.rs) | team | channel | thread root timestamp (a top-level message is its own root) |
-| [Discord](../crates/dekopon-gatewayd/src/transport/discord.rs) | guild; none in a DM | channel or thread parent | the thread's channel id |
-| [Telegram](../crates/dekopon-gatewayd/src/transport/telegram.rs) | none | chat | topic |
-| [WhatsApp](../crates/dekopon-gatewayd/src/transport/whatsapp.rs) | `waba_id:phone_number_id` | sender | none |
-| [GitHub](../crates/dekopon-gatewayd/src/transport/github.rs) | owner | `owner.repo` | issue, pull request or discussion number, else [`repository`](../crates/dekopon-core/src/github.rs) |
-| [Fauxlack](../crates/dekopon-gatewayd/src/transport/fauxlack.rs) | server | channel | thread |
+## GitHub watches and comments
 
-Limit pull-request comments to one Slack thread.
+[`watches.cedar`](../examples/providers/gateway-actions/watches.cedar) keeps watches to the
+repositories you name, and lets one person's comments on one pull request reach the agent. For
+comments, also turn on issue comments in the GitHub webhook and in the transport's `receives`.
 
-```cedar
-@id("comments-stay-in-one-thread")
-forbid(principal, action == Dekopon::Action::"gh.pull-request.comment", resource)
-unless { context has transportKind && context.transportKind == "slack"
-      && context has conversation && context.conversation has container
-      && context.conversation has thread
-      && context.conversation.container == "t0123abcd"
-      && context.conversation.id == "c0123abcd"
-      && context.conversation.thread == "1761900000.000100" };
-```
-
-Timestamps are channel-specific. Slack replies remain unrestricted.
-
-## Limit GitHub watches
-
-Use lowercase names. Owner grants include private repositories. Run links omit `number`.
-Reminders and script watches have no event.
-
-```cedar
-@id("watch-two-repositories")
-forbid(principal,
-       action in [Dekopon::Action::"gateway-actions.subscribe",
-                  Dekopon::Action::"gateway-actions.follow",
-                  Dekopon::Action::"gateway-actions.follow-comments",
-                  Dekopon::Action::"gateway-actions.deliver-wake"],
-       resource)
-when { context has event
-    && !(context.event.source == "github" && context.event.owner == "acme"
-      && ["widget", "tools"].contains(context.event.repo)) };
-```
-
-The watch owner's grants control delivery. Everyone there sees replies, including DM subscribers.
-Unregistered comments wait silently as quotes. They can steer the next speaker's grants and credentials.
-Separate repository routes still run. GitHub posting needs separate permission.
-
-Upgrade broker, [gateway actions](../examples/providers/gateway-actions/broker.yaml) and gateway together.
-Enable issue comments in the webhook and `receives`. Attest `drn:github:user::*`
-and `drn:github:user-id::*`. Map writers by ID. Reassignment never transfers jobs or private history.
-
-```yaml
-principals:
-  alice: {subjects: ["drn:github:user-id::42"]}
-```
-
-Keep watch and room grants. Match tool and prompt conditions.
-
-```cedar
-@id("widget-comments")
-permit(principal, action == Dekopon::Action::"gateway-actions.follow-comments",
-       resource == Dekopon::Provider::"gateway-actions")
-when { context.via == "gateway" && context.agent == "reviewer"
-    && context has transport && context.transport == "team-chat"
-    && context has conversation && context.conversation.id == "c0123abc"
-    && context has event && context.event.owner == "acme"
-    && context.event.repo == "widget" && context.event has number && context.event.number == 17 };
-
-@id("widget-writer")
-permit(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"agent.prompt",
-       resource == Dekopon::Agent::"reviewer")
-when { context.via == "gateway" && context.agent == "reviewer"
-    && context has transport && context.transport == "team-chat"
-    && context has conversation && context.conversation.id == "c0123abc"
-    && context has comment && context.comment.owner == "acme"
-    && context.comment.repo == "widget" && context.comment.number == 17 };
-```
-
-Renew with `--comments`. Before rollback, drain jobs and replies, cancel watches that ever enabled comments,
-remove comment grants and declarations and back up histories. Downgrade all three together.
-Older gateways delete histories containing attributed quotes even after cancellation.
+- A watch fetches with its owner's grants, and everybody in that chat sees the reply. A grant for
+  a whole owner includes private repositories.
+- Separate repository routes still run. Posting to GitHub needs its own permission.
+- Comments from people you haven't registered wait as quotes, and can steer the next speaker's
+  grants and logins. Renewing without `--comments` discards waiting quotes.
+- Map people by number, as `drn:github:user-id::42`. A GitHub name can pass to somebody else. If you
+  narrow the gateway's `attestor`, cover both `drn:github:user::*` and `drn:github:user-id::*`, or
+  it refuses them.
 
 ## Limit reads to the current thread
 
-Copy [broker.yaml](../examples/thread-reader/broker.yaml),
-[policies.cedar](../examples/thread-reader/policies.cedar) and the
-[map](../examples/thread-reader/secret-map.yaml.example), as `secret-map.yaml`, all mode `0600`.
-Replace the UID, Slack IDs and paths. Use one workspace's credentials.
-Ask the agent for replies in a Slack thread.
+[`thread-reader`](../examples/thread-reader/) lets an agent read the Slack thread it's answering in
+and no other. The broker fills in the channel and the thread, so injected text can't name another
+one.
+
+Copy its three files into one folder, each file mode `0600`, with `secret-map.yaml.example` as
+`secret-map.yaml`. Replace the user ID, the Slack IDs and the paths, and use that workspace's own
+login. Then, in a thread, ask the agent to run
 
 ```sh
 httpprobe fetch --uri 'https://slack.com/api/conversations.replies?limit=5'
 ```
 
-`requestTemplates` pins method and path. The broker fills `channel` and `ts` from the attested
-channel and thread, refusing threadless calls. Providers control `limit`, `cursor` and
-permitted headers. The broker rejects other provider query keys (including pinned ones) and GET
-bodies. For [path slots](../crates/dekopon-capability/src/template.rs) like
-`/channels/{conversation.apiChannel}/messages`, the broker replaces the provider's literal placeholder.
-
 ## Give one agent a login
 
-[Starter](../README.md#try-it) sends the key only to `api.example.com`. Exact logins override
-`*.example.com`, which allows HTTPS on port 443 at every subdomain depth except the apex.
+In the [starter](../README.md#try-it), anything running as you can read the key. Use a test login.
+It goes only to `api.example.com`, which stands for a service of yours that takes a bearer key.
+Use its host and a path it answers in every step. The map's second entry allows every other host
+under `example.com` without a login, but not `example.com` itself.
 
-1. Create `secret-map.yaml` (`0600`) beside `broker.yaml`. Choose an absolute key path
-   in a broker-writable directory.
+1. Create `secret-map.yaml`, mode `0600`, beside `broker.yaml`. Give the key's file an absolute
+   path, in a folder the broker can write to.
 
    ```yaml
    apiVersion: dekopon.dev/secret-map/v1alpha1
@@ -190,7 +102,8 @@ bodies. For [path slots](../crates/dekopon-capability/src/template.rs) like
            allowQuery: true
    ```
 
-2. Copy [http-probe](../examples/providers/http-probe-provider.wasm) into `providers`. Merge into `broker.yaml`.
+2. Copy [http-probe](../examples/providers/http-probe-provider.wasm) into `providers`, and merge
+   this into `broker.yaml`.
 
    ```yaml
    secretMapPath: secret-map.yaml
@@ -215,7 +128,7 @@ bodies. For [path slots](../crates/dekopon-capability/src/template.rs) like
            default: ["drn:secret:example/api-key", "drn:secret:example/download"]
    ```
 
-3. From `broker.yaml`'s directory as the broker user, paste the key when prompted.
+3. In that folder, as the user the broker runs as, run this and paste the key when it asks.
 
    ```sh
    dekopon-brokerd --config broker.yaml secret set drn:secret:example/api-key
@@ -231,46 +144,54 @@ bodies. For [path slots](../crates/dekopon-capability/src/template.rs) like
    when { context.via == "dekopon-gatewayd" && context.agent == "starter" };
    ```
 
-5. Allow `httpprobe fetch --uri <url>` in the starter's `catalog.yaml` instructions.
+5. In the starter's `catalog.yaml`, say in its instructions that it may run
+   `httpprobe fetch --uri <url>`.
 
-6. Run `dekopon-brokerd check --materialized broker.yaml`, restart the broker and test.
+6. Run `dekopon-brokerd check --materialized broker.yaml`, restart the broker and try it.
 
    ```sh
    dekopon-gatewayd fauxlack post --from alice --in dalice 'run `httpprobe fetch --uri https://api.example.com/v1/me` and quote it'
    ```
 
-Repeat step 3 to rotate. To revoke, remove the permit first to prevent anonymous requests.
-Remove both DRNs from agent and map, then any empty map and its reference. Delete and revoke the key.
+To change the key, repeat step 3. To take the login away, remove the permit first, or the agent's
+requests can still go out without a login. Remove both names from the agent and the map. If the map
+is now empty, remove it and `secretMapPath` or the broker won't start. Delete the key file and
+revoke the key at the service.
 
-For private APIs, skip step 3. Substitute the [Backstage signing source](#bootstrap-and-renew-broker-logins).
-Bind `operation: api.read` to `/v1`. Verify audience `https://api.example.com` at the API.
-Scope CA trust to that origin in `broker.yaml`. Restart after CA changes.
+### Short-lived logins
 
-```yaml
-http:
-  nonPublicHttps: [api.example.com:443]
-  hostCABundles: {api.example.com: /run/keys/api-ca.pem}
-```
+The broker can also sign or renew a login by itself. [`broker-logins`](../examples/broker-logins/)
+shows how on Kubernetes. Put `broker.yaml`, `policies.cedar` and `secret-map.yaml.example` (as
+`secret-map.yaml`) in the Secret `broker-config`. Adapt `values.yaml` and use an image with both
+HTTP Probe and [Backstage](https://github.com/dekopon-agents/dekopon-provider-backstage#operator-contract).
+Injected text can use every login you grant, ChatGPT quota included.
 
-For RFC 8693, register a public client. Trust the issuer for audience `https://sso.example.com`.
-Map `sub`, `act.sub` and `operation` to roles. Exclude the exchange endpoint from grants.
-Add the exchange under `source`.
+- **An API you run** (`signedJwt`). Publish the public half of the signing key at the `jwksUri`,
+  with its SHA-256 thumbprint as `kid`. Check the signature, issuer, audience, lifetime and
+  operation in the API, because nothing else does. A private address goes in the broker's
+  `http.nonPublicHttps`, and a private CA in `http.hostCABundles`. Restart after changing a CA.
+  For Backstage, put the RSA private PEM in Secret `backstage-signing`. Leave
+  `/api/knowledge-rag/` ungranted because it spends Bedrock.
+- **A token exchange** (RFC 8693, `exchange` under `signedJwt`). At the identity provider, register
+  a public client, trust the broker's issuer with the token endpoint's origin as audience, and map
+  `sub` (the person), `act.sub` (the agent) and `operation` to roles. Keep that endpoint out of
+  every grant.
+- **Kubernetes** (`kubernetesTokenRequest`). Apply the [RBAC file](../examples/broker-logins/token-request.yaml).
+  At Inventory, grant `inventory-reader` only item reads and check the token's issuer, audience and expiry.
+- **OAuth** (`oauth2Refresh`). Seed `reports-login` with a public client's raw refresh token. The broker keeps
+  the renewed one until the seed changes, so to log in again, replace the seed and restart the pod.
+- **ChatGPT** (`chatgptSubscription`). Run the [login and export](deploy.md#kubernetes) with an
+  `--auth-file` of its own on both, and `--secret-name broker-chatgpt` on the export. To log in
+  again, repeat both and turn on `broker.chatgpt.reseed` for one rollout.
 
-```yaml
-exchange:
-  tokenEndpoint: https://sso.example.com/token
-  clientId: example-cli
-  scope: openid groups
-  parameters: {connector_id: dekopon}
-```
+Never put an old seed back over a renewed login.
 
-For S3, publish OIDC discovery and JWKS. Register the issuer in IAM. Scope `ReadReports` trust for
-`sts:AssumeRoleWithWebIdentity` to that issuer, audience `https://sts.us-east-1.amazonaws.com`
-and subject `drn:principal:alice`. Grant only `s3:GetObject` on `arn:aws:s3:::example-bucket/reports/*`.
-Injected text can exercise it.
-
-List this login for the agent's provider. Match capability and host.
-Even for defaults, the provider names login, service (`s3`) and region (`us-east-1`).
+For **AWS**, publish OIDC discovery and the public key at the issuer, and register the issuer in
+IAM. Trust it for `sts:AssumeRoleWithWebIdentity` only with the audience
+`https://sts.us-east-1.amazonaws.com` and the subject `drn:principal:alice`. Injected text can use
+whatever the role allows, so allow little: here, `s3:GetObject` on
+`arn:aws:s3:::example-bucket/reports/*`. List the login for the agent's AWS provider. Even for a
+default, the provider must name the login, service (`s3`) and region (`us-east-1`).
 
 ```yaml
 - drn: drn:secret:example/reports
@@ -282,94 +203,53 @@ Even for defaults, the provider names login, service (`s3`) and region (`us-east
     exchange:
       tokenEndpoint: https://sts.us-east-1.amazonaws.com
       roleArn: arn:aws:iam::123456789012:role/ReadReports
-  destinations: [example-bucket.s3.us-east-1.amazonaws.com]
+  destinations: [s3.us-east-1.amazonaws.com]
   bindings:
     - id: reports
-      capabilities: [aws.get]
+      capabilities: [aws.call]
       sink: awsSigV4
       operation: reports.read
-      allowedHosts: [example-bucket.s3.us-east-1.amazonaws.com]
+      allowedHosts: [s3.us-east-1.amazonaws.com]
       allowedMethods: [GET]
-      allowedPaths: [{match: segmentPrefix, path: /reports}]
+      allowedPaths: [{match: segmentPrefix, path: /example-bucket/reports}]
 ```
 
-## Bootstrap and renew broker logins
+### Logins an agent picks
 
-In [Kubernetes](deploy.md#kubernetes), create Secret `broker-config` with [broker.yaml](../examples/broker-logins/broker.yaml),
-[policies.cedar](../examples/broker-logins/policies.cedar) and the [map](../examples/broker-logins/secret-map.yaml.example)
-as `secret-map.yaml`. Adapt the [values](../examples/broker-logins/values.yaml).
-Package [Backstage](https://github.com/dekopon-agents/dekopon-provider-backstage#operator-contract)
-beside HTTP Probe in the broker image. Injected text can use Alice's grants and subscription quota.
-
-- **Kubernetes.** Apply [RBAC](../examples/broker-logins/token-request.yaml) in `dekopon`.
-  The projected identity can request tokens for `inventory-reader`. At Inventory, verify
-  cluster issuer, audience and expiry. Grant that account only item reads.
-- **Backstage.** Put the RSA private PEM in Secret `backstage-signing`. Publish its public JWK
-  (SHA-256 thumbprint as `kid`) at the mapped JWKS URL. Verify signature, mapped issuer,
-  audience `https://backstage.example.com`, lifetime ≤15 seconds and `backstage.read` for search.
-  Leave `/api/knowledge-rag/` (`backstage.bedrock`) ungranted.
-- **OAuth.** Seed Secret `reports-login` from the public client's raw refresh token file.
-  The broker reuses its rotated record until the seed changes.
-  To reauthorize, replace the seed and restart the pod.
-- **ChatGPT.** Run the [login and piped export](deploy.md#kubernetes) separately from the gateway.
-  Use the same broker-only `--auth-file` twice, adding `--secret-name broker-chatgpt` on export.
-  To reauthorize, repeat both commands. Enable `broker.chatgpt.reseed` for one rollout, then disable it.
-
-Both renewed records survive restarts on the claim. Never restore stale seeds.
-
-## `secret.use` and public DRNs
-
-Listing logins blocks unbound hosts. For anonymous access, use `sink: none` without `source`.
-Defaults have a built-in permit. Plain lists give one default followed by picks.
-Use `{pick: [...]}` for no default.
-
-Picks require bindings and explicit permits. As [thread reader](#limit-reads-to-the-current-thread), append
-`--bearer drn:secret:slack/archive`.
-Check `--help` for logins requiring a name or [role](security-model.md#test-logins).
-Shared history exposes the speaker's list. Even a DRN can reveal its purpose.
-
-Use [gh](https://github.com/dekopon-agents/dekopon-provider-gh#readme) with
+An agent can pick a login by name only with a `secret.use` permit. The names of a speaker's logins
+show up in shared chat history, and a name can give away what it's for. See the example with
 [two GitHub App installations](../examples/github-app/values.yaml).
-Choose [one](deploy.md#one-account) or [two](deploy.md#two-accounts) local accounts.
-[Webhooks](../examples/standalone-gateways/github.yaml) are separate.
+
+In [`vm-login`](../examples/vm-login/), neither the agent nor its VM sees the Claude login, but
+anyone allowed to run that agent's VM commands can spend it. Use a runner that reads
+`x-dekopon-egress-push`.
 
 ## Message and mail agents
 
-Constrain each capability, bind it to the control signing key
-([message](../examples/providers/gateway-control/message-binding.yaml),
-[mail](../examples/providers/gateway-control/mail-bindings.yaml)) and adapt the permits
-([message](../examples/providers/gateway-control/message.cedar),
-[mail](../examples/providers/gateway-control/mail.cedar)).
-Injected text can steer the sender's running subagents, start turns as that sender from background
-jobs and redirect mail readers. Without the example `forbid`, senders list and reach every mailbox.
+The files under [`gateway-control`](../examples/providers/gateway-control/) let an agent message its
+running subagents and leave mail for others.
 
-Anyone sharing history can resume a finished subagent under their own grants. It retains what it
-read for earlier speakers, including mail. Grant `mail.read` only in direct messages.
-Only each run's owner can direct it, stop it or read its log.
-
-## Give one agent's VMs a login
-
-In [vm-login](../examples/vm-login/), only `builder`'s VMs use Claude.
-Use a runner that reads `x-dekopon-egress-push`. Neither agent nor VM sees the token.
-Anyone granted `builder`'s VM commands can spend it.
+- Injected text can steer the sender's running subagents, start turns as the sender from a
+  background job, and redirect readers of mail.
+- Without the `forbid` in `mail.cedar`, a sender can list and reach every mailbox.
+- Anyone who shares a chat's history can resume a finished subagent under their own grants (under
+  `paranoid`, only with the same grants), and it still knows what it read for earlier speakers, mail
+  included. So grant `mail.read` only in direct messages.
 
 ## Each outbound request is checked again
 
-Providers choose requests after authorization. Before injecting credentials, the
-[host](../crates/dekopon-http-host/src/lib.rs) checks method, host, count and byte limits,
-then asks Cedar again with `context.request` added.
+A provider chooses its requests after it was authorized. So before the broker adds a login, it asks
+Cedar once more, with the request in `context.request`. Only a `forbid` whose condition starts with
+`when { context has request }` may look at it.
 
-Only a [`forbid`](../crates/dekopon-policy/src/request.rs) starting with `when { context has request }`
-may inspect it. Unreadable bodies become opaque strings, so field tests error and deny.
-Use `unless` allowlists. Dropped JSON `null` members and cross-type comparisons can bypass `when … !=`.
-
-For `github.com` and `api.github.com`, `context.request.github.owner` and `.repo` are lowercase names
-supplied in the request; `context.github` is the incoming webhook. `context.request.github` is absent
-when the request names no valid owner, as in `/repositories/<id>`. GraphQL names come from
-`variables`, which the query may ignore. A missing or incorrect name can leave an existing permit in
-effect, so deny `/graphql` where the owner must hold.
-
-Upstream token scope bounds effects.
+- List what's allowed, with `unless`. A test like `!=` can be dodged with a missing or oddly typed
+  JSON field. A body the broker can't read arrives as plain text, so a test on its fields fails and
+  the request is refused.
+- `context.request.github` holds the owner and repository, in lowercase, that a request to GitHub
+  names. It's absent when the request names none, as `/repositories/<id>` does. For GraphQL the
+  names come from `variables`, which the query may ignore. A wrong or missing name leaves your other
+  permits in effect, so refuse `/graphql` where the owner has to hold.
+- The scope of the token itself is the last limit. Keep it narrow.
 
 ## Example
 

@@ -1,193 +1,128 @@
 # Security model
 
+What Dekopon trusts, and what it leaves to you.
+
 ## Trust boundaries
 
-Trust the owner's broker configuration, Cedar policy, constraint sets, private secret map,
-peer-UID mapping, pinned providers and telemetry store. Treat all model input and output as
-untrusted. Catalog instructions and skills grant nothing and must contain no secrets.
+Dekopon trusts its owner's files: the broker's settings, Cedar policy, constraint sets, secret map,
+the user IDs it maps, the providers you pinned and the telemetry store. It trusts nothing a model
+reads or writes. An agent's instructions and skills grant nothing, and shouldn't hold secrets,
+because the model can repeat them.
 
-Identity comes from the kernel's peer UID and, through an attestor grant, the chat service.
-See [authorization](authorization.md).
+Who is speaking comes from the kernel (the user ID at the other end of the socket) and from the chat
+service, never from text.
 
 ## Current local process boundary
 
-The [chart](../charts/dekopon/values.yaml) separates daemon UIDs. The shared IPC group can
-connect but only the broker can replace its socket. Both peers verify live UIDs and the
-gateway checks socket ownership. Group membership grants reachability alone.
+Each user ID is one trust domain. Run the two daemons as separate users, and the gateway, with its
+chat tokens, model keys and history, can't read a provider's login or change the policy. Under one
+user nothing is separated.
 
-Each UID is one trust domain. Broker processes hold every provider credential. Gateway
-processes hold chat and model keys, history and journals, and can attest for every subject
-their grant covers. Narrow it to the workspaces served. Under one UID, attestation gives
-attribution without isolation.
-
-## What each process holds
-
-[Test logins passed to a VM](#test-logins) are the exception.
-
-| Process | Holds | Never holds |
-|---|---|---|
-| `dekopon-gatewayd` | chat tokens, model keys, conversation history and journals, the model proxy's TLS key | provider credentials, policy, constraint sets |
-| `dekopon-brokerd` | policy, constraint sets, peer and principal maps, provider credentials and the secret map, provider storage | the gateway's model keys, a model loop, chat tokens unless the owner also binds one as a provider credential |
-| A Wasm provider | its input, in a fresh store per invocation | a credential: the host injects it after the request passes its checks |
-| The model | prompts and command output | a credential or any authority |
-| A VM behind the model proxy | its own work | a model key |
+A gateway that's been broken into can speak for every sender its `attestor` grant covers. Narrow the
+grant to the workspaces you serve.
 
 ## Endpoint trust
 
-The [HTTP host](../crates/dekopon-http-host/src/lib.rs) checks the destination against the
-credential binding, rejects provider-supplied authorization and refuses raw credential echoes.
-Plaintext HTTP reaches only loopback and [listed hosts](../crates/dekopon-brokerd/src/config.rs).
-
-Trust the endpoint. It can log your token or return it re-encoded to the model. Basic authentication
-sends the password. Give each credential the narrowest upstream scope.
+Trust every host you bind a login to. It receives the login, can log it, and can send it back in an
+encoding that the broker's check for a copy misses. Give each login the narrowest scope the service
+offers.
 
 ### Test logins
 
-Put `drn:secret:shop/login/*` on a `signedJwt` login and in the agent’s `pick` list.
-Omit `claims`. Optionally set `menu: /.well-known/logins` in the source to advertise roles in help.
-For a VM, request `drn:secret:shop/login/supplier@https://a.site.example`. Exact entries
-win and keep their fixed claims.
+A `signedJwt` login named `drn:secret:shop/login/*` signs a fresh token for any role on your own
+test sites. `drn:secret:shop/login/supplier@https://a.site.example` hands a VM one for the role
+`supplier` on that site. With `aud: "https://*.site.example"` in its source, the broker can add one
+to a single request instead.
 
-For one request without a VM, set `aud: "https://*.site.example"`. Add `"*.site.example"` to
-`destinations` and to `allowedHosts` on both the curl grant and its `httpBearer` binding.
-Limit that binding to `GET /whoami`. Give the menu its own `sink: none` default.
+- **The site is the check.** It must verify the signature and the claims together: `iss`, `aud`,
+  `exp`, `sub` (the person), `act.sub` (the agent) and `role`.
+- **Trust every site in the grant.** A prompt can pick any of them to receive a token under the
+  speaker's grants.
+- **Inside a VM the token can be read.** Anything there can print it, for the five minutes it lasts
+  at most, and nothing searches later output for it.
+- **A permit on a prefix covers roles added later.** Keep staff out with a rule of its own:
 
-```sh
-curl https://a.site.example/.well-known/logins
-curl --oauth2-bearer drn:secret:shop/login/supplier https://a.site.example/whoami
-```
-
-Trust every site in the grant. A prompt can choose any of them to receive a fresh token for
-that site under the speaker’s grants. Redirects get none.
-
-Sites verify the signature and claims together and define roles. Families omit `org` and `email`.
-
-| Claim | Binding |
-|---|---|
-| `iss` | Broker issuer |
-| `iat`, `exp`, `jti` | Issue time, expiry, fresh identifier |
-| `aud` | One requested site |
-| `sub` | `drn:principal:NAME` |
-| `act.sub` | `drn:agent:NAME` |
-| `role` | Entire suffix, e.g. `supplier` or `staff/admin` |
-
-Every secret belongs to each slash prefix. Equality stays exact. These rules cover
-future roles except the entire staff branch.
-
-```cedar
-@id("shop")
-permit(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"secret.use",
-       resource in Dekopon::Secret::"drn:secret:shop/login")
-when { context.agent == "builder" };
-@id("staff")
-forbid(principal, action == Dekopon::Action::"secret.use",
-       resource in Dekopon::Secret::"drn:secret:shop/login/staff");
-```
-
-Tokens last at most five minutes. The broker and host exclude them from proposals, refusals,
-logs, traces, provider memory and boot replies. Guests can print them. Later output, job
-results and artifacts reach the model without a search for logins.
+  ```cedar
+  @id("staff")
+  forbid(principal, action == Dekopon::Action::"secret.use",
+         resource in Dekopon::Secret::"drn:secret:shop/login/staff");
+  ```
 
 ## Prompt injection
 
-Dekopon neither detects injection nor makes models trustworthy. The broker checks each
-proposal against the person’s and agent’s grants. Text cannot change constraint sets.
-Injected text can use any permitted role. Separate private reads from public writes
-by agent or fence writes with a request `forbid`. In mapped channels scripts can use any
-current participant’s handle, so one participant can steer another’s grants.
+Dekopon doesn't detect injection, and injected text can use everything the person and the agent are
+granted. Size the grants for the worst text the agent could read. Don't give one agent both private
+reads and a way to write in public, or limit what it writes with a [`forbid` on the
+request](authorization.md#each-outbound-request-is-checked-again).
 
-Watch checks, digests and their jobs can use the scheduler’s grants, including writes.
-In mapped channels they run as the space.
-To restrict their commands, define a group in the broker config and add this Cedar rule.
-Prompt and credential checks still need their own permits.
-
-```yaml
-actionGroups:
-  ops:checks: [gateway-actions.check-watch, gateway-actions.deliver-wake, gh.issue.list]
-```
-
-```cedar
-@id("probe-commands")
-forbid(principal, action, resource)
-when { context has startedBy && context.startedBy == "probe" }
-unless {
-    action in Dekopon::Action::"ops:checks" ||
-    action == Dekopon::Action::"agent.prompt" ||
-    action == Dekopon::Action::"secret.use"
-};
-```
+- In a channel mapped to a principal of its own, a script can act for anyone taking part, so one
+  person's words can steer another's grants.
+- Watches, digests and the jobs they start run with nobody there, and can use every grant of the
+  person who set them up, writes included. In a mapped channel they run as the channel. The last
+  rule in [`watches.cedar`](../examples/providers/gateway-actions/watches.cedar) limits checks and
+  digests to a list. The turn that a reminder or watch starts, and its jobs, need rules of their
+  own, on `startedBy` `wake` and `job`.
+- Ordinary replies, reactions and downloads don't pass through Cedar. Text can prompt the agent to
+  post at once, with files attached, in that conversation.
 
 ## Conversation memory as a trust surface
 
-[Memory](memory.md) extends how long inputs persist and who can recall them.
+[Memory](memory.md) makes text last longer and reach more people than the message it came in.
 
-- **Time.** One-shot inputs expire with the session. A window, idle timeout or retention limit ends
-  history. Agent storage spans people and sessions. Instance storage spans one person's transports
-  and sessions with that agent.
-- **Audience.** The [replay audience](memory.md#who-the-history-replays-to) can read earlier
-  tool arguments, results and files. Fresh calls use the current speaker’s authority.
-  Workspace files can follow a group DM move.
-- **Revocation.** Shared Slack rooms and relaxed journals retain history and files across grant
-  changes. Grant-scoped replay compares capability names, so tighter constraints alone preserve
-  earlier results. Transcripts and telemetry keep their own copies.
-- **Residence.** The gateway UID owns resident history and 0600 journal files. Any process under
-  that UID can read them.
+- **Everybody who shares a history** can read earlier tool arguments, results and files in it,
+  whoever's grants fetched them. That includes what an agent read from its own storage in a channel.
+- **Taking a grant away** stops the next call, not what's already in the history. Even `paranoid`
+  leaves shared Slack threads as they are, and elsewhere compares only the names of what somebody
+  may call, so tighter limits on the same command leave older results visible. Provider storage
+  isn't reset either.
+- **What a provider stores per agent** is shared by everyone who uses that agent. Instance storage
+  follows one person across transports with that agent.
+- **A chat without kept history** (`oneShot`) still keeps its attachments until they've been idle
+  for an hour, for later turns too.
+- **It's all unencrypted,** in files only the gateway's user can read, and can also reach swap and
+  core dumps.
 
 ## Signed downloads
 
-GitHub serves Actions job logs through a 302 to a signed storage URL, itself a bearer credential. A
-capability whose constraint set enables signed downloads may follow that one hop. The API request
-gets the usual checks. The storage request goes only to GitHub's compiled storage host families,
-carries no credential, inherited header or `traceparent`, and its URL stays inside the native host
-and out of traces. Any other redirect is returned unfollowed, with its query redacted.
-
-Redaction replaces the signature and every long query value
-(`crates/dekopon-http-host/src/signed_download.rs`). A shorter parameter that an unfollowed redirect
-echoes into its body passes through.
+GitHub hands out Actions logs through a redirect to a signed address, which is itself a login. A
+grant can let the broker follow that one redirect: it goes only to GitHub's own storage hosts,
+without your login, and the address stays out of traces. A redirect to anywhere else is refused.
+Outside such a grant, the provider gets a redirect's address without its query, but a short value
+that the body repeats gets through.
 
 ## The guest model proxy trusts the jail to name its VM
 
-The proxy accepts only a client certificate that chains to the configured CA and carries the
-configured jail identity as a URI SAN. It then believes the VM subject the jail sends in a header.
-The certificate identifies the jail, not a VM, so a guest that escapes into the jail process can
-name any configured subject and spend that agent's token budget on that agent's models. That's
-accepted: an escape already owns the jail.
+The proxy's certificate identifies the jail, not the VM in it. So a guest that escapes into the jail
+can name any VM you configured, and spend that agent's budget on that agent's models. That's
+accepted: an escape already owns the jail. It gets neither the model key nor any authority at the
+broker.
 
-The escape doesn't get the model key: the gateway injects it per request and forwards from the guest
-only the body and three named headers. It gets no broker authority and reaches no provider. The
-guest's body otherwise passes through as sent, so a VM can use your key for anything the upstream
-API offers on a granted model.
+Dekopon sets the model and turns off storage for Codex. Inherited models also get the configured
+effort and, for OpenRouter chat, generation, routing and cache settings. The rest of the body goes
+through as sent, so a VM can use your key for anything the vendor offers on a model you granted.
 
 ## Threat-model limits
 
-- Dekopon isn't production-hardened and has no multi-tenant transport. Per-agent credentials don't
-  give each organization its own OS identity.
-- A compromised gateway speaks for every subject inside its attestor namespaces.
-- A GitHub name mapping follows the name to any later repository under it; only `repo-id` is
-  stable.
-- The provider lock pins bytes by digest. A digest proves identity, not publisher, and there's no
-  provenance check or revocation.
-- Wasmtime bounds memory, fuel and time per invocation; it isn't claimed as a production sandbox.
-- Dependency or compiler compromise, side channels, and denial of service from model endpoints or
-  component compilation are out of scope.
-- Runner logins require helper attestation. Runner-session isolation is out of scope.
-- Gateway controls identify the calling principal and agent. During an outage, each daemon
-  trusts its last key list. Revocation waits until it fetches a list without the key.
-- Agent inspection exposes deployment-wide `config` paths. Rendering can change Git blob IDs.
-- Audit lives in the trace and dies with the exporter ([trace as audit](design.md#trace-as-audit)).
-- Whoever reads the telemetry store reads every conversation.
-- Whoever holds a `secret link` can set that one key, once; a proxy ending its TLS sees the key.
-- Gateway history in memory can reach swap and core dumps; the daemon controls neither.
-- A grant change never resets provider storage: a call the broker still authorizes finds what was
-  stored before it.
-- A GitHub issue template can apply labels for an outsider, so never permit on a label. Logins are
-  chosen by their owners; trust the numeric actor ID.
-- A GitHub webhook delivery carries no signed timestamp, so a captured delivery can be replayed.
-- Cedar governs provider effects. Ordinary replies, reactions and downloads bypass Cedar.
-- Agents sharing a provider account act as the same upstream user.
-- A fine-grained GitHub token limited to selected repositories still reads every public repository.
-- Everyone in a channel can read replies. With the service's post grant, injected text can prompt
-  an immediate message with queued files in that conversation. Slack posts separately.
-  WhatsApp can refuse 24 hours after the person's last message or fail after acceptance.
-- A ChatGPT subscription credential calls an undocumented backend; the OpenAI API's retention terms
+- Dekopon isn't hardened for production. Organizations that share one deployment are kept apart by
+  grants and logins, not by processes.
+- A provider is pinned by digest, which proves which bytes run, not who made them. There's no check
+  of origin and no way to revoke one.
+- Wasmtime bounds a provider's memory, fuel and time. It isn't claimed to be a production sandbox. A
+  compromised dependency or compiler, side channels, and a slow model endpoint or component are out
+  of scope.
+- The audit is the trace, and [can have gaps](design.md#trace-as-audit).
+- While its key list can't be fetched, each daemon trusts the last one it had. A control key you
+  revoke keeps working until then.
+- Whoever has a `secret link` can set that one key, once. A proxy that ends its TLS sees the key.
+- An agent allowed to inspect its settings sees the `config` paths of the whole deployment.
+  Rendering can change Git blob IDs.
+- A mapping by GitHub repository name follows the name to whatever repository has it next. Only
+  `repo-id` stays with one.
+- Never permit on a GitHub label: an issue template can apply one for an outsider. Logins change
+  hands too, so trust the numeric ID.
+- GitHub doesn't sign a time into its webhooks, so a captured delivery can be sent again.
+- A fine-grained GitHub token for selected repositories still reads every public one.
+- Agents that share a login act as the same account.
+- WhatsApp can refuse a message 24 hours after the person's last one, or accept it and fail later.
+- A ChatGPT subscription login calls an undocumented service. The OpenAI API's terms on keeping data
   don't cover it.

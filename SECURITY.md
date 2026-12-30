@@ -2,28 +2,28 @@
 
 ## Supported versions
 
-Dekopon has not made a production release. The latest pre-1.0 development line receives security fixes; no production security guarantees are made.
+Dekopon is pre-1.0 and makes no production security guarantees. Security fixes go into the newest
+release only.
 
 ## Reporting a vulnerability
 
-Use GitHub private vulnerability reporting for [`dekopon-agents/dekopon`](https://github.com/dekopon-agents/dekopon/security/advisories/new). Include affected versions or commits, impact, reproduction steps, and suggested mitigations if known.
+Report it through [GitHub's private vulnerability
+reporting](https://github.com/dekopon-agents/dekopon/security/advisories/new), not in a public
+issue. Say which version or commit is affected, what an attacker gains, how to reproduce it and, if
+you know one, how to fix it. Leave out real credentials and other people's data.
 
-Do not open a public issue for an unpatched vulnerability and do not include real credentials or sensitive third-party data in a report. If private reporting is unavailable, contact the organization owners through GitHub before disclosing details.
+If private reporting doesn't work for you, contact the organization's owners through GitHub before
+you share details.
 
-Maintainers acknowledge a report when a human is available, assess scope, coordinate a fix and advisory, and credit reporters who want attribution. This is a volunteer pre-release project with no response-time SLA.
+This is a volunteer project, so there's no promised response time. A maintainer acknowledges a
+report when one is available, works out its scope, prepares a fix and an advisory with you, and
+credits you if you like.
 
-## Scope notes
+## What counts
 
-The workspace has two executable surfaces: the unprivileged `dekopon-gatewayd` gateway and the
-privileged `dekopon-brokerd` broker. `dekopon-gatewayd auth` manages an isolated ChatGPT/Codex model
-login before gateway configuration or runtime startup. The shared agent layer holds the
-bounded model/shell loop and catalog-mounted skills, without broker authority or provider
-credentials. Provider component loading and effect execution belong only to the broker.
+In scope is anything that gets past a boundary in the [security model](docs/security-model.md): a
+login that leaves the broker, an action nobody granted, a chat read by somebody outside it, or one
+message that stops Dekopon for everybody.
 
-The [broker](docs/security-model.md#current-local-process-boundary) authenticates peer UIDs and enforces Cedar policy and execution constraints. The `http-probe` fixture uses loopback or injected mocks. The `gh` provider lives in [`dekopon-provider-gh`](https://github.com/dekopon-agents/dekopon-provider-gh). Findings in framing/deadlines, socket lifecycle/permissions, peer/server-UID validation, configuration ownership, authority omission, trusted-context binding, policy matching, audit redaction, destination validation, DNS/IP controls, bounds, WIT adaptation, Wasmtime isolation, or authorization binding are in scope.
-
-The unprivileged `dekopon-gatewayd` gateway connects to chat services, can listen on an owner-only Fauxlack socket, routes authenticated messages to catalog agents, and submits attested on-behalf-of proposals to `dekopon-brokerd`. It holds chat bot and model credentials and no provider credentials, policy, or authorization; message text and agent instructions are untrusted throughout. Findings in transport authentication, message-to-subject derivation, attestation claims, session bounds, credential handling, or the daemon's configuration hygiene are in scope.
-
-Model credentials stay in the selected model client and never enter provider components. Dekopon does not import OAuth material from other applications. See [`docs/security-model.md`](docs/security-model.md) for current trust boundaries and limitations.
-
-Scope-aware conversation history—private per canonical subject by default and explicitly shared only within one exact routed conversation ([`docs/security-model.md`](docs/security-model.md#conversation-memory-as-a-trust-surface))—and authorization for external writes are in scope. The chart separates broker UID 65532 from gateway UID 65533 through IPC group 65534; see the [current local process boundary](docs/security-model.md#current-local-process-boundary). A non-Unix or multi-tenant broker transport is absent; its introduction requires dedicated review and updated documentation. Crash durability, reconcilable state, and audit tamper-detection are [non-goals](docs/design.md#non-goals).
+Out of scope is what that page says Dekopon leaves open, and the design's
+[non-goals](docs/design.md#non-goals).
