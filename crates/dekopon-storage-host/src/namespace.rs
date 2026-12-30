@@ -599,7 +599,15 @@ pub(crate) fn deadline_after(timeout: Duration) -> Result<Instant, StorageHostEr
         .ok_or(StorageHostError::Arithmetic)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GRANT_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    pub(crate) static LEASE_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
 fn base_lease(file: File, deadline: Instant) -> Result<FileLockGuard, StorageHostError> {
+    #[cfg(test)]
+    LEASE_DEADLINE.set(Some(deadline));
     FileLock::new(
         "storage.base_lease",
         deadline.saturating_duration_since(Instant::now()),

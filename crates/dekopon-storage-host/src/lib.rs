@@ -529,6 +529,8 @@ impl StorageHost {
         // One deadline covers all of a grant's waits; per-wait timeouts would let the k-th
         // contender behind the lease wait k times as long.
         let deadline = deadline_after(self.inner.bounds.lock_timeout)?;
+        #[cfg(test)]
+        namespace::GRANT_DEADLINE.set(Some(deadline));
         let _namespace = self
             .inner
             .namespace_locks

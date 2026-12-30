@@ -58,6 +58,7 @@ fn step(before_ms: u64, turn: AssistantTurn) -> Step {
 struct Paced {
     steps: parking_lot::Mutex<VecDeque<Step>>,
     prompts: parking_lot::Mutex<Vec<String>>,
+    calls: parking_lot::Mutex<Vec<(Instant, Instant)>>,
 }
 
 impl Paced {
@@ -91,6 +92,7 @@ impl ChatModel for PacedModel {
         _options: &CompletionOptions,
         on_event: &mut (dyn FnMut(TurnEvent) -> std::ops::ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
+        let start = Instant::now();
         self.0.prompts.lock().push(format!("{messages:?}"));
         let step = self.0.steps.lock().pop_front().unwrap();
         if let Some((reached, resume)) = step.pause {
@@ -100,6 +102,7 @@ impl ChatModel for PacedModel {
         std::thread::sleep(step.before_content);
         assert!(on_event(TurnEvent::TextDelta(ModelText::default())).is_continue());
         std::thread::sleep(step.after_content);
+        self.0.calls.lock().push((start, Instant::now()));
         Ok(step.turn)
     }
 }
@@ -797,9 +800,27 @@ async fn a_real_turn_measures_each_wait_and_counts_side_by_side_tools_once() {
                 inbound.received_at,
             )
         });
+        let (capture, _guard) = crate::tests::capture_spans();
         let started = Instant::now();
-        run_session(runner, route, inbound, Arc::clone(&chat.driver)).await;
+        run_session(
+            Arc::clone(&runner),
+            route,
+            inbound,
+            Arc::clone(&chat.driver),
+        )
+        .await;
         let real = started.elapsed().as_secs_f64();
+        runner.thread_owner.drain().await;
+        let jobs = capture.events_where("job", &[]);
+        let order = jobs
+            .iter()
+            .filter_map(|event| event.field("message"))
+            .filter(|name| matches!(*name, "job.started" | "job.finished"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            ["job.started", "job.started", "job.finished", "job.finished"]
+        );
         let (text, line) = chat.last();
         assert_eq!(text, "done");
         let values: Vec<f64> = line.split(',').map(|n| n.parse().unwrap()).collect();
@@ -811,7 +832,15 @@ async fn a_real_turn_measures_each_wait_and_counts_side_by_side_tools_once() {
         assert!((0.0..real).contains(&prepare), "{line}");
         assert!((0.3..real).contains(&first_token), "{line}");
         assert!(model_time >= first_token + 0.2 - 0.002, "{line}");
-        assert!((2.0..4.0).contains(&tool_time), "{line}");
+        let calls = models.calls.lock();
+        let [(_, first_end), (second_start, _)] = calls.as_slice() else {
+            panic!("expected two model calls, got {calls:?}");
+        };
+        let between = second_start.duration_since(*first_end).as_secs_f64();
+        assert!(
+            (2.0..=between).contains(&tool_time),
+            "{line}, {between} s between calls"
+        );
         assert!(
             total >= arrival + 3.0 + model_time + tool_time - 0.01,
             "{line}"

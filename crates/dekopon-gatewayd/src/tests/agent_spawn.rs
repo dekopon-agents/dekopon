@@ -1402,21 +1402,13 @@ impl AskingRoom {
         Self::serve(mounted, runner, routes, Arc::default(), inbound)
     }
 
-    async fn metered(
-        root: &Path,
-        writer: &Arc<Steps>,
-        reviewer: Arc<dyn ModelFactory>,
-        timeout: Option<Duration>,
-    ) -> Self {
+    async fn metered(root: &Path, writer: &Arc<Steps>, reviewer: Arc<dyn ModelFactory>) -> Self {
         let mounted = Mounted::with_policy(root, &asking_policy()).await;
         let models = Arc::new(Models {
             writer: Arc::new(Arc::clone(writer)),
             reviewer,
         });
-        let mut runner = metered_runner(mounted.broker.clone(), models, "writer", 1_000_000);
-        if let Some(timeout) = timeout {
-            Arc::get_mut(&mut runner).unwrap().broker.frame.io_timeout = timeout;
-        }
+        let runner = metered_runner(mounted.broker.clone(), models, "writer", 1_000_000);
         let mut inbound = message_from(SUBJECT, "Review");
         inbound.conversation = direct("second");
         Self::serve(mounted, runner, routes().await, Arc::default(), inbound)
@@ -1453,6 +1445,39 @@ impl AskingRoom {
             |_, _| None,
         )
         .await;
+    }
+
+    async fn turn_timing_out_at(
+        &self,
+        mut bound: crate::routes::BoundRoute,
+        reviewer: &Steps,
+        request: usize,
+    ) {
+        const WALL_LIMIT: Duration = Duration::from_secs(6);
+        let started = std::time::Instant::now();
+        bound.script_timeout = self.broker.frame.io_timeout / 2;
+        let turn = self.turn(&bound, self.inbound.clone());
+        tokio::pin!(turn);
+        tokio::time::pause();
+        tokio::select! {
+            () = &mut turn => panic!("turn ended before helper request {request}"),
+            () = yield_until("helper reached the held request", || {
+                assert!(started.elapsed() < WALL_LIMIT, "missing helper request {request}");
+                reviewer.asked() == request
+            }) => {}
+        }
+        let remaining = self
+            .calls
+            .histories
+            .only_live_child()
+            .remaining(tokio::time::Instant::now().into_std())
+            .unwrap();
+        // Cross the helper's cutoff and drain deadline while the script can still receive its reply.
+        tokio::time::advance(remaining + Duration::from_secs(3)).await;
+        tokio::time::resume();
+        tokio::time::timeout(WALL_LIMIT.saturating_sub(started.elapsed()), turn)
+            .await
+            .expect("turn finished after the helper timed out");
     }
 
     fn settled(&self) -> impl Fn(usize) + Clone + Send + 'static {
@@ -3061,13 +3086,8 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
         Ok(charged(answer("all done"), 200, 30)),
         Ok(charged(answer("checked"), 40, 4)),
     ]);
-    let room = AskingRoom::metered(
-        directory.path(),
-        &writer,
-        Arc::new(Arc::clone(&reviewer)),
-        None,
-    )
-    .await;
+    let room =
+        AskingRoom::metered(directory.path(), &writer, Arc::new(Arc::clone(&reviewer))).await;
     let mut bound = route(&room.routes, "writer");
     bound.limits.max_steps = 8;
     bound.limits.max_capability_calls = 3;
@@ -3245,14 +3265,9 @@ async fn each_ending_is_under_the_answer_once_in_the_foreground_and_after_wait()
                 .set_default();
             let directory = temporary();
             let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
-            let timeout = (ending == "timed out").then_some(Duration::from_secs(6));
-            let room = AskingRoom::metered(
-                directory.path(),
-                &writer,
-                Arc::new(Arc::clone(&reviewer)),
-                timeout,
-            )
-            .await;
+            let room =
+                AskingRoom::metered(directory.path(), &writer, Arc::new(Arc::clone(&reviewer)))
+                    .await;
             let script = if background {
                 format!("{SPAWN} & wait 1 1")
             } else {
@@ -3291,7 +3306,11 @@ async fn each_ending_is_under_the_answer_once_in_the_foreground_and_after_wait()
             bound.memory = MemoryPolicy::OneShot;
             bound.limits.max_steps = if ending == "out of steps" { 1 } else { 8 };
             bound.limits.max_capability_calls = 8;
-            room.turn(&bound, room.inbound.clone()).await;
+            if ending == "timed out" {
+                room.turn_timing_out_at(bound, &reviewer, 2).await;
+            } else {
+                room.turn(&bound, room.inbound.clone()).await;
+            }
             room.runner.thread_owner.drain().await;
             room.serving
                 .finish(&[("POST", "/v1/subagents/local-qwen")])
@@ -3329,6 +3348,7 @@ async fn each_ending_is_under_the_answer_once_in_the_foreground_and_after_wait()
                 "{line}"
             );
             assert!(line.contains(&format!("{seconds} s")), "{line}");
+            assert_eq!(reviewer.asked(), 2);
             assert_eq!(subagent_field(&capture, "usage.cost"), "0.5");
             assert!(!line.contains('$'));
             assert_eq!(
@@ -3611,20 +3631,14 @@ async fn pickup_checks_calls_after_the_whole_tool_batch_in_results_and_history()
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn a_script_timeout_allows_pickup_in_the_next_script_of_the_same_turn() {
     let directory = temporary();
     let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
-    let room = AskingRoom::metered(
-        directory.path(),
-        &writer,
-        Arc::new(Arc::clone(&reviewer)),
-        None,
-    )
-    .await;
+    let room =
+        AskingRoom::metered(directory.path(), &writer, Arc::new(Arc::clone(&reviewer))).await;
     let mut bound = route(&room.routes, "writer");
     bound.memory = MemoryPolicy::OneShot;
-    bound.script_timeout = Duration::from_secs(8);
     bound.limits.max_capability_calls = 4;
     bound.limits.max_steps = 8;
     let live = Arc::clone(&room.calls);
@@ -3649,7 +3663,7 @@ async fn a_script_timeout_allows_pickup_in_the_next_script_of_the_same_turn() {
             script_call(&format!("dekopon agent message {id} 'Finish.'"))
         })
         .then(|_| answer("Done."));
-    room.turn(&bound, room.inbound.clone()).await;
+    room.turn_timing_out_at(bound, &reviewer, 1).await;
     room.runner.thread_owner.drain().await;
     let timeout = writer.last(1);
     let id = run_id(&timeout);
@@ -3691,7 +3705,7 @@ async fn a_refusal_after_a_paid_request_preserves_its_tokens_and_cost() {
         Ok(priced_call(script_call("true"), 8_000, 1_000)),
         Err(dekopon_model::error::ProviderFailure::new(503, "slow down").into()),
     ]);
-    let room = AskingRoom::metered(directory.path(), &writer, Arc::new(reviewer), None).await;
+    let room = AskingRoom::metered(directory.path(), &writer, Arc::new(reviewer)).await;
     let mut bound = route(&room.routes, "writer");
     bound.limits.max_capability_calls = 8;
     room.turn(&bound, room.inbound.clone()).await;
@@ -3791,7 +3805,7 @@ async fn a_helper_can_message_and_stop_its_background_helper_and_chat_sees_their
         .then(|prompt| {
             let id = run_id(&prompt.last().unwrap().1);
             script_call(&format!(
-                "dekopon agent message {id} hello && kill {id}; echo killed=$?; wait 2; sleep 60 & kill 4; wait 4; jobs --result 4 | jq -r .outcome"
+                "dekopon agent message {id} hello && kill {id}; echo killed=$?; wait 2; sleep 60 & kill 4; wait 4; echo; jobs --result 4 | jq -r .outcome"
             ))
         })
         .then(|_| answer("Stopped."))
@@ -3960,7 +3974,6 @@ async fn retries_and_cancelled_requests_count_once_and_nested_work_stays_with_it
         directory.path(),
         &writer,
         Arc::new(Attempts(Arc::clone(&reviewer))),
-        None,
     )
     .await;
     let mut bound = route(&room.routes, "writer");
@@ -4943,7 +4956,7 @@ async fn a_background_spawn_and_pickup_share_only_the_requested_pictures() {
 
 #[tokio::test]
 async fn the_card_counts_only_known_helper_outcomes_and_never_posts_helper_text() {
-    use super::slack_removals::{Reply, ScriptedSlack, pass, settle};
+    use super::slack_removals::{Reply, ScriptedSlack, pass};
     use dekopon_model_token_governor::{MeterKind, Refusal, Retry};
     let directory = temporary();
     let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
@@ -4977,16 +4990,21 @@ async fn the_card_counts_only_known_helper_outcomes_and_never_posts_helper_text(
     })
     .await;
     for count in [2, 1] {
-        settle().await;
+        let suffix = format!("Helpers: {count} running");
         pass(Duration::from_secs(4)).await;
-        settle().await;
+        yield_until("Slack shows the current helper count", || {
+            session.is_finished()
+                || http.thread().first().is_some_and(|card| {
+                    card["blocks"][0]["title"]
+                        .as_str()
+                        .is_some_and(|title| title.ends_with(&suffix))
+                })
+        })
+        .await;
         let thread = http.thread();
         assert_eq!(thread.len(), 1, "{thread:?}");
         let title = thread[0]["blocks"][0]["title"].as_str().unwrap();
-        assert!(
-            title.ends_with(&format!("Helpers: {count} running")),
-            "{title}"
-        );
+        assert!(title.ends_with(&suffix), "{title}");
         if count == 2 {
             complete.send(()).unwrap();
         }

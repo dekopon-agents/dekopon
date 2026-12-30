@@ -11,7 +11,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
@@ -296,27 +295,43 @@ fn a_read_during_a_rename_of_the_same_path_never_tears() {
     let size = 256 * 1024;
     let versions = (0..8_u8).map(|seed| text(size, seed)).collect::<Vec<_>>();
     put(&pool, "f", &versions[0]).unwrap();
-    let done = AtomicBool::new(false);
-    let reads = AtomicU64::new(0);
+    const ROUNDS: usize = 40;
     thread::scope(|scope| {
-        for _ in 0..3 {
-            scope.spawn(|| {
-                while !done.load(Ordering::Acquire) {
-                    if let Ok(bytes) = read_all(&pool, "f") {
-                        assert!(versions.contains(&bytes), "a read tore");
-                        reads.fetch_add(1, Ordering::AcqRel);
+        let readers = (0..3)
+            .map(|_| {
+                let (opened, ready) = sync_channel(1);
+                let (renamed, resume) = sync_channel(1);
+                let pool = &pool;
+                let versions = &versions;
+                scope.spawn(move || {
+                    for round in 0..ROUNDS {
+                        let file = pool.open("f").unwrap();
+                        let mut bytes = file.read_at(0, (size / 2) as u32).unwrap();
+                        assert_eq!(bytes.len(), size / 2);
+                        opened.send(()).unwrap();
+                        resume.recv().unwrap();
+                        bytes.extend(file.read_at(bytes.len() as u64, size as u32).unwrap());
+                        assert!(
+                            bytes == versions[round % versions.len()],
+                            "a read tore at round {round}"
+                        );
                     }
-                }
-            });
-        }
-        for round in 0..40 {
+                });
+                (ready, renamed)
+            })
+            .collect::<Vec<_>>();
+        for round in 1..=ROUNDS {
             let next = &versions[round % versions.len()];
             put(&pool, "next", next).unwrap();
+            for (ready, _) in &readers {
+                ready.recv().unwrap();
+            }
             pool.rename("next", "f").unwrap();
+            for (_, renamed) in &readers {
+                renamed.send(()).unwrap();
+            }
         }
-        done.store(true, Ordering::Release);
     });
-    assert!(reads.load(Ordering::Acquire) > 0);
 }
 
 fn fs_cat(pool: &Pool, path: &str, out: &SyncSender<Vec<u8>>) -> u64 {
