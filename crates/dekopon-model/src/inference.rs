@@ -20,6 +20,25 @@ pub struct GenerateRequest<'a> {
     pub options: &'a CompletionOptions,
 }
 
+impl GenerateRequest<'_> {
+    pub(crate) fn cache_messages(&self) -> [Option<usize>; 2] {
+        let newest = |limit| {
+            self.messages
+                .iter()
+                .take(limit)
+                .rposition(|message| match message {
+                    ModelMessage::User { .. } | ModelMessage::ToolResults { .. } => true,
+                    ModelMessage::Journal { message } => message.cacheable(),
+                    ModelMessage::Assistant { .. } | ModelMessage::System { .. } => false,
+                })
+        };
+        [
+            self.options.stable_prefix().and_then(newest),
+            newest(usize::MAX),
+        ]
+    }
+}
+
 pub struct CallBudget<'a> {
     pub metering: &'a Arc<Metering>,
     pub call: &'a Call,
@@ -86,6 +105,11 @@ pub(crate) fn settle(
                 admission.observe_usage(usage);
             }
             let outcome = match error {
+                InferenceError::RateLimited(_)
+                    if timing.first_content.is_some() || partial_usage.is_some() =>
+                {
+                    Outcome::Failed
+                }
                 InferenceError::InvalidRequest(_)
                 | InferenceError::Authentication(_)
                 | InferenceError::Attachment(_)

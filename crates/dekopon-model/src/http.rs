@@ -199,15 +199,19 @@ impl InferenceHttp {
         let (result, progress) = operation.instrument(span.clone()).await;
         let elapsed = started.elapsed();
         span.record("timing.total_ms", millis(elapsed));
-        match &result {
+        let usage = match &result {
             Ok(turn) => {
                 SpanOutcome::Succeeded.record(&span);
                 span.record("tool_call.count", turn.tool_calls.len());
-                if let Some(usage) = turn.usage {
-                    record_usage(&span, usage);
-                }
+                turn.usage
             }
-            Err(error) => record_failure(&span, error),
+            Err(error) => {
+                record_failure(&span, error);
+                progress.usage
+            }
+        };
+        if let Some(usage) = usage {
+            record_usage(&span, usage);
         }
         progress.finish(&span, result, elapsed)
     }

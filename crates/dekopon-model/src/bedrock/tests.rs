@@ -10,20 +10,24 @@ use aws_smithy_types::event_stream::{Header, HeaderValue, Message};
 use serde_json::{Value, json};
 
 fn client(server: &MockServer) -> ModelClient {
-    let client = BedrockClient::new(
-        "chat",
-        "demo:1",
-        "US-WEST-2",
-        Some("fixture-bearer".into()),
-        Duration::from_secs(20),
-        &[],
-    )
-    .unwrap();
+    let client = bedrock("demo:1");
     assert_eq!(
         client.endpoint(),
         "https://bedrock-runtime.us-west-2.amazonaws.com/model/demo%3A1/converse-stream"
     );
     ModelClient::Bedrock(client.with_loopback_endpoint(&server.base_url()).unwrap())
+}
+
+fn bedrock(model: &str) -> BedrockClient {
+    BedrockClient::new(
+        "chat",
+        model,
+        "US-WEST-2",
+        Some("fixture-bearer".into()),
+        Duration::from_secs(20),
+        &[],
+    )
+    .unwrap()
 }
 
 fn control() -> TurnControl {
@@ -68,7 +72,10 @@ fn finish(reason: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn retained_opening_instructions_stay_with_their_turns() {
-    crate::mock::assert_turn_instructions(async |request| request::encode(request).unwrap()).await;
+    crate::mock::assert_turn_instructions(async |request| {
+        request::encode("demo:1", request).unwrap()
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -160,12 +167,6 @@ async fn bedrock_retries_before_text_and_skips_unknown_stream_extensions() {
         finish("end_turn"),
     ]
     .concat();
-    let throttled = frame(
-        "exception",
-        ":exception-type",
-        "throttlingException",
-        json!({}),
-    );
     let unavailable = frame(
         "error",
         ":error-code",
@@ -174,7 +175,7 @@ async fn bedrock_retries_before_text_and_skips_unknown_stream_extensions() {
     );
     for (failure, opening, code, word, status) in [
         (
-            MockResponse::event_stream([text(""), throttled].concat()),
+            MockResponse::event_stream([text(""), throttle()].concat()),
             200,
             "429",
             "over_limit",
@@ -376,5 +377,315 @@ async fn a_bedrock_size_refusal_is_classed_by_its_status() {
             .await
             .unwrap_err();
         assert_eq!(error.class(), class);
+    }
+}
+
+#[tokio::test]
+async fn claude_reuses_the_prompt_through_the_first_checkpoint_on_a_tool_step() {
+    use crate::replay::ReplayMessage;
+    let start = event(
+        "contentBlockStart",
+        json!({"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"call_1","name":"read"}}}),
+    );
+    let server = MockServer::start(vec![
+        MockResponse::event_stream([start, finish("tool_use")].concat()),
+        MockResponse::event_stream([text("done"), finish("end_turn")].concat()),
+    ]);
+    let client = bedrock("us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+        .with_loopback_endpoint(&server.base_url())
+        .unwrap();
+    let tools = [crate::model::ModelTool {
+        name: "read".into(),
+        description: "Read a note".into(),
+        parameters: json!({"type":"object"}),
+    }];
+    let mut messages = vec![
+        ModelMessage::system("fixed"),
+        ModelMessage::system("   "),
+        ModelMessage::system("notice"),
+        ModelMessage::Journal {
+            message: ReplayMessage::User(vec!["prior".into()]),
+        },
+        ModelMessage::Assistant {
+            turn: AssistantTurn::new(Some("earlier".into()), vec![], None),
+        },
+        ModelMessage::user("read \"this\"\nplease"),
+    ];
+    let options = CompletionOptions::default()
+        .with_stable_system(2)
+        .with_instruction_prefix(3)
+        .with_stable_prefix(5);
+    for step in 0..2 {
+        let turn = client
+            .generate(
+                GenerateRequest {
+                    messages: &messages,
+                    tools: &tools,
+                    options: &options,
+                },
+                &mut |_| ControlFlow::Continue(()),
+                &control(),
+            )
+            .await
+            .unwrap();
+        if step == 0 {
+            messages.push(ModelMessage::Assistant { turn });
+            messages.push(ModelMessage::tool("call_1", "result"));
+        }
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let point = json!({"cachePoint":{"type":"default"}});
+    let first = requests[0].split_once("\r\n\r\n").unwrap().1;
+    let second = requests[1].split_once("\r\n\r\n").unwrap().1;
+    let (messages, settings) = first.split_once(r#"],"system":"#).unwrap();
+    let (prefix, _) = messages.rsplit_once(r#",{"cachePoint":"#).unwrap();
+    assert!(prefix.ends_with(r#"{"text":"read \"this\"\nplease"}"#));
+    assert!(second.starts_with(prefix));
+    assert_eq!(settings, second.split_once(r#"],"system":"#).unwrap().1);
+    for (index, body) in [first, second].into_iter().enumerate() {
+        let payload: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            payload["system"],
+            json!([{"text":"fixed"}, point, {"text":"notice"}])
+        );
+        let messages = payload["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["content"], json!([{"text":"prior"},point]));
+        assert_eq!(messages.last().unwrap()["content"][1], point);
+        assert_eq!(body.matches(r#""cachePoint""#).count(), 3);
+        if index == 1 {
+            assert!(messages[4]["content"][0]["toolResult"].is_object());
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_anthropic_ids_get_checkpoints_and_coincident_anchors_share_one() {
+    let messages = [
+        ModelMessage::system("fixed"),
+        ModelMessage::user("question"),
+    ];
+    let options = CompletionOptions::default().with_stable_prefix(2);
+    for (model, cached) in [
+        ("anthropic.claude-sonnet-4-5-20250929-v1:0", true),
+        ("openai.gpt-oss-20b-1:0", false),
+        ("alias", false),
+        ("nonanthropic.model", false),
+    ] {
+        let chunks = request::encode(
+            model,
+            GenerateRequest {
+                messages: &messages,
+                tools: &[],
+                options: &options,
+            },
+        )
+        .unwrap();
+        let body = String::from_utf8(crate::body::collect(&chunks).await.unwrap()).unwrap();
+        if cached {
+            let point = json!({"cachePoint":{"type":"default"}});
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap(),
+                json!({
+                    "messages":[{"role":"user","content":[{"text":"question"},point]}],
+                    "system":[{"text":"fixed"},point]
+                })
+            );
+        } else {
+            assert_eq!(
+                body,
+                r#"{"messages":[{"role":"user","content":[{"text":"question"}]}],"system":[{"text":"fixed"}]}"#,
+                "{model}"
+            );
+        }
+    }
+}
+
+fn throttle() -> Vec<u8> {
+    frame(
+        "exception",
+        ":exception-type",
+        "throttlingException",
+        json!({}),
+    )
+}
+
+fn cached_usage() -> Vec<u8> {
+    event(
+        "metadata",
+        json!({"usage":{
+            "inputTokens":11, "cacheReadInputTokens":90, "cacheWriteInputTokens":10,
+            "outputTokens":9, "totalTokens":20
+        }}),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttles_charge_only_started_attempts_and_the_retry_counts_all_input() {
+    use crate::{
+        inference::CallBudget,
+        model::LiveText,
+        trace_capture::{TraceCapture, assert_answer},
+    };
+    use dekopon_model_token_governor::{
+        Budget, Call, Estimate, MeterSpec, Metering, Tokens, UnixMillis, Via,
+    };
+    use std::sync::Arc;
+
+    let call = Call {
+        agent: "reviewer".parse().unwrap(),
+        model: "chat".into(),
+        backend: "bedrock",
+        via: Via::Agent,
+        effort: None,
+    };
+    let answer = [
+        text("done"),
+        event("messageStop", json!({"stopReason":"end_turn"})),
+        cached_usage(),
+    ]
+    .concat();
+    let reasoning = event(
+        "contentBlockDelta",
+        json!({
+            "contentBlockIndex":0,"delta":{"reasoningContent":{"text":"thinking"}}
+        }),
+    );
+    for (before, charge, reported) in [
+        (Vec::new(), 0, false),
+        (text(""), 0, false),
+        (text("12345678"), 1_219, false),
+        (reasoning, 1_217, false),
+        (cached_usage(), 120, true),
+    ] {
+        let server = MockServer::start(vec![
+            MockResponse::event_stream([before, throttle()].concat()),
+            MockResponse::event_stream(answer.clone()),
+        ]);
+        let budget = Budget::new(
+            call.agent.clone(),
+            None,
+            &[MeterSpec::Rolling {
+                limit: Tokens(10_000),
+                period: Duration::from_secs(3600),
+            }],
+            UnixMillis(0),
+        );
+        let metering = Arc::new(Metering::new(vec![budget], Arc::new(|| UnixMillis(0))));
+        let trace = TraceCapture::default();
+        let client = client(&server);
+        let options = CompletionOptions::default().with_live_text(LiveText::Hidden);
+        let control = control();
+        let messages = [ModelMessage::user("hello")];
+        let mut observe = |_| ControlFlow::Continue(());
+        let mut run = std::pin::pin!(trace.export_attempts(client.generate_with_budget(
+            GenerateRequest {
+                messages: &messages,
+                tools: &[],
+                options: &options,
+            },
+            &mut observe,
+            &control,
+            Some(CallBudget {
+                metering: &metering,
+                call: &call,
+                estimate: Estimate {
+                    input: Tokens(1_217),
+                    output_reserve: Tokens(256),
+                },
+                first: None,
+                admitted: &|| Ok(()),
+                report: &|_, _, _| {},
+            }),
+        )));
+        let used = || metering.statuses(&call.agent).unwrap()[0].1.used.0;
+        let waiting = std::time::Instant::now();
+        let mut advanced = false;
+        let (result, attempts) = loop {
+            assert!(waiting.elapsed() < Duration::from_secs(20));
+            if let std::task::Poll::Ready(result) = futures_util::poll!(&mut run) {
+                break result;
+            }
+            if !advanced && trace.field("timing.total_ms").is_some() {
+                assert_eq!(used(), charge);
+                tokio::time::advance(Duration::from_secs(2)).await;
+                advanced = true;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(result.unwrap().content.as_deref(), Some("done"));
+        assert_eq!(used(), charge + 120);
+        assert_eq!(server.connections(), 2);
+        let [failed, retry] = attempts.as_slice() else {
+            panic!("expected exactly one retry")
+        };
+        assert_eq!(
+            crate::trace_capture::exported(failed, "error.type"),
+            ["429"]
+        );
+        let counts = [
+            ("gen_ai.usage.input_tokens", 111),
+            ("gen_ai.usage.cache_read.input_tokens", 90),
+            ("gen_ai.usage.cache_write.input_tokens", 10),
+            ("gen_ai.usage.output_tokens", 9),
+            ("usage.total_tokens", 120),
+        ];
+        assert_answer(retry, "bedrock", "aws.bedrock", ("chat", "demo:1"), &counts);
+        if reported {
+            assert_answer(
+                failed,
+                "bedrock",
+                "aws.bedrock",
+                ("chat", "demo:1"),
+                &counts,
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn throttling_after_visible_text_preserves_the_error_without_replaying() {
+    let server = MockServer::start(vec![MockResponse::event_stream(
+        [text("12345678"), throttle()].concat(),
+    )]);
+    let mut call = ModelCall::default();
+    let error = call
+        .generate(&client(&server), &control())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, InferenceError::RateLimited(_)));
+    assert!(error.allows_failover());
+    assert_eq!(call.text, ["12345678"]);
+    assert!(call.retries.is_empty());
+    assert_eq!(server.connections(), 1);
+}
+
+#[tokio::test]
+async fn malformed_usage_is_a_protocol_failure() {
+    for field in [
+        "cacheReadInputTokens",
+        "cacheWriteInputTokens",
+        "totalTokens",
+    ] {
+        let usage = event(
+            "metadata",
+            json!({"usage":{"inputTokens":1,"outputTokens":2,field:"bad"}}),
+        );
+        let server = MockServer::start(vec![MockResponse::event_stream(
+            [
+                text("done"),
+                event("messageStop", json!({"stopReason":"end_turn"})),
+                usage,
+            ]
+            .concat(),
+        )]);
+        let error = ModelCall::default()
+            .generate(&client(&server), &control())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, InferenceError::Protocol(ProtocolFailure::Decode(_))),
+            "{field}"
+        );
     }
 }
