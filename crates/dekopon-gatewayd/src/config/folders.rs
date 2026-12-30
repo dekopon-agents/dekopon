@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use dekopon_broker_protocol::{ChatIdProblem, ChatTransportKind, FolderPath};
+use dekopon_broker_protocol::{ChatIdProblem, ChatTransportKind, ConversationKind, FolderPath};
 use dekopon_core::AgentId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -207,6 +207,11 @@ pub(crate) fn inherit(path: &FolderPath, folders: &Folders) -> Inherited {
     }
 }
 
+pub(super) fn covers_slack_channel(path: &FolderPath) -> bool {
+    matches!(path.service(), None | Some(ChatTransportKind::Slack))
+        && path.holds(ConversationKind::Channel)
+}
+
 pub(super) fn review(
     path: &FolderPath,
     written: &FolderSettings,
@@ -249,14 +254,6 @@ pub(super) fn review(
         }
         if !slack && written.wake_on_thumbs_up == Some(true) {
             warnings.insert(unused("wakeOnThumbsUp", "only Slack wakes on reactions"));
-        }
-        if written.trigger.is_some()
-            && !(slack && path.holds(dekopon_broker_protocol::ConversationKind::Channel))
-        {
-            warnings.insert(unused(
-                "trigger",
-                "only top-level Slack channel posts can trigger a turn",
-            ));
         }
         let indicators = &written.indicators;
         if github || kind == ChatTransportKind::Local {
@@ -322,7 +319,12 @@ pub(super) fn review(
         .build()
     {
         Ok(pattern) => {
-            if pattern.is_match("") {
+            if !covers_slack_channel(path) {
+                warnings.insert(unused(
+                    "trigger",
+                    "only top-level Slack channel posts can trigger a turn",
+                ));
+            } else if pattern.is_match("") {
                 warnings.insert(FolderWarning::LooseTrigger {
                     folder: path.clone(),
                 });

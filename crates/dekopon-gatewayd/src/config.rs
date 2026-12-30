@@ -2504,7 +2504,7 @@ fn resolve_with_service(
         let slack = connection.service() == ChatTransportKind::Slack;
         let trigger = sources
             .get("trigger")
-            .filter(|_| slack && path.holds(ConversationKind::Channel))
+            .filter(|_| folders::covers_slack_channel(&path))
             .and_then(|owner| triggers.get(owner))
             .cloned();
         let resolved = Arc::new(resolve_liveness(connection.service(), route.indicators));
@@ -4166,20 +4166,97 @@ routes:
     }
 
     #[test]
+    fn broad_trigger_warnings_depend_on_folder_coverage() {
+        use super::FolderWarning::{LooseTrigger, Unused};
+
+        let config = resolved(
+            "transports:
+  - {name: bot, kind: telegramLongPoll, botTokenEnv: BOT}
+  - {name: chat, kind: slackSocketMode, appTokenEnv: APP, botTokenEnv: BOT}
+routes:
+  /: {agent: reviewer}
+  /telegram/bot: {trigger: {match: '.*'}}
+  /slack/chat/dm: {trigger: {match: '.*'}}
+  /slack/chat/channel: {trigger: {match: '.*'}}
+",
+        )
+        .unwrap();
+        let table = crate::routes::RoutingTable::bind(
+            &config,
+            &crate::tests::catalog(true, Some("reasoning")),
+        )
+        .unwrap();
+        let warnings: Vec<_> = config.route_warnings(&table).collect();
+        assert!(
+            matches!(
+                warnings.as_slice(),
+                [
+                    Unused { folder: telegram, key: "trigger", .. },
+                    Unused { folder: dm, key: "trigger", .. },
+                    LooseTrigger { folder: channel },
+                ] if telegram.to_string() == "/telegram/bot"
+                    && dm.to_string() == "/slack/chat/dm"
+                    && channel.to_string() == "/slack/chat/channel"
+            ),
+            "{warnings:?}"
+        );
+    }
+
+    const SLACK_CHAT: &str = "transports:\n  - {name: chat, kind: slackSocketMode, appTokenEnv: APP, botTokenEnv: BOT}\n";
+
+    #[test]
+    fn inherited_broad_trigger_warns_once_at_its_parent() {
+        for parent in ["/", "/slack/chat"] {
+            let config = resolved(&format!(
+                "{SLACK_CHAT}routes:
+  {parent}: {{trigger: {{match: '.*'}}}}
+  /slack/chat/channel/one: {{agent: reviewer, id: c1}}
+  /slack/chat/channel/two: {{agent: reviewer, id: c2}}
+"
+            ))
+            .unwrap();
+            assert_eq!(config.routes.len(), 2);
+            assert!(config.routes.iter().all(|route| route.trigger.is_some()));
+            let table = crate::routes::RoutingTable::bind(
+                &config,
+                &crate::tests::catalog(true, Some("reasoning")),
+            )
+            .unwrap();
+            assert_eq!(
+                config.route_warnings(&table).collect::<Vec<_>>(),
+                [&super::FolderWarning::LooseTrigger {
+                    folder: parent.parse().unwrap()
+                }]
+            );
+        }
+    }
+
+    #[test]
     fn message_trigger_compiles_without_follow_and_rejects_invalid_patterns() {
-        let slack = "transports:\n  - name: chat\n    kind: slackSocketMode\n    appTokenEnv: APP\n    botTokenEnv: BOT\n";
+        use super::{ConfigProblem::Folder, FolderProblem::Trigger};
+
         let route = "routes:\n  /slack/chat/channel:\n    agent: reviewer\n    trigger: { match: 'review-me' }\n";
-        let config = resolved(&format!("{slack}{route}")).unwrap();
+        let config = resolved(&format!("{SLACK_CHAT}{route}")).unwrap();
+        assert!(config.warnings.is_empty());
         let trigger = config.routes[0].trigger.as_ref().unwrap();
         assert!(trigger.pattern.is_match("please review-me"));
         assert!(!trigger.pattern.is_match("ordinary chat"));
-        for invalid in ["(", "["] {
-            assert!(matches!(
-                resolved(&format!("{slack}{}", route.replace("review-me", invalid))),
-                Err(ConfigError::Invalid { problems, .. }) if problems.iter().any(|p|
-                    matches!(p, super::ConfigProblem::Folder(super::FolderProblem::Trigger{..})))
-            ));
-        }
+        let invalid = resolved(&format!(
+            "{SLACK_CHAT}routes:
+  /slack/chat/dm: {{trigger: {{match: '['}}}}
+  /slack/chat/channel: {{trigger: {{match: '('}}}}
+"
+        ));
+        assert!(
+            matches!(
+                invalid,
+                Err(ConfigError::Invalid { ref problems, .. }) if matches!(problems.as_slice(), [
+                    Folder(Trigger { folder: dm, source: regex::Error::Syntax(_) }),
+                    Folder(Trigger { folder: channel, source: regex::Error::Syntax(_) }),
+                ] if dm.to_string() == "/slack/chat/dm" && channel.to_string() == "/slack/chat/channel")
+            ),
+            "{invalid:?}"
+        );
     }
 
     #[test]
