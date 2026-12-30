@@ -232,6 +232,7 @@ const TIMED_OUT: &str = "[gateway: the previous turn stopped before answering: i
 
 #[tokio::test]
 async fn a_chat_keeps_its_history_and_the_cut_request_after_a_wall_clock_stop() {
+    let budget = Duration::from_secs(5);
     for kind in [
         ConversationKind::DirectMessage,
         ConversationKind::GroupDirectMessage,
@@ -263,7 +264,7 @@ async fn a_chat_keeps_its_history_and_the_cut_request_after_a_wall_clock_stop() 
             };
             let mut runner = start();
             let mut route = persistent_route(model_config(), window());
-            route.max_duration = Some(Duration::from_secs(5));
+            route.max_duration = Some(budget);
             let driver = Arc::new(RecordingDriver::default());
             let ask = |runner: &Arc<SessionRunner>, text: &str| {
                 let mut inbound = message(text);
@@ -278,9 +279,16 @@ async fn a_chat_keeps_its_history_and_the_cut_request_after_a_wall_clock_stop() 
             ask(&runner, "old question").await;
             let cut = tokio::spawn(ask(&runner, "long question"));
             model.wait_until_entered().await;
-            tokio::time::pause();
-            cut.await.unwrap();
-            tokio::time::resume();
+            step_clock(budget).await;
+            tokio::time::timeout(Duration::from_secs(10), cut)
+                .await
+                .expect("the stopped turn unwinds")
+                .expect("the session finishes");
+            assert_eq!(
+                model.interrupted.load(Ordering::SeqCst),
+                1,
+                "{kind:?} {kept:?}"
+            );
             match kept {
                 Kept::InMemory | Kept::Journaled => {}
                 Kept::Restarted => {
