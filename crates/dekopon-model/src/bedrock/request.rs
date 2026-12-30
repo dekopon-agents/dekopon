@@ -4,7 +4,7 @@ use crate::{
     model::{MessageContent, ModelMessage, ToolCallId},
     replay::ReplayMessage,
 };
-use serde_json::{Error, json, value::RawValue};
+use serde_json::{Error, Value, json, value::RawValue};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Role {
@@ -35,12 +35,20 @@ impl Messages {
         &mut self.body
     }
 
-    fn text(&mut self, role: Role, text: &str) -> Result<(), Error> {
+    fn text(&mut self, role: Role, text: &str, checkpoint: Option<&Value>) -> Result<(), Error> {
         if !text.trim().is_empty() {
             let body = self.block(role);
             body.raw(br#"{"text":"#);
             body.value(text)?;
             body.raw(b"}");
+            self.checkpoint(checkpoint)?;
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, checkpoint: Option<&Value>) -> Result<(), Error> {
+        if let Some(point) = checkpoint {
+            self.block(Role::User).value(point)?;
         }
         Ok(())
     }
@@ -72,15 +80,18 @@ impl Messages {
         Ok(())
     }
 
-    fn message(&mut self, message: &ModelMessage) -> Result<(), Error> {
+    fn message(&mut self, message: &ModelMessage, checkpoint: Option<&Value>) -> Result<(), Error> {
         match message {
             ModelMessage::System { .. } => {}
             ModelMessage::User {
                 content: MessageContent::Text(text),
-            } => self.text(Role::User, text)?,
+            } => return self.text(Role::User, text, checkpoint),
             ModelMessage::User {
                 content: MessageContent::Parts(parts),
             } => {
+                if parts.is_empty() {
+                    return Ok(());
+                }
                 for part in parts {
                     let body = self.block(Role::User);
                     body.raw(br#"{"text":"#);
@@ -90,7 +101,7 @@ impl Messages {
             }
             ModelMessage::Assistant { turn } => {
                 if let Some(text) = &turn.content {
-                    self.text(Role::Assistant, text)?;
+                    self.text(Role::Assistant, text, None)?;
                 }
                 for call in &turn.tool_calls {
                     self.call(&call.id, &call.function.name, &call.function.arguments)?;
@@ -126,24 +137,48 @@ impl Messages {
                 ReplayMessage::Tool { id, text } => self.result(id, |body| body.text(text))?,
             },
         }
-        Ok(())
+        self.checkpoint(checkpoint)
     }
 }
 
-pub(super) fn encode(request: GenerateRequest<'_>) -> Result<Vec<Chunk>, Error> {
+pub(super) fn encode(model: &str, request: GenerateRequest<'_>) -> Result<Vec<Chunk>, Error> {
+    let cache = model
+        .split_inclusive(['/', ':', '.'])
+        .any(|part| part == "anthropic.");
+    let checkpoints = if cache {
+        request.cache_messages()
+    } else {
+        [None; 2]
+    };
+    let point = json!({"cachePoint":{"type":"default"}});
+    let stable = request
+        .options
+        .stable_system()
+        .unwrap_or(usize::MAX)
+        .min(request.options.stable_prefix().unwrap_or(usize::MAX));
+    let mut system_end = None;
     let mut messages = Messages::default();
     messages.body.raw(br#"{"messages":["#);
     let mut system = Vec::new();
     for (index, message) in request.messages.iter().enumerate() {
         if let ModelMessage::System { content } = message {
             if index >= request.options.instruction_prefix() {
-                messages.text(Role::User, content)?;
+                messages.text(Role::User, content, None)?;
             } else if !content.trim().is_empty() {
                 system.push(json!({"text":content}));
+                if cache && index < stable {
+                    system_end = Some(system.len());
+                }
             }
         } else {
-            messages.message(message)?;
+            messages.message(
+                message,
+                checkpoints.contains(&Some(index)).then_some(&point),
+            )?;
         }
+    }
+    if let Some(end) = system_end {
+        system.insert(end, point);
     }
     let mut body = messages.body;
     if messages.role.is_some() {

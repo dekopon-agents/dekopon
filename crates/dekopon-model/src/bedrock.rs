@@ -121,7 +121,7 @@ impl BedrockClient {
     ) -> Result<AssistantTurn, InferenceError> {
         control.check()?;
         tracing::Span::current().record("model.stream", true);
-        let chunks = request::encode(request).map_err(TransportFailure::Encoding)?;
+        let chunks = request::encode(&self.model, request).map_err(TransportFailure::Encoding)?;
         let url = self.endpoint();
         let mut post = self
             .http
