@@ -79,7 +79,7 @@ async fn active_reload_ignores_unset_transport_token_but_still_checks_model_cred
             .any(|problem| matches!(problem, crate::GatewaydError::Startup { .. }))
     );
 
-    config["models"][0]["apiKeyEnv"] = json!(MODEL_KEY);
+    config["models"]["local-qwen"]["apiKeyEnv"] = json!(MODEL_KEY);
     write_config(root.path(), &config);
     let (candidate, report) = crate::load_candidate_against(
         &path,
@@ -109,7 +109,7 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
     let mut edited = document(root.path());
     edited["broker"]["serverUid"] = json!(502);
     edited["sessions"] = json!({"maxConcurrent": 7, "indicators": {"reaction":{"working":"on"}}});
-    edited["models"][0]["model"] = json!("changed-qwen");
+    edited["models"]["local-qwen"]["model"] = json!("changed-qwen");
     edited["telemetry"] = serde_json::Value::Null;
     write_config(root.path(), &edited);
     let after = config::GatewaySources {

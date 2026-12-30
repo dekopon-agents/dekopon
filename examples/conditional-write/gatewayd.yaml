@@ -31,7 +31,7 @@ transports:
       reaction: { working: auto, seen: off }
 
 models:
-  - name: local-reasoning
+  local-reasoning:
     kind: openaiCompatible
     # Local Ollama. Any OpenAI-compatible chat-completions endpoint works here — llama.cpp, vLLM,
     # a hosted API with `apiKeyEnv` naming the variable holding its key. The model never sees a

@@ -24,7 +24,7 @@ transports:
   - {name: discord, kind: discordGateway, botTokenEnv: EXAMPLE_DISCORD}
   - {name: slack, kind: slackSocketMode, appTokenEnv: EXAMPLE_APP, botTokenEnv: EXAMPLE_BOT}
 models:
-  - {name: chat, kind: openaiCompatible, model: local, endpoint: "http://127.0.0.1:11434/v1", timeoutMs: 120000, classes: [reasoning]}
+  chat: {kind: openaiCompatible, model: local, endpoint: "http://127.0.0.1:11434/v1", timeoutMs: 120000, classes: [reasoning]}
 routes:
   - {transport: discord, conversation: {kind: [channel]}, agent: tracker-bot}
   - {transport: slack, conversation: {kind: [channel]}, agent: tracker-bot}

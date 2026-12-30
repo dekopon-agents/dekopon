@@ -1,6 +1,56 @@
 use super::*;
 
 #[tokio::test]
+async fn reload_publishes_model_additions_edits_and_removals_but_ignores_key_order() {
+    use dekopon_broker_protocol::{BrokerResponse, GenerationOutcome, ProtocolVersion};
+    use dekopon_test_support::BrokerFixture;
+
+    let root = catalog_root();
+    let mut doc = document(root.path());
+    doc["broker"]["serverUid"] = json!(crate::current_uid());
+    let path = write_config(root.path(), &doc);
+    let (candidate, _) = crate::boot_candidate(&path).await.unwrap();
+    let mut broker = BrokerFixture::answering(
+        root.path(),
+        (0..4).map(|_| ResponseEnvelope {
+            api_version: ProtocolVersion::V1Alpha2,
+            response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
+        }),
+    );
+    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
+    let mut gateway = reloading_gateway(runner, path.clone(), candidate, BTreeMap::new());
+    let original = gateway.digest_for_test();
+    let models = doc.as_object_mut().unwrap().remove("models").unwrap();
+    let primary = format!("  local-qwen: {}\n", models["local-qwen"]);
+    let mut spare = models["local-qwen"].clone();
+    spare["classes"] = json!([]);
+    let extra = format!("  spare: {spare}\n");
+    let base = serde_yaml::to_string(&doc).unwrap();
+    for (entries, expected, changed) in [
+        (format!("{primary}{extra}"), Some("qwen3"), true),
+        (format!("{extra}{primary}"), Some("qwen3"), false),
+        (
+            format!("{primary}{}", extra.replace("qwen3", "next")),
+            Some("next"),
+            true,
+        ),
+        (primary, None, true),
+    ] {
+        let before = gateway.digest_for_test();
+        write_source(&path, format!("{base}models:\n{entries}"));
+        reconcile_to_observe(&mut gateway, &mut broker).await;
+        assert_eq!(gateway.digest_for_test() != before, changed);
+        let generation = gateway.generation_for_test();
+        let models = &generation.routes_for_test().models;
+        assert_eq!(
+            models.get("spare").map(|model| model.vendor_model()),
+            expected
+        );
+    }
+    assert_eq!(gateway.digest_for_test(), original);
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "one reload fixture carries two generations and all resident owners"
@@ -105,7 +155,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     let old_client = configured.bound_client_for_test(&old_model).unwrap();
     let (capture, _guard) = capture_spans();
     for (index, version) in ["next", "newer"].into_iter().enumerate() {
-        document["models"][0]["model"] = json!(version);
+        document["models"]["local-qwen"]["model"] = json!(version);
         write_config(root.path(), &document);
         reconcile_to_observe(&mut gateway, &mut broker).await;
         let selected = gateway.route_for_test(&message("after")).unwrap();
@@ -184,7 +234,7 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
     }
     let mut document = document(root.path());
     document["broker"]["serverUid"] = json!(crate::current_uid());
-    document["models"][0] = json!({"name":"codex","kind":"chatgptSubscription","model":"first","authFile":first_path,"timeoutMs":2000,"classes":["reasoning"]});
+    document["models"] = json!({"codex":{"kind":"chatgptSubscription","model":"first","authFile":first_path,"timeoutMs":2000,"classes":["reasoning"]}});
     let path = write_config(root.path(), &document);
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
     let response = || ResponseEnvelope {
@@ -217,7 +267,7 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
     .unwrap();
     let first = configured.chatgpt_credential(Some(&first_path)).unwrap();
     let old = Arc::downgrade(&first);
-    document["models"][0]["model"] = json!("second");
+    document["models"]["codex"]["model"] = json!("second");
     write_config(root.path(), &document);
     reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(Arc::ptr_eq(
@@ -231,7 +281,7 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
         &first,
         &configured.chatgpt_credential(Some(&first_path)).unwrap()
     ));
-    document["models"][0]["authFile"] = json!(next_path);
+    document["models"]["codex"]["authFile"] = json!(next_path);
     write_config(root.path(), &document);
     reconcile_to_observe(&mut gateway, &mut broker).await;
     let next = configured.chatgpt_credential(Some(&next_path)).unwrap();

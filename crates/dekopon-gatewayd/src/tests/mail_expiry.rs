@@ -49,7 +49,7 @@ impl Settings {
     }
 
     fn change_something_else(&mut self, model: &str) {
-        self.document["models"][0]["model"] = json!(model);
+        self.document["models"]["local-qwen"]["model"] = json!(model);
         write_config(self.root.path(), &self.document);
     }
 

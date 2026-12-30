@@ -157,14 +157,13 @@ fn gateway_config_with(
         ],
         "fauxlack": {"socketPath": directory.join(SOCKET), "servers": team["servers"]},
         "stopWords": ["stop", "cancel"],
-        "models": [{
-            "name": "mock",
+        "models": {"mock": {
             "kind": "openaiCompatible",
             "endpoint": model_endpoint,
             "model": "test-model",
             "timeoutMs": 30_000,
             "classes": ["reasoning"]
-        }],
+        }},
         "routes": [{
             "transport": "dev",
             "conversation": {"kind": ["directMessage"]},

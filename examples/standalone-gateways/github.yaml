@@ -13,7 +13,7 @@ transports:
     bind: 127.0.0.1:9081
     secretEnv: GITHUB_WEBHOOK_SECRET
 models:
-  - name: openrouter
+  openrouter:
     kind: openrouter
     model: openai/gpt-4o-mini
     apiKeyEnv: OPENROUTER_API_KEY

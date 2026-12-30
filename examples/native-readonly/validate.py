@@ -142,7 +142,7 @@ class Model:
 
     def models_block(self):
         return f"""\
-  - name: stand-in
+  stand-in:
     kind: openaiCompatible
     model: stand-in
     endpoint: http://127.0.0.1:{self.server.server_port}/v1

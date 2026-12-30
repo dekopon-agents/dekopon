@@ -50,12 +50,46 @@ async fn routes_bind_to_a_catalog_agent_and_a_class_matched_model() {
 }
 
 #[tokio::test]
+async fn ambiguous_classes_list_all_choices_in_either_order_until_the_route_selects_one() {
+    let root = temporary();
+    let mut doc = document(root.path());
+    let model = doc.as_object_mut().unwrap().remove("models").unwrap();
+    let settings = &model["local-qwen"];
+    let path = root.path().join("gateway.yaml");
+    let catalog = catalog(true, Some("reasoning"));
+    for (first, second) in [("alpha", "beta"), ("beta", "alpha")] {
+        write_source(
+            &path,
+            format!(
+                "{}models:\n  {first}: {settings}\n  {second}: {settings}\n",
+                serde_yaml::to_string(&doc).unwrap()
+            ),
+        );
+        let config = config::load(&path, crate::current_uid()).await.unwrap();
+        let error = RoutingTable::bind(&config, &catalog).unwrap_err();
+        assert!(matches!(only_route_problem(&error),
+            RouteProblem::AmbiguousModelClass { route: 0, agent, class, models }
+                if agent == "reviewer" && class == "reasoning" && models == &["alpha", "beta"]
+        ));
+        let message = error.to_string();
+        for detail in ["alpha", "beta", "Set model on the route"] {
+            assert!(message.contains(detail), "{message}");
+        }
+    }
+
+    doc["models"] = json!({"alpha": settings, "beta": settings});
+    doc["routes"][0]["failover"] = json!([{"model":"beta"}, {"model":"alpha"}]);
+    doc["routes"][0]["failoverSticky"] = json!("conversation");
+    let table = RoutingTable::bind(&resolved(root.path(), &doc).await, &catalog).unwrap();
+    assert_eq!(table.routes()[0].model.name(), "beta");
+}
+
+#[tokio::test]
 async fn only_slack_dm_routes_bind_private_thread_models() {
     let root = temporary();
     let mut config = document(root.path());
-    let mut alternate = config["models"][0].clone();
-    alternate["name"] = json!("alternate");
-    config["models"].as_array_mut().unwrap().push(alternate);
+    config["models"]["alternate"] = config["models"]["local-qwen"].clone();
+    config["routes"][0]["model"] = json!("local-qwen");
     config["privateThreadModels"] = json!({"reviewer":["alternate"]});
     let table = |kind| {
         let mut config = config.clone();
@@ -86,11 +120,10 @@ async fn only_slack_dm_routes_bind_private_thread_models() {
 async fn a_listening_model_is_bound_to_every_route_of_its_agent() {
     let root = temporary();
     let mut config = document(root.path());
-    let mut ears = config["models"][0].clone();
-    ears["name"] = json!("ears");
+    let mut ears = config["models"]["local-qwen"].clone();
     ears["classes"] = json!([]);
     ears["modalities"] = json!([{"audio": ["ogg"]}]);
-    config["models"].as_array_mut().unwrap().push(ears);
+    config["models"]["ears"] = ears;
     config["listenModels"] = json!({"reviewer": "ears"});
     let table = RoutingTable::bind(
         &resolved(root.path(), &config).await,
@@ -219,17 +252,13 @@ async fn every_unsatisfiable_route_is_reported_in_one_refusal() {
 async fn an_explicit_route_model_outranks_class_matching() {
     let directory = temporary();
     let mut document = document(directory.path());
-    document["models"]
-        .as_array_mut()
-        .expect("models array")
-        .push(json!({
-            "name": "big-model",
-            "kind": "openaiCompatible",
-            "endpoint": "http://127.0.0.1:11434/v1",
-            "model": "qwen3-max",
-            "timeoutMs": 120_000,
-            "classes": []
-        }));
+    document["models"]["big-model"] = json!({
+        "kind": "openaiCompatible",
+        "endpoint": "http://127.0.0.1:11434/v1",
+        "model": "qwen3-max",
+        "timeoutMs": 120_000,
+        "classes": []
+    });
     document["routes"][0]["model"] = json!("big-model");
     let config = resolved(directory.path(), &document).await;
 

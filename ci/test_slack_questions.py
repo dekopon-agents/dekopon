@@ -71,11 +71,10 @@ def configure(root, slack_endpoint, port):
             "appTokenEnv": "FIXTURE_SLACK_APP_TOKEN",
             "botTokenEnv": "FIXTURE_SLACK_BOT_TOKEN",
         }],
-        "models": [{
-            "name": "stub", "kind": "openaiCompatible", "model": "stub",
+        "models": {"stub": {"kind": "openaiCompatible", "model": "stub",
             "endpoint": f"http://{host}/v1", "apiKeyEnv": "FIXTURE_MODEL_KEY",
             "timeoutMs": 10000, "classes": ["general"], "stream": False,
-        }],
+        }},
         "routes": [{
             "transport": "slack",
             "conversation": {"kind": "any", "container": TEAM, "ids": [CHANNEL.lower()]},

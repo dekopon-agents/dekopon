@@ -2095,7 +2095,7 @@ async fn a_call_that_breaks_off_is_asked_again_only_below_the_length_slack_shows
         let slack = taken();
         let (base, asked) = serve_models(&slack, line.to_owned(), drops, answer.clone());
         let mut settings = streaming_settings(&base);
-        settings["models"][1]["stream"] = json!(true);
+        settings["models"]["second"]["stream"] = json!(true);
         let mut route = chain(settings);
         route.indicators = streaming_route().indicators;
         let directory = temporary();

@@ -189,6 +189,40 @@ where
     serde_yaml::from_value(value).map_err(serde::de::Error::custom)
 }
 
+const MODEL_MAP: &str = "a map keyed by model name, e.g. models: {local: {kind: openaiCompatible, endpoint: 'http://127.0.0.1:8080/v1', model: qwen, timeoutMs: 15000}}";
+
+fn registered_models<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ModelConfig>, D::Error> {
+    use serde::de::{Error as _, MapAccess, Visitor, value::MapAccessDeserializer};
+    use serde_yaml::{Mapping, Value};
+
+    struct Models;
+
+    impl<'de> Visitor<'de> for Models {
+        type Value = Vec<ModelConfig>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str(MODEL_MAP)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            let entries: BTreeMap<String, Mapping> = unique_map(MapAccessDeserializer::new(map))?;
+            entries.into_iter().map(|(name, mut settings)| {
+                if settings.contains_key("name") {
+                    return Err(A::Error::custom(format!(
+                        "models.{name}: remove the name field, the map key already names the model"
+                    )));
+                }
+                settings.insert(Value::from("name"), Value::String(name));
+                serde_yaml::from_value(Value::Mapping(settings)).map_err(A::Error::custom)
+            }).collect()
+        }
+    }
+
+    deserializer.deserialize_any(Models)
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct GatewaydConfig {
@@ -208,6 +242,7 @@ pub struct GatewaydConfig {
     pub transports: Vec<TransportConfig>,
     #[serde(default)]
     pub fauxlack: Option<crate::fauxlack::FauxlackConfig>,
+    #[serde(deserialize_with = "registered_models")]
     pub models: Vec<ModelConfig>,
     #[serde(default, rename = "extraCABundles")]
     pub extra_ca_bundles: Vec<PathBuf>,
@@ -1526,8 +1561,8 @@ pub(crate) fn load_settings(
 }
 
 const MERGE_RULES: MergeRules = MergeRules {
-    merged_by_name: &[],
-    concatenated: &["transports", "models", "routes"],
+    merged_by_name: &["models"],
+    concatenated: &["transports", "routes"],
 };
 
 fn load_fragments(
@@ -1550,12 +1585,16 @@ fn load_fragments(
     let mut defined = BTreeMap::<String, PathBuf>::new();
     let mut referenced = Vec::<(PathBuf, String)>::new();
     let mut model_files = BTreeMap::<String, PathBuf>::new();
+    let mut refusals = Vec::new();
     for (path, bytes) in &sources.0 {
         let mapping = match serde_yaml::from_slice::<serde_yaml::Mapping>(bytes) {
             Ok(mapping) => mapping,
             Err(source) => {
-                let path = path.clone();
-                return (None, vec![ConfigError::DecodeFragment { path, source }]);
+                refusals.push(ConfigError::DecodeFragment {
+                    path: path.clone(),
+                    source,
+                });
+                continue;
             }
         };
         for transport in names_under(&mapping, "transports", "name") {
@@ -1564,17 +1603,26 @@ fn load_fragments(
         for transport in names_under(&mapping, "routes", "transport") {
             referenced.push((path.clone(), transport));
         }
-        for model in names_under(&mapping, "models", "name") {
-            model_files.insert(model, path.clone());
+        if let Some(value) = mapping.get("models") {
+            let Some(models) = value.as_mapping() else {
+                refusals.push(ConfigError::DecodeFragment {
+                    path: path.clone(),
+                    source: serde::de::Error::custom(format!("models: expected {MODEL_MAP}")),
+                });
+                continue;
+            };
+            for name in models.keys().filter_map(serde_yaml::Value::as_str) {
+                model_files.insert(name.to_owned(), path.clone());
+            }
         }
         parsed.push((path.clone(), mapping));
     }
+    let incomplete = !refusals.is_empty();
     let stray = referenced
         .into_iter()
         .filter(|(path, transport)| defined.get(transport).is_some_and(|owner| owner != path))
         .map(|(path, transport)| format!("{transport} in {}", path.display()))
         .collect::<Vec<_>>();
-    let mut refusals = Vec::new();
     if !stray.is_empty() {
         let refusal = ConfigError::RouteOutsideTransportFragment { routes: stray };
         refusals.push(refusal);
@@ -1582,6 +1630,9 @@ fn load_fragments(
     let (merged, refusal) = fragments::merge_reporting(parsed, &MERGE_RULES);
     if let Some(refusal) = refusal {
         refusals.push(refusal.into());
+    }
+    if incomplete {
+        return (None, refusals);
     }
     let config = match serde_yaml::from_value::<GatewaydConfig>(serde_yaml::Value::Mapping(merged))
     {
@@ -2422,10 +2473,7 @@ fn resolve_with_service(
             models_incomplete = true;
             continue;
         }
-        if !model_names.insert(name.clone()) {
-            problems.push(ConfigProblem::DuplicateModel { name });
-            continue;
-        }
+        model_names.insert(name.clone());
         if model.timeout_ms() == 0 {
             problems.push(ConfigProblem::InvalidModelTimeout { name: name.clone() });
         }
@@ -3463,8 +3511,6 @@ pub enum ConfigProblem {
     DuplicateTransport { name: String },
     #[error("every model must have a name")]
     UnnamedModel,
-    #[error("model name {name:?} is declared more than once")]
-    DuplicateModel { name: String },
     #[error("model {name:?} must have a timeout greater than zero")]
     InvalidModelTimeout { name: String },
     #[error("model {name:?} description must be one line")]
@@ -3760,7 +3806,7 @@ mod tests {
          \x20 socketPath: fauxlack.sock\n\
          \x20 servers: [{ id: acme, users: [{ id: udekopon, name: dekopon, bot: true }] }]\n\
          models:\n\
-         \x20 - name: m\n\
+         \x20 m:\n\
          \x20   kind: openaiCompatible\n\
          \x20   endpoint: http://127.0.0.1:11434/v1\n\
          \x20   model: q\n\
@@ -4861,7 +4907,7 @@ routes:
 
     fn router_document(kind: &str, blocks: &str) -> String {
         format!(
-            "{HEAD}models:\n  - name: router\n    kind: {kind}\n    model: any/model\n    apiKeyEnv: OPENROUTER_API_KEY\n    timeoutMs: 1000\n{blocks}{TAIL}"
+            "{HEAD}models:\n  router:\n    kind: {kind}\n    model: any/model\n    apiKeyEnv: OPENROUTER_API_KEY\n    timeoutMs: 1000\n{blocks}{TAIL}"
         )
     }
 
@@ -5107,12 +5153,12 @@ routes:
         let document = format!(
             "{HEAD}{}{TAIL}",
             "models:\n\
-             \x20 - name: default\n\
+             \x20 default:\n\
              \x20   kind: openaiCompatible\n\
              \x20   endpoint: http://127.0.0.1:11434/v1\n\
              \x20   model: q\n\
              \x20   timeoutMs: 1000\n\
-             \x20 - name: buffered-proxy\n\
+             \x20 buffered-proxy:\n\
              \x20   kind: openaiCompatible\n\
              \x20   endpoint: http://127.0.0.1:11435/v1\n\
              \x20   model: q\n\
@@ -5121,11 +5167,11 @@ routes:
         );
         let config = super::decode(document.as_bytes()).expect("the fixture decodes");
 
-        let streaming: Vec<bool> = config
+        let streaming: std::collections::BTreeMap<_, _> = config
             .models
             .iter()
             .filter_map(|model| match model {
-                ModelConfig::OpenaiCompatible { stream, .. } => Some(*stream),
+                ModelConfig::OpenaiCompatible { stream, .. } => Some((model.name(), *stream)),
                 ModelConfig::ChatgptSubscription { .. }
                 | ModelConfig::Openrouter { .. }
                 | ModelConfig::Bedrock { .. }
@@ -5134,14 +5180,14 @@ routes:
             .collect();
         assert_eq!(
             streaming,
-            vec![true, false],
+            std::collections::BTreeMap::from([("default", true), ("buffered-proxy", false)]),
             "a model block that says nothing streams; the one that says so does not"
         );
 
         let subscription = format!(
             "{HEAD}{}{TAIL}",
             "models:\n\
-             \x20 - name: codex\n\
+             \x20 codex:\n\
              \x20   kind: chatgptSubscription\n\
              \x20   model: gpt-5\n\
              \x20   timeoutMs: 1000\n\
@@ -5242,8 +5288,8 @@ routes:
         }
     }
 
-    const FAILOVER_MODELS: &str = "\x20 - {name: sol, kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: s, timeoutMs: 1000}\n\
-         \x20 - {name: direct, kind: anthropic, model: claude, apiKeyEnv: ANTHROPIC_API_KEY}\n\
+    const FAILOVER_MODELS: &str = "\x20 sol: {kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: s, timeoutMs: 1000}\n\
+         \x20 direct: {kind: anthropic, model: claude, apiKeyEnv: ANTHROPIC_API_KEY}\n\
          transports:\n\
          \x20 - name: dev\n\
          \x20   kind: fauxlack\n\
@@ -5299,8 +5345,8 @@ routes:
     #[test]
     fn a_listening_model_that_declares_no_audio_format_fails_the_load_by_name() {
         let mut document = format!(
-            "\x20 - {{name: ears, kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: e, timeoutMs: 1000, modalities: [{{audio: [ogg]}}]}}\n\
-             \x20 - {{name: empty, kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: e, timeoutMs: 1000, modalities: [image, {{audio: []}}]}}\n{}",
+            "\x20 ears: {{kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: e, timeoutMs: 1000, modalities: [{{audio: [ogg]}}]}}\n\
+             \x20 empty: {{kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: e, timeoutMs: 1000, modalities: [image, {{audio: []}}]}}\n{}",
             failover_document(&["model: m"])
         );
         let heard = resolved(&format!("{document}listenModels: {{reviewer: ears}}\n")).unwrap();
@@ -5436,7 +5482,7 @@ routes:
 
     #[test]
     fn an_unnamed_model_does_not_hide_an_unknown_failover_step() {
-        let unnamed = "\x20 - {name: '', kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: x, timeoutMs: 1000}\n";
+        let unnamed = "\x20 '': {kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: x, timeoutMs: 1000}\n";
         let error = resolved(&format!(
             "{unnamed}{}",
             failover_document(&["failover: [{model: ghost}]"])

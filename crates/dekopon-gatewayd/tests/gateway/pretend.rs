@@ -886,14 +886,13 @@ async fn the_commands_in_the_help_and_the_readme_run_as_printed_on_the_sample_se
     let settings = setup.join("gatewayd.yaml");
     let mut document: Value =
         serde_yaml::from_slice(&fs::read(&settings).expect("settings")).expect("YAML");
-    document["models"] = json!([{
-        "name": "stand-in",
+    document["models"] = json!({"stand-in": {
         "kind": "openaiCompatible",
         "endpoint": model.endpoint,
         "model": "stand-in",
         "timeoutMs": 30_000,
         "classes": ["reasoning"]
-    }]);
+    }});
     write_owner_only(&settings, &serde_json::to_vec(&document).expect("JSON"));
     let _already_set =
         dekopon_shell::set_worker_executable(env!("CARGO_BIN_EXE_dekopon-gatewayd").into());

@@ -2083,8 +2083,8 @@ async fn stop_during_rate_limit_backoff_reports_the_waited_job_once() {
         Arc::new(crate::session::ConfiguredModels::default()),
         (4, 16),
     );
-    room.document["models"][0]["endpoint"] = json!(format!("{base}/v1"));
-    room.document["models"][0]["stream"] = json!(false);
+    room.document["models"]["local-qwen"]["endpoint"] = json!(format!("{base}/v1"));
+    room.document["models"]["local-qwen"]["stream"] = json!(false);
     let serving = room.serve().await;
     let inbound = wakes::slack_message("start");
     serving.send(inbound.clone()).await;

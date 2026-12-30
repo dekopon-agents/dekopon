@@ -20,7 +20,7 @@ HELLO = "shout hello"
 REFUSED = "run `probe reverse --text hello` and quote what it prints"
 
 OPENROUTER = f"""\
-  - name: openrouter
+  openrouter:
     kind: openrouter
     model: openai/gpt-4o-mini
     apiKeyEnv: {MODEL_KEY_ENV}

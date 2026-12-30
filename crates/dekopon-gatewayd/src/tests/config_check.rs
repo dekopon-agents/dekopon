@@ -1,6 +1,119 @@
 use super::*;
 
 #[tokio::test]
+async fn model_fragments_keep_their_sources_and_report_every_overlap() {
+    use dekopon_core::fragments::FragmentError;
+
+    let root = temporary();
+    let model = document(root.path())["models"]["local-qwen"].take();
+    let directory = check_fixture(
+        root.path(),
+        "reviewer",
+        &[("extra.yaml", json!({"models": {"spare": model}}))],
+    );
+    let config = config::load(&directory, crate::current_uid())
+        .await
+        .unwrap();
+    assert_eq!(
+        config.model_files["local-qwen"],
+        directory.join("host.yaml")
+    );
+    assert_eq!(config.model_files["spare"], directory.join("extra.yaml"));
+    assert_eq!(config.models.len(), 2);
+
+    let third = directory.join("third.yaml");
+    write_source(
+        &third,
+        json!({"models": {"local-qwen": model, "spare": model}}).to_string(),
+    );
+    let Err(ConfigError::Fragments(FragmentError::Conflicts { conflicts })) =
+        config::load(&directory, crate::current_uid()).await
+    else {
+        panic!("duplicate models must prevent startup");
+    };
+    assert_eq!(conflicts.len(), 2);
+    for (conflict, (key, file)) in conflicts.iter().zip([
+        ("models.local-qwen", "host.yaml"),
+        ("models.spare", "extra.yaml"),
+    ]) {
+        assert_eq!(conflict.key, key);
+        assert_eq!(conflict.files, [directory.join(file), third.clone()]);
+    }
+}
+
+#[tokio::test]
+async fn a_duplicate_model_key_names_the_file_and_model() {
+    let root = temporary();
+    let path = root.path().join("gateway.yaml");
+    let mut doc = document(root.path());
+    let models = doc.as_object_mut().unwrap().remove("models").unwrap();
+    let model = &models["local-qwen"];
+    write_source(
+        &path,
+        format!(
+            "{}models:\n  local: {model}\n  'local': {model}\n",
+            serde_yaml::to_string(&doc).unwrap()
+        ),
+    );
+    for source in [&path, root.path()] {
+        let error = config::load(source, crate::current_uid())
+            .await
+            .unwrap_err();
+        let (ConfigError::Decode {
+            path: Some(file),
+            source: cause,
+        }
+        | ConfigError::DecodeFragment {
+            path: file,
+            source: cause,
+        }) = &error
+        else {
+            panic!("expected duplicate key refusal, got {error:?}");
+        };
+        assert_eq!(file, &path);
+        assert!(
+            cause
+                .to_string()
+                .contains("duplicate entry with key \"local\""),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn model_lists_are_refused_with_a_working_map_example() {
+    let root = temporary();
+    let mut doc = document(root.path());
+    let mut model = doc["models"]["local-qwen"].take();
+    model["name"] = json!("local");
+    let mut other = model.clone();
+    other["name"] = json!("other");
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let fragment = directory.join("more.yaml");
+    for list in [json!([model]), json!([model, other])] {
+        doc["models"] = list;
+        let Err(ConfigError::Decode { source, .. }) = load(root.path(), &doc).await else {
+            panic!("a model list must not decode");
+        };
+        let message = source.to_string();
+        let (_, example) = message.split_once("e.g. ").expect("migration example");
+        let example = example.split(" at line ").next().unwrap();
+        write_source(&fragment, json!({"models":doc["models"]}).to_string());
+        let Err(ConfigError::DecodeFragment { path, source }) =
+            config::load(&directory, crate::current_uid()).await
+        else {
+            panic!("a list mixed with a model map must not decode");
+        };
+        assert_eq!(path, fragment);
+        assert!(source.to_string().contains(example));
+        let replacement: Value = serde_yaml::from_str(example).unwrap();
+        doc["models"] = replacement["models"].clone();
+        let config = resolved(root.path(), &doc).await;
+        assert_eq!(config.models[0].name(), "local");
+    }
+}
+
+#[tokio::test]
 async fn a_configuration_directory_keeps_each_route_with_its_transport() {
     let root = temporary();
     let fragments = root.path().join("gatewayd.d");
@@ -247,7 +360,7 @@ async fn a_fragment_conflict_and_resolve_refusal_are_both_reported() {
         "reviewer",
         &[(
             "collision.yaml",
-            json!({"apiVersion": config::CONFIG_API_VERSION, "catalogPath": "/elsewhere.yaml", "models": [{"name": "", "kind": "openaiCompatible", "endpoint": "http://127.0.0.1:11434/v1", "model": "qwen3", "timeoutMs": 120_000}]}),
+            json!({"apiVersion": config::CONFIG_API_VERSION, "catalogPath": "/elsewhere.yaml", "models": {"": {"kind": "openaiCompatible", "endpoint": "http://127.0.0.1:11434/v1", "model": "qwen3", "timeoutMs": 120_000}}}),
         )],
     );
     let report = crate::check(&directory, None, None).await;

@@ -91,7 +91,7 @@ broker: {{socketPath: broker.sock, serverUid: 501}}
 transports:
   - {{name: chat, {transport}}}
 models:
-  - {{name: chat-model, kind: openaiCompatible, model: local, endpoint: "http://127.0.0.1:11434/v1", timeoutMs: 120000, classes: [reasoning]}}
+  chat-model: {{kind: openaiCompatible, model: local, endpoint: "http://127.0.0.1:11434/v1", timeoutMs: 120000, classes: [reasoning]}}
 routes:
 {routes}
 "#).as_bytes());
@@ -601,8 +601,8 @@ capabilities:
     check(&args).await.unwrap();
     let more = example.replace(
         "routes:",
-        r#"  - {name: missing, kind: bedrock, region: us-east-1, model: demo, login: drn:secret:example/missing, timeoutMs: 5000}
-  - {name: plain, kind: bedrock, region: us-east-1, model: demo, login: drn:secret:example/plain, timeoutMs: 5000}
+        r#"  missing: {kind: bedrock, region: us-east-1, model: demo, login: drn:secret:example/missing, timeoutMs: 5000}
+  plain: {kind: bedrock, region: us-east-1, model: demo, login: drn:secret:example/plain, timeoutMs: 5000}
 routes:"#,
     );
     write("gateway.yaml", &more);

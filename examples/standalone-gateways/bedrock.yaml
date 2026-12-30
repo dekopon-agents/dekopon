@@ -31,7 +31,7 @@ fauxlack:
       directMessages:
         - {id: dalice, members: [ualice, udekopon]}
 models:
-  - name: bedrock
+  bedrock:
     kind: bedrock
     region: us-east-1
     model: us.anthropic.claude-sonnet-4-5-20250929-v1:0

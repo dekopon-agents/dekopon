@@ -43,16 +43,15 @@ async fn an_image_summary_route_without_an_image_model_refuses_at_load() {
     let error = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap_err();
     assert!(error.problems.iter().any(|problem| matches!(problem,
         crate::routes::RouteProblem::MemoryPolicy { problem: PolicyProblem::ImageSummariesNeedImageModel { model }, .. } if model == "local-qwen")));
-    input["models"].as_array_mut().unwrap().push(json!({
-        "name":"summary","kind":"openaiCompatible","endpoint":"http://127.0.0.1:9",
-        "model":"summary","timeoutMs":1000,"modalities":["image"]}));
+    input["models"]["summary"] = json!({"kind":"openaiCompatible","endpoint":"http://127.0.0.1:9",
+        "model":"summary","timeoutMs":1000,"modalities":["image"]});
     input["routes"][0]["memory"]["summaries"]["model"] = json!("summary");
     let config = load(directory.path(), &input)
         .await
         .expect("only the summaries model needs images");
     RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
-    input["models"][0]["modalities"] = json!(["image"]);
-    input["models"][1]["modalities"] = json!([]);
+    input["models"]["local-qwen"]["modalities"] = json!(["image"]);
+    input["models"]["summary"]["modalities"] = json!([]);
     let error = load(directory.path(), &input)
         .await
         .expect_err("reply modality cannot substitute");
@@ -93,13 +92,10 @@ async fn summaries_refuse_unknown_models_and_parts_past_a_rung() {
             ..
         }
     )));
-    input["models"]
-        .as_array_mut()
-        .expect("models fixture")
-        .push(json!({
-            "name": "direct-claude", "kind": "anthropic", "model": "claude-sonnet-4-5",
-            "apiKeyEnv": "ANTHROPIC_API_KEY"
-        }));
+    input["models"]["direct-claude"] = json!({
+        "kind": "anthropic", "model": "claude-sonnet-4-5",
+        "apiKeyEnv": "ANTHROPIC_API_KEY"
+    });
     input["routes"][0]["memory"]["summaries"]["model"] = json!("direct-claude");
     assert!(
         load(directory.path(), &input).await.is_ok(),
@@ -264,7 +260,8 @@ async fn invalid_configurations_fail_closed_at_startup() {
         json!({"/unexpected": true}),
         json!({"/transports/0/socketpath": "/tmp/typo.sock"}),
         json!({"/transports/0/kind": "carrierPigeon"}),
-        json!({"/models/0/temperature": 0.7}),
+        json!({"/models/local-qwen/temperature": 0.7}),
+        json!({"/models/local-qwen/name": "local-qwen"}),
         json!({"/routes/0/providerAttachments": {"maxPerReply": 1, "maxBytes": 8}}),
         json!({"/routes/0/providerAttachments": {"maxPerReply": 0}}),
         json!({"/routes/0/chatAssetInputs": ["Not A Capability"]}),
@@ -306,10 +303,6 @@ async fn invalid_configurations_fail_closed_at_startup() {
         (
             json!({"/transports": [fixture["transports"][0], fixture["transports"][0]]}),
             |problem| matches!(problem, ConfigProblem::DuplicateTransport { .. }),
-        ),
-        (
-            json!({"/models": [fixture["models"][0], fixture["models"][0]]}),
-            |problem| matches!(problem, ConfigProblem::DuplicateModel { .. }),
         ),
         (json!({"/routes/0/transport": "nowhere"}), |problem| {
             matches!(problem, ConfigProblem::UnknownRouteTransport { .. })
@@ -380,7 +373,7 @@ async fn invalid_configurations_fail_closed_at_startup() {
             |problem| matches!(problem, ConfigProblem::InvalidEnvironmentName),
         ),
         (
-            json!({"/models/0/apiKeyEnv": "sk-live-not-a-variable"}),
+            json!({"/models/local-qwen/apiKeyEnv": "sk-live-not-a-variable"}),
             |problem| matches!(problem, ConfigProblem::InvalidEnvironmentName),
         ),
         (
@@ -495,7 +488,7 @@ async fn an_oversized_configuration_is_refused_before_it_is_parsed() {
     let mut document = document(directory.path());
     document["routes"][0]["agent"] = json!("reviewer");
     let padding = "p".repeat(crate::HARD_MAX_CONFIG_BYTES + 16);
-    document["models"][0]["model"] = json!(padding);
+    document["models"]["local-qwen"]["model"] = json!(padding);
     fs::write(
         &path,
         serde_json::to_vec(&document).expect("config serializes"),

@@ -1037,15 +1037,10 @@ pub(crate) mod tests {
     pub(crate) async fn routes() -> Arc<RoutingTable> {
         let directory = crate::tests::temporary();
         let mut document = crate::tests::document(directory.path());
-        let mut model = document["models"][0].clone();
-        model["name"] = json!("vendor/model");
-        document["models"]
-            .as_array_mut()
-            .unwrap()
-            .push(model.clone());
-        model["name"] = json!("second-model");
-        model["description"] = json!("quick lookups");
-        document["models"].as_array_mut().unwrap().push(model);
+        document["models"]["vendor/model"] = document["models"]["local-qwen"].clone();
+        document["models"]["second-model"] = document["models"]["local-qwen"].clone();
+        document["models"]["second-model"]["description"] = json!("quick lookups");
+        document["routes"][0]["model"] = json!("local-qwen");
         document["routes"][0]["conversation"]["ids"] = json!(["first"]);
         document["routes"].as_array_mut().unwrap().push(json!({
             "transport": "dev",
