@@ -322,8 +322,8 @@ impl World {
         config["broker"]["serverUid"] = json!(crate::current_uid());
         config["transports"] = json!([{"name":TRANSPORT, "kind":"discordGateway",
             "botTokenEnv":"CARGO_PKG_VERSION", "endpoint":base, "messageContent": true}]);
-        config["models"][0]["endpoint"] = json!(format!("{base}/v1"));
-        config["models"][0]["stream"] = json!(false);
+        config["models"]["local-qwen"]["endpoint"] = json!(format!("{base}/v1"));
+        config["models"]["local-qwen"]["stream"] = json!(false);
         config["routes"][0] = json!({"transport":TRANSPORT, "conversation":{"kind":"any"},
             "agent":"reviewer", "steering":"queue",
             "memory":{"mode":"persistent","summaries":"off"}});

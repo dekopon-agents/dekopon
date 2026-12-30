@@ -27,7 +27,7 @@ async fn whatsapp_routes(directory: &Path) -> Arc<RoutingTable> {
         "callbackPath": "/wa", "wabaId": "123", "phoneNumberId": "456", "graphApiVersion": "v25.0"
     });
     doc["routes"][0]["transport"] = json!("wa");
-    doc["models"][0]["modalities"] = json!(["image"]);
+    doc["models"]["local-qwen"]["modalities"] = json!(["image"]);
     let config = resolved(directory, &doc).await;
     Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap())
 }

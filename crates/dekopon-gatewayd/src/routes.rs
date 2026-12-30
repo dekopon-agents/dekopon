@@ -279,16 +279,7 @@ impl RoutingTable {
                         route: route_index,
                         agent: route.agent.to_string(),
                     }),
-                    Some(class) => config
-                        .models
-                        .iter()
-                        .find(|model| model.classes().iter().any(|offered| offered == class))
-                        .and_then(|model| by_name.get(model.name()))
-                        .ok_or_else(|| RouteProblem::NoModelForClass {
-                            route: route_index,
-                            agent: route.agent.to_string(),
-                            class: class.to_owned(),
-                        }),
+                    Some(class) => model_for_class(&by_name, route_index, &route.agent, class),
                 },
             };
             let model = match selected {
@@ -536,6 +527,35 @@ impl RoutingTable {
 
 type NamedModels = BTreeMap<String, Arc<ModelConfig>>;
 
+fn model_for_class<'a>(
+    models: &'a NamedModels,
+    route: usize,
+    agent: &AgentId,
+    class: &str,
+) -> Result<&'a Arc<ModelConfig>, RouteProblem> {
+    let matches = models
+        .values()
+        .filter(|model| model.classes().iter().any(|offered| offered == class))
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [] => Err(RouteProblem::NoModelForClass {
+            route,
+            agent: agent.to_string(),
+            class: class.to_owned(),
+        }),
+        [model] => Ok(*model),
+        _ => Err(RouteProblem::AmbiguousModelClass {
+            route,
+            agent: agent.to_string(),
+            class: class.to_owned(),
+            models: matches
+                .iter()
+                .map(|model| model.name().to_owned())
+                .collect(),
+        }),
+    }
+}
+
 fn side_models(
     route_index: usize,
     route: &ResolvedRoute,
@@ -588,5 +608,14 @@ pub enum RouteProblem {
         route: usize,
         agent: String,
         class: String,
+    },
+    #[error(
+        "routes[{route}]: agent {agent:?} requests class {class:?} offered by {models:?}. Set model on the route"
+    )]
+    AmbiguousModelClass {
+        route: usize,
+        agent: String,
+        class: String,
+        models: Vec<String>,
     },
 }

@@ -49,16 +49,15 @@ pub(crate) fn document(directory: &Path) -> Value {
                 { "id": "upeer", "name": "peer", "bot": true }
             ] }]
         },
-        "models": [
-            {
-                "name": "local-qwen",
+        "models": {
+            "local-qwen": {
                 "kind": "openaiCompatible",
                 "endpoint": "http://127.0.0.1:11434/v1",
                 "model": "qwen3",
                 "timeoutMs": 120_000,
                 "classes": ["reasoning"]
             }
-        ],
+        },
         "routes": [
             {
                 "transport": "dev",

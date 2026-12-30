@@ -264,7 +264,7 @@ broker: {socketPath: broker.sock, serverUid: 501}
 transports:
   - {name: chat, kind: discordGateway, botTokenEnv: CHAT_BOT_TOKEN}
 models:
-  - name: local
+  local:
     kind: openaiCompatible
     endpoint: http://127.0.0.1:11434/v1
     model: "123"
@@ -407,7 +407,7 @@ async fn the_chart_sample_gateway_passes_check_and_opens_its_state_on_the_claim(
             "users": [{"id": "udekopon", "name": "dekopon", "bot": true}],
         }],
     });
-    document["models"][0]["apiKeyEnv"] = serde_json::json!("PATH");
+    document["models"]["hosted-reasoning"]["apiKeyEnv"] = serde_json::json!("PATH");
     write_gateway_fixture(&config, &document.to_string());
     for start in ["first start", "restart"] {
         let stopped = dekopon_gatewayd::run(

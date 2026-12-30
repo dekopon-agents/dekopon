@@ -167,7 +167,7 @@ gateway:
           indicators:
             reaction: { working: auto, seen: off }
       models:
-        - name: hosted-reasoning
+        hosted-reasoning:
           kind: openaiCompatible
           endpoint: https://api.openai.com/v1
           model: gpt-5

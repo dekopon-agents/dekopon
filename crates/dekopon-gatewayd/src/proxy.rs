@@ -492,9 +492,9 @@ pub(crate) mod tests {
              fauxlack: {{socketPath: fauxlack.sock, servers: [{{id: acme, users: [{{id: udekopon, name: dekopon, bot: true}}]}}]}}\n\
              transports: [{{name: dev, kind: fauxlack, server: acme, bot: udekopon}}]\n\
              models:\n\
-             - {{name: local, kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: q, timeoutMs: 1000, classes: [reasoning]}}\n\
-             - {{name: claude-opus, kind: anthropic, model: claude-opus-4-1, apiKeyEnv: ANTHROPIC_API_KEY}}\n\
-             - {{name: glm-flash, kind: openrouter, model: z-ai/glm-4.5-air, apiKeyEnv: OPENROUTER_API_KEY, timeoutMs: 1000}}\n\
+             \x20 local: {{kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: q, timeoutMs: 1000, classes: [reasoning]}}\n\
+             \x20 claude-opus: {{kind: anthropic, model: claude-opus-4-1, apiKeyEnv: ANTHROPIC_API_KEY}}\n\
+             \x20 glm-flash: {{kind: openrouter, model: z-ai/glm-4.5-air, apiKeyEnv: OPENROUTER_API_KEY, timeoutMs: 1000}}\n\
              routes:\n\
              - {{transport: dev, conversation: {{kind: [directMessage]}}, agent: gylmar}}\n\
              proxy:\n\

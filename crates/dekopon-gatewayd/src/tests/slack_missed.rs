@@ -657,8 +657,8 @@ impl World {
         // Cargo sets both variables, so they stand in for tokens.
         config["transports"] = json!([{"name": "fixture-slack", "kind": "slackSocketMode",
             "appTokenEnv": "CARGO_PKG_NAME", "botTokenEnv": "CARGO_PKG_VERSION", "endpoint": base}]);
-        config["models"][0]["endpoint"] = json!(format!("{base}/v1"));
-        config["models"][0]["stream"] = json!(false);
+        config["models"]["local-qwen"]["endpoint"] = json!(format!("{base}/v1"));
+        config["models"]["local-qwen"]["stream"] = json!(false);
         config["routes"][0] = json!({"transport": "fixture-slack", "conversation": {"kind": "any"},
             "agent": "reviewer", "memory": {"mode": "persistent", "summaries": "off"}});
         config["sessions"] = json!({

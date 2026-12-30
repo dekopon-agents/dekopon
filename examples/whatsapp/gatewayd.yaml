@@ -15,7 +15,7 @@ transports:
     phoneNumberId: "REPLACE_WITH_CANONICAL_NUMERIC_RECEIVING_PHONE_NUMBER_ID"
     graphApiVersion: v25.0
 models:
-  - name: local
+  local:
     kind: openaiCompatible
     endpoint: http://127.0.0.1:11434/v1
     model: REPLACE_WITH_IMAGE_CAPABLE_MODEL

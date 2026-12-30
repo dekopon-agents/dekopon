@@ -100,9 +100,8 @@ pub(super) async fn routes_with_authored_prompt(
         "name":"dev", "kind":"slackSocketMode", "appTokenEnv":"APP", "botTokenEnv":"BOT"
     });
     document["privateThreadModels"] = json!({"reviewer":["second-model"]});
-    let mut model = document["models"][0].clone();
-    model["name"] = json!("second-model");
-    document["models"].as_array_mut().unwrap().push(model);
+    document["models"]["second-model"] = document["models"]["local-qwen"].clone();
+    document["routes"][0]["model"] = json!("local-qwen");
     document["routes"][0]["conversation"] = json!({
         "kind": ["directMessage", "groupDirectMessage", "channel"], "ids": ["first"]
     });

@@ -298,7 +298,7 @@ async fn a_confirmed_restart_notice_survives_abandoned_cleanup() {
 #[tokio::test]
 async fn a_streamed_restart_notice_survives_a_stalled_formatting_edit() {
     let mut world = World::new().await;
-    world.config["models"][0]["stream"] = json!(true);
+    world.config["models"]["local-qwen"]["stream"] = json!(true);
     world.config["transports"][0]["indicators"] = json!({"stream": true});
     let partial = "The release includes several changes. ".repeat(8);
     world.see(|chats| {
@@ -329,7 +329,7 @@ async fn a_streamed_restart_notice_survives_a_stalled_formatting_edit() {
     });
     let told = world.told();
     world.observation_window().await;
-    world.config["models"][0]["stream"] = json!(false);
+    world.config["models"]["local-qwen"]["stream"] = json!(false);
     let second = world.start().await;
     world.answers(1).await;
     assert_eq!(world.posted(), ["answer 2"]);

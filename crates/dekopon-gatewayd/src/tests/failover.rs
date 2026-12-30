@@ -9,10 +9,13 @@ use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _
 
 fn settings(base: &str) -> Value {
     let mut config = document(Path::new("/tmp"));
-    config["models"] = json!(["first", "second"].map(|name| json!({
-        "kind": "openaiCompatible", "name": name, "model": name,
-        "endpoint": format!("{base}/v1"), "stream": false, "timeoutMs": 60_000
-    })));
+    config["models"] = json!({});
+    for name in ["first", "second"] {
+        config["models"][name] = json!({
+            "kind": "openaiCompatible", "model": name,
+            "endpoint": format!("{base}/v1"), "stream": false, "timeoutMs": 60_000
+        });
+    }
     config["routes"][0]["failover"] = json!([{"model":"first"},{"model":"second"}]);
     config["routes"][0]["failoverSticky"] = json!("conversation");
     config
@@ -225,8 +228,8 @@ async fn assert_failed_renewal(token_base: &str, steps: Value, backup_calls: usi
     let directory = temporary();
     let auth_file = directory.path().join("auth.json");
     let mut config = settings(&backup.base);
-    config["models"][0] = json!({
-        "kind":"chatgptSubscription", "name":"first", "model":"first",
+    config["models"]["first"] = json!({
+        "kind":"chatgptSubscription", "model":"first",
         "authFile":auth_file, "timeoutMs":60_000
     });
     if steps.as_array().unwrap().len() == 1 {
@@ -444,7 +447,7 @@ pub(crate) fn streamed(events: &str) -> Vec<u8> {
 
 pub(super) fn streaming_settings(base: &str) -> Value {
     let mut config = settings(base);
-    config["models"][0]["stream"] = json!(true);
+    config["models"]["first"]["stream"] = json!(true);
     config
 }
 
@@ -609,8 +612,8 @@ async fn assert_stream_failover(response: Vec<u8>, attempts: usize, switches: us
         |_, _| json!({"choices":[{"message":answer("done"),"finish_reason":"stop"}]}),
     );
     let mut config = settings(&http.base);
-    config["models"][0]["stream"] = json!(true);
-    config["models"][1]["endpoint"] = json!(format!("{}/v1", fallback.base));
+    config["models"]["first"]["stream"] = json!(true);
+    config["models"]["second"]["endpoint"] = json!(format!("{}/v1", fallback.base));
     let route = chain(config);
     let directory = temporary();
     let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
@@ -754,7 +757,11 @@ fn private_route(base: &str, transport: &str, choices: &[&str]) -> BoundRoute {
     config["routes"][0]["transport"] = json!(transport);
     config["routes"][0]["conversation"]["kind"] = json!("any");
     config["privateThreadModels"] = json!({"reviewer":choices});
-    config["models"][1]["name"] = json!("alternate");
+    config["models"]["alternate"] = config["models"]
+        .as_object_mut()
+        .unwrap()
+        .remove("second")
+        .unwrap();
     config["routes"][0]["failover"][1]["model"] = json!("alternate");
     chain(config)
 }
@@ -959,10 +966,13 @@ async fn router_turn(failed: Vec<u8>, models: &[&str]) -> RouterTurn {
     config["models"] = models
         .iter()
         .map(|name| {
-            json!({
-                "kind": "openrouter", "name": name, "model": name,
-                "apiKeyEnv": "DEKOPON_ROUTER_TEST_KEY", "timeoutMs": 10_000
-            })
+            (
+                (*name).to_owned(),
+                json!({
+                    "kind": "openrouter", "model": name,
+                    "apiKeyEnv": "DEKOPON_ROUTER_TEST_KEY", "timeoutMs": 10_000
+                }),
+            )
         })
         .collect();
     let route = config["routes"][0].as_object_mut().unwrap();

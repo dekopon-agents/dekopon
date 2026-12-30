@@ -15,11 +15,14 @@ fn audio_route(base: &str, models: &[(&str, Value)]) -> crate::routes::BoundRout
     config["models"] = models
         .iter()
         .map(|(name, modalities)| {
-            json!({
-                "kind": "openaiCompatible", "name": name, "model": name,
-                "endpoint": format!("{base}/v1"), "stream": false, "timeoutMs": 60_000,
-                "modalities": modalities
-            })
+            (
+                (*name).to_owned(),
+                json!({
+                    "kind": "openaiCompatible", "model": name,
+                    "endpoint": format!("{base}/v1"), "stream": false, "timeoutMs": 60_000,
+                    "modalities": modalities
+                }),
+            )
         })
         .collect();
     config["routes"][0]["failover"] = models
@@ -265,18 +268,18 @@ fn listening_route_within(
     listener: &str,
 ) -> crate::routes::BoundRoute {
     let mut config = document(Path::new("/tmp"));
-    config["models"] = json!([
-        {
-            "kind": "openaiCompatible", "name": "agent", "model": "agent",
+    config["models"] = json!({
+        "agent": {
+            "kind": "openaiCompatible", "model": "agent",
             "endpoint": format!("{agent}/v1"), "stream": false, "timeoutMs": 60_000,
             "modalities": ["image"], "generation": {"maxOutputTokens": 64}
         },
-        {
-            "kind": "openaiCompatible", "name": "listener", "model": "listener",
+        "listener": {
+            "kind": "openaiCompatible", "model": "listener",
             "endpoint": format!("{listener}/v1"), "stream": false, "timeoutMs": timeout_ms,
             "modalities": [{"audio": ["ogg"]}], "generation": {"maxOutputTokens": 10_000}
         }
-    ]);
+    });
     config["routes"][0]["model"] = json!("agent");
     config["listenModels"] = json!({"reviewer": "listener"});
     let mut route = super::failover::chain(config);

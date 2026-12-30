@@ -20,16 +20,14 @@ pub(super) enum Chat {
 
 pub(super) async fn slack_routes(root: &Path, chat: Chat) -> Arc<RoutingTable> {
     let mut doc = document(root);
-    let mut model = doc["models"][0].clone();
-    model["name"] = json!("second-model");
-    doc["models"].as_array_mut().unwrap().push(model);
+    doc["models"]["second-model"] = doc["models"]["local-qwen"].clone();
     doc["transports"] = json!([
         {"name":"dev","kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"},
         {"name":"github","kind":"githubWebhook","bind":"127.0.0.1:9080","secretEnv":"PATH"}
     ]);
     doc["routes"] = json!([
         {"agent":"writer","model":"second-model","transport":"dev","conversation":{"kind":"any"},"memory":{"mode":"persistent"}},
-        {"agent":"writer","transport":"github","conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget"]},"githubEvents":["workflow_run"],"memory":{"mode":"oneShot"}}
+        {"agent":"writer","model":"local-qwen","transport":"github","conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget"]},"githubEvents":["workflow_run"],"memory":{"mode":"oneShot"}}
     ]);
     if chat == Chat::Queued {
         doc["routes"][0]["steering"] = json!("queue");

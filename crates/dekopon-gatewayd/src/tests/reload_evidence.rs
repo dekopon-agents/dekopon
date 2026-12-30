@@ -633,12 +633,11 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
     let root = catalog_root();
     let mut config = document(root.path());
     config["broker"]["serverUid"] = json!(crate::current_uid());
-    config["models"].as_array_mut().unwrap().push(json!({
-        "name": "claude",
+    config["models"]["claude"] = json!({
         "kind": "anthropic",
         "model": "claude-opus-4-1",
         "apiKeyEnv": "DEKOPON_RELOAD_WITNESS_FIRST_KEY"
-    }));
+    });
     config["proxy"] = json!({
         "bind": "127.0.0.1:0",
         "tls": {
@@ -676,7 +675,7 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
     )
     .unwrap();
     let old_digest = gateway.digest_for_test();
-    config["models"][1]["apiKeyEnv"] = json!("DEKOPON_RELOAD_WITNESS_SECOND_KEY");
+    config["models"]["claude"]["apiKeyEnv"] = json!("DEKOPON_RELOAD_WITNESS_SECOND_KEY");
     write_config(root.path(), &config);
     let (capture, _guard) = capture_spans();
     let serving = gateway.generation_for_test();
@@ -725,8 +724,7 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
     let auth = root.path().join("auth.json");
     fs::write(&auth, format!("{{\"version\":\"{SENTINEL}\"}}")).unwrap();
     fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
-    config["models"][1] = json!({
-        "name": "claude",
+    config["models"]["claude"] = json!({
         "kind": "chatgptSubscription",
         "model": "gpt",
         "authFile": auth,
@@ -784,13 +782,12 @@ async fn boot_never_echoes_auth_file_content() {
         let (broker, _observed) = stub_broker(root.path(), responses).await;
         let mut config = document(root.path());
         config["broker"]["serverUid"] = json!(broker.server_uid);
-        config["models"].as_array_mut().unwrap().push(json!({
-            "name": "codex",
+        config["models"]["codex"] = json!({
             "kind": "chatgptSubscription",
             "model": "gpt",
             "authFile": auth,
             "timeoutMs": 2000
-        }));
+        });
         config["proxy"] = json!({
             "bind": "127.0.0.1:0",
             "tls": {
