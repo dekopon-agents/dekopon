@@ -2617,8 +2617,13 @@ impl SessionCancellation {
             },
         };
         state.phase = SessionState::Cancelled(source);
-        self.handle.cancel();
-        caught(&mut state);
+        if by == StopBy::Stream {
+            self.handle.cancel();
+            caught(&mut state);
+        } else {
+            caught(&mut state);
+            self.handle.cancel();
+        }
         drop(state);
         self.model.send_replace(true);
     }
@@ -4139,7 +4144,7 @@ impl SessionSteers {
             }
             steers
                 .turn
-                .may_follow(steers.gate.may_follow(&steers.key, &steers.cancellation));
+                .may_follow(|| steers.gate.may_follow(&steers.key, &steers.cancellation));
         })
     }
 
@@ -7387,11 +7392,12 @@ async fn session_turn(
                 .gate
                 .follow_answer(&admission_key(message), &cancellation, |tagged_at| {
                     let by = crate::follow::Inviter::Answer { tagged_at };
-                    table.invite(&follow, home, index, by).ok()
+                    table.invite(&follow, home, index, by, Some(&turn)).ok()
                 });
-        if followed.is_some() {
+        if let Some(pending) = &followed {
+            let signal = pending.signal();
             let (file, key) = (Arc::clone(&turn), route.follow_key(&message.conversation));
-            running::in_file(move || file.follows(&key)).await;
+            running::in_file(move || file.follows(&key, &signal)).await;
         }
         deferred.follows.extend(followed);
     }

@@ -2151,7 +2151,7 @@ async fn a_kill_at_the_native_stop_reply_leaves_no_job_to_report() {
 }
 
 #[tokio::test]
-async fn a_group_stop_survives_a_kill_without_a_follow_or_a_job_report() {
+async fn a_group_stop_survives_a_kill_while_the_inviting_turn_is_still_open() {
     enum Stop {
         Missed,
         Live,
@@ -2174,6 +2174,15 @@ async fn a_group_stop_survives_a_kill_without_a_follow_or_a_job_report() {
                 world.running() == ["job-1.jsonl"]
             })
             .await;
+        let post = world.see(|chats| ts(chats.messages.last().unwrap()).to_owned());
+        world.see(|chats| {
+            chats
+                .scripted
+                .extend([script_call("follow stay"), script_call(CUT)])
+        });
+        world.say(&said(ROOM, Some(&root), ASKER, "<@U0BOTBOT> stay here"));
+        world.asleep(5).await;
+        assert!(world.written().contains(r#""follow":"#));
         let stop = said(ROOM, Some(&root), COLLEAGUE, "stop");
         match via {
             Stop::Missed => {
@@ -2183,7 +2192,6 @@ async fn a_group_stop_survives_a_kill_without_a_follow_or_a_job_report() {
             }
             Stop::Live => world.say(&stop),
             Stop::Reaction => {
-                let post = world.see(|chats| ts(chats.messages.last().unwrap()).to_owned());
                 world.send_event(
                     "leave",
                     json!({"type": "reaction_added", "user": COLLEAGUE, "item_user": BOT,
@@ -2218,11 +2226,16 @@ async fn a_group_stop_survives_a_kill_without_a_follow_or_a_job_report() {
         assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
         assert!(store.names("job-*").is_empty());
         drop(store);
-        let before = world.asked().len();
+        assert_eq!(world.running().len(), 1);
         let second = world.start().await;
         world.caught_up(1).await;
+        world.answers(4).await;
         second.stop().await;
-        assert!(world.turns_since(before).is_empty());
-        world.assert_answers(2);
+        assert_eq!(world.asked().len(), 6);
+        let shown = world.shown();
+        assert!(shown.contains(GO_ON));
+        assert!(!shown.contains("job 1, cut after"), "{shown}");
+        let store = durable_store(world.directory.path());
+        assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
     }
 }

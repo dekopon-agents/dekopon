@@ -99,6 +99,12 @@ pub(crate) struct Start<'a> {
     pub(crate) now: SystemTime,
 }
 
+enum Follow {
+    Absent,
+    Active(String),
+    Ended,
+}
+
 struct Cut {
     opening: Opening,
     items: Vec<Item>,
@@ -111,7 +117,7 @@ struct Cut {
     previews: slack_history::Previews,
     files: Vec<AssetRow>,
     jobs: Vec<dekopon_process::JobId>,
-    follow: Option<String>,
+    follow: Follow,
     leave: Option<String>,
     pins: Vec<(RecordTurn, PinLine)>,
     choice: Option<(RecordTurn, ChoiceLine)>,
@@ -148,7 +154,7 @@ impl Cut {
             previews: slack_history::Previews::default(),
             files: Vec::new(),
             jobs: Vec::new(),
-            follow: None,
+            follow: Follow::Absent,
             leave: None,
             pins: Vec::new(),
             choice: None,
@@ -205,10 +211,17 @@ impl Cut {
             Line::PreviewsSent(ids) => self.previews.restore_sent(ids),
             Line::Posts(posts) => self.opening.posts.extend(posts),
             Line::Asked => self.opening.asked = true,
-            Line::MayFollow(may) => self.opening.may_follow = may,
+            Line::MayFollow(may) => {
+                self.opening.may_follow = may;
+                if may == MayFollow::Stopped
+                    && let Follow::Active(_) = self.follow
+                {
+                    self.follow = Follow::Ended;
+                }
+            }
             Line::File(file) => self.files.push(file),
             Line::Jobs(ids) => self.jobs.extend(ids),
-            Line::Follow(key) => self.follow = Some(key),
+            Line::Follow(key) => self.follow = Follow::Active(key),
             Line::Leave(key) => self.leave = Some(key),
             Line::Pin(turn, pin) => self.pins.push((turn, pin)),
             Line::Choice(turn, choice) => self.choice = Some((turn, choice)),
@@ -666,7 +679,7 @@ impl Start<'_> {
             return Saved::Nowhere(Vec::new());
         }
         self.follow_up(journal, cut, &history);
-        if let (Some(opens), Some(_)) = (&history.opens, &cut.follow) {
+        if let (Some(opens), Follow::Active(_) | Follow::Ended) = (&history.opens, &cut.follow) {
             let mut message = opens.message.clone();
             message.others.extend(cut.room_ids());
             let opening = std::iter::repeat_with(|| None)
@@ -812,7 +825,7 @@ impl Start<'_> {
         ) else {
             return;
         };
-        if let Some(key) = &cut.follow {
+        if let Follow::Active(key) = &cut.follow {
             let home = if history.shared.is_some() {
                 FollowHome::Retained
             } else {
@@ -822,7 +835,7 @@ impl Start<'_> {
                 expected: None,
                 asked_at: None,
             };
-            if let Ok(follow) = table.invite(key, home, route.route_index, by) {
+            if let Ok(follow) = table.invite(key, home, route.route_index, by, None) {
                 follow.write();
             }
         }
