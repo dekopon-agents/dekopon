@@ -48,13 +48,15 @@ pub(crate) const HELP: &str = concat!(
     "Input comes from the pipe, or from the FILE operands after the filter, read as one stream.\n",
     "`echo '[{\"value\":1e3},{\"value\":5}]' | jq 'max_by(.value)'` ",
     "picks the record with the largest number, `{\"value\":1e3}` (1000).\n",
+    "`echo '[1,\"a\"]' | jq -r '@tsv'` prints an array of scalars as one tab-separated row. ",
+    "Use @csv for comma-separated rows.\n",
     "Unlike jq: each JSON result prints on one line, with or without -c; ",
     "calculations can lose precision (100000000000000000001 / 1 prints 1e+20), ",
     "and even negation can round large IDs; ",
     "regex classes and case-insensitive matching are ASCII-only; ",
     "debug and stderr print nothing extra; a failing filter exits 1, not 5.\n",
     "Refused: every other flag (--argjson -e -j -R -S ...); ",
-    "input inputs now env $ENV @csv @tsv IN INDEX tostream; regex look-around."
+    "input inputs now env $ENV IN INDEX tostream; regex look-around."
 );
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -341,6 +343,93 @@ fn tonumber(value: Val) -> jaq_json::ValR {
     }
 }
 
+enum RowFormat {
+    Csv,
+    Tsv,
+}
+
+impl RowFormat {
+    fn format(&self, value: Val) -> jaq_json::ValR {
+        let (separator, name) = match self {
+            Self::Csv => (',', "csv"),
+            Self::Tsv => ('\t', "tsv"),
+        };
+        let Val::Arr(fields) = value else {
+            return Err(row_error(
+                &value,
+                format_args!("cannot be {name}-formatted, only array"),
+            ));
+        };
+        let mut row = String::new();
+        for (index, field) in fields.iter().enumerate() {
+            if index != 0 {
+                row.push(separator);
+            }
+            match field {
+                Val::Null => {}
+                Val::Num(_) | Val::Bool(_) => {
+                    let text =
+                        serde_json::to_string(&Output(field, 0)).map_err(jaq_json::Error::str)?;
+                    row.push_str(&text);
+                }
+                Val::TStr(bytes) => self.push_string(&mut row, &String::from_utf8_lossy(bytes)),
+                Val::Arr(_) | Val::Obj(_) | Val::BStr(_) => {
+                    return Err(row_error(field, "is not valid in a csv row"));
+                }
+            }
+        }
+        Ok(row.into())
+    }
+
+    fn push_string(&self, row: &mut String, text: &str) {
+        match self {
+            Self::Csv => {
+                for part in text.split('"') {
+                    row.push('"');
+                    row.push_str(part);
+                    row.push('"');
+                }
+            }
+            Self::Tsv => {
+                for ch in text.chars() {
+                    match ch {
+                        '\\' => row.push_str("\\\\"),
+                        '\t' => row.push_str("\\t"),
+                        '\r' => row.push_str("\\r"),
+                        '\n' => row.push_str("\\n"),
+                        ch => row.push(ch),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn row_error(value: &Val, reason: impl std::fmt::Display) -> jaq_json::Error {
+    let kind = match value {
+        Val::Null => "null",
+        Val::Bool(_) => "boolean",
+        Val::Num(_) => "number",
+        Val::TStr(_) => "string",
+        Val::BStr(_) => "byte string",
+        Val::Arr(_) => "array",
+        Val::Obj(_) => "object",
+    };
+    const PREVIEW_BYTES: usize = 14;
+    let mut preview = [0; PREVIEW_BYTES];
+    let mut rest = preview.as_mut_slice();
+    let len = match serde_json::to_writer(&mut rest, &Output(value, 0)) {
+        Ok(()) => PREVIEW_BYTES - rest.len(),
+        Err(error) if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => {
+            preview[PREVIEW_BYTES - 3..].copy_from_slice(b"...");
+            PREVIEW_BYTES
+        }
+        Err(error) => return jaq_json::Error::str(error),
+    };
+    let text = String::from_utf8_lossy(&preview[..len]);
+    jaq_json::Error::str(format_args!("{kind} ({text}) {reason}"))
+}
+
 pub(crate) fn stream(
     opts: Options,
     reader: &mut PipeReader<StageObservation>,
@@ -381,6 +470,12 @@ pub(crate) fn stream(
             })),
             run((CALCULATED, v(0), |(_, value)| bome(Ok(calculated(value))))),
             run(("tonumber", v(0), |(_, value)| bome(tonumber(value)))),
+            run(("@tsv", v(0), |(_, value)| {
+                bome(RowFormat::Tsv.format(value))
+            })),
+            run(("@csv", v(0), |(_, value)| {
+                bome(RowFormat::Csv.format(value))
+            })),
             run((SHORTEN, v(0), |(_, mut value)| {
                 shorten(&mut value);
                 bome(Ok(value))

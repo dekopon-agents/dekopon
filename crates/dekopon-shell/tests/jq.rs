@@ -120,6 +120,94 @@ fn a_computed_whole_number_prints_without_a_fraction_and_a_written_one_as_writte
 }
 
 #[test]
+fn row_filters_match_jq_1_7_for_text_numbers_and_interpolation() {
+    for (script, expected) in [
+        (
+            r#"echo '[{"number":1,"title":"Hi"},{"number":2,"title":"Bye"}]' | jq -r '.[] | [.number, .title] | @tsv'"#,
+            "1\tHi\n2\tBye",
+        ),
+        (
+            r#"echo '["a\tb\nc\rd\\e,f\"g","é"]' | jq -r '@tsv, @csv'"#,
+            "a\\tb\\nc\\rd\\\\e,f\"g\té\n\"a\tb\nc\rd\\e,f\"\"g\",\"é\"",
+        ),
+        (
+            r#"echo '"\"x\"" "y\"\"z"' > rows; jq -sr '@csv' rows"#,
+            r#""""x""","y""""z""#,
+        ),
+        (
+            r#"echo '[null,true,false,98765432109876543210,1.20,-0,4,"",null]' | jq -r '.[6] /= 2 | @tsv, @csv'"#,
+            concat!(
+                "\ttrue\tfalse\t98765432109876543210\t1.20\t-0\t2\t\t\n",
+                ",true,false,98765432109876543210,1.20,-0,2,\"\","
+            ),
+        ),
+        (
+            r#"jq -n '[1,"a"] | @tsv, @csv'"#,
+            "\"1\\ta\"\n\"1,\\\"a\\\"\"",
+        ),
+        (
+            r#"jq -nr '[[],[1,"a"]] | .[] | @tsv, @csv'"#,
+            "\n\n1\ta\n1,\"a\"",
+        ),
+        (
+            r#"echo '{"x":[1,2],"y":["a,b","c"]}' | jq -r '@tsv "pre\(.x)/\(.y)post", @csv "pre\(.x)/\(.y)post"'"#,
+            "pre1\t2/a,b\tcpost\npre1,2/\"a,b\",\"c\"post",
+        ),
+        (
+            r#"echo '[["ok"],[1,[2]],["next"]]' | jq -r '.[] | try @tsv catch .'"#,
+            "ok\narray ([2]) is not valid in a csv row\nnext",
+        ),
+    ] {
+        let outcome = Interpreter::new(Limits::default(), shell_threads()).run(script, &Invoker);
+        assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn invalid_rows_exit_one_with_jq_1_7_reasons() {
+    for format in ["tsv", "csv"] {
+        for (input, reason) in [
+            (json!([1, [2]]), "array ([2]) is not valid in a csv row"),
+            (
+                json!([1,{"k":"hi"}]),
+                r#"object ({"k":"hi"}) is not valid in a csv row"#,
+            ),
+            (
+                json!([1,{"id":1234567890}]),
+                r#"object ({"id":12345...) is not valid in a csv row"#,
+            ),
+            (
+                json!(null),
+                &format!("null (null) cannot be {format}-formatted, only array"),
+            ),
+            (
+                json!("foo"),
+                &format!(r#"string ("foo") cannot be {format}-formatted, only array"#),
+            ),
+            (
+                json!({}),
+                &format!("object ({{}}) cannot be {format}-formatted, only array"),
+            ),
+            (
+                json!(true),
+                &format!("boolean (true) cannot be {format}-formatted, only array"),
+            ),
+        ] {
+            let outcome = filter(&format!("@{format}"), input);
+            assert_eq!(outcome.exit_code.get(), 1, "{format}: {outcome:?}");
+            assert_eq!(outcome.output, format!("jq: {}", json!(reason)));
+        }
+        let outcome = filter(&format!(r#"@{format} "pre\(.x)post""#), json!({"x":5}));
+        assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
+        assert_eq!(
+            outcome.output,
+            format!(r#"jq: "number (5) cannot be {format}-formatted, only array""#)
+        );
+    }
+}
+
+#[test]
 fn number_spellings_survive_selection_slurp_and_text_conversion() {
     let document = r#"{"v":1.10,"id":100000000000000000001}"#;
     let numbers = "[-0,1.10,1e3,1.20E-04,100000000000000000001]";
@@ -773,10 +861,17 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
     let help = run("jq --help");
     assert_eq!(help.exit_code.get(), 0, "{help:?}");
     let help = help.output;
+    let (_, refused) = help.split_once("Refused:").expect("refused filters");
+    assert!(
+        !refused.contains("@tsv") && !refused.contains("@csv"),
+        "{help}"
+    );
     let largest = r#"echo '[{"value":1e3},{"value":5}]' | jq 'max_by(.value)'"#;
+    let row = r#"echo '[1,"a"]' | jq -r '@tsv'"#;
     let negate = "jq -n '100000000000000000001 | -.'";
     let cases = [
         (largest, largest, 0, Exactly(r#"{"value":1e3}"#)),
+        (row, row, 0, Exactly("1\ta")),
         (
             "each JSON result prints on one line, with or without -c",
             "echo '{\"a\": [1, 2]}' | jq .",
@@ -849,18 +944,6 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
             "jq -n '$ENV'",
             1,
             Saying("undefined variable \"$ENV\""),
-        ),
-        (
-            "@csv",
-            "jq -n '[1] | @csv'",
-            1,
-            Saying("undefined filter \"@csv\""),
-        ),
-        (
-            "@tsv",
-            "jq -n '[1] | @tsv'",
-            1,
-            Saying("undefined filter \"@tsv\""),
         ),
         (
             "IN",
