@@ -54,7 +54,13 @@ pub(crate) fn tally() -> Arc<Tally> {
 
 pub(crate) fn reply(answered: Option<String>, delivery: &Delivery) {
     if let Ok(message) = CURRENT.try_with(Arc::clone) {
-        message.tally.update(|activity| {
+        message.tally.reply(answered, delivery);
+    }
+}
+
+impl Tally {
+    pub(crate) fn reply(&self, answered: Option<String>, delivery: &Delivery) {
+        self.update(|activity| {
             activity.reply.get_or_insert_with(|| Reply {
                 answered,
                 delivered: delivery.accepted(),

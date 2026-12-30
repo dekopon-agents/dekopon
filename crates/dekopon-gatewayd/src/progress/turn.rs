@@ -89,6 +89,7 @@ struct Turn<'a> {
 
 pub(super) async fn run(
     chat: &Chat,
+    tally: &super::Tally,
     mut events: Events,
     text: watch::Receiver<StreamedText>,
     mut end: End,
@@ -142,7 +143,10 @@ pub(super) async fn run(
             }
             Ended::Cancelled => {
                 let terminal = turn.answer.stopped();
-                if turn.deliver(terminal).await.accepted() {
+                let delivery = turn.deliver(terminal).await;
+                if delivery.accepted() {
+                    let answered = chat.accepted.lock().as_deref().map(crate::summary::excerpt);
+                    tally.reply(answered, &delivery);
                     crate::session::reply_delivered(crate::session::MessageOutcome::Cancelled);
                 }
             }

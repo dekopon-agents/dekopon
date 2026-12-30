@@ -366,6 +366,86 @@ async fn a_stopped_turn_marks_its_stop_reply_delivered_as_cancelled() {
     assert_eq!(delivered[0].parent(), Some("gateway.session"));
 }
 
+#[test]
+fn the_summary_reports_the_stop_sent_before_the_session_unwinds() {
+    use super::slack_removals::{Reply, ScriptedSlack};
+    use crate::session::STOPPED_REPLY;
+
+    for (response, silent, delivered, id) in [
+        (Some(Reply::Taken), false, true, Some("1700000000.000100")),
+        (None, false, true, None),
+        (
+            Some(Reply::Refused("channel_not_found")),
+            false,
+            false,
+            None,
+        ),
+        (Some(Reply::Taken), true, false, None),
+    ] {
+        let spans = traced(async {
+            let directory = temporary();
+            let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+            let mut runner = runner(broker, ModelScript::forbidden(), 4);
+            let local = Arc::new(RecordingDriver::default());
+            let http = response.map(|reply| ScriptedSlack::start(move |_, _| reply.clone()));
+            let (mut incoming, driver) = match &http {
+                Some(http) => (wakes::slack_message("stop me"), slack(&http.base).driver()),
+                None => (
+                    message("stop me"),
+                    Arc::clone(&local) as Arc<dyn ChatDriver>,
+                ),
+            };
+            if silent {
+                incoming.thread_continuation = Some(slack_thread_continuation(true));
+            }
+            let (model, session) =
+                begin_parked_turn(&mut runner, route(model_config()), incoming, driver).await;
+            assert_eq!(
+                runner
+                    .gate
+                    .cancel(&cancel(SUBJECT, CancelVia::NativeStop))
+                    .running,
+                CancelOutcome::Cancelled
+            );
+            if let Some(http) = &http {
+                http.reached("chat.postMessage", usize::from(!silent)).await;
+            } else {
+                yield_until("the worker posts the Stop", || !local.replies().is_empty()).await;
+            }
+            model.release_next();
+            session.await.unwrap();
+            runner.thread_owner.drain().await;
+            if let Some(http) = http {
+                assert_eq!(http.thread().len(), usize::from(delivered));
+                let posts = http.of("chat.postMessage");
+                assert_eq!(posts.len(), usize::from(!silent));
+                for post in posts {
+                    assert_eq!(post["text"], STOPPED_REPLY);
+                }
+            } else {
+                assert_eq!(local.replies(), [STOPPED_REPLY]);
+            }
+        });
+        let audits = spans
+            .iter()
+            .flat_map(|span| span.events.iter())
+            .filter(|event| event.name == "reply.delivered")
+            .map(|event| field(event, "outcome").unwrap().to_string());
+        assert!(audits.eq(delivered.then_some("cancelled")));
+        let messages = Messages::of(spans);
+        let [message] = messages.named("gateway.message")[..] else {
+            panic!("expected one message");
+        };
+        let row = summary(message);
+        assert_eq!(field(row, "summary.outcome"), Some(&"cancelled".into()));
+        assert_eq!(field(row, "summary.delivered"), Some(&delivered.into()));
+        assert_eq!(field(row, "summary.reply_id"), id.map(Into::into).as_ref());
+        if delivered {
+            assert_eq!(field(row, "summary.answered"), Some(&STOPPED_REPLY.into()));
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_failed_message_exports_an_error_status_and_an_answered_one_none() {
     use opentelemetry::trace::{Status, TracerProvider as _};
