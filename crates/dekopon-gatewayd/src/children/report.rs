@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use dekopon_agent::{
     BrokerLeg,
@@ -11,7 +14,7 @@ use dekopon_process::SubagentReport;
 use dekopon_shell::CapabilityInvoker as _;
 
 use super::{ChildRefusal, HelperId, ModelFailure, Subagent};
-use crate::progress::Tally;
+use crate::progress::{HelperProgress, ProgressAdapter, Tally};
 
 pub(crate) fn subagent_span(
     agent: &dekopon_core::AgentId,
@@ -108,14 +111,32 @@ impl<'a> Ending<'a> {
 }
 
 pub(super) struct Started {
+    progress: Weak<ProgressAdapter>,
     tally: Arc<Tally>,
     effort: &'static str,
     messaging: bool,
 }
 
+impl Drop for Started {
+    fn drop(&mut self) {
+        if let Some(progress) = self.progress.upgrade() {
+            progress.helper(HelperProgress::Ended);
+        }
+    }
+}
+
 impl Started {
-    pub(super) fn new(tally: Arc<Tally>, effort: Option<Effort>, leg: &BrokerLeg) -> Self {
+    pub(super) fn new(
+        progress: Weak<ProgressAdapter>,
+        tally: Arc<Tally>,
+        effort: Option<Effort>,
+        leg: &BrokerLeg,
+    ) -> Self {
+        if let Some(progress) = progress.upgrade() {
+            progress.helper(HelperProgress::Started);
+        }
         Self {
+            progress,
             tally,
             effort: effort.map_or("default", Effort::label),
             messaging: leg.is_granted(MESSAGE_CAPABILITY),
@@ -134,6 +155,10 @@ impl Started {
         elapsed: Duration,
     ) {
         let ending = Ending::of(outcome);
+        let completed = outcome.as_ref().is_ok_and(|result| result.limit.is_none());
+        if !completed && let Some(progress) = self.progress.upgrade() {
+            progress.helper(HelperProgress::Unfinished);
+        }
         let usage = self.tally.usage();
         tracing::Span::current().record("subagent.elapsed_ms", elapsed.as_millis() as u64);
         let failures = child.notes.lock().failures.summary();
@@ -224,9 +249,7 @@ impl Started {
                 text: line,
                 reason: reason.into(),
             },
-            None if outcome.as_ref().is_ok_and(|result| result.limit.is_none()) => {
-                SubagentReport::Completed(line)
-            }
+            None if completed => SubagentReport::Completed(line),
             None => SubagentReport::Interrupted(line),
         });
     }

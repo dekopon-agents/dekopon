@@ -75,7 +75,7 @@ pub(crate) fn step_count(steps: usize) -> Option<String> {
 
 pub(crate) enum HelperProgress {
     Started,
-    Completed,
+    Ended,
     Unfinished,
 }
 

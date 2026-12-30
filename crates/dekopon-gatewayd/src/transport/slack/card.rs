@@ -168,11 +168,8 @@ impl Steps {
         let helpers = self.helpers.get_or_insert_default();
         match progress {
             HelperProgress::Started => helpers.running += 1,
-            HelperProgress::Completed => helpers.running -= 1,
-            HelperProgress::Unfinished => {
-                helpers.running -= 1;
-                helpers.unfinished += 1;
-            }
+            HelperProgress::Ended => helpers.running -= 1,
+            HelperProgress::Unfinished => helpers.unfinished += 1,
         }
     }
 

@@ -1845,15 +1845,13 @@ async fn the_waiting_card_shows_the_completed_remark_only_beside_its_step_and_on
             json!({"command":"printf checked","doing":"Checking again"}),
         );
         let requests = if batch { 2 } else { 3 };
-        let start = if batch {
+        let (start, next) = if batch {
             first.content = Some(format!("{REMARK}\n{}", "é".repeat(90)));
             first.tool_calls.extend(second.tool_calls);
-            hold(&model, first)
+            (hold(&model, first), None)
         } else {
             first.content = Some(REMARK.into());
-            let start = hold(&model, first);
-            model.then(move |_| second);
-            start
+            (hold(&model, first), Some(hold(&model, second)))
         };
         let reply = hold(&model, answer(ANSWER));
         let slack = taken();
@@ -1890,6 +1888,27 @@ async fn the_waiting_card_shows_the_completed_remark_only_beside_its_step_and_on
             assert_eq!(rows(&edit), [row(REBUILD, "in_progress")]);
         }
         finish.notify_one();
+        if let Some(next) = next {
+            yield_until("second request", || model.asked() == 2).await;
+            if card {
+                let prefix = if stream {
+                    format!("{REMARK} · ")
+                } else {
+                    String::new()
+                };
+                for (seconds, wait) in [(4, ""), (11, "Waiting for model · ")] {
+                    pass(Duration::from_secs(seconds)).await;
+                    settle().await;
+                    let edit = last(&slack, "chat.update");
+                    assert!(
+                        title(&edit).starts_with(&format!("{prefix}{REBUILD} · {wait}step 1 · ")),
+                        "{edit}"
+                    );
+                    assert_eq!(rows(&edit), [row(REBUILD, "complete")]);
+                }
+            }
+            next.send(()).unwrap();
+        }
         yield_until("last request", || model.asked() == requests).await;
         pass(Duration::from_secs(4)).await;
         settle().await;
@@ -1926,7 +1945,7 @@ async fn the_waiting_card_shows_the_completed_remark_only_beside_its_step_and_on
         }
         if card {
             let edits = slack.of("chat.update");
-            assert!(edits.len() <= 4, "{edits:?}");
+            assert!(edits.len() <= if batch { 4 } else { 6 }, "{edits:?}");
             assert!(edits.iter().all(|edit| edit["ts"] == "1700000000.000100"));
             let end = edits.last().unwrap();
             assert!(title(end).starts_with("2 steps · "));
@@ -1994,4 +2013,37 @@ async fn silence_cannot_open_deferred_cards_or_turn_a_tool_or_stream_into_a_mode
             .iter()
             .all(|(_, body)| !body.to_string().contains("Waiting for model"))
     );
+}
+
+#[tokio::test]
+async fn a_dropped_helper_request_leaves_no_running_helper_or_guessed_outcome() {
+    use crate::children::tests::{Fixture, claim, direct, task};
+    use dekopon_broker_protocol::ChatTransportKind;
+
+    let fixture = Fixture::new(false, Vec::new(), 1).await;
+    let slack = taken();
+    let job = Job::start(&slack);
+    let registration = fixture.register(
+        &claim("writer", ChatTransportKind::Local, direct("second"), None),
+        &fixture.tree(Duration::from_secs(60)),
+    );
+    let mut parent = fixture.call(&registration);
+    drop(registration);
+    let origin = &mut Arc::get_mut(&mut parent).unwrap().origin;
+    Arc::get_mut(&mut Arc::make_mut(origin).turn)
+        .unwrap()
+        .progress = Arc::downgrade(&job.sink);
+    let mut run = Box::pin(fixture.children.run(parent, "local-qwen", task("[wait]")));
+    tokio::select! {
+        outcome = &mut run => panic!("helper ended early: {outcome:?}"),
+        () = fixture.script.entered() => {}
+    }
+    job.begin("Reviewing").await;
+    slack.reached("chat.postMessage", 1).await;
+    assert!(title(&last(&slack, "chat.postMessage")).ends_with("Helpers: 1 running"));
+    drop(run);
+    fixture.drain().await;
+    assert!(fixture.script.stopped());
+    job.answer().await;
+    assert!(title(&last(&slack, "chat.update")).ends_with("Helpers: 0 running"));
 }

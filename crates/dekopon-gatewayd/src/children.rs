@@ -20,7 +20,6 @@ use crate::{
     config::{ModelConfig, ResolvedBroker},
     jobs::MayAsk,
     metering::{ChatProviderGovernor, Reports},
-    progress::HelperProgress,
     session::{ModelCache, session_conversation},
     threads::{Owner, Ticket, Work},
 };
@@ -202,9 +201,6 @@ impl Children {
             budget,
             durable,
         );
-        if let Some(progress) = parent.origin.turn.progress.upgrade() {
-            progress.helper(HelperProgress::Started);
-        }
         let child = self.child(&parent, config, task, ticket, &running);
         tokio::pin!(child);
         let outcome = tokio::select! {
@@ -225,20 +221,6 @@ impl Children {
             },
             answer = &mut child => answer,
         };
-        if let Some(progress) = parent.origin.turn.progress.upgrade() {
-            let end = match report::Ending::of(&outcome) {
-                report::Ending::Completed => HelperProgress::Completed,
-                report::Ending::Time
-                | report::Ending::Tokens(_)
-                | report::Ending::Steps
-                | report::Ending::Failed(_)
-                | report::Ending::Stopped
-                | report::Ending::Busy
-                | report::Ending::Unavailable
-                | report::Ending::Refused(_) => HelperProgress::Unfinished,
-            };
-            progress.helper(end);
-        }
         if let Some(run) = running.child.started.get() {
             run.report(&running.child, &outcome, start.elapsed());
         }
