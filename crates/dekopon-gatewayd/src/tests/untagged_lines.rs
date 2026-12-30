@@ -1094,7 +1094,7 @@ fn a_restart_drops_waiting_lines_and_tells_nobody() {
     assert_eq!(gate.untagged_for_test(), 0);
     let ended = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_input_disposition")],
+        &[("message", "gateway.input.disposition")],
     );
     let ended: Vec<_> = ended.iter().map(|event| event.field("outcome")).collect();
     assert_eq!(ended, [Some("stopped")]);
@@ -1140,7 +1140,7 @@ async fn a_due_line_gives_up_after_five_minutes_without_a_place() {
     assert!(gate.ready_untagged(now).is_empty());
     assert_eq!(gate.untagged_for_test(), 0);
     let dropped = [
-        ("event", "gateway_untagged_line_dropped"),
+        ("message", "gateway.untagged_line.dropped"),
         ("reason", "timed-out"),
     ];
     assert_eq!(capture.events_where("dekopon_gatewayd", &dropped).len(), 1);

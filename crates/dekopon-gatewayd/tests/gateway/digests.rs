@@ -915,7 +915,7 @@ forbid(principal, action == Dekopon::Action::"gateway-actions.deliver-wake", res
             }
         }
         write_owner_only(&path, &serde_json::to_vec(&config).unwrap());
-        wait_gateway_fields(&audit, &[("event", "gateway_reload_applied")]).await;
+        wait_gateway_fields(&audit, &[("message", "gateway.reload.applied")]).await;
         let model_requests = Arc::clone(&fixture.model_requests);
         hold.release();
         fixture.shutdown().await;

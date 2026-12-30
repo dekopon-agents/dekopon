@@ -125,7 +125,7 @@ async fn a_tick_at_the_shell_thread_cap_is_refused_without_holding_admission() {
     let records = capture.records();
     let refused = records
         .iter()
-        .filter(|record| record.field("event") == Some("gateway_wake_tick_skipped"))
+        .filter(|record| record.field("message") == Some("gateway.wake.tick.skipped"))
         .collect::<Vec<_>>();
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].field("reason"), Some("shell-threads"));

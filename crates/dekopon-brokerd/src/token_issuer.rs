@@ -498,9 +498,11 @@ impl Publication {
                 FetchError::Status(status) => {
                     let error = IssueError::JwksUnreachable;
                     tracing::debug!(
+                        name: "signed.jwt.jwks.request.refused",
                         category = error.category(),
                         http.response.status_code = status.as_u16(),
-                        "signedJwt JWKS request refused"
+                        detail = "signedJwt JWKS request refused",
+                        "signed.jwt.jwks.request.refused"
                     );
                     error
                 }

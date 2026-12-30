@@ -420,7 +420,7 @@ gateway:
   # every refresh and the rotated record is written back atomically, so the copy in your vault is a
   # dead token the moment the pod refreshes. That is expected, not broken: the exported copy exists
   # to seed a NEW deployment, it is not a backup, and restoring it over a live credential breaks a
-  # working pod. A write-back that fails logs `chatgpt_credential_save_failed` and keeps going on
+  # working pod. A write-back that fails logs `chatgpt.credential.save.failed` and keeps going on
   # the in-memory token, because by then the predecessor on disk is already retired.
   #
   # So it is seeded once, into the persistent claim, and the init container refuses to overwrite

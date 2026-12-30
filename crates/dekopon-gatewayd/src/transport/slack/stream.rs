@@ -192,7 +192,7 @@ impl SlackReplier {
             Err(failed @ (Failed::Paused | Failed::Refused { .. })) => {
                 let error = TransportError::from(failed);
                 tracing::debug!(
-                    event = "gateway_slack_kept_message_not_replaced",
+                    name: "gateway.slack.kept_message.not_replaced",
                     category = error.category(),
                     error = %error,
                     "gateway.slack.kept_message.not_replaced"

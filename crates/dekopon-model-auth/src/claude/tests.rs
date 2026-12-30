@@ -574,7 +574,7 @@ async fn no_debug_rendering_error_or_log_line_shows_a_token_code_or_verifier() {
 
     let log = String::from_utf8(log.0.lock().clone()).unwrap();
     assert!(log.contains("claude.refresh"), "{log}");
-    assert!(log.contains("claude_credential_save_failed"), "{log}");
+    assert!(log.contains("claude.credential.save.failed"), "{log}");
     assert!(shown.contains("[REDACTED]"), "{shown}");
     for secret in [
         CODE,
@@ -668,7 +668,7 @@ async fn an_unsaved_login_is_saved_on_the_next_use_once_the_folder_is_writable()
         &client,
         accepted,
         release,
-        "claude_credential_save_failed",
+        "claude.credential.save.failed",
     )
     .await
     {
@@ -892,7 +892,7 @@ async fn an_unsaved_memory_rotation_is_retried_on_current_and_drain() {
     assert!(pending.try_recv().is_err());
     assert_eq!(server.connections(), 1);
     let log = String::from_utf8(log.0.lock().clone()).unwrap();
-    assert_eq!(log.matches("credential_persist_failed").count(), 3);
+    assert_eq!(log.matches("credential.persist.failed").count(), 3);
     for secret in [ACCESS, REFRESH, NEW_ACCESS, NEW_REFRESH] {
         assert!(!log.contains(secret) && !format!("{memory:?}").contains(secret));
     }

@@ -207,7 +207,7 @@ pub(super) async fn prepare(
                 reason,
             )))) => {
                 tracing::info!(
-                    event = "gateway_quote_refused",
+                    name: "gateway.quote.refused",
                     ?reason,
                     "gateway.quote.refused"
                 );
@@ -218,7 +218,7 @@ pub(super) async fn prepare(
                 ..
             }))) if code == ERROR_UNAUTHENTICATED => {
                 tracing::info!(
-                    event = "gateway_quote_refused",
+                    name: "gateway.quote.refused",
                     reason = "attestation",
                     "gateway.quote.refused"
                 );

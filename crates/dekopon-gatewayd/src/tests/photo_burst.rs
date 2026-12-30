@@ -228,7 +228,7 @@ async fn dispatched(
     let dispositions = || {
         capture.events_where(
             "dekopon_gatewayd",
-            &[("event", "gateway_input_disposition")],
+            &[("message", "gateway.input.disposition")],
         )
     };
     let (received_before, disposed_before) = (received(), dispositions().len());

@@ -45,7 +45,7 @@ async fn space_shared_replay_keeps_the_window_when_speakers_grants_differ() {
         let grant_changes = capture.events_where(
             "dekopon_gatewayd::conversation",
             &[
-                ("event", "gateway_conversation_evicted"),
+                ("message", "gateway.conversation.evicted"),
                 ("reason", "grant-changed"),
             ],
         );
@@ -173,7 +173,7 @@ async fn an_empty_asker_grant_does_not_evict_the_space_window() {
             .events_where(
                 "dekopon_gatewayd::conversation",
                 &[
-                    ("event", "gateway_conversation_evicted"),
+                    ("message", "gateway.conversation.evicted"),
                     ("reason", "grant-changed")
                 ]
             )

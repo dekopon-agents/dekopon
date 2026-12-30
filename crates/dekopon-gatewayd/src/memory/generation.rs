@@ -63,8 +63,8 @@ pub(crate) fn report_policy(route: &BoundRoute) {
     };
     let summaries = plan(route);
     tracing::info!(
-        event = "gateway_memory_policy",
-        memory.hot_turns = knobs.hot_turns.get(),
+        name: "gateway.memory.policy",
+        { memory.hot_turns = knobs.hot_turns.get(),
         memory.summaries.parts = knobs.summaries.as_ref().map_or(0, |plan| plan.parts.len()),
         memory.summaries.model = summaries.as_ref().map(|plan| plan.model.as_str()),
         memory.summaries.max_input_bytes =
@@ -73,17 +73,17 @@ pub(crate) fn report_policy(route: &BoundRoute) {
         memory.selection = match knobs.selection {
             crate::config::memory::Selection::Ladder => "ladder",
             crate::config::memory::Selection::Decider(_) => "decider",
-        },
+        } },
         "gateway.memory.policy"
     );
 }
 
 fn pin_dropped(record: RecordId, subject: super::record::Subject, reason: &'static str) {
     tracing::info!(
-        event = "gateway_memory_pin_dropped",
-        memory.record.id = record.0.get(),
+        name: "gateway.memory.pin.dropped",
+        { memory.record.id = record.0.get(),
         memory.pin.reason = reason,
-        memory.summary.subject = subject.label(),
+        memory.summary.subject = subject.label() },
         "gateway.memory.pin.dropped"
     );
 }

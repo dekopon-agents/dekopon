@@ -48,10 +48,9 @@ pub(crate) async fn observed<E: std::error::Error + 'static>(
                         "{}\n",
                         serde_json::json!({
                             "level": "ERROR",
-                            "event": "broker_exit",
                             "error.type": CLASS,
                             "error": dekopon_core::cause_chain(&error),
-                            "message": dekopon_core::EventMessage("broker_exit").to_string(),
+                            "message": "broker.exit",
                             "target": "dekopon_brokerd",
                         })
                     ),

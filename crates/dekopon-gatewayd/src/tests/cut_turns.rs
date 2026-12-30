@@ -196,7 +196,7 @@ async fn a_confirmed_restart_notice_survives_abandoned_cleanup() {
         }
         first.stop().await;
         assert_eq!(world.posted(), [GOES_ON]);
-        assert_eq!(world.events("gateway_sessions_abandoned"), 1);
+        assert_eq!(world.events("gateway.sessions.abandoned"), 1);
         assert_eq!(
             world
                 .logs
@@ -277,7 +277,7 @@ async fn a_streamed_restart_notice_survives_a_stalled_formatting_edit() {
         })
         .await;
     first.stop().await;
-    assert_eq!(world.events("gateway_sessions_abandoned"), 1);
+    assert_eq!(world.events("gateway.sessions.abandoned"), 1);
     world.see(|chats| {
         let messages = chats.replies(DIRECT, ts(&request));
         assert_eq!(messages.len(), 1);
@@ -318,7 +318,7 @@ async fn an_unconfirmed_restart_notice_is_still_owed() {
     });
     let request = said(DIRECT, None, ASKER, "file the release notes");
     world.cut_in(End::Stop, &request).await;
-    assert_eq!(world.events("gateway_reply_failed"), 1);
+    assert_eq!(world.events("gateway.reply.failed"), 1);
     assert!(world.told().is_empty());
     assert!(world.posted().is_empty());
     let second = world.start().await;
@@ -1088,7 +1088,7 @@ async fn a_stored_file_is_read_with_a_field_and_a_line_that_this_release_does_no
     assert_eq!(world.running(), [folder.join("job-3.jsonl")]);
     let counted: Vec<_> = world
         .logs
-        .events_where("dekopon_gatewayd", &[("event", "gateway_cut_turns")])
+        .events_where("dekopon_gatewayd", &[("message", "gateway.cut_turns")])
         .iter()
         .map(|event| {
             [

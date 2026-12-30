@@ -120,7 +120,7 @@ pub(crate) async fn unsaved_until_the_folder_is_writable<S: Subscription>(
         capture
             .records()
             .iter()
-            .filter(|record| record.field("event") == Some(save_failed))
+            .filter(|record| record.field("message") == Some(save_failed))
             .count()
     };
     let path = holder.path();

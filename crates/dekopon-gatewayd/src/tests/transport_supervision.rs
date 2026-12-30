@@ -345,7 +345,8 @@ async fn a_service_refused_at_start_stays_down_while_a_healthy_one_answers() {
     let http = spawn_http_mock(|_, _| json!({"ok": false, "error": "invalid_auth"}));
     let (others, peer) = FakeTransport::new("peer");
     let healthy = Arc::clone(&peer.driver);
-    let down = || capture.events_where("dekopon_gatewayd", &[("event", "gateway_transport_down")]);
+    let down =
+        || capture.events_where("dekopon_gatewayd", &[("message", "gateway.transport.down")]);
     serve_while(
         vec![Box::new(slack(&http.base)), Box::new(peer)],
         &["still here"],
@@ -397,10 +398,10 @@ async fn a_service_that_connects_after_eleven_failures_serves_beside_a_healthy_o
     .await;
     assert_eq!(healthy.replies(), ["meanwhile"]);
     assert_eq!(driver.replies(), ["at last"]);
-    for event in ["gateway_transport_down", "gateway_transport_recovered"] {
+    for event in ["gateway.transport.down", "gateway.transport.recovered"] {
         let lines = capture.events_where(
             "dekopon_gatewayd",
-            &[("event", event), ("transport", "dev")],
+            &[("message", event), ("transport", "dev")],
         );
         assert_eq!(lines.len(), 1, "{event}");
     }
@@ -411,7 +412,7 @@ fn assert_outage_reports(capture: &dekopon_test_support::CaptureLayer) {
         capture.events_where(
             "dekopon_gatewayd",
             &[
-                ("event", "gateway_transport_down"),
+                ("message", "gateway.transport.down"),
                 ("transport", transport),
             ],
         )
@@ -428,7 +429,7 @@ fn assert_outage_reports(capture: &dekopon_test_support::CaptureLayer) {
     );
     let recovered = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_transport_recovered")],
+        &[("message", "gateway.transport.recovered")],
     );
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].field("transport"), Some("dev"));

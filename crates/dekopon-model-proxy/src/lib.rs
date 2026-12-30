@@ -417,7 +417,7 @@ async fn call(
     let body = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
         Ok(body) => body,
         Err(error) => {
-            tracing::debug!(target: "model", error = %error, "proxy.request.body.refused");
+            tracing::debug!(name: "proxy.request.body.refused", target: "model", error = %error, "proxy.request.body.refused");
             return span.refused(dialect.sandbox(
                 Problem::TooLarge,
                 "a request body may be at most 8 MiB. Send a smaller request.",
@@ -765,7 +765,7 @@ async fn bounded(mut upstream: reqwest::Response, limit: usize) -> Vec<u8> {
             Ok(Some(_)) => break,
             Ok(None) => break,
             Err(error) => {
-                tracing::debug!(target: "model", error = %error, "proxy.upstream.error.truncated");
+                tracing::debug!(name: "proxy.upstream.error.truncated", target: "model", error = %error, "proxy.upstream.error.truncated");
                 break;
             }
         }

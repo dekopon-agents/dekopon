@@ -101,7 +101,8 @@ async fn max_concurrent_reloads_gate_new_admissions_and_keep_held_sessions() {
         panic!("the raised limit has no place for a third conversation");
     };
     drop(third);
-    let applied = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")]);
+    let applied =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.applied")]);
     assert_eq!(applied.len(), 2);
     assert!(
         applied

@@ -269,7 +269,7 @@ fn io_error(error: pty_process::Error) -> io::Error {
 
 fn stop(child: &mut Child) {
     if let Err(error) = child.kill() {
-        tracing::debug!(error = %error, "`claude setup-token` had already ended");
+        tracing::debug!(name: "claude.setup.token.ended", error = %error, detail = "`claude setup-token` had already ended", "claude.setup.token.ended");
     }
     if let Err(error) = child.wait() {
         dekopon_core::warn_event!(

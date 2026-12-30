@@ -674,7 +674,7 @@ fn startup_reports_physical_namespace_count_without_names() {
     for (events, count) in [(startup, "0"), (restart, "2")] {
         let events = events.events_where(
             "dekopon_storage_host",
-            &[("event", "storage_namespace_capacity")],
+            &[("message", "storage.namespace.capacity")],
         );
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].field("storage.namespace.count"), Some(count));
@@ -711,7 +711,7 @@ fn a_hard_linked_logical_file_fails_its_own_grant_and_not_the_broker() {
     let host = host.expect("one namespace's hard link does not stop the broker");
     let events = startup.events_where(
         "dekopon_storage_host",
-        &[("event", "storage_root_entry_ignored")],
+        &[("message", "storage.root.entry.ignored")],
     );
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].field("error.type"), Some("private-file"));
@@ -1522,7 +1522,7 @@ fn a_corrupt_namespace_resets_once_without_losing_its_generation_or_neighbour() 
     );
     let events = log.events_where(
         "dekopon_storage_host",
-        &[("event", "storage_namespace_reset")],
+        &[("message", "storage.namespace.reset")],
     );
     assert_eq!(events.len(), 1, "{events:?}");
     for (field, value) in [
@@ -1543,7 +1543,7 @@ fn a_corrupt_namespace_resets_once_without_losing_its_generation_or_neighbour() 
     assert!(
         log.events_where(
             "dekopon_storage_host",
-            &[("event", "storage_namespace_reset")]
+            &[("message", "storage.namespace.reset")]
         )
         .is_empty(),
         "the reset repeated"

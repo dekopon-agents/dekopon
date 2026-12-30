@@ -724,7 +724,7 @@ impl World {
 
     fn events(&self, name: &str) -> usize {
         self.logs
-            .events_where("dekopon_gatewayd", &[("event", name)])
+            .events_where("dekopon_gatewayd", &[("message", name)])
             .len()
     }
 
@@ -733,7 +733,7 @@ impl World {
             .events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_slack_catchup_read_failed"),
+                    ("message", "gateway.slack.catchup.read.failed"),
                     ("channel", channel),
                 ],
             )
@@ -742,7 +742,7 @@ impl World {
 
     async fn wait_for_catchup_reports(&self, times: usize) {
         self.until("the read is over", |world| {
-            world.events("gateway_slack_catchup") >= times
+            world.events("gateway.slack.catchup") >= times
         })
         .await;
     }
@@ -970,7 +970,7 @@ async fn slack_shutdown_releases_the_store_when_a_progress_post_outlasts_grace()
         })
         .await;
     first.stop().await;
-    assert_eq!(world.events("gateway_sessions_abandoned"), 1);
+    assert_eq!(world.events("gateway.sessions.abandoned"), 1);
     let mut next = world.boot();
     tokio::select! {
         result = &mut next.task => panic!("gateway stopped before Slack connected: {result:?}"),
@@ -1092,7 +1092,7 @@ async fn a_first_start_reads_nothing() {
             )
         })
     }));
-    assert_eq!(world.events("gateway_slack_catchup"), 1);
+    assert_eq!(world.events("gateway.slack.catchup"), 1);
     running.stop().await;
 }
 
@@ -1301,7 +1301,7 @@ async fn a_dm_stop_withdrawing_a_message_names_running_work_only_when_live() {
         world.caught_up(2).await;
         assert_eq!(world.asked().len(), 1 + usize::from(working));
         assert_eq!(
-            world.events("gateway_session_stop_requested"),
+            world.events("gateway.session.stop.requested"),
             usize::from(working)
         );
         world.see(|chats| {
@@ -1640,8 +1640,8 @@ impl World {
         let tick = Duration::from_millis(1);
         tokio::time::advance(Duration::from_secs(30) - tick).await;
         self.socket_round_trip("still-held").await;
-        assert_eq!(self.events("gateway_slack_catchup_abandoned"), 0);
-        assert_eq!(self.events("gateway_slack_catchup"), 1);
+        assert_eq!(self.events("gateway.slack.catchup.abandoned"), 0);
+        assert_eq!(self.events("gateway.slack.catchup"), 1);
         assert_eq!(self.asked().len(), answered);
         assert_eq!(self.see(|chats| chats.posts.len()), answered);
 
@@ -1655,9 +1655,9 @@ impl World {
             .expect("the live message runs after the wait expires");
         self.see(|chats| chats.parked.clear());
         self.answers(answered + 1).await;
-        assert_eq!(self.events("gateway_slack_catchup_abandoned"), 1);
-        assert_eq!(self.events("gateway_slack_catchup_retry"), 0);
-        assert_eq!(self.events("gateway_slack_catchup_read_failed"), 0);
+        assert_eq!(self.events("gateway.slack.catchup.abandoned"), 1);
+        assert_eq!(self.events("gateway.slack.catchup.retry"), 0);
+        assert_eq!(self.events("gateway.slack.catchup.read.failed"), 0);
         assert_eq!(self.see(|chats| chats.connections), 2);
     }
 }
@@ -1824,7 +1824,7 @@ async fn queued_tags_in_an_old_thread(channel: &str, delivery: Delivery) {
         chats.posts.len()
     });
 
-    let looks = world.events("gateway_slack_catchup");
+    let looks = world.events("gateway.slack.catchup");
     let second = world.start().await;
     world.caught_up(looks + 1).await;
     world.see(|chats| {
@@ -2067,7 +2067,7 @@ async fn a_turn_ending_during_shutdown_cannot_start_the_waiting_request() {
     first.stop.send(()).unwrap();
     world
         .until("gateway begins draining", |world| {
-            world.events("gateway_stop_begun") == 1
+            world.events("gateway.stop.begun") == 1
         })
         .await;
     world.see(|chats| chats.parked.clear());
@@ -2153,7 +2153,7 @@ impl World {
                 world.asked().len() == asked + 1
             })
             .await;
-        let looks = world.events("gateway_slack_catchup");
+        let looks = world.events("gateway.slack.catchup");
         let stop_then_answer = async || {
             world.observation_window().await;
             world.post(&said(ROOM, Some(&root), ASKER, "stop"));
@@ -2179,7 +2179,7 @@ impl World {
                 first.stop.send(()).unwrap();
                 world
                     .until("gateway begins draining", |world| {
-                        world.events("gateway_stop_begun") == 1
+                        world.events("gateway.stop.begun") == 1
                     })
                     .await;
                 stop_then_answer().await;
@@ -2361,7 +2361,7 @@ async fn a_deleted_post_costs_its_chat_nothing_and_is_asked_for_once() {
     let turns = world.turns_since(2);
     assert_eq!(turns.len(), 1, "{turns:#?}");
     in_order(&turns[0], &["are you there"]);
-    assert_eq!(world.events("gateway_slack_catchup_read_failed"), 0);
+    assert_eq!(world.events("gateway.slack.catchup.read.failed"), 0);
 }
 
 #[tokio::test]
@@ -2384,7 +2384,7 @@ async fn the_late_note_leaves_the_posts_and_a_jobs_notice_in_place_in_shared_his
     let second = world.start().await;
     world
         .until("the job ends while the turn runs", |world| {
-            world.asked().len() == before + 2 && world.events("gateway_job_finished") == 1
+            world.asked().len() == before + 2 && world.events("gateway.job.finished") == 1
         })
         .await;
     world.observation_window().await;
@@ -2502,14 +2502,14 @@ async fn a_live_stop_is_carried_out_once_over_a_restart(channel: &str) {
     world.deliver(&stop);
     world
         .until("the stop is carried out", |world| {
-            world.events("gateway_session_stop_ignored") == 1
+            world.events("gateway.session.stop.ignored") == 1
         })
         .await;
     world.settled().await;
     first.stop().await;
     let second = world.start().await;
     world.caught_up(2).await;
-    assert_eq!(world.events("gateway_session_stop_ignored"), 1);
+    assert_eq!(world.events("gateway.session.stop.ignored"), 1);
     second.stop().await;
 }
 

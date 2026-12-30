@@ -213,8 +213,8 @@ impl Children {
                     let drain = tokio::time::timeout_at(cutoff + CUTOFF_MARGIN / 2, child);
                     match dekopon_concurrency::wait("subagent.cutoff", drain).await {
                         Ok(Ok(_)) => {}
-                        Ok(Err(reason)) => tracing::debug!(?reason, "subagent stopped at cutoff"),
-                        Err(error) => tracing::debug!(%error, "subagent still stopping at cutoff"),
+                        Ok(Err(reason)) => tracing::debug!(name: "subagent.stopped.at.cutoff", ?reason, "subagent.stopped.at.cutoff"),
+                        Err(error) => tracing::debug!(name: "subagent.still.stopping.at.cutoff", %error, "subagent.still.stopping.at.cutoff"),
                     }
                 }
                 Err(ChildRefusal::Deadline(budget))
@@ -2108,7 +2108,7 @@ pub(crate) mod tests {
         assert_eq!((&asked[0], &asked[2]), (&asked[1], &asked[3]));
         assert!(asked[2].contains("You have reached your time limit"));
         assert!(!asked[2].contains("I will look"));
-        let charges = capture.events_where("meter", &[("message", "model call charged")]);
+        let charges = capture.events_where("meter", &[("message", "model.call.charged")]);
         let outcomes: Vec<_> = charges
             .iter()
             .map(|charge| charge.field("outcome"))

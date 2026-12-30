@@ -370,7 +370,10 @@ fn a_forget_traces_its_count_and_ids_but_no_text() {
     tools.forget("the Friday deploy decision", &[3, 8]).unwrap();
     let events = capture.events_where(
         "dekopon_gatewayd::audit",
-        &[("event", "gateway_memory_forgotten")],
+        &[
+            ("message", "gateway.memory.forgotten"),
+            ("audit.event", "gateway.memory.forgotten"),
+        ],
     );
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].field("memory.pool"), Some(STEM));

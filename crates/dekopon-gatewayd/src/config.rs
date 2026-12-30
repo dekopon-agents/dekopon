@@ -1425,7 +1425,7 @@ impl ResolvedConfig {
     pub(crate) fn emit_effective_indicators(&self) {
         for (index, route) in self.routes.iter().enumerate() {
             for (kind, resolved) in &route.indicators {
-                tracing::info!(event = "gateway_indicators_effective", route = index, transport = %route.transport.chars().take(64).collect::<String>(),
+                tracing::info!(name: "gateway.indicators.effective", route = index, transport = %route.transport.chars().take(64).collect::<String>(),
                     kind = kind.as_str(), working = ?resolved.settings.working,
                     seen = ?resolved.settings.seen, progress = ?resolved.settings.progress,
                     stream = resolved.settings.stream, "gateway.indicators.effective");
@@ -4414,7 +4414,7 @@ routes:
         config.emit_effective_indicators();
         let events = capture.events_where(
             "dekopon_gatewayd",
-            &[("event", "gateway_indicators_effective")],
+            &[("message", "gateway.indicators.effective")],
         );
         assert_eq!(events.len(), 1);
         let record = &events[0];

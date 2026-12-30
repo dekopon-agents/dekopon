@@ -338,7 +338,9 @@ impl JobControl for RemoteJobs {
                     let _exited = self.settle(settled);
                 }
             }
-            Err(error) => tracing::debug!(cause = %error, "shell.jobs.unrefreshed"),
+            Err(error) => {
+                tracing::debug!(name: "shell.jobs.unrefreshed", cause = %error, "shell.jobs.unrefreshed")
+            }
         }
     }
 

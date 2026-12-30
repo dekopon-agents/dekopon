@@ -537,7 +537,7 @@ async fn sync_recovers_an_early_close_on_manifest_and_authenticated_blob_gets() 
     let retries = capture.events_where(
         "dekopon_brokerd::registry",
         &[
-            ("event", "provider_registry_get_retry"),
+            ("message", "provider.registry.get.retry"),
             ("error.type", "connection-closed-before-headers"),
         ],
     );

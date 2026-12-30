@@ -729,7 +729,7 @@ async fn a_resident_fauxlack_attachment_answers_after_an_observed_route_reload()
     document["routes"][0]["limits"] = json!({"maxSteps": 3});
     write_owner_only(&path, &serde_json::to_vec(&document).unwrap());
     assert!(
-        audit.wait_for_gateway_event("gateway_reload_applied").await,
+        audit.wait_for_gateway_event("gateway.reload.applied").await,
         "{:#?}",
         audit.records()
     );

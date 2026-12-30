@@ -47,8 +47,8 @@ async fn broker_exports_storage_sweep_and_login_expiry_warnings() {
     .unwrap();
     dekopon_core::warn_event!(target: "dekopon_storage_host::sweep",
         event: "storage_sweep_preserved", class: "no-policy");
-    tracing::info!(target: "dekopon_storage_host::sweep", "storage.sweep.info");
-    tracing::debug!(target: "dekopon_brokerd", "broker.detail");
+    tracing::info!(name: "storage.sweep.info", target: "dekopon_storage_host::sweep", "storage.sweep.info");
+    tracing::debug!(name: "broker.detail", target: "dekopon_brokerd", "broker.detail");
     {
         let records = exported.0.lock();
         assert_eq!(records.len(), 2);
@@ -98,7 +98,8 @@ async fn broker_exports_storage_sweep_and_login_expiry_warnings() {
             .find(|(name, _)| name.as_str() == key)
             .map(|(_, value)| value)
     };
-    assert_eq!(field("event"), Some(&AnyValue::from("credential_expiring")));
+    assert_eq!(record.event_name(), Some("credential.expiring"));
+    assert_eq!(field("event"), None);
     assert_eq!(
         field("credential"),
         Some(&AnyValue::from("drn:secret:anthropic/claude"))

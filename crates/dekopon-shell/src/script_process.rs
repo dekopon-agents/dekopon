@@ -307,7 +307,7 @@ impl ScriptProcess {
         if let Err(error) =
             rustix::process::kill_process_group(group, rustix::process::Signal::KILL)
         {
-            tracing::debug!(cause = %error, "shell.script_process.kill_failed");
+            tracing::debug!(name: "shell.script_process.kill_failed", cause = %error, "shell.script_process.kill_failed");
         }
     }
 
@@ -331,7 +331,7 @@ impl ScriptProcess {
 impl Drop for ScriptProcess {
     fn drop(&mut self) {
         if let Err(error) = self.end() {
-            tracing::debug!(cause = %error, "shell.script_process.wait_failed");
+            tracing::debug!(name: "shell.script_process.wait_failed", cause = %error, "shell.script_process.wait_failed");
         }
     }
 }
@@ -465,7 +465,7 @@ impl<'env> Host<'env> {
                         let notice = ToProcess::Stop(reached);
                         match tokio::time::timeout(GRACE, tell(&connection.link, &notice, &[])).await {
                             Ok(told) => sent(told),
-                            Err(late) => tracing::debug!(cause = %late, "shell.script_process.untold"),
+                            Err(late) => tracing::debug!(name: "shell.script_process.untold", cause = %late, "shell.script_process.untold"),
                         }
                     }
                     () = &mut grace, if limit.is_some() && !killed => {
@@ -488,7 +488,7 @@ impl<'env> Host<'env> {
                 (Ok(received), _) => received,
                 (Err(_), Some(limit)) => return End::Stopped(limit),
                 (Err(ProtocolError::Io { source }), None) => {
-                    tracing::debug!(cause = %source, "shell.script_process.gone");
+                    tracing::debug!(name: "shell.script_process.gone", cause = %source, "shell.script_process.gone");
                     return End::Gone;
                 }
                 (Err(error), None) => return End::Unreadable(error_chain(&error)),
@@ -847,7 +847,7 @@ impl Refused {
 
 fn sent(answered: Result<(), ProtocolError>) {
     if let Err(error) = answered {
-        tracing::debug!(cause = %error_chain(&error), "shell.script_process.unanswered");
+        tracing::debug!(name: "shell.script_process.unanswered", cause = %error_chain(&error), "shell.script_process.unanswered");
     }
 }
 

@@ -101,7 +101,7 @@ impl Workspace {
             return Err(refusal);
         }
         let Ok(_guard) = self.reclaiming.lock([()], None) else {
-            tracing::info!(event = "storage_fs_reclaim_busy", "storage.fs.reclaim.busy");
+            tracing::info!(name: "storage.fs.reclaim.busy", "storage.fs.reclaim.busy");
             return reserve();
         };
         let started = std::time::Instant::now();
@@ -385,7 +385,7 @@ fn cleanup(path: &Path, records: &Path, cleanup: Cleanup<'_>) -> io::Result<()> 
         Cleanup::Restart => original,
     };
     tracing::info!(
-        event = "storage_fs_retired",
+        name: "storage.fs.retired",
         reason,
         storage.fs.retired_bytes = retired,
         storage.fs.removed = result.is_ok(),

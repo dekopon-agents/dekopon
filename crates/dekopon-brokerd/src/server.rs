@@ -467,7 +467,7 @@ fn adopt_trace_parent(span: &tracing::Span, parent: TraceParent) {
         flags: parent.flags(),
     })) {
         tracing::debug!(
-            event = "broker_trace_parent_ignored",
+            name: "broker.trace.parent.ignored",
             error = %error,
             "broker.trace.parent.ignored"
         );
@@ -610,7 +610,7 @@ async fn handle(
                 Ok((capabilities, command_words, command_word_help)) => {
                     if let (Some(_), Some(claim)) = (trace_parent, &attestation) {
                         tracing::info!(
-                            event = "broker_capabilities_listed",
+                            name: "broker.capabilities.listed",
                             subject = %claim.subjects.name(),
                             agent = %claim.agent,
                             via = %context.principal(),
@@ -1811,7 +1811,7 @@ mod generation_tests {
         }.with_subscriber(tracing_subscriber::registry().with(capture.clone())).await;
         let refused = capture.events_where(
             "dekopon_brokerd::server",
-            &[("event", "broker_generation_refused")],
+            &[("message", "broker.generation.refused")],
         );
         assert_eq!(refused.len(), 6);
         for record in refused {
@@ -1957,7 +1957,7 @@ mod generation_tests {
         .await;
         let refused = capture.events_where(
             "dekopon_brokerd::server",
-            &[("event", "broker_generation_refused")],
+            &[("message", "broker.generation.refused")],
         );
         assert_eq!(refused.len(), 1);
         for record in refused {

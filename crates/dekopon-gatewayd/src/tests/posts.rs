@@ -378,7 +378,7 @@ async fn a_discord_final_edit_refused_with_an_unreadable_delay_posts_the_answer_
             discord_live_answer(DiscordTurn::EditRateLimited { response }).await;
             let errors = capture.events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_discord_rate_limit_unreadable")],
+                &[("message", "gateway.discord.rate_limit.unreadable")],
             );
             assert_eq!(errors.len(), 1);
             assert_eq!(errors[0].field("cause"), Some(cause));
@@ -1158,7 +1158,7 @@ async fn cancel_in_cooldown(
     stop: &crate::transport::CancelRequest,
 ) {
     while capture
-        .events_where("dekopon_gatewayd", &[("event", "rate_limit_wait")])
+        .events_where("dekopon_gatewayd", &[("message", "rate.limit.wait")])
         .is_empty()
     {
         tokio::task::yield_now().await;

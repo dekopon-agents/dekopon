@@ -4526,6 +4526,7 @@ fn emit_audit_event_record(event: &AuditEvent) {
             storage_scope_commitment,
             storage,
         } => tracing::info!(
+            name: "broker.decision",
             target: "dekopon_broker::audit",
             {
                 audit.event = "broker.decision",
@@ -4605,6 +4606,7 @@ fn emit_audit_event_record(event: &AuditEvent) {
                 .reduce(|a, b| a + b)
                 .filter(|sum| sum.is_finite());
             tracing::info!(
+                name: "broker.execution",
                 target: "dekopon_broker::audit",
                 {
                     audit.event = "broker.execution",

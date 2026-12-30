@@ -634,15 +634,10 @@ async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixe
                     .collect();
                 assert_eq!(links, [receipt.span_context.span_id()], "{id}");
             }
-            let recorded = |key: &'static str, value: &'static str| {
-                receipt.events.events.iter().filter(move |event| {
-                    event
-                        .attributes
-                        .iter()
-                        .any(|item| item.key.as_str() == key && item.value.to_string() == value)
-                })
-            };
-            let outcomes: Vec<_> = recorded("event", "gateway_input_disposition")
+            let outcomes: Vec<_> = receipt
+                .events
+                .iter()
+                .filter(|event| event.name == "gateway.input.disposition")
                 .flat_map(|event| &event.attributes)
                 .filter(|item| item.key.as_str() == "outcome")
                 .map(|item| item.value.to_string())
@@ -650,7 +645,15 @@ async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixe
             assert_eq!(outcomes, [outcome], "{id}");
             if index == 2 {
                 assert_eq!(
-                    recorded("audit.event", "gateway.message.received").count(),
+                    receipt
+                        .events
+                        .iter()
+                        .filter(|event| {
+                            field(event, "audit.event").is_some_and(|value| {
+                                value.to_string() == "gateway.message.received"
+                            })
+                        })
+                        .count(),
                     1,
                     "original input event for {id}"
                 );

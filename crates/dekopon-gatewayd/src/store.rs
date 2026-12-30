@@ -679,9 +679,9 @@ fn upgrade(
     match version {
         (version, Some(backup)) => {
             tracing::info!(
-                event = "gateway_store_migrated",
-                store.schema.from = %found,
-                store.schema.to = %version,
+                name: "gateway.store.migrated",
+                { store.schema.from = %found,
+                store.schema.to = %version },
                 "gateway.store.migrated"
             );
             Ok((

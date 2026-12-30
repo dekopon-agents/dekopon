@@ -122,7 +122,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
             &old_client
         ));
         let applied =
-            capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")]);
+            capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.applied")]);
         assert_eq!(applied.len(), index + 1);
         assert_eq!(applied[index].field("generation.digest").unwrap().len(), 64);
         assert!(Arc::ptr_eq(gateway.runner_for_test(), &runner));
@@ -276,7 +276,7 @@ async fn a_message_waiting_when_its_route_is_removed_never_runs() {
     assert_eq!(models.requests(), 1);
     assert_eq!(capability_listings(&mut observed), 1);
     let lost = [
-        ("event", "gateway_input_disposition"),
+        ("message", "gateway.input.disposition"),
         ("outcome", "route-lost"),
     ];
     assert_eq!(capture.events_where("dekopon_gatewayd", &lost).len(), 1);

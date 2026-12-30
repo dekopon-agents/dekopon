@@ -444,7 +444,7 @@ async fn a_panicked_summary_marks_its_later_parts() {
         .records()
         .into_iter()
         .filter(|record| {
-            record.field("event") == Some("gateway_memory_summary_transition")
+            record.field("message") == Some("gateway.memory.summary.transition")
                 && record.field("memory.summary.failure") == Some("panicked")
         })
         .collect();
@@ -1276,7 +1276,8 @@ async fn a_restart_mid_summary_requeues_and_resumes_from_the_original() {
     );
     let (capture, _guard) = crate::tests::capture_spans();
     crate::enqueue_boot(&sender, boot).await;
-    let startup = capture.events_where("dekopon_gatewayd", &[("event", "gateway_memory_startup")]);
+    let startup =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.memory.startup")]);
     assert_eq!(startup.len(), 1);
     for (field, value) in [
         ("memory.journals.reset", "1"),
@@ -1948,7 +1949,7 @@ async fn each_slot_change_is_one_transition_event_inside_its_span() {
     let transitions: Vec<_> = capture
         .records()
         .into_iter()
-        .filter(|record| record.field("event") == Some("gateway_memory_summary_transition"))
+        .filter(|record| record.field("message") == Some("gateway.memory.summary.transition"))
         .collect();
     assert_eq!(
         transitions
@@ -1997,19 +1998,19 @@ async fn an_overflowed_part_logs_one_drop_per_later_part() {
     let records = capture.records();
     for (event, field, value) in [
         (
-            "gateway_memory_summary_dropped",
+            "gateway.memory.summary.dropped",
             "memory.summary.failure",
             "overflow",
         ),
         (
-            "gateway_memory_summary_transition",
+            "gateway.memory.summary.transition",
             "memory.summary.to",
             "error",
         ),
     ] {
         let parts: Vec<_> = records
             .iter()
-            .filter(|record| record.field("event") == Some(event))
+            .filter(|record| record.field("message") == Some(event))
             .map(|record| {
                 assert_eq!(record.field(field), Some(value));
                 assert_eq!(record.parent(), Some("memory.summarize"));
@@ -2052,7 +2053,7 @@ async fn a_summary_at_the_shell_thread_cap_is_refused_before_calling_the_model()
     let records = capture.records();
     let refused = records
         .iter()
-        .filter(|record| record.field("event") == Some("gateway_memory_summary_refused"))
+        .filter(|record| record.field("message") == Some("gateway.memory.summary.refused"))
         .collect::<Vec<_>>();
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].field("error.type"), Some("shell-threads"));

@@ -4775,7 +4775,7 @@ async fn an_unconfirmed_move_copies_nothing_posts_nothing_and_keeps_the_destinat
             .collect::<Vec<_>>(),
         ["ok"]
     );
-    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
+    let events = capture.events_where("dekopon_gatewayd", &[("message", "gateway.room.lineage")]);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].field("lineage.outcome"), Some("unconfirmed"));
     assert_eq!(events[0].field("lineage.reason"), Some("no-source"));
@@ -4940,13 +4940,13 @@ async fn a_pool_carry_stopped_at_the_quota_still_answers_the_turn() {
     assert!(prompt.contains("S1-TEXT"), "{prompt}");
     assert_eq!(room.ids("groom", None), [S1, next.as_str()]);
     assert_eq!(driver.replies.0.lock().last().unwrap().1, "ok");
-    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
+    let events = capture.events_where("dekopon_gatewayd", &[("message", "gateway.room.lineage")]);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].field("lineage.pool"), Some("quota"));
     assert_eq!(events[0].field("lineage.records.copied"), Some("1"));
     let stopped = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_room_lineage_pool_stopped")],
+        &[("message", "gateway.room.lineage.pool.stopped")],
     );
     assert_eq!(stopped.len(), 1);
     assert!(format!("{:?}", stopped[0]).contains("perPool.maxBytes"));
@@ -5052,7 +5052,8 @@ async fn a_pool_carry_answer_that_cannot_pass_is_final_and_names_its_cause() {
         .await;
 
         assert_eq!(room.ids("groom", None), [S1, next.as_str()], "{code}");
-        let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
+        let events =
+            capture.events_where("dekopon_gatewayd", &[("message", "gateway.room.lineage")]);
         assert_eq!(events.len(), index + 1, "{code}");
         assert_eq!(
             events[index].field("lineage.pool"),
@@ -5061,7 +5062,7 @@ async fn a_pool_carry_answer_that_cannot_pass_is_final_and_names_its_cause() {
         );
         let failed = capture.events_where(
             "dekopon_gatewayd",
-            &[("event", "gateway_room_lineage_pool_failed")],
+            &[("message", "gateway.room.lineage.pool.failed")],
         );
         assert_eq!(failed.len(), index + 1, "{code}");
         assert_eq!(failed[index].field("error.type"), Some(code));
@@ -5114,11 +5115,11 @@ async fn a_corrupt_source_journal_settles_and_the_workspace_still_moves() {
     assert_eq!(room.carries(), [(SOURCE.to_owned(), at_us, Vec::new())]);
     let dropped = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_room_lineage_records_dropped")],
+        &[("message", "gateway.room.lineage.records.dropped")],
     );
     assert_eq!(dropped.len(), 1);
     assert_eq!(dropped[0].field("error.type"), Some("corrupt"));
-    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
+    let events = capture.events_where("dekopon_gatewayd", &[("message", "gateway.room.lineage")]);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].field("lineage.outcome"), Some("carried"));
 }
@@ -5182,7 +5183,7 @@ async fn a_thread_copied_before_a_later_one_fails_still_queues_its_summaries() {
     assert!(room.carries().is_empty());
     let failed = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_room_lineage_failed")],
+        &[("message", "gateway.room.lineage.failed")],
     );
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].field("error.type"), Some("io"));
@@ -5227,7 +5228,7 @@ async fn a_pool_carry_that_may_pass_leaves_the_move_for_the_next_turn() {
             (SOURCE.to_owned(), at_us, Vec::new())
         ]
     );
-    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_room_lineage")]);
+    let events = capture.events_where("dekopon_gatewayd", &[("message", "gateway.room.lineage")]);
     let outcomes = events
         .iter()
         .map(|event| {
@@ -5277,7 +5278,7 @@ async fn a_slack_answer_that_may_pass_leaves_the_move_for_the_next_turn() {
     assert_eq!(*driver.resolved.lock(), [at.clone(), at]);
     let failed = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_room_lineage_failed")],
+        &[("message", "gateway.room.lineage.failed")],
     );
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].field("error.type"), Some("internal_error"));
@@ -5310,7 +5311,7 @@ async fn a_slack_error_slack_does_not_document_stays_out_of_the_lineage_warning(
 
     let failed = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_room_lineage_failed")],
+        &[("message", "gateway.room.lineage.failed")],
     );
     assert_eq!(failed.len(), 1);
     assert_eq!(
@@ -5770,7 +5771,7 @@ async fn a_participant_whose_slot_idled_out_rejoins_the_live_room_list() {
     let idled = capture.events_where(
         "dekopon_gatewayd::conversation",
         &[
-            ("event", "gateway_conversation_evicted"),
+            ("message", "gateway.conversation.evicted"),
             ("reason", "idle"),
         ],
     );
@@ -6455,7 +6456,7 @@ async fn check_interrupted_answer(route: crate::routes::BoundRoute, interruption
     let during_backoff = async {
         if interruption == Interruption::RateLimit || interruption == Interruption::SingleRateLimit
         {
-            while !capture.text().contains("gateway_reply_rate_limited") {
+            while !capture.text().contains("gateway.reply.rate.limited") {
                 tokio::task::yield_now().await;
             }
             assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);

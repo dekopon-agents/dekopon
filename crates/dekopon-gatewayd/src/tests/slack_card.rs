@@ -465,7 +465,7 @@ async fn a_throttled_post_is_tried_again_but_one_that_may_have_landed_is_not() {
         job.quick_step(1);
         slack.reached("chat.postMessage", 1).await;
         let failed = [
-            ("event", "gateway_progress_rendered"),
+            ("message", "gateway.progress.rendered"),
             ("primitive", "card"),
             ("outcome", "error"),
         ];

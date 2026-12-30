@@ -445,7 +445,10 @@ async fn an_oversized_push_is_refused_and_only_the_log_names_the_profile() {
     );
     let failures = captured.events_where(
         "dekopon_broker",
-        &[("event", "broker_egress_push_failed"), ("profile", PROFILE)],
+        &[
+            ("message", "broker.egress.push.failed"),
+            ("profile", PROFILE),
+        ],
     );
     assert_eq!(failures.len(), 1, "{}", captured.text());
     assert!(

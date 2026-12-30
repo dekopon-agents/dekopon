@@ -173,7 +173,7 @@ impl Answer {
                         StreamEvent::non_text(!thinking.is_empty()),
                     ),
                     Block::Unknown => {
-                        tracing::trace!("unknown Anthropic content block");
+                        tracing::trace!(name: "unknown.anthropic.content.block", "unknown.anthropic.content.block");
                         (Pending::Unknown, StreamEvent::Framing)
                     }
                 };
@@ -202,7 +202,7 @@ impl Answer {
                         )));
                     }
                     (Pending::Unknown, _) | (_, Change::Unknown) => {
-                        tracing::trace!("unknown Anthropic delta");
+                        tracing::trace!(name: "unknown.anthropic.delta", "unknown.anthropic.delta");
                     }
                     (Pending::Text, Change::InputJsonDelta { .. })
                     | (Pending::Tool(_), Change::TextDelta { .. }) => return Err(BLOCK.into()),
@@ -255,7 +255,9 @@ impl Answer {
                 return Err(failure.into());
             }
             Event::Ping => {}
-            Event::Unknown => tracing::trace!("unknown Anthropic event"),
+            Event::Unknown => {
+                tracing::trace!(name: "unknown.anthropic.event", "unknown.anthropic.event")
+            }
         }
         Ok(ControlFlow::Continue(StreamEvent::Framing))
     }

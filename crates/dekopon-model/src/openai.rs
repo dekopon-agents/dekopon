@@ -696,7 +696,7 @@ impl WireToolCall {
         let call = self;
         if call.kind != "function" {
             tracing::debug!(
-                event = "unknown_tool_item_skipped",
+                name: "unknown.tool.item.skipped",
                 kind = %secrets.sanitize(&call.kind),
                 "unknown.tool.item.skipped"
             );

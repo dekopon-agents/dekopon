@@ -290,8 +290,10 @@ async fn a_mapped_agent_denial_gets_the_anonymous_refusal_and_names_the_principa
             )
             .is_empty()
     );
-    let rejections =
-        capture.events_where("dekopon_gatewayd", &[("event", "gateway_session_rejected")]);
+    let rejections = capture.events_where(
+        "dekopon_gatewayd",
+        &[("message", "gateway.session.rejected")],
+    );
     assert_eq!(rejections.len(), 1, "{}", capture.events_text());
     let rejection = &rejections[0];
     for (key, expected) in [
@@ -351,8 +353,10 @@ async fn a_mapped_empty_grant_gets_the_anonymous_refusal() {
             )
             .is_empty()
     );
-    let rejections =
-        capture.events_where("dekopon_gatewayd", &[("event", "gateway_session_rejected")]);
+    let rejections = capture.events_where(
+        "dekopon_gatewayd",
+        &[("message", "gateway.session.rejected")],
+    );
     assert_eq!(rejections.len(), 1, "{}", capture.events_text());
     let rejection = &rejections[0];
     for (key, expected) in [

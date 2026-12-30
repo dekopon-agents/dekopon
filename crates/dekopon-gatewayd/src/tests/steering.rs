@@ -352,7 +352,7 @@ fn a_deleted_queued_route_disposes_its_receipt_without_starting_a_turn() {
             .events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_input_disposition"),
+                    ("message", "gateway.input.disposition"),
                     ("outcome", "route-lost")
                 ]
             )
@@ -871,7 +871,7 @@ async fn a_stopped_jobs_question_reaches_no_turn() {
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_input_disposition")],
+                &[("message", "gateway.input.disposition")],
             )
             .iter()
             .filter_map(|event| event.field("outcome").map(str::to_owned))

@@ -668,7 +668,7 @@ fn a_dropped_admission_has_no_returned_error_kind() {
         .set_default();
     let (metering, _) = metering(1_000);
     drop(metering.admit(call("astra"), estimate(100)).unwrap());
-    let charges = capture.events_where("meter", &[("message", "model call charged")]);
+    let charges = capture.events_where("meter", &[("message", "model.call.charged")]);
     assert_eq!(charges.len(), 1);
     assert_eq!(charges[0].field("error.kind"), None);
     assert_eq!(charges[0].field("outcome"), Some("cancelled"));
@@ -799,7 +799,7 @@ fn restore_applies_only_matching_rows_beneath_the_live_calls() {
     });
     metering.restore(&Openings::new(), &rows);
     assert_eq!(records.len(), 1);
-    assert_eq!(records.field(0, "event"), "meter.restore");
+    assert_eq!(records.field(0, "message"), "meter.restore");
     assert_eq!(records.field(0, "agent"), "gylmar");
     assert_eq!(records.field(0, "rows"), "1");
     assert_eq!(records.field(0, "used_tokens"), "i64:300");

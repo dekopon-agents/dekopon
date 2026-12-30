@@ -1,5 +1,3 @@
-use std::fmt::{self, Write as _};
-
 #[must_use]
 pub const fn is_event_name(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -16,16 +14,6 @@ pub const fn is_event_name(name: &str) -> bool {
         index += 1;
     }
     true
-}
-
-pub struct EventMessage(pub &'static str);
-
-impl fmt::Display for EventMessage {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.chars().try_for_each(|character| {
-            formatter.write_char(if character == '_' { '.' } else { character })
-        })
-    }
 }
 
 #[macro_export]
@@ -71,36 +59,48 @@ macro_rules! __event {
         })
     };
     // Audit records keep their own vocabulary.
-    ($level:ident, target: $target:expr, { audit.event = $($record:tt)+ }, $($message:tt)+) => {
-        ::tracing::event!(target: $target, ::tracing::Level::$level, { audit.event = $($record)+ }, $($message)+)
+    ($level:ident, target: $target:expr, { audit.event = $($record:tt)+ }, $message:literal $(,)?) => {
+        ::tracing::event!(name: $message, target: $target, ::tracing::Level::$level, { audit.event = $($record)+ }, $message)
     };
-    ($level:ident, audit.event = $($record:tt)+) => {
-        ::tracing::event!(::tracing::Level::$level, audit.event = $($record)+)
+    ($level:ident, audit.event = $name:literal, $($record:tt)+) => {
+        ::tracing::event!(name: $name, ::tracing::Level::$level, audit.event = $name, $($record)+)
     };
     (@emit $level:ident, $(target: $target:expr,)? $event:literal, $class:expr, { $($field:tt)* }) => {{
-        const {
+        const BYTES: [u8; $event.len()] = {
             assert!(
                 $crate::is_event_name($event),
                 "an event name is lower snake_case",
-            )
+            );
+            let mut bytes = [0; $event.len()];
+            let mut i = 0;
+            while i < bytes.len() {
+                let byte = $event.as_bytes()[i];
+                bytes[i] = if byte == b'_' { b'.' } else { byte };
+                i += 1;
+            }
+            bytes
+        };
+        const NAME: &str = match ::std::str::from_utf8(&BYTES) {
+            Ok(name) => name,
+            Err(_) => unreachable!(),
         };
         ::tracing::event!(
+            name: NAME,
             $(target: $target,)?
             ::tracing::Level::$level,
             {
-                event = $event,
                 error.type = %$class,
                 $($field)*
             },
             "{}",
-            $crate::EventMessage($event)
+            NAME
         )
     }};
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EventMessage, is_event_name};
+    use super::is_event_name;
 
     #[test]
     fn an_event_name_is_lower_snake_case() {
@@ -122,10 +122,41 @@ mod tests {
     }
 
     #[test]
-    fn the_message_is_the_event_name_with_dots() {
+    fn each_level_uses_the_dotted_name_for_metadata_and_message() {
+        use tracing::Level;
+        use tracing_subscriber::{Layer, layer::Context, prelude::*};
+
+        struct Capture(std::sync::mpsc::SyncSender<Level>);
+
+        impl<S: tracing::Subscriber> Layer<S> for Capture {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                assert_eq!(event.metadata().name(), "gateway.exit");
+                assert!(event.metadata().fields().field("event").is_none());
+                let mut message = None;
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        if field.name() == "message" {
+                            message = Some(format!("{value:?}"));
+                        }
+                    },
+                );
+                assert_eq!(message.as_deref(), Some("gateway.exit"));
+                self.0.try_send(*event.metadata().level()).unwrap();
+            }
+        }
+
+        let (send, levels) = std::sync::mpsc::sync_channel(3);
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(Capture(send)),
+            || {
+                info_event!(event: "gateway_exit", class: "stop");
+                warn_event!(event: "gateway_exit", class: "stop");
+                error_event!(event: "gateway_exit", class: "stop");
+            },
+        );
         assert_eq!(
-            EventMessage("gateway_asset_reclaim_failed").to_string(),
-            "gateway.asset.reclaim.failed"
+            levels.try_iter().collect::<Vec<_>>(),
+            [Level::INFO, Level::WARN, Level::ERROR]
         );
     }
 }

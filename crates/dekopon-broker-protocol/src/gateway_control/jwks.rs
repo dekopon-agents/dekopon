@@ -162,7 +162,7 @@ impl PublishedKeys {
                 self.current.send_replace(Some(Arc::clone(&keys)));
                 if outage.take().is_some() {
                     tracing::info!(
-                        event = "gateway_control_jwks_recovered",
+                        name: "gateway.control.jwks.recovered",
                         "gateway.control.jwks.recovered"
                     );
                 }

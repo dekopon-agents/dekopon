@@ -147,9 +147,11 @@ impl ScriptRuntime for Runtime {
         };
         let Some(table) = self.table.as_ref() else {
             tracing::info!(
-                tool_call.ignored_arguments = "as",
+                name: "participant.selection.ignored",
+                { tool_call.ignored_arguments = "as",
                 reason = "unmapped-route",
-                "Ignoring participant selection on an unmapped route"
+                detail = "Ignoring participant selection on an unmapped route" },
+                "participant.selection.ignored"
             );
             return self.asker.run_for_model_with_records(
                 script,
@@ -471,7 +473,7 @@ impl Worker {
             && stop.send(()).is_err()
         {
             tracing::debug!(
-                event = "gateway_participant_worker_ended",
+                name: "gateway.participant.worker.ended",
                 "gateway.participant.worker.ended"
             );
         }

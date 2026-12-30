@@ -47,12 +47,12 @@ pub(crate) fn when_to_stop(
         }
         let since = Instant::now();
         tracing::info!(
-            event = "gateway_stop_requested",
-            turns.running = runner.gate.activity().running,
+            name: "gateway.stop.requested",
+            { turns.running = runner.gate.activity().running,
             jobs.running = runner.jobs.activity().running,
             longest_wait_ms = longest_wait.as_millis() as u64,
-            "asked to stop, waiting for {} s of quiet",
-            QUIET.as_secs()
+            detail = %format_args!("asked to stop, waiting for {} s of quiet", QUIET.as_secs()) },
+            "gateway.stop.requested"
         );
         ask.send_replace(Some(since));
         let cause = tokio::select! {
@@ -87,7 +87,7 @@ async fn broker_gone(broker: &ResolvedBroker) {
         match dekopon_concurrency::wait("gateway.stop.broker", client.observe_generation()).await {
             Err(error) if error.is_absent_broker() => {
                 let since = missing_since.get_or_insert_with(|| {
-                    tracing::debug!(cause = %super::BrokerFailure(error), "broker socket absent");
+                    tracing::debug!(name: "broker.socket.absent", cause = %super::BrokerFailure(error), "broker.socket.absent");
                     Instant::now()
                 });
                 if since.elapsed() >= BROKER_GONE {
@@ -95,7 +95,7 @@ async fn broker_gone(broker: &ResolvedBroker) {
                 }
             }
             Err(error) => {
-                tracing::debug!(cause = %super::BrokerFailure(error), "broker check failed");
+                tracing::debug!(name: "broker.check.failed", cause = %super::BrokerFailure(error), "broker.check.failed");
                 missing_since = None;
             }
             Ok(_) => missing_since = None,
@@ -157,12 +157,13 @@ impl Cause {
             ),
         };
         tracing::info!(
-            event = "gateway_stop_begun",
+            name: "gateway.stop.begun",
             reason,
             waited_ms = waited.as_millis() as u64,
             turns.running = runner.gate.activity().running,
             jobs.running = runner.jobs.activity().running,
-            "{words}"
+            detail = %words,
+            "gateway.stop.begun"
         );
     }
 }

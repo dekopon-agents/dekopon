@@ -453,7 +453,7 @@ async fn another_sender_runs_under_its_own_leg_after_the_holders_receipts_finish
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_input_disposition")]
+                &[("message", "gateway.input.disposition")]
             )
             .is_empty()
     );
@@ -505,7 +505,7 @@ async fn another_sender_runs_under_its_own_leg_after_the_holders_receipts_finish
         .enumerate()
         .filter_map(|(index, record)| match record {
             Record::Event { parent, .. }
-                if record.field("event") == Some("gateway_input_disposition") =>
+                if record.field("message") == Some("gateway.input.disposition") =>
             {
                 assert_eq!(record.field("outcome"), Some("answered"), "{record:?}");
                 Some((index, parent.as_deref()))
@@ -576,7 +576,7 @@ async fn the_pending_message_past_capacity_gets_busy_with_the_mailbox_cause() {
             .contains(&format!("queue.depth={MAILBOX_CAPACITY}"))
     );
     assert!(events.iter().any(
-        |(fields, _)| fields.contains("event=\"gateway_steer_refused\"")
+        |(fields, _)| fields.contains("message=gateway.steer.refused")
             && fields.contains("reason=\"mailbox-full\"")
     ));
     models.release();

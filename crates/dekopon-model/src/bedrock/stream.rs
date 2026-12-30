@@ -194,7 +194,9 @@ impl Answer {
                         ));
                         return Ok(StreamEvent::NonText);
                     }
-                    None => tracing::trace!("unknown Bedrock block start"),
+                    None => {
+                        tracing::trace!(name: "unknown.bedrock.block.start", "unknown.bedrock.block.start")
+                    }
                 }
             }
             "contentBlockDelta" => {
@@ -221,7 +223,9 @@ impl Answer {
                         Some(reasoning) => {
                             return Ok(StreamEvent::non_text(!reasoning.text.is_empty()));
                         }
-                        None => tracing::trace!("unknown Bedrock delta"),
+                        None => {
+                            tracing::trace!(name: "unknown.bedrock.delta", "unknown.bedrock.delta")
+                        }
                     },
                 }
             }
@@ -256,7 +260,7 @@ impl Answer {
                     ..ModelUsage::default()
                 });
             }
-            _ => tracing::trace!("unknown Bedrock event"),
+            _ => tracing::trace!(name: "unknown.bedrock.event", "unknown.bedrock.event"),
         }
         Ok(StreamEvent::Framing)
     }

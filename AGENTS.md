@@ -375,6 +375,8 @@ The name states the invariant and the primitives are real; one test per behaviou
 
 ### Telemetry
 
+Use one dotted name (`gateway.exit`) for the tracing event, test and console `message`, exported log body and event name, and span event.
+
 Start with `gateway.message.summary` or `gateway.job.summary`, then follow its failed commands and child traces.
 
 Step spans use `succeeded`, `exited_nonzero`, `refused_by_policy`, `not_found`, `refused_by_service`, `over_limit`, `cancelled`, `failed`, `timed_out` or `outcome_unknown`. Only the last three turn red.

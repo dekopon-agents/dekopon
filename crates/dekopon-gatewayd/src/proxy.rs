@@ -410,8 +410,8 @@ pub(crate) async fn listen(
             })?;
     tasks.spawn(listener.serve(router, proxy.max_connections, std::future::pending()));
     tracing::info!(
-        event = "gateway_proxy_listening",
-        proxy.port = address.port(),
+        name: "gateway.proxy.listening",
+        { proxy.port = address.port() },
         "gateway.proxy.listening"
     );
     Ok(address)

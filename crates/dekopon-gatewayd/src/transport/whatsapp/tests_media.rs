@@ -628,7 +628,7 @@ async fn whatsapp_logs_the_last_refusal_and_does_not_retry_other_failures() {
         assert!(matches!(error, TransportError::ReplyRefused { .. }));
         assert_eq!(peer.requests.lock().len(), attempts);
         let refused =
-            capture.events_where("dekopon_gatewayd", &[("event", "gateway_reply_refused")]);
+            capture.events_where("dekopon_gatewayd", &[("message", "gateway.reply.refused")]);
         assert_eq!(refused.len(), 1);
         let code = code.to_string();
         assert_eq!(refused[0].field("service_code"), Some(code.as_str()));

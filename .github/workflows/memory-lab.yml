@@ -109,6 +109,13 @@ jobs:
           test "$(git rev-parse HEAD)" = "$LAB_HARNESS_SHA"
           git fetch --no-tags origin "$CANDIDATE"
           test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE"
+          sed -i \
+            -e 's/return row\.get("event").*/return row.get("message") or fields.get("message")/' \
+            -e 's/gateway_memory_startup/gateway.memory.startup/g' \
+            -e 's/gateway_memory_deviation/gateway.memory.deviation/g' \
+            -e 's/gateway_journal_append_failed/gateway.journal.append.failed/g' \
+            -e 's/gateway_memory_retention_failed/gateway.memory.retention.failed/g' \
+            lab/memory/report.py
           if git grep -Fq 'sessions.memory.path' "$CANDIDATE" -- crates/dekopon-gatewayd/src/config.rs; then
             sed -i \
               -e 's/"sessions": {"journal":/"sessions": {"memory":/' \

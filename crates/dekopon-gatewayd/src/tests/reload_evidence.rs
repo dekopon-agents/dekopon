@@ -173,7 +173,7 @@ async fn an_unchanged_configuration_emits_no_indicator_records_on_reload_ticks()
     let records = || {
         capture.events_where(
             "dekopon_gatewayd",
-            &[("event", "gateway_indicators_effective")],
+            &[("message", "gateway.indicators.effective")],
         )
     };
     assert_eq!(records().len(), expected);
@@ -245,7 +245,7 @@ async fn session_spans_keep_the_generation_activated_for_each_turn() {
     reconcile_to_observe(&mut gateway, &mut broker).await;
     let indicators = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_indicators_effective")],
+        &[("message", "gateway.indicators.effective")],
     );
     assert_eq!(indicators.len(), expected_indicators);
     assert!(
@@ -298,7 +298,8 @@ async fn unsafe_reload_refusal_and_monitor_failure_are_not_activation() {
     write_config(root.path(), &config);
     let (capture, _guard) = capture_spans();
     gateway.reconcile().await;
-    let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
+    let refused =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.refused")]);
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].field("applied"), Some("false"));
     assert_eq!(refused[0].field("problems"), Some("1"));
@@ -307,7 +308,7 @@ async fn unsafe_reload_refusal_and_monitor_failure_are_not_activation() {
     assert_eq!(gateway.digest_for_test(), old_digest);
     assert!(
         capture
-            .events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")])
+            .events_where("dekopon_gatewayd", &[("message", "gateway.reload.applied")])
             .is_empty()
     );
     config["routes"][0]["agent"] = json!("reviewer");
@@ -319,14 +320,14 @@ async fn unsafe_reload_refusal_and_monitor_failure_are_not_activation() {
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_reload_monitor_failed")]
+                &[("message", "gateway.reload.monitor.failed")]
             )
             .len(),
         1
     );
     assert!(
         capture
-            .events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")])
+            .events_where("dekopon_gatewayd", &[("message", "gateway.reload.applied")])
             .is_empty()
     );
     assert_eq!(gateway.digest_for_test(), old_digest);
@@ -334,7 +335,7 @@ async fn unsafe_reload_refusal_and_monitor_failure_are_not_activation() {
     gateway.reconcile().await;
     let failures = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_reload_monitor_failed")],
+        &[("message", "gateway.reload.monitor.failed")],
     );
     assert_eq!(failures.len(), 2);
     assert_ne!(
@@ -345,7 +346,7 @@ async fn unsafe_reload_refusal_and_monitor_failure_are_not_activation() {
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_indicators_effective")]
+                &[("message", "gateway.indicators.effective")]
             )
             .is_empty()
     );
@@ -370,7 +371,7 @@ async fn repeated_invalid_gateway_sources_emit_once_until_edit_or_repair() {
         gateway.reconcile().await;
     }
     let refused =
-        || capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
+        || capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.refused")]);
     let first = refused();
     assert_eq!(first.len(), 1);
     assert_eq!(
@@ -401,12 +402,15 @@ async fn repeated_invalid_gateway_sources_emit_once_until_edit_or_repair() {
         }],
     );
     reconcile_to_observe(&mut gateway, &mut broker).await;
-    let applied = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")]);
+    let applied =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.applied")]);
     assert_eq!(applied.len(), 1);
     assert_eq!(applied[0].field("category.count"), Some("0"));
     assert_eq!(applied[0].field("generation.digest"), Some(active.as_str()));
-    let recovered =
-        capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_recovered")]);
+    let recovered = capture.events_where(
+        "dekopon_gatewayd",
+        &[("message", "gateway.reload.recovered")],
+    );
     assert_eq!(recovered.len(), 1);
     assert_eq!(
         recovered[0].field("generation.digest"),
@@ -464,7 +468,8 @@ async fn check_and_reload_name_unmounted_open_skills_without_exposing_other_cata
     let check = dekopon_core::error_chain(&report.problems[0]);
     let (capture, _guard) = capture_spans();
     gateway.reconcile().await;
-    let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
+    let refused =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.refused")]);
     assert_eq!(refused.len(), 1);
     let reload = refused[0].field("error").unwrap();
     assert!(!reload.contains("unrelated-sentinel"), "{reload}");
@@ -497,7 +502,7 @@ async fn each_broker_failure_is_reported_once_and_holds_the_gateways_change_unti
     gateway.reconcile().await;
     let failed = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_reload_monitor_failed")],
+        &[("message", "gateway.reload.monitor.failed")],
     );
     assert_eq!(failed.len(), 1);
     assert_eq!(
@@ -530,7 +535,7 @@ async fn each_broker_failure_is_reported_once_and_holds_the_gateways_change_unti
     }
     let failed = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_reload_monitor_failed")],
+        &[("message", "gateway.reload.monitor.failed")],
     );
     assert_eq!(
         failed[1..]
@@ -545,7 +550,7 @@ async fn each_broker_failure_is_reported_once_and_holds_the_gateways_change_unti
     );
     assert!(!capture.events_text().contains("private-"));
     let applied =
-        || capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")]);
+        || capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.applied")]);
     assert!(applied().is_empty());
     assert_eq!(gateway.digest_for_test(), held);
     reconcile_to_observe(&mut gateway, &mut broker).await;
@@ -574,7 +579,8 @@ async fn twelve_invalid_budgets_render_eight_individual_reasons() {
     write_config(root.path(), &config);
     let (capture, _guard) = capture_spans();
     gateway.reconcile().await;
-    let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
+    let refused =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.refused")]);
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].field("problems"), Some("12"));
     let reason = refused[0].field("error").unwrap();
@@ -602,7 +608,8 @@ async fn gateway_refusal_identifies_each_unknown_route_without_echoing_its_value
     write_config(root.path(), &config);
     let (capture, _guard) = capture_spans();
     gateway.reconcile().await;
-    let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
+    let refused =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.refused")]);
     assert_eq!(refused.len(), 1);
     let reason = refused[0].field("error").unwrap();
     assert!(reason.contains("routes[0]"), "{reason}");
@@ -693,10 +700,14 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
     }
     assert!(
         capture
-            .events_where("dekopon_gatewayd", &[("event", "gateway_reload_recovered")])
+            .events_where(
+                "dekopon_gatewayd",
+                &[("message", "gateway.reload.recovered")]
+            )
             .is_empty()
     );
-    let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
+    let refused =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.refused")]);
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].field("error.type"), Some("proxy-model"));
     let error = refused[0]
@@ -720,7 +731,8 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
     });
     write_config(root.path(), &config);
     gateway.reconcile().await;
-    let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
+    let refused =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.refused")]);
     assert_eq!(refused.len(), 2);
     assert_eq!(refused[1].field("error.type"), Some("proxy-model"));
     let error = refused[1].field("error").unwrap();
@@ -859,7 +871,8 @@ async fn replacing_a_model_ca_at_the_same_path_activates_new_client_trust() {
         &old_client,
         &factory.bound_client_for_test(model).unwrap()
     ));
-    let applied = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")]);
+    let applied =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.applied")]);
     assert_eq!(applied.len(), 1);
     assert_eq!(applied[0].field("categories"), Some("extraCABundles"));
     let debug = format!(
@@ -886,7 +899,8 @@ async fn replacing_a_model_ca_at_the_same_path_activates_new_client_trust() {
     gateway.reconcile().await;
     assert_eq!(gateway.digest_for_test(), active);
     assert!(Arc::ptr_eq(&current, &gateway.generation_for_test()));
-    let refused = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
+    let refused =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.refused")]);
     assert_eq!(refused.len(), 1);
     assert!(!format!("{refused:?}").contains("AAAA"));
 }

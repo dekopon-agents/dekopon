@@ -112,7 +112,7 @@ impl AdmissionTicket {
         if let Some(reply) = self.reply.take() {
             reply.send(answer).unwrap_or_else(|_receiver_closed| {
                 tracing::debug!(
-                    event = "gateway_github_webhook_refused",
+                    name: "gateway.github.webhook.refused",
                     reason = "receiver-closed",
                     "gateway.github.webhook.refused"
                 )
@@ -129,7 +129,7 @@ impl Drop for AdmissionTicket {
             }
             reply.send(Acked::Busy).unwrap_or_else(|_receiver_closed| {
                 tracing::debug!(
-                    event = "gateway_github_webhook_refused",
+                    name: "gateway.github.webhook.refused",
                     reason = "receiver-closed",
                     "gateway.github.webhook.refused"
                 )
@@ -430,12 +430,12 @@ fn signed_event_family(root: &Value) -> Option<GithubEvent> {
 
 fn ignored(state: &StateData, delivery: &str, reason: &str) {
     tracing::debug!(
-        event = "gateway_github_ignored",
+        name: "gateway.github.ignored",
         reason,
         "gateway.github.ignored"
     );
     dekopon_telemetry::with_event_string_array("github.deliveries", &[delivery], || {
-        tracing::info!(target: "dekopon_gatewayd::audit", { audit.event = "gateway.admission",
+        tracing::info!(name: "gateway.admission", target: "dekopon_gatewayd::audit", { audit.event = "gateway.admission",
             outcome = "ignored", busy.cause = reason, transport = %state.name, queue.depth = 0 }, "gateway.admission");
     });
 }
@@ -947,7 +947,7 @@ pub(crate) mod tests {
                 .events_where(
                     "dekopon_gatewayd",
                     &[
-                        ("event", "gateway_github_ignored"),
+                        ("message", "gateway.github.ignored"),
                         ("reason", "not-listed")
                     ]
                 )
@@ -978,7 +978,7 @@ pub(crate) mod tests {
             capture
                 .events_where(
                     "dekopon_gatewayd",
-                    &[("event", "gateway_github_webhook_refused")]
+                    &[("message", "gateway.github.webhook.refused")]
                 )
                 .is_empty()
         );
@@ -987,7 +987,7 @@ pub(crate) mod tests {
                 .events_where(
                     "dekopon_gatewayd",
                     &[
-                        ("event", "gateway_github_ignored"),
+                        ("message", "gateway.github.ignored"),
                         ("reason", "not-listed")
                     ]
                 )
@@ -1081,7 +1081,7 @@ pub(crate) mod tests {
                 .events_where(
                     "dekopon_gatewayd",
                     &[
-                        ("event", "gateway_github_webhook_refused"),
+                        ("message", "gateway.github.webhook.refused"),
                         ("error.type", "timeout")
                     ]
                 )
@@ -1284,7 +1284,7 @@ pub(crate) mod tests {
         let records = capture.events_where(
             "dekopon_gatewayd",
             &[
-                ("event", "gateway_github_webhook_refused"),
+                ("message", "gateway.github.webhook.refused"),
                 ("error.type", "signature"),
                 ("transport", "github"),
                 ("status", "401"),

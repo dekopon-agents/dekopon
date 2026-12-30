@@ -564,7 +564,7 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
         "meter",
         &[
             ("model.name", "local-qwen"),
-            ("message", "model call charged"),
+            ("message", "model.call.charged"),
         ],
     );
     assert_eq!(reviews.len(), reviewer.requests());

@@ -154,7 +154,7 @@ where
     let allowance = server.call_allowance();
     let (listener, mut socket_guard) = socket::bind(&socket_path, uid).await?;
     coordination.active().ready.policy_loaded();
-    tracing::info!(event = "broker_started", "broker.started");
+    tracing::info!(name: "broker.started", "broker.started");
     let mut reload = tokio::task::JoinSet::new();
     reload.spawn(self_reload::poll(Arc::clone(&coordination), poll));
     let mut reload_stop = Ok(());
@@ -209,7 +209,7 @@ where
     drop(coordination);
 
     // Checking result before cleanup here is deliberate: propagating cleanup's error first would
-    // mask the real failure and skip logging broker_stopped.
+    // mask the real failure and skip logging broker.stopped.
     let cleanup = socket_guard.cleanup();
     if let Err(error) = &cleanup {
         dekopon_core::warn_event!(
@@ -243,7 +243,7 @@ where
         }
     }
     if result.is_ok() {
-        tracing::info!(event = "broker_stopped", "broker.stopped");
+        tracing::info!(name: "broker.stopped", "broker.stopped");
     }
     reload_stop?;
     let drained = match drained {
@@ -344,7 +344,7 @@ impl CheckPhase {
             compiled_cache_hits,
             compiled_cache_misses,
             download_concurrency,
-            "broker check phase finished"
+            "broker.check.phase"
         );
         Self {
             elapsed_us,
@@ -405,7 +405,7 @@ pub async fn check<P: AsRef<Path>>(
         elapsed_us,
         succeeded = report.problems.is_empty(),
         peak_rss_bytes = report.peak_rss_bytes,
-        "broker check finished"
+        "broker.check.total"
     );
     report
 }
@@ -563,9 +563,9 @@ impl GenerationState {
     fn record_recovery(&mut self) {
         if let Some(rejected) = self.rejected.take() {
             tracing::info!(
-                event = "broker_reload_recovered",
-                generation.digest = %self.active.digest,
-                rejected_generation.digest = %rejected.digest(),
+                name: "broker.reload.recovered",
+                { generation.digest = %self.active.digest,
+                rejected_generation.digest = %rejected.digest() },
                 "broker.reload.recovered"
             );
         }
@@ -734,10 +734,10 @@ impl Coordination {
             .log_chatgpt_loads(Some(&active.ready.scheduled));
         state.active.ready.policy_loaded();
         tracing::info!(
-            event = "broker_reload_applied",
-            generation.digest = %state.active.digest,
+            name: "broker.reload.applied",
+            { generation.digest = %state.active.digest,
             category.count = categories.len(),
-            categories = %categories.join(","),
+            categories = %categories.join(",") },
             "broker.reload.applied"
         );
         state.record_recovery();
@@ -1285,6 +1285,7 @@ async fn boot_runtime(
             .map_err(BrokerdError::Storage),
     );
     tracing::info!(
+        name: "broker.memory.budget",
         max_connections = config.server_limits.max_connections,
         max_memory_bytes = config.host_limits.max_memory_bytes,
         aggregate_ceiling_bytes = config.host_options.max_total_memory_bytes,
@@ -1298,8 +1299,9 @@ async fn boot_runtime(
     if !config.plaintext_hosts.is_empty() {
         let hosts = config.plaintext_hosts.iter().collect::<Vec<_>>().join(", ");
         tracing::info!(
-            event = "broker_plaintext_hosts",
-            "http plaintext hosts allowed: [{hosts}]"
+            name: "broker.plaintext.hosts",
+            detail = %format_args!("http plaintext hosts allowed: [{hosts}]"),
+            "broker.plaintext.hosts"
         );
     }
     let assets = match &config.assets {
@@ -1641,6 +1643,7 @@ struct Ready {
 impl Ready {
     fn policy_loaded(&self) {
         tracing::info!(
+            name: "broker.policy.loaded",
             target: "dekopon_broker::audit",
             { audit.event = "broker.policy.loaded", policy.digest = self.broker.policy_digest(), identity.digest = self.identity_digest.as_str() },
             "broker.policy.loaded"
@@ -1649,24 +1652,25 @@ impl Ready {
             return;
         };
         tracing::info!(
+            name: "broker.credential.access",
             target: "dekopon_broker::audit",
-            { audit.event = "broker.credential.access", credential.count = access.credentials.len() },
-            "{}",
-            CredentialAccess::HEADING
+            { audit.event = "broker.credential.access", credential.count = access.credentials.len(), detail = CredentialAccess::HEADING },
+            "broker.credential.access"
         );
         let rows = access.credentials.iter().map(ToString::to_string);
         for row in rows.chain(access.uncredentialed.iter().map(ToString::to_string)) {
             tracing::info!(
+                name: "broker.credential.access.row",
                 target: "dekopon_broker::audit",
-                { audit.event = "broker.credential.access.row" },
-                "{row}"
+                { audit.event = "broker.credential.access.row", detail = %row },
+                "broker.credential.access.row"
             );
         }
         for warning in &access.warnings {
             dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
-                { audit.event = "config.startup.warning", reason = warning.reason() },
-                "{warning}"
+                { audit.event = "config.startup.warning", reason = warning.reason(), detail = %warning },
+                "config.startup.warning"
             );
         }
     }
@@ -2170,13 +2174,14 @@ impl StartupWarning {
                     policy.id = %policy,
                     name.kind = kind,
                     name = %name,
+                    detail = %self,
                 },
-                "{self}"
+                "policy.name.unresolved"
             ),
             Self::UnloadedCapability(problem) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
-                { audit.event = "config.startup.warning", reason = "unloaded-capability" },
-                "{problem}"
+                { audit.event = "config.startup.warning", reason = "unloaded-capability", detail = %problem },
+                "config.startup.warning"
             ),
             Self::Broker(warning) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
@@ -2184,34 +2189,35 @@ impl StartupWarning {
                     audit.event = "config.startup.warning",
                     reason = warning.reason(),
                     capability.id = %warning.capability(),
+                    detail = %warning,
                 },
-                "{warning}"
+                "config.startup.warning"
             ),
             Self::Skipped { .. } | Self::RelaxedVerification { .. } => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
-                { audit.event = "config.startup.warning", reason = "skipped-stage" },
-                "{self}"
+                { audit.event = "config.startup.warning", reason = "skipped-stage", detail = %self },
+                "config.startup.warning"
             ),
             Self::SecretLint(warning) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
-                { audit.event = "config.startup.warning", reason = "secret-lint" },
-                "{warning}"
+                { audit.event = "config.startup.warning", reason = "secret-lint", detail = %warning },
+                "config.startup.warning"
             ),
             Self::RefusedCommand(warning) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
-                { audit.event = "config.startup.warning", reason = warning.reason() },
-                "{warning}"
+                { audit.event = "config.startup.warning", reason = warning.reason(), detail = %warning },
+                "config.startup.warning"
             ),
             Self::ScopeKinds { .. } => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
-                { audit.event = "config.startup.warning", reason = "wildcard-kind-scope" },
-                "{self}"
+                { audit.event = "config.startup.warning", reason = "wildcard-kind-scope", detail = %self },
+                "config.startup.warning"
             ),
             Self::CredentialsUnchecked | Self::SecretRequired { .. } | Self::IdentitiesRequired => {
                 dekopon_core::warn_event!(
                     target: "dekopon_brokerd::audit",
-                    { audit.event = "config.startup.warning", reason = "unchecked-reference" },
-                    "{self}"
+                    { audit.event = "config.startup.warning", reason = "unchecked-reference", detail = %self },
+                    "config.startup.warning"
                 )
             }
         }

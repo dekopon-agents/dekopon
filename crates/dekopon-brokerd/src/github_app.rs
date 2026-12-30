@@ -751,10 +751,7 @@ mod tests {
             ));
             let events = capture.events_where("dekopon_brokerd::github_app", &[]);
             assert_eq!(events.len(), 1);
-            assert_eq!(
-                events[0].field("event"),
-                Some("broker_github_app_credential_refresh_failed")
-            );
+            assert_eq!(events[0].field("event"), None);
             assert_eq!(
                 events[0].field("error.type"),
                 Some("token-endpoint-rejected")
@@ -832,7 +829,7 @@ mod tests {
             String::from_utf8(logs.0.lock().clone()).expect("UTF-8 logs"),
         ];
         assert!(
-            rendered[4].contains("broker_github_app_credential_reauth_required"),
+            rendered[4].contains("broker.github.app.credential.reauth.required"),
             "the capture saw no events: {}",
             rendered[4]
         );

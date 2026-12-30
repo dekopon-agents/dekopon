@@ -2571,7 +2571,7 @@ async fn a_policy_edit_swaps_in_one_step_and_records_what_it_loaded() {
         loaded[0].field("identity.digest"),
         Some(owner.active().ready.identity_digest.as_str())
     );
-    let applied = capture.events_where("dekopon_brokerd", &[("event", "broker_reload_applied")]);
+    let applied = capture.events_where("dekopon_brokerd", &[("message", "broker.reload.applied")]);
     assert_eq!(applied.len(), 1);
     assert_eq!(
         applied[0].field("generation.digest"),
@@ -2610,7 +2610,7 @@ async fn unreadable_reload_source_reports_monitor_failure_not_activation() {
     assert_eq!(owner.active().digest, old_digest);
     let failed = capture.events_where(
         "dekopon_brokerd",
-        &[("event", "broker_reload_monitor_failed")],
+        &[("message", "broker.reload.monitor.failed")],
     );
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].field("applied"), Some("false"));
@@ -2631,7 +2631,7 @@ async fn unreadable_reload_source_reports_monitor_failure_not_activation() {
     );
     assert!(
         capture
-            .events_where("dekopon_brokerd", &[("event", "broker_reload_applied")])
+            .events_where("dekopon_brokerd", &[("message", "broker.reload.applied")])
             .is_empty()
     );
 }
@@ -2689,7 +2689,7 @@ async fn broker_refusal_repeats_only_after_a_distinct_edit_or_repair() {
             assert_eq!(reloaded(&owner).await, (old.clone(), Reload::Refused));
         }
         let refused =
-            || capture.events_where("dekopon_brokerd", &[("event", "broker_reload_refused")]);
+            || capture.events_where("dekopon_brokerd", &[("message", "broker.reload.refused")]);
         assert_eq!(refused().len(), 1);
         write_owner_only(&fixture.cedar, format!("{invalid}\n").as_bytes());
         assert_eq!(reloaded(&owner).await, (old.clone(), Reload::Refused));
@@ -2754,7 +2754,7 @@ async fn unchanged_private_inputs_emit_no_broker_activation() {
     .await;
     assert!(
         capture
-            .events_where("dekopon_brokerd", &[("event", "broker_reload_applied")])
+            .events_where("dekopon_brokerd", &[("message", "broker.reload.applied")])
             .is_empty()
     );
 }
@@ -2778,7 +2778,7 @@ async fn rotating_only_a_github_app_key_applies_once_and_reads_it_once_per_poll(
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
     .await;
     assert_eq!(reads.count(), 3, "one key read per poll");
-    let applied = capture.events_where("dekopon_brokerd", &[("event", "broker_reload_applied")]);
+    let applied = capture.events_where("dekopon_brokerd", &[("message", "broker.reload.applied")]);
     assert_eq!(applied.len(), 1);
 }
 
@@ -2855,7 +2855,7 @@ async fn a_refused_reload_is_reported_once_until_a_repair_commits() {
     let digest = owner.active().digest.clone();
     let capture = dekopon_test_support::CaptureLayer::new();
     let recovered =
-        || capture.events_where("dekopon_brokerd", &[("event", "broker_reload_recovered")]);
+        || capture.events_where("dekopon_brokerd", &[("message", "broker.reload.recovered")]);
     async {
         for _ in 0..3 {
             assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Refused));
@@ -2868,7 +2868,7 @@ async fn a_refused_reload_is_reported_once_until_a_repair_commits() {
     }
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
     .await;
-    let refused = capture.events_where("dekopon_brokerd", &[("event", "broker_reload_refused")]);
+    let refused = capture.events_where("dekopon_brokerd", &[("message", "broker.reload.refused")]);
     assert_eq!(refused.len(), 1);
     assert_eq!(
         refused[0].field("active_generation.digest"),
@@ -2944,14 +2944,14 @@ async fn a_malformed_oauth_record_is_reported_at_boot_and_per_real_change_not_pe
         capture
             .events_where(
                 "dekopon_brokerd",
-                &[("event", "broker_credential_record_invalid")],
+                &[("message", "broker.credential.record.invalid")],
             )
             .len()
     };
     let recoveries = || {
         capture.events_where(
             "dekopon_brokerd",
-            &[("event", "broker_credential_record_recovered")],
+            &[("message", "broker.credential.record.recovered")],
         )
     };
     async {
@@ -3454,7 +3454,7 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
     };
     let refused_for = |reason: &str| {
         capture
-            .events_where("dekopon_brokerd", &[("event", "broker_reload_refused")])
+            .events_where("dekopon_brokerd", &[("message", "broker.reload.refused")])
             .iter()
             .any(|event| event.field("error") == Some(reason))
     };
@@ -3568,7 +3568,7 @@ async fn a_refused_live_edit_names_what_boot_names_and_the_old_settings_keep_ser
     let active = client.observe_generation().await.unwrap().digest;
     let refused_for = |reason: &str| {
         capture
-            .events_where("dekopon_brokerd", &[("event", "broker_reload_refused")])
+            .events_where("dekopon_brokerd", &[("message", "broker.reload.refused")])
             .iter()
             .any(|event| event.field("error") == Some(reason))
     };
@@ -5466,7 +5466,7 @@ pub(super) async fn logged(
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             if let Some(record) = capture
-                .events_where("dekopon_brokerd", &[("event", event)])
+                .events_where("dekopon_brokerd", &[("message", event)])
                 .pop()
             {
                 return record;
@@ -5503,7 +5503,7 @@ async fn a_changed_lock_keeps_serving_new_calls_until_no_call_is_open() {
     answered(connect(&broker).await).await;
 
     broker.publish_lock('2');
-    logged(&capture, "broker_provider_lock_changed").await;
+    logged(&capture, "broker.provider.lock.changed").await;
     let waiting = std::time::Duration::from_millis(200);
     tokio::time::sleep(waiting).await;
     answered(connect(&broker).await).await;
@@ -5514,7 +5514,7 @@ async fn a_changed_lock_keeps_serving_new_calls_until_no_call_is_open() {
         .await
         .expect("an idle broker stops successfully after a lock change");
     assert!(!broker.socket().exists());
-    let stop = logged(&capture, "broker_provider_lock_stop").await;
+    let stop = logged(&capture, "broker.provider.lock.stop").await;
     assert_eq!(stop.field("idle"), Some("true"));
     let waited: u128 = stop.field("waited_ms").unwrap().parse().unwrap();
     assert!(waited >= waiting.as_millis(), "waited {waited} ms");
@@ -5554,7 +5554,7 @@ async fn a_changed_lock_stops_a_broker_that_is_never_idle_at_the_shutdown_grace(
     })
     .await
     .expect("the broker stops admitting calls at the bound");
-    let stop = logged(&capture, "broker_provider_lock_stop").await;
+    let stop = logged(&capture, "broker.provider.lock.stop").await;
     assert_eq!(stop.field("idle"), Some("false"));
     let waited: u64 = stop.field("waited_ms").unwrap().parse().unwrap();
     assert!(waited >= 1100, "waited {waited} ms");
@@ -5583,7 +5583,7 @@ async fn a_stop_signal_closes_admission_at_once_and_a_connected_call_still_finis
         let connected = connect(&broker).await;
         if lock_changed_first {
             broker.publish_lock('2');
-            logged(&capture, "broker_provider_lock_changed").await;
+            logged(&capture, "broker.provider.lock.changed").await;
             answered(connect(&broker).await).await;
         }
 

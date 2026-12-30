@@ -238,7 +238,7 @@ fn run<Rows: serde::de::DeserializeOwned>(
     if result.exit_code != ExitCode::SUCCESS || result.truncated {
         for skill in skills {
             tracing::info!(
-                event = "gateway_learned_lookup_failed",
+                name: "gateway.learned.lookup.failed",
                 skill,
                 exit_code = result.exit_code.get(),
                 truncated = result.truncated,
@@ -254,7 +254,7 @@ fn run<Rows: serde::de::DeserializeOwned>(
         Err(error) => {
             for skill in skills {
                 tracing::info!(
-                    event = "gateway_learned_lookup_failed",
+                    name: "gateway.learned.lookup.failed",
                     skill,
                     exit_code = result.exit_code.get(),
                     error = %error,

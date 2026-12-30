@@ -312,10 +312,10 @@ impl Sending<'_> {
                 service_code = *code;
             }
             tracing::info!(
-                event = "gateway_footer_failed",
-                error.type = error.category(),
+                name: "gateway.footer.failed",
+                { error.type = error.category(),
                 http.response.status_code = status,
-                service_code,
+                service_code },
                 "gateway.footer.failed"
             );
             return Ok(());

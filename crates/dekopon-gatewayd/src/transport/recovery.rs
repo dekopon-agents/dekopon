@@ -160,14 +160,14 @@ impl RecoveringTransport {
         self.identity = Some(identity.clone());
         self.connected_since = Some(Instant::now());
         tracing::info!(
-            event = "gateway_transport_connected",
+            name: "gateway.transport.connected",
             transport = self.name(),
             "gateway.transport.connected"
         );
         if let Some(outage) = down {
             for transport in outage.names() {
                 tracing::info!(
-                    event = "gateway_transport_recovered",
+                    name: "gateway.transport.recovered",
                     transport = %transport,
                     downtime_secs = disconnected.elapsed().as_secs(),
                     "gateway.transport.recovered"
@@ -439,7 +439,7 @@ mod tests {
                 .events_where(
                     "dekopon_gatewayd",
                     &[
-                        ("event", "gateway_transport_down"),
+                        ("message", "gateway.transport.down"),
                         ("transport", transport),
                     ],
                 )
@@ -461,14 +461,14 @@ mod tests {
         }
         let warnings = capture.events_where(
             "dekopon_gatewayd",
-            &[("event", "gateway_transport_recovering")],
+            &[("message", "gateway.transport.recovering")],
         );
         assert_eq!(warnings.len(), 9);
         assert_eq!(warnings.last().unwrap().field("failure"), Some("9"));
         let first = capture.events_where(
             "dekopon_gatewayd",
             &[
-                ("event", "gateway_transport_down"),
+                ("message", "gateway.transport.down"),
                 ("error.type", "closed"),
                 (
                     "error",
@@ -490,7 +490,7 @@ mod tests {
         let reminders = capture.events_where(
             "dekopon_gatewayd",
             &[
-                ("event", "gateway_transport_down"),
+                ("message", "gateway.transport.down"),
                 ("error.type", "connect-timeout"),
             ],
         );
@@ -532,7 +532,7 @@ mod tests {
             capture
                 .events_where(
                     "dekopon_gatewayd",
-                    &[("event", "gateway_transport_recovered")]
+                    &[("message", "gateway.transport.recovered")]
                 )
                 .is_empty()
         );

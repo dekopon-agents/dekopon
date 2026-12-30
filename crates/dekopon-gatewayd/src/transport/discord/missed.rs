@@ -11,7 +11,7 @@ use super::{
 };
 use crate::transport::{
     TransportError,
-    catchup::{Look, Opened, PAGES, RETRY, Readback, Request},
+    catchup::{self, Look, Opened, PAGES, RETRY, Readback, Request},
     marks,
 };
 
@@ -59,7 +59,7 @@ impl Readback for Chat {
     type Cache = Lookups<BotRole>;
     type Place = Conversation;
     type Live = super::Routed;
-    const FINISHED: &'static str = "gateway_discord_catchup";
+    catchup::report!("gateway.discord.catchup");
 
     fn open(marks: marks::ChatMarks, _: Opened, bot: &str) -> Option<Self> {
         let mark = marks.newest()?.to_owned();
@@ -203,7 +203,7 @@ impl Readback for Chat {
             Ok(()) => self.retry_at = None,
             Err(error) if self.retry_at.is_none() => {
                 self.retry_at = Some(Instant::now() + RETRY);
-                tracing::debug!(event = "gateway_discord_catchup_retry", transport, channel = %chat.channel, error = %error);
+                tracing::debug!(name: "gateway.discord.catchup.retry", transport, channel = %chat.channel, error = %error, "gateway.discord.catchup.retry");
             }
             Err(error) => {
                 dekopon_core::warn_event!(

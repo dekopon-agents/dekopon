@@ -323,8 +323,8 @@ impl Workspace {
             })
             .collect::<Result<HashMap<_, _>, StorageHostError>>()?;
         tracing::info!(
-            event = "storage_fs_boot",
-            storage.fs.count_source = if saved.is_ok() { "saved" } else { "counted" },
+            name: "storage.fs.boot",
+            { storage.fs.count_source = if saved.is_ok() { "saved" } else { "counted" },
             storage.fs.recount_reason = saved.as_ref().err().map(tracing::field::display),
             storage.fs.pools = pools.len(),
             storage.fs.used_bytes = total,
@@ -332,7 +332,7 @@ impl Workspace {
             storage.fs.max_total_bytes = config.max_total_bytes,
             storage.fs.reclaim_budget_bytes = config.reclaim_budget(),
             storage.fs.headroom_bytes = shared.ledger.headroom(),
-            storage.fs.stale_stage_files = stale,
+            storage.fs.stale_stage_files = stale },
             "storage.fs.boot"
         );
         // A notice is worth less than a serving broker, so unreadable records cost only the notices.
@@ -465,11 +465,11 @@ impl Workspace {
         });
         match &result {
             Ok(()) => tracing::info!(
-                event = "storage_fs_carried",
-                storage.fs.pools = carried.pools,
+                name: "storage.fs.carried",
+                { storage.fs.pools = carried.pools,
                 storage.fs.files.copied = carried.files,
                 storage.fs.files.skipped.newer = carried.newer,
-                storage.fs.files.skipped.present = carried.present,
+                storage.fs.files.skipped.present = carried.present },
                 "storage.fs.carried"
             ),
             Err(error) => dekopon_core::warn_event!(
@@ -628,9 +628,9 @@ impl Workspace {
         };
         flushed?;
         tracing::info!(
-            event = "storage_fs_flushed",
-            storage.fs.used_bytes = self.used_bytes(),
-            storage.fs.max_total_bytes = self.config.max_total_bytes,
+            name: "storage.fs.flushed",
+            { storage.fs.used_bytes = self.used_bytes(),
+            storage.fs.max_total_bytes = self.config.max_total_bytes },
             "storage.fs.flushed"
         );
         Ok(())
@@ -1088,8 +1088,8 @@ impl PoolState {
                 removed = true;
                 if id.is_none() {
                     tracing::info!(
-                        event = "storage_fs_spool_evicted",
-                        storage.fs.bytes = meta.len(),
+                        name: "storage.fs.spool.evicted",
+                        { storage.fs.bytes = meta.len() },
                         "storage.fs.spool.evicted"
                     );
                 }
@@ -3413,7 +3413,7 @@ mod tests {
                 check_record(&workspace, since);
             }
             let events =
-                capture.events_where("dekopon_storage_host", &[("event", "storage_fs_retired")]);
+                capture.events_where("dekopon_storage_host", &[("message", "storage.fs.retired")]);
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].field("storage.fs.retired_bytes"), Some("6"));
             assert_eq!(events[0].field("storage.fs.freed_bytes"), Some("6"));
@@ -3441,7 +3441,7 @@ mod tests {
             })));
             reclaim(&workspace, trigger);
             let events =
-                capture.events_where("dekopon_storage_host", &[("event", "storage_fs_retired")]);
+                capture.events_where("dekopon_storage_host", &[("message", "storage.fs.retired")]);
             assert_eq!(events.len(), 1);
             for (name, value) in [
                 ("storage.fs.retired_bytes", "6"),

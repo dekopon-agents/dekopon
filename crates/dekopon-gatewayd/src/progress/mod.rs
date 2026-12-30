@@ -504,7 +504,7 @@ impl ProgressPolicy {
                     .and_then(Result::err)
                     .map(|error| dekopon_core::TaskOutcome::from_join_error(error).category());
                 tracing::debug!(
-                    event = "gateway_progress_worker_failed",
+                    name: "gateway.progress.worker.failed",
                     class,
                     "gateway.progress.worker.failed"
                 );
@@ -538,7 +538,7 @@ impl Drop for ProgressPolicy {
         self.seal();
         if self.terminal.is_none() && !self.worker.is_empty() {
             tracing::debug!(
-                event = "gateway_progress_terminal_unobserved",
+                name: "gateway.progress.terminal.unobserved",
                 "gateway.progress.terminal.unobserved"
             );
         }
