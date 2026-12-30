@@ -1492,7 +1492,7 @@ pub(crate) fn late_note(due: Option<CameDue>, now: SystemTime) -> String {
     let due = due.time();
     let late = now.duration_since(due).unwrap_or_default();
     format!(
-        "[gateway: this was due at {} and starts {} late. It waited because your token budget was spent.]\n",
+        "[gateway: this was due at {} and starts {} late. It waited because a token budget was spent.]\n",
         humantime::format_rfc3339_seconds(due),
         humantime::format_duration(Duration::from_secs(late.as_secs()))
     )

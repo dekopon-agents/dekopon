@@ -2949,6 +2949,9 @@ impl ReloadState {
         for budget in &candidate.config.metering.budgets {
             self.metering.reload_limits(&budget.agent, &budget.meters);
         }
+        for (model, meters) in &candidate.config.metering.models {
+            self.metering.reload_model_limits(model, meters);
+        }
         self.config = candidate.config;
         self.sources = sources;
         tracing::info!(

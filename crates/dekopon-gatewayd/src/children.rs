@@ -1834,6 +1834,33 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_child_that_runs_out_of_tokens_hands_its_parent_the_findings() {
+        use dekopon_model_token_governor::{MeterSpec, Tokens, UnixMillis};
+        let agent = Budget::new(
+            "writer".parse().unwrap(),
+            None,
+            &[MeterSpec::Session {
+                limit: Tokens(1_000_000),
+                length: Duration::from_secs(3600),
+            }],
+            UnixMillis::now(),
+        );
+        let shared = Budget::for_model(
+            "local-qwen".into(),
+            &[MeterSpec::Rolling {
+                limit: Tokens(1_000_000),
+                period: Duration::from_secs(3600),
+            }],
+            UnixMillis::now(),
+        );
+        for (budget, reason) in [
+            (agent, "cannot continue: your token budget ran out]"),
+            (shared, "cannot continue: The model local-qwen is at"),
+        ] {
+            child_runs_out(budget, reason).await;
+        }
+    }
+
+    async fn child_runs_out(budget: Budget, reason: &str) {
         let spends = |turn: AssistantTurn| {
             let usage = Some(ModelUsage {
                 input_tokens: Some(1_000),
@@ -1842,15 +1869,6 @@ pub(crate) mod tests {
             });
             AssistantTurn::new(turn.content.clone(), turn.tool_calls.clone(), usage)
         };
-        let budget = Budget::new(
-            "writer".parse().unwrap(),
-            None,
-            &[dekopon_model_token_governor::MeterSpec::Session {
-                limit: dekopon_model_token_governor::Tokens(1_000_000),
-                length: Duration::from_secs(3600),
-            }],
-            (Metering::system_clock())(),
-        );
         let mut fixture = Fixture::new(false, vec![budget], 1).await;
         let model = crate::tests::ModelScript::new([
             spends(crate::tests::script_call("true")),
@@ -1884,10 +1902,7 @@ pub(crate) mod tests {
         assert_eq!(runs.len(), 2);
         for run in runs {
             let line = run.to_string();
-            assert!(
-                line.ends_with("cannot continue: your token budget ran out]"),
-                "{line}"
-            );
+            assert!(line.contains(reason), "{line}");
         }
         assert_eq!(model.requests(), 2);
     }

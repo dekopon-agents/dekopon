@@ -37,12 +37,20 @@ const MAX_PERIOD: Duration = Duration::from_secs(366 * 86_400);
 pub struct MeteringConfig {
     #[serde(default)]
     pub budgets: BTreeMap<String, BudgetConfig>,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelBudgetConfig>,
     #[serde(
         default,
         rename = "restore",
         deserialize_with = "crate::config::retired_key"
     )]
     retired_restore: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelBudgetConfig {
+    meters: Vec<MeterConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -125,20 +133,24 @@ pub enum MeteringProblem {
         agent: Option<AgentId>,
         model: usize,
     },
-    #[error("metering budget for {agent:?} lists no meters")]
-    EmptyMeters { agent: String },
+    #[error("metering.models names unknown model {model:?}")]
+    UnknownBudgetModel { model: String },
+    #[error("metering.models.{model}: meter {meter} must be rolling or fixed")]
+    UnsupportedModelMeter { model: String, meter: usize },
+    #[error("metering budget for {budget:?} lists no meters")]
+    EmptyMeters { budget: String },
     #[error("metering budget for {agent:?} lists no models; omit models to cover every model")]
     EmptyModels { agent: String },
-    #[error("metering budget for {agent:?}: meter {meter} must have a limit above zero")]
-    ZeroLimit { agent: String, meter: usize },
+    #[error("metering budget for {budget:?}: meter {meter} must have a limit above zero")]
+    ZeroLimit { budget: String, meter: usize },
     #[error(
-        "metering budget for {agent:?}: meter {meter} starts with more credit than its capacity"
+        "metering budget for {budget:?}: meter {meter} starts with more credit than its capacity"
     )]
-    InitialAboveCapacity { agent: String, meter: usize },
-    #[error("metering budget for {agent:?}: meter {meter} has a period shorter than one minute")]
-    PeriodTooShort { agent: String, meter: usize },
-    #[error("metering budget for {agent:?}: meter {meter} has a period longer than 366 days")]
-    PeriodTooLong { agent: String, meter: usize },
+    InitialAboveCapacity { budget: String, meter: usize },
+    #[error("metering budget for {budget:?}: meter {meter} has a period shorter than one minute")]
+    PeriodTooShort { budget: String, meter: usize },
+    #[error("metering budget for {budget:?}: meter {meter} has a period longer than 366 days")]
+    PeriodTooLong { budget: String, meter: usize },
     #[error(
         "metering.restore was removed. Delete it and set sessions.durable.path: the durable store keeps what each budget has spent"
     )]
@@ -148,6 +160,7 @@ pub enum MeteringProblem {
 #[derive(Clone, Debug, Default)]
 pub struct ResolvedMetering {
     pub budgets: Vec<ResolvedBudget>,
+    pub models: BTreeMap<String, Vec<MeterSpec>>,
 }
 
 #[derive(Clone, Debug)]
@@ -181,7 +194,7 @@ pub(crate) fn resolve(
             .map_or_else(|| format!("entry #{}", index + 1), |_| agent.clone());
         if budget.meters.is_empty() {
             problems.push(MeteringProblem::EmptyMeters {
-                agent: label.clone(),
+                budget: label.clone(),
             });
         }
         if budget.models.as_ref().is_some_and(Vec::is_empty) {
@@ -198,12 +211,7 @@ pub(crate) fn resolve(
                 });
             }
         }
-        let meters = budget
-            .meters
-            .iter()
-            .enumerate()
-            .map(|(meter, config)| spec(&label, meter, *config, problems))
-            .collect();
+        let meters = specs(&label, budget.meters, problems);
         if let Some(agent) = id {
             budgets.push(ResolvedBudget {
                 agent,
@@ -212,14 +220,56 @@ pub(crate) fn resolve(
             });
         }
     }
+    let mut limits = BTreeMap::new();
+    for (model, budget) in config.models {
+        if !models.contains(&model) {
+            problems.push(MeteringProblem::UnknownBudgetModel {
+                model: model.clone(),
+            });
+        }
+        let label = format!("metering.models.{model}");
+        if budget.meters.is_empty() {
+            problems.push(MeteringProblem::EmptyMeters {
+                budget: label.clone(),
+            });
+        }
+        let meters = specs(&label, budget.meters, problems);
+        for (meter, spec) in meters.iter().enumerate() {
+            match spec {
+                MeterSpec::Fixed { .. } | MeterSpec::Rolling { .. } => {}
+                MeterSpec::Session { .. } | MeterSpec::Credit { .. } => {
+                    problems.push(MeteringProblem::UnsupportedModelMeter {
+                        model: model.clone(),
+                        meter,
+                    });
+                }
+            }
+        }
+        limits.insert(model, meters);
+    }
     if config.retired_restore.is_some() {
         problems.push(MeteringProblem::RetiredRestore);
     }
-    ResolvedMetering { budgets }
+    ResolvedMetering {
+        budgets,
+        models: limits,
+    }
+}
+
+fn specs(
+    label: &str,
+    meters: Vec<MeterConfig>,
+    problems: &mut Vec<MeteringProblem>,
+) -> Vec<MeterSpec> {
+    meters
+        .into_iter()
+        .enumerate()
+        .map(|(meter, config)| spec(label, meter, config, problems))
+        .collect()
 }
 
 fn spec(
-    agent: &str,
+    budget: &str,
     meter: usize,
     config: MeterConfig,
     problems: &mut Vec<MeteringProblem>,
@@ -261,7 +311,7 @@ fn spec(
             };
             if initial > capacity {
                 problems.push(MeteringProblem::InitialAboveCapacity {
-                    agent: agent.to_owned(),
+                    budget: budget.to_owned(),
                     meter,
                 });
             }
@@ -279,19 +329,19 @@ fn spec(
     };
     if limit == 0 {
         problems.push(MeteringProblem::ZeroLimit {
-            agent: agent.to_owned(),
+            budget: budget.to_owned(),
             meter,
         });
     }
     if period < MIN_PERIOD {
         problems.push(MeteringProblem::PeriodTooShort {
-            agent: agent.to_owned(),
+            budget: budget.to_owned(),
             meter,
         });
     }
     if period > MAX_PERIOD {
         problems.push(MeteringProblem::PeriodTooLong {
-            agent: agent.to_owned(),
+            budget: budget.to_owned(),
             meter,
         });
     }
@@ -311,6 +361,12 @@ pub(crate) fn build(resolved: &ResolvedMetering, now: Clock) -> Metering {
                 since,
             )
         })
+        .chain(
+            resolved
+                .models
+                .iter()
+                .map(|(name, meters)| Budget::for_model(name.clone(), meters, since)),
+        )
         .collect();
     Metering::new(budgets, now)
 }
@@ -464,13 +520,8 @@ impl ChatModel for ChatProviderGovernor {
                 // A temporary shortage must still take the ordinary budget refusal path.
                 let limit = self
                     .metering
-                    .statuses(&self.call.agent)
-                    .filter(|_| self.metering.covers(&self.call.agent, &self.call.model))
-                    .into_iter()
-                    .flatten()
-                    .map(|(_, status)| status.limit.0)
-                    .min()
-                    .unwrap_or(u64::MAX);
+                    .limit(&self.call)
+                    .map_or(u64::MAX, |limit| limit.0);
                 let free = limit
                     .saturating_sub(estimate.input.0)
                     .saturating_sub(self.reserve.0);
@@ -1307,18 +1358,18 @@ mod tests {
             [
                 MeteringProblem::UnknownAgent { entry: 1 },
                 MeteringProblem::ZeroLimit {
-                    agent: "entry #1".to_owned(),
+                    budget: "entry #1".to_owned(),
                     meter: 0
                 },
                 MeteringProblem::EmptyMeters {
-                    agent: "idle".to_owned()
+                    budget: "idle".to_owned()
                 },
                 MeteringProblem::EmptyModels {
                     agent: "idle".to_owned()
                 },
                 MeteringProblem::UnknownAgent { entry: 3 },
                 MeteringProblem::EmptyMeters {
-                    agent: "entry #3".to_owned()
+                    budget: "entry #3".to_owned()
                 },
                 MeteringProblem::UnknownModel {
                     entry: 3,
@@ -1331,19 +1382,19 @@ mod tests {
                     model: 0
                 },
                 MeteringProblem::ZeroLimit {
-                    agent: "reviewer".to_owned(),
+                    budget: "reviewer".to_owned(),
                     meter: 0
                 },
                 MeteringProblem::PeriodTooShort {
-                    agent: "reviewer".to_owned(),
+                    budget: "reviewer".to_owned(),
                     meter: 1
                 },
                 MeteringProblem::InitialAboveCapacity {
-                    agent: "reviewer".to_owned(),
+                    budget: "reviewer".to_owned(),
                     meter: 2
                 },
                 MeteringProblem::PeriodTooLong {
-                    agent: "reviewer".to_owned(),
+                    budget: "reviewer".to_owned(),
                     meter: 3
                 },
                 MeteringProblem::RetiredRestore,

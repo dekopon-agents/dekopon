@@ -1451,7 +1451,7 @@ async fn a_cut_job_report_keeps_its_shared_history_while_waiting_for_budget() {
                     "first-step-42",
                     CUT,
                     NOTE,
-                    "It waited because your token budget was spent.",
+                    "It waited because a token budget was spent.",
                 ],
             );
         }

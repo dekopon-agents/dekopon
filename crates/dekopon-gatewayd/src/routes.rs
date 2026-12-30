@@ -191,6 +191,7 @@ pub(crate) struct RoutingTable {
     receives: BTreeMap<String, BTreeMap<String, Vec<GithubEvent>>>,
     routes: Vec<BoundRoute>,
     pub(crate) models: BTreeMap<String, Arc<ModelConfig>>,
+    pub(crate) limited_models: BTreeSet<String>,
     guests: crate::proxy::Grants,
     descriptions: BTreeMap<String, String>,
 }
@@ -316,24 +317,16 @@ impl RoutingTable {
                     }
                 },
             };
-            if route.model.is_none()
-                && let Some(summaries) = route
-                    .memory_knobs
-                    .as_ref()
-                    .and_then(|knobs| knobs.summaries.as_ref())
-            {
-                match &summaries.model {
-                    crate::config::memory::SummaryModel::Named(_) => {}
-                    crate::config::memory::SummaryModel::Route => {
-                        for problem in summaries
-                            .validate_attachments(Some(model), config.memory.summaries.queue)
-                        {
-                            problems.push(RouteProblem::MemoryPolicy {
-                                route: route_index,
-                                problem,
-                            });
-                        }
-                    }
+            if let Some(summaries) = route.class_summaries() {
+                for problem in summaries.validate_model(
+                    Some(model),
+                    &config.metering,
+                    config.memory.summaries.queue,
+                ) {
+                    problems.push(RouteProblem::MemoryPolicy {
+                        route: route_index,
+                        problem,
+                    });
                 }
             }
             let (thread_models, listen_model) = match side_models(route_index, route, &by_name) {
@@ -384,6 +377,7 @@ impl RoutingTable {
             receives: Self::github_receipts(config),
             routes,
             models: by_name,
+            limited_models: config.metering.models.keys().cloned().collect(),
             guests: crate::proxy::Grants::new(),
             descriptions: catalog
                 .agents()

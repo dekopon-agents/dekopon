@@ -522,7 +522,7 @@ async fn a_reminder_that_waited_for_the_budget_stands_in_the_shared_history_once
         .flat_map(|chat| [(chat, false), (chat, true)])
     {
         let spent = Err(InferenceError::OverBudget(Refusal {
-            agent: chat.route().agent,
+            owner: dekopon_model_token_governor::BudgetOwner::Agent(chat.route().agent),
             meter: MeterKind::Credit,
             limit: Tokens(1_000),
             remaining: -10,

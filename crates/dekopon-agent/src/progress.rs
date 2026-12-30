@@ -581,7 +581,7 @@ mod tests {
     #[test]
     fn a_budget_refusal_is_not_a_failure() {
         let refusal = dekopon_model_token_governor::Refusal {
-            agent: "gylmar".parse().unwrap(),
+            owner: dekopon_model_token_governor::BudgetOwner::Agent("gylmar".parse().unwrap()),
             meter: dekopon_model_token_governor::MeterKind::Credit,
             limit: dekopon_model_token_governor::Tokens(10),
             remaining: 0,

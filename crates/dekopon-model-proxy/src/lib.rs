@@ -51,7 +51,7 @@ const MAX_LABEL_BYTES: usize = 128;
 pub const PING_INTERVAL: Duration = Duration::from_secs(20);
 pub const UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_ERROR_BYTES: usize = 64 * 1024;
-const UNSAVED: &str = "the gateway could not save this call against its agent's token budget, so the call was not sent. Try it again in a minute.";
+const UNSAVED: &str = "the gateway could not save this call against its token budget, so the call was not sent. Try it again in a minute.";
 const PASSED_HEADERS: [&str; 3] = ["anthropic-version", "anthropic-beta", "x-request-id"];
 const RETURNED_HEADERS: [&str; 5] = [
     "content-type",

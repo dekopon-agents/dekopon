@@ -43,6 +43,11 @@ routes:
     conversation: {kind: [directMessage]}
     agent: starter
     memory: {mode: persistent}
+metering:
+  models:
+    bedrock:
+      meters:
+        - {kind: rolling, limit: 10000000, period: 30d}
 sessions:
   maxConcurrent: 1
   memory: {path: /home/you/dekopon/journal}

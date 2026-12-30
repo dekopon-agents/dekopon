@@ -848,6 +848,54 @@ async fn a_refusal_is_each_dialects_throttling_error_with_retry_after() {
 }
 
 #[tokio::test]
+async fn a_guest_shares_the_model_limit_with_other_agents() {
+    use dekopon_model_token_governor::{Call, Estimate, Outcome, Via};
+    let budget = Budget::for_model(
+        "glm-flash".into(),
+        &[MeterSpec::Rolling {
+            limit: Tokens(2_000),
+            period: Duration::from_secs(5 * 3600),
+        }],
+        UnixMillis::now(),
+    );
+    let metering = Arc::new(Metering::new(vec![budget], Metering::system_clock()));
+    metering
+        .admit(
+            Call {
+                agent: "reviewer".parse().unwrap(),
+                model: "glm-flash".into(),
+                backend: "openrouter",
+                effort: None,
+                via: Via::Agent,
+            },
+            Estimate {
+                input: Tokens(2_000),
+                output_reserve: Tokens(0),
+            },
+        )
+        .unwrap()
+        .settle(Outcome::Succeeded);
+    let running = serve_metered(
+        models("http://127.0.0.1:9", None),
+        Granted::Listed(["glm-flash".to_owned()].into()),
+        metering,
+        Duration::from_secs(20),
+    )
+    .await;
+    let path = "/v1/chat/completions";
+    let response = running
+        .post(path, r#"{"model":"glm-flash","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    let message = sandbox_refusal(response, path, 429, "rate_limit_exceeded").await;
+    assert!(
+        message.starts_with("dekopon sandbox: The model glm-flash is at 100% of its token budget"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
 async fn a_call_whose_budget_row_cannot_be_saved_is_not_sent_and_does_not_read_as_a_spent_budget() {
     let unsaved = Arc::into_inner(metering(100_000)).unwrap().with_ledger(
         dekopon_model_token_governor::Ledger {
@@ -874,7 +922,7 @@ async fn a_call_whose_budget_row_cannot_be_saved_is_not_sent_and_does_not_read_a
         let response = running.post(path, body).send().await.unwrap();
         assert_eq!(
             sandbox_refusal(response, path, 502, kind).await,
-            "dekopon sandbox: the gateway could not save this call against its agent's token budget, so the call was not sent. Try it again in a minute."
+            "dekopon sandbox: the gateway could not save this call against its token budget, so the call was not sent. Try it again in a minute."
         );
     }
     assert_eq!(used(&running.metering), 0);

@@ -1,4 +1,4 @@
-use std::io;
+use std::{io, ops::Range};
 
 use dekopon_model_token_governor::{
     AdmittedCall, HistoryRow, Metering, Openings, RowId, Tokens, UnixMillis,
@@ -26,22 +26,33 @@ impl DurableStore {
              WHERE settled_ms IS NULL",
             [now.0],
         )?;
-        let since = now.saturating_sub(metering.lookback(now));
-        let old = settled_before(&transaction, since)?;
-        let openings = carry_forward(&transaction, metering, now, since, &old)?;
-        let rows = settled_before(&transaction, UnixMillis(i64::MAX))?;
+        metering.advance_windows(now);
+        let mut rows = Vec::new();
+        collect(
+            &transaction,
+            UnixMillis(i64::MIN)..UnixMillis(i64::MAX),
+            &mut rows,
+        )?;
+        let openings = carry_forward(&transaction, metering, now, &rows)?;
         transaction.commit()?;
-        Ok((openings, rows))
+        Ok((
+            openings,
+            rows.into_iter()
+                .filter_map(|(_, row)| metering.retains(&row).then_some(row))
+                .collect(),
+        ))
     }
 
     pub(crate) fn call_admitted(&self, call: AdmittedCall<'_>) -> Result<RowId, StoreFailed> {
         self.serving(|connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let since = call.at.saturating_sub(call.metering.lookback(call.at));
-            let old = settled_before(&transaction, since)?;
+            let mut old = Vec::new();
+            for range in call.metering.advance_windows(call.at) {
+                collect(&transaction, range, &mut old)?;
+            }
             if !old.is_empty() {
-                carry_forward(&transaction, call.metering, call.at, since, &old)?;
+                carry_forward(&transaction, call.metering, call.at, &old)?;
             }
             transaction
                 .prepare_cached(
@@ -77,32 +88,35 @@ impl DurableStore {
     }
 }
 
-fn settled_before(
+fn collect(
     connection: &Connection,
-    until: UnixMillis,
-) -> Result<Vec<HistoryRow>, StoreError> {
-    let rows = connection
-        .prepare_cached(
-            "SELECT agent, model, settled_ms, tokens FROM budgeted_calls WHERE settled_ms < ?1",
-        )?
-        .query_map([until.0], |row| {
-            Ok(HistoryRow {
-                agent: identifier(row, 0)?,
-                model: row.get(1)?,
-                at: UnixMillis(row.get(2)?),
-                tokens: Tokens(row.get::<_, i64>(3)?.cast_unsigned()),
-            })
-        })?
-        .collect::<Result<_, _>>()?;
-    Ok(rows)
+    range: Range<UnixMillis>,
+    rows: &mut Vec<(RowId, HistoryRow)>,
+) -> Result<(), StoreError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT id, agent, model, settled_ms, tokens FROM budgeted_calls
+         WHERE settled_ms >= ?1 AND settled_ms < ?2",
+    )?;
+    let mut query = statement.query(params![range.start.0, range.end.0])?;
+    while let Some(row) = query.next()? {
+        rows.push((
+            RowId(row.get(0)?),
+            HistoryRow {
+                agent: identifier(row, 1)?,
+                model: row.get(2)?,
+                at: UnixMillis(row.get(3)?),
+                tokens: Tokens(row.get::<_, i64>(4)?.cast_unsigned()),
+            },
+        ));
+    }
+    Ok(())
 }
 
 fn carry_forward(
     transaction: &Transaction<'_>,
     metering: &Metering,
     now: UnixMillis,
-    since: UnixMillis,
-    old: &[HistoryRow],
+    rows: &[(RowId, HistoryRow)],
 ) -> Result<Openings, StoreError> {
     let stored = transaction
         .prepare_cached("SELECT agent, meters FROM budget_openings")?
@@ -117,7 +131,7 @@ fn carry_forward(
             ))
         })
         .collect::<Result<Openings, StoreError>>()?;
-    let openings = metering.openings_after(now, &stored, old);
+    let openings = metering.openings_after(now, &stored, rows);
     for agent in stored.keys().filter(|agent| !openings.contains_key(agent)) {
         transaction.execute(
             "DELETE FROM budget_openings WHERE agent = ?1",
@@ -134,9 +148,12 @@ fn carry_forward(
                 .execute(params![agent.as_str(), meters])?;
         }
     }
-    transaction
-        .prepare_cached("DELETE FROM budgeted_calls WHERE settled_ms < ?1")?
-        .execute([since.0])?;
+    let mut delete = transaction.prepare_cached("DELETE FROM budgeted_calls WHERE id = ?1")?;
+    for (id, row) in rows {
+        if !metering.retains(row) {
+            delete.execute([id.0])?;
+        }
+    }
     Ok(openings)
 }
 

@@ -2839,7 +2839,7 @@ fn prompt_notices(prompt: &[(String, String)]) -> Vec<&str> {
 
 fn budget_refusal() -> dekopon_model_token_governor::Refusal {
     dekopon_model_token_governor::Refusal {
-        agent: "reviewer".parse().unwrap(),
+        owner: dekopon_model_token_governor::BudgetOwner::Agent("reviewer".parse().unwrap()),
         meter: dekopon_model_token_governor::MeterKind::Credit,
         limit: dekopon_model_token_governor::Tokens(10),
         remaining: 0,

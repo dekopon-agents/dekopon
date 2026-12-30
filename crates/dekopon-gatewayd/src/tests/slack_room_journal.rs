@@ -7347,7 +7347,7 @@ async fn a_job_that_waited_for_the_budget_is_answered_and_recorded_once_in_a_sha
             Ok(script_call("printf %s%s kum quat &")),
             Ok(answer("Counting.")),
             Err(InferenceError::OverBudget(Refusal {
-                agent: route.agent.clone(),
+                owner: dekopon_model_token_governor::BudgetOwner::Agent(route.agent.clone()),
                 meter: MeterKind::Credit,
                 limit: Tokens(1_000),
                 remaining: -10,

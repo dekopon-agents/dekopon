@@ -648,6 +648,9 @@ fn summarize(
         }
     }
     let current = resources.current.load();
+    if current.routes.limited_models.contains(&plan.model) {
+        return unconfigured(journal, task, "summary model now has a token limit");
+    }
     let Some(model) = current.routes.models.get(&plan.model) else {
         return unconfigured(journal, task, "summary model is no longer configured");
     };

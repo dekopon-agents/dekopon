@@ -1159,6 +1159,16 @@ pub struct ResolvedRoute {
     pub follow: bool,
 }
 
+impl ResolvedRoute {
+    pub(crate) fn class_summaries(&self) -> Option<&memory::ResolvedSummaries> {
+        let summaries = self.memory_knobs.as_ref()?.summaries.as_ref()?;
+        match &summaries.model {
+            memory::SummaryModel::Route if self.model.is_none() => Some(summaries),
+            memory::SummaryModel::Route | memory::SummaryModel::Named(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct WakesConfig {
@@ -1478,7 +1488,9 @@ async fn load_reporting(
             Ok((path, sources))
         });
         match read {
-            Ok((path, sources)) => load_settings(&path, &sources, expected_uid, mode, &service),
+            Ok((path, sources)) => {
+                load_settings(&path, &sources, expected_uid, mode, &service, None)
+            }
             Err(error) => (None, vec![error]),
         }
     })
@@ -1492,9 +1504,10 @@ pub(crate) fn load_settings(
     expected_uid: u32,
     mode: LoadMode,
     service: &InProcess,
+    route_check: Option<&mut Vec<ConfigProblem>>,
 ) -> (Option<ResolvedConfig>, Vec<ConfigError>) {
     let Some(document) = sources.0.get(path) else {
-        return load_fragments(path, sources, expected_uid, mode, service);
+        return load_fragments(path, sources, expected_uid, mode, service, route_check);
     };
     let resolved = decode_from(Some(path), document).and_then(|config| {
         resolve_with_service(
@@ -1502,7 +1515,7 @@ pub(crate) fn load_settings(
             path.to_path_buf(),
             &BrokerSocketDiscovery::from_process(None),
             expected_uid,
-            mode,
+            (mode, route_check),
             service,
         )
     });
@@ -1523,6 +1536,7 @@ fn load_fragments(
     expected_uid: u32,
     mode: LoadMode,
     service: &InProcess,
+    route_check: Option<&mut Vec<ConfigProblem>>,
 ) -> (Option<ResolvedConfig>, Vec<ConfigError>) {
     let Some(first) = sources.0.keys().next().cloned() else {
         return (
@@ -1587,7 +1601,7 @@ fn load_fragments(
         first,
         &BrokerSocketDiscovery::from_process(None),
         expected_uid,
-        mode,
+        (mode, route_check),
         service,
     ) {
         Ok(mut resolved) => {
@@ -1837,6 +1851,9 @@ fn only_meter_amounts_can_change_without_a_restart() {
         ca_bundles: BTreeMap::new(),
     };
     let yaml = "metering:
+  models:
+    local:
+      meters: [{kind: rolling, limit: 900, period: 30d}]
   budgets:
     reviewer:
       meteredModels: [local]
@@ -1848,6 +1865,7 @@ fn only_meter_amounts_can_change_without_a_restart() {
 ";
     let before = snapshot(yaml);
     for key in [
+        "limit: 900",
         "limit: 100",
         "limit: 200",
         "limit: 300",
@@ -1860,6 +1878,7 @@ fn only_meter_amounts_can_change_without_a_restart() {
         assert!(changes.restart_required.is_empty());
     }
     for change in [
+        yaml.replace("period: 30d", "period: 20d"),
         yaml.replace("period: 1d", "period: 2d"),
         yaml.replace("length: 5h", "length: 6h"),
         yaml.replace("per: 1h", "per: 2h"),
@@ -1952,7 +1971,10 @@ fn effective_value<'a>(
 fn metering_structure(value: Option<&serde_yaml::Value>) -> Option<serde_yaml::Value> {
     use serde_yaml::Value;
     let mut structure = value?.clone();
-    if let Some(budgets) = structure.get_mut("budgets").and_then(Value::as_mapping_mut) {
+    for section in ["budgets", "models"] {
+        let Some(budgets) = structure.get_mut(section).and_then(Value::as_mapping_mut) else {
+            continue;
+        };
         for budget in budgets.values_mut() {
             if let Some(meters) = budget.get_mut("meters").and_then(Value::as_sequence_mut) {
                 for meter in meters.iter_mut().filter_map(Value::as_mapping_mut) {
@@ -2225,7 +2247,7 @@ pub(crate) fn resolve(
         source,
         discovery,
         current_uid,
-        mode,
+        (mode, None),
         &InProcess::default(),
     )
 }
@@ -2239,7 +2261,7 @@ fn resolve_with_service(
     source: PathBuf,
     discovery: &BrokerSocketDiscovery,
     current_uid: u32,
-    mode: LoadMode,
+    (mode, route_check): (LoadMode, Option<&mut Vec<ConfigProblem>>),
     service: &InProcess,
 ) -> Result<ResolvedConfig, ConfigError> {
     let base = source
@@ -2478,6 +2500,7 @@ fn resolve_with_service(
         &model_names,
         &mut metering_problems,
     );
+    let meter_errors = metering_problems.len();
     problems.extend(metering_problems.into_iter().map(ConfigProblem::Metering));
     let mut proxy_problems = Vec::new();
     let proxy = crate::proxy::resolve(
@@ -2789,8 +2812,9 @@ fn resolve_with_service(
                                 let model = name.and_then(|name| {
                                     config.models.iter().find(|model| model.name() == name)
                                 });
-                                for problem in summaries.validate_attachments(
+                                for problem in summaries.validate_model(
                                     model,
+                                    &metering,
                                     config.sessions.memory.summaries.queue,
                                 ) {
                                     problems.push(ConfigProblem::MemoryPolicy {
@@ -3004,6 +3028,14 @@ fn resolve_with_service(
         }
     };
 
+    // Only the catalog can tell check which model a class-selected route uses for summaries.
+    if meter_errors > 0
+        && problems.len() == meter_errors
+        && let Some(deferred) = route_check
+        && routes.iter().any(|route| route.class_summaries().is_some())
+    {
+        deferred.append(&mut problems);
+    }
     match (frame, socket_path, telemetry, memory_settings) {
         (Some(frame), Some(socket_path), Some(telemetry), Ok(memory)) if problems.is_empty() => {
             Ok(ResolvedConfig {

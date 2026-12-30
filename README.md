@@ -26,7 +26,7 @@ Pi for a few people, and isn't hardened for production. It needs Linux or macOS.
   place, so the model vendor can reuse a cached prompt prefix. Memory never grants authority.
   ([memory](https://github.com/dekopon-agents/dekopon/blob/main/docs/memory.md))
 - **Models for outside VMs, without a key.** Coding agents in a Firecracker VM reach models through
-  the gateway, which adds the key and charges the agent's token budget.
+  the gateway, which adds the key and charges agent and model budgets.
   ([design](https://github.com/dekopon-agents/dekopon/blob/main/docs/design.md#keyless-model-access-for-outside-vms))
 
 [Inspirations](https://github.com/dekopon-agents/dekopon/blob/main/docs/inspirations.md) compares them to Haskell and GHC.

@@ -65,7 +65,7 @@ model](security-model.md#the-guest-model-proxy-trusts-the-jail-to-name-its-vm) s
 
 ### Token budgets
 
-An agent's own calls and those from its VMs share one budget. All input counts, cached or not, and
+Agents and their VMs can exhaust a model's shared budget. All input counts, cached or not, and
 coding agents send their whole context again with every call, so size a budget for that.
 
 Each call reserves an estimate first, so that calls running side by side can't all pass the same

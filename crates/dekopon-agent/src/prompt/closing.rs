@@ -94,7 +94,7 @@ impl CancellationProbe for Clock<'_> {
 
 fn refusal() -> Refusal {
     Refusal {
-        agent: "reviewer".parse().unwrap(),
+        owner: dekopon_model_token_governor::BudgetOwner::Agent("reviewer".parse().unwrap()),
         meter: MeterKind::Credit,
         limit: Tokens(100),
         remaining: 1,

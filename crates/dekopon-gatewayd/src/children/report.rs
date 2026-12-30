@@ -9,7 +9,7 @@ use dekopon_agent::{
 };
 use dekopon_broker_protocol::gateway_control::MESSAGE_CAPABILITY;
 use dekopon_core::{Effort, SpanOutcome};
-use dekopon_model_token_governor::Retry;
+use dekopon_model_token_governor::{BudgetOwner, Refusal, Retry};
 use dekopon_process::SubagentReport;
 use dekopon_shell::CapabilityInvoker as _;
 
@@ -47,7 +47,7 @@ pub(crate) fn subagent_span(
 pub(super) enum Ending<'a> {
     Completed,
     Time,
-    Tokens(Retry),
+    Tokens(&'a Refusal),
     Steps,
     Failed(&'a str),
     Stopped,
@@ -62,11 +62,11 @@ impl<'a> Ending<'a> {
             Ok(result) => match &result.limit {
                 None => Self::Completed,
                 Some(Limit::Time { .. }) => Self::Time,
-                Some(Limit::Tokens(refusal)) => Self::Tokens(refusal.retry),
+                Some(Limit::Tokens(refusal)) => Self::Tokens(refusal),
                 Some(Limit::Steps { .. }) => Self::Steps,
             },
             Err(ChildRefusal::Deadline(_)) => Self::Time,
-            Err(ChildRefusal::OverBudget(refusal, _)) => Self::Tokens(refusal.retry),
+            Err(ChildRefusal::OverBudget(refusal, _)) => Self::Tokens(refusal),
             Err(ChildRefusal::Steps(_)) => Self::Steps,
             Err(ChildRefusal::Cancelled | ChildRefusal::Stopped(_)) => Self::Stopped,
             Err(ChildRefusal::Model { failure, .. }) => Self::Failed(match failure {
@@ -177,18 +177,22 @@ impl Started {
         let mut line = ending.label().to_owned();
         let seconds = elapsed.as_secs();
         let mut duration = format!(" · {seconds} s");
-        let mut unavailable = (!self.messaging).then_some("agent message isn't granted");
+        let mut unavailable = (!self.messaging).then(|| "agent message isn't granted".to_owned());
         match ending {
             Ending::Time => {
                 line.push_str(&format!(" after {seconds} s"));
                 duration.clear();
             }
-            Ending::Tokens(retry) => {
-                unavailable = Some(match retry {
-                    Retry::After(_) => "your token budget ran out",
-                    Retry::Never => {
-                        "the request exceeds your whole token budget. Try a smaller task"
-                    }
+            Ending::Tokens(refusal) => {
+                unavailable = Some(match &refusal.owner {
+                    BudgetOwner::Model(_) => refusal.to_string(),
+                    BudgetOwner::Agent(_) => match refusal.retry {
+                        Retry::After(_) => "your token budget ran out".to_owned(),
+                        Retry::Never => {
+                            "the request exceeds your whole token budget. Try a smaller task"
+                                .to_owned()
+                        }
+                    },
                 })
             }
             Ending::Failed(reason) => {
@@ -255,10 +259,7 @@ impl Started {
             line.push_str(&failures);
         }
         note.report = Some(match unavailable {
-            Some(reason) => SubagentReport::Unavailable {
-                text: line,
-                reason: reason.into(),
-            },
+            Some(reason) => SubagentReport::Unavailable { text: line, reason },
             None if completed => SubagentReport::Completed(line),
             None => SubagentReport::Interrupted(line),
         });

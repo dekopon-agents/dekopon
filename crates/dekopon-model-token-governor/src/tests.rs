@@ -406,7 +406,7 @@ fn a_call_settled_after_the_clock_goes_back_is_recorded_when_it_was_charged() {
 
 fn refusal(meter: MeterKind, limit: u64, remaining: i64, requested: u64, retry: Retry) -> Refusal {
     Refusal {
-        agent: agent(),
+        owner: crate::BudgetOwner::Agent(agent()),
         meter,
         limit: Tokens(limit),
         remaining,
@@ -810,8 +810,8 @@ fn restore_applies_only_matching_rows_beneath_the_live_calls() {
     assert_eq!(used(&metering), 400);
     clock.store(2 * HOUR, Ordering::Relaxed);
     assert_eq!(
-        metering.lookback(at(2 * HOUR)),
-        hours(5) + Duration::from_secs(300)
+        metering.advance_windows(at(2 * HOUR)),
+        [at(i64::MIN)..at(2 * HOUR).saturating_sub(hours(5) + Duration::from_secs(300))]
     );
 }
 
@@ -841,10 +841,20 @@ enum Saved {
 }
 
 fn with_ledger(limit: u64, refuse: bool) -> (Arc<Metering>, Arc<Mutex<Vec<Saved>>>) {
-    let (metering, _) = metering(limit);
+    let meter = MeterSpec::Rolling {
+        limit: Tokens(limit),
+        period: hours(5),
+    };
+    let metering = Metering::new(
+        vec![
+            Budget::new(agent(), Some(["astra".to_owned()].into()), &[meter], at(0)),
+            Budget::for_model("astra".into(), &[meter], at(0)),
+        ],
+        Arc::new(|| at(HOUR)),
+    );
     let saved = Arc::new(Mutex::new(Vec::new()));
     let (admitted, settled) = (Arc::clone(&saved), Arc::clone(&saved));
-    let metering = Arc::into_inner(metering).unwrap().with_ledger(Ledger {
+    let metering = metering.with_ledger(Ledger {
         admitted: Box::new(move |call| {
             if refuse {
                 return Err(Unsaved);
@@ -868,7 +878,7 @@ fn only_a_call_that_holds_a_reservation_is_saved_and_it_settles_once() {
     drop(metering.admit(call("terra"), estimate(50)).unwrap());
     let stranger = Call {
         agent: "other".parse().unwrap(),
-        ..call("astra")
+        ..call("terra")
     };
     drop(metering.admit(stranger, estimate(50)).unwrap());
     admission.settle(Outcome::NotSent);

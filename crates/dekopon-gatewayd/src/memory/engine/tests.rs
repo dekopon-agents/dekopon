@@ -379,27 +379,35 @@ async fn summary_errors_map_to_slot_failures() {
 
 #[tokio::test]
 async fn an_unconfigured_plan_model_stops_its_chain() {
-    let (_dir, journal) = journal();
-    journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
-    let (resources, script) = resources(Arc::clone(&journal), [], false);
-    assert!(matches!(
-        run(
-            Arc::new(resources),
-            Queued {
-                task: task(),
-                since: Instant::now()
-            },
-            watch::channel(false).1
-        )
-        .await,
-        Next::Stop
-    ));
-    assert!(
-        slots(&journal)
-            .iter()
-            .all(|slot| failed(slot, SummaryFailure::Unconfigured))
-    );
-    assert_eq!(script.calls.load(Ordering::Relaxed), 0);
+    for limited in [false, true] {
+        let (_dir, journal) = journal();
+        journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
+        let (resources, script) = resources(Arc::clone(&journal), [], limited);
+        if limited {
+            let mut routes = (*resources.current.load().routes).clone();
+            routes.limited_models.insert("summary".into());
+            resources.current.replace_routes_for_test(Arc::new(routes));
+        }
+        let mut boot = journal.load_summary_tasks(64.try_into().unwrap()).unwrap();
+        assert!(matches!(
+            run(
+                Arc::new(resources),
+                Queued {
+                    task: boot.tasks.pop().unwrap(),
+                    since: Instant::now()
+                },
+                watch::channel(false).1
+            )
+            .await,
+            Next::Stop
+        ));
+        assert!(
+            slots(&journal)
+                .iter()
+                .all(|slot| failed(slot, SummaryFailure::Unconfigured))
+        );
+        assert_eq!(script.calls.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[tokio::test]

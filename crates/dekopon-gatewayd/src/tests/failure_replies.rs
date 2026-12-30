@@ -53,7 +53,7 @@ async fn a_model_over_budget_error_keeps_the_failed_outcome_and_text() {
     let directory = temporary();
     let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
     let refusal = Refusal {
-        agent: "reviewer".parse().unwrap(),
+        owner: dekopon_model_token_governor::BudgetOwner::Agent("reviewer".parse().unwrap()),
         meter: MeterKind::Credit,
         limit: Tokens(10),
         remaining: 0,
