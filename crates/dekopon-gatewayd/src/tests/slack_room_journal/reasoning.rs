@@ -283,7 +283,7 @@ fn replay_route(case: Case) -> crate::routes::BoundRoute {
     route.memory_knobs.as_mut().unwrap().journal_projection =
         crate::config::memory::JournalProjection::NativeOnly;
     if case == Case::Cut {
-        route.memory_knobs.as_mut().unwrap().capture_max_item_bytes = 4096.try_into().unwrap();
+        route.memory_knobs.as_mut().unwrap().capture_max_item_bytes = 4096;
     }
     route
 }

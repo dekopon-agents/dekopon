@@ -8842,7 +8842,7 @@ mod driver_tests {
             std::time::SystemTime::now(),
         ));
         generation.set_follow(Some(Arc::clone(&table)));
-        let route = generation.load().routes_for_test().routes()[0].clone();
+        let route = generation.load().routes_for_test().first_route().clone();
         for (kind, id) in [
             (ConversationKind::GroupDirectMessage, "g0123abc"),
             (ConversationKind::Thread, "c0123abc"),
@@ -8921,7 +8921,7 @@ mod driver_tests {
                 std::time::SystemTime::now(),
             ));
             generation.set_follow(Some(Arc::clone(&table)));
-            let route = generation.load().routes_for_test().routes()[0].clone();
+            let route = generation.load().routes_for_test().first_route().clone();
             let mut transport = transport(UNREACHABLE).with_generation(generation);
             transport.identity.user_id = Some(BOT_USER.to_owned());
             let rooms = [

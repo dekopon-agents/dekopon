@@ -250,7 +250,7 @@ async fn a_press_after_a_restart_goes_on_in_the_history_that_holds_the_request()
                     journal.path(),
                 )
             };
-            let mut route = routes.routes()[0].clone();
+            let mut route = routes.first_route().clone();
             route.follow = true;
             let http = spawn_http_mock(slack_handler(Vec::new()));
             let asker = slack(&http.base).driver();
@@ -941,7 +941,7 @@ async fn a_stop_under_way_as_slack_shows_the_choice_still_cancels_it() {
     let runner = turn.runner();
     let admit = |text| {
         runner.gate.admit(
-            &turn.routes.routes()[0],
+            turn.routes.first_route(),
             inbound(Chat::Direct, text),
             crate::collection::Dispositions::new(vec![tracing::Span::none()]),
         )

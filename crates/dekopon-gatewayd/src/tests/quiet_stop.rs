@@ -489,7 +489,7 @@ async fn a_watchs_check_and_the_job_it_started_do_not_hold_the_stop() {
         },
     );
     let anchor =
-        crate::wake::Anchor::from_inbound(&message("watch it"), &routes.routes()[0]).unwrap();
+        crate::wake::Anchor::from_inbound(&message("watch it"), routes.first_route()).unwrap();
     store
         .register(
             anchor,
@@ -564,7 +564,7 @@ async fn a_reminder_due_during_the_wait_is_posted_and_the_quiet_begins_again() {
     let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
     let store = wakes::wake_store(directory.path());
     let anchor =
-        crate::wake::Anchor::from_inbound(&message("remind me"), &routes.routes()[0]).unwrap();
+        crate::wake::Anchor::from_inbound(&message("remind me"), routes.first_route()).unwrap();
     let mut runner =
         Arc::into_inner(runner_with(broker, Arc::new(Arc::<Turns>::default()), 4)).unwrap();
     runner.wakes = Some(Arc::clone(&store));

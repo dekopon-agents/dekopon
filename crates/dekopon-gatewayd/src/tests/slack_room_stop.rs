@@ -105,7 +105,7 @@ fn invitation(table: &FollowTable, key: &str) -> u64 {
 async fn invitation_stop_cancels_follow_turn_but_not_an_explicit_turn() {
     let directory = temporary();
     let (_, routes) = room_config(directory.path(), false).await;
-    let route = &routes.routes()[0];
+    let route = routes.first_route();
     let stop = crate::transport::CancelRequest::of(&native_message(ALICE, STOP, STOP, "stop"));
     for explicit in [false, true] {
         let gate = crate::session::SessionGate::new(1);
@@ -134,7 +134,7 @@ async fn invitation_stop_cancels_follow_turn_but_not_an_explicit_turn() {
 async fn stopped_invitation_cancels_its_jobs_and_rejects_new_children() {
     let directory = temporary();
     let (_, routes) = room_config(directory.path(), true).await;
-    let route = &routes.routes()[0];
+    let route = routes.first_route();
     let msg = native_message(BOB, FIRST, FIRST, "request");
     let key = route.follow_key(&msg.conversation);
     let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
@@ -227,7 +227,7 @@ async fn another_sender_stop_distinguishes_follow_and_explicit_turns() {
         let mut running = Arc::into_inner(runner(broker, Arc::clone(&models), 2)).unwrap();
         let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
         let lead = native_message(BOB, FIRST, FIRST, "Two calls.");
-        let key = routes.routes()[0].follow_key(&lead.conversation);
+        let key = routes.first_route().follow_key(&lead.conversation);
         table
             .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
             .unwrap();
@@ -350,7 +350,7 @@ async fn another_persons_stop_ends_the_chats_turn_and_job_while_the_broker_is_si
             let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
             let lead = in_chat(BOB, FIRST, "Work here and in the background.");
             let owner = crate::jobs::JobOwner::of(&lead);
-            let key = routes.routes()[0].follow_key(&lead.conversation);
+            let key = routes.first_route().follow_key(&lead.conversation);
             table
                 .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
                 .unwrap();
@@ -481,7 +481,7 @@ impl Chat {
         });
         let mut running = Arc::into_inner(runner(served_by(path), Arc::clone(models), 4)).unwrap();
         let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
-        let key = routes.routes()[0].follow_key(chat);
+        let key = routes.first_route().follow_key(chat);
         table
             .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
             .unwrap();
@@ -854,7 +854,7 @@ async fn restart_during_report(stopper: Option<ReportStop>) {
     let mut lead = native_message(BOB, FIRST, FIRST, "Run a job.");
     lead.conversation.kind = kind;
     lead.slack_room_text = Some(crate::transport::SlackRoomText::Authored(lead.text.clone()));
-    let route = &routes.routes()[0];
+    let route = routes.first_route();
     let key = route.follow_key(&lead.conversation);
     let stored = || running_rows(&dir.join("state")).contains_key("job-1.jsonl");
     let mut other = native_message(CAROL, SECOND, SECOND, "Separate job.");
@@ -1115,7 +1115,7 @@ async fn an_agent_leaves_a_room_only_once_its_farewell_is_delivered() {
     ] {
         let dir = temporary();
         let (_, routes) = room_config(dir.path(), false).await;
-        let route = routes.routes()[0].clone();
+        let route = routes.first_route().clone();
         let (broker, _requests) = stub_broker(
             dir.path(),
             vec![
@@ -1315,7 +1315,7 @@ async fn a_pending_group_stop_cannot_cancel_a_reinvitation_after_expiry() {
     let now = SystemTime::now();
     let table = Arc::new(FollowTable::restored(None, Vec::new(), now));
     let first = native_message(BOB, FIRST, FIRST, "After a new invitation.");
-    let key = routes.routes()[0].follow_key(&first.conversation);
+    let key = routes.first_route().follow_key(&first.conversation);
     table.stay_and_write(&key, FollowHome::Memory, now).unwrap();
     let old = invitation(&table, &key);
     let stop = untagged(native_message(ALICE, STOP, FIRST, "stop"));
@@ -1358,7 +1358,7 @@ async fn a_public_threads_redelivered_stop_cannot_end_a_newer_invitation() {
     let mut thread = native_message(ALICE, FIRST, FIRST, "");
     thread.conversation.kind = ConversationKind::Thread;
     thread.conversation.id = PUBLIC.to_owned();
-    let key = routes.routes()[0].follow_key(&thread.conversation);
+    let key = routes.first_route().follow_key(&thread.conversation);
     for said in [Said::Word("stop"), Said::Word("mute"), Said::ThumbsDown] {
         let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
         let invite = || {
@@ -1514,7 +1514,7 @@ async fn a_bare_room_stop_cancels_its_senders_explicit_turn_with_or_without_an_i
     for invited in [false, true] {
         let directory = temporary();
         let (_, routes) = room_config(directory.path(), false).await;
-        let route = &routes.routes()[0];
+        let route = routes.first_route();
         let path = directory.path().join("broker.sock");
         let listener = listen(&path);
         let broker = ResolvedBroker {
@@ -1588,7 +1588,7 @@ async fn private_thread_follow_keeps_neighbor_quiet_and_explicit_turn_native() {
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let mut thread = native_message(ALICE, FIRST, FIRST, "invite");
     thread.conversation.kind = ConversationKind::Thread;
-    let key = routes.routes()[0].follow_key(&thread.conversation);
+    let key = routes.first_route().follow_key(&thread.conversation);
     let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
     table
         .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
@@ -1643,7 +1643,7 @@ async fn private_thread_follow_keeps_neighbor_quiet_and_explicit_turn_native() {
     assert!(matches!(explicit.message_id, MessageId::Native(ref id) if id == NEXT));
     assert_eq!(explicit.conversation.thread.as_deref(), Some(FIRST));
     thread.conversation.thread = Some(SECOND.to_owned());
-    let second_key = routes.routes()[0].follow_key(&thread.conversation);
+    let second_key = routes.first_route().follow_key(&thread.conversation);
     table
         .stay_and_write(&second_key, FollowHome::Memory, SystemTime::now())
         .unwrap();
@@ -1673,7 +1673,7 @@ async fn a_private_root_carries_room_text_but_no_follow_and_a_redelivered_root_n
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let mut thread = native_message(ALICE, FIRST, FIRST, "");
     thread.conversation.kind = ConversationKind::Thread;
-    let key = routes.routes()[0].follow_key(&thread.conversation);
+    let key = routes.first_route().follow_key(&thread.conversation);
     let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
     table
         .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
@@ -1711,7 +1711,9 @@ async fn a_private_root_carries_room_text_but_no_follow_and_a_redelivered_root_n
 
 async fn invite_restart_stop(directory: &Path, broker: ResolvedBroker) {
     let (config, routes) = room_config(directory, false).await;
-    let key = routes.routes()[0].follow_key(&native_message(ALICE, FIRST, FIRST, "").conversation);
+    let key = routes
+        .first_route()
+        .follow_key(&native_message(ALICE, FIRST, FIRST, "").conversation);
     {
         let (store, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
         let table = Arc::new(FollowTable::restored(
@@ -1908,7 +1910,7 @@ async fn an_immediate_same_sender_same_root_reinvite_waits_for_the_stop_to_be_sa
             msg
         };
         let mut stop = in_chat(STOP, "stop");
-        let key = routes.routes()[0].follow_key(&stop.conversation);
+        let key = routes.first_route().follow_key(&stop.conversation);
         table
             .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
             .unwrap();
@@ -1985,7 +1987,7 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
     running.wakes = Some(super::wakes::wake_store(dir.path()));
     let table = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
     let message = native_message(ALICE, FIRST, FIRST, "Register a watch.");
-    let key = routes.routes()[0].follow_key(&message.conversation);
+    let key = routes.first_route().follow_key(&message.conversation);
     table
         .stay_and_write(&key, FollowHome::Memory, SystemTime::now())
         .unwrap();
@@ -2112,7 +2114,7 @@ async fn group_stop_owns_the_removal_even_when_the_job_finishes_during_cancellat
     let runner = report_runner(&config, &routes, broker, Arc::new(ModelScript::forbidden())).await;
     let store = runner.offers().unwrap().durable_for_test().unwrap();
     let table = runner.follow.as_ref().unwrap();
-    let route = &routes.routes()[0];
+    let route = routes.first_route();
     let msg = native_message(BOB, FIRST, FIRST, "check");
     let key = route.follow_key(&msg.conversation);
     table
@@ -2157,7 +2159,7 @@ async fn group_stop_holds_the_reply_and_queued_checkpoint_until_the_invitation_i
             report_runner(&config, &routes, broker, Arc::new(ModelScript::forbidden())).await;
         let store = runner.offers().unwrap().durable_for_test().unwrap();
         let table = runner.follow.as_ref().unwrap();
-        let route = &routes.routes()[0];
+        let route = routes.first_route();
         let msg = native_message(BOB, FIRST, FIRST, "check");
         let key = route.follow_key(&msg.conversation);
         table

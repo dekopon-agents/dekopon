@@ -62,7 +62,7 @@ pub(crate) struct ProjectionInput<'a> {
 impl ProjectionInput<'_> {
     fn hot_from(&self) -> usize {
         match self.projection {
-            JournalProjection::Ladder => self.records.len().saturating_sub(self.hot_turns.max(1)),
+            JournalProjection::Ladder => self.records.len().saturating_sub(self.hot_turns),
             JournalProjection::NativeOnly => 0,
         }
     }
@@ -1007,7 +1007,7 @@ fn assemble(
 }
 
 pub(crate) fn decider_candidate(records: &[Head], hot_turns: usize) -> Option<&Head> {
-    let hot_from = records.len().saturating_sub(hot_turns.max(1));
+    let hot_from = records.len().saturating_sub(hot_turns);
     records[..hot_from].iter().find(|head| {
         head.header.choice.is_none()
             && !head.header.summaries.iter().any(Slot::is_pending)

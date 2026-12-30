@@ -198,7 +198,7 @@ pub(super) async fn prepare(
         .as_ref()
         .filter(|_| runner.journal.is_some())
         .map_or(crate::transport::MAX_INBOUND_TEXT_BYTES, |knobs| {
-            knobs.capture_max_item_bytes.get() as usize
+            knobs.capture_max_item_bytes as usize
         });
     for WaitingQuotes {
         id, anchor, quotes, ..

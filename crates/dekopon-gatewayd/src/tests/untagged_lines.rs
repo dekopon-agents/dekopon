@@ -215,7 +215,7 @@ impl Chat {
         );
         run_session(
             runner,
-            self.routes.routes()[0].clone(),
+            self.routes.first_route().clone(),
             next_message(&mut self.transport).await,
             Arc::clone(&self.driver) as Arc<dyn ChatDriver>,
         )
@@ -257,7 +257,7 @@ impl Chat {
     }
 
     fn ticket(&self, message: &InboundMessage) -> FollowTicket {
-        let key = self.routes.routes()[0].follow_key(&message.conversation);
+        let key = self.routes.first_route().follow_key(&message.conversation);
         self.table.ticket(&key, SystemTime::now())
     }
 
@@ -756,7 +756,7 @@ async fn a_short_capture_keeps_the_quote_whole_and_only_members_reach_the_summar
     );
     let runner = &chat.runner;
     let journal = runner.journal.as_ref().unwrap();
-    let route = &chat.routes.routes()[0];
+    let route = chat.routes.first_route();
     let stem = ConversationKey::of(&route.agent, &route.transport, &first.conversation, None)
         .slack_room(route.session_thread(&first.conversation))
         .journal_stem();

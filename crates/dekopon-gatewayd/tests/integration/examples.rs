@@ -56,14 +56,15 @@ fn the_example_gateway_configuration_agrees_with_its_broker_and_its_catalog() {
     ));
     let route = config.routes.first().expect("one route");
     assert_eq!(route.transport, transport.name());
-    assert_eq!(route.limits.max_steps, 100);
-    assert_eq!(route.limits.max_capability_calls, 256);
+    assert_eq!(route.limits.max_steps, None);
+    assert_eq!(route.limits.max_capability_calls, None);
     assert!(matches!(
         &route.memory,
-        dekopon_gatewayd::MemoryConfig::Persistent {
-            level: dekopon_gatewayd::MemoryLevel::Thread,
-            idle_timeout_ms: 900_000,
-            max_turns: 12,
+        dekopon_gatewayd::MemoryConfig {
+            mode: Some(dekopon_gatewayd::MemoryMode::Persistent),
+            level: None,
+            idle_timeout_ms: Some(900_000),
+            max_turns: Some(12),
             max_bytes: Some(65_536),
             forget_after_ms: None,
             hot_turns: None,
@@ -160,7 +161,7 @@ fn write_gateway_fixture(path: &std::path::Path, contents: &str) {
 }
 
 #[test]
-fn gateway_check_lists_retired_memory_keys_and_their_replacements() {
+fn gateway_check_refuses_unknown_recall_and_keeps_the_journal_migration() {
     use serde_json::json;
 
     let temporary = tempfile::tempdir().unwrap();
@@ -177,25 +178,17 @@ fn gateway_check_lists_retired_memory_keys_and_their_replacements() {
     ] {
         let mut config: serde_json::Value = serde_yaml::from_str(&read("gatewayd.yaml")).unwrap();
         config["routes"][0]["memory"] = json!({"mode": mode, "recall": recall});
-        config["sessions"]["journal"] = json!({"path": "journal"});
         write_gateway_fixture(&path, &config.to_string());
         let output = gateway_check(&path, None);
         assert!(!output.status.success());
-        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let problems = report["problems"].as_array().unwrap();
-        for (key, replacement) in [
-            ("sessions.journal", "sessions.memory.path"),
-            ("memory.recall", "Omit recall"),
-            ("memory.recall", "oneShot"),
-        ] {
-            assert!(
-                problems.iter().any(|problem| problem
-                    .as_str()
-                    .is_some_and(|text| text.contains(key) && text.contains(replacement))),
-                "{report}"
-            );
-        }
+        assert!(String::from_utf8_lossy(&output.stdout).contains("unknown field `recall`"));
     }
+    let mut config: serde_json::Value = serde_yaml::from_str(&read("gatewayd.yaml")).unwrap();
+    config["sessions"]["journal"] = json!({"path":"journal"});
+    write_gateway_fixture(&path, &config.to_string());
+    let output = gateway_check(&path, None);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("sessions.memory.path"));
 }
 
 #[test]
@@ -527,10 +520,7 @@ fn gateway_diff_reports_model_swaps_and_slack_token_env_restarts_in_directories(
             json!({"restart_required": [], "swap": ["models"]}),
         ),
         (
-            agent.replace("seen: off", "seen: on").replace(
-                "sessions:\n",
-                "sessions:\n  indicators: { progress: off }\n",
-            ),
+            agent.replace("seen: off", "seen: on"),
             0,
             json!({"restart_required": [], "swap": ["indicators"]}),
         ),
@@ -664,4 +654,58 @@ async fn gateway_diff_keeps_catalog_path_and_cause_without_document_values() {
             catalog.display()
         ),
     );
+}
+
+#[test]
+fn check_prints_each_route_warning_once_and_exits_successfully() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("gatewayd.yaml");
+    write_gateway_fixture(&root.path().join("dekopon.yaml"), &read("dekopon.yaml"));
+    let mut config: serde_json::Value = serde_yaml::from_str(&read("gatewayd.yaml")).unwrap();
+    let route = &mut config["routes"][0];
+    route["limits"] = json!({"maxSteps":0,"maxCapabilityCalls":0,"maxDurationMs":0,"scriptTimeoutMs":0,"backgroundJobMaxRuntimeMs":0});
+    route["memory"] = json!({"maxTurns":0,"idleTimeoutMs":0,"maxBytes":0,"hotTurns":0,"forgetAfterMs":0,
+        "capture":{"maxItemBytes":0},"summaries":{"parts":[0],"maxInputBytes":0}});
+    route["conversation"]["kind"] = json!(["channel"]);
+    route["trigger"] = json!({"match":"^"});
+    route["githubEvents"] = json!(["pull_request"]);
+    write_gateway_fixture(&path, &config.to_string());
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"))
+        .arg("check")
+        .arg(&path)
+        .env_clear()
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{stdout}");
+    let lines: Vec<_> = stdout
+        .lines()
+        .filter(|line| line.starts_with("warning\troutes[0] "))
+        .collect();
+    let keys = [
+        "limits.maxSteps",
+        "limits.maxCapabilityCalls",
+        "limits.maxDurationMs",
+        "limits.scriptTimeoutMs",
+        "limits.backgroundJobMaxRuntimeMs",
+        "memory.maxTurns",
+        "memory.idleTimeoutMs",
+        "memory.maxBytes",
+        "memory.hotTurns",
+        "memory.forgetAfterMs",
+        "memory.capture.maxItemBytes",
+        "memory.summaries.parts",
+        "memory.summaries.maxInputBytes",
+        "trigger.match",
+        "githubEvents",
+    ];
+    assert_eq!(lines.len(), keys.len(), "{stdout}");
+    for key in keys {
+        assert_eq!(
+            lines.iter().filter(|line| line.contains(key)).count(),
+            1,
+            "{stdout}"
+        );
+    }
 }

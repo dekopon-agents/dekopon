@@ -31,7 +31,7 @@ pub(super) fn chain(settings: Value) -> BoundRoute {
     )
     .unwrap();
     let table = RoutingTable::bind(&config, &catalog(true, None)).unwrap();
-    table.routes()[0].clone()
+    table.first_route().clone()
 }
 
 pub(super) fn response(status: u16, body: Value) -> Vec<u8> {
@@ -1265,4 +1265,62 @@ async fn the_card_names_the_model_that_took_over_after_retries() {
     }
     session.await.unwrap();
     assert_eq!(http.thread().len(), 2);
+}
+
+#[tokio::test]
+async fn explicit_primary_is_tried_once_but_a_standalone_list_keeps_repeats() {
+    for (primary, backups, answers, expected) in [
+        (Some("first"), vec!["second"], true, vec!["first", "second"]),
+        (
+            Some("first"),
+            vec!["second", "first"],
+            false,
+            vec!["first", "second"],
+        ),
+        (
+            None,
+            vec!["first", "second", "first"],
+            false,
+            vec!["first", "second", "first"],
+        ),
+    ] {
+        let models = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&models);
+        let base = serve_http(move |_, _, request| {
+            let model = serde_json::from_str::<Value>(request).unwrap()["model"].clone();
+            observed.lock().push(model.clone());
+            if answers && model == "second" {
+                done()
+            } else {
+                response(402, json!({}))
+            }
+        });
+        let mut input = settings(&base);
+        let route = &mut input["routes"][0];
+        route.as_object_mut().unwrap().remove("failoverSticky");
+        if let Some(name) = primary {
+            route["model"] = json!(name);
+        }
+        route["failover"] = Value::Array(
+            backups
+                .into_iter()
+                .map(|name| json!({"model":name}))
+                .collect(),
+        );
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let driver = Arc::new(RecordingDriver::default());
+        let runner = runner_with(broker, Arc::new(ConfiguredModels::default()), 4);
+        turn(
+            &runner,
+            &chain(input),
+            message("question"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert_eq!(*models.lock(), expected);
+        if answers {
+            assert_eq!(driver.replies(), ["done"]);
+        }
+    }
 }

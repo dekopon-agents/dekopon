@@ -201,7 +201,7 @@ async fn invited_group(directory: &Path) -> (CurrentGeneration, Arc<FollowTable>
         Vec::new(),
         SystemTime::now(),
     ));
-    let key = routes.routes()[0].follow_key(&Conversation {
+    let key = routes.first_route().follow_key(&Conversation {
         kind: ConversationKind::GroupDirectMessage,
         container: Some(TEAM.into()),
         id: ROOM.into(),
@@ -628,7 +628,7 @@ async fn an_agent_forbidden_to_leave_stays_in_the_chat() {
     let driver = Arc::new(RecordingDriver::default());
     run_session(
         Arc::new(running),
-        generation.load().routes.routes()[0].clone(),
+        generation.load().routes.first_route().clone(),
         message,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )

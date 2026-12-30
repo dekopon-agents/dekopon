@@ -379,35 +379,64 @@ async fn summary_errors_map_to_slot_failures() {
 
 #[tokio::test]
 async fn an_unconfigured_plan_model_stops_its_chain() {
-    for limited in [false, true] {
-        let (_dir, journal) = journal();
-        journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
-        let (resources, script) = resources(Arc::clone(&journal), [], limited);
-        if limited {
-            let mut routes = (*resources.current.load().routes).clone();
-            routes.limited_models.insert("summary".into());
-            resources.current.replace_routes_for_test(Arc::new(routes));
-        }
-        let mut boot = journal.load_summary_tasks(64.try_into().unwrap()).unwrap();
-        assert!(matches!(
-            run(
-                Arc::new(resources),
-                Queued {
-                    task: boot.tasks.pop().unwrap(),
-                    since: Instant::now()
-                },
-                watch::channel(false).1
-            )
-            .await,
-            Next::Stop
-        ));
-        assert!(
-            slots(&journal)
-                .iter()
-                .all(|slot| failed(slot, SummaryFailure::Unconfigured))
-        );
-        assert_eq!(script.calls.load(Ordering::Relaxed), 0);
-    }
+    let (_dir, journal) = journal();
+    journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
+    let (resources, script) = resources(Arc::clone(&journal), [], false);
+    let mut boot = journal.load_summary_tasks(64.try_into().unwrap()).unwrap();
+    assert!(matches!(
+        run(
+            Arc::new(resources),
+            Queued {
+                task: boot.tasks.pop().unwrap(),
+                since: Instant::now()
+            },
+            watch::channel(false).1
+        )
+        .await,
+        Next::Stop
+    ));
+    assert!(
+        slots(&journal)
+            .iter()
+            .all(|slot| failed(slot, SummaryFailure::Unconfigured))
+    );
+    assert_eq!(script.calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn queued_summaries_still_run_after_their_model_gains_a_limit() {
+    use crate::tests::{active_routes, catalog_root, document, resolved};
+    let root = catalog_root();
+    let mut doc = document(root.path());
+    let model = doc["models"]
+        .as_object_mut()
+        .unwrap()
+        .remove("local-qwen")
+        .unwrap();
+    doc["models"]["summary"] = model;
+    doc["metering"]["models"] =
+        serde_json::json!({"summary":{"meters":[{"kind":"fixed","period":"1d","limit":1000}]}});
+    let config = resolved(root.path(), &doc).await;
+    let (_dir, journal) = journal();
+    journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
+    let (resources, script) = resources(Arc::clone(&journal), [Action::Text("ok")], false);
+    resources
+        .current
+        .replace_routes_for_test(Arc::new(active_routes(&config)));
+    let mut boot = journal.load_summary_tasks(64.try_into().unwrap()).unwrap();
+    assert!(matches!(
+        run(
+            Arc::new(resources),
+            Queued {
+                task: boot.tasks.pop().unwrap(),
+                since: Instant::now()
+            },
+            watch::channel(false).1
+        )
+        .await,
+        Next::Continue(_)
+    ));
+    assert_eq!(script.calls.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

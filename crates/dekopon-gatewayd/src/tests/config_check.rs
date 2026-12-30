@@ -218,41 +218,31 @@ async fn run_refuses_with_exactly_the_problem_check_reports() {
 }
 
 #[tokio::test]
-async fn invalid_indicators_have_the_same_check_and_boot_refusal() {
+async fn unused_indicators_warn_in_merged_fragments() {
     let root = temporary();
     let directory = check_fixture(root.path(), "reviewer", &[]);
     let path = directory.join("chat.yaml");
     let mut chat: Value =
         serde_json::from_slice(&fs::read(&path).expect("chat fragment")).expect("json fragment");
     chat["routes"][0]["indicators"] = json!({"progress":"card"});
+    chat["transports"][0]["botTokenEnv"] = json!("PATH");
     fs::write(
         &path,
         serde_json::to_vec(&chat).expect("serialize fragment"),
     )
     .expect("write fragment");
     let report = crate::check(&directory, None, None).await;
-    let boot = crate::run(
-        &directory,
-        futures_util::stream::pending(),
-        Duration::ZERO,
-        32,
-    )
-    .await
-    .expect_err("invalid surface refuses boot");
-    let [problem] = report.problems.as_slice() else {
-        panic!("one check problem: {:?}", report.problems);
-    };
-    assert!(
-        matches!(problem, crate::GatewaydError::Config(ConfigError::Invalid { problems, .. }) if problems.iter().any(|p| matches!(p, ConfigProblem::UnsupportedRouteIndicator { route: 0, surface: "progress", .. })))
-    );
-    assert!(matches!(
-        &boot,
-        crate::GatewaydError::Config(ConfigError::Invalid { .. })
-    ));
-    assert_eq!(
-        dekopon_core::error_chain(&boot),
-        dekopon_core::error_chain(problem)
-    );
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert!(report.warnings.iter().any(|w| matches!(
+        w,
+        crate::CheckWarning::Route(crate::Warning::Unused {
+            route: 0,
+            key: "indicators.progress",
+            ..
+        })
+    )));
+    let (boot, _) = crate::boot_candidate(&directory).await.unwrap();
+    assert_eq!(boot.config.warnings.len(), 1);
 }
 
 #[tokio::test]

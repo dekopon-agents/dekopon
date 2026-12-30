@@ -349,7 +349,7 @@ impl ServingGeneration {
     }
 
     fn routed_agents(&self) -> BTreeSet<&AgentId> {
-        let routes = self.routes.routes().iter();
+        let routes = self.routes.routes();
         routes.map(|route| &route.agent).collect()
     }
 
@@ -776,6 +776,9 @@ impl Gateway {
             _digest: gateway_digest.clone(),
         }));
         candidate.config.emit_effective_indicators();
+        candidate
+            .config
+            .log_route_warnings(&self.active.load().routes);
         self.reload = Some(ReloadState {
             active: Arc::clone(&self.active),
             path,
@@ -2944,6 +2947,9 @@ impl ReloadState {
             _digest: digest.clone(),
         }));
         candidate.config.emit_effective_indicators();
+        candidate
+            .config
+            .log_route_warnings(&self.active.load().routes);
         self.credentials.set_active_models(&candidate.config.models);
         self.gate.resize(candidate.config.sessions.max_concurrent);
         for budget in &candidate.config.metering.budgets {
