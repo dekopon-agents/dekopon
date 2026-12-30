@@ -268,7 +268,7 @@ async fn a_truncated_gap_notice_is_no_evidence_of_a_remembered_root() {
         .memory_knobs
         .as_mut()
         .unwrap()
-        .capture_max_item_bytes = std::num::NonZeroU32::new(64).unwrap();
+        .capture_max_item_bytes = 64;
     fixture.inbound.transport_kind = ChatTransportKind::Slack;
     fixture.inbound.conversation.thread = Some("100".into());
     for id in ["101", "102"] {

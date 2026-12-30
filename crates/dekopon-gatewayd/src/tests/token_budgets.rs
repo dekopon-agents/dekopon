@@ -743,7 +743,7 @@ fn model_retention_preserves_credit_without_keeping_unrelated_calls() {
 
 #[tokio::test]
 async fn check_collects_unknown_zero_unsupported_and_summary_model_limits() {
-    use crate::{config::memory::PolicyProblem, metering::MeteringProblem};
+    use crate::metering::MeteringProblem;
     let root = catalog_root();
     let mut input = document(root.path());
     input["sessions"] = json!({"memory":{"path":"journal"},"assets":{"path":"assets"}});
@@ -765,42 +765,22 @@ async fn check_collects_unknown_zero_unsupported_and_summary_model_limits() {
         ConfigProblem::Metering(MeteringProblem::ZeroLimit {budget, meter:0}),
         ConfigProblem::Metering(MeteringProblem::UnsupportedModelMeter {meter:0,..}),
         ConfigProblem::Metering(MeteringProblem::UnsupportedModelMeter {meter:1,..}),
-        ConfigProblem::MemoryPolicy {problem:PolicyProblem::LimitedSummaryModel {model: summary}, ..}
-    ] if model=="absent" && budget=="metering.models.absent" && summary=="local-qwen"),
+    ] if model=="absent" && budget=="metering.models.absent"),
         "{problems:?}"
-    );
-
-    input["routes"][0]["memory"]["summaries"] = json!({});
-    let mixed = crate::check(write_config(root.path(), &input), None, None).await;
-    let [
-        crate::GatewaydError::Config(ConfigError::Invalid {
-            problems: meters, ..
-        }),
-        crate::GatewaydError::Route(routes),
-    ] = mixed.problems.as_slice()
-    else {
-        panic!("{mixed:?}")
-    };
-    assert_eq!(meters.len(), 4);
-    assert!(
-        matches!(routes.problems.as_slice(), [crate::RouteProblem::MemoryPolicy{problem:PolicyProblem::LimitedSummaryModel{model},..}] if model=="local-qwen")
     );
     input["metering"]["models"] =
         json!({"local-qwen":{"meters":[{"kind":"fixed","period":"1d","limit":1000}]}});
-    let report = crate::check(write_config(root.path(), &input), None, None).await;
-    assert!(
-        matches!(report.problems.as_slice(), [crate::GatewaydError::Route(error)] if matches!(error.problems.as_slice(), [crate::RouteProblem::MemoryPolicy{problem:PolicyProblem::LimitedSummaryModel{model},..}] if model=="local-qwen")),
-        "{report:?}"
-    );
-    input["routes"][0]["model"] = json!("local-qwen");
-    let error = load(root.path(), &input).await.unwrap_err();
-    assert!(reports(&error, |problem| matches!(
-        problem,
-        ConfigProblem::MemoryPolicy {
-            problem: PolicyProblem::LimitedSummaryModel { .. },
-            ..
-        }
-    )));
+    for (model, summary) in [
+        (None, json!({"model":"local-qwen"})),
+        (None, json!({})),
+        (Some("local-qwen"), json!({})),
+    ] {
+        input["routes"][0]["model"] = json!(model);
+        input["routes"][0]["memory"]["summaries"] = summary;
+        let report = crate::check(write_config(root.path(), &input), None, None).await;
+        assert!(report.problems.is_empty(), "{report:?}");
+        assert_eq!(report.warnings.iter().filter(|w| matches!(w, crate::CheckWarning::Route(crate::Warning::UncountedSummaries {route:0,model}) if model=="local-qwen")).count(),1);
+    }
 }
 
 #[tokio::test]

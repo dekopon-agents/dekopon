@@ -1957,7 +1957,7 @@ async fn restored_follows_keep_only_rows_a_journal_recall_follow_route_keyed() {
         });
         let config = resolved(directory.path(), &input).await;
         let bound = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
-        let route = &bound.routes()[0];
+        let route = bound.first_route();
         let conversation = dekopon_broker_protocol::Conversation {
             kind: ConversationKind::Channel,
             container: None,
@@ -2014,7 +2014,7 @@ async fn a_restored_follow_survives_a_selector_edit_and_not_an_agent_change() {
     };
     let config = resolved(directory.path(), &input).await;
     let written = RoutingTable::bind(&config, &catalog).unwrap();
-    let row_key = written.routes()[0].follow_key(&conversation);
+    let row_key = written.first_route().follow_key(&conversation);
     {
         let acquired = acquire(&path);
         acquired
@@ -2033,7 +2033,7 @@ async fn a_restored_follow_survives_a_selector_edit_and_not_an_agent_change() {
         let (durable, _fatal, restored) = crate::acquire_store(&config, &routes).await.unwrap();
         let now = SystemTime::now();
         let table = FollowTable::restored(durable, restored.follows, now);
-        let ticket = table.ticket(&routes.routes()[0].follow_key(&conversation), now);
+        let ticket = table.ticket(&routes.first_route().follow_key(&conversation), now);
         assert_eq!(
             matches!(ticket, FollowTicket::Active { .. }),
             active,

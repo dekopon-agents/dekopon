@@ -438,7 +438,7 @@ impl Room {
     }
 
     fn ticket(&self, message: &InboundMessage) -> FollowTicket {
-        let key = self.routes.routes()[0].follow_key(&message.conversation);
+        let key = self.routes.first_route().follow_key(&message.conversation);
         self.table.ticket(&key, SystemTime::now())
     }
 

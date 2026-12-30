@@ -51,7 +51,7 @@ async fn shown_and_inspected(place: Place) -> [Value; 2] {
         json!({"memory":{"path":root.join("journal")}, "assets":{"path":root.join("assets")}});
     let config = resolved(root, &config).await;
     let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
-    let route = routes.routes()[0].clone();
+    let route = routes.first_route().clone();
     let follows = Arc::new(FollowTable::restored(None, Vec::new(), SystemTime::now()));
     if place.follows {
         let key = route.follow_key(&place.conversation);

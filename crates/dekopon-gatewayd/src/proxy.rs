@@ -195,7 +195,7 @@ pub(crate) fn grants(
             Guest::Listed(models) => Granted::Listed(models.clone()),
             Guest::Inherit => {
                 let mut served = BTreeMap::new();
-                for route in routes.routes().iter().filter(|route| &route.agent == agent) {
+                for route in routes.routes().filter(|route| &route.agent == agent) {
                     served.insert(route.model.name(), route.model.as_ref());
                 }
                 let mut served = served.into_iter();

@@ -2094,7 +2094,7 @@ async fn prefix_scenario() -> Vec<(Vec<String>, Option<usize>)> {
     }
     let knobs = route.memory_knobs.as_mut().unwrap();
     knobs.journal_projection = crate::config::memory::JournalProjection::Ladder;
-    knobs.hot_turns = std::num::NonZeroUsize::new(2).unwrap();
+    knobs.hot_turns = 2;
     knobs.summaries = Some(crate::config::memory::ResolvedSummaries {
         model: crate::config::memory::SummaryModel::Named("summary".to_owned()),
         parts: vec![std::num::NonZeroU32::new(64).unwrap()],
@@ -3600,7 +3600,7 @@ async fn an_unregistered_group_row_lands_and_dedupes_in_its_own_thread_stem() {
         let driver = Arc::new(RoomDriver::default());
         let quoted = "[gateway: room post from u3, not registered here]\n\"09:20\\n\\\"west\\\"\"\n[message truncated by the gateway]";
         route.memory_knobs.as_mut().unwrap().capture_max_item_bytes =
-            std::num::NonZeroU32::new(quoted.len().try_into().unwrap()).unwrap();
+            quoted.len().try_into().unwrap();
         for (attempt, root) in [first, first, second].into_iter().enumerate() {
             let runner = journaled_runner(
                 broker.clone(),
@@ -3686,7 +3686,7 @@ async fn a_private_thread_on_a_journal_route_is_a_room_only_when_invited_or_foll
     };
     table
         .stay_and_write(
-            &routes.routes()[0].follow_key(&invited_thread),
+            &routes.first_route().follow_key(&invited_thread),
             crate::follow::FollowHome::Memory,
             SystemTime::now(),
         )

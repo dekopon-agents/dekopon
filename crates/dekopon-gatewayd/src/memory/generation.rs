@@ -68,12 +68,12 @@ pub(crate) fn report_policy(route: &BoundRoute) {
     let summaries = plan(route, None);
     tracing::info!(
         name: "gateway.memory.policy",
-        { memory.hot_turns = knobs.hot_turns.get(),
+        { memory.hot_turns = knobs.hot_turns,
         memory.summaries.parts = knobs.summaries.as_ref().map_or(0, |plan| plan.parts.len()),
         memory.summaries.model = summaries.as_ref().map(|plan| plan.model.as_str()),
         memory.summaries.max_input_bytes =
             summaries.as_ref().map(|plan| plan.max_input_bytes.get()),
-        memory.capture.max_item_bytes = knobs.capture_max_item_bytes.get(),
+        memory.capture.max_item_bytes = knobs.capture_max_item_bytes,
         memory.selection = match knobs.selection {
             crate::config::memory::Selection::Ladder => "ladder",
             crate::config::memory::Selection::Decider(_) => "decider",

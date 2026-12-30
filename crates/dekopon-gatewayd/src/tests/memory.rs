@@ -1555,7 +1555,7 @@ async fn native_only_restart_preserves_the_openrouter_history_prefix() {
     let mut route = router_route(window());
     let knobs = route.memory_knobs.as_mut().unwrap();
     knobs.journal_projection = NativeOnly;
-    knobs.hot_turns = std::num::NonZeroUsize::MIN;
+    knobs.hot_turns = 1;
     let driver = Arc::new(RecordingDriver::default());
 
     for (index, text) in ["first question", "second question"]

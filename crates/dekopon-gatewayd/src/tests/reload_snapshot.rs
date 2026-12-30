@@ -108,7 +108,8 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
     };
     let mut edited = document(root.path());
     edited["broker"]["serverUid"] = json!(502);
-    edited["sessions"] = json!({"maxConcurrent": 7, "indicators": {"reaction":{"working":"on"}}});
+    edited["sessions"] = json!({"maxConcurrent": 7});
+    edited["transports"][0]["indicators"] = json!({"reaction":{"working":"on"}});
     edited["models"]["local-qwen"]["model"] = json!("changed-qwen");
     edited["telemetry"] = serde_json::Value::Null;
     write_config(root.path(), &edited);

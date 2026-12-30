@@ -52,7 +52,7 @@ async fn a_route_without_limits_binds_the_documented_ones() {
     let directory = temporary();
     let config = resolved(directory.path(), &document(directory.path())).await;
     let table = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
-    let route = &table.routes()[0];
+    let route = table.first_route();
     assert_eq!(route.limits.max_steps, 100);
     assert_eq!(route.limits.max_capability_calls, 256);
     assert_eq!(route.script_timeout, Duration::from_secs(330));
@@ -130,6 +130,8 @@ async fn persistent_memory_defaults_survive_route_binding() {
 async fn journal_less_persistent_memory_warns_once_and_has_no_durable_policy() {
     let directory = temporary();
     let mut input = document(directory.path());
+    input["routes"][0]["memory"] = json!({"forgetAfterMs":100,"forgetting":"on"});
+    input["routes"][0]["limits"] = json!({"maxDurationMs":100,"scriptTimeoutMs":200});
     let second_route = input["routes"][0].clone();
     input["routes"]
         .as_array_mut()
@@ -138,6 +140,11 @@ async fn journal_less_persistent_memory_warns_once_and_has_no_durable_policy() {
     let resolved = load(directory.path(), &input)
         .await
         .expect("window-only configuration");
+    assert!(resolved.warnings.is_empty());
+    assert_eq!(
+        resolved.routes[0].limits.script_timeout(),
+        Duration::from_millis(200)
+    );
     assert!(
         resolved
             .routes
@@ -160,19 +167,24 @@ async fn journal_less_persistent_memory_warns_once_and_has_no_durable_policy() {
 }
 
 #[tokio::test]
-async fn memory_knobs_resolve_with_route_precedence_and_journal_defaults() {
+async fn memory_knobs_resolve_on_routes_with_agent_retention() {
     let directory = temporary();
     let mut input = document(directory.path());
     input["sessions"] = json!({"assets": {"path": "assets"}, "memory": {"path":"journal",
-        "agents": {"reviewer": {"hotTurns": 3, "summaries": {"parts": [100, 400]},
-            "capture": {"maxItemBytes": 4096}}}
+        "agents": {"reviewer": {"retention": {"maxBytes": 4096}}}
     }});
-    let config = load(directory.path(), &input)
-        .await
-        .expect("agent knobs resolve");
+    input["routes"][0]["memory"] = json!({"hotTurns": 3, "summaries": {"parts": [100, 400]},
+            "capture": {"maxItemBytes": 4096}});
+    let config = load(directory.path(), &input).await.unwrap();
+    assert_eq!(
+        config.memory.agents[&config.routes[0].agent]
+            .max_bytes
+            .get(),
+        4096
+    );
     let knobs = config.routes[0].memory_knobs.clone().expect("knobs");
-    assert_eq!(knobs.hot_turns.get(), 3);
-    assert_eq!(knobs.capture_max_item_bytes.get(), 4096);
+    assert_eq!(knobs.hot_turns, 3);
+    assert_eq!(knobs.capture_max_item_bytes, 4096);
     assert_eq!(
         knobs
             .summaries
@@ -200,9 +212,9 @@ async fn memory_knobs_resolve_with_route_precedence_and_journal_defaults() {
             "model": "openai/gpt-6-luna-decisions", "requireProbabilities": false}}});
     let config = load(directory.path(), &input)
         .await
-        .expect("route knobs take precedence");
+        .expect("route knobs resolve");
     let knobs = config.routes[0].memory_knobs.clone().expect("knobs");
-    assert_eq!(knobs.hot_turns.get(), 2);
+    assert_eq!(knobs.hot_turns, 2);
     assert!(knobs.summaries.is_none());
     assert_eq!(
         knobs.forgetting,
@@ -326,8 +338,8 @@ async fn a_memory_path_enables_stored_turns_and_resolves_relative_to_the_config(
         .memory_knobs
         .as_ref()
         .expect("journal defaults");
-    assert_eq!(knobs.hot_turns.get(), 10);
-    assert_eq!(knobs.capture_max_item_bytes.get(), 256 * 1024);
+    assert_eq!(knobs.hot_turns, 10);
+    assert_eq!(knobs.capture_max_item_bytes, 256 * 1024);
     assert!(knobs.summaries.is_none());
     assert_eq!(knobs.selection, crate::config::memory::Selection::Ladder);
 
@@ -366,4 +378,26 @@ fn the_broker_socket_falls_back_to_the_documented_discovery_default() {
         resolved.broker.socket_path,
         PathBuf::from("/run/user/1000/dekopon/broker.sock")
     );
+}
+
+#[tokio::test]
+async fn one_shot_routes_warn_only_about_written_history_settings() {
+    let root = temporary();
+    let mut doc = document(root.path());
+    doc["routes"][0]["memory"] = json!({"mode":"oneShot","idleTimeoutMs":100,"summaries":{}});
+    let config = resolved(root.path(), &doc).await;
+    assert_eq!(config.routes[0].memory, MemoryPolicy::OneShot);
+    assert!(matches!(
+        config.warnings.into_iter().collect::<Vec<_>>().as_slice(),
+        [
+            crate::Warning::Unused {
+                key: "memory.idleTimeoutMs",
+                ..
+            },
+            crate::Warning::Unused {
+                key: "memory.summaries",
+                ..
+            }
+        ]
+    ));
 }

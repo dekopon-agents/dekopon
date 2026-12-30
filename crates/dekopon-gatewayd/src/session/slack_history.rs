@@ -339,7 +339,7 @@ pub(super) fn capture_cap(route: &BoundRoute) -> usize {
         .memory_knobs
         .as_ref()
         .map_or(crate::transport::MAX_INBOUND_TEXT_BYTES, |knobs| {
-            knobs.capture_max_item_bytes.get() as usize
+            knobs.capture_max_item_bytes as usize
         })
 }
 

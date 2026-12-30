@@ -94,10 +94,21 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
         .as_object_mut()
         .unwrap()
         .remove("githubEvents");
-    assert!(reports(
-        &load(directory.path(), &bad).await.unwrap_err(),
-        |p| matches!(p, ConfigProblem::InvalidGithubEvents { route: 0 })
+    let config = load(directory.path(), &bad).await.unwrap();
+    assert!(matches!(
+        config.warnings.first(),
+        Some(crate::Warning::NoEvents { route: 0 })
     ));
+    for events in [json!([]), json!(["pull_request", "pull_request"])] {
+        bad["routes"][0]["githubEvents"] = events;
+        assert!(
+            load(directory.path(), &bad)
+                .await
+                .unwrap()
+                .warnings
+                .is_empty()
+        );
+    }
     for receives in [
         json!({"acme":["issues"],"Acme":["workflow_run"]}),
         json!({"bad/owner":["issues"]}),
@@ -125,12 +136,7 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
             Err(ConfigError::Decode { .. })
         ));
     }
-    for events in [
-        json!(null),
-        json!([]),
-        json!(["pull_request", "pull_request"]),
-        json!(["unknown"]),
-    ] {
+    for events in [json!(null), json!(["unknown"])] {
         let mut bad = doc.clone();
         bad["routes"][0]["githubEvents"] = events;
         assert!(load(directory.path(), &bad).await.is_err());
@@ -172,15 +178,26 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
     bad["transports"].as_array_mut().unwrap().push(json!({
         "name": "dev", "kind": "fauxlack", "server": "acme", "bot": "udekopon"
     }));
-    assert!(reports(
-        &load(directory.path(), &bad).await.unwrap_err(),
-        |problem| matches!(problem, ConfigProblem::InvalidGithubEvents { route: 0 })
+    bad["routes"][0]["conversation"] = json!({"kind":["channel"]});
+    let config = load(directory.path(), &bad).await.unwrap();
+    assert!(config.routes[0].github_events.is_none());
+    assert!(matches!(
+        config.warnings.first(),
+        Some(crate::Warning::Unused {
+            key: "githubEvents",
+            ..
+        })
     ));
     let mut bad = doc.clone();
     bad["routes"][0]["memory"] = json!({"mode": "persistent"});
-    assert!(reports(
-        &load(directory.path(), &bad).await.unwrap_err(),
-        |p| matches!(p, ConfigProblem::GithubRequiresOneShot { .. })
+    let config = load(directory.path(), &bad).await.unwrap();
+    assert_eq!(config.routes[0].memory, MemoryPolicy::OneShot);
+    assert!(matches!(
+        config.warnings.first(),
+        Some(crate::Warning::Unused {
+            key: "memory.mode",
+            ..
+        })
     ));
     let mut bad = doc.clone();
     bad["routes"][0]["conversation"]["ids"] = json!(["owner"]);

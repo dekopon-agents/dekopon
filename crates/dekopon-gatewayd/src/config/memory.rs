@@ -9,6 +9,8 @@ use dekopon_core::AgentId;
 use serde::Deserialize;
 use thiserror::Error;
 
+use super::{MemoryConfig, Warning};
+
 pub(crate) const ATTACHMENT_QUEUE_DIVISOR: usize = 2;
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -101,14 +103,6 @@ fn default_queue() -> NonZeroUsize {
 pub struct AgentMemory {
     #[serde(default)]
     pub retention: Option<AgentRetention>,
-    #[serde(default)]
-    pub hot_turns: Option<NonZeroUsize>,
-    #[serde(default)]
-    pub summaries: Option<SummariesConfig>,
-    #[serde(default)]
-    pub capture: Option<CaptureConfig>,
-    #[serde(default)]
-    pub selection: Option<SelectionConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -137,9 +131,9 @@ pub struct SummaryParts {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default = "default_parts")]
-    pub parts: Vec<NonZeroU32>,
+    pub parts: Vec<u32>,
     #[serde(default = "default_max_input_bytes")]
-    pub max_input_bytes: NonZeroU32,
+    pub max_input_bytes: u32,
     #[serde(default)]
     pub attachments: AttachmentSummaries,
 }
@@ -195,20 +189,18 @@ impl AttachmentSummaries {
     }
 }
 
-fn default_parts() -> Vec<NonZeroU32> {
-    [200, 1024, 4096]
-        .into_iter()
-        .filter_map(NonZeroU32::new)
-        .collect()
+fn default_parts() -> Vec<u32> {
+    vec![200, 1024, 4096]
 }
-fn default_max_input_bytes() -> NonZeroU32 {
-    NonZeroU32::new(128 * 1024).unwrap_or(NonZeroU32::MIN)
+
+const fn default_max_input_bytes() -> u32 {
+    128 * 1024
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct CaptureConfig {
-    pub max_item_bytes: NonZeroU32,
+    pub max_item_bytes: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -239,15 +231,6 @@ pub struct Decider {
     pub require_probabilities: bool,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct KnobOverrides {
-    pub hot_turns: Option<NonZeroUsize>,
-    pub summaries: Option<SummariesConfig>,
-    pub capture: Option<CaptureConfig>,
-    pub selection: Option<SelectionConfig>,
-    pub forgetting: dekopon_agent::memory_tools::Forgetting,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SummaryModel {
     Route,
@@ -263,17 +246,19 @@ pub struct ResolvedSummaries {
 }
 
 impl ResolvedSummaries {
-    pub(crate) fn validate_model(
+    pub(crate) fn doubts(
         &self,
+        route: usize,
         model: Option<&super::ModelConfig>,
         metering: &crate::metering::ResolvedMetering,
         queue: NonZeroUsize,
-    ) -> Vec<PolicyProblem> {
-        let mut problems = Vec::new();
+    ) -> Vec<Warning> {
+        let mut doubts = Vec::new();
         if let Some(model) = model
             && metering.models.contains_key(model.name())
         {
-            problems.push(PolicyProblem::LimitedSummaryModel {
+            doubts.push(Warning::UncountedSummaries {
+                route,
                 model: model.name().to_owned(),
             });
         }
@@ -283,7 +268,11 @@ impl ResolvedSummaries {
             | (Toggle::Off, Toggle::Summarize) => true,
         };
         if enabled && queue.get() < ATTACHMENT_QUEUE_DIVISOR {
-            problems.push(PolicyProblem::AttachmentSummariesNeedQueue { queue: queue.get() });
+            doubts.push(Warning::Unused {
+                route,
+                key: "memory.summaries.attachments",
+                because: "sessions.memory.summaries.queue leaves no room for attachments",
+            });
         }
         match self.attachments.images {
             Toggle::Off => {}
@@ -291,13 +280,15 @@ impl ResolvedSummaries {
                 if let Some(model) = model
                     && !model.accepts_images()
                 {
-                    problems.push(PolicyProblem::ImageSummariesNeedImageModel {
-                        model: model.name().to_owned(),
+                    doubts.push(Warning::Unused {
+                        route,
+                        key: "memory.summaries.attachments.images",
+                        because: "the summary model cannot see images",
                     });
                 }
             }
         }
-        problems
+        doubts
     }
 }
 
@@ -310,9 +301,9 @@ pub enum Selection {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemoryKnobs {
     pub journal_projection: JournalProjection,
-    pub hot_turns: NonZeroUsize,
+    pub hot_turns: usize,
     pub summaries: Option<ResolvedSummaries>,
-    pub capture_max_item_bytes: NonZeroU32,
+    pub capture_max_item_bytes: u32,
     pub selection: Selection,
     pub forgetting: dekopon_agent::memory_tools::Forgetting,
 }
@@ -342,20 +333,10 @@ pub enum PolicyProblem {
     Retention(AgentId),
     #[error("memory field {0} exceeds the supported bound")]
     Bound(&'static str),
-    #[error("hotTurns {hot_turns} exceeds maxTurns {max_turns}")]
-    HotTurns { hot_turns: usize, max_turns: usize },
     #[error("summaries.parts must hold 1 to 255 entries")]
     Parts,
-    #[error(
-        "{model:?} has a token limit. Summaries run outside budgets. Set summaries.model to a model without a limit in metering.models"
-    )]
-    LimitedSummaryModel { model: String },
     #[error("summaries.model names an unknown model")]
     UnknownModel,
-    #[error("image attachment summaries need an image-capable summaries model: {model}")]
-    ImageSummariesNeedImageModel { model: String },
-    #[error("attachment summaries need a summary queue of at least two, got {queue}")]
-    AttachmentSummariesNeedQueue { queue: usize },
     #[error("selection.decider has an empty {0}")]
     Decider(&'static str),
 }
@@ -408,73 +389,105 @@ pub fn resolve_settings(
     })
 }
 
-pub struct KnobInputs<'a> {
-    pub journal_projection: JournalProjection,
-    pub route: &'a KnobOverrides,
-    pub agent: Option<&'a AgentMemory>,
-    pub max_turns: usize,
-    pub models: &'a BTreeSet<String>,
-}
-
-pub fn resolve_knobs(inputs: &KnobInputs<'_>) -> Result<MemoryKnobs, PolicyProblem> {
-    let agent = inputs.agent;
-    let hot_turns = match inputs
-        .route
-        .hot_turns
-        .or_else(|| agent.and_then(|agent| agent.hot_turns))
-    {
-        Some(hot_turns) if hot_turns.get() > inputs.max_turns => {
-            return Err(PolicyProblem::HotTurns {
-                hot_turns: hot_turns.get(),
-                max_turns: inputs.max_turns,
+impl MemoryConfig {
+    pub(super) fn doubts(&self, route: usize, one_shot: bool, group_dm: bool) -> Vec<Warning> {
+        let mut doubts = Vec::new();
+        let unused = |key| Warning::Unused {
+            route,
+            key,
+            because: "one-shot turns keep no history",
+        };
+        for (key, bound) in [
+            ("memory.idleTimeoutMs", self.idle_timeout_ms),
+            ("memory.maxTurns", self.max_turns.map(|n| n as u64)),
+            ("memory.maxBytes", self.max_bytes.map(|n| n as u64)),
+            ("memory.forgetAfterMs", self.forget_after_ms),
+            ("memory.hotTurns", self.hot_turns.map(|n| n as u64)),
+            (
+                "memory.capture.maxItemBytes",
+                self.capture.map(|c| u64::from(c.max_item_bytes)),
+            ),
+        ] {
+            match bound {
+                Some(0) => doubts.push(Warning::Zero { route, key }),
+                Some(_) if one_shot => doubts.push(unused(key)),
+                Some(_) | None => {}
+            }
+        }
+        if one_shot {
+            for (key, present) in [
+                ("memory.level", self.level.is_some()),
+                ("memory.summaries", self.summaries.is_some()),
+                ("memory.selection", self.selection.is_some()),
+                ("memory.forgetting", self.forgetting.is_some()),
+            ] {
+                if present {
+                    doubts.push(unused(key));
+                }
+            }
+        } else if !group_dm && self.level == Some(super::MemoryLevel::Channel) {
+            doubts.push(Warning::Unused {
+                route,
+                key: "memory.level",
+                because: "only group direct messages have threads to pool",
             });
         }
-        Some(hot_turns) => hot_turns,
-        None => {
-            NonZeroUsize::new(DEFAULT_HOT_TURNS.min(inputs.max_turns)).unwrap_or(NonZeroUsize::MIN)
+        if let Some(SummariesConfig::On(parts)) = &self.summaries {
+            if parts.max_input_bytes == 0 {
+                doubts.push(Warning::Zero {
+                    route,
+                    key: "memory.summaries.maxInputBytes",
+                });
+            }
+            if parts.parts.contains(&0) {
+                doubts.push(Warning::Zero {
+                    route,
+                    key: "memory.summaries.parts",
+                });
+            }
         }
-    };
-    let summaries = inputs
-        .route
-        .summaries
-        .clone()
-        .or_else(|| agent.and_then(|agent| agent.summaries.clone()))
-        .unwrap_or(SummariesConfig::Off(Off::Off));
-    let summaries = match summaries {
-        SummariesConfig::Off(Off::Off) => None,
-        SummariesConfig::On(parts) => {
+        doubts
+    }
+}
+
+pub(super) fn resolve_knobs(
+    memory: &mut MemoryConfig,
+    journal_projection: JournalProjection,
+    max_turns: usize,
+    models: &BTreeSet<String>,
+    mut report: impl FnMut(PolicyProblem),
+) -> MemoryKnobs {
+    let summaries = match memory.summaries.take() {
+        None | Some(SummariesConfig::Off(Off::Off)) => None,
+        Some(SummariesConfig::On(parts)) => {
             if parts.parts.is_empty() || parts.parts.len() > usize::from(u8::MAX) {
-                return Err(PolicyProblem::Parts);
+                report(PolicyProblem::Parts);
             }
             let model = match parts.model {
                 None => SummaryModel::Route,
-                Some(name) if !inputs.models.contains(&name) => {
-                    return Err(PolicyProblem::UnknownModel);
+                Some(name) => {
+                    if !models.contains(&name) {
+                        report(PolicyProblem::UnknownModel);
+                    }
+                    SummaryModel::Named(name)
                 }
-                Some(name) => SummaryModel::Named(name),
             };
-            Some(ResolvedSummaries {
-                model,
-                parts: parts.parts,
-                max_input_bytes: parts.max_input_bytes,
-                attachments: parts.attachments,
-            })
+            let parts_kept: Vec<_> = parts
+                .parts
+                .into_iter()
+                .filter_map(NonZeroU32::new)
+                .collect();
+            NonZeroU32::new(parts.max_input_bytes)
+                .filter(|_| !parts_kept.is_empty())
+                .map(|max_input_bytes| ResolvedSummaries {
+                    model,
+                    parts: parts_kept,
+                    max_input_bytes,
+                    attachments: parts.attachments,
+                })
         }
     };
-    let capture_max_item_bytes = inputs
-        .route
-        .capture
-        .or_else(|| agent.and_then(|agent| agent.capture))
-        .map_or(
-            NonZeroU32::new(DEFAULT_CAPTURE_MAX_ITEM_BYTES).unwrap_or(NonZeroU32::MIN),
-            |capture| capture.max_item_bytes,
-        );
-    let selection = match inputs
-        .route
-        .selection
-        .clone()
-        .or_else(|| agent.and_then(|agent| agent.selection.clone()))
-    {
+    let selection = match memory.selection.take() {
         None | Some(SelectionConfig::Ladder(Ladder::Ladder)) => Selection::Ladder,
         Some(SelectionConfig::Decider(DeciderSelection { decider })) => {
             for (field, value) in [
@@ -482,21 +495,25 @@ pub fn resolve_knobs(inputs: &KnobInputs<'_>) -> Result<MemoryKnobs, PolicyProbl
                 ("backend", &decider.backend),
                 ("model", &decider.model),
             ] {
-                if value.trim().is_empty() || value.trim() != value {
-                    return Err(PolicyProblem::Decider(field));
+                if value.trim().is_empty() {
+                    report(PolicyProblem::Decider(field));
                 }
             }
             Selection::Decider(decider)
         }
     };
-    Ok(MemoryKnobs {
-        journal_projection: inputs.journal_projection,
-        hot_turns,
+    MemoryKnobs {
+        journal_projection,
+        hot_turns: memory.hot_turns.unwrap_or(DEFAULT_HOT_TURNS).min(max_turns),
         summaries,
-        capture_max_item_bytes,
+        capture_max_item_bytes: memory
+            .capture
+            .map_or(DEFAULT_CAPTURE_MAX_ITEM_BYTES, |capture| {
+                capture.max_item_bytes
+            }),
         selection,
-        forgetting: inputs.route.forgetting,
-    })
+        forgetting: memory.forgetting.unwrap_or_default(),
+    }
 }
 
 #[cfg(test)]
@@ -526,21 +543,15 @@ mod tests {
             },
             ..SummaryParts::default()
         });
-        for (agent, route, expected) in [
-            (Some(enabled.clone()), None, AttachmentTargets::On),
+        for (summaries, expected) in [
+            (None, AttachmentTargets::Off),
+            (Some(SummariesConfig::Off(Off::Off)), AttachmentTargets::Off),
             (
-                Some(enabled.clone()),
-                Some(SummariesConfig::Off(Off::Off)),
-                AttachmentTargets::Off,
-            ),
-            (
-                Some(enabled.clone()),
                 Some(SummariesConfig::On(SummaryParts::default())),
                 AttachmentTargets::Off,
             ),
-            (None, Some(enabled), AttachmentTargets::On),
+            (Some(enabled), AttachmentTargets::On),
             (
-                None,
                 Some(SummariesConfig::On(SummaryParts {
                     attachments: AttachmentSummaries {
                         images: Toggle::Off,
@@ -551,22 +562,16 @@ mod tests {
                 AttachmentTargets::On,
             ),
         ] {
-            let agent = AgentMemory {
-                summaries: agent,
-                ..AgentMemory::default()
-            };
-            let route = KnobOverrides {
-                summaries: route,
-                ..KnobOverrides::default()
-            };
-            let resolved = resolve_knobs(&KnobInputs {
-                journal_projection: JournalProjection::Ladder,
-                route: &route,
-                agent: Some(&agent),
-                max_turns: 4,
-                models: &BTreeSet::new(),
-            })
-            .unwrap();
+            let resolved = resolve_knobs(
+                &mut MemoryConfig {
+                    summaries,
+                    ..MemoryConfig::default()
+                },
+                JournalProjection::Ladder,
+                4,
+                &BTreeSet::new(),
+                |problem| panic!("{problem}"),
+            );
             assert_eq!(
                 resolved
                     .summaries

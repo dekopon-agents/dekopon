@@ -6167,7 +6167,7 @@ async fn session_turn(
     let capture_cap = knobs
         .as_ref()
         .filter(|_| runner.journal.is_some())
-        .map(|knobs| knobs.capture_max_item_bytes.get() as usize);
+        .map(|knobs| knobs.capture_max_item_bytes as usize);
     let forgetting = knobs
         .as_ref()
         .map_or(dekopon_agent::memory_tools::Forgetting::Off, |knobs| {
@@ -6329,7 +6329,7 @@ async fn session_turn(
                         && let crate::config::memory::Selection::Decider(decider) = &knobs.selection
                         && let Some(record) = crate::memory::project::decider_candidate(
                             &snapshot.records,
-                            knobs.hot_turns.get(),
+                            knobs.hot_turns,
                         )
                     {
                         let now_ms = journal::millis(SystemTime::now());
@@ -6354,7 +6354,7 @@ async fn session_turn(
                             file: &snapshot.file,
                             records: &snapshot.records,
                             prior,
-                            hot_turns: knobs.hot_turns.get(),
+                            hot_turns: knobs.hot_turns,
                             max_turns: window.limits.max_turns,
                             max_bytes: window.limits.max_bytes,
                             model: &model_key,

@@ -493,7 +493,7 @@ fn saved_policy(path: &Path, routes: &RoutingTable) -> RepeatPolicy {
     wake_store(path)
         .durable_for_test()
         .unwrap()
-        .settings(&"alice".parse().unwrap(), &routes.routes()[0].agent)
+        .settings(&"alice".parse().unwrap(), &routes.first_route().agent)
         .unwrap()
         .repeating_wakes(SystemTime::now())
 }
@@ -504,7 +504,7 @@ fn save_choice(path: &Path, routes: &RoutingTable, choice: RepeatChoice) {
         .unwrap()
         .patch_settings(
             &"alice".parse().unwrap(),
-            &routes.routes()[0].agent,
+            &routes.first_route().agent,
             Patch::repeating_wakes(choice),
         )
         .unwrap();
@@ -880,7 +880,7 @@ async fn a_follow_press_saves_only_the_speakers_choice_and_its_turn_respects_a_l
     )
     .await;
     let alice = "alice".parse::<dekopon_core::PrincipalId>().unwrap();
-    let agent = &routes.routes()[0].agent;
+    let agent = &routes.first_route().agent;
     wake_store(path)
         .durable_for_test()
         .unwrap()
@@ -996,7 +996,7 @@ async fn a_failed_choice_write_leaves_the_buttons_for_a_retry_after_restart() {
     let saved = store
         .durable_for_test()
         .unwrap()
-        .settings(&"alice".parse().unwrap(), &routes.routes()[0].agent)
+        .settings(&"alice".parse().unwrap(), &routes.first_route().agent)
         .unwrap();
     assert_eq!(saved.repeating_wakes(SystemTime::now()), RepeatPolicy::Yes);
     assert!(stored_wakes(&store).is_empty());

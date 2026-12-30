@@ -602,7 +602,7 @@ async fn a_one_byte_capture_can_drop_the_receipt_without_reopening_the_spool() {
             ..window()
         },
     );
-    route.memory_knobs.as_mut().unwrap().capture_max_item_bytes = std::num::NonZeroU32::MIN;
+    route.memory_knobs.as_mut().unwrap().capture_max_item_bytes = 1;
     for text in ["first", "again"] {
         run_settled(
             Arc::clone(&runner),
@@ -1498,7 +1498,7 @@ async fn a_cut_output_keeps_the_failure_before_the_receipt_under_every_strategy(
         let mut history = window();
         history.limits.max_bytes = 1536;
         let mut route = persistent_route(model_config(), history);
-        route.memory_knobs.as_mut().unwrap().capture_max_item_bytes = 2048.try_into().unwrap();
+        route.memory_knobs.as_mut().unwrap().capture_max_item_bytes = 2048;
         route.tool_output = Arc::new(strategy);
         for text in ["first", "again"] {
             run_settled(

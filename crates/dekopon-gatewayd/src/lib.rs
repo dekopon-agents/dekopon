@@ -63,9 +63,9 @@ pub use config::{
     CONFIG_API_VERSION, ConfigApiVersion, ConfigError, ConfigProblem, ConversationMatchConfig,
     DEFAULT_FORGET_AFTER, DEFAULT_STOP_WORDS, GatewayChanges, GatewaydConfig,
     HARD_MAX_CONFIG_BYTES, Listener, ListenerOwner, LivenessConfig, LivenessSettings, MemoryConfig,
-    MemoryLevel, MemoryPolicy, MemoryWindow, ProgressSurface, ReactionConfig, ResolvedConfig,
-    ResolvedJournal, ResolvedRoute, ResolvedTelemetry, SeenReaction, TelemetryConfig,
-    TransportConfig, WorkingReaction,
+    MemoryLevel, MemoryMode, MemoryPolicy, MemoryWindow, ProgressSurface, ReactionConfig,
+    ResolvedConfig, ResolvedJournal, ResolvedRoute, ResolvedTelemetry, SeenReaction,
+    TelemetryConfig, TransportConfig, Warning, WorkingReaction,
 };
 pub use probe::{NotProbed, ProbeError, ProbeProblem, ProbeScope};
 pub use routes::{RouteError, RouteProblem};
@@ -724,7 +724,7 @@ async fn acquire_store(
             else {
                 return false;
             };
-            routes.routes().iter().any(|route| {
+            routes.routes().any(|route| {
                 route.follow
                     && route.transport == transport.as_str()
                     && route.stores_memory()
@@ -879,6 +879,8 @@ pub struct CheckReport {
 
 #[derive(Debug, Error)]
 pub enum CheckWarning {
+    #[error(transparent)]
+    Route(#[from] Warning),
     #[error("baseline routes did not bind, so every model is probed")]
     BaselineRoutes {
         #[source]
@@ -973,7 +975,6 @@ impl CheckedRoutes {
                 let agents = self
                     .routes
                     .routes()
-                    .iter()
                     .filter(|route| {
                         route.binds(name)
                             || memory::generation::plan(route, None)
@@ -1091,7 +1092,6 @@ pub(crate) async fn load_candidate_against(
 }
 
 struct ReadSources {
-    meter_errors: Vec<config::ConfigProblem>,
     settings: config::SourceSnapshot,
     catalog_sources: config::SourceSnapshot,
     config: Option<ResolvedConfig>,
@@ -1110,17 +1110,10 @@ fn read_sources(
     let mut reader = service.reader(uid);
     let mut report = CheckReport::default();
     let settings = reader.settings(config_path);
-    let mut meter_errors = Vec::new();
     let mut config = match &settings {
         Ok(sources) => {
-            let (config, refusals) = config::load_settings(
-                config_path,
-                sources,
-                uid,
-                mode,
-                service,
-                (mode == config::LoadMode::Check).then_some(&mut meter_errors),
-            );
+            let (config, refusals) =
+                config::load_settings(config_path, sources, uid, mode, service);
             report
                 .problems
                 .extend(refusals.into_iter().map(GatewaydError::from));
@@ -1129,7 +1122,6 @@ fn read_sources(
         Err(_) => None,
     };
     if probing
-        && meter_errors.is_empty()
         && mode == config::LoadMode::Check
         && let Some(candidate) = &mut config
         && let Err(error) = candidate.load_model_ca_bundles()
@@ -1161,7 +1153,6 @@ fn read_sources(
         config::SourceSnapshot::default()
     });
     ReadSources {
-        meter_errors,
         settings,
         catalog_sources,
         config,
@@ -1247,7 +1238,6 @@ async fn load_candidate_with_service(
     })
     .await;
     let ReadSources {
-        meter_errors,
         settings,
         catalog_sources,
         config,
@@ -1270,19 +1260,6 @@ async fn load_candidate_with_service(
             None
         }
     };
-    let config = if meter_errors.is_empty() {
-        config
-    } else {
-        report.problems.insert(
-            0,
-            config::ConfigError::Invalid {
-                path: config_path,
-                problems: meter_errors,
-            }
-            .into(),
-        );
-        None
-    };
     let prepared = match (&config, &routes) {
         (Some(config), Some(routes)) => {
             if mode == config::LoadMode::Check
@@ -1292,6 +1269,12 @@ async fn load_candidate_with_service(
                 report.warnings.push(CheckWarning::MemoryWithoutJournal);
             }
             if mode == config::LoadMode::Check {
+                report.warnings.extend(
+                    config
+                        .route_warnings(routes)
+                        .cloned()
+                        .map(CheckWarning::Route),
+                );
                 report.warnings.extend(guest_model_warnings(config));
                 if config.durable.is_none()
                     && (!config.metering.budgets.is_empty() || !config.metering.models.is_empty())
