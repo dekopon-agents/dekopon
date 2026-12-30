@@ -325,7 +325,10 @@ impl Children {
         // The child's model call names the parent's conversation, so the thread's cost includes it.
         let mut options = CompletionOptions::default().with_live_text(LiveText::Hidden);
         if let Some(chat) = parent.claim.as_ref().and_then(|claim| claim.scope.as_ref()) {
-            options = options.with_session(agent.clone(), session_conversation(&chat.conversation));
+            options = options.with_session(
+                agent.clone(),
+                session_conversation(&chat.conversation, parent.conversation_id()),
+            );
         }
         let models = Arc::clone(&self.models);
         let metering = Arc::clone(&self.metering);
@@ -2205,6 +2208,7 @@ pub(crate) mod tests {
                 .with_session(
                     "writer".parse().unwrap(),
                     SessionConversation {
+                        history_id: None,
                         kind: "channel",
                         container: Some("T0123ABCD".to_owned()),
                         id: "C0123ABCD".to_owned(),

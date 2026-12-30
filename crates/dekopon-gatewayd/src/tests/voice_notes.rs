@@ -585,8 +585,32 @@ async fn a_failed_listening_call_is_the_tools_error_and_the_turn_goes_on() {
     }
 }
 
-#[tokio::test]
-async fn a_listening_answer_that_drops_partway_is_asked_for_again() {
+#[test]
+fn retrying_a_dropped_listening_answer_keeps_the_conversation_id() {
+    let spans = Messages::of(traced(retry_listening()));
+    let sessions = spans.named("gateway.session");
+    let [session] = sessions.as_slice() else {
+        panic!("one voice note")
+    };
+    let id = attribute(session, "gen_ai.conversation.id").unwrap();
+    let calls = spans.named("model.complete");
+    assert_eq!(calls.len(), 4);
+    for (call, model) in calls
+        .into_iter()
+        .zip(["agent", "listener", "listener", "agent"])
+    {
+        assert_eq!(
+            attribute(call, "gen_ai.request.model").as_deref(),
+            Some(model)
+        );
+        assert_eq!(
+            attribute(call, "gen_ai.conversation.id").as_ref(),
+            Some(&id)
+        );
+    }
+}
+
+async fn retry_listening() {
     use super::failover::{answer_events, dropped_after, streamed};
     let ear = Ear::voice().await;
     let (agent, asked) = model_server(vec![listen_call(json!({"id": 1})), answer("A cat.")]);

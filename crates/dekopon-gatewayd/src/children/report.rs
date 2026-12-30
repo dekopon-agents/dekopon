@@ -15,6 +15,7 @@ use crate::progress::Tally;
 
 pub(crate) fn subagent_span(
     agent: &dekopon_core::AgentId,
+    conversation_id: Option<&str>,
     task: &str,
     model: &str,
     invocation: &dekopon_core::InvocationId,
@@ -24,6 +25,7 @@ pub(crate) fn subagent_span(
         prompt.max_steps = tracing::field::Empty,
         prompt.max_capability_calls = tracing::field::Empty,
         gen_ai.agent.name = %agent,
+        gen_ai.conversation.id = conversation_id,
         gen_ai.operation.name = "invoke_agent",
         subagent.task = %crate::gateway::stop::task_head(task),
         subagent.model = %model,
@@ -255,6 +257,7 @@ fn helper_refusals_keep_their_reason_and_only_faults_turn_red() {
         let result = Err(refusal);
         Ending::of(&result).record(&subagent_span(
             &"writer".parse().unwrap(),
+            None,
             "read",
             "model",
             &"call".parse().unwrap(),

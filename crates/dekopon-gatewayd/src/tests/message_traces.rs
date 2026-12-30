@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn conversation_ids_separate_private_histories_and_skip_refused_turns() {
+    let other = "drn:tel:number::16035550100";
+    let spans = Messages::of(traced(async {
+        let directory = temporary();
+        let mut replies = listings(2, &["cli-probe.upper"]);
+        replies.extend(listings(1, &[]));
+        let (broker, _) = stub_broker(directory.path(), replies).await;
+        let models = ModelScript::new([answer("first"), answer("second")]);
+        let runner = runner(broker, models, 4);
+        let driver = Arc::new(RecordingDriver::default());
+        for sender in [SUBJECT, other, SUBJECT] {
+            run_settled(
+                Arc::clone(&runner),
+                journal_route(),
+                message_from(sender, "hello"),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        assert_eq!(driver.replies(), ["first", "second", UNAUTHORIZED_REPLY]);
+    }));
+    let ids = spans
+        .named("gateway.session")
+        .into_iter()
+        .map(|span| attribute(span, "gen_ai.conversation.id"))
+        .collect::<Vec<_>>();
+    let stem = |sender| private_conversation_key("dev", "dev", sender).journal_stem();
+    assert_eq!(ids, [Some(stem(SUBJECT)), Some(stem(other)), None]);
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[test]
 fn spool_spans_never_record_payload_or_paths() {
     use dekopon_model::asset::DiskBlob;
     let (capture, _guard) = capture_spans();

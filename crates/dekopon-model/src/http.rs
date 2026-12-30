@@ -129,6 +129,7 @@ impl InferenceHttp {
             gen_ai.operation.name = "chat",
             gen_ai.provider.name = provider,
             gen_ai.agent.name = session.map(|session| session.agent.as_str()),
+            gen_ai.conversation.id = conversation.and_then(|conversation| conversation.history_id.as_deref()),
             conversation.id = conversation.map(|conversation| conversation.id.as_str()),
             conversation.kind = conversation.map(|conversation| conversation.kind),
             // Absent parts read as empty, exactly as `gateway.session` writes them.

@@ -3,6 +3,7 @@ use std::{
     fmt,
     num::{NonZeroU32, NonZeroUsize},
     ops::ControlFlow,
+    sync::Arc,
 };
 
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
@@ -775,6 +776,7 @@ pub(crate) struct CompletionSession {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionConversation {
+    pub history_id: Option<Arc<str>>,
     pub kind: &'static str,
     pub container: Option<String>,
     pub id: String,

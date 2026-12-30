@@ -58,6 +58,78 @@ pub(super) fn room_route() -> crate::routes::BoundRoute {
     route
 }
 
+#[test]
+fn conversation_ids_follow_the_room_journal_across_speakers_and_threads() {
+    const OTHER: &str = "1700000000.000003";
+    let messages = [
+        said("u1", ROOT, ROOT, "first"),
+        said("u2", "1700000000.000002", ROOT, "second"),
+        said("u1", OTHER, OTHER, "third"),
+    ];
+    for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
+        let route = level_route(level);
+        let journal = temporary();
+        let spans = Messages::of(traced(async {
+            let directory = temporary();
+            let (broker, _) = stub_broker(
+                directory.path(),
+                principal_listings(&["alice", "bob", "alice"]),
+            )
+            .await;
+            let vendor = memory::vendor(vec![memory::router_answer("ok"); 3]).await;
+            let runner = journaled_runner(
+                broker,
+                Arc::new(memory::Router::new(&vendor)),
+                journal.path(),
+            );
+            for message in &messages {
+                run_settled(
+                    Arc::clone(&runner),
+                    route.clone(),
+                    message.clone(),
+                    Arc::new(RoomDriver::default()),
+                )
+                .await;
+            }
+        }));
+        let sessions = spans.named("gateway.session");
+        let calls = spans.named("model.complete");
+        assert_eq!(sessions.len(), messages.len());
+        assert_eq!(calls.len(), messages.len());
+        for ((session, call), message) in sessions.iter().zip(calls).zip(&messages) {
+            let place = &message.conversation;
+            let stem = room_stem(&route, message, route.session_thread(place));
+            let rows = journal_records(&journal.path().join(&stem).with_extension("jsonl"));
+            assert!(
+                rows.iter()
+                    .any(|(header, _)| header["roomMessage"]["messageId"]
+                        == message.message_id.to_string())
+            );
+            assert_eq!(
+                session.span_context.trace_id(),
+                call.span_context.trace_id()
+            );
+            for span in [*session, call] {
+                for (field, expected) in [
+                    ("gen_ai.conversation.id", stem.as_str()),
+                    ("conversation.id", place.id.as_str()),
+                    ("conversation.thread", place.thread.as_deref().unwrap()),
+                    ("conversation.kind", place.kind.as_str()),
+                    (
+                        "conversation.container",
+                        place.container.as_deref().unwrap(),
+                    ),
+                ] {
+                    assert_eq!(attribute(span, field).as_deref(), Some(expected), "{field}");
+                }
+            }
+        }
+        let id = |index: usize| attribute(sessions[index], "gen_ai.conversation.id");
+        assert_eq!(id(0), id(1));
+        assert_eq!(id(0) == id(2), level == MemoryLevel::Channel);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_group_answers_another_thread_while_two_replies_wait_unless_history_is_pooled() {
     for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
