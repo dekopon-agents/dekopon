@@ -517,8 +517,21 @@ fn contacts_text(contacts: &Value) -> Result<String, ReceiveRefusal> {
     Ok(lines.join("\n"))
 }
 
-fn parse_message_content(message: &Value) -> Option<(&'static str, &'static str, Admission<'_>)> {
-    let content = match message.get("type").and_then(Value::as_str)? {
+fn trace_token(value: &str) -> &str {
+    if !value.is_empty()
+        && value.len() <= 100
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-/".contains(&byte))
+    {
+        value
+    } else {
+        UNKNOWN
+    }
+}
+
+fn parse_message_content(message: &Value) -> Option<(&str, &str, Admission<'_>)> {
+    let (kind, media, admission) = match message.get("type").and_then(Value::as_str)? {
         "text" => {
             let text = message.pointer("/text/body").and_then(Value::as_str)?;
             if text.trim().is_empty() {
@@ -526,7 +539,7 @@ fn parse_message_content(message: &Value) -> Option<(&'static str, &'static str,
             }
             (
                 "text",
-                UNKNOWN,
+                None,
                 Admission {
                     text: Cow::Borrowed(text),
                     asset: Ok(None),
@@ -535,62 +548,47 @@ fn parse_message_content(message: &Value) -> Option<(&'static str, &'static str,
         }
         "image" => {
             let image = &message["image"];
-            (
-                "image",
-                media::declared_mime(image),
-                media::inbound_image(image),
-            )
+            ("image", Some(image), media::inbound_image(image))
         }
         "document" => {
             let document = &message["document"];
             (
                 "document",
-                media::declared_mime(document),
+                Some(document),
                 media::inbound_document(document),
             )
         }
         "audio" => {
             let audio = &message["audio"];
-            (
-                "audio",
-                media::declared_mime(audio),
-                media::inbound_audio(audio),
-            )
+            ("audio", Some(audio), media::inbound_audio(audio))
         }
         "video" => {
             let video = &message["video"];
-            (
-                "video",
-                media::declared_mime(video),
-                media::inbound_video(video),
-            )
+            ("video", Some(video), media::inbound_video(video))
         }
         "sticker" => {
             let sticker = &message["sticker"];
-            (
-                "sticker",
-                media::declared_mime(sticker),
-                media::inbound_sticker(sticker),
-            )
+            ("sticker", Some(sticker), media::inbound_sticker(sticker))
         }
         "location" => (
             "location",
-            UNKNOWN,
+            None,
             Admission::described(location_text(&message["location"])),
         ),
         "contacts" => (
             "contacts",
-            UNKNOWN,
+            None,
             Admission::described(contacts_text(&message["contacts"])),
         ),
         "reaction" | "system" => return None,
-        _ => (
-            UNKNOWN,
-            UNKNOWN,
+        kind => (
+            trace_token(kind),
+            None,
             Admission::refused(ReceiveRefusal::Message(InputRefusal::Unsupported)),
         ),
     };
-    Some(content)
+    let declared_mime = media.map_or(UNKNOWN, |media| media::declared_mime(media, &admission));
+    Some((kind, declared_mime, admission))
 }
 
 fn parse_delivery(
