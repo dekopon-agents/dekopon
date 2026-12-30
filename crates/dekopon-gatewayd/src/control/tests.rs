@@ -3130,6 +3130,7 @@ fn a_helpers_trace_keeps_its_original_task_head_on_pickup() {
     }
     let head = crate::gateway::stop::task_head(&task);
     for span in &runs {
+        assert_eq!(attribute(span, "gen_ai.conversation.id"), None);
         assert_eq!(
             attribute(span, "gen_ai.agent.name").as_deref(),
             Some("writer")

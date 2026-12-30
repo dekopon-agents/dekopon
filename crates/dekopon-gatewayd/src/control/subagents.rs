@@ -937,6 +937,7 @@ async fn run_child(
 ) -> Result<String, (StatusCode, String)> {
     let span = crate::children::subagent_span(
         &parent.origin.route.agent,
+        parent.conversation_id(),
         task.original_task(),
         model,
         &scope.invocation,

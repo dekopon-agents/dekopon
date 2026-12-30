@@ -103,6 +103,11 @@ pub(crate) struct ParentCall {
 }
 
 impl ParentCall {
+    pub(crate) fn conversation_id(&self) -> Option<&str> {
+        let stem = &self.origin.turn.memory;
+        (!stem.is_empty()).then_some(stem)
+    }
+
     fn answers(&self, scope: &Scope) -> bool {
         let Scope {
             principal,

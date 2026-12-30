@@ -1518,6 +1518,59 @@ impl AskingRoom {
 }
 
 #[test]
+fn a_one_shot_conversation_id_reaches_the_helper_and_every_completion() {
+    let spans = Messages::of(traced(async {
+        let directory = temporary();
+        let mounted = Mounted::new(directory.path()).await;
+        let vendor = memory::vendor(vec![
+            memory::router_call("spawn", SPAWN),
+            memory::router_answer("Looks good."),
+            memory::router_answer("Review passed."),
+        ])
+        .await;
+        let runner = runner_with(
+            mounted.broker.clone(),
+            Arc::new(memory::Router::new(&vendor)),
+            4,
+        );
+        let mut inbound = message_from(SUBJECT, "Review my change");
+        inbound.conversation = direct("second");
+        let room = AskingRoom::serve(mounted, runner, routes().await, Arc::default(), inbound);
+        let mut bound = route(&room.routes, "writer");
+        bound.memory = MemoryPolicy::OneShot;
+        bound.memory_knobs = None;
+        room.turn(&bound, room.inbound.clone()).await;
+        room.serving
+            .finish(&[("POST", "/v1/subagents/local-qwen")])
+            .await;
+        room.runner.thread_owner.drain().await;
+        assert_eq!(room.driver.replies(), ["Review passed."]);
+    }));
+    let stem = ConversationKey::private(
+        &"writer".parse().unwrap(),
+        "dev",
+        "second",
+        &SUBJECT.parse().unwrap(),
+    )
+    .journal_stem();
+    for (name, count) in [
+        ("gateway.session", 1),
+        ("gateway.subagent", 1),
+        ("model.complete", 3),
+    ] {
+        let runs = spans.named(name);
+        assert_eq!(runs.len(), count, "{name}");
+        for span in runs {
+            assert_eq!(
+                attribute(span, "gen_ai.conversation.id").as_deref(),
+                Some(stem.as_str()),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
     for parent in [ParentTurn::Running, ParentTurn::Ended] {
         let messages = Messages::of(traced(assert_asks_and_finishes(parent)));

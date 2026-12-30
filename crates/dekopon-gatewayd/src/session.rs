@@ -924,10 +924,12 @@ fn turn_ids(message: &InboundMessage) -> VecDeque<TurnId> {
         .collect()
 }
 
-/// The conversation a model call names on its `model.complete` span, the same parts
-/// `gateway.session` records, so one filter selects a thread's calls.
-pub(crate) fn session_conversation(conversation: &Conversation) -> SessionConversation {
+pub(crate) fn session_conversation(
+    conversation: &Conversation,
+    history_id: Option<&str>,
+) -> SessionConversation {
     SessionConversation {
+        history_id: history_id.map(Arc::from),
         kind: conversation.kind.as_str(),
         container: conversation.container.clone(),
         id: conversation.id.clone(),
@@ -3508,6 +3510,7 @@ async fn run_admitted(
         agent = %route.agent,
         gen_ai.agent.name = %route.agent,
         gen_ai.operation.name = "invoke_agent",
+        gen_ai.conversation.id = tracing::field::Empty,
         conversation.kind = message.conversation.kind.as_str(),
         conversation.container = message.conversation.container.as_deref().unwrap_or_default(),
         conversation.id = message.conversation.id.as_str(),
@@ -4982,6 +4985,8 @@ async fn session_turn(
     // The room scopes both replay and record tools. The live leg still belongs to the sender.
     let room = room_message.as_ref().map(|_| room_key.clone());
     let journal_key = room.as_ref().unwrap_or(&key);
+    let memory_stem = journal_key.journal_stem();
+    tracing::Span::current().record("gen_ai.conversation.id", memory_stem.as_str());
     let grant = GrantDigest::of(&granted);
     let audience = match &room {
         Some(_) => Audience::SlackRoom(grant),
@@ -5128,7 +5133,6 @@ async fn session_turn(
         "gateway.session.cache_key"
     );
 
-    let memory_stem = journal_key.journal_stem();
     let (candidates, chain) = match &thread_model {
         Some(model) => (std::slice::from_ref(model), None),
         None => (route.models(), route.failover.clone()),
@@ -5547,12 +5551,13 @@ async fn session_turn(
     };
     // Built here per request rather than passed to the shared factory, so a cached client's cache
     // key never gets baked in from the first conversation and silently mislabels every later one.
-    let options = CompletionOptions::default()
-        .with_prompt_cache_key(cache_key.clone())
-        .with_session(
-            route.agent.clone(),
-            session_conversation(&message.conversation),
-        );
+    let session_options = CompletionOptions::default().with_session(
+        route.agent.clone(),
+        session_conversation(&message.conversation, Some(&memory_stem)),
+    );
+    let options = session_options
+        .clone()
+        .with_prompt_cache_key(cache_key.clone());
 
     let leg = leg.with_cancel_signal(cancellation.signal());
     let detail = saved_progress_detail(runner, route, message, principal)
@@ -6058,12 +6063,7 @@ async fn session_turn(
     let threads = runner.shell_threads.clone();
     let model_cancel = cancellation.model_watch();
     let listen_model = route.listen_model.clone();
-    let listen_options = CompletionOptions::default()
-        .with_live_text(LiveText::Hidden)
-        .with_session(
-            route.agent.clone(),
-            session_conversation(&message.conversation),
-        );
+    let listen_options = session_options.with_live_text(LiveText::Hidden);
     // Steering interrupts the model watch; like a script, a listening call ends only on a stop.
     let listen_cancel = cancellation.signal().watch();
     let adapter = Arc::clone(&sink);
