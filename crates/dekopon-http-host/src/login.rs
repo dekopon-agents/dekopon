@@ -3,6 +3,7 @@ use std::fmt;
 use dekopon_capability::SecretUseGrant;
 use dekopon_concurrency::{Backpressure, Queue, Receiver, Sender};
 use dekopon_core::{ProviderFailureDetail, SecretDrn};
+use reqwest::Method;
 use tokio::{sync::oneshot, time::timeout};
 
 use super::{
@@ -133,6 +134,27 @@ impl AskedScope {
     }
 }
 
+pub(super) fn select<'a, T>(
+    logins: &'a [T],
+    hosts: impl Fn(&T) -> &[String],
+    host: &str,
+    port: u16,
+    scheme: &str,
+) -> Option<&'a T> {
+    let mut fallback = None;
+    for login in logins {
+        for allowed in hosts(login) {
+            if authority_matches(allowed, host, port, scheme) {
+                if !allowed.starts_with("*.") {
+                    return Some(login);
+                }
+                fallback.get_or_insert(login);
+            }
+        }
+    }
+    fallback
+}
+
 pub struct LoginRequest {
     destination: Destination,
     reply: oneshot::Sender<Result<HostLogin, LoginRefusal>>,
@@ -140,8 +162,9 @@ pub struct LoginRequest {
 
 impl LoginRequest {
     #[must_use]
-    pub fn reaches(&self, allowed: &str) -> bool {
-        self.destination.reaches(allowed)
+    pub fn select<'a, T>(&self, logins: &'a [T], hosts: impl Fn(&T) -> &[String]) -> Option<&'a T> {
+        let Destination { host, port, scheme } = &self.destination;
+        select(logins, hosts, host, *port, scheme)
     }
 
     #[must_use]
@@ -178,7 +201,7 @@ impl HostLogins {
     }
 }
 
-fn refused(refusal: LoginRefusal, asked: AskedScope) -> HttpError {
+pub(super) fn refused(refusal: LoginRefusal, asked: AskedScope) -> HttpError {
     let error = match &refusal {
         LoginRefusal::Unbound { host } => {
             destination_denied(format!("{LOGIN_UNBOUND} for {host}"), LOGIN_UNBOUND)
@@ -270,12 +293,13 @@ impl BufferedHttpClient {
                     .map(|identity| identity.grant.clone());
                 // Installed before any refusal, so the refused address is checked against this key.
                 self.credential = Some(*credential);
-                if secret_raw_path_is_ambiguous(raw_uri) {
+                let assertion = self.assertion_scope();
+                if secret_raw_path_is_ambiguous(raw_uri, assertion) {
                     return Err(ambiguous_path());
                 }
-                let assertion = self.assertion_scope();
                 check_attested_body(
                     assertion,
+                    &prepared.method,
                     streamed,
                     single_content_type(&prepared.headers),
                     &prepared.body,
@@ -291,19 +315,31 @@ impl BufferedHttpClient {
 
 pub(super) fn check_attested_body(
     assertion: Option<&AssertionScope>,
+    method: &Method,
     streamed: bool,
     content_type: Option<&str>,
     body: &[u8],
 ) -> Result<(), HttpError> {
-    if assertion.is_some_and(AssertionScope::carries_body)
-        && (streamed
-            || !content_type.is_some_and(dekopon_core::strict_json::is_json)
-            || dekopon_core::strict_json::object(body).is_err())
+    if assertion.is_none_or(|scope| scope.aws.is_some())
+        || (body.is_empty() && !matches!(*method, Method::POST | Method::PATCH))
     {
-        return Err(http_error(
-            ErrorCode::Denied,
-            "an attested request body must be a strict JSON object",
-        ));
+        return Ok(());
+    }
+    let deny = |message: &str| http_error(ErrorCode::Denied, message);
+    if streamed {
+        return Err(deny("send a buffered body with an attested request"));
+    }
+    let media = content_type
+        .ok_or_else(|| deny("send exactly one content-type with an attested request body"))?
+        .trim()
+        .parse::<mime::Mime>()
+        .map_err(|error| deny(&format!("send a valid content-type: {error}")))?;
+    if dekopon_core::strict_json::is_json(media.essence_str()) {
+        dekopon_core::strict_json::object(body).map_err(|error| {
+            deny(&format!(
+                "send application/json as a strict JSON object: {error}"
+            ))
+        })?;
     }
     Ok(())
 }
@@ -322,7 +358,11 @@ pub(super) fn check_scope(
         }
         asked.within(secret, AskedLogin::Sends(secret.secret.clone()))?;
     }
-    if assertion.is_some_and(|scope| !scope.permits(request, streamed)) {
+    if assertion.is_some()
+        && (request.url.scheme() != "https"
+            || streamed
+            || (matches!(request.method, Method::GET | Method::HEAD) && !request.body.is_empty()))
+    {
         return Err(http_error(
             ErrorCode::Denied,
             "request is outside the assertion scope",
@@ -416,11 +456,10 @@ mod tests {
     }
 
     async fn answer_each_host(mut asked: Receiver<LoginRequest>, grants: &[SecretUseGrant]) {
+        let pairs = grants.iter().zip(KEYS).collect::<Vec<_>>();
         while let Some(request) = asked.recv().await {
-            let (grant, key) = grants
-                .iter()
-                .zip(KEYS)
-                .find(|(grant, _)| request.reaches(&grant.allowed_hosts[0]))
+            let (grant, key) = request
+                .select(&pairs, |(grant, _)| &grant.allowed_hosts)
                 .expect("a login for this host");
             let key = SecretBytes::new(key.as_bytes().to_vec());
             let credential = match grant.header {
@@ -584,7 +623,7 @@ mod tests {
 
         let (sent, ()) = tokio::join!(client.send(request(&server)), async {
             let asked = requests.recv().await.expect("a login request");
-            assert!(asked.reaches(server.authority()));
+            assert!(asked.destination.reaches(server.authority()));
             let host = asked.host();
             asked.answer(Err(LoginRefusal::Unbound { host }));
         });

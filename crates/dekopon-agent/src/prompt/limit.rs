@@ -1,6 +1,6 @@
 use std::{fmt, time::Duration};
 
-use dekopon_model_token_governor::Refusal;
+use dekopon_model_token_governor::{BudgetOwner, Refusal};
 
 use super::{DECLINE_REPLY_TOOL_NAME, PromptError};
 
@@ -14,7 +14,12 @@ pub enum Limit {
 impl Limit {
     pub(super) fn closing_note(&self, may_decline: bool) -> String {
         let reached = match self {
-            Self::Tokens(_) => "You have reached your token budget".to_owned(),
+            Self::Tokens(refusal) => match &refusal.owner {
+                BudgetOwner::Agent(_) => "You have reached your token budget".to_owned(),
+                BudgetOwner::Model(name) => {
+                    format!("You have reached the token budget for model {name}")
+                }
+            },
             Self::Steps { maximum } => {
                 format!("You have reached the limit of {maximum} steps for one message")
             }

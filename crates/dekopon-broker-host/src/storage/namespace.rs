@@ -1,4 +1,5 @@
 use super::*;
+use crate::bindings::dekopon::storage::durable_files as durable;
 
 impl durable::HostFile for StoreState {
     async fn read_at(
@@ -200,9 +201,9 @@ fn map_durable_error(error: StorageHostError) -> durable::StorageError {
         StorageHostError::PermissionDenied | StorageHostError::GrantHostMismatch => {
             durable::StorageError::PermissionDenied
         }
-        StorageHostError::QuotaExceeded | StorageHostError::Arithmetic => {
-            durable::StorageError::QuotaExceeded
-        }
+        StorageHostError::Limit(_)
+        | StorageHostError::QuotaExceeded
+        | StorageHostError::Arithmetic => durable::StorageError::QuotaExceeded,
         StorageHostError::Busy => durable::StorageError::Busy,
         StorageHostError::Timeout => durable::StorageError::Timeout,
         StorageHostError::Unsupported => durable::StorageError::Unsupported,

@@ -35,7 +35,7 @@ pub(crate) const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/re
 pub struct CodexClient {
     name: String,
     model: String,
-    identity: dekopon_concurrency::RwLock<ModelKey>,
+    identity: dekopon_concurrency::RwLock<Option<ModelKey>>,
     credential: Arc<CredentialFile>,
     http: InferenceHttp,
     refresh: RefreshClient,
@@ -100,10 +100,7 @@ impl CodexClient {
         let http = InferenceHttp::new(timeout, extra_ca_bundles)?;
         Ok(Self {
             name: model.clone(),
-            identity: dekopon_concurrency::RwLock::new(
-                "codex.identity",
-                ModelKey::new(crate::model::Backend::Codex, &model),
-            ),
+            identity: dekopon_concurrency::RwLock::new("codex.identity", None),
             model,
             credential,
             refresh: RefreshClient::new(http.client(), timeout),
@@ -114,7 +111,14 @@ impl CodexClient {
     }
 
     pub fn model_key(&self) -> crate::model::ModelKey {
-        self.identity.read().clone()
+        self.identity
+            .read()
+            .clone()
+            .unwrap_or_else(|| self.configured_key())
+    }
+
+    fn configured_key(&self) -> ModelKey {
+        ModelKey::new(crate::model::Backend::Codex, &self.model)
     }
 
     #[must_use]
@@ -287,15 +291,18 @@ impl CodexClient {
             .inspect_err(|_| record_phase(FailurePhase::ReadingBody))?;
         tracing::Span::current().record("output.partial", false);
         if let Some(key) = turn.model_key() {
-            *self.identity.write() = key.clone();
+            *self.identity.write() = Some(key.clone());
         }
         Ok(turn)
     }
 }
 
 impl crate::inference::ReplayModel for CodexClient {
-    fn resolved_key(&self) -> ModelKey {
-        self.model_key()
+    fn resolved_key(&self, options: &crate::model::CompletionOptions) -> ModelKey {
+        self.identity
+            .read()
+            .clone()
+            .unwrap_or_else(|| options.initial_key(self.configured_key()))
     }
     async fn exchange<'a>(
         &'a self,
@@ -319,7 +326,7 @@ impl Provider for CodexClient {
         self.http
             .generation(
                 (&self.name, &self.model),
-                "chatgpt-subscription",
+                crate::model::Backend::Codex,
                 "codex-responses",
                 request.options,
                 async {
@@ -619,7 +626,7 @@ impl CodexReducer<'_> {
                 return Err(ProtocolFailure::ContinuationMismatch.into());
             }
             if self.reported_model.is_none() {
-                tracing::Span::current().record("model.returned", model.as_str());
+                tracing::Span::current().record("gen_ai.response.model", model.as_str());
                 self.reported_model = Some(model);
                 if observe(StreamEvent::ModelVerified).is_break() {
                     return Err(InferenceError::Cancelled);
@@ -822,7 +829,7 @@ impl CodexReducer<'_> {
                             }
                         }
                         WirePart::Unknown(kind) => {
-                            tracing::debug!(event = "unknown_content_part_skipped", kind = %self.secrets.sanitize(kind), "unknown.content.part.skipped");
+                            tracing::debug!(name: "unknown.content.part.skipped", kind = %self.secrets.sanitize(kind), "unknown.content.part.skipped");
                         }
                     }
                 }
@@ -1538,6 +1545,19 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let body: serde_json::Value =
             serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        crate::trace_capture::assert_answer(
+            &span,
+            "chatgpt-subscription",
+            "openai",
+            ("gpt-test", "gpt-test"),
+            &[
+                ("gen_ai.usage.input_tokens", 23),
+                ("gen_ai.usage.cache_read.input_tokens", 5),
+                ("gen_ai.usage.output_tokens", 3),
+                ("gen_ai.usage.reasoning.output_tokens", 1),
+                ("usage.total_tokens", 26),
+            ],
+        );
         crate::trace_capture::assert_tool_options(&span, &body);
     }
 
@@ -1622,24 +1642,28 @@ mod tests {
                 turn.content.is_some()
             );
             assert_eq!(
-                capture.field("usage.input_tokens"),
+                capture.field("gen_ai.usage.input_tokens"),
                 turn.usage
                     .and_then(|u| u.input_tokens)
                     .map(|n| n.to_string())
             );
             assert_eq!(
-                capture.field("usage.cached_input_tokens"),
+                capture.field("gen_ai.usage.cache_read.input_tokens"),
                 turn.usage
                     .and_then(|u| u.cached_input_tokens)
                     .map(|n| n.to_string())
             );
             assert_eq!(
-                capture.field("usage.reasoning_output_tokens"),
+                capture.field("gen_ai.usage.reasoning.output_tokens"),
                 turn.usage
                     .and_then(|u| u.reasoning_output_tokens)
                     .map(|n| n.to_string())
             );
-            assert!(capture.field("usage.cache_write_tokens").is_none());
+            assert!(
+                capture
+                    .field("gen_ai.usage.cache_write.input_tokens")
+                    .is_none()
+            );
             assert_eq!(turn.usage.is_some(), transcript.contains("\"usage\""));
             if turn.usage.is_none() {
                 assert!(!capture.text().contains("usage."));
@@ -1817,7 +1841,7 @@ mod tests {
             &trace,
             &["synthetic-access-initial", "synthetic-access-rotated"],
         );
-        assert!(trace.text().contains("model.returned"));
+        assert!(trace.text().contains("gen_ai.response.model"));
         assert_eq!(server.requests.lock().len(), 2);
     }
 
@@ -2097,7 +2121,6 @@ mod tests {
     async fn an_empty_plan_or_a_full_context_is_classed_by_code_or_type_and_a_plan_reset_is_a_wait()
     {
         use crate::error::FailureClass::{ContextTooLong, OutOfCredit};
-        use tracing::instrument::WithSubscriber as _;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2166,16 +2189,23 @@ mod tests {
             ),
         ] {
             let failed = serde_json::json!({"type":"response.failed","response":{"error":error}});
-            for response in [
-                MockResponse::failure(status, serde_json::json!({"error":error})),
-                MockResponse::sse(&format!("data: {failed}\n\n")),
+            for (http_status, response) in [
+                (
+                    status,
+                    MockResponse::failure(status, serde_json::json!({"error":error})),
+                ),
+                (200, MockResponse::sse(&format!("data: {failed}\n\n"))),
             ] {
                 let (_directory, _server, client) = fixture(vec![response]);
                 let trace = crate::trace_capture::TraceCapture::default();
-                let failure = generate(&client, &control())
-                    .with_subscriber(trace.subscriber())
-                    .await
-                    .unwrap_err();
+                let (result, span) = trace.export(generate(&client, &control())).await;
+                let failure = result.unwrap_err();
+                crate::trace_capture::assert_http_outcome(
+                    &span,
+                    http_status,
+                    "over_limit",
+                    opentelemetry::trace::Status::Unset,
+                );
                 assert_eq!(failure.class(), class, "{error}");
                 assert_eq!(
                     trace.field("error.class"),
@@ -2630,16 +2660,13 @@ mod tests {
         let changed = include_str!("fixtures/codex-answer.sse").replace("gpt-test", "reported-b");
         let (_directory_b, server_b, mut client_b) = fixture(vec![MockResponse::sse(&changed)]);
         client_b.model = "configured-b".to_owned();
-        client_b.identity = dekopon_concurrency::RwLock::new(
-            "codex.identity",
-            ModelKey::new(crate::model::Backend::Codex, "configured-b"),
-        );
+        let history = crate::model::history::restored(&[crate::model::assistant_message(&first)]);
         let answer = client_b
             .generate(
                 GenerateRequest {
-                    messages: &[crate::model::assistant_message(&first)],
+                    messages: &history,
                     tools: &[],
-                    options: &CompletionOptions::default(),
+                    options: &CompletionOptions::default().with_helper_history(&history),
                 },
                 &mut |_| ControlFlow::Continue(()),
                 &control(),

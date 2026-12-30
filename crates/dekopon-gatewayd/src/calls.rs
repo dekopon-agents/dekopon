@@ -1,30 +1,37 @@
 use std::{collections::HashMap, sync::Arc};
 
 use dekopon_agent::{CallStart, CallWatch, IdSequence, ProgressSink};
-use dekopon_broker_protocol::{Attestation, WorkSink, gateway_control::Scope};
+use dekopon_broker_protocol::{Attestation, gateway_control::Scope};
 use dekopon_concurrency::Mutex;
 use dekopon_core::{InvocationId, PrincipalId};
 use dekopon_process::{JobId, SubagentId, TreeContext};
 
 use crate::{
+    children::{HelperId, HelperTurn, Histories},
     config::ModelConfig,
     progress::Tally,
     routes::{BoundRoute, RoutingTable},
 };
 
 pub(crate) struct LiveCalls {
+    pub(crate) histories: Histories,
     calls: Mutex<HashMap<InvocationId, Vec<Arc<ParentCall>>>>,
 }
 
 impl Default for LiveCalls {
     fn default() -> Self {
-        Self {
-            calls: Mutex::new("calls.live", HashMap::new()),
-        }
+        Self::new(Histories::default())
     }
 }
 
 impl LiveCalls {
+    pub(crate) fn new(histories: Histories) -> Self {
+        Self {
+            histories,
+            calls: Mutex::new("calls.live", HashMap::new()),
+        }
+    }
+
     pub(crate) fn parent(&self, scope: &Scope) -> Option<Arc<ParentCall>> {
         self.calls
             .lock()
@@ -65,17 +72,20 @@ impl Caller {
         }
     }
 
-    // A subagent cannot start jobs, so its own spawn blocks it, as a turn's does.
-    pub(crate) fn child(self, number: impl FnOnce(JobId) -> Option<SubagentId>) -> Option<Self> {
-        Some(Self::Subagent(match self {
-            Self::Job(id) => Parent::Free(number(id)?),
+    pub(crate) fn child(self, id: HelperId) -> Self {
+        Self::Subagent(match self {
+            Self::Job(job) => Parent::Free(SubagentId::new(job, id.0)),
             Self::Turn | Self::Subagent(_) => Parent::Blocked(self.job()),
-        }))
+        })
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct Origin {
+    pub(crate) assets: Option<Arc<crate::asset::SessionAssets>>,
+    pub(crate) notes: Arc<Mutex<dekopon_agent::prompt::ScriptNotes>>,
+    pub(crate) turn: Arc<HelperTurn>,
+    pub(crate) parent: Option<HelperId>,
     pub(crate) caller: Caller,
     pub(crate) identifiers: IdSequence,
     pub(crate) route: BoundRoute,
@@ -87,20 +97,24 @@ pub(crate) struct Origin {
 pub(crate) struct ParentCall {
     pub(crate) claim: Option<Attestation>,
     pub(crate) principal: Option<PrincipalId>,
-    pub(crate) work: Option<WorkSink>,
     pub(crate) tree: TreeContext,
     pub(crate) origin: Arc<Origin>,
     pub(crate) model: Arc<ModelConfig>,
 }
 
 impl ParentCall {
+    pub(crate) fn conversation_id(&self) -> Option<&str> {
+        let stem = &self.origin.turn.memory;
+        (!stem.is_empty()).then_some(stem)
+    }
+
     fn answers(&self, scope: &Scope) -> bool {
         let Scope {
             principal,
             subject,
             agent,
             transport,
-            transport_kind: _,
+            transport_kind,
             conversation,
             invocation: _,
             provider: _,
@@ -110,7 +124,9 @@ impl ParentCall {
                 claim.subjects.name() == subject
                     && &claim.agent == agent
                     && claim.scope.as_ref().is_some_and(|chat| {
-                        &chat.transport == transport && &chat.conversation == conversation
+                        &chat.transport == transport
+                            && &chat.kind == transport_kind
+                            && &chat.conversation == conversation
                     })
             })
     }
@@ -123,24 +139,10 @@ enum Running {
     Selected(Arc<ModelConfig>),
 }
 
-pub(crate) struct Watch {
+struct Watch {
     calls: Arc<LiveCalls>,
     origin: Arc<Origin>,
     running: Running,
-}
-
-impl Watch {
-    pub(crate) fn child(
-        calls: Arc<LiveCalls>,
-        origin: Arc<Origin>,
-        model: Arc<ModelConfig>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            calls,
-            origin,
-            running: Running::Selected(model),
-        })
-    }
 }
 
 impl CallWatch for Watch {
@@ -155,7 +157,6 @@ impl CallWatch for Watch {
             model,
             claim: call.claim.cloned(),
             principal: call.principal.cloned(),
-            work: call.work.cloned(),
             tree: call.tree.clone(),
             origin: Arc::clone(&self.origin),
         });
@@ -193,11 +194,15 @@ impl Drop for Registered {
 
 #[derive(Clone)]
 pub(crate) struct TurnCalls {
-    live: Arc<LiveCalls>,
+    pub(crate) assets: Option<Arc<crate::asset::SessionAssets>>,
+    pub(crate) notes: Arc<Mutex<dekopon_agent::prompt::ScriptNotes>>,
+    pub(crate) turn: Arc<HelperTurn>,
+    pub(crate) live: Arc<LiveCalls>,
     routes: Arc<RoutingTable>,
     running: Running,
     caller: Caller,
-    tally: Arc<Tally>,
+    parent: Option<HelperId>,
+    pub(crate) tally: Arc<Tally>,
 }
 
 impl TurnCalls {
@@ -205,9 +210,31 @@ impl TurnCalls {
         Self {
             live,
             routes,
+            assets: None,
+            notes: Arc::new(Mutex::new("turn.notes", Default::default())),
+            turn: Arc::default(),
             running: Running::Configured,
             caller: Caller::Turn,
+            parent: None,
             tally: Arc::default(),
+        }
+    }
+
+    pub(crate) fn for_child(
+        live: Arc<LiveCalls>,
+        origin: &Origin,
+        model: Arc<ModelConfig>,
+    ) -> Self {
+        Self {
+            live,
+            routes: Arc::clone(&origin.routes),
+            assets: origin.assets.clone(),
+            notes: Arc::clone(&origin.notes),
+            turn: Arc::clone(&origin.turn),
+            running: Running::Selected(model),
+            caller: origin.caller,
+            parent: origin.parent,
+            tally: Arc::clone(&origin.tally),
         }
     }
 
@@ -228,8 +255,11 @@ impl TurnCalls {
         sender
     }
 
-    pub(crate) fn freeze_for_job(&mut self, id: JobId) {
+    pub(crate) fn freeze_for_job(&mut self, id: JobId, tally: Arc<Tally>) {
+        self.tally = tally;
         self.caller = Caller::Job(id);
+        let notes = self.notes.lock().for_job();
+        self.notes = Arc::new(Mutex::new("job.notes", notes));
         if let Running::Turn(current) = &self.running {
             let model = Arc::clone(&current.borrow());
             self.running = Running::Selected(model);
@@ -246,7 +276,11 @@ impl TurnCalls {
             calls: Arc::clone(&self.live),
             running: self.running.clone(),
             origin: Arc::new(Origin {
+                assets: self.assets.clone(),
                 caller: self.caller,
+                notes: Arc::clone(&self.notes),
+                turn: Arc::clone(&self.turn),
+                parent: self.parent,
                 identifiers: identifiers.clone(),
                 route: route.clone(),
                 routes: Arc::clone(&self.routes),
@@ -450,7 +484,6 @@ mod tests {
                 tree: &tree,
                 claim: Some(&claim),
                 principal: Some(&"alice".parse().unwrap()),
-                work: None,
             });
             (scope_of(&claim, "alice", &invocation), registered)
         };

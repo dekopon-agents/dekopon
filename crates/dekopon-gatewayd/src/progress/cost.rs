@@ -1,8 +1,8 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use dekopon_concurrency::Mutex;
 use dekopon_model::inference::{AttemptOutcome, AttemptTiming};
-use dekopon_model_token_governor::Cost;
+use dekopon_model_token_governor::{Cost, ModelUsage};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Spent {
@@ -11,19 +11,26 @@ pub(super) struct Spent {
 }
 
 impl Spent {
-    fn of(outcome: AttemptOutcome, timing: AttemptTiming) -> Self {
-        let (usage, paid) = match outcome {
-            AttemptOutcome::Succeeded(usage) => (usage, true),
+    fn of(outcome: AttemptOutcome, timing: AttemptTiming) -> Option<(Self, Option<ModelUsage>)> {
+        let usage = match outcome {
             // A call refused before it began to answer is not charged, so it leaves no gap.
-            AttemptOutcome::Cancelled(usage) | AttemptOutcome::Failed(usage) => {
-                (usage, usage.is_some() || timing.first_content.is_some())
+            AttemptOutcome::Cancelled(None) | AttemptOutcome::Failed(None)
+                if timing.first_content.is_none() =>
+            {
+                return None;
             }
+            AttemptOutcome::Succeeded(usage)
+            | AttemptOutcome::Cancelled(usage)
+            | AttemptOutcome::Failed(usage) => usage,
         };
         let priced = usage.and_then(|usage| usage.cost);
-        Self {
-            priced,
-            unpriced: paid && priced.is_none(),
-        }
+        Some((
+            Self {
+                priced,
+                unpriced: priced.is_none(),
+            },
+            usage,
+        ))
     }
 
     fn and(self, other: Self) -> Self {
@@ -62,30 +69,170 @@ fn printed(dollars: f64) -> String {
 }
 
 #[derive(Clone, Copy, Default)]
+pub(crate) struct Usage {
+    pub(crate) tokens: Option<u64>,
+    pub(crate) cached: Option<u64>,
+    pub(crate) pending: bool,
+    pub(crate) dollars: Option<f64>,
+}
+
+pub(super) fn tokens(usage: ModelUsage) -> Option<u64> {
+    usage
+        .total_tokens
+        .or_else(|| usage.input_tokens?.checked_add(usage.output_tokens?))
+}
+
+#[derive(Clone, Copy, Default)]
+enum Reported {
+    #[default]
+    NoCalls,
+    Total(u64),
+    Unknown,
+}
+
+impl Reported {
+    fn add(&mut self, count: Option<u64>) {
+        *self = match *self {
+            Self::NoCalls => count,
+            Self::Total(n) => count.and_then(|m| n.checked_add(m)),
+            Self::Unknown => None,
+        }
+        .map_or(Self::Unknown, Self::Total);
+    }
+
+    fn total(self) -> Option<u64> {
+        match self {
+            Self::Total(n) => Some(n),
+            Self::NoCalls | Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Default)]
 struct Sums {
+    activity: crate::summary::Activity,
+    pending: bool,
+    reported: Reported,
+    cached: Reported,
     own: Spent,
     helpers: Spent,
     working: u32,
+    children: Spent,
+    pending_helpers: u32,
 }
 
-pub(crate) struct Tally(Mutex<Sums>);
+pub(crate) struct Tally {
+    sums: Mutex<Sums>,
+    job: Option<Job>,
+}
+
+struct Job {
+    parent: Weak<Tally>,
+    footer: Weak<Tally>,
+}
 
 impl Default for Tally {
     fn default() -> Self {
-        Self(Mutex::new("progress.cost", Sums::default()))
+        Self {
+            sums: Mutex::new("progress.cost", Sums::default()),
+            job: None,
+        }
     }
 }
 
 impl Tally {
+    pub(crate) fn update(&self, f: impl FnOnce(&mut crate::summary::Activity)) {
+        f(&mut self.sums.lock().activity);
+    }
+
+    pub(crate) fn job(self: &Arc<Self>) -> Arc<Self> {
+        Arc::new(Self {
+            job: Some(Job {
+                parent: Arc::downgrade(self),
+                footer: self
+                    .job
+                    .as_ref()
+                    .map_or_else(|| Arc::downgrade(self), |job| Weak::clone(&job.footer)),
+            }),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn summary(&self) -> crate::summary::Activity {
+        self.finish(None)
+    }
+
+    fn finish(&self, helper_of: Option<&Self>) -> crate::summary::Activity {
+        let mut sums = self.sums.lock();
+        let mut activity = std::mem::take(&mut sums.activity);
+        let spent = sums.own.and(sums.children);
+        activity.cost = spent.dollars();
+        activity.incomplete |= spent.unpriced || sums.pending || sums.pending_helpers > 0;
+        drop(sums);
+        let starter = self.job.as_ref().and_then(|job| job.parent.upgrade());
+        if let Some(parent) = helper_of.or(starter.as_deref()) {
+            let mut parent = parent.sums.lock();
+            parent.children = parent.children.and(spent);
+            parent.activity.add_tokens(activity.tokens);
+            parent.activity.incomplete |= activity.incomplete;
+            for model in &activity.models {
+                parent.activity.model(model);
+            }
+            if helper_of.is_some() {
+                parent.pending_helpers = parent.pending_helpers.saturating_sub(1);
+                parent
+                    .activity
+                    .child_traces
+                    .append(&mut activity.child_traces);
+            }
+        }
+        activity
+    }
+
+    pub(crate) fn admitted(&self) {
+        self.sums.lock().pending = true;
+    }
+
+    pub(crate) fn usage(&self) -> Usage {
+        let sums = self.sums.lock();
+        Usage {
+            tokens: sums.reported.total(),
+            cached: sums.cached.total(),
+            pending: sums.pending,
+            dollars: sums.own.dollars().filter(|_| !sums.own.unpriced),
+        }
+    }
+
     pub(crate) fn call(&self, outcome: AttemptOutcome, timing: AttemptTiming) {
-        let mut sums = self.0.lock();
-        sums.own = sums.own.and(Spent::of(outcome, timing));
+        let mut sums = self.sums.lock();
+        sums.pending = false;
+        let Some((spent, usage)) = Spent::of(outcome, timing) else {
+            sums.activity.incomplete = true;
+            return;
+        };
+        sums.own = sums.own.and(spent);
+        sums.activity.add_tokens(usage.and_then(tokens));
+        sums.reported.add(usage.and_then(tokens));
+        sums.cached.add(usage.and_then(|u| u.cached_input_tokens));
     }
 
     pub(crate) fn helper(self: &Arc<Self>) -> Helper {
-        let mut sums = self.0.lock();
-        sums.working = sums.working.saturating_add(1);
+        {
+            let mut sums = self.sums.lock();
+            sums.pending_helpers = sums.pending_helpers.saturating_add(1);
+        }
+        // The footer counts helpers as they run, even in jobs that outlive the summary.
+        let footer = self
+            .job
+            .as_ref()
+            .and_then(|job| job.footer.upgrade())
+            .unwrap_or_else(|| Arc::clone(self));
+        {
+            let mut sums = footer.sums.lock();
+            sums.working = sums.working.saturating_add(1);
+        }
         Helper {
+            footer,
             parent: Arc::clone(self),
             tally: Arc::default(),
         }
@@ -96,7 +243,8 @@ impl Tally {
             own,
             helpers,
             working,
-        } = *self.0.lock();
+            ..
+        } = *self.sums.lock();
         Bill {
             total: own.and(helpers),
             helpers,
@@ -106,6 +254,7 @@ impl Tally {
 }
 
 pub(crate) struct Helper {
+    footer: Arc<Tally>,
     parent: Arc<Tally>,
     pub(crate) tally: Arc<Tally>,
 }
@@ -113,7 +262,8 @@ pub(crate) struct Helper {
 impl Drop for Helper {
     fn drop(&mut self) {
         let Bill { total, working, .. } = self.tally.bill();
-        let mut sums = self.parent.0.lock();
+        self.tally.finish(Some(&self.parent));
+        let mut sums = self.footer.sums.lock();
         sums.working = sums.working.saturating_sub(1);
         sums.helpers = sums.helpers.and(Spent {
             unpriced: total.unpriced || working,
@@ -147,8 +297,8 @@ impl Bill {
         let total = self.total.print();
         Some(match (self.working, self.helpers.priced) {
             (false, None) => total,
-            (false, Some(_)) => format!("{total}, helpers {}", self.helpers.print()),
-            (true, _) => format!("{total}, helpers so far {}", self.helpers.print()),
+            (false, Some(_)) => format!("{total}, subagents {}", self.helpers.print()),
+            (true, _) => format!("{total}, subagents so far {}", self.helpers.print()),
         })
     }
 }

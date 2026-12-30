@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use dekopon_agent::meta::ReactionsView;
 use dekopon_broker_protocol::{Conversation, ConversationKind};
@@ -13,7 +17,7 @@ use thiserror::Error;
 
 use crate::{
     config::ModelConfig,
-    progress::{FooterFields, FooterTemplate, ProgressDetail, ProgressShown, TemplateView},
+    progress::{FooterFields, FooterTemplate, ProgressDetail, TemplateView},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -65,13 +69,44 @@ pub(crate) enum ThreadTurn {
     Background,
 }
 
+const REPEATING_WAKES: &str = "repeatingWakes";
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RepeatChoice {
+    Yes,
+    NotFor30Days,
+    Never,
+}
+
+#[derive(Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum RepeatPolicy {
+    Ask,
+    Yes,
+    NotUntil(String),
+    Never,
+}
+
+impl RepeatChoice {
+    fn starting(self, now: SystemTime) -> RepeatPolicy {
+        match self {
+            Self::Yes => RepeatPolicy::Yes,
+            Self::NotFor30Days => RepeatPolicy::NotUntil(
+                humantime::format_rfc3339(now + Duration::from_secs(30 * 86400)).to_string(),
+            ),
+            Self::Never => RepeatPolicy::Never,
+        }
+    }
+}
+
 const THREAD_MODEL: &str = "threadModel";
 const FOOTER: &str = "footer";
 const FOOTER_TEMPLATE: &str = "footerTemplate";
 const PROGRESS_DETAIL: &str = "progressDetail";
 const PROMPT_INSTRUCTIONS: &str = "promptInstructions";
 const MAX_PROMPT_CHARS: usize = 2_000;
-const PROGRESS_DETAIL_DESCRIPTION: &str = "How much the agent shows while it works. On a progress card, plain names each step in plain words, detailed shows the command each step runs and off shows no card. Where progress is a line, detailed adds turn and call counts to it.";
+const PROGRESS_DETAIL_DESCRIPTION: &str = "Progress cards show steps (plain), commands (detailed) or nothing (off). Without a card, nothing changes here.";
 
 #[derive(Clone, Debug, Default, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +122,7 @@ pub(crate) struct Defaults {
 #[derive(Debug, JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Effective {
+    repeating_wakes: RepeatPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
     thread_model: Option<String>,
     footer: FooterFields,
@@ -122,23 +158,30 @@ pub(crate) struct Patch {
 struct Values {
     #[serde(default, deserialize_with = "present_string_enum")]
     #[schemars(
+        with = "RepeatChoice",
+        skip_serializing_if = "Option::is_none",
+        description = "This agent’s suggested repeats and PR watches across chats. Reset to ask. Direct requests still work."
+    )]
+    repeating_wakes: Option<RepeatChoice>,
+    #[serde(default, deserialize_with = "present_string_enum")]
+    #[schemars(
         with = "String",
         skip_serializing_if = "Option::is_none",
-        description = "Choose from defaults.allowedThreadModels for new private Slack threads with this agent. An empty list disables switching. Reset threadModel to use the route default. Existing threads keep their model while allowed."
+        description = "New private Slack threads use a model from defaults.allowedThreadModels. Reset for the default. Existing threads keep allowed models."
     )]
     thread_model: Option<String>,
     #[serde(default, deserialize_with = "present_footer")]
     #[schemars(
         with = "FooterFields",
         skip_serializing_if = "Option::is_none",
-        description = "One ordered line under Slack and Discord answers. Choose each field once. Cache shows 🔥 for a first-attempt hit, ☃️ for a miss and ? for unknown, with retries shown separately. Cost is dollars, + when a call had no price. Add the boolean preview alongside set or reset and set it to true to see effective.footerPreview without saving."
+        description = "Slack and Discord footer fields, in order, once each. First attempt 🔥 hit, ☃️ miss, ? unknown. Retries separate. Cost in dollars, + if incomplete. Use preview:true beside set or reset for effective.footerPreview."
     )]
     footer: Option<FooterFields>,
     #[serde(default, deserialize_with = "present_template")]
     #[schemars(
         with = "String",
         skip_serializing_if = "Option::is_none",
-        description = "Template for the line under answers in this conversation until the gateway restarts. While set, it wins over footer."
+        description = "Overrides footer in this chat until the gateway restarts."
     )]
     footer_template: Option<FooterTemplate>,
     #[serde(default, deserialize_with = "present_string_enum")]
@@ -153,7 +196,7 @@ struct Values {
         with = "String",
         skip_serializing_if = "Option::is_none",
         length(max = MAX_PROMPT_CHARS),
-        description = "Replace the authored instructions for your private Slack turns while the operator enables private prompt overrides. An empty string removes that portion of the prompt. At most 2000 characters, in a request body of at most 4096 bytes."
+        description = "When enabled, replaces private Slack instructions. Empty removes them. Limit 2000 characters per value, 4096 bytes per request."
     )]
     prompt_instructions: Option<String>,
 }
@@ -215,6 +258,7 @@ where
 #[derive(Clone, Copy, Debug, Eq, JsonSchema, PartialEq)]
 #[schemars(rename_all = "camelCase")]
 enum Property {
+    RepeatingWakes,
     ThreadModel,
     Footer,
     FooterTemplate,
@@ -226,6 +270,7 @@ impl<'de> Deserialize<'de> for Property {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = String::deserialize(deserializer)?;
         match value.as_str() {
+            REPEATING_WAKES => Ok(Self::RepeatingWakes),
             THREAD_MODEL => Ok(Self::ThreadModel),
             FOOTER => Ok(Self::Footer),
             FOOTER_TEMPLATE => Ok(Self::FooterTemplate),
@@ -234,6 +279,7 @@ impl<'de> Deserialize<'de> for Property {
             _ => Err(D::Error::unknown_variant(
                 &value,
                 &[
+                    REPEATING_WAKES,
                     THREAD_MODEL,
                     FOOTER,
                     FOOTER_TEMPLATE,
@@ -254,6 +300,17 @@ pub(crate) enum PatchError {
 }
 
 impl Patch {
+    pub(crate) fn repeating_wakes(choice: RepeatChoice) -> Self {
+        Self {
+            preview: false,
+            set: Values {
+                repeating_wakes: Some(choice),
+                ..Values::default()
+            },
+            reset: Vec::new(),
+        }
+    }
+
     pub(crate) fn thread_model_allowed(&self, choices: &[String]) -> bool {
         self.set
             .thread_model
@@ -274,20 +331,16 @@ impl Patch {
             .collect()
     }
 
-    pub(crate) fn note(&self, shown: ProgressShown) -> Option<String> {
+    pub(crate) fn note(&self, shown: crate::config::ProgressSurface) -> Option<String> {
         let set = self.set.progress_detail;
         if set.is_none() && !self.reset.contains(&Property::ProgressDetail) {
             return None;
         }
-        let line = match (shown, set) {
-            (ProgressShown::Nothing, _) => {
+        let line = match shown {
+            crate::config::ProgressSurface::Off => {
                 "This chat shows no progress card, so nothing changes here."
             }
-            (ProgressShown::Line, Some(ProgressDetail::Detailed)) => {
-                "This chat shows no progress card, so commands don't show here. When it shows a progress line, detailed adds turn and call counts to it."
-            }
-            (ProgressShown::Line, Some(ProgressDetail::Off | ProgressDetail::Plain) | None)
-            | (ProgressShown::Card, _) => return None,
+            crate::config::ProgressSurface::Card => return None,
         };
         Some(if self.preview {
             line.to_owned()
@@ -332,6 +385,12 @@ impl Patch {
         self.refuse_conflicts()?;
         let reset: Vec<_> = self.reset.into_iter().map(Property::key).collect();
         let mut set = Map::new();
+        if let Some(value) = self.set.repeating_wakes {
+            set.insert(
+                REPEATING_WAKES.to_owned(),
+                serde_json::to_value(value.starting(SystemTime::now()))?,
+            );
+        }
         if let Some(value) = self.set.thread_model {
             set.insert(THREAD_MODEL.to_owned(), Value::String(value));
         }
@@ -357,6 +416,7 @@ impl Values {
     fn names(&self) -> impl Iterator<Item = &'static str> {
         [
             (PROGRESS_DETAIL, self.progress_detail.is_some()),
+            (REPEATING_WAKES, self.repeating_wakes.is_some()),
             (THREAD_MODEL, self.thread_model.is_some()),
             (FOOTER, self.footer.is_some()),
             (FOOTER_TEMPLATE, self.footer_template.is_some()),
@@ -370,6 +430,7 @@ impl Values {
 impl Property {
     const fn key(self) -> &'static str {
         match self {
+            Self::RepeatingWakes => REPEATING_WAKES,
             Self::ThreadModel => THREAD_MODEL,
             Self::Footer => FOOTER,
             Self::FooterTemplate => FOOTER_TEMPLATE,
@@ -419,6 +480,27 @@ impl Overrides {
 
     pub(crate) fn retain_footer(&mut self) {
         self.0.retain(|key, _| key == FOOTER);
+    }
+
+    pub(crate) fn repeating_wakes(&self, now: SystemTime) -> RepeatPolicy {
+        let Some(value) = self.0.get(REPEATING_WAKES) else {
+            return RepeatPolicy::Ask;
+        };
+        match RepeatPolicy::deserialize(value) {
+            Ok(RepeatPolicy::NotUntil(date)) => match humantime::parse_rfc3339(&date) {
+                Ok(until) if now < until => RepeatPolicy::NotUntil(date),
+                Ok(_) => RepeatPolicy::Ask,
+                Err(error) => {
+                    dekopon_core::warn_event!(event: "invalid_repeat_expiry", class: "invalid", error: &error);
+                    RepeatPolicy::Ask
+                }
+            },
+            Ok(policy) => policy,
+            Err(error) => {
+                dekopon_core::warn_event!(event: "invalid_repeating_wakes", class: "invalid", error: &error);
+                RepeatPolicy::Ask
+            }
+        }
     }
 
     pub(crate) fn footer(&self) -> Option<FooterFields> {
@@ -476,6 +558,7 @@ impl Overrides {
         });
         let active_model = selected.is_some();
         let effective = Effective {
+            repeating_wakes: self.repeating_wakes(SystemTime::now()),
             thread_model: selected
                 .map(str::to_owned)
                 .or_else(|| defaults.thread_model.clone()),
@@ -494,6 +577,12 @@ impl Overrides {
             .into_iter()
             .map(|(name, value)| {
                 let status = match name.as_str() {
+                    REPEATING_WAKES => match effective.repeating_wakes {
+                        RepeatPolicy::Ask => OverrideStatus::Dormant,
+                        RepeatPolicy::Yes | RepeatPolicy::Never | RepeatPolicy::NotUntil(_) => {
+                            OverrideStatus::Active
+                        }
+                    },
                     THREAD_MODEL if active_model => OverrideStatus::Active,
                     THREAD_MODEL if value.is_string() => OverrideStatus::Dormant,
                     THREAD_MODEL => OverrideStatus::InvalidValue,
@@ -607,22 +696,12 @@ mod tests {
 
     #[test]
     fn a_saved_progress_detail_says_when_the_chat_draws_no_card() {
-        use crate::config::{LivenessMode, LivenessSettings, ProgressSurface};
+        use crate::config::ProgressSurface;
         let nothing = "This chat shows no progress card, so nothing changes here.";
-        let line = "This chat shows no progress card, so commands don't show here. When it shows a progress line, detailed adds turn and call counts to it.";
-        let (off, native) = (LivenessMode::Off, LivenessMode::Native);
-        for (mode, progress, detailed, plain) in [
-            (off, ProgressSurface::Card, Some(nothing), Some(nothing)),
-            (native, ProgressSurface::Card, None, None),
-            (native, ProgressSurface::Auto, Some(line), None),
-            (native, ProgressSurface::Message, Some(line), None),
-            (native, ProgressSurface::Off, Some(line), None),
+        for (shown, detailed, plain) in [
+            (ProgressSurface::Card, None, None),
+            (ProgressSurface::Off, Some(nothing), Some(nothing)),
         ] {
-            let shown = ProgressShown::of(&LivenessSettings {
-                mode,
-                progress,
-                ..Default::default()
-            });
             for (change, expected) in [
                 (json!({"set": {"progressDetail": "detailed"}}), detailed),
                 (json!({"set": {"progressDetail": "off"}}), plain),

@@ -16,17 +16,17 @@ use std::{
 };
 
 use dekopon_broker_protocol::{DescriptorStream, FrameLimits, HARD_MAX_FRAME_BYTES, ProtocolError};
-use dekopon_concurrency::AsyncMutex;
+use dekopon_concurrency::{AsyncMutex, Mutex};
 use dekopon_core::{env_file::SCRIPT_PROCESS_MARKER, error_chain, tool_output::Strategy};
 use dekopon_process::{
-    AssetChange, CancelHandle, CancelSignal, ExitCode, JobAssets, LimitExceeded, Limits,
+    AssetChange, CancelHandle, CancelSignal, ExitCode, JobArtifacts, LimitExceeded, Limits,
     ProcessLink, ThreadName, TreeContext,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 use crate::{
-    CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed, RunCall, RunResult,
+    CapabilityCallResult, CapabilityInvoker, JobRefusal, JobSeed, RunCall, RunResult, ScriptEnd,
     ScriptOutcome, SeedOutcome, Streams,
     builtins::{BuiltinContext, CommandFailure, CommandResult, FatalError},
     interp::{
@@ -65,6 +65,10 @@ pub(crate) enum ProcessError {
     NoExecutable,
     #[error("the script's process could not start: {0}")]
     Unstarted(String),
+    #[error(
+        "the script nested too deeply and overflowed its stack. This usually means a jq function called itself too many times. Reduce the nesting or recursion. Running the script unchanged will fail again."
+    )]
+    StackOverflow,
     #[error(
         "the script's process ended early ({0}). If this repeats, the gateway's machine may be short of memory: have the script do less at once."
     )]
@@ -160,12 +164,13 @@ enum Message {
     },
     Ended {
         closing: Vec<Printed>,
-        exit: u8,
+        end: ScriptEnd,
     },
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub(crate) enum HostWord {
+    Record,
     Wake,
     Ask,
 }
@@ -188,6 +193,7 @@ enum Ran {
 
 #[derive(Deserialize, Serialize)]
 struct Answer {
+    subagents: Vec<dekopon_process::SubagentSummary>,
     ran: Ran,
     result: CapabilityCallResult,
     assets: Vec<AssetChange>,
@@ -196,6 +202,7 @@ struct Answer {
 impl Answer {
     fn unrun(reason: String) -> Self {
         Self {
+            subagents: Vec::new(),
             ran: Ran::NotRun,
             result: CapabilityCallResult::Denied { reason },
             assets: Vec::new(),
@@ -264,7 +271,7 @@ async fn tell(
     message: &ToProcess,
     descriptors: &[BorrowedFd<'_>],
 ) -> Result<(), ProtocolError> {
-    let socket = link.0.lock().await;
+    let socket = link.socket.lock().await;
     let copy = socket
         .try_clone()
         .map_err(|source| ProtocolError::Io { source })?;
@@ -300,7 +307,7 @@ impl ScriptProcess {
         if let Err(error) =
             rustix::process::kill_process_group(group, rustix::process::Signal::KILL)
         {
-            tracing::debug!(cause = %error, "shell.script_process.kill_failed");
+            tracing::debug!(name: "shell.script_process.kill_failed", cause = %error, "shell.script_process.kill_failed");
         }
     }
 
@@ -324,7 +331,7 @@ impl ScriptProcess {
 impl Drop for ScriptProcess {
     fn drop(&mut self) {
         if let Err(error) = self.end() {
-            tracing::debug!(cause = %error, "shell.script_process.wait_failed");
+            tracing::debug!(name: "shell.script_process.wait_failed", cause = %error, "shell.script_process.wait_failed");
         }
     }
 }
@@ -363,7 +370,7 @@ impl<'env> Loans<'env> {
 }
 
 enum End {
-    Finished(ExitCode),
+    Finished(ScriptEnd),
     Stopped(LimitExceeded),
     Gone,
     Unreadable(String),
@@ -408,6 +415,7 @@ struct Connection {
 
 #[derive(Clone, Copy)]
 struct Host<'env> {
+    job: Option<&'env dyn crate::JobControl>,
     invoker: &'env dyn CapabilityInvoker,
     limits: Limits,
     tree: &'env TreeContext,
@@ -434,7 +442,7 @@ impl<'env> Host<'env> {
         scope: &'scope Scope<'scope, 'env>,
         connection: &mut Connection,
         output: &mut OutputBuffer,
-        replay: &mut Replay,
+        replay: &mut Replay<'_>,
         returned: &mut Returned,
     ) -> End {
         let mut loans = Loans::new(self.tree);
@@ -457,7 +465,7 @@ impl<'env> Host<'env> {
                         let notice = ToProcess::Stop(reached);
                         match tokio::time::timeout(GRACE, tell(&connection.link, &notice, &[])).await {
                             Ok(told) => sent(told),
-                            Err(late) => tracing::debug!(cause = %late, "shell.script_process.untold"),
+                            Err(late) => tracing::debug!(name: "shell.script_process.untold", cause = %late, "shell.script_process.untold"),
                         }
                     }
                     () = &mut grace, if limit.is_some() && !killed => {
@@ -480,7 +488,7 @@ impl<'env> Host<'env> {
                 (Ok(received), _) => received,
                 (Err(_), Some(limit)) => return End::Stopped(limit),
                 (Err(ProtocolError::Io { source }), None) => {
-                    tracing::debug!(cause = %source, "shell.script_process.gone");
+                    tracing::debug!(name: "shell.script_process.gone", cause = %source, "shell.script_process.gone");
                     return End::Gone;
                 }
                 (Err(error), None) => return End::Unreadable(error_chain(&error)),
@@ -526,11 +534,11 @@ impl<'env> Host<'env> {
                     self.invoker.note(&text, eta);
                     continue;
                 }
-                Message::Ended { closing, exit } => {
+                Message::Ended { closing, end } => {
                     for printed in closing {
                         self.print(printed, output);
                     }
-                    return End::Finished(ExitCode::from(exit));
+                    return End::Finished(end);
                 }
                 Message::Run { span, in_job, call } => {
                     let (Some(answer), Some(stdout)) = (descriptors.next(), descriptors.next())
@@ -575,11 +583,31 @@ impl<'env> Host<'env> {
     }
 
     fn print(self, printed: Printed, output: &mut OutputBuffer) {
+        use crate::limits::JobPrint;
         match printed {
-            Printed::Bytes(stream, bytes) => output.write(stream, &bytes),
-            Printed::Omitted(stream, counts) => output.omitted(stream, counts),
+            Printed::Bytes(stream, bytes) => {
+                output.write(stream, &bytes);
+                if let Some(jobs) = self.job {
+                    jobs.printed(JobPrint::bytes(bytes));
+                }
+            }
+            Printed::Omitted(stream, counts) => {
+                output.omitted(stream, counts);
+                if counts.bytes != 0
+                    && let Some(jobs) = self.job
+                {
+                    jobs.printed(JobPrint::omitted(counts));
+                }
+            }
             Printed::Preview(id) => {
                 if let Some(result) = self.desk.result(id) {
+                    if let Some(jobs) = self.job {
+                        let text = match result.output.fit_for(Some(id), |_| true) {
+                            Ok((text, _)) => text,
+                            Err(error) => error.minimum,
+                        };
+                        jobs.printed(JobPrint::bytes(text.into_bytes()));
+                    }
                     output.push_preview(id, result);
                 }
             }
@@ -689,7 +717,7 @@ impl<'env> Host<'env> {
     fn tree_of(self, in_job: bool) -> TreeContext {
         let mut tree = self.tree.clone();
         if in_job {
-            tree.job_assets = Some(JobAssets::default());
+            tree.job_artifacts = Some(JobArtifacts::default());
         }
         tree
     }
@@ -700,8 +728,10 @@ impl<'env> Host<'env> {
             invoker: self.invoker,
             budget: &mut budget,
             jobs: &mut ScriptJobs::default(),
+            failures: &mut Default::default(),
         };
         match word {
+            HostWord::Record => crate::builtins::record(&mut context, argv, None),
             HostWord::Wake => wake::wake(&mut context, argv, None),
             HostWord::Ask => question::ask(&mut context, argv, None),
         }
@@ -711,7 +741,7 @@ impl<'env> Host<'env> {
     fn run(self, call: RunCall, streams: Streams, in_job: bool) -> Answer {
         let word = call.word.clone();
         let tree = self.tree_of(in_job);
-        let result = self.invoker.run(call, streams, &tree);
+        let result = crate::run_charged(self.invoker, call, streams, &tree);
         if self.tree.check_active().is_err() {
             self.stopped_calls.lock().push(stopped_call(&word, &result));
         }
@@ -729,11 +759,12 @@ impl<'env> Host<'env> {
                 (Ran::NotRun, result)
             }
         };
-        let assets = match (in_job, &tree.job_assets) {
-            (true, Some(assets)) => assets.take_changes(),
-            (true, None) | (false, _) => Vec::new(),
+        let (assets, subagents) = match (in_job, &tree.job_artifacts) {
+            (true, Some(job)) => (job.take_changes(), job.subagents()),
+            (true, None) | (false, _) => (Vec::new(), Vec::new()),
         };
         Answer {
+            subagents,
             ran,
             result,
             assets,
@@ -816,7 +847,7 @@ impl Refused {
 
 fn sent(answered: Result<(), ProtocolError>) {
     if let Err(error) = answered {
-        tracing::debug!(cause = %error_chain(&error), "shell.script_process.unanswered");
+        tracing::debug!(name: "shell.script_process.unanswered", cause = %error_chain(&error), "shell.script_process.unanswered");
     }
 }
 
@@ -846,7 +877,13 @@ fn connect(
 ) -> Result<Connection, ProcessError> {
     let program = EXECUTABLE.get().ok_or(ProcessError::NoExecutable)?;
     let (ours, theirs) = Streams::socket_pair().map_err(|error| unstarted(&error))?;
-    let link = linked(&ours)?;
+    let link = linked(
+        &ours,
+        Arc::new(Mutex::new(
+            "shell.commands",
+            crate::CommandSummary::default(),
+        )),
+    )?;
     let process = ScriptProcess::spawn(program, theirs)?;
     let sent: Vec<_> = attached.into_iter().collect();
     let control = tree.shell_threads().runtime().block_on(async {
@@ -879,12 +916,13 @@ impl Script<'_> {
     pub(crate) fn run(self, text: &str, prev: Option<&str>) -> ScriptOutcome {
         let tree = self.budget.tree().clone();
         let calls_before = tree.calls().used();
-        let (mut output, exit_code) = self.in_a_process(text, prev, None);
+        let (mut output, end) = self.in_a_process(text, prev, None);
         ScriptOutcome {
             output: output.render(),
             truncated: output.is_truncated(),
             whole: output.take_whole(),
-            exit_code,
+            exit_code: end.exit,
+            failed_commands: end.failed_commands,
             capability_calls: tree.calls().used().saturating_sub(calls_before),
             steps: tree.steps(),
         }
@@ -895,15 +933,15 @@ impl Script<'_> {
         text: &str,
         prev: Option<&str>,
         stdin: Option<UnixStream>,
-    ) -> (OutputBuffer, ExitCode) {
+    ) -> (OutputBuffer, ScriptEnd) {
         let mut output = self.budget.output();
-        let (exit_code, _) = self.supervised(&mut output, |script, tree| {
+        let (end, _) = self.supervised(&mut output, None, |script, tree| {
             let start = script.start(text, prev, tree);
             let connection = connect(&start, stdin.map(OwnedFd::from), tree)?;
             tree.process = Some(connection.link.clone());
             Ok(connection)
         });
-        (output, exit_code)
+        (output, end)
     }
 
     pub(crate) fn joining(
@@ -911,12 +949,12 @@ impl Script<'_> {
         text: &str,
         process: &ProcessLink,
         stdin: Option<UnixStream>,
-    ) -> (OutputBuffer, ExitCode) {
+    ) -> (OutputBuffer, ScriptEnd) {
         let mut output = self.budget.output();
-        let (exit_code, _) = self.supervised(&mut output, |script, tree| {
+        let (end, _) = self.supervised(&mut output, None, |script, tree| {
             let start = script.start(text, None, tree);
             let (ours, theirs) = Streams::socket_pair().map_err(|error| unstarted(&error))?;
-            let link = linked(&ours)?;
+            let link = linked(&ours, Arc::clone(&process.commands))?;
             let sent: Vec<_> = std::iter::once(theirs)
                 .chain(stdin)
                 .map(OwnedFd::from)
@@ -936,14 +974,15 @@ impl Script<'_> {
                 sent,
             })
         });
-        (output, exit_code)
+        (output, end)
     }
 
     fn supervised(
         self,
         output: &mut OutputBuffer,
+        job: Option<&dyn crate::JobControl>,
         connect: impl FnOnce(&Self, &mut TreeContext) -> Result<Connection, ProcessError>,
-    ) -> (ExitCode, Returned) {
+    ) -> (ScriptEnd, Returned) {
         let (over, signal) = CancelSignal::pair();
         let mut tree = self.budget.tree().clone().with_parent_cancel(signal);
         let connected = tree
@@ -952,9 +991,10 @@ impl Script<'_> {
             .and_then(|()| connect(&self, &mut tree).map_err(FatalError::Process));
         let stopped_calls = dekopon_concurrency::Mutex::new("shell.stopped_calls", Vec::new());
         let desk = jobs::Desk::new();
-        let mut replay = Replay::default();
+        let mut commands = crate::CommandSummary::default();
         let mut returned = Returned::default();
         let host = Host {
+            job,
             invoker: self.invoker,
             limits: self.budget.limits,
             tree: &tree,
@@ -963,11 +1003,13 @@ impl Script<'_> {
             desk: &desk,
         };
         let ended = connected.and_then(|mut connection| {
+            let shared = Arc::clone(&connection.link.commands);
+            let mut replay = Replay::new(&shared);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "owner: this run, which joins every command thread before returning; bound: one ShellThreads permit each"
             )]
-            thread::scope(|scope| {
+            let result = thread::scope(|scope| {
                 let end = tree.shell_threads().runtime().block_on(host.serve(
                     scope,
                     &mut connection,
@@ -984,19 +1026,29 @@ impl Script<'_> {
                     over.cancel();
                 }
                 ended
-            })
+            });
+            if let Err(fatal) = &result {
+                replay.close_all(fatal);
+            }
+            if connection.process.is_some() {
+                commands = std::mem::take(&mut *shared.lock());
+            }
+            result
         });
-        let exit_code = match ended {
-            Ok(exit_code) => exit_code,
+        let mut end = match ended {
+            Ok(end) => end,
             Err(fatal) => {
-                replay.close_all(fatal_outcome(&fatal));
                 output.push_stopped(&std::mem::take(&mut *stopped_calls.lock()));
                 output.diagnostic(&fatal_message(&fatal));
-                fatal_exit_code(&fatal)
+                ScriptEnd {
+                    exit: fatal_exit_code(&fatal),
+                    failed_commands: crate::ScriptFailures::stopped(&fatal),
+                }
             }
         };
+        end.failed_commands.commands = commands;
         output.finish();
-        (exit_code, returned)
+        (end, returned)
     }
 }
 
@@ -1098,8 +1150,8 @@ impl StartedSeed {
             invoker,
             budget: Budget::start_tree(limits, tree.clone()),
         };
-        let (exit_code, Returned { assets, files }) =
-            script.supervised(&mut output, |script, tree| {
+        let (end, Returned { assets, files }) =
+            script.supervised(&mut output, invoker.job_control(), |script, tree| {
                 // Never its starter's process, which it outlives.
                 tree.process = Some(connection.link.clone());
                 let surface = Reply {
@@ -1117,7 +1169,8 @@ impl StartedSeed {
         }
         SeedOutcome {
             assets,
-            exit_code,
+            failed_commands: end.failed_commands,
+            exit_code: end.exit,
             output,
         }
     }
@@ -1127,31 +1180,39 @@ fn unstarted(error: &dyn std::error::Error) -> ProcessError {
     ProcessError::Unstarted(error_chain(error))
 }
 
-fn linked(socket: &UnixStream) -> Result<ProcessLink, ProcessError> {
+fn linked(
+    socket: &UnixStream,
+    commands: Arc<Mutex<crate::CommandSummary>>,
+) -> Result<ProcessLink, ProcessError> {
     let copy = socket.try_clone().map_err(|error| unstarted(&error))?;
-    Ok(ProcessLink(Arc::new(AsyncMutex::backpressure(
-        "shell.script_process.link",
-        OwnedFd::from(copy),
-    ))))
+    Ok(ProcessLink {
+        commands,
+        socket: Arc::new(AsyncMutex::backpressure(
+            "shell.script_process.link",
+            OwnedFd::from(copy),
+        )),
+    })
 }
 
 fn concluded(
     end: End,
     process: std::io::Result<Option<(ExitStatus, String)>>,
-) -> Result<ExitCode, FatalError> {
+) -> Result<ScriptEnd, FatalError> {
     let failed = match end {
-        End::Finished(exit) => return Ok(exit),
+        End::Finished(end) => return Ok(end),
         End::Stopped(limit) => return Err(FatalError::Limit(limit)),
         End::Unreadable(cause) => FatalError::Process(ProcessError::Unreadable(cause)),
         End::Gone => match &process {
-            // Rust says this and aborts when the system or the allocator refuses it memory.
-            Ok(Some((status, stderr)))
-                if status.signal() == Some(rustix::process::Signal::ABORT.as_raw())
-                    && stderr.contains("memory allocation of ") =>
-            {
-                FatalError::OutOfMemory
+            Ok(Some((status, stderr))) => {
+                let aborted = status.signal() == Some(rustix::process::Signal::ABORT.as_raw());
+                if aborted && stderr.contains("memory allocation of ") {
+                    FatalError::OutOfMemory
+                } else if aborted && stderr.contains("has overflowed its stack") {
+                    FatalError::Process(ProcessError::StackOverflow)
+                } else {
+                    FatalError::Process(ProcessError::Ended(*status))
+                }
             }
-            Ok(Some((status, _))) => FatalError::Process(ProcessError::Ended(*status)),
             Ok(None) => FatalError::Process(ProcessError::Unreadable("it was gone".to_owned())),
             Err(error) => FatalError::Process(ProcessError::Unreadable(error_chain(error))),
         },
@@ -1174,6 +1235,7 @@ mod tests {
     fn only_a_refused_allocation_is_reported_as_too_little_memory() {
         let killed = rustix::process::Signal::KILL.as_raw();
         let aborted = rustix::process::Signal::ABORT.as_raw();
+        let overflow = "\nthread 'sh-script' (123) has overflowed its stack\nfatal runtime error: stack overflow, aborting\n";
         let ended =
             |signal: i32| FatalError::Process(ProcessError::Ended(ExitStatus::from_raw(signal)));
         for (signal, stderr, expected) in [
@@ -1182,7 +1244,13 @@ mod tests {
                 "memory allocation of 268435456 bytes failed",
                 FatalError::OutOfMemory,
             ),
-            (aborted, "stack overflow", ended(aborted)),
+            (
+                aborted,
+                overflow,
+                FatalError::Process(ProcessError::StackOverflow),
+            ),
+            (aborted, "", ended(aborted)),
+            (killed, overflow, ended(killed)),
             (killed, "", ended(killed)),
         ] {
             let status = ExitStatus::from_raw(signal);

@@ -333,7 +333,7 @@ async fn a_job_started_by_a_job_spends_its_starters_call_budget_and_a_new_turn_j
         super::jobs_e2e::host_stub_broker(directory.path(), responses).await;
     let models = ModelScript::new([
         script_call(
-            "probe upper --text turn\nh() { sleep 1; probe upper --text c; probe upper --text d; }\ng() { probe upper --text a; probe upper --text b; h &\nwait; }\ng &",
+            "probe upper --text turn\nh() { sleep 1; probe upper --text c; probe upper --text d; }\ng() { probe upper --text a; probe upper --text b; h &\nwait $!; }\ng &",
         ),
         answer("started"),
         script_call("probe upper --text e &"),
@@ -477,6 +477,20 @@ async fn an_hour_job_timeout_is_the_deadline_a_turns_job_records() {
     .await;
     let records = capture.records();
     let row = event(&records, "job.started");
+    assert_eq!(row.field("job.trace_id"), None);
+    let job = records
+        .iter()
+        .find(|record| {
+            matches!(
+                record,
+                Record::Span {
+                    name: "gateway.job",
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert_eq!(job.field("parent.trace_id"), None);
     assert!(
         (3_595_000..=3_600_000).contains(
             &row.field("job.deadline_ms")

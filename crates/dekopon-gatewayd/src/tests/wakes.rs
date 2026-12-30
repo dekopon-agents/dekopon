@@ -136,7 +136,7 @@ fn runner_with_wakes(
     Arc::new(runner)
 }
 
-fn probe_tree() -> dekopon_process::TreeContext {
+pub(super) fn probe_tree() -> dekopon_process::TreeContext {
     dekopon_test_support::supply_worker();
     let limits = dekopon_process::Limits::default();
     dekopon_process::TreeContext::new(
@@ -161,6 +161,14 @@ async fn the_first_request_holds_the_wake_and_ask_pages_only_where_they_are_gran
     for advice in [
         "The gateway's time is UTC. If you don't know the person's zone, ask once, and name the zone when you confirm.",
         "Leave clocks and ages out of what the script prints.",
+        "wake on https://github.com/owner/repo/tree/main 'Tell me here when the build on main breaks.'",
+        "wake on https://github.com/owner/repo/discussions/42 'Tell me when an answer is chosen.'",
+        "/discussions/42 wakes on a chosen answer and ends on close.",
+        "With --comments, each registered writer's new comment",
+        "Use --asked with wake every or wake on only when this person asked for it in this conversation",
+        r#""Tell me when this is done" is a request. Use --asked."#,
+        r#""I keep forgetting to stretch" is a hint. Leave --asked off so the gateway uses their choice or asks with buttons, ending this turn."#,
+        "After Never or Not for 30 days, even --asked needs a button press.",
     ] {
         assert!(pages[0].contains(advice), "{}", pages[0]);
     }
@@ -236,6 +244,7 @@ fn outcome(exit: u8, output: &str, truncated: bool) -> ScriptOutcome {
         capability_calls: 0,
         steps: 0,
         whole: None,
+        failed_commands: Default::default(),
     }
 }
 
@@ -355,7 +364,7 @@ fn only_exit_zero_fires_only_exit_one_waits_and_oversized_output_is_a_failure() 
             output: "red".to_owned()
         }
     );
-    for exit in [2, 124, 126, 127] {
+    for exit in [2, 5, 75, 124, 126, 127] {
         assert!(matches!(
             Verdict::from(outcome(exit, "", false)),
             Verdict::Failed { exit: code, .. } if code.get() == exit
@@ -369,6 +378,29 @@ fn only_exit_zero_fires_only_exit_one_waits_and_oversized_output_is_a_failure() 
         Verdict::from(outcome(1, &"x".repeat(9 * 1024), false)),
         Verdict::Failed { .. }
     ));
+}
+
+#[test]
+fn a_probe_reports_an_xargs_stop_as_a_failed_check() {
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    let probe = Probe::baseline(
+        Baseline::Watch,
+        &probe_tree(),
+        r#"f() { return 255; }; echo first; test -n "$PREV" && echo a | xargs f"#.into(),
+        &NoProviders,
+        &shell,
+    )
+    .unwrap();
+    assert_eq!(
+        probe.tick(&NoProviders, &shell),
+        Verdict::Failed {
+            exit: ExitCode::XargsStopped,
+            output: "first".into(),
+        }
+    );
 }
 
 #[test]
@@ -580,10 +612,12 @@ impl dekopon_shell::CapabilityInvoker for ChecksStatus {
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         assert_eq!(argv, ["pr", "checks", "42", "-R", "owner/repo"]);
-        let stderr = if self.0 == 2 {
-            "checks unavailable"
-        } else {
-            ""
+        let stderr = match self.0 {
+            2 => "checks unavailable",
+            5 => "check before trying again",
+            75 => "broker busy",
+            124 => "time ran out",
+            _ => "",
         };
         dekopon_shell::render_command(streams, "check table", stderr.to_owned(), self.0)
     }
@@ -625,6 +659,24 @@ fn checks_recipe_waits_on_pending_fires_with_one_word_and_stops_on_errors() {
             120,
             "stopped because its probe exited 2",
             "checks unavailable",
+        ),
+        (
+            5,
+            120,
+            "stopped because its probe exited 5",
+            "check before trying again",
+        ),
+        (
+            75,
+            120,
+            "stopped because its probe exited 75",
+            "broker busy",
+        ),
+        (
+            124,
+            120,
+            "stopped because its probe exited 124",
+            "time ran out",
         ),
         (8, 600, "gave up waiting", ""),
     ] {
@@ -672,50 +724,6 @@ fn checks_recipe_waits_on_pending_fires_with_one_word_and_stops_on_errors() {
             [ListedWake::WaitingItsTurn { note, .. }] if note == "check the PR"
         ));
     }
-}
-
-#[test]
-fn a_local_chats_wakes_stay_in_memory_and_cannot_repeat() {
-    let directory = temporary();
-    let store = wake_store(directory.path());
-    let place = crate::transport::local::Place::default();
-    let mut message = message("later");
-    message.reply = ReplyTarget::Local {
-        connection: 1,
-        place: place.clone(),
-    };
-    let local = Anchor::from_inbound(&message, &journal_route()).expect("an anchor");
-    let now = SystemTime::now();
-    let register = |schedule| store.register(local.clone(), "look again".into(), now, schedule);
-    assert_eq!(
-        register(Schedule::Repeat {
-            every_seconds: 3_600.try_into().unwrap(),
-            first: None,
-            probe: None,
-        }),
-        Err(WakeRefusal::JournalRequired)
-    );
-    assert_eq!(place.owed(), 0);
-    register(Schedule::Once {
-        after: Duration::from_secs(60),
-    })
-    .expect("a reminder");
-    assert!(stored_wakes(&store).is_empty());
-    assert_eq!(place.owed(), 1);
-    let fired = store
-        .take_due(now + Duration::from_secs(60))
-        .expect("readable")
-        .fired
-        .pop()
-        .expect("due");
-    let inbound = fired.fired.into_inbound();
-    fired
-        .ticket
-        .settle(crate::wake::DeliveryDisposition::Handled)
-        .expect("settled");
-    assert_eq!(place.owed(), 1);
-    drop(inbound);
-    assert_eq!(place.owed(), 0);
 }
 
 #[test]
@@ -1120,7 +1128,7 @@ async fn failed_pr_checks_resume_the_dm_with_the_request_and_promised_follow_up(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_watch_carries_prev_between_read_only_ticks_and_fires_once() {
+async fn a_watch_carries_prev_between_probe_ticks_and_fires_once() {
     let directory = temporary();
     let listing = || {
         ResponseEnvelope::capabilities(
@@ -1448,7 +1456,7 @@ async fn a_reminder_cancelled_while_its_turn_waits_never_starts() {
             Schedule::Once {
                 after: Duration::from_secs(1),
             },
-            "wake 1: due now, waiting its turn\nnote: call the bank\nCancelled wake 1.",
+            "wake 1: due now, waiting its turn\nnote: call the bank\nUse wake subscriptions to see GitHub watches.\nCancelled wake 1.",
         ),
         (
             Schedule::Watch {
@@ -1456,7 +1464,7 @@ async fn a_reminder_cancelled_while_its_turn_waits_never_starts() {
                 every: Duration::from_secs(1),
                 until: Duration::from_secs(60),
             },
-            "wake 1: due now, waiting its turn\nnote: call the bank\nCancelled wake 1.",
+            "wake 1: due now, waiting its turn\nnote: call the bank\nUse wake subscriptions to see GitHub watches.\nCancelled wake 1.",
         ),
         (
             Schedule::Repeat {
@@ -1464,7 +1472,7 @@ async fn a_reminder_cancelled_while_its_turn_waits_never_starts() {
                 first: None,
                 probe: None,
             },
-            "repeats every 60 seconds until cancelled\nCancelled wake 1.",
+            "repeats every 60 seconds until cancelled\nUse wake subscriptions to see GitHub watches.\nCancelled wake 1.",
         ),
     ] {
         let directory = temporary();
@@ -1753,7 +1761,7 @@ async fn a_private_repeat_wakes_once_per_finding_across_restarts_and_can_read_qu
     .await;
     let models = ModelScript::new([
         script_call(
-            r#"wake every 1m 'check the build' --script 'if [ -z "$PREV" ]; then echo build-1; exit 1; fi; echo "$PREV"'"#,
+            r#"wake every 1m 'check the build' --asked --script 'if [ -z "$PREV" ]; then echo build-1; exit 1; fi; echo "$PREV"'"#,
         ),
         answer("watching"),
         script_call("probe upper --text details"),
@@ -2181,9 +2189,9 @@ async fn a_repeat_starts_at_its_clock_time_and_one_past_the_horizon_is_refused()
     );
     let models = ModelScript::new([
         script_call("wake at 2999-12-24T09:00-05:00 'too far'"),
-        script_call("wake every 1d 'too far' --from 2999-12-24T09:00-05:00"),
+        script_call("wake every 1d 'too far' --asked --from 2999-12-24T09:00-05:00"),
         script_call(&format!(
-            "wake every 1d 'too late' --from 2020-12-24T09:00-05:00; wake every 1d stretch --from {from}"
+            "wake every 1d 'too late' --asked --from 2020-12-24T09:00-05:00; wake every 1d stretch --asked --from {from}"
         )),
         answer("Set."),
     ]);
@@ -2556,9 +2564,9 @@ async fn a_check_that_posts_says_so_when_it_is_set_and_listed_and_a_post_with_no
     let nowhere = "nothing can be posted from here; leave --post off";
     let down = "'echo still down; exit 1'";
     let watch = format!("wake when {down} --every 5m --for 1h --post 'It is up.'");
-    let repeat = format!("wake every 5m 'It changed.' --script {down} --post");
+    let repeat = format!("wake every 5m 'It changed.' --asked --script {down} --post");
     let no_check = "--post needs a check: wake every T NOTE --script SCRIPT --post.";
-    let bare = "wake every 5m stretch --post".to_owned();
+    let bare = "wake every 5m stretch --asked --post".to_owned();
     let direct = || slack_message("watch");
     for (message, command, told, stored) in [
         (direct(), format!("{watch}; wake list"), POSTS, 1),
@@ -2676,7 +2684,7 @@ async fn only_a_direct_message_lists_the_reminders_set_in_other_chats() {
         assert!(set.contains("Scheduled."), "{set}");
     }
 
-    let elsewhere = "\n\nReminders set in other chats aren't listed here.\n[exit code: 0]";
+    let elsewhere = "\n\nReminders set in other chats aren't listed here.\nUse wake subscriptions to see GitHub watches.\n[exit code: 0]";
     for (message, note) in [
         (first(), "note-first"),
         (thread(), "note-first"),
@@ -2725,7 +2733,8 @@ async fn each_ungranted_wake_names_its_own_capability() {
         ("digest true --every 1d --for 2d report", "schedule-digest"),
         ("list", "list-wakes"),
         ("cancel 1", "cancel-wake"),
-        ("pr acme/widget#1 note", "subscribe"),
+        ("on https://github.com/acme/widget/pull/1 note", "subscribe"),
+        ("on https://github.com/acme/widget/issues/1 note", "follow"),
         ("subscriptions", "list-subscriptions"),
         ("subscriptions cancel 1", "cancel-subscription"),
     ];
@@ -2758,7 +2767,7 @@ async fn first_probes_spend_the_turns_remaining_calls() {
     for command in [
         "wake when 'probe upper --text first' --every 5m --for 1h report",
         "wake digest 'probe upper --text first' --every 1d --for 2d report",
-        "wake every 5m report --script 'probe upper --text first'",
+        "wake every 5m report --asked --script 'probe upper --text first'",
     ] {
         let directory = temporary();
         let (broker, mut observed) = host_stub_broker(
@@ -2812,7 +2821,7 @@ async fn first_probes_draw_their_call_numbers_from_the_turn_that_set_them() {
         script_call("probe upper --text turn"),
         script_call(
             "wake when 'probe upper --text watch; exit 1' --every 5m --for 1h report; \
-             wake every 5m report --script 'probe upper --text repeat'; \
+             wake every 5m report --asked --script 'probe upper --text repeat'; \
              probe upper --text after",
         ),
         answer("done"),
@@ -2823,13 +2832,13 @@ async fn first_probes_draw_their_call_numbers_from_the_turn_that_set_them() {
         r#"
             @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
             @id("calls") permit(principal, action in [Dekopon::Action::"cli-probe.upper",
-                Dekopon::Action::"gateway-actions.watch",
+                Dekopon::Action::"gateway-actions.watch", Dekopon::Action::"gateway-actions.deliver-wake",
                 Dekopon::Action::"gateway-actions.repeat"], resource);
         "#,
         json!({
             "providers": [
-                dekopon_test_support::provider_fixture("cli-probe-provider.wasm"),
-                dekopon_test_support::provider_fixture("gateway-actions-provider.wasm"),
+                private_provider(directory.path(), "cli-probe-provider.wasm"),
+                private_provider(directory.path(), "gateway-actions-provider.wasm"),
             ],
             "principals": {"alice": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]}},
             "capabilities": {
@@ -2839,13 +2848,25 @@ async fn first_probes_draw_their_call_numbers_from_the_turn_that_set_them() {
                 },
                 "gateway-actions": {
                     "constraints": {"timeoutMs": 30000},
-                    "capabilities": {"gateway-actions.watch": {}, "gateway-actions.repeat": {}},
+                    "capabilities": {"gateway-actions.watch": {}, "gateway-actions.deliver-wake": {}, "gateway-actions.repeat": {}},
                 },
             },
         }),
         stopped,
     )
     .await;
+    let mut watch = subscriptions::request(
+        subscriptions::subscription_target("acme/widget", 17),
+        "watch".into(),
+    );
+    watch.comments = true;
+    let now = SystemTime::now();
+    let here =
+        Anchor::from_inbound(&owned_slack_message("watch", false), &journal_route()).unwrap();
+    store
+        .subscribe(here, watch, now, subscriptions::FOLLOWED)
+        .unwrap();
+    store.quote(&subscriptions::visitor(7), now).unwrap();
     run_session(
         runner_with_wakes(broker, Arc::clone(&models), &store),
         journal_route(),
@@ -2858,7 +2879,7 @@ async fn first_probes_draw_their_call_numbers_from_the_turn_that_set_them() {
     provider.force_flush().unwrap();
     assert_eq!(
         stored_wakes(&store).len(),
-        2,
+        3,
         "{}",
         tool_message(&models, 2)
     );
@@ -2890,6 +2911,12 @@ async fn first_probes_draw_their_call_numbers_from_the_turn_that_set_them() {
         calls
     };
     let decided = calls(("decision.point", "invocation"));
+    assert!(
+        decided
+            .iter()
+            .any(|(_, name)| name == "gateway-actions.deliver-wake"),
+        "{decided:?}"
+    );
     let numbers = decided.iter().map(|(id, _)| id).collect::<BTreeSet<_>>();
     assert_eq!(numbers.len(), decided.len(), "{decided:?}");
     let probes = decided.iter().filter(|(_, name)| name == "cli-probe.upper");
@@ -3006,4 +3033,307 @@ async fn a_failed_wake_authorization_reports_the_broker_error_without_scheduling
         "gateway-actions.schedule-wake: failed: provider trapped\nReport this in your reply.\n[exit code: 1]"
     );
     assert!(stored_wakes(&store).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn buttonless_chats_and_background_jobs_cannot_start_unsolicited_repeats() {
+    let directory = temporary();
+    let (broker, _observed) = host_stub_broker(
+        directory.path(),
+        vec![
+            super::slack_room_journal::mapped("alice", "cli-probe.upper"),
+            probe_listing(),
+        ],
+    )
+    .await;
+    let store = wake_store(directory.path());
+    store
+        .durable_for_test()
+        .unwrap()
+        .patch_settings(
+            &"alice".parse().unwrap(),
+            &journal_route().agent,
+            crate::settings::Patch::repeating_wakes(crate::settings::RepeatChoice::Never),
+        )
+        .unwrap();
+    let models = ModelScript::new([
+        script_call("wake every 1d review; wake on https://github.com/acme/widget/pull/42 check"),
+        script_call("wake every 1d review & wait"),
+        answer("Done."),
+    ]);
+    run_session(
+        runner_with_wakes(broker, Arc::clone(&models), &store),
+        journal_route(),
+        slack_message("review"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    for index in [1, 2] {
+        let result = tool_message(&models, index);
+        assert!(
+            result.contains("Ask in your reply and use --asked"),
+            "{result}"
+        );
+    }
+    assert!(tool_message(&models, 1).contains("wake when 'gh pr checks 42"));
+    assert!(stored_wakes(&store).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduled_turn_cannot_start_another_repeat_or_follow() {
+    let directory = temporary();
+    let (broker, _) = host_stub_broker(directory.path(), vec![probe_listing()]).await;
+    let store = wake_store(directory.path());
+    let now = SystemTime::now();
+    store
+        .register(
+            anchor(),
+            "check".into(),
+            now,
+            Schedule::Once {
+                after: Duration::ZERO,
+            },
+        )
+        .unwrap();
+    let delivery = store.take_due(now).unwrap().fired.pop().unwrap();
+    let models = ModelScript::new([
+        script_call(
+            "wake every 1d review; wake on https://github.com/acme/widget/pull/42 check --asked",
+        ),
+        answer("Done."),
+    ]);
+    crate::session::run_session_resolving(
+        runner_with_wakes(broker, Arc::clone(&models), &store),
+        journal_route(),
+        delivery.fired.into_inbound(),
+        Arc::new(RecordingDriver::default()),
+        (String::new(), None, Some(delivery.ticket)),
+        |_, queued| Some((queued.clone(), String::new())),
+    )
+    .await;
+    let result = tool_message(&models, 1);
+    assert_eq!(
+        result.matches("Ask in your reply and use --asked").count(),
+        2,
+        "{result}"
+    );
+    assert!(stored_wakes(&store).is_empty());
+}
+
+fn event_recipe() -> AssistantTurn {
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    let help = tokio::task::block_in_place(|| shell.run("wake --help", &NoProviders));
+    assert_eq!(help.exit_code, ExitCode::SUCCESS);
+    let command = help
+        .output
+        .lines()
+        .find(|line| {
+            line.starts_with("    wake on https://github.com/owner/repo/pull/42 --script ")
+        })
+        .unwrap();
+    script_call(command.trim())
+}
+
+async fn register_event_recipe(directory: &Path, runner: &Arc<SessionRunner>) {
+    use super::slack_question_restart::{Chat, inbound};
+    use crate::settings::{Patch, RepeatChoice};
+
+    let mut message = inbound(Chat::Direct, "Watch the checks.");
+    message.addressed = Some(true);
+    let mut doc = document(directory);
+    doc["transports"] = json!([
+        {"name":message.transport,"kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"},
+        {"name":"github","kind":"githubWebhook","bind":"127.0.0.1:9080","secretEnv":"PATH"}
+    ]);
+    doc["routes"] = json!([
+        {"agent":"reviewer","transport":message.transport,"conversation":{"kind":"any"},"memory":{"mode":"persistent"}},
+        {"agent":"reviewer","transport":"github","conversation":{"kind":["channel"],"container":"owner","ids":["owner.repo"]},"githubEvents":["workflow_run"],"memory":{"mode":"oneShot"}}
+    ]);
+    doc["sessions"] = json!({"memory":{"path":directory.join("journal")},"assets":{"path":directory.join("assets")}});
+    let config = resolved(directory, &doc).await;
+    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    runner
+        .wakes
+        .as_ref()
+        .unwrap()
+        .durable_for_test()
+        .unwrap()
+        .patch_settings(
+            &"alice".parse().unwrap(),
+            &routes.route(&message).unwrap().agent,
+            Patch::repeating_wakes(RepeatChoice::Yes),
+        )
+        .unwrap();
+    let http = spawn_http_mock(slack_handler(Vec::new()));
+    let mut dispatcher = Dispatcher::new(runner, &routes).with_drivers(BTreeMap::from([(
+        message.transport.clone(),
+        slack(&http.base).driver(),
+    )]));
+    dispatcher.dispatch(NO_STOP_WORDS, message);
+    dispatcher.finish_sessions().await;
+}
+
+const NO_CHECKS: &str = "no checks reported on the 'flag' branch\n";
+
+fn checks_listing() -> ResponseEnvelope {
+    ResponseEnvelope::capabilities(vec![], vec!["gh".to_owned()], BTreeMap::new())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_event_recipe_distinguishes_empty_checks_from_lookup_and_format_errors() {
+    for (response, cause) in [
+        (rendered("[]", "", 0), None),
+        (
+            rendered("", "permission denied", 1),
+            Some("permission denied"),
+        ),
+        (rendered("", NO_CHECKS, 2), Some(NO_CHECKS.trim())),
+        (rendered("not JSON", "", 0), Some("jq: invalid JSON input")),
+        (rendered("[{}]", "", 0), Some("invalid checks")),
+    ] {
+        let directory = temporary();
+        let store = wake_store(directory.path());
+        let replies = vec![
+            slack_room_journal::mapped("alice", "cli-probe.upper"),
+            checks_listing(),
+            response,
+        ];
+        let (broker, mut observed) = host_stub_broker(directory.path(), replies).await;
+        let models = ModelScript::new([event_recipe(), answer("Done.")]);
+        let runner = runner_with_wakes(broker, Arc::clone(&models), &store);
+        register_event_recipe(directory.path(), &runner).await;
+        let result = tool_message(&models, 1);
+        assert_eq!(triggers(&mut observed), [Trigger::Message, Trigger::Probe]);
+        if let Some(cause) = cause {
+            assert!(
+                result.contains("exited 2 on its first run") && result.contains(cause),
+                "{result}"
+            );
+            assert!(stored_wakes(&store).is_empty());
+        } else {
+            assert!(
+                result.contains("Following https://github.com/owner/repo/pull/42"),
+                "{result}"
+            );
+            assert_eq!(stored_wakes(&store).len(), 1);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_event_recipe_waits_for_pending_checks_before_naming_failures() {
+    let directory = temporary();
+    let store = wake_store(directory.path());
+    let pending = r#"[{"name":"lint","bucket":"fail"},{"name":"tests","bucket":"pending"},{"name":"build","bucket":"pending"}]"#;
+    let done = r#"[{"name":"lint","bucket":"fail"},{"name":"tests","bucket":"pass"},{"name":"build","bucket":"fail"}]"#;
+    let mut replies = vec![
+        slack_room_journal::mapped("alice", "cli-probe.upper"),
+        checks_listing(),
+        rendered("", NO_CHECKS, 1),
+    ];
+    for status in [0, 0, 1, 8] {
+        replies.extend([checks_listing(), rendered(pending, "", status)]);
+    }
+    for (checks, status) in [
+        (done, 0),
+        (done, 1),
+        (done, 0),
+        (r#"[{"name":"lint","bucket":"pass"}]"#, 0),
+    ] {
+        replies.extend([
+            checks_listing(),
+            rendered(checks, "", status),
+            checks_listing(),
+        ]);
+    }
+    let (broker, mut observed) = host_stub_broker(directory.path(), replies).await;
+    let models = ModelScript::new(
+        [event_recipe(), answer("Watching.")]
+            .into_iter()
+            .chain((0..4).map(|_| answer("Checked."))),
+    );
+    let runner = runner_with_wakes(broker, Arc::clone(&models), &store);
+    register_event_recipe(directory.path(), &runner).await;
+    let result = tool_message(&models, 1);
+    assert!(
+        result.contains("Following https://github.com/owner/repo/pull/42"),
+        "{result}"
+    );
+    assert_eq!(stored_wakes(&store).len(), 1);
+    assert_eq!(triggers(&mut observed), [Trigger::Message, Trigger::Probe]);
+    assert_eq!(models.requests(), 2);
+    let now = SystemTime::now();
+    for id in 1..=6 {
+        let mut event = subscriptions::finished(id, 1);
+        let target = subscriptions::subscription_target("owner/repo", 42);
+        event.repository = target.repository;
+        event.numbers = vec![target.number];
+        let crate::pr_subscription::News::RunFinished(run) = &mut event.news else {
+            panic!("a run")
+        };
+        run.conclusion = dekopon_core::github::GithubWord::new("success").unwrap();
+        store.hear(&event, now).unwrap();
+        if id < 3 {
+            for _ in 0..2 {
+                assert!(run_next_tick(&runner).await.is_none());
+            }
+            assert_eq!(models.requests(), 2);
+            let row = &stored_wakes(&store)[0]["kind"];
+            assert_eq!(
+                row["heard"][usize::try_from(id - 1).unwrap()],
+                json!({"id":id,"attempt":1})
+            );
+            assert!(!row.to_string().contains("ci.yml"), "{row}");
+            assert!(row.get("news").is_none());
+            continue;
+        }
+        let delivery = run_next_tick(&runner).await.expect("completed checks");
+        let inbound = delivery.fired.into_inbound();
+        let reply = if id == 6 {
+            "all passed"
+        } else {
+            "failed: lint, build"
+        };
+        assert!(inbound.text.contains(reply), "{}", inbound.text);
+        assert!(inbound.text.contains(&format!("#{id} finished: success")));
+        assert_eq!(inbound.text.matches(" finished:").count(), 1);
+        crate::session::run_session_resolving(
+            Arc::clone(&runner),
+            journal_route(),
+            inbound,
+            Arc::new(RecordingDriver::default()),
+            (String::new(), None, Some(delivery.ticket)),
+            |_, queued| Some((queued.clone(), String::new())),
+        )
+        .await;
+        assert_eq!(models.requests(), usize::try_from(id).unwrap());
+        assert!(
+            models
+                .prompt(models.requests() - 1)
+                .last()
+                .unwrap()
+                .1
+                .contains(reply)
+        );
+    }
+    assert_eq!(
+        triggers(&mut observed),
+        [
+            Trigger::Probe,
+            Trigger::Probe,
+            Trigger::Probe,
+            Trigger::Probe,
+            Trigger::Probe,
+            Trigger::Wake,
+            Trigger::Probe,
+            Trigger::Wake,
+            Trigger::Probe,
+            Trigger::Wake,
+            Trigger::Probe,
+            Trigger::Wake
+        ]
+    );
 }

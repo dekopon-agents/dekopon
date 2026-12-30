@@ -82,12 +82,14 @@ async fn every_unmapped_refusal_is_logged_even_when_replies_are_limited() {
 
 fn stranger_route(
     transport: serde_json::Value,
-    conversation: serde_json::Value,
+    route_setting: serde_json::Value,
 ) -> crate::routes::BoundRoute {
     let mut document = document(Path::new("/tmp"));
     document["transports"][0]["indicators"] = serde_json::json!({
         "strangers": transport,
-        "conversations": { "directMessage": { "strangers": conversation } },
+    });
+    document["routes"][0]["indicators"] = serde_json::json!({
+        "strangers": route_setting,
     });
     let config =
         serde_json::from_value::<crate::GatewaydConfig>(document).expect("fixture decodes");
@@ -169,7 +171,7 @@ async fn an_omitted_stranger_setting_sends_the_default_refusal() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_per_conversation_stranger_setting_wins_over_the_transport_setting() {
+async fn a_route_stranger_setting_wins_over_the_transport_setting() {
     let silenced = stranger_route(
         serde_json::json!({ "reply": "Members only." }),
         serde_json::json!("silent"),
@@ -288,8 +290,10 @@ async fn a_mapped_agent_denial_gets_the_anonymous_refusal_and_names_the_principa
             )
             .is_empty()
     );
-    let rejections =
-        capture.events_where("dekopon_gatewayd", &[("event", "gateway_session_rejected")]);
+    let rejections = capture.events_where(
+        "dekopon_gatewayd",
+        &[("message", "gateway.session.rejected")],
+    );
     assert_eq!(rejections.len(), 1, "{}", capture.events_text());
     let rejection = &rejections[0];
     for (key, expected) in [
@@ -349,8 +353,10 @@ async fn a_mapped_empty_grant_gets_the_anonymous_refusal() {
             )
             .is_empty()
     );
-    let rejections =
-        capture.events_where("dekopon_gatewayd", &[("event", "gateway_session_rejected")]);
+    let rejections = capture.events_where(
+        "dekopon_gatewayd",
+        &[("message", "gateway.session.rejected")],
+    );
     assert_eq!(rejections.len(), 1, "{}", capture.events_text());
     let rejection = &rejections[0];
     for (key, expected) in [

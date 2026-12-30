@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use crate::{
     config::ConfigProblem,
     message_status::Tracking,
-    transport::{CallLine, TransportIdentity, local::Place},
+    transport::{CallLine, TransportIdentity},
 };
 
 pub(crate) const KEPT_MESSAGES: usize = 512;
@@ -97,14 +97,14 @@ struct Row {
     state: MessageState,
     steps: Option<Sender<Step, Refuse>>,
     // Owes something while a turn or a command still works on the post this is or answers.
-    asked: Place,
+    asked: Weak<()>,
 }
 impl Row {
     fn bytes(&self) -> usize {
         self.message.text.len() + file_bytes(&self.message.files)
     }
     fn needed(&self) -> bool {
-        self.asked.owed() > 0
+        self.asked.strong_count() > 0
             || match self.state {
                 MessageState::Progress => true,
                 MessageState::Posted | MessageState::Final(_) => false,
@@ -133,7 +133,7 @@ pub(crate) struct Step {
 pub(crate) struct Watch {
     pub arrivals: BTreeMap<String, Arrival>,
     pub steps: Option<Sender<Step, Refuse>>,
-    pub asked: Place,
+    pub asked: Weak<()>,
 }
 enum MessageState {
     Posted,
@@ -293,10 +293,8 @@ impl Server {
             id: id.into(),
         }
     }
-    pub async fn attached(&self, bot: &str) {
-        tokio::time::timeout(Duration::from_secs(30), self.until_attached(bot))
-            .await
-            .expect("fauxlack bot attached");
+    pub async fn attached(&self, bot: &str) -> Result<(), tokio::time::error::Elapsed> {
+        tokio::time::timeout(Duration::from_secs(30), self.until_attached(bot)).await
     }
     #[expect(
         clippy::let_underscore_must_use,
@@ -414,8 +412,12 @@ impl Server {
         });
         match sent {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::debug!(%error, "gateway.fauxlack.step.dropped"),
-            Err(error) => tracing::debug!(%error, "gateway.fauxlack.step.unrendered"),
+            Ok(Err(error)) => {
+                tracing::debug!(name: "gateway.fauxlack.step.dropped", %error, "gateway.fauxlack.step.dropped")
+            }
+            Err(error) => {
+                tracing::debug!(name: "gateway.fauxlack.step.unrendered", %error, "gateway.fauxlack.step.unrendered")
+            }
         }
     }
     // What agents have completed in answer to a post since `after`, oldest first.
@@ -517,7 +519,7 @@ impl Server {
             let asked = answers
                 .and_then(number)
                 .and_then(|number| state.messages.get(&number))
-                .map_or(asked, |row| row.asked.clone());
+                .map_or(asked, |row| Weak::clone(&row.asked));
             state.next_message += 1;
             let number = state.next_message;
             let id = format!("m{number}");
@@ -645,27 +647,6 @@ impl Server {
                     row.state = MessageState::Progress;
                 }
             }
-            Progress::Finalize { files, context } => {
-                let already = state
-                    .messages
-                    .get(&number)
-                    .is_some_and(|row| match row.state {
-                        MessageState::Final(_) => true,
-                        MessageState::Posted | MessageState::Progress => false,
-                    });
-                if already {
-                    return false;
-                }
-                state.completion += 1;
-                let completion = state.completion;
-                if let Some(row) = state.messages.get_mut(&number) {
-                    row.message.text = text.into();
-                    row.message.files = files;
-                    row.message.context = context;
-                    row.state = MessageState::Final(completion);
-                }
-                state.trim(number);
-            }
         }
         drop(state);
         self.bump();
@@ -690,10 +671,6 @@ pub(crate) enum Publication {
 pub(crate) enum Progress {
     Edit,
     Delete,
-    Finalize {
-        files: Vec<Arc<File>>,
-        context: Option<String>,
-    },
 }
 impl User {
     pub async fn post(&self, container: &str, text: &str) -> Result<Posted, PostError> {
@@ -781,6 +758,10 @@ impl Thread {
                         return message.clone();
                     }
                 }
+                #[expect(
+                    clippy::expect_used,
+                    reason = "self.server holds the watch sender throughout this wait"
+                )]
                 changed.changed().await.expect("world is owned by thread");
             }
         };

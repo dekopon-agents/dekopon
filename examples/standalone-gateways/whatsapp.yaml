@@ -24,7 +24,7 @@ transports:
     phoneNumberId: "109876543210987"
     graphApiVersion: v25.0
 models:
-  - name: openrouter
+  openrouter:
     kind: openrouter
     model: openai/gpt-4o-mini
     apiKeyEnv: OPENROUTER_API_KEY

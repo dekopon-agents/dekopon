@@ -93,8 +93,6 @@ fn the_agent_list_renders_a_catalog() {
 
 #[test]
 fn hostile_agent_text_reaches_the_buffer_without_its_control_sequences() {
-    // A description is catalog text, but a title, an issue body, and a provider error all arrive
-    // through read-only capabilities and are drawn by the same path.
     let mut app = console(vec![agent(
         "ville-github",
         "safe\u{1b}[2Koverwritten\u{9b}31m\u{202e}reversed",

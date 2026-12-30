@@ -12,8 +12,8 @@ use std::{
 
 use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerInvocationFailure, BrokerProviderRegistry,
-    HostCallRejection, LeftWork, ScriptRequest, TestImports, TestWorkspace, TestWorkspaceSession,
-    UpcallRequest, UpcallStdin, WorkPhase,
+    HostCallRejection, ScriptRequest, TestImports, TestWorkspace, TestWorkspaceSession,
+    UpcallStdin,
 };
 use dekopon_broker_protocol::{ChildUsage, UpcallExit};
 use dekopon_capability::{
@@ -34,13 +34,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::assets::{Fixtures, InputAsset};
 
-static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+type RuntimeSlot = OnceLock<std::io::Result<tokio::runtime::Runtime>>;
+static RUNTIME: RuntimeSlot = OnceLock::new();
 type CacheKey = (TypeId, PathBuf);
 type ComponentCache =
     Mutex<HashMap<CacheKey, Vec<(BrokerHostLimits, Arc<BrokerProviderRegistry>)>>>;
 static COMPONENTS: OnceLock<ComponentCache> = OnceLock::new();
 
 pub(crate) fn cached_registry<P: Provider>(
+    runtime: &tokio::runtime::Runtime,
     component: PathBuf,
     limits: BrokerHostLimits,
 ) -> Result<Arc<BrokerProviderRegistry>, dekopon_broker_host::BrokerHostError> {
@@ -52,22 +54,37 @@ pub(crate) fn cached_registry<P: Provider>(
         return Ok(Arc::clone(cached));
     }
     let loaded =
-        Arc::new(runtime().block_on(BrokerProviderRegistry::load([component], limits.clone()))?);
+        Arc::new(runtime.block_on(BrokerProviderRegistry::load([component], limits.clone()))?);
     configurations.push((limits, Arc::clone(&loaded)));
     Ok(loaded)
+}
+
+pub(crate) fn runtime() -> std::io::Result<&'static tokio::runtime::Runtime> {
+    cached_runtime(&RUNTIME)
+}
+
+#[test]
+fn runtime_startup_failure_keeps_the_io_cause() {
+    static FAILED: RuntimeSlot = OnceLock::new();
+    let kind = std::io::ErrorKind::PermissionDenied;
+    FAILED.set(Err(kind.into())).unwrap();
+    let error = cached_runtime(&FAILED).unwrap_err();
+    assert_eq!(error.kind(), kind);
+    assert!(error.get_ref().is_some());
 }
 
 #[expect(
     clippy::disallowed_methods,
     reason = "owner: the testkit's process-wide OnceLock; bound: one runtime per test process, ended with it"
 )]
-pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
-    RUNTIME.get_or_init(|| {
+fn cached_runtime(slot: &'static RuntimeSlot) -> std::io::Result<&'static tokio::runtime::Runtime> {
+    slot.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .expect("testkit runtime")
     })
+    .as_ref()
+    .map_err(|error| std::io::Error::new(error.kind(), error))
 }
 
 #[derive(Clone, Debug)]
@@ -382,7 +399,8 @@ impl<P: Provider> Run<P> {
     )]
     pub fn call(self, capability: &str, input: Value) -> Result<ComponentOutput, HarnessError> {
         let component = self.component.canonicalize()?;
-        let registry = cached_registry::<P>(component, self.limits.clone())?;
+        let runtime = runtime()?;
+        let registry = cached_registry::<P>(runtime, component, self.limits.clone())?;
         let mut fixture = self.http.transpose()?;
         let signed_assets = match &fixture {
             Some(HttpFixture::Signed(_)) => Some(AssetConstraints::default()),
@@ -456,7 +474,7 @@ impl<P: Provider> Run<P> {
         });
         assets.upcalls = Some(upcalls);
         let children = self.children;
-        let (result, captured, fed, answered) = runtime().block_on(async {
+        let (result, captured, fed, answered) = runtime.block_on(async {
             let (capture, ready) = capture_stdout(stdout, self.close_stdout_after);
             ready
                 .await
@@ -489,10 +507,7 @@ impl<P: Provider> Run<P> {
         if fed.is_some_and(|result| result.is_err()) {
             return Err(HarnessError::Fixture("stdin feeder"));
         }
-        let Answered {
-            children,
-            left_work,
-        } = answered?;
+        let children = answered?;
         let stdout = captured.map_err(|_error| HarnessError::Fixture("stdout capture"))??;
         if stdout.len() > 16 * 1024 * 1024 {
             return Err(HarnessError::Fixture("stdout exceeds capture limit"));
@@ -520,7 +535,6 @@ impl<P: Provider> Run<P> {
             http_request: http_request?,
             assets,
             children,
-            left_work,
         })
     }
 }
@@ -555,33 +569,18 @@ fn capture_stdout(
     (capture, ready)
 }
 
-#[derive(Default)]
-struct Answered {
-    children: Vec<ChildRun>,
-    left_work: Vec<LeftWork>,
-}
-
 async fn answer_upcalls(
-    mut upcalls: dekopon_concurrency::Receiver<UpcallRequest>,
+    mut upcalls: dekopon_concurrency::Receiver<ScriptRequest>,
     mut scripts: VecDeque<ChildScript>,
-) -> Result<Answered, HarnessError> {
-    let mut answered = Answered::default();
+) -> Result<Vec<ChildRun>, HarnessError> {
+    let mut children = Vec::new();
     while let Some(request) = upcalls.recv().await {
         let ScriptRequest {
             script,
             stdin,
             streams,
             reply,
-        } = match request {
-            UpcallRequest::Script(request) => request,
-            UpcallRequest::LeftWork {
-                work, delivered, ..
-            } => {
-                answered.left_work.push(work);
-                delivered.send(()).ok();
-                continue;
-            }
-        };
+        } = request;
         let Some(expected) = scripts.pop_front().filter(|next| next.script == script) else {
             return Err(HarnessError::Fixture(UNEXPECTED_CHILD));
         };
@@ -598,7 +597,7 @@ async fn answer_upcalls(
                 input.extend_from_slice(&chunk[..size.min(remaining)]);
             }
         }
-        answered.children.push(ChildRun {
+        children.push(ChildRun {
             script,
             stdin: match stdin {
                 UpcallStdin::None => ChildInput::None,
@@ -624,7 +623,7 @@ async fn answer_upcalls(
     if !scripts.is_empty() {
         return Err(HarnessError::Fixture("expected child not run"));
     }
-    Ok(answered)
+    Ok(children)
 }
 
 fn async_stream(fd: OwnedFd) -> std::io::Result<tokio::net::UnixStream> {
@@ -642,7 +641,6 @@ pub struct ComponentOutput {
     pub http_request: Option<Request>,
     pub assets: dekopon_broker_host::asset::AssetOutputs,
     pub children: Vec<ChildRun>,
-    pub left_work: Vec<LeftWork>,
 }
 
 struct Exchanges {
@@ -743,7 +741,7 @@ impl ScriptServer {
     fn finish(&mut self, timeout: Duration) -> Result<Option<Request>, HarnessError> {
         let request = self.request.lock().take();
         if request.is_some() || self.task.is_finished() {
-            runtime().block_on(async {
+            runtime()?.block_on(async {
                 tokio::time::timeout(timeout, &mut self.task)
                     .await
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::TimedOut, error))?
@@ -835,7 +833,7 @@ fn serve_https(script: HttpScript) -> Result<ScriptServer, HarnessError> {
             rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
                 .into(),
         )?;
-    let listener = runtime().block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    let listener = runtime()?.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let address: SocketAddr = listener.local_addr()?;
     let authority = format!("{}:{}", script.hostname, address.port());
     let pin = LoopbackHttpsPin::new(&authority, address, certified.cert.pem().into_bytes())
@@ -845,7 +843,7 @@ fn serve_https(script: HttpScript) -> Result<ScriptServer, HarnessError> {
     let request = Arc::new(Mutex::new(None));
     let captured = Arc::clone(&request);
     let request_origin = origin.clone();
-    let task = runtime().spawn(async move {
+    let task = runtime()?.spawn(async move {
         let (stream, _) = listener.accept().await?;
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let tls = acceptor.accept(stream).await?;
@@ -903,6 +901,7 @@ fn serve_https(script: HttpScript) -> Result<ScriptServer, HarnessError> {
 pub struct Workspace(Arc<WorkspaceRoot>);
 
 struct WorkspaceRoot {
+    handle: tokio::runtime::Handle,
     pool: TestWorkspace,
     _directory: tempfile::TempDir,
 }
@@ -924,6 +923,7 @@ impl Workspace {
         let directory = tempfile::tempdir()?;
         let pool = open(&directory.path().canonicalize()?.join("storage"))?;
         Ok(Self(Arc::new(WorkspaceRoot {
+            handle: runtime()?.handle().clone(),
             pool,
             _directory: directory,
         })))
@@ -938,7 +938,7 @@ impl Workspace {
             &P::ID.parse()?,
             &capability.parse()?,
             access,
-            runtime().handle().clone(),
+            self.0.handle.clone(),
         )?)
     }
 }
@@ -954,7 +954,6 @@ pub struct Native<P: Provider> {
     requests: Arc<Mutex<Vec<Request>>>,
     scripts: VecDeque<ChildScript>,
     children: Arc<Mutex<Vec<ChildRun>>>,
-    left_work: Arc<Mutex<Vec<LeftWork>>>,
     workspace: Option<(Workspace, StorageAccess)>,
     _provider: PhantomData<P>,
 }
@@ -972,7 +971,6 @@ impl<P: Provider> Default for Native<P> {
             requests: Arc::new(Mutex::new(Vec::new())),
             scripts: VecDeque::new(),
             children: Arc::new(Mutex::new(Vec::new())),
-            left_work: Arc::default(),
             workspace: None,
             _provider: PhantomData,
         }
@@ -1050,10 +1048,6 @@ impl<P: Provider> Native<P> {
         self.children.lock().clone()
     }
     #[must_use]
-    pub fn left_work(&self) -> Vec<LeftWork> {
-        self.left_work.lock().clone()
-    }
-    #[must_use]
     pub fn call(&self, capability: &str, input: &str) -> NativeOutput {
         let scripts = Arc::new(Mutex::new(self.scripts.clone()));
         let finished = Arc::new(Mutex::new(None));
@@ -1078,7 +1072,6 @@ impl<P: Provider> Native<P> {
             requests: Arc::clone(&self.requests),
             scripts: Arc::clone(&scripts),
             children: Arc::clone(&self.children),
-            left_work: Arc::clone(&self.left_work),
         };
         let stdout = Captured::default();
         let stdio = NativeStdio {
@@ -1154,7 +1147,6 @@ struct FakePort {
     requests: Arc<Mutex<Vec<Request>>>,
     scripts: Arc<Mutex<VecDeque<ChildScript>>>,
     children: Arc<Mutex<Vec<ChildRun>>>,
-    left_work: Arc<Mutex<Vec<LeftWork>>>,
 }
 
 impl FakePort {
@@ -1216,8 +1208,11 @@ impl Port for FakePort {
             },
         };
         let before = scenario.transport.requests().len();
-        let result =
-            runtime().block_on(client.signed_download(request.api_uri.clone(), window, directory));
+        let result = assets.runtime.block_on(client.signed_download(
+            request.api_uri.clone(),
+            window,
+            directory,
+        ));
         self.requests.lock().extend(
             scenario
                 .transport
@@ -1269,16 +1264,6 @@ impl Port for FakePort {
             stdout: Box::new(std::io::Cursor::new(expected.stdout)),
         }
     }
-    fn declare_work(&mut self, phase: WorkPhase, capability: &str, input_json: &str) {
-        self.left_work.lock().push(LeftWork {
-            phase,
-            capability: capability
-                .parse()
-                .unwrap_or_else(|error| panic!("{}", HarnessError::Identifier(error))),
-            input: serde_json::from_str(input_json)
-                .unwrap_or_else(|error| panic!("the input that ends the work: {error}")),
-        });
-    }
     fn now_unix_millis(&mut self) -> u64 {
         self.clock
             .unwrap_or_else(SystemTime::now)
@@ -1315,6 +1300,10 @@ impl Port for FakePort {
                 message: "invalid signed-download scenario".to_owned(),
             })?;
             return runtime()
+                .map_err(|error| HttpError {
+                    code: HttpErrorCode::Internal,
+                    message: error.to_string(),
+                })?
                 .block_on(client.send(crate::signed_download::host_request(request)))
                 .map(crate::signed_download::guest_response)
                 .map_err(crate::signed_download::http_error);

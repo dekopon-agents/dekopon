@@ -799,3 +799,65 @@ fn claude_login_keeps_what_claude_writes_to_dev_tty_off_the_operators_terminal()
         STAND_IN_TOKEN
     );
 }
+
+#[path = "../../../dekopon-brokerd/src/vm_login_tests/fixture.rs"]
+mod vm_login;
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "owner: test harness; bound: one current-thread runtime until the broker stops"
+)]
+#[tokio::test]
+async fn claude_login_keeps_the_brokers_expiry_after_a_failed_replacement() {
+    use dekopon_test_support::CaptureLayer;
+    use std::os::unix::fs::PermissionsExt as _;
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+    use tracing_subscriber::prelude::*;
+
+    let stand_in = StandIn::new();
+    let dir = stand_in.directory.path().join("tokens");
+    for path in [stand_in.directory.path(), &dir] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let before = OffsetDateTime::now_utc().unix_timestamp();
+    let output = stand_in.login("ok");
+    assert_written(&stand_in, &output, "initial login");
+    let after = OffsetDateTime::now_utc().unix_timestamp();
+    let mut command = stand_in.command("fail", &stand_in.token_file());
+    command.env("TOKEN", format!("{STAND_IN_TOKEN}-replacement"));
+    let failed = stand_in.login_with(command);
+    assert!(!failed.status.success());
+    assert!(!shown(&failed).contains("sk-ant-"));
+    assert_eq!(
+        std::fs::read_to_string(stand_in.token_file()).unwrap(),
+        STAND_IN_TOKEN
+    );
+
+    vm_login::configure(&dir, "127.0.0.1:8080", dekopon_brokerd::current_uid());
+    let config = dir.join("broker.yaml");
+    let capture = CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let boot = || capture.events_where("dekopon_brokerd", &[("message", "credential.expiry")]);
+    let stop = async {
+        while boot().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        dekopon_brokerd::run(config, stop, dekopon_brokerd::ShutdownDeadline::default()),
+    )
+    .await
+    .expect("broker inspected the login")
+    .expect("broker ran");
+    let events = boot();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].field("credential"),
+        Some("drn:secret:anthropic/claude")
+    );
+    let expiry = OffsetDateTime::parse(events[0].field("expires_at").unwrap(), &Rfc3339).unwrap();
+    assert!((before..=after).contains(&(expiry - time::Duration::days(365)).unix_timestamp()));
+    assert!(!capture.text().contains("sk-ant-"));
+}

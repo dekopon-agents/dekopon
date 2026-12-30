@@ -2,6 +2,7 @@
 name = "dekopon-brokerd"
 description = "Authenticated local Unix broker service for Dekopon provider execution"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -15,6 +16,8 @@ include = ["src/**", "README.md", "Cargo.toml"]
 
 [dependencies]
 async-trait.workspace = true
+aws-credential-types = "1.3.2"
+aws-sigv4 = "1.7.0"
 axum.workspace = true
 base64.workspace = true
 clap.workspace = true
@@ -32,8 +35,8 @@ dekopon-storage-host.workspace = true
 dekopon-telemetry = { workspace = true, features = ["cli", "exporter"] }
 tracing-opentelemetry.workspace = true
 futures-util.workspace = true
-hmac.workspace = true
 http-auth.workspace = true
+hyper.workspace = true
 libc.workspace = true
 rayon.workspace = true
 reqwest.workspace = true

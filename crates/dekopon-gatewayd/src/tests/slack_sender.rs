@@ -3,7 +3,7 @@ use crate::{
     follow::{FollowHome, FollowTable},
     gateway::{CurrentGeneration, Gateway},
 };
-use dekopon_test_support::{CaptureLayer, provider_fixture, shutdown_on};
+use dekopon_test_support::{CaptureLayer, shutdown_on};
 use std::os::unix::fs::OpenOptionsExt as _;
 use tracing::instrument::WithSubscriber as _;
 
@@ -129,7 +129,7 @@ async fn start_broker(
     let config = json!({
         "apiVersion": dekopon_brokerd::CONFIG_API_VERSION,
         "socketPath": socket_path, "policiesPath": policy_path, "secretMapPath": secret_map_path,
-        "providers": [provider_fixture("http-probe-provider.wasm"), provider_fixture("follow-provider.wasm")],
+        "providers": [private_provider(directory, "http-probe-provider.wasm"), private_provider(directory, "follow-provider.wasm")],
         "identities": [{"uid": uid, "principal": "gateway",
             "actor": {"type": "service", "principal": "gateway"},
             "attestor": {"namespaces": [format!("drn:slack:user:{TEAM}:*")]}}],
@@ -201,7 +201,7 @@ async fn invited_group(directory: &Path) -> (CurrentGeneration, Arc<FollowTable>
         Vec::new(),
         SystemTime::now(),
     ));
-    let key = routes.routes()[0].follow_key(&Conversation {
+    let key = routes.first_route().follow_key(&Conversation {
         kind: ConversationKind::GroupDirectMessage,
         container: Some(TEAM.into()),
         id: ROOM.into(),
@@ -236,7 +236,6 @@ async fn replay(
         http.base,
         "xapp-fixture".to_owned(),
         "xoxb-fixture".to_owned(),
-        SlackExperience::Classic,
     )
     .unwrap()
     .with_generation(generation.clone());
@@ -309,7 +308,6 @@ async fn a_followed_slack_unfurl_keeps_its_sender_and_an_old_envelope_cannot_joi
         http.base,
         "app-fixture".into(),
         "bot-fixture".into(),
-        SlackExperience::Agent,
     )
     .unwrap()
     .with_generation(generation.clone());
@@ -521,7 +519,6 @@ async fn a_stop_blocks_only_follow_admitted_provider_calls_even_where_leaving_is
             slack_http.base,
             "app-fixture".into(),
             "bot-fixture".into(),
-            SlackExperience::Classic,
         )
         .unwrap()
         .with_generation(generation.clone());
@@ -631,7 +628,7 @@ async fn an_agent_forbidden_to_leave_stays_in_the_chat() {
     let driver = Arc::new(RecordingDriver::default());
     run_session(
         Arc::new(running),
-        generation.load().routes.routes()[0].clone(),
+        generation.load().routes.first_route().clone(),
         message,
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
@@ -707,7 +704,6 @@ async fn a_slow_slack_lookup_cannot_bind_a_message_or_reaction_to_a_new_invitati
             http.base,
             "app-fixture".into(),
             "bot-fixture".into(),
-            SlackExperience::Agent,
         )
         .unwrap()
         .with_generation(generation.clone());
@@ -749,10 +745,11 @@ async fn a_slow_slack_lookup_cannot_bind_a_message_or_reaction_to_a_new_invitati
                     received_at,
                 ),
                 TransportEvent::Connected { .. }
-                | TransportEvent::SlackCatchup { .. }
+                | TransportEvent::Catchup { .. }
                 | TransportEvent::LateForward(_)
                 | TransportEvent::Delivery(..)
                 | TransportEvent::CancelRequested(_)
+                | TransportEvent::Probe(_)
                 | TransportEvent::Question(_) => panic!("neither a line nor a reaction"),
             }
             assert_eq!(gate.untagged_for_test(), waiting, "reaction: {reaction}");

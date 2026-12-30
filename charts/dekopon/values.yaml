@@ -252,11 +252,6 @@ broker:
     #   argocd.argoproj.io/sync-wave: "-2"
     #   argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
     annotations: {}
-    # The sha256:<hex> a refused sync printed for an update that adds host imports. When set, the
-    # hook runs `sync --accept-access-change <value>`. The hash covers the whole lock before and after
-    # the update, so it approves exactly that one update; while left set, a sync without an access
-    # change ignores it and a different change is refused with its own hash.
-    acceptAccessChange: ""
 
   # The map contains credential references. Prefer an existing Secret for sensitive inventory.
   # The projection is inside the broker's 0700 config directory.
@@ -277,6 +272,7 @@ broker:
   #       secretName: api-secret
   # Projected tokens stay live (no init copy); use source.kind=kubernetesProjection and
   # declaredOrigin: serviceAccountToken with root equal to mountPath and key: token.
+  # For several CAs, repeat the configMap source with a distinct path for each ca.crt.
   # - name: api-token
   #   mountPath: /var/run/dekopon-secrets/api-token
   #   volume:
@@ -286,6 +282,9 @@ broker:
   #             audience: <aud>
   #             expirationSeconds: 600
   #             path: token
+  #         - configMap:
+  #             name: kube-root-ca.crt
+  #             items: [{key: ca.crt, path: ca.crt}]
   secretSourceVolumes: []
 
   # Owner-managed bootstrap/session files copied by the existing root init boundary into the
@@ -336,18 +335,18 @@ broker:
   # The startup probe is also the ordering primitive: Kubernetes does not start dekopon-gatewayd until the
   # broker sidecar's startup probe succeeds.
   startupProbe:
-    periodSeconds: 5
+    periodSeconds: 1
     timeoutSeconds: 10
     # 5 minutes. Component compilation on a Raspberry Pi 5 is seconds, not minutes; the margin is
     # there because a startup probe that gives up restarts the container, and a restart loop
     # can interrupt work mid-invocation.
-    failureThreshold: 60
+    failureThreshold: 300
   readinessProbe:
     periodSeconds: 30
     timeoutSeconds: 10
     failureThreshold: 3
-  # No liveness probe, on purpose. Nothing routes traffic to this pod, so a restart fixes nothing
-  # a human would not fix better, and it would kill a broker mid-invocation.
+  # No liveness probe, on purpose. A restart fixes nothing a human would not fix better, and it
+  # would kill a broker mid-invocation.
 
 # ---------------------------------------------------------------------------------------------
 # Gateway
@@ -362,8 +361,6 @@ gateway:
   # job; 0 stops at once. terminationGracePeriodSeconds must cover it.
   shutdownWaitSeconds: 600
 
-  # Size route limits and generation.maxOutputTokens for the work.
-  # See https://github.com/dekopon-agents/dekopon/blob/main/docs/deploy.md#route-and-model-limits
   config:
     inline: ""
     existingSecret: ""
@@ -421,7 +418,7 @@ gateway:
   # every refresh and the rotated record is written back atomically, so the copy in your vault is a
   # dead token the moment the pod refreshes. That is expected, not broken: the exported copy exists
   # to seed a NEW deployment, it is not a backup, and restoring it over a live credential breaks a
-  # working pod. A write-back that fails logs `chatgpt_credential_save_failed` and keeps going on
+  # working pod. A write-back that fails logs `chatgpt.credential.save.failed` and keeps going on
   # the in-memory token, because by then the predecessor on disk is already retired.
   #
   # So it is seeded once, into the persistent claim, and the init container refuses to overwrite
@@ -534,6 +531,10 @@ configCheck:
   broker:
     # Candidate broker.d uses the same keys as broker.configDirectory.
     configMap: ""
+    # For http.hostCABundles, name one broker.secretSourceVolumes projection (e.g. api-token).
+    # Give each ConfigMap ca.crt its own path. Create all ConfigMaps before PreSync.
+    # Only check-broker mounts the CA files, read-only at their live paths, without tokens or Secrets.
+    caSourceVolume: ""
     # ConfigMap whose providers.yaml key is the candidate provider set, required when broker.d names
     # a providerSet. The resolved store is kept under <paths.stateDir>/config-check between runs, so
     # the default Helm hook then requires state.existingClaim.
@@ -615,6 +616,7 @@ providerStorage:
 # Match these values in the operator-authored broker.config.inline assets section.
 brokerAssets:
   rootPath: /var/lib/dekopon-assets
+  # The streamed response and its file both count during the call. A 40 MiB copy needs 80 MiB, above the 64 MiB default.
   maxInFlightBytes: 67108864
 
 # Config, runtime and broker tmp remain memory-backed. Gateway scratch is disk-backed;

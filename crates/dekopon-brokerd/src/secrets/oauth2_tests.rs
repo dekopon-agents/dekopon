@@ -20,10 +20,8 @@ use dekopon_broker::{
     SecretResolver as _,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
-use dekopon_capability::{
-    EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
-};
-use dekopon_core::{Actor, AgentId, PrincipalId, RiskLevel, SecretDrn};
+use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
+use dekopon_core::{Actor, AgentId, PrincipalId, SecretDrn};
 use dekopon_test_support::{
     CaptureLayer, LoopbackServer, Record, content_length, provider_fixture,
 };
@@ -178,8 +176,11 @@ fn resolver(path: &Path, endpoint: &str, suffixes: &[&str]) -> MapResolver {
 fn success() -> (&'static str, String) {
     (
         "200 OK",
-        json!({"access_token":NEW_ACCESS,"refresh_token":NEW_REFRESH,"expires_in":3600})
-            .to_string(),
+        json!({
+            "access_token": NEW_ACCESS, "refresh_token": NEW_REFRESH,
+            "expires_in": 3600, "id_token": "i".repeat(2048)
+        })
+        .to_string(),
     )
 }
 
@@ -248,7 +249,7 @@ fn a_busy_record_times_out_and_releases_the_only_blocking_thread() {
                 .events_where(
                     "dekopon_brokerd::secrets",
                     &[
-                        ("event", "secret_source_cause_classified"),
+                        ("message", "secret.source.cause.classified"),
                         ("category", "io"),
                         (
                             "cause_type",
@@ -773,8 +774,6 @@ async fn two_invocations_of_one_record_share_one_refresh() {
         ConstraintSet {
             egress_profile: None,
             provider: "http-probe".parse().unwrap(),
-            effect: EffectKind::ReadOnly,
-            risk: RiskLevel::Low,
             constraints: ExecutionConstraints {
                 asset: None,
                 timeout_ms: 5_000,
@@ -927,7 +926,7 @@ async fn a_rotation_whose_save_fails_refuses_unpersisted_access() {
     assert!(matches!(result, Err(SourceError::Io)));
     let errors = capture.events_where(
         "credential",
-        &[("event", "broker_credential_refresh_save_failed")],
+        &[("message", "broker.credential.refresh.save.failed")],
     );
     assert_eq!(errors.len(), 1);
     assert!(errors[0].field("error").is_some());

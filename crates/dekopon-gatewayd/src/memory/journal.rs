@@ -50,7 +50,13 @@ pub(crate) enum JournalError {
     #[error("could not read or write the conversation journal ({kind})")]
     Io { kind: io::ErrorKind },
     #[error("a conversation journal file did not parse and was discarded")]
-    Corrupt,
+    Corrupt(ResetReason),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum ResetReason {
+    Damaged,
+    NewerFormat(String),
 }
 
 impl From<io::Error> for JournalError {
@@ -60,10 +66,12 @@ impl From<io::Error> for JournalError {
 }
 
 impl JournalError {
+    pub(crate) const DAMAGED: Self = Self::Corrupt(ResetReason::Damaged);
+
     pub(crate) const fn label(&self) -> &'static str {
         match self {
             Self::Io { .. } => "io",
-            Self::Corrupt => "corrupt",
+            Self::Corrupt(_) => "corrupt",
         }
     }
 }
@@ -90,7 +98,7 @@ impl AppendError {
         };
         let kind = match error {
             JournalError::Io { kind } => Some(kind),
-            JournalError::Corrupt => None,
+            JournalError::Corrupt(_) => None,
         };
         dekopon_core::warn_event!(
             event: "gateway_journal_append_failed",
@@ -103,7 +111,10 @@ impl AppendError {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct CorruptStem(String);
+pub(crate) struct CorruptStem {
+    stem: String,
+    reason: ResetReason,
+}
 
 #[derive(Debug, Error)]
 pub(crate) enum RecallFailure {
@@ -216,6 +227,7 @@ impl Entry<'_> {
             let arrivals = match item {
                 Item::User(_) | Item::Steer(_) => registrations.next(),
                 Item::Instruction(_)
+                | Item::Quote(_)
                 | Item::Assistant(_)
                 | Item::Reasoning(_)
                 | Item::Exchange(_)
@@ -229,7 +241,7 @@ impl Entry<'_> {
                 .filter(|id| inbound.contains_key(id))
             {
                 let number =
-                    AssetNumber::try_from(*id).map_err(|_invalid| JournalError::Corrupt)?;
+                    AssetNumber::try_from(*id).map_err(|_invalid| JournalError::DAMAGED)?;
                 record.original.push(Item::Asset(number));
             }
         }
@@ -240,6 +252,7 @@ impl Entry<'_> {
             let number = match original {
                 Item::Asset(number) => *number,
                 Item::Instruction(_)
+                | Item::Quote(_)
                 | Item::User(_)
                 | Item::Steer(_)
                 | Item::Assistant(_)
@@ -252,7 +265,7 @@ impl Entry<'_> {
             };
             let kind = AssetKind::of(&asset.mime);
             arrived.push(ArrivedAsset {
-                item: u32::try_from(item).map_err(|_invalid| JournalError::Corrupt)?,
+                item: u32::try_from(item).map_err(|_invalid| JournalError::DAMAGED)?,
                 number,
                 kind,
                 bytes: asset.size,
@@ -515,7 +528,7 @@ impl Journal {
                 }
                 let stem = path
                     .strip_prefix(&self.dir)
-                    .map_err(|_outside| JournalError::Corrupt)?
+                    .map_err(|_outside| JournalError::DAMAGED)?
                     .with_extension("")
                     .to_string_lossy()
                     .into_owned();
@@ -591,7 +604,10 @@ impl Journal {
     ) -> Result<Recalled, RecallFailure> {
         let failed = |error: JournalError| match error {
             JournalError::Io { .. } => RecallFailure::Io(error),
-            JournalError::Corrupt => RecallFailure::Corrupt(CorruptStem(stem.to_owned())),
+            JournalError::Corrupt(reason) => RecallFailure::Corrupt(CorruptStem {
+                stem: stem.to_owned(),
+                reason,
+            }),
         };
         let now_ms = millis(now);
         let horizon_ms = now_ms.saturating_sub(duration_millis(window.forget_after));
@@ -666,10 +682,9 @@ impl Journal {
 
     pub(crate) fn reset(&self, corrupt: CorruptStem) {
         let _lock = self.lock.lock();
-        let _assets = AssetSync::of(self, &corrupt.0);
-        remove(&self.path(&corrupt.0));
+        let _assets = AssetSync::of(self, &corrupt.stem);
+        reset_file(&self.path(&corrupt.stem), corrupt.reason);
         *self.markers.lock() = None;
-        dekopon_core::warn_event!(event: "gateway_journal_reset", class: "corrupt");
     }
 
     #[cfg(test)]
@@ -701,7 +716,10 @@ impl Journal {
                         .last()
                         .map_or(NonZeroU64::MIN, |head| head.header.next_record_id)
                 }
-                Err(JournalError::Corrupt) => reset_file(&path),
+                Err(JournalError::Corrupt(reason)) => {
+                    reset_file(&path, reason);
+                    NonZeroU64::MIN
+                }
                 Err(error) => return Err(error.into()),
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => NonZeroU64::MIN,
@@ -770,13 +788,13 @@ impl Journal {
         };
         sync().map_err(|error| AppendError::Sync(error.into()))?;
         tracing::info!(
-            event = "gateway_memory_published",
-            memory.record.id = record.id.0.get(),
+            name: "gateway.memory.published",
+            { memory.record.id = record.id.0.get(),
             memory.generation = record.turn.0,
             memory.record.bytes = size.0,
             memory.record.items = record.original.len(),
             memory.slots.queued = slots_queued,
-            memory.assets.arrived = assets_arrived,
+            memory.assets.arrived = assets_arrived },
             "gateway.memory.published"
         );
         Ok(Some(header))
@@ -803,9 +821,8 @@ impl Journal {
                     expired(&rewritten.evicted, Expiry::RecordAge);
                     requeue(rewritten.replacement(stem));
                 }
-                Err(JournalError::Corrupt) => {
-                    remove(&path);
-                    dekopon_core::warn_event!(event: "gateway_journal_reset", class: "corrupt");
+                Err(JournalError::Corrupt(reason)) => {
+                    reset_file(&path, reason);
                 }
                 Err(error) => return Err(error),
             }
@@ -907,9 +924,9 @@ impl Journal {
         for (index, (path, size)) in files.iter().enumerate() {
             let snapshot = match records::scan_path(path) {
                 Ok(snapshot) => snapshot,
-                Err(JournalError::Corrupt) => {
+                Err(JournalError::Corrupt(reason)) => {
                     assets.changed.insert(agent_stem(agent, path));
-                    remove(path);
+                    removed(try_reset_file(path, reason, Some(*size)));
                     total = total.saturating_sub(*size);
                     continue;
                 }
@@ -1031,6 +1048,13 @@ impl Journal {
                                     spools.extend(head.header.spools());
                                 }
                             }
+                            Err(JournalError::Corrupt(reason)) => {
+                                if reset_file(&file_path, reason) {
+                                    reset = reset.saturating_add(1);
+                                    expired(&[], Expiry::FileAge);
+                                }
+                                continue;
+                            }
                             Err(error) => {
                                 dekopon_core::warn_event!(event: "gateway_spool_references_failed", class: error.label(), error: &error)
                             }
@@ -1049,14 +1073,10 @@ impl Journal {
                                 self.retire(&rewritten.spools, Reason::RecordAge, retired);
                                 expired(&rewritten.evicted, Expiry::RecordAge);
                             }
-                            Err(JournalError::Corrupt) => {
-                                if remove(&file_path) {
+                            Err(JournalError::Corrupt(reason)) => {
+                                if reset_file(&file_path, reason) {
                                     reset = reset.saturating_add(1);
                                 }
-                                dekopon_core::warn_event!(
-                                    event: "gateway_journal_reset",
-                                    class: "corrupt"
-                                );
                             }
                             Err(error) => return Err(error),
                         }
@@ -1077,14 +1097,31 @@ fn blob_error(error: dekopon_model::asset::BlobError) -> JournalError {
         | dekopon_model::asset::BlobError::Unknown
         | dekopon_model::asset::BlobError::Reclaimed
         | dekopon_model::asset::BlobError::Unauthorized
-        | dekopon_model::asset::BlobError::LengthChanged => JournalError::Corrupt,
+        | dekopon_model::asset::BlobError::LengthChanged => JournalError::DAMAGED,
     }
 }
 
-fn reset_file(path: &Path) -> NonZeroU64 {
-    remove(path);
-    dekopon_core::warn_event!(event: "gateway_journal_reset", class: "corrupt");
-    NonZeroU64::MIN
+fn reset_file(path: &Path, reason: ResetReason) -> bool {
+    removed(try_reset_file(path, reason, None))
+}
+
+fn try_reset_file(path: &Path, reason: ResetReason, size: Option<u64>) -> io::Result<()> {
+    let size = size.map_or_else(|| path.metadata().map(|metadata| metadata.len()), Ok);
+    fs::remove_file(path)?;
+    let (class, kind) = match reason {
+        ResetReason::Damaged => ("damaged", None),
+        ResetReason::NewerFormat(kind) => ("newer_format", Some(kind)),
+    };
+    dekopon_core::warn_event!(
+        event: "gateway_journal_reset",
+        class: class,
+        agent = path.parent().and_then(Path::file_name).and_then(|name| name.to_str()),
+        file.name = path.file_name().and_then(|name| name.to_str()),
+        file.size = size.as_ref().ok().copied(),
+        file.metadata_error = size.err().map(|error| tracing::field::debug(error.kind())),
+        memory.unknown_kind = kind.as_deref()
+    );
+    Ok(())
 }
 
 // Dropped while its holder still has the writer lock, so nothing else can change these files.
@@ -1167,7 +1204,11 @@ fn is_journal_file(path: &Path) -> io::Result<bool> {
 }
 
 fn remove(path: &Path) -> bool {
-    match fs::remove_file(path) {
+    removed(fs::remove_file(path))
+}
+
+fn removed(result: io::Result<()>) -> bool {
+    match result {
         Ok(()) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => {
@@ -1242,13 +1283,13 @@ fn expired(evicted: &[RecordId], reason: Expiry) {
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     dekopon_telemetry::with_event_string_array("memory.record.ids", &ids, || {
         tracing::info!(
-            event = "gateway_journal_expired",
-            memory.records.evicted = evicted.len(),
+            name: "gateway.journal.expired",
+            { memory.records.evicted = evicted.len(),
             memory.expiry.reason = match reason {
                 Expiry::FileAge => "file-age",
                 Expiry::RecordAge => "record-age",
                 Expiry::AgentCap => "agent-cap",
-            },
+            } },
             "gateway.journal.expired"
         );
     });

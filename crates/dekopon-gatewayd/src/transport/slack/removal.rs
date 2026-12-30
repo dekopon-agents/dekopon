@@ -106,7 +106,7 @@ fn join_trace(span: &Span, trace: Option<TraceContextParts>) {
         && let Err(error) = dekopon_telemetry::parent_remote(span, trace)
     {
         tracing::debug!(
-            event = "gateway_slack_second_try_trace_parent_ignored",
+            name: "gateway.slack.second_try.trace.parent.ignored",
             error = %error,
             "gateway.slack.second_try.trace.parent.ignored"
         );
@@ -149,7 +149,7 @@ impl StreamRemoval {
                 | Failed::Unclear(TransportError::Service { code }),
             ) if code == super::stream::STOPPED_BY_USER => return Ok(Removal::StoppedByReader),
             Err(failed) => tracing::debug!(
-                event = "gateway_slack_stream_stop_failed",
+                name: "gateway.slack.stream.stop.failed",
                 category = TransportError::from(failed).category(),
                 "gateway.slack.stream.stop.failed"
             ),
@@ -230,7 +230,7 @@ impl Removals {
         let run = async move {
             if removed.send(run.await).is_err() {
                 tracing::debug!(
-                    event = "gateway_slack_stream_removal_unobserved",
+                    name: "gateway.slack.stream.removal.unobserved",
                     "gateway.slack.stream.removal.unobserved"
                 );
             }

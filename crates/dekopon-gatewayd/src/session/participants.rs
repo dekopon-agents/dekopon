@@ -4,7 +4,6 @@ use dekopon_agent::{
     prompt::{ScriptRuntime, turn_builtin_help},
     wake::WakeRegistrar,
 };
-use dekopon_broker_protocol::WorkSink;
 use dekopon_concurrency::{Backpressure, Sender};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -57,8 +56,7 @@ impl Joined {
             LivenessTarget::Fauxlack { .. }
             | LivenessTarget::Discord { .. }
             | LivenessTarget::Telegram { .. }
-            | LivenessTarget::WhatsApp { .. }
-            | LivenessTarget::Local { .. } => None,
+            | LivenessTarget::WhatsApp { .. } => None,
         }
     }
 }
@@ -131,30 +129,45 @@ impl Runtime {
 
 impl ScriptRuntime for Runtime {
     fn run_script(&self, script: &str, participant: Option<&str>) -> dekopon_shell::ScriptOutcome {
+        self.run_script_with_records(script, participant, None)
+    }
+
+    fn run_script_with_records(
+        &self,
+        script: &str,
+        participant: Option<&str>,
+        records: Option<dekopon_process::RecordCommand>,
+    ) -> dekopon_shell::ScriptOutcome {
         let Some(name) = participant else {
-            return self
-                .asker
-                .run_for_model(script, Arc::clone(&self.tool_output));
+            return self.asker.run_for_model_with_records(
+                script,
+                Arc::clone(&self.tool_output),
+                records,
+            );
         };
         let Some(table) = self.table.as_ref() else {
             tracing::info!(
-                tool_call.ignored_arguments = "as",
+                name: "participant.selection.ignored",
+                { tool_call.ignored_arguments = "as",
                 reason = "unmapped-route",
-                "Ignoring participant selection on an unmapped route"
+                detail = "Ignoring participant selection on an unmapped route" },
+                "participant.selection.ignored"
             );
-            return self
-                .asker
-                .run_for_model(script, Arc::clone(&self.tool_output));
+            return self.asker.run_for_model_with_records(
+                script,
+                Arc::clone(&self.tool_output),
+                records,
+            );
         };
         let selected = table.lock().select(name);
         match selected {
-            Some((Handle::ASKER, _)) => self.asker.run_for_model(script, Arc::clone(&self.tool_output)),
+            Some((Handle::ASKER, _)) => self.asker.run_for_model_with_records(script, Arc::clone(&self.tool_output), records),
             Some((_, leg)) => ShellRuntime {
                 invoker: self.asker.invoker.for_joined(leg),
                 limits: self.asker.limits,
                 calls: self.asker.calls.clone(),
                 threads: self.asker.threads.clone(),
-            }.run_for_model(script, Arc::clone(&self.tool_output)),
+            }.run_for_model_with_records(script, Arc::clone(&self.tool_output), records),
             None => dekopon_shell::ScriptOutcome {
                 output: "Unknown participant handle: use a handle in this turn's authenticated attribution lines.".to_owned(),
                 exit_code: dekopon_process::ExitCode::from(2),
@@ -162,6 +175,7 @@ impl ScriptRuntime for Runtime {
                 capability_calls: 0,
                 steps: 0,
                 whole: None,
+                failed_commands: Default::default(),
             },
         }
     }
@@ -390,6 +404,7 @@ pub(super) fn channel(
 }
 
 pub(super) struct Inputs {
+    pub turn: Arc<TurnFile>,
     pub broker: ResolvedBroker,
     pub route: BoundRoute,
     pub gate: SessionGate,
@@ -408,7 +423,6 @@ pub(super) struct Inputs {
     pub turn_calls: Option<TurnCalls>,
     pub wakes: Option<Arc<SessionWakes>>,
     pub questions: Option<Arc<dekopon_shell::Questions>>,
-    pub work: WorkSink,
 }
 
 pub(super) struct Worker {
@@ -459,7 +473,7 @@ impl Worker {
             && stop.send(()).is_err()
         {
             tracing::debug!(
-                event = "gateway_participant_worker_ended",
+                name: "gateway.participant.worker.ended",
                 "gateway.participant.worker.ended"
             );
         }
@@ -636,8 +650,7 @@ async fn open(inputs: &Inputs, message: &InboundMessage) -> Result<BrokerLeg, Se
         .with_chat_asset_inputs(ChatAssetInputs::new(
             Arc::clone(&inputs.assets) as Arc<dyn dekopon_agent::attachment::ChatAssetSource>
         ))
-        .with_progress(Arc::clone(&inputs.progress), inputs.calls.clone())
-        .with_work_sink(inputs.work.clone());
+        .with_progress(Arc::clone(&inputs.progress), inputs.calls.clone());
     let leg = match &inputs.turn_calls {
         Some(calls) => leg.with_call_watch(calls.bound(
             &inputs.identifiers,
@@ -657,30 +670,32 @@ fn with_jobs(
     handle: Handle,
 ) -> BrokerLeg {
     if let Some(anchor) = Anchor::for_job(message, &inputs.route) {
-        leg = leg.with_job_control(Arc::new(
-            JobContext::for_turn(
-                Arc::clone(&inputs.jobs),
-                message,
-                anchor,
-                inputs.broker.clone(),
-                inputs.route.job_limits(),
-            )
-            .with_history(crate::jobs::History {
-                key: inputs.conversation.of_speaker(message.subject.name()),
+        leg = JobContext::for_turn(
+            Arc::clone(&inputs.jobs),
+            message,
+            anchor,
+            inputs.broker.clone(),
+            inputs.route.job_limits(),
+        )
+        .with_history(
+            crate::jobs::History {
+                key: inputs.conversation.of_speaker(message.state_owner()),
                 access: inputs.assets.access().clone(),
-            })
-            .with_assets(
-                Arc::clone(&inputs.assets),
-                inputs.thread_asset_import.clone(),
-            )
-            .with_participant(Some(handle.0))
-            .with_calls(
-                inputs
-                    .turn_calls
-                    .clone()
-                    .map(|calls| (calls, inputs.route.clone())),
-            ),
-        ));
+            },
+            Arc::clone(&inputs.turn),
+        )
+        .with_assets(
+            Arc::clone(&inputs.assets),
+            inputs.thread_asset_import.clone(),
+        )
+        .with_participant(Some(handle.0))
+        .with_calls(
+            inputs
+                .turn_calls
+                .clone()
+                .map(|calls| (calls, inputs.route.clone())),
+        )
+        .bind(leg);
     }
     leg
 }
@@ -696,10 +711,14 @@ fn with_chat_actions(
         .as_ref()
         .zip(Anchor::from_inbound(message, &inputs.route))
         .map(|(wakes, anchor)| {
-            Arc::new(wakes.for_participant(
-                (anchor, message.received_at.into_std()),
-                leg.space_grants().is_some(),
-            )) as Arc<dyn WakeRegistrar>
+            Arc::new(
+                wakes
+                    .for_participant(
+                        (anchor, message.received_at.into_std()),
+                        leg.space_grants().is_some(),
+                    )
+                    .with_speaker(message, leg.participant().map(|speaker| &speaker.principal)),
+            ) as Arc<dyn WakeRegistrar>
         });
     let questions = joined.and(inputs.questions.clone());
     leg.with_chat_actions(wakes, questions)
@@ -771,6 +790,7 @@ mod tests {
             crate::asset::NativeInputs::ALL,
         ));
         let inputs = Inputs {
+            turn: Arc::default(),
             broker: resolved(&broker),
             route: route.clone(),
             gate: SessionGate::new(1),
@@ -793,7 +813,6 @@ mod tests {
             turn_calls: Some(TurnCalls::new(Arc::clone(&live), routes)),
             wakes: None,
             questions: None,
-            work: WorkSink::new(|_, _, _| {}),
         };
         let leg = Handle::ALL[1].bind(open(&inputs, &message).await.unwrap());
         dekopon_test_support::supply_worker();

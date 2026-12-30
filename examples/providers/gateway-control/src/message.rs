@@ -11,14 +11,15 @@ use super::*;
 #[serde(try_from = "String", into = "String")]
 enum Address {
     Parent,
-    Job(NonZeroU64),
-    Subagent(NonZeroU64, NonZeroU64),
+    Subagent(NonZeroU64),
+    ObsoleteJob(NonZeroU64),
 }
 
 #[derive(Debug)]
 enum AddressError {
     Number(ParseIntError),
     Respelled,
+    Zero,
 }
 
 impl std::error::Error for AddressError {}
@@ -27,9 +28,49 @@ impl fmt::Display for AddressError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Number(error) => write!(f, "{error}; ")?,
+            Self::Zero => {
+                return f.write_str("to ask the agent that started you, use `parent`");
+            }
             Self::Respelled => {}
         }
-        f.write_str("copy the number as shown, such as 3, 3.482913 or 0")
+        f.write_str("use the subagent ID from `jobs` or the question, such as s7, or use `parent`")
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub(super) struct Helper(String);
+
+#[derive(Debug)]
+pub(super) struct HelperError(AddressError);
+
+impl std::error::Error for HelperError {}
+
+impl fmt::Display for HelperError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let AddressError::Number(error) = &self.0 {
+            write!(f, "{error}; ")?;
+        }
+        f.write_str("copy a subagent ID such as s7 from the answer")
+    }
+}
+
+impl FromStr for Helper {
+    type Err = HelperError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.to_owned().try_into()
+    }
+}
+
+impl TryFrom<String> for Helper {
+    type Error = HelperError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        match text.parse().map_err(HelperError)? {
+            Address::Subagent(_) => Ok(Self(text)),
+            Address::Parent | Address::ObsoleteJob(_) => Err(HelperError(AddressError::Respelled)),
+        }
     }
 }
 
@@ -38,10 +79,13 @@ impl FromStr for Address {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let number = |text: &str| text.parse().map_err(AddressError::Number);
-        let address = match text.split_once('.') {
-            None if text == "0" => Self::Parent,
-            None => Self::Job(number(text)?),
-            Some((job, subagent)) => Self::Subagent(number(job)?, number(subagent)?),
+        let address = match text {
+            "parent" => Self::Parent,
+            "0" => return Err(AddressError::Zero),
+            _ => match text.strip_prefix('s') {
+                Some(id) => Self::Subagent(number(id)?),
+                None => Self::ObsoleteJob(number(text)?),
+            },
         };
         if address.to_string() == text {
             Ok(address)
@@ -68,9 +112,9 @@ impl From<Address> for String {
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Parent => f.write_str("0"),
-            Self::Job(job) => write!(f, "{job}"),
-            Self::Subagent(job, subagent) => write!(f, "{job}.{subagent}"),
+            Self::Parent => f.write_str("parent"),
+            Self::Subagent(id) => write!(f, "s{id}"),
+            Self::ObsoleteJob(job) => write!(f, "{job}"),
         }
     }
 }
@@ -78,8 +122,9 @@ impl fmt::Display for Address {
 #[derive(Args, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MessageInput {
-    /// 3 is every running subagent in job 3; `jobs` lists the jobs. 3.482913 is only the one whose question shows 3.482913. 0 is the agent that started you
+    /// A subagent ID from `jobs`, its answer or its question, such as s7. Use parent for the agent that started you
     #[schemars(with = "String")]
+    #[arg(value_name = "TARGET")]
     job: Address,
     /// Text to send, up to 8 KiB as a JSON string
     text: String,
@@ -87,12 +132,18 @@ pub(super) struct MessageInput {
     #[arg(long)]
     #[serde(default)]
     steer: bool,
+    /// Share a file from `asset ls` with the subagent. Repeat for more files. Reading them uses the subagent's context
+    #[arg(long = "asset", value_name = "chat-asset:N")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    assets: Vec<String>,
 }
 
 #[derive(Serialize)]
 struct Body {
     text: String,
     steer: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    assets: Vec<String>,
 }
 
 impl Body {
@@ -119,23 +170,37 @@ pub(super) struct Message;
 impl Capability for Message {
     type Provider = Control;
     const NAME: &'static str = "agent.message";
-    const DESCRIPTION: &'static str = "Send a message to every running subagent of a job, to one of them, or to the agent that started you";
-    const EFFECT: EffectKind = EffectKind::ExternalWrite;
-    const RISK: RiskLevel = RiskLevel::Medium;
+    const DESCRIPTION: &'static str = "Message a running or ended subagent or your parent";
     type Input = MessageInput;
     type Needs = (Http, Settings<Endpoint>);
     type Error = ControlError;
 
     fn run(
-        MessageInput { job, text, steer }: MessageInput,
+        MessageInput {
+            job,
+            text,
+            steer,
+            assets,
+        }: MessageInput,
         (http, settings): Self::Needs,
         out: &mut Stdout,
     ) -> Result<(), Self::Error> {
         let path = format!("/v1/arrivals/message/{job}");
-        let request = json_request("POST", &path, settings, Body { text, steer }.encode()?)?;
+        let request = json_request(
+            "POST",
+            &path,
+            settings,
+            Body {
+                text,
+                steer,
+                assets,
+            }
+            .encode()?,
+        )?;
         let reply = match job {
+            Address::Subagent(_) => Reply::Pickup,
             Address::Parent => Reply::Question,
-            Address::Job(_) | Address::Subagent(..) => Reply::Message,
+            Address::ObsoleteJob(_) => Reply::JobHint,
         };
         send(&http, request, reply, out)
     }
@@ -143,7 +208,14 @@ impl Capability for Message {
 
 #[test]
 fn the_message_limit_counts_json_escapes_and_quotes() {
-    let encode = |text| Body { text, steer: false }.encode();
+    let encode = |text| {
+        Body {
+            text,
+            steer: false,
+            assets: vec![],
+        }
+        .encode()
+    };
     assert!(matches!(
         encode(" \n".into()),
         Err(ControlError::EmptyMessage)

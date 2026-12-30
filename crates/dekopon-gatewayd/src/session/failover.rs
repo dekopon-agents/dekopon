@@ -119,12 +119,23 @@ impl ChatModel for Model<'_> {
         options: &CompletionOptions,
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
+        self.complete_turn(&mut messages.to_vec(), tools, options, on_event)
+    }
+
+    fn complete_turn(
+        &self,
+        messages: &mut Vec<ModelMessage>,
+        tools: &[ModelTool],
+        options: &CompletionOptions,
+        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+    ) -> Result<AssistantTurn, InferenceError> {
         let mut active = self.current.lock().clone();
+        let original = messages.len();
         loop {
             let mut sent_chars = 0;
             let result = active
                 .client
-                .complete(messages, tools, options, &mut |event| {
+                .complete_turn(messages, tools, options, &mut |event| {
                     match &event {
                         TurnEvent::TextDelta(text) => sent_chars += text.as_str().chars().count(),
                         TurnEvent::Retrying { .. } => sent_chars = 0,
@@ -184,6 +195,9 @@ impl ChatModel for Model<'_> {
             if let Some(running) = &self.running {
                 running.send_replace(Arc::clone(next));
             }
+            let added = messages.len().saturating_sub(original);
+            let at = options.stable_prefix().unwrap_or(original).min(original);
+            messages.drain(at..at + added);
             active = Active { step, client };
             *self.current.lock() = active.clone();
         }

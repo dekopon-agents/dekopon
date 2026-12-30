@@ -9,10 +9,13 @@ use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _
 
 fn settings(base: &str) -> Value {
     let mut config = document(Path::new("/tmp"));
-    config["models"] = json!(["first", "second"].map(|name| json!({
-        "kind": "openaiCompatible", "name": name, "model": name,
-        "endpoint": format!("{base}/v1"), "stream": false, "timeoutMs": 60_000
-    })));
+    config["models"] = json!({});
+    for name in ["first", "second"] {
+        config["models"][name] = json!({
+            "kind": "openaiCompatible", "model": name,
+            "endpoint": format!("{base}/v1"), "stream": false, "timeoutMs": 60_000
+        });
+    }
     config["routes"][0]["failover"] = json!([{"model":"first"},{"model":"second"}]);
     config["routes"][0]["failoverSticky"] = json!("conversation");
     config
@@ -28,7 +31,7 @@ pub(super) fn chain(settings: Value) -> BoundRoute {
     )
     .unwrap();
     let table = RoutingTable::bind(&config, &catalog(true, None)).unwrap();
-    table.routes()[0].clone()
+    table.first_route().clone()
 }
 
 pub(super) fn response(status: u16, body: Value) -> Vec<u8> {
@@ -49,18 +52,10 @@ pub(super) async fn turn(
     inbound: InboundMessage,
     driver: Arc<dyn ChatDriver>,
 ) {
-    let mut session = std::pin::pin!(run_session(
-        Arc::clone(runner),
-        route.clone(),
-        inbound,
-        driver
-    ));
-    while futures_util::poll!(&mut session).is_pending() {
-        advance(Duration::from_millis(1)).await;
-    }
+    run_session(Arc::clone(runner), route.clone(), inbound, driver).await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failover_keeps_the_tool_result_after_three_attempts_and_names_the_answering_model() {
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
     let observed = Arc::clone(&requests);
@@ -100,7 +95,9 @@ async fn failover_keeps_the_tool_result_after_three_attempts_and_names_the_answe
     let slack_http = spawn_http_mock(slack_handler(Vec::new()));
     let driver = slack(&slack_http.base).driver();
     for (index, wait) in [0, 10, 121].into_iter().enumerate() {
+        tokio::time::pause();
         advance(Duration::from_secs(wait)).await;
+        tokio::time::resume();
         let mut inbound = message("question");
         inbound.reply = ReplyTarget::Slack {
             channel: "d0123abc".into(),
@@ -155,11 +152,11 @@ fn assert_footers(slack_http: &HttpMock) {
         .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(posts.len(), 3);
-    for (post, prefix) in posts.iter().zip([
-        "second (switched from first) · 2 steps",
-        "second · 1 step",
-        "first · 1 step",
-    ]) {
+    for (post, prefix) in
+        posts
+            .iter()
+            .zip(["second (switched from first) · 1 step", "second", "first"])
+    {
         assert_eq!(post["text"], "done");
         assert!(
             post["blocks"][1]["elements"][0]["text"]
@@ -171,7 +168,7 @@ fn assert_footers(slack_http: &HttpMock) {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failover_stops_on_client_and_policy_errors_and_reports_only_the_last_cause() {
     for (status, body, expected, calls) in [
         (400, json!({}), FAILURE_REPLY, 1),
@@ -231,8 +228,8 @@ async fn assert_failed_renewal(token_base: &str, steps: Value, backup_calls: usi
     let directory = temporary();
     let auth_file = directory.path().join("auth.json");
     let mut config = settings(&backup.base);
-    config["models"][0] = json!({
-        "kind":"chatgptSubscription", "name":"first", "model":"first",
+    config["models"]["first"] = json!({
+        "kind":"chatgptSubscription", "model":"first",
         "authFile":auth_file, "timeoutMs":60_000
     });
     if steps.as_array().unwrap().len() == 1 {
@@ -266,7 +263,7 @@ async fn assert_failed_renewal(token_base: &str, steps: Value, backup_calls: usi
     assert_eq!(backup.calls().len(), backup_calls);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_login_renewal_that_never_connects_goes_to_the_backup_model() {
     let closed = "http://127.0.0.1:1";
     let both = json!([{"model":"first"},{"model":"second"}]);
@@ -275,7 +272,7 @@ async fn a_login_renewal_that_never_connects_goes_to_the_backup_model() {
     assert_failed_renewal(closed, alone, 0, session::MODEL_PROVIDER_REPLY).await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_login_renewal_the_service_received_is_sent_once() {
     let cut_short = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{".to_vec();
     for (response, failover, backup_calls, reply) in [
@@ -306,7 +303,7 @@ async fn a_login_renewal_the_service_received_is_sent_once() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failover_after_rate_limiting_sticks_only_in_the_same_conversation_and_route() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&requests);
@@ -350,7 +347,7 @@ async fn failover_after_rate_limiting_sticks_only_in_the_same_conversation_and_r
     assert_eq!(driver.replies(), ["done"; 4]);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_failed_turn_returns_the_chat_to_the_first_model_and_a_stopped_one_does_not() {
     for sticky in [json!("conversation"), json!({"idleTimeoutMs": 120_000})] {
         let directory = temporary();
@@ -410,7 +407,7 @@ async fn a_failed_turn_returns_the_chat_to_the_first_model_and_a_stopped_one_doe
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failover_retries_only_unframed_truncation_before_output() {
     for partial in [
         b"data: {\"choices\":[".as_slice(),
@@ -450,11 +447,11 @@ pub(crate) fn streamed(events: &str) -> Vec<u8> {
 
 pub(super) fn streaming_settings(base: &str) -> Value {
     let mut config = settings(base);
-    config["models"][0]["stream"] = json!(true);
+    config["models"]["first"]["stream"] = json!(true);
     config
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failover_replays_a_partial_answer_only_where_no_person_could_see_it() {
     let streaming = || RecordingDriver::default().with_stream(2_000, Duration::from_millis(10));
     for (driver, stream, calls, partial) in [
@@ -488,7 +485,6 @@ async fn failover_replays_a_partial_answer_only_where_no_person_could_see_it() {
             ConversationKind::DirectMessage,
             Arc::new(ResolvedLiveness {
                 settings: LivenessSettings {
-                    mode: LivenessMode::Native,
                     stream,
                     ..LivenessSettings::default()
                 },
@@ -520,7 +516,7 @@ async fn failover_replays_a_partial_answer_only_where_no_person_could_see_it() {
         assert_eq!(*models.lock(), calls);
         let switches = capture.events_where(
             "dekopon_gatewayd::session::failover",
-            &[("event", "gateway_model_failover")],
+            &[("message", "gateway.model.failover")],
         );
         assert_eq!(
             switches
@@ -543,7 +539,7 @@ async fn failover_replays_a_partial_answer_only_where_no_person_could_see_it() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_answer_lost_out_of_sight_is_posted_once_from_the_second_try_and_the_half_forgotten() {
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
     let observed = Arc::clone(&requests);
@@ -579,7 +575,7 @@ async fn an_answer_lost_out_of_sight_is_posted_once_from_the_second_try_and_the_
     assert!(!remembered.contains("half half"), "{remembered}");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stopping_the_second_try_at_a_lost_answer_ends_the_turn() {
     let directory = temporary();
     let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
@@ -616,8 +612,8 @@ async fn assert_stream_failover(response: Vec<u8>, attempts: usize, switches: us
         |_, _| json!({"choices":[{"message":answer("done"),"finish_reason":"stop"}]}),
     );
     let mut config = settings(&http.base);
-    config["models"][0]["stream"] = json!(true);
-    config["models"][1]["endpoint"] = json!(format!("{}/v1", fallback.base));
+    config["models"]["first"]["stream"] = json!(true);
+    config["models"]["second"]["endpoint"] = json!(format!("{}/v1", fallback.base));
     let route = chain(config);
     let directory = temporary();
     let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
@@ -635,7 +631,7 @@ async fn assert_stream_failover(response: Vec<u8>, attempts: usize, switches: us
     assert_eq!(driver.replies(), [reply]);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failover_continues_on_the_new_model_after_a_timeout() {
     let directory = temporary();
     let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
@@ -687,11 +683,16 @@ async fn stopping_the_turn_never_tries_the_next_model() {
     assert_eq!(driver.replies(), [session::STOPPED_REPLY]);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failover_never_bypasses_the_local_budget() {
+    use super::slack_removals::{Reply, ScriptedSlack, target};
     use dekopon_model_token_governor::{Budget, MeterSpec, Metering, Tokens, UnixMillis};
 
-    for (model, requests) in [("first", 0), ("second", 1)] {
+    for (model, requests, shared) in [
+        ("first", 0, false),
+        ("second", 1, false),
+        ("second", 1, true),
+    ] {
         let directory = temporary();
         let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
         let script = ModelScript::results([
@@ -704,29 +705,46 @@ async fn failover_never_bypasses_the_local_budget() {
             .as_array_mut()
             .unwrap()
             .push(json!({"model":"first"}));
-        let route = chain(config);
-        let budget = Budget::new(
-            route.agent.clone(),
-            Some(BTreeSet::from([model.to_owned()])),
-            &[MeterSpec::Rolling {
-                limit: Tokens(10),
-                period: Duration::from_secs(3600),
-            }],
-            UnixMillis::now(),
-        );
+        let mut route = chain(config);
+        let meters = [MeterSpec::Rolling {
+            limit: Tokens(10),
+            period: Duration::from_secs(3600),
+        }];
+        let budget = if shared {
+            Budget::for_model(model.into(), &meters, UnixMillis::now())
+        } else {
+            Budget::new(
+                route.agent.clone(),
+                Some(BTreeSet::from([model.to_owned()])),
+                &meters,
+                UnixMillis::now(),
+            )
+        };
         Arc::get_mut(&mut runner).unwrap().metering =
             Arc::new(Metering::new(vec![budget], Metering::system_clock()));
-        let driver = Arc::new(RecordingDriver::default());
-        turn(
-            &runner,
-            &route,
-            message("question"),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
+        let mut inbound = owned_slack_message("Review", false);
+        inbound.liveness = Some(target("c0123abc"));
+        route.indicators.insert(
+            inbound.conversation.kind,
+            super::slack_card::liveness_with(ProgressSurface::Card),
+        );
+        let http = ScriptedSlack::start(|_, _| Reply::Taken);
+        turn(&runner, &route, inbound, slack(&http.base).driver()).await;
         assert_eq!(script.builds(), requests + 1);
         assert_eq!(script.requests(), requests);
-        assert!(driver.replies()[0].contains("10-token budget"));
+        assert!(
+            http.calls
+                .lock()
+                .iter()
+                .all(|(_, body)| !body.to_string().contains("switched"))
+        );
+        let thread = http.thread();
+        assert_eq!(thread.len(), 1, "{thread:?}");
+        assert!(thread[0]["text"].as_str().unwrap().contains(if shared {
+            "the model second's whole 10-token budget"
+        } else {
+            "my whole 10-token budget"
+        }));
     }
 }
 
@@ -739,7 +757,11 @@ fn private_route(base: &str, transport: &str, choices: &[&str]) -> BoundRoute {
     config["routes"][0]["transport"] = json!(transport);
     config["routes"][0]["conversation"]["kind"] = json!("any");
     config["privateThreadModels"] = json!({"reviewer":choices});
-    config["models"][1]["name"] = json!("alternate");
+    config["models"]["alternate"] = config["models"]
+        .as_object_mut()
+        .unwrap()
+        .remove("second")
+        .unwrap();
     config["routes"][0]["failover"][1]["model"] = json!("alternate");
     chain(config)
 }
@@ -797,11 +819,7 @@ async fn private_slack_threads_keep_their_starting_model_across_restart_until_wi
     };
     let socket = spawn_socket_mock(private_thread_events());
     let http = spawn_http_mock(slack_handler(vec![socket.url]));
-    let mut slack = slack_with(
-        &http.base,
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    );
+    let mut slack = slack(&http.base);
     slack.connect().await.unwrap();
     let mut principals = ["alice"; 16];
     principals[6] = "bob";
@@ -948,10 +966,13 @@ async fn router_turn(failed: Vec<u8>, models: &[&str]) -> RouterTurn {
     config["models"] = models
         .iter()
         .map(|name| {
-            json!({
-                "kind": "openrouter", "name": name, "model": name,
-                "apiKeyEnv": "DEKOPON_ROUTER_TEST_KEY", "timeoutMs": 10_000
-            })
+            (
+                (*name).to_owned(),
+                json!({
+                    "kind": "openrouter", "model": name,
+                    "apiKeyEnv": "DEKOPON_ROUTER_TEST_KEY", "timeoutMs": 10_000
+                }),
+            )
         })
         .collect();
     let route = config["routes"][0].as_object_mut().unwrap();
@@ -984,7 +1005,7 @@ fn router_stream_error(chunk: &Value) -> Vec<u8> {
     format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\n").into_bytes()
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_error_from_a_named_provider_moves_on_and_is_logged_with_its_name_and_code() {
     let leaked = format!("{ECHOED_PROMPT} {ROUTER_KEY}");
     let refused = response(
@@ -1014,7 +1035,7 @@ async fn an_error_from_a_named_provider_moves_on_and_is_logged_with_its_name_and
         assert_eq!(alone.replies, [session::MODEL_PROVIDER_REPLY]);
         let stopped = alone
             .capture
-            .events_where("dekopon_gatewayd", &[("event", "gateway_session_failed")]);
+            .events_where("dekopon_gatewayd", &[("message", "gateway.session.failed")]);
         let [stopped] = stopped.as_slice() else {
             panic!("{stopped:?}")
         };
@@ -1041,7 +1062,7 @@ async fn an_error_from_a_named_provider_moves_on_and_is_logged_with_its_name_and
         assert_eq!(moved.replies, ["done"]);
         let switches = moved.capture.events_where(
             "dekopon_gatewayd::session::failover",
-            &[("event", "gateway_model_failover")],
+            &[("message", "gateway.model.failover")],
         );
         let [switch] = switches.as_slice() else {
             panic!("{switches:?}")
@@ -1057,7 +1078,7 @@ async fn an_error_from_a_named_provider_moves_on_and_is_logged_with_its_name_and
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_empty_router_account_is_told_only_when_no_other_model_answers() {
     let error = json!({"error":{"code":402,"message":"Insufficient credits","metadata":{"error_type":"payment_required"}}});
     for failed in [response(402, error.clone()), router_stream_error(&error)] {
@@ -1070,7 +1091,7 @@ async fn an_empty_router_account_is_told_only_when_no_other_model_answers() {
     assert_eq!(moved.replies, ["done"]);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_bad_request_or_a_moderation_refusal_still_stops_at_the_first_model() {
     for metadata in [
         json!({"error_type":"invalid_request"}),
@@ -1088,5 +1109,218 @@ async fn a_bad_request_or_a_moderation_refusal_still_stops_at_the_first_model() 
         assert_eq!(stopped.replies, [FAILURE_REPLY]);
         let text = stopped.capture.text();
         assert!(!text.contains(ECHOED_PROMPT), "{text}");
+    }
+}
+
+#[test]
+fn the_turn_contains_the_completion_then_the_tool_and_its_script() {
+    let spans = Messages::of(traced(async {
+        let first = Mutex::new(Some(script_call("false")));
+        let base = serve_http(move |path, _, _| {
+            assert_eq!(path, "/v1/chat/completions");
+            match first.lock().take() {
+                Some(call) => response(
+                    200,
+                    json!({"choices":[{
+                        "message":call,"finish_reason":"tool_calls"
+                    }]}),
+                ),
+                None => done(),
+            }
+        });
+        let directory = temporary();
+        let (broker, _requests) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let runner = runner_with(broker, Arc::new(ConfiguredModels::default()), 4);
+        let mut route = chain(settings(&base));
+        route.limits.max_steps = 3;
+        route.limits.max_capability_calls = 7;
+        let driver = Arc::new(RecordingDriver::default());
+        run_settled(
+            runner,
+            route,
+            message("say hello"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert_eq!(driver.replies(), ["done"]);
+    }));
+    let sessions = spans.named("gateway.session");
+    let turns = spans.named("prompt.model_turn");
+    let completions = spans.named("model.complete");
+    let tools = spans.named("tool.call");
+    let scripts = spans.named("shell.script");
+    let ([session], [first, second], [request, answer], [tool], [script]) = (
+        sessions.as_slice(),
+        turns.as_slice(),
+        completions.as_slice(),
+        tools.as_slice(),
+        scripts.as_slice(),
+    ) else {
+        panic!("expected two model calls and one script");
+    };
+    assert_eq!(attribute(session, "prompt.max_steps").as_deref(), Some("3"));
+    assert_eq!(
+        attribute(session, "prompt.max_capability_calls").as_deref(),
+        Some("7")
+    );
+    for (turn, model) in [(first, request), (second, answer)] {
+        assert_eq!(turn.parent_span_id, session.span_context.span_id());
+        assert_eq!(model.parent_span_id, turn.span_context.span_id());
+    }
+    assert_eq!(tool.parent_span_id, first.span_context.span_id());
+    assert_eq!(script.parent_span_id, tool.span_context.span_id());
+    assert_eq!(attribute(tool, "tool_call.exit_code").as_deref(), Some("1"));
+    assert!(request.end_time <= tool.start_time);
+    assert!(script.end_time <= tool.end_time);
+    assert!(tool.end_time <= first.end_time);
+    assert!(first.end_time <= second.start_time);
+    assert!(spans.named("prompt.session").is_empty());
+    assert!(spans.named("prompt.script").is_empty());
+}
+
+#[tokio::test]
+async fn the_card_names_the_model_that_took_over_after_retries() {
+    use super::slack_removals::{Reply, ScriptedSlack, target};
+    use super::slack_removals::{pass, settle};
+    use tokio::io::AsyncWriteExt as _;
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let runner = runner_with(broker, Arc::new(ConfiguredModels::default()), 4);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut route = chain(settings(&format!(
+        "http://{}",
+        listener.local_addr().unwrap()
+    )));
+    let mut inbound = owned_slack_message("Review", false);
+    inbound.liveness = Some(target("c0123abc"));
+    route.indicators.insert(
+        inbound.conversation.kind,
+        super::slack_card::liveness_with(ProgressSurface::Card),
+    );
+    let http = ScriptedSlack::start(|_, _| Reply::Taken);
+    let session = tokio::spawn(run_session(
+        runner,
+        route,
+        inbound,
+        slack(&http.base).driver(),
+    ));
+    for (index, expected) in ["first", "first", "first", "second"]
+        .into_iter()
+        .enumerate()
+    {
+        let (mut client, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, _, body) = read_http_request_parts(&mut client).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["model"],
+            expected
+        );
+        if index == 1 {
+            pass(Duration::from_secs(14)).await;
+            settle().await;
+            assert!(http.of("chat.postMessage").is_empty());
+            pass(Duration::from_secs(1)).await;
+            settle().await;
+            let posts = http.of("chat.postMessage");
+            assert_eq!(posts.len(), 1, "{posts:?}");
+            let title = posts[0]["blocks"][0]["title"].as_str().unwrap();
+            assert!(
+                title.starts_with("Waiting for model · ") && title.ends_with('s'),
+                "{title}"
+            );
+        }
+        if index == 2 {
+            let thread = http.thread();
+            let title = thread[0]["blocks"][0]["title"].as_str().unwrap();
+            assert!(title.contains("Retrying"), "{title}");
+            pass(Duration::from_secs(15)).await;
+            settle().await;
+            let thread = http.thread();
+            assert_eq!(thread.len(), 1);
+            let title = thread[0]["blocks"][0]["title"].as_str().unwrap();
+            assert!(title.starts_with("Waiting for model · "), "{title}");
+        }
+        let reply = if expected == "second" {
+            pass(Duration::from_secs(4)).await;
+            settle().await;
+            let edits = http.of("chat.update");
+            let title = edits.last().unwrap()["blocks"][0]["title"]
+                .as_str()
+                .unwrap();
+            assert!(title.contains("second (switched from first)"), "{title}");
+            assert!(!title.contains("Waiting"));
+            done()
+        } else {
+            assert!(
+                http.calls
+                    .lock()
+                    .iter()
+                    .all(|(_, body)| !body.to_string().contains("switched"))
+            );
+            response(503, json!({}))
+        };
+        client.write_all(&reply).await.unwrap();
+    }
+    session.await.unwrap();
+    assert_eq!(http.thread().len(), 2);
+}
+
+#[tokio::test]
+async fn explicit_primary_is_tried_once_but_a_standalone_list_keeps_repeats() {
+    for (primary, backups, answers, expected) in [
+        (Some("first"), vec!["second"], true, vec!["first", "second"]),
+        (
+            Some("first"),
+            vec!["second", "first"],
+            false,
+            vec!["first", "second"],
+        ),
+        (
+            None,
+            vec!["first", "second", "first"],
+            false,
+            vec!["first", "second", "first"],
+        ),
+    ] {
+        let models = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&models);
+        let base = serve_http(move |_, _, request| {
+            let model = serde_json::from_str::<Value>(request).unwrap()["model"].clone();
+            observed.lock().push(model.clone());
+            if answers && model == "second" {
+                done()
+            } else {
+                response(402, json!({}))
+            }
+        });
+        let mut input = settings(&base);
+        let route = &mut input["routes"][0];
+        route.as_object_mut().unwrap().remove("failoverSticky");
+        if let Some(name) = primary {
+            route["model"] = json!(name);
+        }
+        route["failover"] = Value::Array(
+            backups
+                .into_iter()
+                .map(|name| json!({"model":name}))
+                .collect(),
+        );
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let driver = Arc::new(RecordingDriver::default());
+        let runner = runner_with(broker, Arc::new(ConfiguredModels::default()), 4);
+        turn(
+            &runner,
+            &chain(input),
+            message("question"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+        assert_eq!(*models.lock(), expected);
+        if answers {
+            assert_eq!(driver.replies(), ["done"]);
+        }
     }
 }

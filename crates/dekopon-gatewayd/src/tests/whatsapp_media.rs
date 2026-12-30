@@ -595,11 +595,7 @@ async fn whatsapp_gif_and_webp_refusals_reach_the_agent_before_the_final_reply()
             "WhatsApp cannot send WebP replies. Ask the user for an MP4 copy of chat-asset:1.",
         ),
     ] {
-        let peer = MediaPeer::new(|_, index| {
-            assert_eq!(index, 0, "only the agent's text reply is posted");
-            accepted()
-        })
-        .await;
+        let peer = MediaPeer::new(|_, _| accepted()).await;
         let (transport, message) = admitted(
             &peer.origin,
             &message_webhook("text", json!({"body":"Send the cat"})),
@@ -624,6 +620,9 @@ async fn whatsapp_gif_and_webp_refusals_reach_the_agent_before_the_final_reply()
         ]);
         let mut route = route(model_config());
         route.transport = "wa".to_owned();
+        route
+            .indicators
+            .insert(message.conversation.kind, Arc::default());
         run_session(
             runner(broker, Arc::clone(&models), 4),
             route,
@@ -632,15 +631,16 @@ async fn whatsapp_gif_and_webp_refusals_reach_the_agent_before_the_final_reply()
         )
         .await;
         assert!(
-            tool_message(&models, 2)
-                .lines()
-                .any(|line| line == format!("[gateway: chat-asset:1 was not queued: {refusal}]"))
+            tool_message(&models, 2).lines().any(|line| line
+                == format!("[gateway: chat-asset:1 was not added to the reply: {refusal}]"))
         );
         {
             let requests = peer.requests.lock();
-            let [request] = requests.as_slice() else {
-                panic!("only the text reply should reach WhatsApp");
+            let [typing, request] = requests.as_slice() else {
+                panic!("only typing and the text reply should reach WhatsApp");
             };
+            let status: Value = serde_json::from_slice(&typing.body).unwrap();
+            assert_eq!(status["typing_indicator"]["type"], "text");
             assert_eq!(request.path, "/v25.0/456/messages");
             let body: Value = serde_json::from_slice(&request.body).unwrap();
             assert_eq!(body["type"], "text");

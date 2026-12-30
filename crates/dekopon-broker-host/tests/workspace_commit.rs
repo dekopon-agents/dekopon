@@ -451,10 +451,17 @@ async fn a_legacy_workspace_component_is_refused_at_load() {
         .collect::<Vec<_>>()
         .join("\n");
     component.write_all(legacy.as_bytes()).unwrap();
-    assert!(matches!(
-        BrokerProviderRegistry::load([component.path()], BrokerHostLimits::default()).await,
-        Err(BrokerHostError::Instantiate { .. })
-    ));
+    let error = BrokerProviderRegistry::load([component.path()], BrokerHostLimits::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BrokerHostError::Instantiate { .. }));
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "update provider {}: component imports instance `dekopon:storage/workspace@0.1.3`, but a matching implementation was not found in the linker",
+            component.path().display()
+        )
+    );
 }
 
 const QUEUE_INVOKE: &str = r#"            (local $i i32)

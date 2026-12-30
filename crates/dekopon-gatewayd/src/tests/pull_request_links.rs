@@ -31,7 +31,7 @@ async fn refused_ambient_link_then_mention(
     reason: &str,
     reply: &str,
 ) {
-    for experience in [SlackExperience::Classic, SlackExperience::Agent] {
+    {
         let (capture, _guard) = capture_spans();
         let fixture = SlackFollowFixture::with_pull_request_links(true).await;
         let socket = spawn_socket_mock(vec![
@@ -50,8 +50,7 @@ async fn refused_ambient_link_then_mention(
             ),
         ]);
         let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-        let mut transport = slack_with(&http.base, experience, LivenessConfig::default())
-            .with_generation(fixture.generation.clone());
+        let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
         transport.connect().await.unwrap();
         let ambient = next_message(&mut transport).await;
         let mentioned = next_message(&mut transport).await;
@@ -79,13 +78,12 @@ async fn refused_ambient_link_then_mention(
         )
         .await;
         assert_eq!(http.calls(), before);
-        let rejections =
-            capture.events_where("dekopon_gatewayd", &[("event", "gateway_session_rejected")]);
-        assert_eq!(rejections.len(), 1);
-        assert_eq!(
-            rejections[0].field("message"),
-            Some("gateway.session.rejected")
+        let rejections = capture.events_where(
+            "dekopon_gatewayd",
+            &[("message", "gateway.session.rejected")],
         );
+        assert_eq!(rejections.len(), 1);
+        assert_eq!(rejections[0].field("event"), None);
         assert_eq!(rejections[0].field("reason"), Some(reason));
         assert_eq!(
             rejections[0].field("admission.trigger"),
@@ -112,8 +110,10 @@ async fn refused_ambient_link_then_mention(
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0]["thread_ts"], "1700000000.000002");
         assert_eq!(posts[0]["text"], reply);
-        let rejections =
-            capture.events_where("dekopon_gatewayd", &[("event", "gateway_session_rejected")]);
+        let rejections = capture.events_where(
+            "dekopon_gatewayd",
+            &[("message", "gateway.session.rejected")],
+        );
         assert_eq!(rejections.len(), 2);
         assert_eq!(rejections[1].field("admission.trigger"), None);
         assert_eq!(models.requests(), 0);
@@ -130,7 +130,7 @@ async fn refused_ambient_link_then_mention(
 #[tokio::test(flavor = "multi_thread")]
 async fn only_configured_unaddressed_human_channel_matches_are_admitted() {
     for keyed in [false, true] {
-        for experience in [SlackExperience::Classic, SlackExperience::Agent] {
+        {
             let fixture = SlackFollowFixture::with_pull_request_links(keyed).await;
             let mut bot = channel_message("u9xyz", "1700000000.000002", None, PR);
             bot["bot_id"] = json!("BOTHER");
@@ -174,8 +174,7 @@ async fn only_configured_unaddressed_human_channel_matches_are_admitted() {
                     .collect(),
             );
             let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-            let mut transport = slack_with(&http.base, experience, LivenessConfig::default())
-                .with_generation(fixture.generation.clone());
+            let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
             transport.connect().await.unwrap();
             let reply = next_message(&mut transport).await;
             assert_eq!(
@@ -234,12 +233,7 @@ async fn an_ambient_pr_link_gains_no_forward_from_a_late_unfurl() {
         ),
     ]);
     let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-    let mut transport = slack_with(
-        &http.base,
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    )
-    .with_generation(fixture.generation.clone());
+    let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
     transport.connect().await.unwrap();
     let ambient = next_message(&mut transport).await;
     assert!(ambient.trigger_instructions.is_some());
@@ -264,7 +258,7 @@ fn follow_listing() -> ResponseEnvelope {
 #[tokio::test]
 async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
     for mapped in [false, true] {
-        for experience in [SlackExperience::Classic, SlackExperience::Agent] {
+        {
             let (capture, _guard) = capture_spans();
             let fixture = SlackFollowFixture::with_pull_request_links(true).await;
             let event = channel_message(
@@ -285,8 +279,7 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
                 }
                 fallback(path, body)
             });
-            let mut transport = slack_with(&http.base, experience, LivenessConfig::default())
-                .with_generation(fixture.generation.clone());
+            let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
             transport.connect().await.unwrap();
             let inbound = next_message(&mut transport).await;
             assert_eq!(inbound.addressed, Some(false));
@@ -410,36 +403,42 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
 }
 
 #[test]
-fn other_speakers_stay_queued_before_and_after_pr_link_mapping_resolves() {
+fn other_speakers_stay_queued_before_and_after_trigger_mapping_resolves() {
+    use crate::transport::slack::SlackTrigger;
+
     for resolved_first in [false, true] {
-        let gate = SessionGate::new(1);
-        let route = persistent_route(model_config(), window());
-        let mut first = owned_slack_message(PR, false);
-        first.trigger_instructions = Some(crate::transport::slack::SlackTrigger::Message(
-            "trigger".to_owned(),
-        ));
-        let key = (first.transport.clone(), first.conversation.key());
-        let Admit::Admitted(admission, _, _) = gate.admit(&route, first, Dispositions::new(vec![]))
-        else {
-            panic!("PR link admitted")
-        };
-        if resolved_first {
-            gate.resolve_mapping(&key, &admission.cancellation(), true);
+        for trigger in [
+            SlackTrigger::Message("trigger".to_owned()),
+            SlackTrigger::ThumbsUp("reviewer".parse().unwrap()),
+        ] {
+            let gate = SessionGate::new(1);
+            let route = persistent_route(model_config(), window());
+            let mut first = owned_slack_message(PR, false);
+            first.trigger_instructions = Some(trigger);
+            let key = (first.transport.clone(), first.conversation.key());
+            let Admit::Admitted(admission, _, _) =
+                gate.admit(&route, first, Dispositions::new(vec![]))
+            else {
+                panic!("expected a trigger turn")
+            };
+            if resolved_first {
+                gate.resolve_mapping(&key, &admission.cancellation(), true);
+            }
+            let mut other = owned_slack_message("Bob asks", false);
+            other.subject =
+                dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, "u8other").unwrap())
+                    .expect("one-form subject");
+            assert!(matches!(
+                gate.admit(&route, other.clone(), Dispositions::new(vec![])),
+                Admit::Queued
+            ));
+            if !resolved_first {
+                gate.resolve_mapping(&key, &admission.cancellation(), true);
+            }
+            assert!(gate.take_steers(&key).is_empty());
+            let (_, next) = admission.next_or_release().unwrap();
+            assert_eq!(next.message.subject, other.subject);
+            assert!(next.message.trigger_instructions.is_none());
         }
-        let mut other = owned_slack_message("Bob asks", false);
-        other.subject =
-            dekopon_core::AttestedSubject::one(Subject::slack_user(TEAM, "u8other").unwrap())
-                .expect("one-form subject");
-        assert!(matches!(
-            gate.admit(&route, other.clone(), Dispositions::new(vec![])),
-            Admit::Queued
-        ));
-        if !resolved_first {
-            gate.resolve_mapping(&key, &admission.cancellation(), true);
-        }
-        assert!(gate.take_steers(&key).is_empty());
-        let (_, next) = admission.next_or_release().unwrap();
-        assert_eq!(next.message.subject, other.subject);
-        assert!(next.message.trigger_instructions.is_none());
     }
 }

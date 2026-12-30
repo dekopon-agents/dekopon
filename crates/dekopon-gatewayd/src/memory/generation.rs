@@ -45,9 +45,13 @@ pub(crate) struct Deferred {
     pub memories: Option<String>,
 }
 
-pub(crate) fn plan(route: &BoundRoute) -> Option<SummaryPlan> {
+pub(crate) fn plan(
+    route: &BoundRoute,
+    claim: Option<&dekopon_broker_protocol::Attestation>,
+) -> Option<SummaryPlan> {
     let summaries = route.memory_knobs.as_ref()?.summaries.as_ref()?;
     Some(SummaryPlan {
+        claim: claim.cloned(),
         model: match &summaries.model {
             SummaryModel::Route => route.model.name().to_owned(),
             SummaryModel::Named(name) => name.clone(),
@@ -61,38 +65,39 @@ pub(crate) fn report_policy(route: &BoundRoute) {
     let Some(knobs) = route.memory_knobs.as_ref() else {
         return;
     };
-    let summaries = plan(route);
+    let summaries = plan(route, None);
     tracing::info!(
-        event = "gateway_memory_policy",
-        memory.hot_turns = knobs.hot_turns.get(),
+        name: "gateway.memory.policy",
+        { memory.hot_turns = knobs.hot_turns,
         memory.summaries.parts = knobs.summaries.as_ref().map_or(0, |plan| plan.parts.len()),
         memory.summaries.model = summaries.as_ref().map(|plan| plan.model.as_str()),
         memory.summaries.max_input_bytes =
             summaries.as_ref().map(|plan| plan.max_input_bytes.get()),
-        memory.capture.max_item_bytes = knobs.capture_max_item_bytes.get(),
+        memory.capture.max_item_bytes = knobs.capture_max_item_bytes,
         memory.selection = match knobs.selection {
             crate::config::memory::Selection::Ladder => "ladder",
             crate::config::memory::Selection::Decider(_) => "decider",
-        },
+        } },
         "gateway.memory.policy"
     );
 }
 
 fn pin_dropped(record: RecordId, subject: super::record::Subject, reason: &'static str) {
     tracing::info!(
-        event = "gateway_memory_pin_dropped",
-        memory.record.id = record.0.get(),
+        name: "gateway.memory.pin.dropped",
+        { memory.record.id = record.0.get(),
         memory.pin.reason = reason,
-        memory.summary.subject = subject.label(),
+        memory.summary.subject = subject.label() },
         "gateway.memory.pin.dropped"
     );
 }
 
-pub(crate) async fn drain(runner: &SessionRunner, deferred: Deferred) {
-    drain_turn(runner, deferred)
+pub(crate) async fn drain(runner: &SessionRunner, deferred: Deferred) -> bool {
+    let saved = drain_turn(runner, deferred)
         .instrument(tracing::info_span!("memory.persist"))
         .await;
     runner.assets.finish_publications().await;
+    saved
 }
 
 struct Persisted {
@@ -157,7 +162,7 @@ pub(crate) fn maintain(
     }
 }
 
-async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
+async fn drain_turn(runner: &SessionRunner, deferred: Deferred) -> bool {
     let Deferred {
         spools,
         corrupt,
@@ -268,15 +273,22 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
         })
     })
     .await;
-    match written {
-        Ok(Some(written)) => written.finish(runner),
-        Ok(None) => {}
-        Err(error) => dekopon_core::warn_event!(
-            event: "gateway_journal_append_failed",
-            class: "task",
-            failure = dekopon_core::TaskOutcome::from(error).category()
-        ),
-    }
+    let saved = match written {
+        Ok(Some(written)) => {
+            let saved = written.appended.is_some();
+            written.finish(runner);
+            saved
+        }
+        Ok(None) => false,
+        Err(error) => {
+            dekopon_core::warn_event!(
+                event: "gateway_journal_append_failed",
+                class: "task",
+                failure = dekopon_core::TaskOutcome::from(error).category()
+            );
+            false
+        }
+    };
     if !follows.is_empty() {
         let written = offload(move || {
             for follow in follows {
@@ -293,4 +305,5 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) {
             );
         }
     }
+    saved
 }

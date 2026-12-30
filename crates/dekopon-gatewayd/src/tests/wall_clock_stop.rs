@@ -1,6 +1,6 @@
 use super::*;
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_message_that_waited_in_a_thread_that_ran_out_of_time_gets_its_turn() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();
@@ -9,19 +9,21 @@ async fn a_message_that_waited_in_a_thread_that_ran_out_of_time_gets_its_turn() 
         &[(SUBJECT, "alice"), ("drn:tel:number::16035550100", "bob")],
     )
     .await;
-    let mut runner = runner(broker, ModelScript::forbidden(), 4);
+    let model = InterruptibleModel::new([answer("queued answer")]);
+    let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
+    let budget = Duration::from_secs(5);
     let mut route = persistent_route(model_config(), window());
-    route.max_duration = Some(Duration::from_secs(30));
+    route.max_duration = Some(budget);
     let mut inbound = message("the long question");
     inbound.conversation.kind = ConversationKind::Thread;
     let driver = Arc::new(RecordingDriver::default());
-    let (model, session) = begin_parked_turn(
-        &mut runner,
+    let session = tokio::spawn(run_session(
+        Arc::clone(&runner),
         route.clone(),
         inbound.clone(),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
+    ));
+    model.wait_until_entered().await;
     inbound.subject =
         dekopon_core::AttestedSubject::one("drn:tel:number::16035550100".parse().expect("subject"))
             .unwrap();
@@ -33,8 +35,19 @@ async fn a_message_that_waited_in_a_thread_that_ran_out_of_time_gets_its_turn() 
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     )
     .await;
-    finish_wall_clock_turn(&model, session).await;
-    assert_eq!(driver.replies()[0], crate::session::WALL_CLOCK_REPLY);
+    assert_eq!(model.requests(), 1);
+    step_clock(budget).await;
+    session.await.expect("both turns finish");
+    assert_eq!(
+        driver.replies(),
+        [crate::session::WALL_CLOCK_REPLY, "queued answer"]
+    );
+    assert!(
+        model
+            .prompt(1)
+            .iter()
+            .any(|(role, text)| role == "user" && text.contains("queued question"))
+    );
     assert_eq!(
         capture
             .events()
@@ -219,6 +232,7 @@ const TIMED_OUT: &str = "[gateway: the previous turn stopped before answering: i
 
 #[tokio::test]
 async fn a_chat_keeps_its_history_and_the_cut_request_after_a_wall_clock_stop() {
+    let budget = Duration::from_secs(5);
     for kind in [
         ConversationKind::DirectMessage,
         ConversationKind::GroupDirectMessage,
@@ -250,7 +264,7 @@ async fn a_chat_keeps_its_history_and_the_cut_request_after_a_wall_clock_stop() 
             };
             let mut runner = start();
             let mut route = persistent_route(model_config(), window());
-            route.max_duration = Some(Duration::from_secs(5));
+            route.max_duration = Some(budget);
             let driver = Arc::new(RecordingDriver::default());
             let ask = |runner: &Arc<SessionRunner>, text: &str| {
                 let mut inbound = message(text);
@@ -265,9 +279,16 @@ async fn a_chat_keeps_its_history_and_the_cut_request_after_a_wall_clock_stop() 
             ask(&runner, "old question").await;
             let cut = tokio::spawn(ask(&runner, "long question"));
             model.wait_until_entered().await;
-            tokio::time::pause();
-            cut.await.unwrap();
-            tokio::time::resume();
+            step_clock(budget).await;
+            tokio::time::timeout(Duration::from_secs(10), cut)
+                .await
+                .expect("the stopped turn unwinds")
+                .expect("the session finishes");
+            assert_eq!(
+                model.interrupted.load(Ordering::SeqCst),
+                1,
+                "{kind:?} {kept:?}"
+            );
             match kept {
                 Kept::InMemory | Kept::Journaled => {}
                 Kept::Restarted => {

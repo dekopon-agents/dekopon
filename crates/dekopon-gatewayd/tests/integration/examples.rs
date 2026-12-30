@@ -4,9 +4,7 @@
 use std::path::PathBuf;
 
 use dekopon_config::LocalCatalog;
-use dekopon_gatewayd::{
-    GatewaydConfig, LivenessConfig, LivenessMode, SlackExperience, WorkingReaction,
-};
+use dekopon_gatewayd::{GatewaydConfig, LivenessConfig, WorkingReaction};
 
 fn example(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -46,9 +44,7 @@ fn the_example_gateway_configuration_agrees_with_its_broker_and_its_catalog() {
     assert!(matches!(
         transport,
         dekopon_gatewayd::TransportConfig::SlackSocketMode {
-            experience: SlackExperience::Agent,
             liveness: LivenessConfig {
-                mode: Some(LivenessMode::Native),
                 reaction: Some(dekopon_gatewayd::ReactionConfig {
                     working: Some(WorkingReaction::Auto),
                     ..
@@ -60,14 +56,15 @@ fn the_example_gateway_configuration_agrees_with_its_broker_and_its_catalog() {
     ));
     let route = config.routes.first().expect("one route");
     assert_eq!(route.transport, transport.name());
-    assert_eq!(route.limits.max_steps, 100);
-    assert_eq!(route.limits.max_capability_calls, 256);
+    assert_eq!(route.limits.max_steps, None);
+    assert_eq!(route.limits.max_capability_calls, None);
     assert!(matches!(
         &route.memory,
-        dekopon_gatewayd::MemoryConfig::Persistent {
-            level: dekopon_gatewayd::MemoryLevel::Thread,
-            idle_timeout_ms: 900_000,
-            max_turns: 12,
+        dekopon_gatewayd::MemoryConfig {
+            mode: Some(dekopon_gatewayd::MemoryMode::Persistent),
+            level: None,
+            idle_timeout_ms: Some(900_000),
+            max_turns: Some(12),
             max_bytes: Some(65_536),
             forget_after_ms: None,
             hot_turns: None,
@@ -99,101 +96,49 @@ fn the_example_gateway_configuration_agrees_with_its_broker_and_its_catalog() {
 }
 
 #[test]
-fn both_slack_manifests_request_canvas_read_and_follow_events_while_only_agent_enables_agent_ui() {
+fn slack_manifest_requests_canvas_read_follow_events_and_agent_ui() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let load = |name: &str| {
-        let path = root.join("examples/slack").join(name);
-        let bytes = std::fs::read(&path)
-            .unwrap_or_else(|error| panic!("{} reads: {error}", path.display()));
-        serde_yaml::from_slice::<serde_yaml::Value>(&bytes)
-            .unwrap_or_else(|error| panic!("{} decodes: {error}", path.display()))
-    };
-    let classic = load("manifest-legacy.yaml");
-    let agent = load("manifest.yaml");
-
-    assert!(classic["features"].get("agent_view").is_none());
+    let path = root.join("examples/slack/manifest.yaml");
+    let bytes =
+        std::fs::read(&path).unwrap_or_else(|error| panic!("{} reads: {error}", path.display()));
+    let agent = serde_yaml::from_slice::<serde_yaml::Value>(&bytes)
+        .unwrap_or_else(|error| panic!("{} decodes: {error}", path.display()));
     assert!(agent["features"].get("agent_view").is_some());
-    let scopes = |manifest: &serde_yaml::Value| {
-        manifest["oauth_config"]["scopes"]["bot"]
-            .as_sequence()
-            .expect("bot scopes are a sequence")
-            .iter()
-            .filter_map(serde_yaml::Value::as_str)
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
-    let classic_scopes = scopes(&classic);
-    let agent_scopes = scopes(&agent);
-    assert!(
-        classic_scopes
-            .iter()
-            .any(|scope| scope == "reactions:write")
-    );
-    assert!(
-        !classic_scopes
-            .iter()
-            .any(|scope| scope == "assistant:write")
-    );
-    assert!(agent_scopes.iter().any(|scope| scope == "assistant:write"));
-    assert!(agent_scopes.iter().any(|scope| scope == "channels:history"));
-    assert!(agent_scopes.iter().any(|scope| scope == "groups:history"));
-    assert!(agent_scopes.iter().any(|scope| scope == "reactions:write"));
-    assert!(agent_scopes.iter().any(|scope| scope == "mpim:history"));
-    assert!(
-        classic_scopes
-            .iter()
-            .any(|scope| matches!(scope.as_str(), "channels:history" | "groups:history"))
-    );
-    for manifest in [&classic, &agent] {
-        assert_eq!(manifest["settings"]["interactivity"]["is_enabled"], true);
-        let scopes = scopes(manifest);
-        assert!(
-            scopes.iter().any(|scope| scope == "canvases:read"),
-            "provider-slack canvas read requires canvases:read"
-        );
-        for required in [
-            "channels:history",
-            "groups:history",
-            "reactions:read",
-            "users:read",
-        ] {
-            assert!(
-                scopes.iter().any(|scope| scope == required),
-                "follow requires {required}"
-            );
-        }
-        let events = manifest["settings"]["event_subscriptions"]["bot_events"]
-            .as_sequence()
-            .expect("bot events are a sequence");
-        for required in ["message.channels", "message.groups", "reaction_added"] {
-            assert!(
-                events.iter().any(|event| event.as_str() == Some(required)),
-                "follow requires {required}"
-            );
-        }
-    }
-    let agent_events = agent["settings"]["event_subscriptions"]["bot_events"]
+    assert_eq!(agent["settings"]["interactivity"]["is_enabled"], true);
+    let scopes = agent["oauth_config"]["scopes"]["bot"]
         .as_sequence()
-        .expect("Agent events are a sequence");
-    assert!(
-        agent_events
-            .iter()
-            .any(|event| event.as_str() == Some("message.mpim"))
-    );
-    assert!(
-        agent_events
-            .iter()
-            .any(|event| event.as_str() == Some("agent_session_stopped"))
-    );
-    assert!(
-        agent_events
-            .iter()
-            .any(|event| event.as_str() == Some("app_home_opened"))
-    );
-    assert_eq!(
-        classic["display_information"]["background_color"],
-        "#ff6a3d"
-    );
+        .expect("bot scopes are a sequence");
+    for required in [
+        "assistant:write",
+        "channels:history",
+        "groups:history",
+        "reactions:write",
+        "mpim:history",
+        "canvases:read",
+        "reactions:read",
+        "users:read",
+    ] {
+        assert!(
+            scopes.iter().any(|scope| scope.as_str() == Some(required)),
+            "missing {required}"
+        );
+    }
+    let events = agent["settings"]["event_subscriptions"]["bot_events"]
+        .as_sequence()
+        .expect("bot events are a sequence");
+    for required in [
+        "message.channels",
+        "message.groups",
+        "reaction_added",
+        "message.mpim",
+        "agent_session_stopped",
+        "app_home_opened",
+    ] {
+        assert!(
+            events.iter().any(|event| event.as_str() == Some(required)),
+            "missing {required}"
+        );
+    }
     assert_eq!(agent["display_information"]["background_color"], "#ff6a3d");
 }
 
@@ -216,7 +161,7 @@ fn write_gateway_fixture(path: &std::path::Path, contents: &str) {
 }
 
 #[test]
-fn gateway_check_lists_retired_memory_keys_and_their_replacements() {
+fn gateway_check_refuses_unknown_recall_and_keeps_the_journal_migration() {
     use serde_json::json;
 
     let temporary = tempfile::tempdir().unwrap();
@@ -233,31 +178,17 @@ fn gateway_check_lists_retired_memory_keys_and_their_replacements() {
     ] {
         let mut config: serde_json::Value = serde_yaml::from_str(&read("gatewayd.yaml")).unwrap();
         config["routes"][0]["memory"] = json!({"mode": mode, "recall": recall});
-        config["sessions"]["journal"] = json!({"path": "journal"});
         write_gateway_fixture(&path, &config.to_string());
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"))
-            .arg("check")
-            .arg(&path)
-            .args(["--output", "json"])
-            .env_clear()
-            .output()
-            .unwrap();
+        let output = gateway_check(&path, None);
         assert!(!output.status.success());
-        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let problems = report["problems"].as_array().unwrap();
-        for (key, replacement) in [
-            ("sessions.journal", "sessions.memory.path"),
-            ("memory.recall", "Omit recall"),
-            ("memory.recall", "oneShot"),
-        ] {
-            assert!(
-                problems.iter().any(|problem| problem
-                    .as_str()
-                    .is_some_and(|text| text.contains(key) && text.contains(replacement))),
-                "{report}"
-            );
-        }
+        assert!(String::from_utf8_lossy(&output.stdout).contains("unknown field `recall`"));
     }
+    let mut config: serde_json::Value = serde_yaml::from_str(&read("gatewayd.yaml")).unwrap();
+    config["sessions"]["journal"] = json!({"path":"journal"});
+    write_gateway_fixture(&path, &config.to_string());
+    let output = gateway_check(&path, None);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("sessions.memory.path"));
 }
 
 #[test]
@@ -287,13 +218,7 @@ fn gateway_check_refuses_a_config_directory_whose_listeners_clash() {
                 "secretEnv": "CHECK_SECRET", "subject": "drn:slack:user:t0123abc:u0123abc"}),
         ]);
         write_gateway_fixture(&directory.join("gatewayd.yaml"), &config.to_string());
-        std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"))
-            .arg("check")
-            .arg(&directory)
-            .args(["--output", "json"])
-            .env_clear()
-            .output()
-            .unwrap()
+        gateway_check(&directory, None)
     };
 
     let clash = check(9080);
@@ -315,21 +240,81 @@ fn gateway_check_refuses_a_config_directory_whose_listeners_clash() {
     );
 }
 
-fn assert_gateway_check_passes(
-    name: &str,
+#[test]
+fn gateway_check_refuses_a_repeated_budget_name_in_one_file() {
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("gatewayd.yaml");
+    let agent = read("dekopon.yaml");
+    let second = agent.replace("conditional-writer", "reviewer");
+    write_gateway_fixture(
+        &temporary.path().join("dekopon.yaml"),
+        &format!("{agent}\n---\n{second}"),
+    );
+    let config = r#"apiVersion: dekopon.dev/gatewayd/v1alpha1
+catalogPath: dekopon.yaml
+systemInstructions: 12345
+broker: {socketPath: broker.sock, serverUid: 501}
+transports:
+  - {name: chat, kind: discordGateway, botTokenEnv: CHAT_BOT_TOKEN}
+models:
+  local:
+    kind: openaiCompatible
+    endpoint: http://127.0.0.1:11434/v1
+    model: "123"
+    timeoutMs: 1000
+    classes: [reasoning]
+routes:
+  - {transport: chat, conversation: {kind: [directMessage]}, agent: conditional-writer}
+  - {transport: chat, conversation: {kind: [channel]}, agent: reviewer}
+metering:
+  budgets:
+    reviewer: {meters: [{kind: fixed, limit: 100, period: 1d}]}
+    "reviewer": {meters: [{kind: rolling, limit: 200, period: 5h}]}
+"#;
+    write_gateway_fixture(
+        &path,
+        &config.replace("\"reviewer\":", "conditional-writer:"),
+    );
+    assert_gateway_check_passes("distinct budgets", &path, None);
+
+    write_gateway_fixture(&path, config);
+    let output = gateway_check(&path, None);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let [problem] = report["problems"].as_array().unwrap().as_slice() else {
+        panic!("expected one duplicate key error: {report}");
+    };
+    let problem = problem.as_str().unwrap();
+    assert!(problem.contains(path.to_str().unwrap()), "{problem}");
+    assert!(
+        problem.contains("duplicate entry with key \"reviewer\""),
+        "{problem}"
+    );
+    assert!(problem.contains("at line "), "{problem}");
+}
+
+fn gateway_check(
     config: &std::path::Path,
     catalog: Option<&std::path::Path>,
-) {
+) -> std::process::Output {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"));
     command.arg("check").arg(config);
     if let Some(catalog) = catalog {
         command.arg("--catalog").arg(catalog);
     }
-    let output = command
+    command
         .args(["--output", "json"])
         .env_clear()
         .output()
-        .expect("run gateway check");
+        .expect("run gateway check")
+}
+
+fn assert_gateway_check_passes(
+    name: &str,
+    config: &std::path::Path,
+    catalog: Option<&std::path::Path>,
+) {
+    let output = gateway_check(config, catalog);
     assert!(
         output.status.success(),
         "{name}: {}{}",
@@ -415,7 +400,7 @@ async fn the_chart_sample_gateway_passes_check_and_opens_its_state_on_the_claim(
             "users": [{"id": "udekopon", "name": "dekopon", "bot": true}],
         }],
     });
-    document["models"][0]["apiKeyEnv"] = serde_json::json!("PATH");
+    document["models"]["hosted-reasoning"]["apiKeyEnv"] = serde_json::json!("PATH");
     write_gateway_fixture(&config, &document.to_string());
     for start in ["first start", "restart"] {
         let stopped = dekopon_gatewayd::run(
@@ -503,7 +488,7 @@ fn gateway_diff(
 }
 
 #[test]
-fn gateway_diff_reports_model_swaps_and_slack_experience_restarts_in_directories() {
+fn gateway_diff_reports_model_swaps_and_slack_token_env_restarts_in_directories() {
     use serde_json::{Value, json};
     use std::{fs, os::unix::fs::PermissionsExt as _};
 
@@ -517,34 +502,30 @@ fn gateway_diff_reports_model_swaps_and_slack_experience_restarts_in_directories
             .expect("secure config directory");
         write_gateway_fixture(&root.join("dekopon.yaml"), &read("dekopon.yaml"));
     }
-    let agent = read("gatewayd.yaml")
-        .replace("catalogPath: dekopon.yaml", "catalogPath: ../dekopon.yaml")
-        .replace("mode: native", "mode: off");
-    let classic = agent.replace("experience: agent", "experience: classic");
+    let agent =
+        read("gatewayd.yaml").replace("catalogPath: dekopon.yaml", "catalogPath: ../dekopon.yaml");
     let previous = previous.join("gateway.d");
     let proposed = proposed.join("gateway.d");
-    write_gateway_fixture(&previous.join("gateway.yaml"), &classic);
+    write_gateway_fixture(&previous.join("gateway.yaml"), &agent);
 
     for (contents, status, expected) in [
         (
-            classic.clone(),
+            agent.clone(),
             0,
             json!({"restart_required": [], "swap": []}),
         ),
         (
-            classic.replace("model: qwen3", "model: qwen3-updated"),
+            agent.replace("model: qwen3", "model: qwen3-updated"),
             0,
             json!({"restart_required": [], "swap": ["models"]}),
         ),
         (
-            classic
-                .replace("seen: off", "seen: on")
-                .replace("sessions:\n", "sessions:\n  indicators: { mode: off }\n"),
+            agent.replace("seen: off", "seen: on"),
             0,
             json!({"restart_required": [], "swap": ["indicators"]}),
         ),
         (
-            agent,
+            agent.replace("DEKOPON_GATEWAYD_SLACK_APP_TOKEN", "ANOTHER_APP_TOKEN"),
             3,
             json!({"restart_required": ["transports"], "swap": []}),
         ),
@@ -673,4 +654,58 @@ async fn gateway_diff_keeps_catalog_path_and_cause_without_document_values() {
             catalog.display()
         ),
     );
+}
+
+#[test]
+fn check_prints_each_route_warning_once_and_exits_successfully() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("gatewayd.yaml");
+    write_gateway_fixture(&root.path().join("dekopon.yaml"), &read("dekopon.yaml"));
+    let mut config: serde_json::Value = serde_yaml::from_str(&read("gatewayd.yaml")).unwrap();
+    let route = &mut config["routes"][0];
+    route["limits"] = json!({"maxSteps":0,"maxCapabilityCalls":0,"maxDurationMs":0,"scriptTimeoutMs":0,"backgroundJobMaxRuntimeMs":0});
+    route["memory"] = json!({"maxTurns":0,"idleTimeoutMs":0,"maxBytes":0,"hotTurns":0,"forgetAfterMs":0,
+        "capture":{"maxItemBytes":0},"summaries":{"parts":[0],"maxInputBytes":0}});
+    route["conversation"]["kind"] = json!(["channel"]);
+    route["trigger"] = json!({"match":"^"});
+    route["githubEvents"] = json!(["pull_request"]);
+    write_gateway_fixture(&path, &config.to_string());
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"))
+        .arg("check")
+        .arg(&path)
+        .env_clear()
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{stdout}");
+    let lines: Vec<_> = stdout
+        .lines()
+        .filter(|line| line.starts_with("warning\troutes[0] "))
+        .collect();
+    let keys = [
+        "limits.maxSteps",
+        "limits.maxCapabilityCalls",
+        "limits.maxDurationMs",
+        "limits.scriptTimeoutMs",
+        "limits.backgroundJobMaxRuntimeMs",
+        "memory.maxTurns",
+        "memory.idleTimeoutMs",
+        "memory.maxBytes",
+        "memory.hotTurns",
+        "memory.forgetAfterMs",
+        "memory.capture.maxItemBytes",
+        "memory.summaries.parts",
+        "memory.summaries.maxInputBytes",
+        "trigger.match",
+        "githubEvents",
+    ];
+    assert_eq!(lines.len(), keys.len(), "{stdout}");
+    for key in keys {
+        assert_eq!(
+            lines.iter().filter(|line| line.contains(key)).count(),
+            1,
+            "{stdout}"
+        );
+    }
 }

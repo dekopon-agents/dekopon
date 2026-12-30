@@ -4,15 +4,16 @@ use dekopon_broker::{
     AssetInvocationResult, Attestation, CredentialAccess, CredentialWarning, LoginGap,
 };
 use dekopon_broker_host::{Streams, asset::AssetInputs};
+use dekopon_broker_protocol::gateway_control::{RequestBody, Verifier};
 use dekopon_capability::InvocationOutcome::{self, Denied, Failed, Succeeded};
-use dekopon_core::{AttestedSubject, SecretUseProposal};
+use dekopon_core::SecretUseProposal;
 use dekopon_test_support::{CaptureLayer, provider_fixture};
 use serde_json::{Value, json};
 use tracing_subscriber::prelude::*;
 
 use crate::{
     BrokerdError, Candidate, Coordination, Mode, RECONCILIATION_OWNER, StartupWarning,
-    test_tls::{TestTls, TokenApi, response},
+    test_tls::{ApiFailure, TestTls, TokenApi, response},
     tests::{
         Reload, candidate_or_refusal, generation_invocation, reloaded, write_config,
         write_owner_only,
@@ -69,6 +70,16 @@ impl Service {
         Self::answering(tls, vec![response("200 OK", "{}"); calls])
     }
 
+    async fn assert_fetch(&mut self, broker: &Coordination, login: &str) {
+        let client = visit(broker, FETCH, &self.authority).await;
+        assert_eq!(
+            (client, self.api.finish()),
+            ((Succeeded, None), Ok(())),
+            "{login} at {} (client, HTTPS fixture)",
+            self.authority
+        );
+    }
+
     fn authorizations(&self) -> Vec<Option<String>> {
         self.heard()
             .into_iter()
@@ -90,6 +101,10 @@ impl Heard {
     fn new(request: Vec<u8>) -> Self {
         let request = String::from_utf8(request).expect("a text request");
         assert!(request.contains(" /items HTTP/1.1\r\n"), "the asked target");
+        Self::parse(&request)
+    }
+
+    fn parse(request: &str) -> Self {
         let header = |wanted: &str| {
             let mut values = request
                 .lines()
@@ -188,6 +203,39 @@ impl Deployment {
         deployment
     }
 
+    fn two_requests(&mut self, method: &str, first: &str, get: &str) {
+        write_owner_only(
+            &self.root.path().join("http-probe.wasm"),
+            &two_request_component(method, first, get),
+        );
+        let probe = &mut self.document["capabilities"]["http-probe"];
+        probe["capabilities"] = json!({FETCH: {}});
+        probe["constraints"]["http"]["maxRequests"] = json!(2);
+        self.policies = self
+            .policies
+            .replace(r#", Dekopon::Action::"http-probe.purge""#, "");
+    }
+
+    fn sign_first_login(&mut self, origin: &str) -> Verifier {
+        use crate::secrets::signed_jwt_tests::{KEY, published};
+        use dekopon_broker_protocol::gateway_control::jwks::{Location, PublishedKeys};
+
+        let root = self.root.path();
+        let jwks = root.join("jwks.json");
+        write_owner_only(&jwks, published().1.to_string().as_bytes());
+        write_owner_only(&root.join("key.pem"), KEY);
+        let issuer = "https://issuer.example";
+        self.secrets[0]["source"] = json!({
+            "kind":"signedJwt", "privateKey":root.join("key.pem"), "iss":issuer, "jwksUri":jwks
+        });
+        self.secrets[0]["bindings"][0]["operation"] = json!("api.access");
+        Verifier::new(
+            issuer.into(),
+            origin.to_owned(),
+            PublishedKeys::new(Location::File(jwks), reqwest::Client::new()),
+        )
+    }
+
     fn config(&self) -> PathBuf {
         self.root.path().join("broker.yaml")
     }
@@ -207,6 +255,27 @@ impl Deployment {
             "destinations": hosts,
             "bindings": [binding("no-login", "none", commands, hosts)]
         }));
+    }
+
+    fn enable_egress(&mut self) {
+        self.secrets.push(json!({
+            "drn": PUSHED,
+            "source": {"kind": "secureFile", "path": self.root.path().join("pushed")},
+            "destinations": ["model.example"],
+            "bindings": [{
+                "id": "pushed", "capabilities": [FETCH], "sink": "vmEgressProfile",
+                "allowedHosts": ["model.example"], "allowedMethods": ["POST"],
+                "allowedPaths": [{"match": "exact", "path": "/v1/messages"}]
+            }]
+        }));
+        self.document["agents"]["reader"]["credentials"]["http-probe"]["egress"] = json!([PUSHED]);
+        self.document["capabilities"]["http-probe"]["capabilities"][FETCH] =
+            json!({"egressProfile": {"drn": PUSHED}});
+        self.policies.push_str(&format!(
+            r#"@id("push") permit(principal == Dekopon::Principal::"alice",
+                action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"{PUSHED}")
+                when {{ context.selection == "egress" }};"#
+        ));
     }
 
     fn list(&mut self, provider: &str, logins: Value) {
@@ -289,25 +358,49 @@ fn binding(id: &str, sink: &str, commands: &[&str], hosts: &[&str]) -> Value {
     })
 }
 
+fn chat_claim() -> Attestation {
+    tool_lists::claim(
+        "drn:slack:user:t0123abc:u0123abc",
+        "first",
+        dekopon_broker::ConversationKind::DirectMessage,
+    )
+}
+
 async fn run(
     candidate: &Candidate,
     capability: &str,
     input: Value,
     secret: Option<&str>,
 ) -> (AssetInvocationResult, String) {
+    run_as(candidate, capability, input, secret, chat_claim()).await
+}
+
+async fn run_as(
+    candidate: &Candidate,
+    capability: &str,
+    input: Value,
+    secret: Option<&str>,
+    claim: Attestation,
+) -> (AssetInvocationResult, String) {
+    let proposal = secret.map(|secret| SecretUseProposal::HttpBearer {
+        secret: secret.parse().expect("DRN"),
+    });
+    run_proposal(candidate, capability, input, proposal, claim).await
+}
+
+async fn run_proposal(
+    candidate: &Candidate,
+    capability: &str,
+    input: Value,
+    proposal: Option<SecretUseProposal>,
+    claim: Attestation,
+) -> (AssetInvocationResult, String) {
     let peer = &candidate.ready.identities[&crate::current_uid()];
     let mut request = generation_invocation("login-call", false);
     request.capability = capability.parse().expect("capability");
     request.input = input;
-    request.secret_use = secret.map(|secret| SecretUseProposal::HttpBearer {
-        secret: secret.parse().expect("DRN"),
-    });
-    let claim = Attestation::for_subject(
-        AttestedSubject::one("drn:slack:user:t0123abc:u0123abc".parse().expect("subject"))
-            .expect("one-form subject"),
-        "reader".parse().expect("agent"),
-    )
-    .bound_to(request.id.clone());
+    request.secret_use = proposal;
+    let claim = claim.bound_to(request.id.clone());
     let (stdout, mut reader) = std::os::unix::net::UnixStream::pair().expect("stdout pair");
     let assets = AssetInputs {
         streams: Some(Streams {
@@ -355,6 +448,392 @@ async fn visit(
 
 fn refused(message: &str) -> (InvocationOutcome, Option<String>) {
     (Denied, Some(message.to_owned()))
+}
+
+fn two_request_component(method: &str, first: &str, get: &str) -> Vec<u8> {
+    let manifest = json!({
+        "apiVersion":"dekopon.dev/provider/v1alpha1", "id":"http-probe",
+        "description":"Download fixture", "commandWords":["httpprobe"],
+        "capabilities":[{"id":FETCH,"description":"Create and download a file",
+            "inputSchema":{"type":"object"}}]
+    })
+    .to_string();
+    wat::parse_str(format!(r#"(component
+        (import "dekopon:http/client@1.1.0" (instance $http
+            (type $h (record (field "name" string) (field "value" (list u8))))
+            (export "header" (type $header (eq $h)))
+            (type $req (record (field "method" string) (field "uri" string) (field "headers" (list $header)) (field "body" (list u8))))
+            (export "request" (type $request (eq $req)))
+            (type $res (record (field "status" u16) (field "headers" (list $header)) (field "body" (list u8))))
+            (export "response" (type $response (eq $res)))
+            (type $codes (enum "invalid-method" "invalid-uri" "invalid-header" "request-too-large" "denied" "host-call-limit" "dns" "connect" "tls" "timeout" "protocol" "response-too-large" "internal"))
+            (export "error-code" (type $code (eq $codes)))
+            (type $err (record (field "code" $code) (field "message" string)))
+            (export "http-error" (type $error (eq $err)))
+            (export "send" (func (param "request" $request) (result (result $response (error $error)))))
+        ))
+        (core module $mem (memory (export "memory") 2)
+            (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 65536))
+        (core instance $mem (instantiate $mem))
+        (alias core export $mem "memory" (core memory $memory))
+        (alias core export $mem "realloc" (core func $realloc))
+        (core func $send (canon lower (func $http "send") (memory $memory) (realloc $realloc)))
+        (core module $reader
+            (import "mem" "memory" (memory 2))
+            (import "host" "send" (func $send (param i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+            (data (i32.const 128) "{method}")
+            (data (i32.const 160) "GET")
+            (data (i32.const 256) "{first}")
+            (data (i32.const 512) "{get}")
+            (data (i32.const 1024) "{manifest}")
+            (func (export "describe") (result i32)
+                i32.const 0 i32.const 1024 i32.store
+                i32.const 4 i32.const {manifest_len} i32.store i32.const 0)
+            (func (export "run-command") (param i32 i32 i32) (result i32) unreachable)
+            (func (export "invoke") (param i32 i32 i32 i32) (result i32)
+                i32.const 128 i32.const {method_len} i32.const 256 i32.const {first_len}
+                i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 32 call $send
+                i32.const 32 i32.load8_u if unreachable end
+                i32.const 160 i32.const 3 i32.const 512 i32.const {get_len}
+                i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 32 call $send
+                i32.const 32 i32.load8_u if unreachable end
+                i32.const 16))
+        (core instance $reader (instantiate $reader (with "mem" (instance $mem))
+            (with "host" (instance (export "send" (func $send))))))
+        (func (export "describe") (result string) (canon lift (core func $reader "describe") (memory $memory)))
+        (func (export "run-command") (param "argv" (list string)) (param "stdin-piped" bool) (result string)
+            (canon lift (core func $reader "run-command") (memory $memory) (realloc $realloc)))
+        (func (export "invoke") (param "capability" string) (param "input-json" string) (result (result (error u8)))
+            (canon lift (core func $reader "invoke") (memory $memory) (realloc $realloc)))
+    )"#,
+        manifest_len = manifest.len(), manifest = manifest.replace('"', "\\\""),
+        method_len = method.len(), first_len = first.len(), get_len = get.len(),
+    )).expect("two-request component")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_invocation_posts_with_the_exact_login_then_downloads_without_it() {
+    let names = vec!["api.example.com".to_owned(), "a.b.example.com".to_owned()];
+    let tls = TestTls::for_names(names.clone());
+    let service = Service::ok(&tls, 2);
+    let mut pin = dekopon_http_host::LoopbackHttpsPin::new(
+        &service.authority,
+        service
+            .api
+            .endpoint
+            .trim_start_matches("https://")
+            .parse()
+            .unwrap(),
+        tls.ca_pem.clone().into_bytes(),
+    )
+    .unwrap();
+    pin.dns_names = names;
+    let mut deployment = Deployment::new(&tls, &["*.example.com", "api.example.com"]);
+    deployment.two_requests(
+        "POST",
+        "https://api.example.com/items",
+        "https://a.b.example.com/items",
+    );
+    deployment.document["http"]["nonPublicHttps"] =
+        json!(["api.example.com:443", "a.b.example.com:443"]);
+    deployment.document["capabilities"]["http-probe"]["constraints"]["http"]["allowedMethods"] =
+        json!(["POST", "GET"]);
+    deployment.login(LOGIN_A, "service-a", &[FETCH], "api.example.com");
+    deployment.secrets[0]["bindings"][0]["allowedMethods"] = json!(["POST"]);
+    deployment.list("http-probe", json!({"default":[LOGIN_A]}));
+    let checked = deployment.checked().await;
+    assert_eq!(checked.problems, []);
+    assert_eq!(
+        checked.refused,
+        [CredentialWarning::Refused {
+            agent: "reader".parse().unwrap(),
+            provider: "http-probe".parse().unwrap(),
+            capabilities: vec![FETCH.parse().unwrap()],
+            gap: LoginGap::Hosts(vec!["*.example.com".into()]),
+        }]
+    );
+
+    deployment.needs_none(&[FETCH], &["*.example.com"]);
+    deployment.secrets[1]["bindings"][0]["allowedMethods"] = json!(["GET"]);
+    deployment.list("http-probe", json!({"default":[NO_LOGIN, LOGIN_A]}));
+    assert_eq!(deployment.checked().await, Checked::default());
+
+    let broker = crate::CONTROL_RELOAD_HTTPS_PIN
+        .scope(pin, deployment.serving())
+        .await;
+    let (result, _) = run(&broker.active(), FETCH, json!({}), None).await;
+    assert_eq!(result.result.outcome, Succeeded, "{result:?}");
+    let mut heard = service.api.requests.try_iter();
+    for (method, host, login) in [
+        ("POST", "api.example.com", bearer(TOKEN_A)),
+        ("GET", "a.b.example.com", None),
+    ] {
+        let request = heard.next().expect("one request per host");
+        let text = std::str::from_utf8(&request).unwrap();
+        assert!(text.starts_with(&format!("{method} /items HTTP/1.1\r\n")));
+        assert!(text.contains(&format!("\r\nhost: {host}\r\n")));
+        assert_eq!(Heard::new(request).authorization, login);
+    }
+    assert!(heard.next().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_login_follows_the_binding_for_named_and_host_selected_requests() {
+    use dekopon_broker_protocol::{AskedRequest, SendQuestion};
+    use sha2::{Digest as _, Sha256};
+
+    let tls = TestTls::new();
+    let (a, b) = (Service::ok(&tls, 6), Service::ok(&tls, 1));
+    let mut deployment = Deployment::two_logins(&tls, &[&a.authority, &b.authority]);
+    let root = deployment.root.path();
+    deployment.document["http"] = json!({
+        "nonPublicHttps":[a.authority, b.authority],
+        "hostCABundles":{(a.authority.clone()):root.join("ca.pem")}
+    });
+    let origin = format!("https://{}", a.authority);
+    let verifier = deployment.sign_first_login(&origin);
+    let binding = &mut deployment.secrets[0]["bindings"][0];
+    binding["allowedMethods"] = json!(["GET", "PATCH", "DELETE", "PUT"]);
+    binding["allowedPaths"] =
+        json!([{"match":"segmentPrefix","path":"/api"},{"match":"exact","path":"/version"}]);
+    let http = &mut deployment.document["capabilities"]["http-probe"]["constraints"]["http"];
+    http["allowedMethods"] = json!(["GET", "PATCH", "DELETE", "PUT", "OPTIONS"]);
+    let query = "/api/v1/pods?labelSelector=app%3Dweb";
+    let get = json!({"uri":format!("{origin}{query}")});
+    let broker = deployment.serving().await;
+    let (closed, _) = run(&broker.active(), FETCH, get, None).await;
+    assert_eq!(closed.result.outcome, Denied);
+    deployment.secrets[0]["bindings"][0]["allowQuery"] = json!(true);
+    assert!(deployment.checked().await.problems.is_empty());
+    deployment.reload(&broker).await;
+    let active = broker.active();
+    let peer = &active.ready.identities[&crate::current_uid()];
+    let requests = [query, "/apix", "/version", "/version/more"].map(|path| AskedRequest {
+        method: "GET".into(),
+        url: format!("{origin}{path}"),
+        headers: Default::default(),
+        body: String::new(),
+    });
+    let passes = active
+        .ready
+        .broker
+        .would_pass(
+            &peer.context,
+            peer.attestor.as_ref(),
+            &chat_claim(),
+            &"ask".parse().unwrap(),
+            SendQuestion {
+                provider: "http-probe".parse().unwrap(),
+                capability: FETCH.parse().unwrap(),
+                requests: requests.into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(passes, [true, false, true, false]);
+    for (method, uri, login) in [
+        ("GET", format!("{origin}/apix"), None),
+        ("OPTIONS", format!("{origin}/api"), Some(LOGIN_A)),
+        ("GET", format!("https://{}/api", b.authority), Some(LOGIN_A)),
+    ] {
+        let (result, _) = run(&active, FETCH, json!({"method":method,"uri":uri}), login).await;
+        assert_eq!(result.result.outcome, Denied, "{method}");
+    }
+    assert!(a.api.requests.try_recv().is_err() && b.api.requests.try_recv().is_err());
+    for (method, path, body, login) in [
+        ("GET", query, "", None),
+        (
+            "PATCH",
+            "/api/v1/pods/web",
+            r#"{"enabled":true}"#,
+            Some(LOGIN_A),
+        ),
+        ("DELETE", "/api/v1/pods/web", "", None),
+        ("PUT", "/api", "{}", None),
+        ("GET", "/version", "", Some(LOGIN_A)),
+    ] {
+        let mut input = json!({"method":method,"uri":format!("{origin}{path}")});
+        let expected = if body.is_empty() {
+            RequestBody::Empty
+        } else {
+            input["headers"] = json!([{"name":"content-type","value":"application/json"}]);
+            input["body"] = json!(body);
+            RequestBody::Sha256
+        };
+        let (result, _) = run(&active, FETCH, input, login).await;
+        assert_eq!(
+            result.result.outcome, Succeeded,
+            "{method} {:?}",
+            result.result.error
+        );
+        let request = String::from_utf8(a.api.requests.try_recv().unwrap()).unwrap();
+        assert!(request.starts_with(&format!("{method} {path} HTTP/1.1\r\n")));
+        assert_eq!(request.split_once("\r\n\r\n").unwrap().1, body);
+        let authorization = Heard::parse(&request).authorization.unwrap();
+        let token = authorization.strip_prefix("Bearer ").unwrap();
+        let proof = verifier
+            .verify_http(token, "api.access", expected)
+            .await
+            .unwrap();
+        assert_eq!(
+            proof.body_sha256,
+            (!body.is_empty()).then(|| Sha256::digest(body).into())
+        );
+    }
+    assert!(a.api.requests.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_merge_patch_passes_a_route_fence_but_its_body_is_opaque_to_policy() {
+    use sha2::{Digest as _, Sha256};
+
+    let tls = TestTls::new();
+    let service = Service::ok(&tls, 2);
+    let origin = format!("https://{}", service.authority);
+    let mut deployment = Deployment::new(&tls, &[&service.authority]);
+    deployment.login(LOGIN_A, "service-a", &[FETCH], &service.authority);
+    deployment.list("http-probe", json!({"default":[LOGIN_A]}));
+    let verifier = deployment.sign_first_login(&origin);
+    deployment.secrets[0]["bindings"][0]["allowedMethods"] = json!(["PATCH"]);
+    deployment.document["capabilities"]["http-probe"]["constraints"]["http"]["allowedMethods"] =
+        json!(["GET", "DELETE", "PATCH"]);
+    deployment.policies.push_str(r#"
+        @id("route") forbid(principal, action == Dekopon::Action::"http-probe.fetch", resource)
+        when { context has request }
+        unless { context.request.method == "PATCH" && context.request.url.path == "/api/v1/pods/web" };
+    "#);
+    let broker = deployment.serving().await;
+    let body = r#"{"enabled":true}"#;
+    let patch = json!({
+        "method":"PATCH", "uri":format!("{origin}/api/v1/pods/web"),
+        "headers":[{"name":"content-type","value":"application/merge-patch+json"}],
+        "body":body
+    });
+    let (sent, _) = run(&broker.active(), FETCH, patch.clone(), None).await;
+    assert_eq!(sent.result.outcome, Succeeded);
+    let request = String::from_utf8(service.api.requests.try_recv().unwrap()).unwrap();
+    assert!(request.starts_with("PATCH /api/v1/pods/web HTTP/1.1\r\n"));
+    assert_eq!(request.split_once("\r\n\r\n").unwrap().1, body);
+    let authorization = Heard::parse(&request).authorization.unwrap();
+    let proof = verifier
+        .verify_http(
+            authorization.strip_prefix("Bearer ").unwrap(),
+            "api.access",
+            RequestBody::Sha256,
+        )
+        .await
+        .unwrap();
+    assert_eq!(proof.body_sha256, Some(Sha256::digest(body).into()));
+
+    deployment.policies.push_str(
+        r#"
+        @id("enabled") forbid(principal, action == Dekopon::Action::"http-probe.fetch", resource)
+        when { context has request }
+        unless { context.request.body.enabled };
+    "#,
+    );
+    deployment.reload(&broker).await;
+    let captured = CaptureLayer::new();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+    let (refused, _) = run(&broker.active(), FETCH, patch, None).await;
+    assert_eq!(refused.result.outcome, Denied);
+    assert!(service.api.requests.try_recv().is_err());
+    let decisions = captured.events_where(
+        "dekopon_broker::audit",
+        &[("decision.point", "http.request")],
+    );
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].field("policy.error_ids"), Some("enabled"));
+    let opaque = captured.events_where(
+        "dekopon_broker::audit",
+        &[("audit.event", "policy.request.body_opaque")],
+    );
+    assert_eq!(opaque.len(), 1);
+    assert_eq!(opaque[0].field("request.body.reason"), Some("media-type"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_signed_gets_in_one_invocation_use_fresh_tokens_up_to_the_limit() {
+    let tls = TestTls::new();
+    let service = Service::ok(&tls, 8);
+    let origin = format!("https://{}", service.authority);
+    let target = "/api/v1/pods?labelSelector=app%3Dweb";
+    let uri = format!("{origin}{target}");
+    let mut deployment = Deployment::new(&tls, &[&service.authority, "other.example:443"]);
+    deployment.two_requests("GET", &uri, &uri);
+    deployment.login(LOGIN_A, "service-a", &[FETCH], &service.authority);
+    deployment.needs_none(&[FETCH], &["other.example:443"]);
+    deployment.list("http-probe", json!({"default":[NO_LOGIN, LOGIN_A]}));
+    let verifier = deployment.sign_first_login(&origin);
+    let binding = &mut deployment.secrets[0]["bindings"][0];
+    binding["allowedMethods"] = json!(["GET"]);
+    binding["allowedPaths"] = json!([{"match":"segmentPrefix","path":"/api"}]);
+    binding["allowQuery"] = json!(true);
+
+    let mut tokens = std::collections::BTreeSet::new();
+    for (limit, expected) in [(1, Failed), (2, Succeeded)] {
+        deployment.secrets[0]["bindings"][0]["maxInjections"] = json!(limit);
+        let broker = deployment.serving().await;
+        for login in [None, Some(LOGIN_A)] {
+            let (result, _) = run(&broker.active(), FETCH, json!({}), login).await;
+            assert_eq!(result.result.outcome, expected);
+            for _ in 0..limit {
+                let request = String::from_utf8(service.api.requests.try_recv().unwrap()).unwrap();
+                assert!(request.starts_with(&format!("GET {target} HTTP/1.1\r\n")));
+                let authorization = Heard::parse(&request).authorization.unwrap();
+                let token = authorization.strip_prefix("Bearer ").unwrap();
+                verifier
+                    .verify_http(token, "api.access", RequestBody::Empty)
+                    .await
+                    .unwrap();
+                assert!(tokens.insert(authorization));
+            }
+            assert!(service.api.requests.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_ca_trusts_only_its_host_and_port_alongside_global_roots() {
+    let tls = TestTls::new();
+    let global = TestTls::new();
+    let (a, b, c) = (
+        Service::ok(&tls, 1),
+        Service::ok(&tls, 1),
+        Service::ok(&global, 1),
+    );
+    let hosts = [&a, &b, &c].map(|service| service.authority.as_str());
+    let mut deployment = Deployment::new(&global, &hosts);
+    deployment.needs_none(&[FETCH, PURGE], &hosts);
+    deployment.list("http-probe", json!([NO_LOGIN]));
+    let ca = deployment.root.path().join("host.pem");
+    write_owner_only(&ca, tls.ca_pem.as_bytes());
+    deployment.document["http"]["hostCABundles"] = json!({
+        (a.authority.to_uppercase()): ca,
+        (b.authority.replace("localhost", "other.example")): ca,
+        (c.authority.clone()): ca
+    });
+    assert!(deployment.checked().await.problems.is_empty());
+    let broker = deployment.serving().await;
+    for service in [&a, &c] {
+        assert_eq!(
+            visit(&broker, FETCH, &service.authority).await,
+            (Succeeded, None)
+        );
+        assert_eq!(service.authorizations(), [None]);
+    }
+    let (_, printed) = run(
+        &broker.active(),
+        FETCH,
+        json!({"uri":format!("https://{}/items",b.authority),"catchError":true}),
+        None,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&printed).unwrap(),
+        json!({"caughtError":"Tls"})
+    );
+    assert!(b.api.requests.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -502,51 +981,44 @@ async fn a_misspelled_default_is_named_when_its_host_is_refused_beside_one_or_tw
 #[tokio::test(flavor = "multi_thread")]
 async fn an_egress_push_rides_whichever_login_the_host_picks_and_never_an_empty_one() {
     let tls = TestTls::new();
-    let [a, b, c] = [1, 1, 1].map(|calls| Service::ok(&tls, calls));
+    let [mut a, mut b, mut c] = [1, 1, 1].map(|calls| Service::ok(&tls, calls));
     let hosts = [&a, &b, &c].map(|service| service.authority.as_str());
     let mut deployment = Deployment::two_logins(&tls, &hosts);
     deployment.needs_none(&[FETCH], &hosts[2..]);
-    deployment.secrets.push(json!({
-        "drn": PUSHED,
-        "source": {"kind": "secureFile", "path": deployment.root.path().join("pushed")},
-        "destinations": ["model.example"],
-        "bindings": [{
-            "id": "pushed", "capabilities": [FETCH], "sink": "vmEgressProfile",
-            "allowedHosts": ["model.example"], "allowedMethods": ["POST"],
-            "allowedPaths": [{"match": "exact", "path": "/v1/messages"}]
-        }]
-    }));
     deployment.list(
         "http-probe",
-        json!({"default": [LOGIN_A, LOGIN_B, NO_LOGIN], "egress": [PUSHED]}),
+        json!({"default": [LOGIN_A, LOGIN_B, NO_LOGIN]}),
     );
-    deployment.document["capabilities"]["http-probe"]["capabilities"][FETCH] =
-        json!({"egressProfile": {"drn": PUSHED}});
-    deployment.policies.push_str(&format!(
-        r#"@id("push") permit(principal == Dekopon::Principal::"alice",
-            action == Dekopon::Action::"secret.use", resource == Dekopon::Secret::"{PUSHED}")
-            when {{ context.selection == "egress" }};"#
-    ));
+    deployment.enable_egress();
     let broker = deployment.serving().await;
 
-    for (service, token) in [(&a, TOKEN_A), (&b, TOKEN_B)] {
-        assert_eq!(
-            visit(&broker, FETCH, &service.authority).await,
-            (Succeeded, None)
-        );
+    for (service, login, token) in [(&mut a, LOGIN_A, TOKEN_A), (&mut b, LOGIN_B, TOKEN_B)] {
+        service.assert_fetch(&broker, login).await;
         let heard = service.heard();
         let [heard] = heard.as_slice() else {
-            panic!("one request");
+            panic!("one request for {login}");
         };
-        assert_eq!(heard.authorization, bearer(token));
+        assert!(heard.authorization == bearer(token), "{login}");
         assert!(heard.push.is_some(), "the push rides the picked login");
     }
 
-    let uri = json!({"uri": format!("https://{}/items", hosts[2])});
+    let uri = json!({"uri": format!("https://{}/items", c.authority)});
     let (unbound, _) = run(&broker.active(), FETCH, uri, None).await;
-    assert_eq!(unbound.result.outcome, Failed);
-    assert_eq!(unbound.result.error.as_deref(), Some("egress-unbound"));
-    assert_eq!(c.authorizations(), []);
+    assert_eq!(
+        (
+            unbound.result.outcome,
+            unbound.result.error.as_deref(),
+            c.api.finish()
+        ),
+        (
+            Failed,
+            Some("egress-unbound"),
+            Err(ApiFailure::NoClientAccepted)
+        ),
+        "{NO_LOGIN} at {}",
+        c.authority
+    );
+    assert!(c.heard().is_empty());
 }
 
 fn assert_recorded(captured: &CaptureLayer, span: &str, capability: &str, secrets: &str) {
@@ -580,7 +1052,7 @@ fn assert_recorded(captured: &CaptureLayer, span: &str, capability: &str, secret
 #[tokio::test(flavor = "multi_thread")]
 async fn a_misspelled_default_sends_nothing_until_a_reload_fixes_it() {
     let tls = TestTls::new();
-    let a = Service::ok(&tls, 1);
+    let mut a = Service::ok(&tls, 1);
     let mut deployment = Deployment::new(&tls, &[&a.authority]);
     deployment.login(LOGIN_A, "service-a", &[FETCH, PURGE], &a.authority);
     deployment.list("http-probe", json!(["drn:secret:example/servce-a"]));
@@ -591,7 +1063,7 @@ async fn a_misspelled_default_sends_nothing_until_a_reload_fixes_it() {
 
     assert_eq!(visit(&broker, FETCH, &a.authority).await, refused(UNBOUND));
 
-    assert_eq!(a.authorizations(), []);
+    assert!(a.heard().is_empty());
     drop(guard);
     assert_recorded(
         &captured,
@@ -602,8 +1074,8 @@ async fn a_misspelled_default_sends_nothing_until_a_reload_fixes_it() {
 
     deployment.list("http-probe", json!([LOGIN_A]));
     deployment.reload(&broker).await;
-    assert_eq!(visit(&broker, FETCH, &a.authority).await, (Succeeded, None));
-    assert_eq!(a.authorizations(), [bearer(TOKEN_A)]);
+    a.assert_fetch(&broker, LOGIN_A).await;
+    assert!(a.authorizations() == [bearer(TOKEN_A)], "{LOGIN_A}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -854,10 +1326,15 @@ async fn check_names_every_command_the_broker_would_refuse_and_none_once_fixed()
         .expect("a table");
     let table = access.to_string();
     for row in [
-        format!("{FETCH}\thttpBearer on {}", hosts[0]),
-        format!("{FETCH}\thttpBearer on {}", hosts[1]),
-        format!("{FETCH}\tnone on {}", hosts[2]),
+        format!("{FETCH}\tGET, DELETE\thttpBearer on {}", hosts[0]),
+        format!("{FETCH}\tGET, DELETE\thttpBearer on {}", hosts[1]),
+        format!("{FETCH}\tGET, DELETE\tnone on {}", hosts[2]),
     ] {
         assert!(table.contains(&row), "{row}: {table}");
     }
 }
+
+pub(crate) mod aws;
+mod exchange;
+mod sites;
+mod tool_lists;

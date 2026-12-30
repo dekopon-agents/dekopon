@@ -5,6 +5,56 @@ use super::support::{ListedLoopback, address, grant};
 use crate::{BufferedHttpClient, ErrorCode, HttpHostCeilings, Request};
 
 #[test]
+fn a_host_ca_is_keyed_by_the_exact_https_authority() {
+    for (host, expected) in [
+        ("API.example", "api.example:443"),
+        ("api.example:443", "api.example:443"),
+        ("api.example:8443", "api.example:8443"),
+        ("[::1]", "[::1]:443"),
+    ] {
+        assert_eq!(crate::https_authority(host).unwrap(), expected);
+    }
+    for host in [
+        "",
+        "*.example",
+        "api.example:0",
+        "api.example:65536",
+        "api.example:0443",
+        "user@api.example",
+        "api.example/path",
+        "api.example?foo",
+        "api%2eexample",
+        "api.example\\other",
+    ] {
+        assert!(crate::https_authority(host).is_err(), "{host}");
+    }
+}
+
+#[tokio::test]
+async fn a_host_ca_leaves_public_https_open() {
+    let private = ListedLoopback::bind("127.0.0.1:0").await.unwrap();
+    let ceilings = HttpHostCeilings {
+        host_ca_bundles: std::sync::Arc::new(
+            [(
+                private.authority,
+                private.ceilings.extra_ca_bundles[0].clone(),
+            )]
+            .into(),
+        ),
+        ..HttpHostCeilings::default()
+    };
+    let grant = grant("public.example".to_owned(), "GET");
+    let mut client =
+        BufferedHttpClient::authorized(grant.clone(), ceilings, Duration::from_secs(5)).unwrap();
+    client.resolver_answer = Some(vec![address("93.184.216.34", 443)]);
+    let mut request = super::support::json_request("GET", "https://public.example/", b"");
+    let prepared = client.prepare(&mut request, &grant, None).await.unwrap();
+    client
+        .pinned_client(&prepared, Duration::from_secs(5))
+        .unwrap();
+}
+
+#[test]
 fn non_public_https_requires_exact_authority_independent_of_trust() {
     let profile =
         super::NonPublicHttpsAuthority::new("OpenObserve-TLS.openobserve.svc.cluster.local:5443")

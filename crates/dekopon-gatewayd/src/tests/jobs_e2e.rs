@@ -14,23 +14,12 @@ pub(super) async fn host_stub_broker(
 }
 
 use super::*;
-use crate::jobs::{JobContext, JobOwner, Jobs, ReadOnlyRun};
+use crate::jobs::{JobContext, JobOwner, Jobs, ScopedRun};
 use dekopon_broker_protocol::Trigger;
 use dekopon_process::{ExitCode, JobId, JobOutcome, JobState, JobSummary};
 use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, JobRead, JobWait};
 
-// One fake broker conversation for a job or watch tick. The child Invoke is kept
-// unanswered so only the shared tree deadline can end it.
-async fn parked_nested_broker(
-    directory: &std::path::Path,
-) -> (
-    ResolvedBroker,
-    tokio::sync::oneshot::Receiver<()>,
-    tokio::task::JoinHandle<()>,
-) {
-    use dekopon_broker_protocol::{BrokerResponse, ProtocolVersion, UpcallStdin};
-    use std::os::fd::{AsFd as _, OwnedFd};
-
+fn nested_broker(directory: &Path) -> (ResolvedBroker, UnixListener) {
     let socket = directory.join("broker.sock");
     let listener = UnixListener::bind(&socket).expect("bind fake broker");
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("secure socket");
@@ -38,32 +27,50 @@ async fn parked_nested_broker(
         io_timeout: Duration::from_secs(300),
         ..FrameLimits::default()
     };
-    let (parked, observed) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(async move {
+    (
+        ResolvedBroker {
+            socket_path: socket,
+            server_uid: crate::current_uid(),
+            frame,
+            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
+        },
+        listener,
+    )
+}
+
+struct NestedRun {
+    parent: DescriptorStream,
+    child: DescriptorStream,
+    stdout: std::os::unix::net::UnixStream,
+}
+
+impl NestedRun {
+    async fn start(listener: &UnixListener, frame: FrameLimits, script: &str) -> Self {
+        use dekopon_broker_protocol::{BrokerResponse, ProtocolVersion, UpcallStdin};
+        use std::os::fd::AsFd as _;
+
         async fn next(
             listener: &UnixListener,
             frame: FrameLimits,
-        ) -> (DescriptorStream, RequestEnvelope, Vec<OwnedFd>) {
+        ) -> (DescriptorStream, BrokerRequest) {
             let (stream, _) = listener.accept().await.expect("broker accepts connection");
             let mut stream = DescriptorStream::new(stream);
             let (request, descriptors) = stream
                 .read_frame::<RequestEnvelope>(frame)
                 .await
                 .expect("request");
-            (stream, request, descriptors)
+            // Holding the passed descriptors open would keep stdout alive after cancellation.
+            drop(descriptors);
+            (stream, request.request)
         }
-        let (mut surface, request, _) = next(&listener, frame).await;
-        assert!(matches!(
-            request.request,
-            BrokerRequest::Capabilities { .. }
-        ));
+        let (mut surface, request) = next(listener, frame).await;
+        assert!(matches!(request, BrokerRequest::Capabilities { .. }));
         surface
             .write_frame(&probe_listing(), &[], frame)
             .await
             .expect("surface");
-        let (mut parent, request, descriptors) = next(&listener, frame).await;
-        assert!(matches!(request.request, BrokerRequest::Run { .. }));
-        drop(descriptors);
+        let (mut parent, request) = next(listener, frame).await;
+        assert!(matches!(request, BrokerRequest::Run { .. }));
         let (stdout, write) = std::os::unix::net::UnixStream::pair().expect("child stdout");
         parent
             .write_frame(
@@ -71,7 +78,7 @@ async fn parked_nested_broker(
                     api_version: ProtocolVersion::V1Alpha2,
                     response: BrokerResponse::Upcall {
                         parent: "invoke-parent".parse().expect("invocation id"),
-                        script: "probe upper".to_owned(),
+                        script: script.to_owned(),
                         trace_parent: None,
                         stdin: UpcallStdin::None,
                     },
@@ -82,9 +89,32 @@ async fn parked_nested_broker(
             .await
             .expect("upcall");
         drop(write);
-        let (mut child, request, mut descriptors) = next(&listener, frame).await;
-        assert!(matches!(request.request, BrokerRequest::Run { .. }));
-        descriptors.clear(); // Otherwise the fake broker holds stdout open after cancellation.
+        let (child, request) = next(listener, frame).await;
+        assert!(matches!(request, BrokerRequest::Run { .. }));
+        Self {
+            parent,
+            child,
+            stdout,
+        }
+    }
+}
+
+async fn parked_nested_broker(
+    directory: &Path,
+) -> (
+    ResolvedBroker,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (broker, listener) = nested_broker(directory);
+    let frame = broker.frame;
+    let (parked, observed) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let NestedRun {
+            mut parent,
+            mut child,
+            stdout,
+        } = NestedRun::start(&listener, frame, "probe upper").await;
         parked.send(()).expect("test awaits parked child");
         assert!(
             child.read_frame::<RequestEnvelope>(frame).await.is_err(),
@@ -94,16 +124,85 @@ async fn parked_nested_broker(
         // The upcall owner may answer after child cancellation, or close at the same deadline.
         drop(parent.read_frame::<RequestEnvelope>(frame).await);
     });
-    (
-        ResolvedBroker {
-            socket_path: socket,
-            server_uid: crate::current_uid(),
-            frame,
-            connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
-        },
-        observed,
-        server,
-    )
+    (broker, observed, server)
+}
+
+#[test]
+fn provider_failures_belong_to_the_message_or_job_that_ran_the_script() {
+    use super::message_traces::{field, strings, summary};
+    let spans = traced(async {
+        let directory = temporary();
+        let (broker, listener) = nested_broker(directory.path());
+        let frame = broker.frame;
+        let server = async {
+            for arg in ["message", "job"] {
+                let script = format!("probe {arg} || true");
+                let mut run = NestedRun::start(&listener, frame, &script).await;
+                run.child
+                    .write_frame(&rendered("", arg, 3), &[], frame)
+                    .await
+                    .unwrap();
+                let (reply, _) = run
+                    .parent
+                    .read_frame::<RequestEnvelope>(frame)
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    reply.request,
+                    BrokerRequest::UpcallResult { status: 0, .. }
+                ));
+                run.parent
+                    .write_frame(&rendered("", "", 0), &[], frame)
+                    .await
+                    .unwrap();
+            }
+        };
+        let models = ModelScript::new([
+            script_call("probe first; probe second & wait 1"),
+            answer("done"),
+        ]);
+        let turn = run_settled(
+            runner_with_jobs(broker, models, 1, 1),
+            job_route(Duration::from_secs(5), Duration::from_secs(10)),
+            message("run both"),
+            Arc::new(RecordingDriver::default()),
+        );
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(server, turn)
+        })
+        .await
+        .unwrap();
+    });
+    for (name, arg, outcome) in [
+        ("gateway.message", "message", "answered"),
+        ("gateway.job", "job", "succeeded"),
+    ] {
+        let root = spans.iter().find(|s| s.name == name).unwrap();
+        let row = summary(root);
+        assert_eq!(field(row, "summary.outcome"), Some(&outcome.into()));
+        assert_eq!(field(row, "summary.failed_tool_calls"), Some(&0_i64.into()));
+        assert_eq!(field(row, "summary.failed_commands"), Some(&1_i64.into()));
+        assert_eq!(
+            strings(row, "summary.failure.commands"),
+            [format!("probe {arg}")]
+        );
+        assert_eq!(
+            strings(row, "summary.failure.reasons"),
+            [format!("exit 3: {arg}")]
+        );
+        let command = spans
+            .iter()
+            .find(|s| {
+                s.name == "shell.command"
+                    && s.span_context.trace_id() == root.span_context.trace_id()
+                    && attribute(s, "shell.command.arguments") == Some(json!([arg]).to_string())
+            })
+            .unwrap();
+        assert_eq!(
+            strings(row, "summary.failure.spans"),
+            [command.span_context.span_id().to_string()]
+        );
+    }
 }
 
 pub(super) fn job_route(
@@ -352,6 +451,13 @@ async fn an_idle_finished_job_starts_a_notice_turn_with_its_output() {
         models.requests(),
         models.prompt(1)
     );
+    {
+        let callers = models.callers.lock();
+        assert_eq!(callers.len(), 2);
+        assert!(callers[0].subjects == callers[1].subjects);
+        assert_eq!(callers[0].agent, callers[1].agent);
+        assert_eq!(callers[1].scope.as_ref().unwrap().trigger, Trigger::Job);
+    }
     let prompt = models.prompt(2);
     assert!(
         prompt.iter().any(|(role, text)| role == "user"
@@ -365,10 +471,79 @@ async fn an_idle_finished_job_starts_a_notice_turn_with_its_output() {
     service.await.unwrap();
 }
 
+fn event_field(span: &opentelemetry_sdk::trace::SpanData, name: &str, field: &str) -> String {
+    let mut matching = span.events.iter().filter(|event| event.name == name);
+    let event = matching.next().unwrap_or_else(|| panic!("missing {name}"));
+    assert!(matching.next().is_none(), "duplicate {name}");
+    event
+        .attributes
+        .iter()
+        .find(|a| a.key.as_str() == field)
+        .unwrap_or_else(|| panic!("missing {field} on {name}"))
+        .value
+        .to_string()
+}
+
+fn assert_job_summaries(
+    spans: &[opentelemetry_sdk::trace::SpanData],
+    starter_trace: opentelemetry::trace::TraceId,
+    job: &opentelemetry_sdk::trace::SpanData,
+) {
+    use super::message_traces::{field, strings, summary};
+    let job_trace = job.span_context.trace_id();
+    let root = spans
+        .iter()
+        .find(|s| s.name == "gateway.message" && s.span_context.trace_id() == starter_trace)
+        .unwrap();
+    assert_eq!(
+        strings(summary(root), "summary.child_traces"),
+        [job_trace.to_string()]
+    );
+    let row = summary(job);
+    assert_eq!(field(row, "summary.answered"), Some(&"finished".into()));
+    assert!(
+        field(row, "summary.asked")
+            .unwrap()
+            .to_string()
+            .contains("echo finished")
+    );
+    assert!(field(row, "summary.delivered").is_none());
+}
+
+fn assert_job_trace(
+    starter: &opentelemetry_sdk::trace::SpanData,
+    job: &opentelemetry_sdk::trace::SpanData,
+    outcome: &str,
+) {
+    super::message_traces::summary(job);
+    let starter_trace = starter.span_context.trace_id();
+    let job_trace = job.span_context.trace_id();
+    assert_ne!(starter_trace, job_trace);
+    assert_eq!(job.parent_span_id, opentelemetry::trace::SpanId::INVALID);
+    let [link] = job.links.links.as_slice() else {
+        panic!("gateway.job links once to its starter: {:?}", job.links);
+    };
+    assert_eq!(link.span_context.trace_id(), starter_trace);
+    assert_eq!(link.span_context.span_id(), starter.span_context.span_id());
+    assert_eq!(
+        event_field(starter, "job.started", "job.trace_id"),
+        job_trace.to_string()
+    );
+    assert_eq!(
+        attribute(job, "parent.trace_id"),
+        Some(starter_trace.to_string())
+    );
+    assert_eq!(event_field(job, "job.finished", "job.outcome"), outcome);
+    assert_eq!(attribute(job, "outcome").as_deref(), Some(outcome));
+    assert_eq!(
+        matches!(job.status, opentelemetry::trace::Status::Error { .. }),
+        outcome == "failed"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_detached_job_records_its_start_root_finish_and_notice() {
     use opentelemetry::trace::{TraceId, TracerProvider as _};
-    use opentelemetry_sdk::trace::SpanData;
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::prelude::*;
 
@@ -450,55 +625,210 @@ async fn a_detached_job_records_its_start_root_finish_and_notice() {
             .iter()
             .any(|span| span.span_context.trace_id() == trace && span.name == name)
     };
-    let linked = |span: &SpanData| -> Vec<(TraceId, opentelemetry::trace::SpanId)> {
-        span.links
-            .links
-            .iter()
-            .map(|link| (link.span_context.trace_id(), link.span_context.span_id()))
-            .collect()
-    };
     let job = spans
         .iter()
         .find(|span| span.name == "gateway.job")
         .expect("gateway.job exported");
     let job_trace = job.span_context.trace_id();
-    let [(starter_trace, starter_span)] = linked(job)[..] else {
-        panic!("gateway.job links once to its starter: {:?}", job.links);
+    let starter = spans
+        .iter()
+        .find(|span| span.events.iter().any(|event| event.name == "job.started"))
+        .expect("job.started exported");
+    let starter_trace = starter.span_context.trace_id();
+    assert_job_summaries(&spans, starter_trace, job);
+    assert_job_trace(starter, job, "succeeded");
+    let logged = capture.events_where("job", &[("message", "job.started")]);
+    let [log] = logged.as_slice() else {
+        panic!("one start record: {logged:?}");
     };
-    assert_ne!(starter_trace, job_trace, "{spans:#?}");
-    assert!(
-        spans
-            .iter()
-            .any(|span| span.span_context.span_id() == starter_span
-                && span.span_context.trace_id() == starter_trace),
-        "the job links to an exported span of its starter: {spans:#?}"
+    assert_eq!(
+        log.field("job.trace_id"),
+        Some(job_trace.to_string().as_str())
     );
+    for (field, job_field, expected) in [
+        ("agent", "gen_ai.agent.name", "reviewer"),
+        ("conversation.id", "conversation.id", conversation.as_str()),
+        ("subject", "subject", canonical.as_str()),
+        ("job.script.head", "job.script.head", "echo finished"),
+    ] {
+        assert_eq!(log.field(field), Some(expected), "{field}");
+        assert_eq!(
+            event_field(starter, "job.started", field),
+            expected,
+            "{field}"
+        );
+        assert_eq!(
+            attribute(job, job_field).as_deref(),
+            Some(expected),
+            "{job_field}"
+        );
+    }
     assert!(in_trace(starter_trace, "gateway.message"), "{spans:#?}");
     assert!(in_trace(job_trace, "shell.script"), "{spans:#?}");
     let notice = spans
         .iter()
-        .find(|span| linked(span).iter().any(|(trace, _)| *trace == job_trace))
+        .find(|span| {
+            span.links
+                .iter()
+                .any(|link| link.span_context.trace_id() == job_trace)
+        })
         .expect("the notice links to its job");
     let notice_trace = notice.span_context.trace_id();
     assert_ne!(notice_trace, job_trace, "{spans:#?}");
     assert_ne!(notice_trace, starter_trace, "{spans:#?}");
     assert!(in_trace(notice_trace, "gateway.message"), "{spans:#?}");
-    assert!(
-        linked(notice)
-            .iter()
-            .all(|(trace, span_id)| *trace == job_trace
-                && spans
-                    .iter()
-                    .any(|span| span.span_context.span_id() == *span_id
-                        && span.span_context.trace_id() == job_trace)),
-        "the notice links to an exported span of the job: {spans:#?}"
-    );
+    for link in &notice.links.links {
+        assert_eq!(link.span_context.trace_id(), job_trace);
+        assert!(
+            spans.iter().any(
+                |span| span.span_context.span_id() == link.span_context.span_id()
+                    && span.span_context.trace_id() == job_trace
+            ),
+            "the notice links to an exported span of the job: {spans:#?}"
+        );
+    }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_killed_or_stopped_job_sends_nothing_after_its_reply_and_keeps_its_outcome() {
+fn finished_job_span(
+    script: &str,
+    limits: dekopon_process::Limits,
+) -> opentelemetry_sdk::trace::SpanData {
+    let spans = traced(async {
+        let directory = temporary();
+        let (broker, _observed) =
+            host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let threads = crate::threads::Owner::new(1);
+        let jobs = Arc::new(Jobs::new(1, Arc::clone(&threads)));
+        let inbound = message("start");
+        let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
+        let invoker = ProbeInvoker(JobContext::for_turn(
+            Arc::clone(&jobs),
+            &inbound,
+            anchor,
+            broker,
+            limits,
+        ));
+        let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
+        tokio::task::block_in_place(|| shell.run(script, &invoker));
+        threads.drain().await;
+    });
+    let job = spans
+        .into_iter()
+        .find(|span| span.name == "gateway.job")
+        .unwrap();
+    super::message_traces::summary(&job);
+    job
+}
+
+#[test]
+fn a_job_past_its_step_limit_is_not_a_fault() {
+    let job = finished_job_span(
+        "while true; do true; done & wait",
+        dekopon_process::Limits {
+            max_steps: 200,
+            ..Default::default()
+        },
+    );
+    assert_eq!(event_field(&job, "job.finished", "job.exit_code"), "2");
+    assert_eq!(attribute(&job, "outcome").as_deref(), Some("over_limit"));
+    assert_eq!(job.status, opentelemetry::trace::Status::Unset);
+}
+
+#[test]
+fn a_crashed_job_worker_is_a_fault() {
+    let job = finished_job_span("jq -n 'def f: f + 1; f' & wait", Default::default());
+    assert_eq!(event_field(&job, "job.finished", "job.exit_code"), "2");
+    assert_eq!(attribute(&job, "outcome").as_deref(), Some("failed"));
+    assert!(matches!(
+        job.status,
+        opentelemetry::trace::Status::Error { .. }
+    ));
+}
+
+#[test]
+fn a_finished_job_reports_its_own_exit() {
+    for (code, word, red) in [
+        (1, "exited_nonzero", false),
+        (2, "exited_nonzero", false),
+        (5, "outcome_unknown", true),
+        (75, "over_limit", false),
+        (124, "timed_out", true),
+        (126, "refused_by_policy", false),
+        (130, "cancelled", false),
+    ] {
+        let job = finished_job_span(&format!("exit {code} & wait"), Default::default());
+        assert_eq!(attribute(&job, "outcome").as_deref(), Some(word));
+        assert_eq!(
+            matches!(job.status, opentelemetry::trace::Status::Error { .. }),
+            red
+        );
+    }
+}
+
+#[test]
+fn a_failed_thread_start_finishes_in_the_announced_job_trace() {
+    let kind = std::io::ErrorKind::WouldBlock;
+    let spans = traced(async {
+        let directory = temporary();
+        let (broker, _observed) = stub_broker(directory.path(), vec![]).await;
+        let mut threads = crate::threads::Owner::new(1);
+        Arc::get_mut(&mut threads).unwrap().spawn_error = Some(kind);
+        let jobs = Arc::new(Jobs::new(1, threads));
+        let inbound = message("start");
+        let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
+        let limits = dekopon_process::Limits::default();
+        let invoker = ProbeInvoker(JobContext::for_turn(
+            Arc::clone(&jobs),
+            &inbound,
+            anchor,
+            broker,
+            limits,
+        ));
+        let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
+        tokio::task::block_in_place(|| shell.run("echo unreachable &", &invoker));
+        assert_eq!(
+            finished(&jobs.list(&JobOwner::of(&inbound))[0]),
+            (JobOutcome::Failed, ExitCode::FAILURE)
+        );
+    });
+    let messages = Messages::of(spans);
+    let jobs = messages.named("gateway.job");
+    let [job] = jobs.as_slice() else {
+        panic!("one job root: {jobs:?}");
+    };
+    let scripts = messages.named("shell.script");
+    let [starter] = scripts.as_slice() else {
+        panic!("only the starter ran: {scripts:?}");
+    };
+    assert_eq!(
+        event_field(starter, "gateway.job.thread.failed", "error.type"),
+        kind.to_string()
+    );
+    assert_job_trace(starter, job, "failed");
+}
+
+#[test]
+fn a_killed_or_stopped_job_sends_nothing_after_its_reply_and_keeps_its_outcome() {
+    use tracing_subscriber::prelude::*;
+    let spans = dekopon_test_support::ExportedSpans::default();
+    let capture = dekopon_test_support::CaptureLayer::workspace();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::registry()
+            .with(capture.clone())
+            .with(spans.layer()),
+    );
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    super::message_traces::dispatched_runtime(&dispatch).block_on(kill_and_stop_jobs(&capture));
+    for id in ["1", "2"] {
+        let job = spans
+            .find("gateway.job", &[("job.id", id), ("outcome", "cancelled")])
+            .unwrap();
+        assert_eq!(job.status, opentelemetry::trace::Status::Unset);
+    }
+}
+
+async fn kill_and_stop_jobs(capture: &dekopon_test_support::CaptureLayer) {
     use tracing::instrument::WithSubscriber as _;
-    let (capture, _guard) = capture_spans();
     let directory = temporary();
     let routes = job_routes(directory.path(), Some(3_600_000)).await;
     let (broker, _observed) =
@@ -589,6 +919,7 @@ async fn a_killed_or_stopped_job_sends_nothing_after_its_reply_and_keeps_its_out
     );
     stop.send(()).unwrap();
     service.await.unwrap();
+    runner.thread_owner.drain().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1038,13 +1369,14 @@ async fn wait_returns_the_last_jobs_exit_and_bare_wait_covers_all_started_jobs()
         .1;
     assert_eq!(
         output,
-        "[1]\n[2]\nfirst\nsecond\nstatus=0\nfirst=1\n[exit code: 0]"
+        "[1]\n[2]\nfirst\nsecond\nstatus=0\nfirst=1\n[failed, script continued: job 1 exit 1]\n[exit code: 0]"
     );
     assert_eq!(runner.jobs.free_permits(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn job_results_keep_their_own_images_for_later_provider_inputs() {
+    use dekopon_broker_protocol::AssetSend;
     let directory = temporary();
     let (broker, mut observed) = stub_broker_assets(
         directory.path(),
@@ -1061,7 +1393,7 @@ async fn job_results_keep_their_own_images_for_later_provider_inputs() {
                 record_success(),
                 vec![],
                 vec![],
-                vec![2, 1],
+                vec![AssetSend::Unnamed(2), AssetSend::Unnamed(1)],
             )),
         ],
     )
@@ -1203,7 +1535,7 @@ async fn wait_releases_an_evicted_job_after_publishing_its_files() {
     let (broker, _) = host_stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let models = ModelScript::new([
         script_call(&format!(
-            "{{ echo first > x & for i in {}; do true & done; }} 2>/dev/null; wait; cat x; wait; echo status=$?",
+            "{{ echo first > x & for i in {}; do true & done; }} 2>/dev/null; wait; echo refused=$?; cat x; wait; echo status=$?",
             "a ".repeat(256)
         )),
         answer("done"),
@@ -1215,7 +1547,7 @@ async fn wait_releases_an_evicted_job_after_publishing_its_files() {
     let output = tool_output_of(&runner, &models, route, message("eviction")).await;
     assert_eq!(
         output,
-        "no job 1 of yours in this chat. `jobs` lists them.\nfirst\nstatus=0\n[exit code: 0]"
+        "no job 1 of yours in this chat. `jobs` lists them.\nrefused=1\nfirst\nstatus=0\n[exit code: 0]"
     );
     assert_eq!(
         runner.jobs.list(&JobOwner::of(&message("eviction"))).len(),
@@ -1455,6 +1787,62 @@ impl CapabilityInvoker for ProbeInvoker {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_background_failure_reaches_the_notice_and_later_scripts_outside_the_output() {
+    let directory = temporary();
+    let listing = ResponseEnvelope::capabilities(Vec::new(), vec!["gh".into()], BTreeMap::new());
+    let (broker, _observed) =
+        host_stub_broker(directory.path(), vec![listing, rendered("", "refused", 3)]).await;
+    let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(16)));
+    let mut notices = jobs.take_notices();
+    let inbound = message("run");
+    let anchor = crate::wake::Anchor::for_job(&inbound, &route(model_config())).unwrap();
+    let limits = dekopon_process::Limits::default();
+    let invoker = ProbeInvoker(JobContext::for_turn(
+        Arc::clone(&jobs),
+        &inbound,
+        anchor,
+        broker,
+        limits,
+    ));
+    let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
+    let run = |script| tokio::task::block_in_place(|| shell.run(script, &invoker));
+    assert_eq!(run("gh search | jq . &").output, "[1]");
+    let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        notice
+            .text
+            .starts_with("[gateway: job 1 finished, exit 0, after "),
+        "{}",
+        notice.text
+    );
+    assert!(
+        notice
+            .text
+            .ends_with("\n[failed, script continued: gh exit 3]\nrefused"),
+        "{}",
+        notice.text
+    );
+    for script in ["wait 1", "jobs --result 1 | cat"] {
+        let outcome = run(script);
+        assert_eq!(
+            outcome.failed_commands.line().as_deref(),
+            Some("[failed, script continued: job 1: gh exit 3]")
+        );
+        assert!(!outcome.output.contains("failed"), "{outcome:?}");
+        if script == "wait 1" {
+            assert_eq!(outcome.output, "refused");
+        } else {
+            let result: Value = serde_json::from_str(&outcome.output).unwrap();
+            assert_eq!(result["output"], "refused");
+        }
+    }
+    jobs.thread_owner.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn running_results_keep_the_window_the_notice_and_the_full_wait() {
     for (script, bytes, lines, cut) in [
         ("{ echo first; probe gate; echo second; } &", 6, 1, false),
@@ -1544,7 +1932,7 @@ async fn running_results_keep_the_window_the_notice_and_the_full_wait() {
 }
 
 fn checking(
-    run: &ReadOnlyRun,
+    run: &ScopedRun,
     anchor: crate::wake::Anchor,
     broker: ResolvedBroker,
     limits: dekopon_process::Limits,
@@ -1562,7 +1950,7 @@ async fn a_job_a_probe_starts_attests_as_a_probe() {
     let inbound = message("watch");
     let route = route(model_config());
     let anchor = crate::wake::Anchor::for_job(&inbound, &route).expect("an anchor");
-    let run = ReadOnlyRun::begin(Arc::clone(&jobs));
+    let run = ScopedRun::begin(Arc::clone(&jobs));
     let context = checking(&run, anchor, broker, dekopon_process::Limits::default());
     let outcome = tokio::task::spawn_blocking(move || {
         dekopon_shell::Interpreter::new(
@@ -1688,7 +2076,10 @@ async fn a_question_no_turn_can_take_is_let_go() {
         serving.await.unwrap();
         let let_go = capture.events_where(
             "dekopon_gatewayd",
-            &[("event", "gateway_input_disposition"), ("outcome", outcome)],
+            &[
+                ("message", "gateway.input.disposition"),
+                ("outcome", outcome),
+            ],
         );
         assert_eq!(let_go.len(), 1, "{outcome}");
     }
@@ -2004,7 +2395,7 @@ fn serve_shutdown_cancels_a_sleeping_job_whose_thread_exits_within_two_seconds()
 
 fn denied_probe_write() -> ResponseEnvelope {
     ResponseEnvelope::invocation(
-        record_result(InvocationOutcome::Denied, Some("probe-write")),
+        record_result(InvocationOutcome::Denied, Some("policy-denied")),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -2044,6 +2435,8 @@ pub(super) fn attested(
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
+            | BrokerRequest::ResolveWriter { .. }
+            | BrokerRequest::SignAwsPost { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::ObserveGeneration => {}
@@ -2093,7 +2486,8 @@ async fn tick_once(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_jobs_a_watch_starts_in_baseline_and_tick_attest_as_probes_and_cannot_write() {
+async fn the_jobs_a_watch_starts_in_baseline_and_tick_attest_as_probes_and_observe_policy_denials()
+{
     let directory = temporary();
     let routes = job_routes(directory.path(), Some(60_000)).await;
     let (broker, mut observed) = host_stub_broker(
@@ -2165,8 +2559,8 @@ async fn watch_baseline_and_tick_jobs_keep_the_window_without_writing_a_spool() 
     let receipt = tool_output_of(&runner, &models, route, inbound).await;
     let check = |printed: &str| {
         for row in [
-            r#"CUT,"bytes":40986,"lines":42,"kept":{"nowhere":"checks and digests are read-only"},"truncated":true"#,
-            r#"CUT,"bytes":40960,"lines":40,"kept":{"nowhere":"checks and digests are read-only"},"truncated":true"#,
+            r#"CUT,"bytes":40986,"lines":42,"kept":{"nowhere":"checks and digests don't keep full output"},"truncated":true"#,
+            r#"CUT,"bytes":40960,"lines":40,"kept":{"nowhere":"checks and digests don't keep full output"},"truncated":true"#,
         ] {
             assert!(printed.contains(row), "{printed}");
         }
@@ -2231,7 +2625,7 @@ async fn a_check_cannot_see_wait_for_or_kill_the_persons_job() {
         std::iter::repeat_with(probe_listing).take(4).collect(),
     )
     .await;
-    let check = "jobs -p; kill 1; wait 1; jobs --result 1; exit 1";
+    let check = "jobs -p; kill 1; wait 1; jobs --result 1; kill s7; exit 1";
     let models = ModelScript::new([
         script_call(&format!(
             "sleep 3 && echo mine & wake when '{check}' --every 1m --for 1h 'tell them'"
@@ -2246,15 +2640,27 @@ async fn a_check_cannot_see_wait_for_or_kill_the_persons_job() {
     let route = routes.route(&inbound).cloned().expect("routed");
     let refused = ["no job 1 of yours in this chat. `jobs` lists them."; 3].join("\n");
     let receipt = tool_output_of(&runner, &models, route, inbound).await;
+    let id = runner.jobs.list(&owner)[0].id;
+    let (_, _subagent) =
+        crate::children::tests::attached(&runner.jobs, crate::calls::Caller::Job(id));
+    let refused = format!("{refused}\nno subagent s7 of yours in this chat. `jobs` lists them.");
     assert!(receipt.contains(&refused), "{receipt}");
     tick_once(&runner, &routes, &store).await;
     assert_eq!(last_check(&store), refused);
+    assert!(
+        runner.jobs.list(&owner)[0].subagents[0]
+            .details
+            .remaining
+            .is_some()
+    );
     assert!(running(&runner.jobs.list(&owner)));
     let notice = tokio::time::timeout(Duration::from_secs(10), notices.recv())
         .await
         .unwrap()
         .unwrap();
-    assert!(notice.text.ends_with("mine"), "{}", notice.text);
+    let (output, subagent) = notice.text.rsplit_once('\n').unwrap();
+    assert!(output.ends_with("\nmine"), "{}", notice.text);
+    assert!(subagent.starts_with("[s7 local-qwen "), "{subagent}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2274,10 +2680,10 @@ async fn a_job_a_check_leaves_running_stops_with_it_starts_no_turn_and_is_not_st
         answer("watching"),
     ]);
     let store = super::wakes::wake_store(directory.path());
-    let durable = Arc::clone(store.durable_for_test().expect("durable"));
+    let folder = crate::session::Folder::new(store.durable_for_test().cloned());
     let mut runner = Arc::into_inner(watching(broker, &models, &store)).unwrap();
     runner.jobs =
-        Arc::new(Jobs::new(3, Arc::clone(&runner.thread_owner)).with_durable(Some(durable), None));
+        Arc::new(Jobs::new(3, Arc::clone(&runner.thread_owner)).with_folder(folder, None));
     let runner = Arc::new(runner);
     let mut notices = runner.jobs.take_notices();
     let mut inbound = super::wakes::slack_message("watch it");
@@ -2285,15 +2691,7 @@ async fn a_job_a_check_leaves_running_stops_with_it_starts_no_turn_and_is_not_st
     let mut route = routes.route(&inbound).cloned().expect("routed");
     route.memory = journal_route().memory;
     route.memory_knobs = journal_route().memory_knobs;
-    let stored = || {
-        let store = store.durable_for_test().expect("durable");
-        store
-            .records_for_test()
-            .iter()
-            .filter_map(|key| store.snapshot_for_test(key))
-            .map(|snapshot| snapshot.jobs.len())
-            .sum::<usize>()
-    };
+    let stored = || store.durable_for_test().unwrap().names("*").len();
     tool_output_of(&runner, &models, route, inbound).await;
     let ended = |count| {
         capture
@@ -2311,6 +2709,8 @@ async fn a_job_a_check_leaves_running_stops_with_it_starts_no_turn_and_is_not_st
     until(Duration::from_secs(5), || ended(2)).await;
     assert_eq!(stored(), 1, "only the person's own job");
     assert!(notices.try_recv().is_err());
+    runner.jobs.seal();
+    runner.thread_owner.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2319,7 +2719,7 @@ async fn a_run_that_ended_starts_no_job_and_keeps_no_result() {
     let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
     let jobs = Arc::new(Jobs::new(2, crate::threads::Owner::new(16)));
     let anchor = crate::wake::Anchor::for_job(&message("watch"), &journal_route()).unwrap();
-    let run = ReadOnlyRun::begin(Arc::clone(&jobs));
+    let run = ScopedRun::begin(Arc::clone(&jobs));
     let limits = dekopon_process::Limits::default();
     let invoker = ProbeInvoker(checking(&run, anchor, broker, limits));
     let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
@@ -2340,7 +2740,7 @@ async fn the_persons_stop_ends_a_job_a_scheduled_check_is_waiting_for() {
     let jobs = Arc::new(Jobs::new(2, crate::threads::Owner::new(16)));
     let inbound = message("stop");
     let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
-    let run = ReadOnlyRun::begin(Arc::clone(&jobs));
+    let run = ScopedRun::begin(Arc::clone(&jobs));
     let limits = dekopon_process::Limits::default();
     let context = checking(&run, anchor, broker, limits);
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -2355,12 +2755,23 @@ async fn the_persons_stop_ends_a_job_a_scheduled_check_is_waiting_for() {
     let stop = crate::transport::CancelRequest::of(&inbound);
     let (stopped, _) = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
     assert_eq!(stopped.len(), 1);
-    tokio::time::timeout(Duration::from_secs(5), check)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    tokio::time::timeout_at(deadline, check)
         .await
         .expect("the check's wait ends")
         .unwrap();
-    let cancelled = [("message", "job.finished"), ("job.outcome", "cancelled")];
-    assert_eq!(capture.events_where("job", &cancelled).len(), 1);
+    tokio::time::timeout_at(deadline, jobs.thread_owner.drain())
+        .await
+        .expect("the job worker exits");
+    let starts = started();
+    let finishes = capture.events_where("job", &[("message", "job.finished")]);
+    let ([start], [finish]) = (starts.as_slice(), finishes.as_slice()) else {
+        panic!("expected one start and one finish: {starts:?} {finishes:?}");
+    };
+    let id = stopped[0].id.to_string();
+    assert_eq!(start.field("job.id"), Some(id.as_str()));
+    assert_eq!(finish.field("job.id"), Some(id.as_str()));
+    assert_eq!(finish.field("job.outcome"), Some("cancelled"));
     drop(run);
 }
 
@@ -2433,13 +2844,26 @@ async fn another_persons_jobs_kill_and_wait_refuse_with_the_same_message() {
     let models = ModelScript::new([
         script_call("sleep 30 &"),
         answer("a"),
-        script_call("jobs; echo listed; kill %1; echo kill=$?; wait %1; echo wait=$?"),
+        script_call("jobs; echo listed; kill %1; echo kill=$?; wait %1; echo wait=$?; kill s7"),
         answer("b"),
     ]);
     let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 2);
     let turn = || job_route(Duration::from_secs(10), Duration::from_secs(60));
     tool_output_of(&runner, &models, turn(), from("a", "start")).await;
+    let id = runner.jobs.list(&owned_by("a"))[0].id;
+    let (_, _subagent) =
+        crate::children::tests::attached(&runner.jobs, crate::calls::Caller::Job(id));
     let output = tool_output_of(&runner, &models, turn(), from("b", "meddle")).await;
+    assert!(
+        output.contains("no subagent s7 of yours in this chat. `jobs` lists them."),
+        "{output}"
+    );
+    assert!(
+        runner.jobs.list(&owned_by("a"))[0].subagents[0]
+            .details
+            .remaining
+            .is_some()
+    );
     assert!(
         output.contains("capability calls left.\nlisted\n"),
         "{output}"
@@ -2485,6 +2909,76 @@ async fn wait_prints_finished_jobs_on_both_sides_of_an_interrupted_job() {
         &runner.jobs.list(&JobOwner::of(&message("deadline")))
     ));
     runner.jobs.seal();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wait_example_saves_the_report_after_the_script_times_out() {
+    use dekopon_broker_protocol::{Arg, Streams};
+    use dekopon_test_support::BrokerFixture;
+    use std::io::Read as _;
+
+    let directory = temporary();
+    let report = directory.path().join("report.md");
+    let path = report.clone();
+    let broker = BrokerFixture::scripted(directory.path(), move |request, mut fds| {
+        if let BrokerRequest::Capabilities { .. } = &request.request {
+            return Some(plain_response(ResponseEnvelope::capabilities(
+                vec![capability("fs.write")],
+                vec!["fs".into()],
+                BTreeMap::new(),
+            )));
+        }
+        let BrokerRequest::Run {
+            word,
+            argv,
+            streams,
+            ..
+        } = &request.request
+        else {
+            panic!("expected fs put, got {:?}", request.request)
+        };
+        assert_eq!(word, "fs");
+        assert_eq!(*argv, ["put", "report.md"].map(|arg| Arg::Text(arg.into())));
+        let streams = Streams::split_from(&mut fds, *streams).unwrap();
+        tokio::task::block_in_place(|| {
+            let input = fs::File::from(streams.stdin.unwrap());
+            let bytes = std::io::read_to_string(input.take(6)).unwrap();
+            fs::write(&path, bytes).unwrap();
+        });
+        Some(plain_response(invoked(
+            "fs.write",
+            json!({"path":"report.md"}),
+        )))
+    });
+    let help = dekopon_shell::builtin_pages()
+        .find(|page| page.name == "wait")
+        .unwrap();
+    let script = help
+        .text
+        .split('`')
+        .find(|part| part.contains("fs put"))
+        .unwrap();
+    let models = ModelScript::new([script_call(script), answer("started")]);
+    let endpoint = ResolvedBroker {
+        socket_path: broker.socket().to_owned(),
+        server_uid: crate::current_uid(),
+        frame: FrameLimits::default(),
+        connect_window: crate::config::DEFAULT_CONNECT_WINDOW,
+    };
+    let runner = runner_with_jobs(endpoint, Arc::clone(&models), 1, 1);
+    let inbound = message("report");
+    let owner = JobOwner::of(&inbound);
+    let route = job_route(Duration::from_secs(1), Duration::from_secs(10));
+    let output = tool_output_of(&runner, &models, route, inbound).await;
+    assert!(output.ends_with("[exit code: 124]"), "{output}");
+    assert!(running(&runner.jobs.list(&owner)));
+    assert!(!report.exists());
+    let rows = settled(&runner.jobs, &owner, Duration::from_secs(10)).await;
+    assert_eq!(
+        finished(&rows[0]),
+        (JobOutcome::Succeeded, ExitCode::SUCCESS)
+    );
+    assert_eq!(tokio::fs::read_to_string(report).await.unwrap(), "done\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2658,7 +3152,7 @@ async fn a_job_started_after_shutdown_runs_in_the_turn_or_probe() {
 
     let inbound = message("late");
     let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
-    let run = ReadOnlyRun::begin(Arc::clone(&runner.jobs));
+    let run = ScopedRun::begin(Arc::clone(&runner.jobs));
     let probe = checking(&run, anchor, broker, dekopon_process::Limits::default());
     let probed = tokio::task::spawn_blocking(move || {
         dekopon_shell::Interpreter::new(
@@ -2766,7 +3260,7 @@ async fn a_job_records_the_remaining_deadline_of_the_tree_it_runs_on() {
         timeout: Duration::from_secs(seconds),
         ..dekopon_process::Limits::default()
     };
-    let run = ReadOnlyRun::begin(Arc::clone(&jobs));
+    let run = ScopedRun::begin(Arc::clone(&jobs));
     let probe = checking(&run, anchor(), broker.clone(), limits(3600));
     let turn = JobContext::for_turn(Arc::clone(&jobs), &inbound, anchor(), broker, limits(3));
     tokio::task::spawn_blocking(move || {
@@ -2886,11 +3380,134 @@ pub(super) enum StopBy {
 
 impl StopBy {
     fn stop(self, dispatcher: &mut Dispatcher<'_>) {
+        self.stop_for(dispatcher, SUBJECT);
+    }
+
+    fn stop_for(self, dispatcher: &mut Dispatcher<'_>, subject: &str) {
         match self {
-            Self::Button => dispatcher.press_stop(&cancel(SUBJECT, CancelVia::Button)),
-            Self::Word => dispatcher.dispatch(&["stop".to_owned()], message("stop")),
+            Self::Button => dispatcher.press_stop(&cancel(subject, CancelVia::Button)),
+            Self::Word => dispatcher.dispatch(&["stop".to_owned()], message_from(subject, "stop")),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_and_kill_close_the_brokers_pending_http_request() {
+    use futures_util::FutureExt as _;
+    use tokio::io::AsyncReadExt as _;
+
+    #[derive(Debug, Clone, Copy)]
+    enum Action {
+        Turn(StopBy),
+        Job(StopBy),
+        Kill,
+    }
+
+    const USER: &str = "drn:slack:user:t0123abc:u9xyz";
+    let directory = temporary();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let component = directory.path().join("http-probe-provider.wasm");
+    fs::copy(
+        dekopon_test_support::provider_fixture("http-probe-provider.wasm"),
+        &component,
+    )
+    .unwrap();
+    fs::set_permissions(&component, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = json!({
+        "providers": [component],
+        "principals": {"alice": {"subjects": [USER]}},
+        "capabilities": {"http-probe": {
+            "constraints": {"timeoutMs": 30000, "http": {
+                "allowedHosts": [authority], "allowedMethods": ["GET"], "maxRequests": 1,
+                "maxRequestBytes": 1024, "maxResponseBytes": 1024, "allowPlaintextLoopback": true
+            }},
+            "capabilities": {"http-probe.fetch": {}}
+        }}
+    });
+    let policy = r#"
+        @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+        @id("fetch") permit(principal, action == Dekopon::Action::"http-probe.fetch", resource);
+    "#;
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let (broker, server) = start_chat_broker(directory.path(), policy, config, stopped).await;
+    let routes = job_routes(directory.path(), None).await;
+    for action in [
+        Action::Turn(StopBy::Button),
+        Action::Turn(StopBy::Word),
+        Action::Job(StopBy::Button),
+        Action::Job(StopBy::Word),
+        Action::Kill,
+    ] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let fetch = format!("httpprobe fetch --uri http://{authority}/pending");
+            let mut turns = match action {
+                Action::Turn(_) => vec![script_call(&fetch)],
+                Action::Job(_) | Action::Kill => {
+                    vec![script_call(&format!("{fetch} &")), answer("started")]
+                }
+            };
+            if let Action::Kill = action {
+                turns.extend([script_call("kill 1"), answer("killed")]);
+            }
+            let models = ModelScript::new(turns);
+            let runner = runner_with_jobs(broker.clone(), models, 1, 1);
+            let driver = Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>;
+            let owner = JobOwner::of(&message_from(USER, "start"));
+            let say = |text| {
+                run_session(
+                    Arc::clone(&runner),
+                    job_route(Duration::from_secs(60), Duration::from_secs(60)),
+                    message_from(USER, text),
+                    Arc::clone(&driver),
+                )
+            };
+            let mut turn = tokio::spawn(say("start"));
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let (_, headers, body) = read_http_request_parts(&mut peer).await.unwrap();
+            assert!(headers.starts_with("GET /pending HTTP/1.1\r\n"));
+            let headers = headers.to_ascii_lowercase();
+            assert!(headers.contains(&format!("\r\nhost: {authority}\r\n")));
+            assert!(!headers.contains("authorization:"));
+            assert!(body.is_empty());
+            match action {
+                Action::Turn(_) => assert!(!turn.is_finished()),
+                Action::Job(_) | Action::Kill => {
+                    (&mut turn).await.unwrap();
+                    let jobs = runner.jobs.list(&owner);
+                    assert_eq!(jobs.len(), 1);
+                    assert_eq!(jobs[0].id, JobId::new(1));
+                    assert!(running(&jobs));
+                }
+            }
+            let mut dispatcher = Dispatcher::new(&runner, &routes)
+                .with_drivers(BTreeMap::from([("dev".to_owned(), Arc::clone(&driver))]));
+            assert_eq!(
+                peer.try_read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            match action {
+                Action::Turn(by) | Action::Job(by) => by.stop_for(&mut dispatcher, USER),
+                Action::Kill => say("end job").await,
+            }
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0, "{action:?}");
+            dispatcher.finish_sessions().await;
+            let jobs = settled(&runner.jobs, &owner, Duration::from_secs(5)).await;
+            match action {
+                Action::Turn(_) => turn.await.unwrap(),
+                Action::Job(_) => assert_eq!(finished(&jobs[0]).0, JobOutcome::Cancelled),
+                Action::Kill => assert_eq!(finished(&jobs[0]).0, JobOutcome::Killed),
+            }
+            assert!(
+                listener.accept().now_or_never().is_none(),
+                "one request per call"
+            );
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{action:?} did not finish before the HTTP deadline"));
+    }
+    shutdown.send(()).unwrap();
+    server.await.unwrap();
 }
 
 struct AboutToStart {
@@ -3290,8 +3907,8 @@ async fn a_turn_stopped_while_it_opens_leaves_the_stopped_job_for_the_next_turn_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
-    for read_only in [false, true] {
+async fn a_stopped_job_of_a_probe_run_is_never_told_to_the_agent() {
+    for probe in [false, true] {
         let directory = temporary();
         let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
         let jobs = Arc::new(Jobs::new(1, crate::threads::Owner::new(16)));
@@ -3303,14 +3920,17 @@ async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
             inbound.subject.name(),
         );
         let access = crate::asset::AssetAccess::one_shot(key.clone(), String::new());
-        let run = read_only.then(|| ReadOnlyRun::begin(Arc::clone(&jobs)));
+        let run = probe.then(|| ScopedRun::begin(Arc::clone(&jobs)));
         let anchor = crate::wake::Anchor::for_job(&inbound, &journal_route()).unwrap();
         let limits = dekopon_process::Limits::default();
         let context = JobContext::for_turn(Arc::clone(&jobs), &inbound, anchor, broker, limits)
-            .with_history(crate::jobs::History {
-                key: key.clone(),
-                access,
-            })
+            .with_history(
+                crate::jobs::History {
+                    key: key.clone(),
+                    access,
+                },
+                Arc::default(),
+            )
             .within(run.as_ref());
         let shell = dekopon_shell::Interpreter::new(limits, dekopon_test_support::shell_threads());
         tokio::task::block_in_place(|| shell.run("sleep 3600 &", &ProbeInvoker(context)));
@@ -3318,7 +3938,7 @@ async fn a_stopped_job_of_a_read_only_run_is_never_told_to_the_agent() {
         let (stopped, untold) = jobs.cancel_owner_work(&stop, crate::transport::OwnerStop::All);
         assert_eq!(stopped.len(), 1);
         jobs.keep_untold_stops(untold);
-        assert_eq!(jobs.take_untold_stops(&key, "").is_none(), read_only);
+        assert_eq!(jobs.take_untold_stops(&key, "").is_none(), probe);
     }
 }
 
@@ -3355,10 +3975,7 @@ async fn a_button_press_answers_under_the_waiting_message_it_drops_and_leaves_th
     dispatcher.dispatch(NO_STOP_WORDS, message("first"));
     model.wait_until_entered().await;
     let second = "drn:tel:number::999";
-    let theirs = ReplyTarget::Local {
-        connection: 2,
-        place: Default::default(),
-    };
+    let theirs = pretend_reply(2);
     let waiting = InboundMessage {
         reply: theirs.clone(),
         ..message_from(second, "second")
@@ -3375,13 +3992,7 @@ async fn a_button_press_answers_under_the_waiting_message_it_drops_and_leaves_th
         *driver.0.lock(),
         [
             (theirs, crate::session::STOPPED_REPLY.to_owned()),
-            (
-                ReplyTarget::Local {
-                    connection: 1,
-                    place: Default::default(),
-                },
-                "the first person's answer".to_owned()
-            ),
+            (pretend_reply(1), "the first person's answer".to_owned()),
         ]
     );
 }
@@ -3414,7 +4025,7 @@ async fn three_jobs_print_the_same_output_with_one_slot_as_with_six() {
         );
         assert_eq!(
             output.replace(fallback, ""),
-            "[1]\n[2]\n[3]\na\nb\nc\nstatus=1\n1\n2\n3\n[exit code: 0]"
+            "[1]\n[2]\n[3]\na\nb\nc\nstatus=0\n1\n2\n3\n[failed, script continued: job 3 exit 1]\n[exit code: 0]"
         );
         assert_eq!(
             job_triggers(&mut observed).len(),
@@ -3501,9 +4112,14 @@ async fn a_busy_thread_runs_the_job_here_and_sends_no_notice() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_command_deadline_collects_only_finished_jobs_without_waiting() {
     let directory = temporary();
-    let (broker, _) = host_stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let listing = || ResponseEnvelope::capabilities(Vec::new(), vec!["gh".into()], BTreeMap::new());
+    let (broker, _) = host_stub_broker(
+        directory.path(),
+        vec![listing(), listing(), rendered("", "refused", 3)],
+    )
+    .await;
     let models = ModelScript::new([
-        script_call("sleep 30 & echo ready & sleep 5; wait"),
+        script_call("sleep 30 & { gh search 2>/dev/null | jq .; echo ready; } & sleep 5; wait"),
         answer("done"),
     ]);
     let runner = runner_with_jobs(broker, Arc::clone(&models), 1, 1);
@@ -3512,15 +4128,16 @@ async fn a_plain_command_deadline_collects_only_finished_jobs_without_waiting() 
     let output = tool_output_of(
         &runner,
         &models,
-        job_route(Duration::from_secs(1), Duration::from_secs(60)),
+        job_route(Duration::from_secs(3), Duration::from_secs(60)),
         inbound,
     )
     .await;
     assert!(running(&runner.jobs.list(&owner)));
     runner.jobs.seal();
+    runner.thread_owner.drain().await;
     assert_eq!(
         output,
-        "[1]\nthe only background slot is busy, so this job runs in the foreground\n[2]\nready\ndekopon-shell: script exceeded its 1000ms deadline\n[exit code: 124]"
+        "[1]\nthe only background slot is busy, so this job runs in the foreground\n[2]\nready\ndekopon-shell: script exceeded its 3000ms deadline\n[failed, script continued: job 2: gh exit 3]\n[exit code: 124]"
     );
 }
 
@@ -3628,8 +4245,20 @@ async fn ask_in_a_background_job_or_a_turn_without_buttons_suggests_a_text_reply
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn first_probe_jobs_share_the_turn_budget_but_ticks_start_fresh() {
+#[test]
+fn first_probe_jobs_share_the_turn_budget_but_ticks_start_fresh() {
+    let messages = Messages::of(traced(run_first_probe_and_tick()));
+    let jobs = messages.named("gateway.job");
+    let [first, tick] = jobs.as_slice() else {
+        panic!("expected both probe jobs: {jobs:?}")
+    };
+    assert_eq!(attribute(first, "outcome").as_deref(), Some("over_limit"));
+    assert_eq!(first.status, opentelemetry::trace::Status::Unset);
+    assert_eq!(attribute(tick, "outcome").as_deref(), Some("succeeded"));
+    assert_eq!(tick.status, opentelemetry::trace::Status::Unset);
+}
+
+async fn run_first_probe_and_tick() {
     let directory = temporary();
     let routes = job_routes(directory.path(), None).await;
     let (broker, mut observed) = host_stub_broker(
@@ -3646,7 +4275,7 @@ async fn first_probe_jobs_share_the_turn_budget_but_ticks_start_fresh() {
     )
     .await;
     let models = ModelScript::new([
-        watch("probe upper --text first & wait; echo job=$?; exit 1"),
+        watch("probe upper --text first & wait $!; echo job=$?; exit 1"),
         answer("watching"),
     ]);
     let store = super::wakes::wake_store(directory.path());

@@ -174,11 +174,7 @@ async fn requested_message_content_identifies_privileged_and_only_the_bots_role_
             channels(path, body)
         }
     });
-    let mut transport = discord_with(
-        &http.base,
-        MessageContent::Requested,
-        LivenessSettings::default(),
-    );
+    let mut transport = discord_with(&http.base, MessageContent::Requested);
     transport.connect().await.expect("Discord connects");
     let identify = tokio::time::timeout(Duration::from_secs(5), socket.sent.recv())
         .await
@@ -207,59 +203,74 @@ async fn requested_message_content_identifies_privileged_and_only_the_bots_role_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn discord_posts_every_attachment_on_the_first_bounded_multipart_message() {
+async fn discord_sends_each_answer_file_once_before_split_text() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&attempts);
     let http = spawn_http_mock(move |path, _body| {
         assert_eq!(path, "/api/v10/channels/222222222222222222/messages");
-        if observed.fetch_add(1, Ordering::SeqCst) == 0 {
-            json!({
-                "id": "444444444444444444",
-                "channel_id": DISCORD_CHANNEL,
-                "attachments": [
-                    {"id": "555555555555555555", "filename": "asset-1.png"},
-                    {"id": "555555555555555556", "filename": "asset-2.mp4"}
-                ]
-            })
-        } else {
-            json!({})
+        match observed.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => json!({
+                "id": "444444444444444444", "channel_id": DISCORD_CHANNEL,
+                "attachments": [{"id": "555555555555555555"}]
+            }),
+            2 => json!({"id": "444444444444444444", "channel_id": DISCORD_CHANNEL}),
+            _ => json!({}),
         }
     });
     let transport = discord(&http.base);
 
+    let reply = OutboundReply::with_images(
+        "x".repeat(5_000),
+        vec![generated_image(), generated_video()],
+    );
+    let mut receipt = crate::transport::receipt::Receipt::of(&reply);
+    receipt.answer_until(dekopon_process::CancelSignal::never());
     let error = transport
         .driver()
-        .reply(
+        .send(
             &ReplyTarget::Discord {
                 channel_id: DISCORD_CHANNEL.to_owned(),
                 reply_to: Some(DISCORD_MESSAGE.to_owned()),
             },
-            OutboundReply::with_images(
-                "x".repeat(5_000),
-                vec![generated_image(), generated_video()],
-            ),
+            reply,
+            &mut receipt,
         )
         .await
         .expect_err("the second chunk fails after the attachments were accepted");
-    assert!(matches!(error, TransportError::PartialDelivery { .. }));
-
-    let calls = http.calls();
-    assert_eq!(calls.len(), 2);
-    let multipart = &calls[0].1;
-    assert!(multipart.contains("name=\"payload_json\""));
-    assert!(multipart.contains("name=\"files[0]\""), "{multipart}");
-    assert!(multipart.contains("name=\"files[1]\""), "{multipart}");
-    assert!(multipart.contains("filename=\"asset-1.png\""));
-    assert!(multipart.contains("filename=\"asset-2.mp4\""));
-    assert!(multipart.contains("kitty pixels"));
-    assert!(multipart.contains("mp4\0frames"));
-    assert!(multipart.contains("\"attachments\""));
-    assert!(multipart.contains(DISCORD_MESSAGE));
-    assert!(
-        !calls[1].1.contains("name=\"files["),
-        "two attachments are still one message"
+    assert!(matches!(error, TransportError::Response));
+    assert!(receipt.confirmed() > 0);
+    assert_eq!(
+        receipt.files(),
+        [dekopon_agent::attachment::Attempt::Confirmed; 2]
     );
 
+    let calls = http.calls();
+    assert_eq!(calls.len(), 4);
+    for ((_, body), (filename, bytes)) in calls.iter().zip([
+        ("asset-1.png", "kitty pixels"),
+        ("asset-2.mp4", "mp4\0frames"),
+    ]) {
+        assert!(body.contains("name=\"payload_json\""));
+        assert!(body.contains("name=\"files[0]\""));
+        assert!(!body.contains("name=\"files[1]\""));
+        assert!(body.contains(&format!("filename=\"{filename}\"")));
+        assert!(body.contains(bytes));
+    }
+    assert!(calls[0].1.contains(DISCORD_MESSAGE));
+    assert!(
+        calls[1..]
+            .iter()
+            .all(|(_, body)| !body.contains(DISCORD_MESSAGE))
+    );
+    assert!(
+        calls[2..]
+            .iter()
+            .all(|(_, body)| !body.contains("name=\"files["))
+    );
+}
+
+#[tokio::test]
+async fn discord_keeps_explicit_posts_in_one_message() {
     let single = spawn_http_mock(|_path, _body| {
         json!({
             "id": "444444444444444444",
@@ -510,12 +521,12 @@ async fn discord_resumes_after_a_reconnect_request_or_an_unacknowledged_heartbea
             crate::transport::recovery::RecoveringTransport::new(Box::new(discord(&http.base)));
         transport.connect().await.expect("Discord connects");
 
-        let message = expect_message(
-            tokio::time::timeout(Duration::from_secs(10), transport.next())
-                .await
-                .unwrap_or_else(|_| panic!("{case}: the transport resumes on its own"))
-                .expect("a message arrives after resume"),
-        );
+        let opened = tokio::time::timeout(Duration::from_secs(10), transport.next())
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the transport resumes on its own"))
+            .expect("Discord reconnects");
+        assert!(matches!(opened, TransportEvent::Connected { .. }));
+        let message = next_message(&mut transport).await;
         assert_eq!(message.text, "after resume", "{case}");
 
         if !acknowledged {
@@ -568,7 +579,13 @@ async fn connections_and_reset_around_a_used_up_login_limit(
             .connect()
             .await
             .expect("a used-up login limit is waited out");
-        expect_message(transport.next().await.expect("a lost session is replaced"))
+        if logins > 1 {
+            assert!(matches!(
+                transport.next().await.expect("a lost session is replaced"),
+                TransportEvent::Connected { .. }
+            ));
+        }
+        next_message(&mut transport).await
     })
     .await
     .expect("Discord comes back after the reset");
@@ -650,11 +667,7 @@ async fn discord_turns(events: Vec<Value>) -> (Vec<String>, Vec<String>) {
         .collect();
     let socket = spawn_discord_socket_mock(frames, None);
     let http = spawn_http_mock(discord_handler(socket.url.clone()));
-    let mut transport = discord_with(
-        &http.base,
-        MessageContent::Requested,
-        LivenessSettings::default(),
-    );
+    let mut transport = discord_with(&http.base, MessageContent::Requested);
     let identity = transport.connect().await.expect("Discord connects");
     let driver = Arc::new(RecordingDriver::default());
     let mut dispatcher = Dispatcher::new(&runner, &routes)

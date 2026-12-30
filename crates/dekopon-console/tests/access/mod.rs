@@ -24,7 +24,7 @@ transports:
   - {name: discord, kind: discordGateway, botTokenEnv: EXAMPLE_DISCORD}
   - {name: slack, kind: slackSocketMode, appTokenEnv: EXAMPLE_APP, botTokenEnv: EXAMPLE_BOT}
 models:
-  - {name: chat, kind: openaiCompatible, model: local, endpoint: "http://127.0.0.1:11434/v1", timeoutMs: 120000, classes: [reasoning]}
+  chat: {kind: openaiCompatible, model: local, endpoint: "http://127.0.0.1:11434/v1", timeoutMs: 120000, classes: [reasoning]}
 routes:
   - {transport: discord, conversation: {kind: [channel]}, agent: tracker-bot}
   - {transport: slack, conversation: {kind: [channel]}, agent: tracker-bot}
@@ -138,6 +138,15 @@ struct Deployment {
 
 impl Deployment {
     fn new(policy: &str, broker: &str, secret_map: &str) -> Self {
+        Self::with_providers(policy, broker, secret_map, ["cli-probe", "http-probe"])
+    }
+
+    fn with_providers<const N: usize>(
+        policy: &str,
+        broker: &str,
+        secret_map: &str,
+        providers: [&str; N],
+    ) -> Self {
         let root = tempfile::tempdir().expect("fixture");
         let blobs = root.path().join("checked/store/blobs/sha256");
         fs::create_dir_all(&blobs).expect("provider store");
@@ -145,7 +154,7 @@ impl Deployment {
             fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
                 .expect("private directory");
         }
-        let providers = ["cli-probe", "http-probe"].map(|provider| {
+        let providers = providers.map(|provider| {
             let name = format!("{provider}-provider.wasm");
             let component =
                 fs::read(dekopon_test_support::provider_fixture(&name)).expect("checked provider");
@@ -163,8 +172,7 @@ impl Deployment {
                 "providerId": provider,
             })
         });
-        let lock =
-            json!({"apiVersion": "dekopon.dev/provider-lock/v1alpha1", "providers": providers});
+        let lock = json!({"apiVersion": "dekopon.dev/provider-lock/v1alpha1", "providers": providers.as_slice()});
         for (name, text) in [
             ("checked/providers.lock.yaml", lock.to_string().as_str()),
             ("gateway.yaml", GATEWAY),
@@ -205,10 +213,271 @@ impl Deployment {
     }
 }
 
+#[test]
+fn access_prints_the_same_bytes_for_a_group_and_its_commands() {
+    let report = |actions: &str, config: &str| {
+        let policy = format!(
+            r#"
+@id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+@id("tools") permit(principal, action in {actions}, resource);"#
+        );
+        let output = Deployment::new(&policy, config, SECRET_MAP).check();
+        assert!(output.status.success(), "{output:?}");
+        assert!(stdout(&output).contains("tools=cli-probe.upper, http-probe.fetch"));
+        output.stdout
+    };
+    let grouped = report(
+        r#"Dekopon::Action::"tools:reads""#,
+        &format!("{BROKER}actionGroups:\n  tools:reads: [cli-probe.upper, http-probe.fetch]"),
+    );
+    let explicit = report(
+        r#"[Dekopon::Action::"cli-probe.upper", Dekopon::Action::"http-probe.fetch"]"#,
+        BROKER,
+    );
+    assert_eq!(grouped, explicit);
+}
+
 fn gaps(output: &Output) -> String {
     let report = stdout(output);
     let (_, gaps) = report.split_once("\n\n").expect("gaps follow the listing");
     gaps.to_owned()
+}
+
+fn watch_access(rules: &str) -> String {
+    let mut config: serde_json::Value = serde_yaml::from_str(BROKER).unwrap();
+    config["capabilities"]["gateway-actions"] = json!({
+        "constraints": {"timeoutMs": 2000},
+        "capabilities": {
+            "gateway-actions.subscribe": {},
+            "gateway-actions.follow": {},
+            "gateway-actions.follow-comments": {},
+            "gateway-actions.deliver-wake": {}
+        }
+    });
+    for (space, id) in [("projects", "42"), ("reviews", "43")] {
+        config["principals"][space] = json!({
+            "subjects": [format!("drn:discord:channel:99:{id}")], "groups": ["people"]
+        });
+    }
+    let output = Deployment::with_providers(
+        &[PROMPT, PUBLIC, rules].concat(),
+        &config.to_string(),
+        SECRET_MAP,
+        ["cli-probe", "http-probe", "gateway-actions"],
+    )
+    .check();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(gaps(&output), PURGE_WARNING);
+    stdout(&output)
+}
+
+fn tools<'a>(report: &'a str, place: &str, person: &str) -> &'a str {
+    let chat = format!("  {place}  ");
+    let principal = format!(" -> {person} via ");
+    report
+        .lines()
+        .find(|line| line.starts_with(&chat) && line.contains(&principal))
+        .and_then(|line| line.split_once("prompt=allowed  tools="))
+        .unwrap_or_else(|| panic!("no allowed route for {person} in {place}\n{report}"))
+        .1
+}
+
+const LIMITED: &str =
+    "cli-probe.upper, gateway-actions.subscribe (conditional on watch target), http-probe.purge";
+
+#[test]
+fn watch_permits_keep_person_and_space_conditions_on_the_same_tool() {
+    let report = watch_access(
+        r#"
+@id("no-event-on-other-tools")
+forbid(principal, action == Dekopon::Action::"cli-probe.upper", resource)
+when { context has event };
+@id("one-repository")
+permit(principal == Dekopon::Principal::"ana", action == Dekopon::Action::"gateway-actions.subscribe", resource)
+when { context has event && context.event.owner == "acme" && context.event.repo == "widget" };
+@id("any-repository")
+permit(principal == Dekopon::Principal::"ben", action == Dekopon::Action::"gateway-actions.subscribe", resource);
+@id("no-github")
+permit(principal == Dekopon::Principal::"cai", action == Dekopon::Action::"gateway-actions.subscribe", resource)
+unless { context has event && context.event.source == "github" };
+@id("project-repository")
+permit(principal == Dekopon::Principal::"projects", action == Dekopon::Action::"gateway-actions.subscribe", resource)
+when { context has event && context.event.repo == "tools" && context.event has number };
+@id("review-thread")
+permit(principal == Dekopon::Principal::"reviews", action == Dekopon::Action::"gateway-actions.subscribe", resource)
+when { context has conversation && context.conversation has thread && context.conversation.thread == "77" };
+"#,
+    );
+    for (place, person, expected) in [
+        (
+            "channel */*",
+            "ana",
+            "cli-probe.upper, gateway-actions.subscribe (conditional on watch target), http-probe.conditional-write, http-probe.purge",
+        ),
+        (
+            "channel */*",
+            "ben",
+            "cli-probe.upper, gateway-actions.subscribe, http-probe.purge",
+        ),
+        ("channel */*", "cai", "cli-probe.upper, http-probe.purge"),
+        ("channel 99/42", "ben", LIMITED),
+        (
+            "thread 99/43",
+            "ana",
+            "cli-probe.upper, gateway-actions.subscribe (conditional on thread/watch target), http-probe.purge",
+        ),
+        (
+            "thread 99/43",
+            "ben",
+            "cli-probe.upper, gateway-actions.subscribe (conditional on thread), http-probe.purge",
+        ),
+    ] {
+        assert_eq!(tools(&report, place, person), expected, "{place} {person}");
+    }
+}
+
+#[test]
+fn a_repository_forbid_qualifies_subscribe_follow_and_delivery() {
+    let report = watch_access(
+        r#"
+@id("watch")
+permit(principal,
+       action in [Dekopon::Action::"gateway-actions.subscribe",
+                  Dekopon::Action::"gateway-actions.follow",
+                  Dekopon::Action::"gateway-actions.follow-comments",
+                  Dekopon::Action::"gateway-actions.deliver-wake"],
+       resource);
+@id("watch-two-repositories")
+forbid(principal,
+       action in [Dekopon::Action::"gateway-actions.subscribe",
+                  Dekopon::Action::"gateway-actions.follow",
+                  Dekopon::Action::"gateway-actions.follow-comments",
+                  Dekopon::Action::"gateway-actions.deliver-wake"],
+       resource)
+when { context has event
+    && !(context.event.source == "github" && context.event.owner == "acme"
+      && ["widget", "tools"].contains(context.event.repo)) };
+"#,
+    );
+    assert_eq!(
+        tools(&report, "channel */*", "ben"),
+        "cli-probe.upper, gateway-actions.deliver-wake (conditional on watch target), gateway-actions.follow (conditional on watch target), gateway-actions.follow-comments (conditional on watch target), gateway-actions.subscribe (conditional on watch target), http-probe.purge"
+    );
+}
+
+#[test]
+fn each_link_kind_needs_a_grant_for_both_person_and_space() {
+    let report = watch_access(
+        r#"
+@id("runs-only")
+permit(principal == Dekopon::Principal::"ana",
+       action in [Dekopon::Action::"gateway-actions.subscribe",
+                  Dekopon::Action::"gateway-actions.follow",
+                  Dekopon::Action::"gateway-actions.follow-comments",
+                  Dekopon::Action::"gateway-actions.deliver-wake"], resource)
+when { context has event && !(context.event has number) };
+@id("numbered-only")
+permit(principal,
+       action in [Dekopon::Action::"gateway-actions.subscribe",
+                  Dekopon::Action::"gateway-actions.follow",
+                  Dekopon::Action::"gateway-actions.follow-comments",
+                  Dekopon::Action::"gateway-actions.deliver-wake"], resource)
+when { [Dekopon::Principal::"ben", Dekopon::Principal::"projects"].contains(principal)
+    && context has event && context.event has number };
+@id("also-reminders")
+permit(principal == Dekopon::Principal::"ben", action == Dekopon::Action::"gateway-actions.deliver-wake", resource)
+unless { context has event };
+@id("every-link")
+permit(principal == Dekopon::Principal::"cai",
+       action in [Dekopon::Action::"gateway-actions.follow",
+                  Dekopon::Action::"gateway-actions.deliver-wake"], resource)
+when { context has event };
+@id("review-thread")
+permit(principal == Dekopon::Principal::"reviews",
+       action in [Dekopon::Action::"gateway-actions.follow",
+                  Dekopon::Action::"gateway-actions.deliver-wake"], resource)
+when { context has conversation && context.conversation has thread && context.conversation.thread == "77" };
+"#,
+    );
+    for (place, person, expected) in [
+        (
+            "channel */*",
+            "ana",
+            "cli-probe.upper, gateway-actions.deliver-wake (conditional on watch target), gateway-actions.follow (conditional on watch target), http-probe.conditional-write, http-probe.purge",
+        ),
+        (
+            "channel */*",
+            "ben",
+            "cli-probe.upper, gateway-actions.deliver-wake (conditional on watch target), gateway-actions.follow (conditional on watch target), gateway-actions.follow-comments, gateway-actions.subscribe, http-probe.purge",
+        ),
+        (
+            "channel */*",
+            "cai",
+            "cli-probe.upper, gateway-actions.deliver-wake (conditional on watch target), gateway-actions.follow, http-probe.purge",
+        ),
+        ("channel 99/42", "ana", "cli-probe.upper, http-probe.purge"),
+        (
+            "thread 99/43",
+            "ana",
+            "cli-probe.upper, gateway-actions.deliver-wake (conditional on thread/watch target), gateway-actions.follow (conditional on thread/watch target), http-probe.purge",
+        ),
+    ] {
+        assert_eq!(tools(&report, place, person), expected, "{place} {person}");
+    }
+}
+
+#[test]
+fn watch_access_distinguishes_repository_grants_from_reminders_for_people_and_spaces() {
+    let report = watch_access(
+        r#"
+@id("one-repository")
+permit(principal == Dekopon::Principal::"ana",
+       action in [Dekopon::Action::"gateway-actions.follow",
+                  Dekopon::Action::"gateway-actions.deliver-wake"], resource)
+when { context has event && context.event.owner == "acme" && context.event.repo == "widget" };
+@id("reminders")
+permit(principal == Dekopon::Principal::"ben",
+       action in [Dekopon::Action::"gateway-actions.follow",
+                  Dekopon::Action::"gateway-actions.deliver-wake"], resource)
+unless { context has event };
+@id("any-watch")
+permit(principal == Dekopon::Principal::"cai",
+       action in [Dekopon::Action::"gateway-actions.follow",
+                  Dekopon::Action::"gateway-actions.deliver-wake"], resource);
+@id("numbered-events")
+permit(principal == Dekopon::Principal::"projects", action == Dekopon::Action::"gateway-actions.deliver-wake", resource)
+when { context has event && context.event has number };
+@id("review-thread")
+permit(principal == Dekopon::Principal::"reviews", action == Dekopon::Action::"gateway-actions.deliver-wake", resource)
+when { context has conversation && context.conversation has thread && context.conversation.thread == "77" };
+"#,
+    );
+    let conditional = "cli-probe.upper, gateway-actions.deliver-wake (conditional on watch target), http-probe.purge";
+    let in_thread = "cli-probe.upper, gateway-actions.deliver-wake (conditional on thread/watch target), http-probe.purge";
+    for (place, person, expected) in [
+        (
+            "channel */*",
+            "ana",
+            "cli-probe.upper, gateway-actions.deliver-wake (conditional on watch target), gateway-actions.follow (conditional on watch target), http-probe.conditional-write, http-probe.purge",
+        ),
+        ("channel */*", "ben", conditional),
+        (
+            "channel */*",
+            "cai",
+            "cli-probe.upper, gateway-actions.deliver-wake, gateway-actions.follow, http-probe.purge",
+        ),
+        ("channel 99/42", "cai", conditional),
+        ("channel 99/42", "ben", "cli-probe.upper, http-probe.purge"),
+        ("thread 99/43", "ana", in_thread),
+        ("thread 99/43", "ben", in_thread),
+        (
+            "thread 99/43",
+            "cai",
+            "cli-probe.upper, gateway-actions.deliver-wake (conditional on thread), http-probe.purge",
+        ),
+    ] {
+        assert_eq!(tools(&report, place, person), expected, "{place} {person}");
+    }
 }
 
 fn chat(
@@ -241,6 +510,7 @@ fn a_live_call_gets_a_login(
 ) -> bool {
     let peer = &snapshot.peers[&501];
     let claim = Attestation {
+        comment: None,
         subjects: AttestedSubject::one(subject(transport)).expect("subject"),
         agent: "tracker-bot".parse().expect("agent"),
         scope: Some(ChatScopeClaim {
@@ -442,4 +712,35 @@ fn providers_that_were_never_synced_point_to_the_store_flag() {
     let output = Deployment::new(PROMPT, BROKER, SECRET_MAP).run(&[]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(stderr(&output).contains("--store"), "{output:?}");
+}
+
+#[test]
+fn access_splits_a_room_from_a_wildcard_only_for_the_person_with_an_exception() {
+    let mut config: serde_json::Value = serde_yaml::from_str(BROKER).unwrap();
+    config["toolSets"] = json!({"read":{"agents":["tracker-bot"],"actions":["cli-probe.upper"]}});
+    for person in ["ana", "ben"] {
+        config["principals"][person]["use"] = json!(["read"]);
+    }
+    config["rooms"] = json!({"team":{"transport":"discord","id":"42","use":{"ana":[]}}});
+    let policy = r#"@id("prompt") permit(principal in Dekopon::Group::"people", action == Dekopon::Action::"agent.prompt", resource);"#;
+    let deployment = Deployment::new(policy, &config.to_string(), SECRET_MAP);
+    let output = deployment.check();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout(&output);
+    for kind in ["channel", "thread"] {
+        for (chat, person, tools) in [
+            ("42", "ana", "none"),
+            ("42", "ben", "cli-probe.upper"),
+            ("*", "ana", "cli-probe.upper"),
+        ] {
+            assert!(
+                report
+                    .lines()
+                    .any(|line| line.contains(&format!("{kind} */{chat}  "))
+                        && line.contains(&format!(" -> {person} via "))
+                        && line.ends_with(&format!("tools={tools}"))),
+                "{report}"
+            );
+        }
+    }
 }

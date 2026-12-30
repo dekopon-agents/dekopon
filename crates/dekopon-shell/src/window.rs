@@ -206,6 +206,10 @@ pub struct NoRoom {
 }
 
 impl Window {
+    pub(crate) fn tail(&self) -> &str {
+        &self.tail
+    }
+
     pub(crate) fn new(
         strategy: Arc<Strategy>,
         total: Counts,

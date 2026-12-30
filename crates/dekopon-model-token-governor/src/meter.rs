@@ -326,7 +326,7 @@ impl Meter {
         }
     }
 
-    pub(crate) fn opening(&self) -> Option<Opening> {
+    pub(crate) fn opening(&self, after: Option<i64>) -> Option<Opening> {
         match &self.state {
             State::Fixed { .. } | State::Rolling { .. } => None,
             State::Session { length, open } => open.map(|(opened, _)| Opening::Session {
@@ -338,12 +338,16 @@ impl Meter {
                 per,
                 scaled,
                 at,
-                ..
-            } => Some(Opening::Credit {
-                at_ms: UnixMillis(*at),
-                per_ms: *per,
-                short_token_ms: i128::from(*capacity) * *per - *scaled,
-            }),
+                refill,
+            } => {
+                let next = after.unwrap_or(*at).max(*at);
+                let balance = credit_balance(*scaled, *at, next, *capacity, *refill, *per);
+                Some(Opening::Credit {
+                    at_ms: UnixMillis(next),
+                    per_ms: *per,
+                    short_token_ms: i128::from(*capacity) * *per - balance,
+                })
+            }
         }
     }
 

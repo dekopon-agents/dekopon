@@ -102,29 +102,34 @@ fn a_listening_call_takes_a_text_request_and_is_recorded_by_its_literal_name() {
             true
         }
     }
-    for (arguments, heard) in [
+    for (arguments, heard, reply) in [
         (
             json!({"id": 7, "request": "name the bird"}),
             Some("name the bird"),
+            "a wren",
         ),
         (
             json!({"id": "chat-asset:7", "request": null}),
             Some("Transcribe this word for word, in the language spoken."),
+            "a wren",
         ),
         (
             json!({"id": 7, "request": " "}),
             Some("Transcribe this word for word, in the language spoken."),
+            "a wren",
         ),
-        (json!({"id": 7, "request": 5}), None),
-        (json!({"request": "name the bird"}), None),
+        (json!({"id":7, "request":"identify"}), Some("identify"), ""),
+        (json!({"id": 7, "request": 5}), None, ""),
+        (json!({"request": "name the bird"}), None, ""),
     ] {
+        let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
         let mut call = asset_call(7);
         call.tool_calls[0].function = ModelFunctionCall {
             name: LISTEN_TOOL_NAME.to_owned(),
             arguments: arguments.to_string(),
         };
         let model = ScriptedModel::new([call, answer("done")]);
-        let ears = ScriptedModel::new([answer("a wren")]);
+        let ears = ScriptedModel::new([answer(reply)]);
         let options = CompletionOptions::default();
         let (result, captured) = run_prompt_session(
             &model,
@@ -147,9 +152,29 @@ fn a_listening_call_takes_a_text_request_and_is_recorded_by_its_literal_name() {
             crate::memory::Tool::Rejected(crate::memory::Kept::new(LISTEN_TOOL_NAME, 64))
         );
         let requests = ears.observed_messages.lock();
+        assert_eq!(spans.statuses("tool.call").len(), 1);
+        assert!(spans.statuses("prompt.asset_listen").is_empty());
         if let Some(heard) = heard {
-            assert_eq!(exchange.result.text.text(), "a wren");
-            assert_eq!(exchange.result.outcome, Outcome::Exit(0));
+            assert!(
+                spans
+                    .find(
+                        "tool.call",
+                        &[
+                            ("gen_ai.tool.name", LISTEN_TOOL_NAME),
+                            ("gen_ai.tool.call.id", "asset-call"),
+                            ("asset.id", "7"),
+                        ]
+                    )
+                    .is_some()
+            );
+            if reply.is_empty() {
+                spans.assert_outcome("tool.call", "failed");
+                assert_eq!(exchange.result.outcome, Outcome::Failed);
+            } else {
+                spans.assert_outcome("tool.call", "succeeded");
+                assert_eq!(exchange.result.text.text(), reply);
+                assert_eq!(exchange.result.outcome, Outcome::Exit(0));
+            }
             let [ModelMessage::System { .. }, message] = &requests[0][..] else {
                 panic!("the instruction, then one user message")
             };
@@ -164,6 +189,7 @@ fn a_listening_call_takes_a_text_request_and_is_recorded_by_its_literal_name() {
             };
             assert_eq!(text, heard);
         } else {
+            spans.assert_outcome("tool.call", "exited_nonzero");
             assert_eq!(exchange.result.outcome, Outcome::Refused);
             assert!(requests.is_empty());
         }
@@ -464,9 +490,11 @@ fn crossing_photo_is_named_but_prior_images_stay_in_the_model_request() {
     use dekopon_test_support::CaptureLayer;
     use tracing_subscriber::prelude::*;
 
+    let spans = dekopon_test_support::ExportedSpans::default();
     let capture = CaptureLayer::workspace();
     let _guard = tracing_subscriber::registry()
         .with(capture.clone())
+        .with(spans.layer())
         .set_default();
     let photos = (1..=9)
         .map(|id| FetchedAsset {
@@ -495,6 +523,10 @@ fn crossing_photo_is_named_but_prior_images_stay_in_the_model_request() {
     )
     .0
     .unwrap();
+    let span = spans
+        .find("tool.call", &[("asset.id", "9"), ("outcome", "over_limit")])
+        .unwrap();
+    assert_eq!(span.status, opentelemetry::trace::Status::Unset);
     let requests = model.observed_messages.lock();
     let last = requests.last().unwrap();
     let images: Vec<_> = last

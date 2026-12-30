@@ -29,28 +29,26 @@ pub(super) fn configure_broker(config: &mut Value, policies: &mut String, server
         json!({"constraints": {"timeoutMs": 30_000}, "capabilities": {"clock.now": {}}});
     config["capabilities"]["cli-probe"]["capabilities"]["cli-probe.reverse"] = json!({});
     config["capabilities"]["http-probe"] = json!({"constraints": {"timeoutMs": 30_000, "asset": {"attach": false, "send": true, "remove": false}}, "capabilities": {"http-probe.purge": {}}});
+    config["toolSets"] = json!({
+        "read":{"agents":[AGENT],"actions":["cli-probe.upper"]},
+        "extra":{"agents":[AGENT],"actions":["cli-probe.reverse","http-probe.purge"]}
+    });
     *policies = String::new();
-    for principal in ["alice", "bob", "team", "galice", "gteam"]
-        .into_iter()
-        .filter(|p| config["principals"].get(p).is_some())
-    {
+    for principal in ["alice", "bob", "team", "galice", "gteam"] {
+        let Some(entry) = config["principals"].get_mut(principal) else {
+            continue;
+        };
+        entry["use"] = json!(["read"]);
         policies.push_str(&format!(r#"
 @id("{principal}-session")
 permit(principal == Dekopon::Principal::"{principal}", action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"{AGENT}") when {{ context.via == "{GATEWAY_PRINCIPAL}" }};
-@id("{principal}-upper")
-permit(principal == Dekopon::Principal::"{principal}", action == Dekopon::Action::"cli-probe.upper", resource == Dekopon::Provider::"cli-probe") when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
 "#));
     }
-    policies.push_str(&format!(r#"
-@id("alice-reverse")
-permit(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"cli-probe.reverse", resource == Dekopon::Provider::"cli-probe") when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
-@id("alice-send")
-permit(principal == Dekopon::Principal::"alice", action == Dekopon::Action::"http-probe.purge", resource == Dekopon::Provider::"http-probe") when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
-"#));
+    config["principals"]["alice"]["use"] = json!(["read", "extra"]);
 }
 
 pub(super) fn configure_gateway(config: &mut Value, servers: &[String]) {
-    config["transports"] = Value::Array(servers.iter().map(|server| json!({"name": format!("{server}-chat"), "kind": "fauxlack", "server": server, "bot": "udekopon", "indicators": {"mode": "native", "progress": "message"}})).collect());
+    config["transports"] = Value::Array(servers.iter().map(|server| json!({"name": format!("{server}-chat"), "kind": "fauxlack", "server": server, "bot": "udekopon"})).collect());
     config["routes"] = Value::Array(servers.iter().flat_map(|server| [
         json!({"transport": format!("{server}-chat"), "agent": AGENT, "conversation": {"kind": ["channel"], "container": server, "ids": ["cteam", "crandom"]}, "memory": {"mode": "oneShot"}}),
         json!({"transport": format!("{server}-chat"), "agent": AGENT, "conversation": {"kind": ["directMessage", "groupDirectMessage"]}, "memory": {"mode": "oneShot"}}),
@@ -137,6 +135,51 @@ fn ran(audit: &Audit, capability: &str, principal: &str, subject: &str, scope: S
             ],
         )
         .unwrap_or_else(|| panic!("joined successful execution: {:#?}", audit.records()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_thread_offers_the_write_only_on_its_owners_turns() {
+    let _audit = Audit::unread().await;
+    let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
+    let fixture = boot_fauxlack(
+        &chat,
+        vec![
+            bash_tool_call("first", "httpprobe asset-send chat-asset:1"),
+            final_answer("Sent."),
+            bash_tool_call("second", "httpprobe purge --uri https://example.test/items"),
+            final_answer("Refused."),
+            bash_tool_call("third", "cap --list"),
+            final_answer("Listed."),
+        ],
+        &["acme"],
+    )
+    .await;
+    let server = chat.server("acme");
+    let alice = server.user("ualice");
+    let root = alice
+        .post_with("gteam", "<@udekopon> send chart", &["chart.png"])
+        .await
+        .unwrap();
+    let thread = root.thread();
+    let first = thread.next_from("udekopon", WAIT).await;
+    assert_eq!(first.files.len(), 1, "{}", fixture.tool_result("first"));
+    server
+        .user("ubob")
+        .reply(&root, "<@udekopon> purge items")
+        .await
+        .unwrap();
+    let second = thread.next_from("udekopon", WAIT).await;
+    assert!(second.files.is_empty());
+    let refused = fixture.tool_result("second");
+    assert!(
+        refused.contains("nothing in httpprobe is granted in this chat"),
+        "{refused}"
+    );
+    alice.reply(&root, "<@udekopon> list tools").await.unwrap();
+    assert_eq!(thread.next_from("udekopon", WAIT).await.text, "Listed.");
+    let listed = fixture.tool_result("third");
+    assert!(listed.contains("http-probe.purge"), "{listed}");
+    let _directory = fixture.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -570,7 +613,7 @@ fn config_problems(
             | dekopon_gatewayd::GatewaydError::TransportsLost
             | dekopon_gatewayd::GatewaydError::Journal { .. }
             | dekopon_gatewayd::GatewaydError::CacheKeySecret(_)
-            | dekopon_gatewayd::GatewaydError::SlackMarks
+            | dekopon_gatewayd::GatewaydError::CatchupMarks { .. }
             | dekopon_gatewayd::GatewaydError::Store(_)
             | dekopon_gatewayd::GatewaydError::Proxy(_)
             | dekopon_gatewayd::GatewaydError::ControlApi(_)
@@ -686,7 +729,7 @@ async fn a_resident_fauxlack_attachment_answers_after_an_observed_route_reload()
     document["routes"][0]["limits"] = json!({"maxSteps": 3});
     write_owner_only(&path, &serde_json::to_vec(&document).unwrap());
     assert!(
-        audit.wait_for_gateway_event("gateway_reload_applied").await,
+        audit.wait_for_gateway_event("gateway.reload.applied").await,
         "{:#?}",
         audit.records()
     );
@@ -780,13 +823,13 @@ async fn an_answer_names_its_models_and_the_next_prompt_has_no_footer() {
     assert_eq!(first.text, "First answer.");
     let footer = first.context.as_deref().unwrap();
     let seconds = footer
-        .strip_prefix("test-model · 1 step · ")
+        .strip_prefix("test-model · ")
         .unwrap()
         .strip_suffix(" s")
         .unwrap()
         .parse::<u64>()
         .unwrap();
-    assert_eq!(footer, format!("test-model · 1 step · {seconds} s"));
+    assert_eq!(footer, format!("test-model · {seconds} s"));
     alice.reply(&root, "second question").await.unwrap();
     let second = root.thread().next_from("udekopon", WAIT).await;
     assert_eq!(second.text, "Second answer.");

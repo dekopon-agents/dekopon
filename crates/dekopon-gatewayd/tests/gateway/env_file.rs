@@ -310,7 +310,7 @@ async fn a_model_key_follows_inherited_then_file() {
         &fs::read(directory.join("dekopon-gatewayd.json")).expect("gateway config"),
     )
     .expect("config JSON");
-    config["models"][0]["apiKeyEnv"] = json!(VARIABLE);
+    config["models"]["mock"]["apiKeyEnv"] = json!(VARIABLE);
     let path = env_file(
         directory,
         "gateway.env",
@@ -428,7 +428,7 @@ fn a_gateway_that_cannot_start_gives_its_reason_on_the_terminal_once() {
         "off",
         false,
     );
-    document["models"][0]["apiKeyEnv"] = json!(VARIABLE);
+    document["models"]["mock"]["apiKeyEnv"] = json!(VARIABLE);
     let config = directory.path().join("gateway.json");
     write_owner_only(
         &config,
@@ -461,7 +461,7 @@ fn a_gateway_that_cannot_start_gives_its_reason_on_the_terminal_once() {
         .expect("log file")
         .lines()
         .map(|line| serde_json::from_str(line).expect("log line is JSON"))
-        .filter(|record: &Value| record.to_string().contains("gateway_exit"))
+        .filter(|record: &Value| record["message"] == "gateway.exit")
         .collect();
     assert_eq!(exits.len(), 1, "{exits:?}");
     assert!(exits[0].to_string().contains(&reason), "{exits:?}");

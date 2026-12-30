@@ -22,7 +22,7 @@ use dekopon_broker_protocol::{
 use dekopon_concurrency::offload;
 use dekopon_core::{
     Actor, AgentId, CapabilityId, FileHygieneError, FileTier, GroupId, MemoryName,
-    PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId, Subject,
+    PROVIDER_COMPONENT_EXTENSION, PrincipalId, ProviderId, RoomName, Subject, ToolSetName,
     fragments::{self, FragmentError, MergeRules, Selection},
     projection::{Projection, ProjectionError},
     read_trusted_file,
@@ -30,13 +30,17 @@ use dekopon_core::{
 };
 use dekopon_storage_host::{StorageBounds, StorageLimits};
 use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
-use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+use rustls::pki_types::{
+    CertificateDer,
+    pem::{self, PemObject as _},
+};
 use serde::Deserialize;
 
 use crate::{
     capabilities::ProviderCapabilities,
     decode_refusal::{self, DecodeRefusal},
     lock_watch::LoadedLock,
+    tools::{Room, ToolProblem, ToolSet},
 };
 use thiserror::Error;
 use url::{Position, Url};
@@ -77,6 +81,12 @@ pub struct BrokerdConfig {
     pub identities: Vec<PeerIdentity>,
     #[serde(default)]
     pub principals: BTreeMap<PrincipalId, PrincipalConfig>,
+    #[serde(default, deserialize_with = "strict_tools")]
+    pub(crate) action_groups: BTreeMap<String, BTreeSet<CapabilityId>>,
+    #[serde(default, deserialize_with = "strict_tools")]
+    pub(crate) tool_sets: BTreeMap<ToolSetName, ToolSet>,
+    #[serde(default, deserialize_with = "strict_tools")]
+    pub(crate) rooms: BTreeMap<RoomName, Room>,
     #[serde(default)]
     pub agents: BTreeMap<AgentId, AgentBindingConfig>,
     #[serde(default)]
@@ -112,7 +122,31 @@ pub struct HttpConfig {
     pub plaintext_hosts: Vec<String>,
     #[serde(rename = "extraCABundles")]
     pub extra_ca_bundles: Vec<PathBuf>,
+    #[serde(rename = "hostCABundles", deserialize_with = "host_ca_paths")]
+    pub host_ca_bundles: Vec<(String, PathBuf)>,
     pub non_public_https: Vec<String>,
+}
+
+fn host_ca_paths<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Vec<(String, PathBuf)>, D::Error> {
+    let entries = serde_yaml::Mapping::deserialize(input)?;
+    if entries.is_empty() {
+        return Err(serde::de::Error::custom(
+            "expected a host to CA path mapping",
+        ));
+    }
+    entries
+        .into_iter()
+        .map(|(host, path)| match (host, path) {
+            (serde_yaml::Value::String(host), serde_yaml::Value::String(path)) => {
+                Ok((host, PathBuf::from(path)))
+            }
+            _ => Err(serde::de::Error::custom(
+                "expected a host and CA path as strings",
+            )),
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -327,7 +361,8 @@ impl CredentialFiles {
             | CredentialProblem::AmbiguousCredential { agent, .. } => {
                 ("agents", agent.as_str().to_owned())
             }
-            CredentialProblem::UnlistedEgressProfile { provider, .. } => {
+            CredentialProblem::UnlistedEgressProfile { provider, .. }
+            | CredentialProblem::WildcardEgressBearer { provider, .. } => {
                 ("capabilities", provider.as_str().to_owned())
             }
         };
@@ -341,6 +376,15 @@ pub struct PrincipalConfig {
     pub github_login: Option<dekopon_core::github::GithubLogin>,
     pub subjects: Vec<Subject>,
     pub groups: BTreeSet<GroupId>,
+    #[serde(rename = "use", deserialize_with = "strict_tools")]
+    pub(crate) tools: Vec<ToolSetName>,
+}
+
+// YAML can coerce null to an empty list, which would revoke every listed tool in a room.
+fn strict_tools<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    input: D,
+) -> Result<T, D::Error> {
+    serde_json::from_value(serde_json::Value::deserialize(input)?).map_err(serde::de::Error::custom)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -469,7 +513,10 @@ pub struct BrokerChanges {
 const PROVIDER_LOCK_DIGEST: &str = "providerLockDigest";
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ConfigSnapshot(BTreeMap<String, (Disposition, serde_yaml::Value)>);
+pub(crate) struct ConfigSnapshot {
+    sources: BTreeMap<String, (Disposition, serde_yaml::Value)>,
+    authored_policies: Option<(Disposition, serde_yaml::Value)>,
+}
 
 impl ConfigSnapshot {
     fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Self, ConfigError> {
@@ -484,13 +531,16 @@ impl ConfigSnapshot {
             "strict",
             "identities",
             "principals",
+            "actionGroups",
+            "toolSets",
+            "rooms",
             "agents",
             "policiesPath",
             "capabilities",
             "memories",
         ];
-        Self(
-            mapping
+        Self {
+            sources: mapping
                 .iter()
                 .filter_map(|(key, value)| {
                     let key = key.as_str()?;
@@ -502,27 +552,36 @@ impl ConfigSnapshot {
                     Some((key.to_owned(), (disposition, value.clone())))
                 })
                 .collect(),
-        )
+            authored_policies: None,
+        }
     }
 
-    pub(crate) async fn record_sources(
+    pub(crate) fn record_policies(&mut self, policies: &str, generated: &str) {
+        use sha2::{Digest as _, Sha256};
+        let policy_hash = Sha256::new()
+            .chain_update(policies)
+            .chain_update(generated)
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        self.authored_policies = self.sources.insert(
+            "policies".to_owned(),
+            (Disposition::Swap, serde_yaml::Value::String(policy_hash)),
+        );
+    }
+
+    async fn record_sources(
         &mut self,
         policies: &str,
         providers: &[PathBuf],
         locked_prefix: usize,
-        ca_bundles: &[Vec<u8>],
+        options: &BrokerHostOptions,
     ) -> Result<(), ConfigError> {
         use sha2::{Digest as _, Sha256};
         use tokio::io::AsyncReadExt as _;
 
-        let policy_hash = Sha256::digest(policies.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        self.0.insert(
-            "policies".to_owned(),
-            (Disposition::Swap, serde_yaml::Value::String(policy_hash)),
-        );
+        self.record_policies(policies, "");
         let mut digests = Vec::with_capacity(providers.len());
         for path in providers.iter().skip(locked_prefix) {
             let mut file =
@@ -557,12 +616,14 @@ impl ConfigSnapshot {
                 path.display()
             )));
         }
-        self.0.insert(
+        self.sources.insert(
             "providerArtifacts".to_owned(),
             (Disposition::Restart, serde_yaml::Value::Sequence(digests)),
         );
-        let bundles = ca_bundles
+        let bundles = options
+            .extra_ca_bundles
             .iter()
+            .chain(options.host_ca_bundles.values())
             .map(|pem| {
                 serde_yaml::Value::String(
                     Sha256::digest(pem)
@@ -572,7 +633,7 @@ impl ConfigSnapshot {
                 )
             })
             .collect();
-        self.0.insert(
+        self.sources.insert(
             "caBundles".to_owned(),
             (Disposition::Restart, serde_yaml::Value::Sequence(bundles)),
         );
@@ -600,7 +661,7 @@ impl ConfigSnapshot {
                     ),
                 },
             })?;
-            self.0
+            self.sources
                 .insert("secretMapReferences".to_owned(), (Disposition::Swap, value));
         }
         Ok(())
@@ -608,7 +669,7 @@ impl ConfigSnapshot {
 
     pub(crate) fn record_lock(&mut self, lock: Option<&LoadedLock>) {
         if let Some(lock) = lock {
-            self.0.insert(
+            self.sources.insert(
                 PROVIDER_LOCK_DIGEST.to_owned(),
                 (
                     Disposition::Restart,
@@ -622,7 +683,7 @@ impl ConfigSnapshot {
         use sha2::{Digest as _, Sha256};
         // Arbitrary provider settings can contain private values; their contents are not evidence.
         let sources = self
-            .0
+            .sources
             .iter()
             .filter(|(key, _)| key.as_str() != "providerSettings")
             .map(|(key, (_, value))| (key, value))
@@ -642,15 +703,15 @@ impl ConfigSnapshot {
         &'a self,
         next: &'a Self,
     ) -> impl Iterator<Item = (&'a str, Disposition)> {
-        self.0
+        self.sources
             .keys()
-            .chain(next.0.keys())
+            .chain(next.sources.keys())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter_map(move |category| {
                 let null = serde_yaml::Value::Null;
-                let current = self.0.get(category);
-                let proposed = next.0.get(category);
+                let current = self.sources.get(category);
+                let proposed = next.sources.get(category);
                 let (disposition, _) = current.or(proposed)?;
                 let old = current.map_or(&null, |(_, value)| value);
                 let new = proposed.map_or(&null, |(_, value)| value);
@@ -670,8 +731,8 @@ impl ConfigSnapshot {
             Resident::Assets => "assets",
         };
         let null = serde_yaml::Value::Null;
-        self.0.get(category).map_or(&null, |(_, value)| value)
-            == next.0.get(category).map_or(&null, |(_, value)| value)
+        self.sources.get(category).map_or(&null, |(_, value)| value)
+            == next.sources.get(category).map_or(&null, |(_, value)| value)
     }
 
     pub(crate) fn restart_required(&self, next: &Self) -> Vec<String> {
@@ -752,6 +813,9 @@ pub struct ResolvedConfig {
     pub(crate) credential_files: CredentialFiles,
     pub policies_path: Option<PathBuf>,
     pub policies: String,
+    pub(crate) action_groups: BTreeMap<String, BTreeSet<CapabilityId>>,
+    pub(crate) tool_sets: BTreeMap<ToolSetName, ToolSet>,
+    pub(crate) rooms: BTreeMap<RoomName, Room>,
     pub capabilities: BTreeMap<ProviderId, ProviderCapabilities>,
     pub memories: BTreeMap<MemoryName, MemoryConfig>,
     pub host_limits: BrokerHostLimits,
@@ -786,8 +850,12 @@ impl DiffSnapshot {
         .flatten()
         .collect();
         if !skipped.is_empty() {
-            self.snapshot.0.remove(PROVIDER_LOCK_DIGEST);
-            next.snapshot.0.remove(PROVIDER_LOCK_DIGEST);
+            for snapshot in [&mut self.snapshot, &mut next.snapshot] {
+                snapshot.sources.remove(PROVIDER_LOCK_DIGEST);
+                if let Some(authored) = snapshot.authored_policies.take() {
+                    snapshot.sources.insert("policies".to_owned(), authored);
+                }
+            }
         }
         let mut changes = self.snapshot.changes(&next.snapshot);
         changes.managed_set_validation_skipped = skipped;
@@ -800,7 +868,7 @@ impl DiffSnapshot {
     ) -> Result<(), ConfigError> {
         let base = self.source.parent().ok_or(ConfigError::MissingParent)?;
         let Some((_, serde_yaml::Value::Sequence(artifacts))) =
-            self.snapshot.0.get_mut("providerArtifacts")
+            self.snapshot.sources.get_mut("providerArtifacts")
         else {
             return Ok(());
         };
@@ -899,6 +967,9 @@ pub async fn load_in(
         &file,
         &yaml::from_slice(&bytes).map_err(|error| ConfigError::refused(&file, error, None))?,
     );
+    for (provider, block) in &mut resolved.capabilities {
+        block.locate_invalid(provider, &file, &bytes);
+    }
     resolved.snapshot = snapshot;
     resolved.files.push(ConfigFile::at_root(&file, &bytes));
     if let Some(policies_path) = resolved.policies_path.clone() {
@@ -916,7 +987,7 @@ pub async fn load_in(
             &resolved.policies,
             &resolved.providers,
             resolved.locked_providers.as_ref().map_or(0, Vec::len),
-            &resolved.host_options.extra_ca_bundles,
+            &resolved.host_options,
         )
         .await?;
     resolved
@@ -928,6 +999,9 @@ pub async fn load_in(
 const MERGE_RULES: MergeRules = MergeRules {
     merged_by_name: &[
         "principals",
+        "actionGroups",
+        "toolSets",
+        "rooms",
         "agents",
         "capabilities",
         "memories",
@@ -987,6 +1061,7 @@ async fn load_directory(
     let mut parsed = Vec::with_capacity(fragments.len());
     let mut sources = Vec::with_capacity(fragments.len());
     let mut credential_files = CredentialFiles::default();
+    let mut capability_files = BTreeMap::new();
     let mut retired = Vec::new();
     for path in fragments {
         let bytes = read_owner_only(&path, owner, HARD_MAX_CONFIG_BYTES).await?;
@@ -997,6 +1072,9 @@ async fn load_directory(
             .file_name()
             .map_or_else(|| path.clone(), |name| directory.join(name));
         credential_files.record(&file, &mapping);
+        if mapping.contains_key("capabilities") {
+            capability_files.insert(file.clone(), bytes);
+        }
         retired.extend(retired_keys(&file, &mapping));
         sources.push((path.clone(), serde_yaml::Value::Mapping(mapping.clone())));
         parsed.push((path, mapping));
@@ -1029,6 +1107,15 @@ async fn load_directory(
         Ok(resolved) => resolved,
         Err(error) => return Err(later(error, refusal)),
     };
+    for (provider, block) in &mut resolved.capabilities {
+        if let Some(file) = credential_files
+            .0
+            .get(&("capabilities", provider.to_string()))
+            && let Some(bytes) = capability_files.get(file)
+        {
+            block.locate_invalid(provider, file, bytes);
+        }
+    }
     resolved.credential_files = credential_files;
     resolved.snapshot = snapshot;
     let mut policies = String::new();
@@ -1056,7 +1143,7 @@ async fn load_directory(
             &resolved.policies,
             &resolved.providers,
             resolved.locked_providers.as_ref().map_or(0, Vec::len),
-            &resolved.host_options.extra_ca_bundles,
+            &resolved.host_options,
         )
         .await?;
     resolved
@@ -1184,6 +1271,16 @@ fn resolve_future_path(path: PathBuf) -> Result<PathBuf, ConfigError> {
         source,
     })?;
     Ok(parent.join(name))
+}
+
+pub(super) async fn resolve_map_path(path: &Path) -> Result<PathBuf, ConfigError> {
+    let owned = path.to_path_buf();
+    offload(move || resolve_future_path(owned))
+        .await
+        .map_err(|join| ConfigError::ResolvePath {
+            path: path.to_path_buf(),
+            source: io::Error::other(dekopon_core::TaskOutcome::from(join)),
+        })?
 }
 
 fn expand_provider_entry(path: &Path, expected_uid: u32) -> Result<Vec<PathBuf>, ConfigError> {
@@ -1539,38 +1636,12 @@ async fn resolve(
     }
     let plaintext_hosts = PlaintextHosts::new(&config.http.plaintext_hosts)
         .map_err(|source| ConfigError::InvalidPlaintextHost { source })?;
-    if config.http.extra_ca_bundles.len() > 8 {
-        return Err(ConfigError::InvalidHttpsConfiguration);
-    }
     if config.http.non_public_https.len() > MAX_NON_PUBLIC_HTTPS {
         return Err(ConfigError::TooManyNonPublicHttps {
             maximum: MAX_NON_PUBLIC_HTTPS,
         });
     }
-    let mut extra_ca_bundles = Vec::new();
-    for path in &config.http.extra_ca_bundles {
-        if !path.is_absolute() {
-            return Err(ConfigError::InvalidHttpsConfiguration);
-        }
-        match mode {
-            LoadMode::Check | LoadMode::Diff => continue,
-            LoadMode::Boot | LoadMode::Reload { .. } => {}
-        }
-        let metadata =
-            std::fs::metadata(path).map_err(|_error| ConfigError::InvalidHttpsConfiguration)?;
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 65_536 {
-            return Err(ConfigError::InvalidHttpsConfiguration);
-        }
-        let pem = std::fs::read(path).map_err(|_error| ConfigError::InvalidHttpsConfiguration)?;
-        let mut roots = rustls::RootCertStore::empty();
-        let certificates = CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>();
-        if certificates.map_or(true, |certs| {
-            certs.is_empty() || certs.into_iter().any(|cert| roots.add(cert).is_err())
-        }) {
-            return Err(ConfigError::InvalidHttpsConfiguration);
-        }
-        extra_ca_bundles.push(pem);
-    }
+    let (extra_ca_bundles, host_ca_bundles) = config.http.ca_bundles(mode).await?;
     let mut non_public_https = Vec::new();
     for (index, authority) in config.http.non_public_https.iter().enumerate() {
         let entry = NonPublicHttpsAuthority::new(authority).map_err(|reason| {
@@ -1672,6 +1743,9 @@ async fn resolve(
         strict: config.strict,
         identities: config.identities,
         principals: config.principals,
+        action_groups: config.action_groups,
+        tool_sets: config.tool_sets,
+        rooms: config.rooms,
         agents: config.agents,
         credential_files: CredentialFiles::default(),
         policies_path,
@@ -1695,6 +1769,7 @@ async fn resolve(
             max_total_memory_bytes: config.host_limits.max_total_memory_bytes,
             plaintext_hosts: plaintext_hosts.clone(),
             extra_ca_bundles: Arc::new(extra_ca_bundles),
+            host_ca_bundles: Arc::new(host_ca_bundles),
             non_public_https: Arc::new(non_public_https),
             usage_receipts: Arc::new(config.http.usage_receipts),
             provider_settings: Arc::new(provider_settings),
@@ -1710,6 +1785,181 @@ async fn resolve(
         chat_memory: config.chat_memory.unwrap_or_default(),
         telemetry,
     })
+}
+
+#[derive(Debug, Error)]
+pub enum CaProblem {
+    #[error("http.{setting} permits at most {maximum} files")]
+    Limit {
+        setting: &'static str,
+        maximum: usize,
+    },
+    #[error("http.hostCABundles entry {entry}: {source}")]
+    Authority {
+        entry: String,
+        source: dekopon_http_host::ConfigurationError,
+    },
+    #[error("http.hostCABundles repeats {authority}")]
+    Duplicate { authority: String },
+    #[error("http.{setting} entry #{entry}: {source}")]
+    Entry {
+        setting: &'static str,
+        entry: usize,
+        source: CaFileError,
+    },
+    #[error("http.{setting} file {path}: {source}")]
+    File {
+        setting: &'static str,
+        path: PathBuf,
+        source: CaFileError,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum CaFileError {
+    #[error("use an absolute path")]
+    Relative,
+    #[error("use a regular PEM file of 1 to 65536 bytes")]
+    InvalidFile,
+    #[error("no certificates in PEM file")]
+    Empty,
+    #[error(transparent)]
+    Read(#[from] io::Error),
+    #[error("missing PEM section end")]
+    MissingSectionEnd,
+    #[error("invalid PEM section start")]
+    InvalidSectionStart,
+    #[error("invalid PEM base64")]
+    InvalidBase64,
+    #[error("invalid PEM file")]
+    InvalidPem,
+    #[error(transparent)]
+    Certificate(#[from] rustls::Error),
+}
+
+impl From<pem::Error> for CaFileError {
+    fn from(error: pem::Error) -> Self {
+        match error {
+            pem::Error::MissingSectionEnd { .. } => Self::MissingSectionEnd,
+            pem::Error::IllegalSectionStart { .. } => Self::InvalidSectionStart,
+            pem::Error::Base64Decode(_) => Self::InvalidBase64,
+            pem::Error::Io(source) => Self::Read(source),
+            pem::Error::NoItemsFound => Self::Empty,
+            pem::Error::SectionTooLarge => Self::InvalidFile,
+            _ => Self::InvalidPem,
+        }
+    }
+}
+
+async fn load_ca_bundle(
+    setting: &'static str,
+    index: usize,
+    path: &Path,
+) -> Result<Vec<u8>, CaProblem> {
+    let entry = |source| CaProblem::Entry {
+        setting,
+        entry: index + 1,
+        source,
+    };
+    if !path.is_absolute() {
+        return Err(entry(CaFileError::Relative));
+    }
+    read_ca_bundle(path).await.map_err(|source| {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if bytes.contains(&b'?') || bytes.starts_with(b"//") {
+            entry(source)
+        } else {
+            CaProblem::File {
+                setting,
+                path: path.to_owned(),
+                source,
+            }
+        }
+    })
+}
+
+async fn read_ca_bundle(path: &Path) -> Result<Vec<u8>, CaFileError> {
+    use tokio::io::AsyncReadExt as _;
+    const MAX_BYTES: u64 = 65_536;
+    let metadata = tokio::fs::metadata(path).await?;
+    if !metadata.is_file() || !(1..=MAX_BYTES).contains(&metadata.len()) {
+        return Err(CaFileError::InvalidFile);
+    }
+    let mut pem = Vec::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut pem)
+        .await?;
+    if pem.len() as u64 > MAX_BYTES {
+        return Err(CaFileError::InvalidFile);
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&pem) {
+        roots.add(cert?)?;
+    }
+    if roots.is_empty() {
+        return Err(CaFileError::Empty);
+    }
+    Ok(pem)
+}
+
+impl HttpConfig {
+    async fn ca_bundles(
+        &self,
+        mode: LoadMode<'_>,
+    ) -> Result<(Vec<Vec<u8>>, BTreeMap<String, Vec<u8>>), ConfigError> {
+        const MAX_FILES: usize = 8;
+        let mut problems = Vec::new();
+        for (setting, count) in [
+            ("extraCABundles", self.extra_ca_bundles.len()),
+            ("hostCABundles", self.host_ca_bundles.len()),
+        ] {
+            if count > MAX_FILES {
+                problems.push(CaProblem::Limit {
+                    setting,
+                    maximum: MAX_FILES,
+                });
+            }
+        }
+        let mut global = Vec::new();
+        let mut hosts = BTreeMap::new();
+        for (index, path) in self.extra_ca_bundles.iter().take(MAX_FILES).enumerate() {
+            if path.is_absolute() && matches!(mode, LoadMode::Check | LoadMode::Diff) {
+                continue;
+            }
+            match load_ca_bundle("extraCABundles", index, path).await {
+                Ok(pem) => global.push(pem),
+                Err(problem) => problems.push(problem),
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for (index, (host, path)) in self.host_ca_bundles.iter().take(MAX_FILES).enumerate() {
+            let authority = match dekopon_http_host::https_authority(host) {
+                Ok(authority) if seen.insert(authority.clone()) => Some(authority),
+                Ok(authority) => {
+                    problems.push(CaProblem::Duplicate { authority });
+                    None
+                }
+                Err(source) => {
+                    problems.push(CaProblem::Authority {
+                        entry: refused_authority_label(index, host),
+                        source,
+                    });
+                    None
+                }
+            };
+            match load_ca_bundle("hostCABundles", index, path).await {
+                Ok(pem) => hosts.extend(authority.map(|host| (host, pem))),
+                Err(problem) => problems.push(problem),
+            }
+        }
+        if problems.is_empty() {
+            Ok((global, hosts))
+        } else {
+            Err(ConfigError::InvalidHttpsConfiguration { problems })
+        }
+    }
 }
 
 // A pasted URL can carry a password or token, and this label reaches the start-up error and telemetry.
@@ -1769,6 +2019,8 @@ fn managed_artifacts_absent(lock_path: &Path, store_path: &Path) -> Result<bool,
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("invalid tool lists: {}", dekopon_core::bounded_problems(.problems.iter().map(ToString::to_string)))]
+    Tools { problems: Vec<ToolProblem> },
     #[error(transparent)]
     Projection(#[from] ProjectionError),
     #[error("could not determine the current directory")]
@@ -1900,8 +2152,8 @@ pub enum ConfigError {
         #[source]
         source: PlaintextHostError,
     },
-    #[error("http.extraCABundles requires absolute readable PEM files (64 KiB maximum)")]
-    InvalidHttpsConfiguration,
+    #[error("{}", dekopon_core::bounded_problems(.problems.iter().map(ToString::to_string)))]
+    InvalidHttpsConfiguration { problems: Vec<CaProblem> },
     #[error("http.nonPublicHttps has too many entries; maximum is {maximum}")]
     TooManyNonPublicHttps { maximum: usize },
     #[error("http.nonPublicHttps entry {entry} is invalid: {reason}")]

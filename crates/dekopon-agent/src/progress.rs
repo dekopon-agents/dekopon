@@ -69,6 +69,7 @@ pub enum ProgressEvent {
     },
     // One call of the shell tool, whatever its script runs.
     StepStarted {
+        remark: Option<ProgressNote>,
         doing: Option<ProgressNote>,
         command: Option<StepCommand>,
     },
@@ -300,15 +301,15 @@ pub enum StepOutcome {
 }
 
 impl StepOutcome {
-    pub(crate) fn of(exit: dekopon_process::ExitCode, stopped: bool) -> Self {
-        if stopped || exit == dekopon_process::ExitCode::CANCELLED {
-            Self::Stopped
-        } else if exit == dekopon_process::ExitCode::TIMEOUT {
-            Self::TimedOut
-        } else if exit == dekopon_process::ExitCode::DENIED {
-            Self::Refused
-        } else {
-            Self::Finished
+    pub(crate) fn of(exit: ExitCode, stopped: bool) -> Self {
+        if stopped {
+            return Self::Stopped;
+        }
+        match exit {
+            ExitCode::CANCELLED => Self::Stopped,
+            ExitCode::TIMEOUT => Self::TimedOut,
+            ExitCode::DENIED => Self::Refused,
+            ExitCode::XargsStopped | ExitCode::Code(_) => Self::Finished,
         }
     }
 
@@ -348,9 +349,9 @@ impl FailureClass {
             | PromptError::OutOfTokens(_)
             | PromptError::OutOfTime { .. } => None,
             PromptError::MaxSteps { .. } => Some(Self::StepBudget),
-            PromptError::ZeroSteps | PromptError::Model(InferenceError::Unsaved(_)) => {
-                Some(Self::Internal)
-            }
+            PromptError::IncompatibleHistory
+            | PromptError::ZeroSteps
+            | PromptError::Model(InferenceError::Unsaved(_)) => Some(Self::Internal),
             PromptError::Model(_)
             | PromptError::UnknownTool(_)
             | PromptError::TooManyToolCalls { .. }
@@ -363,7 +364,6 @@ impl FailureClass {
             | PromptError::InvalidBash(_)
             | PromptError::UnknownSkill
             | PromptError::UnknownSkillResource
-            | PromptError::InvalidMemory(_)
             | PromptError::MissingAssetId { .. }
             | PromptError::InvalidListenRequest { .. }
             | PromptError::MissingSkillName { .. }
@@ -416,8 +416,8 @@ pub enum CancelSource {
 pub trait ProgressSink: Send + Sync {
     fn emit(&self, event: ProgressEvent);
 
-    // Called before the note is emitted, which is what moves the checklist.
-    fn unmoved_checklist(&self, _note: &ProgressNote) -> Option<String> {
+    fn note(&self, text: ProgressNote, eta: Option<Duration>) -> Option<String> {
+        self.emit(ProgressEvent::Note { text, eta });
         None
     }
 
@@ -430,6 +430,10 @@ pub trait ProgressSink: Send + Sync {
     fn child_answered(&self, _upstream: &str) {}
 
     fn helper_model(&self, _duration: Duration) {}
+
+    fn tool_ended(&self, _outcome: dekopon_core::SpanOutcome) {}
+
+    fn commands(&self, _summary: dekopon_shell::CommandSummary) {}
 
     fn tools_done(&self) {}
 }
@@ -577,7 +581,7 @@ mod tests {
     #[test]
     fn a_budget_refusal_is_not_a_failure() {
         let refusal = dekopon_model_token_governor::Refusal {
-            agent: "gylmar".parse().unwrap(),
+            owner: dekopon_model_token_governor::BudgetOwner::Agent("gylmar".parse().unwrap()),
             meter: dekopon_model_token_governor::MeterKind::Credit,
             limit: dekopon_model_token_governor::Tokens(10),
             remaining: 0,

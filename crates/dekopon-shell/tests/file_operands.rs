@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 const READ_LIMIT: usize = 16 * 1024 * 1024;
-const COMMANDS: [&str; 13] = [
+const COMMANDS: [&str; 14] = [
     "cat",
     "head",
     "tail",
@@ -31,6 +31,7 @@ const COMMANDS: [&str; 13] = [
     "uniq -c",
     "awk 'END{print NR}'",
     "cat -n",
+    "nl",
     "tail -c 5",
     "grep -o -F e",
 ];
@@ -51,6 +52,29 @@ const SIPS: &[(&str, &[u8], &[u8], u8)] = &[
     ("grep -o -n foo", b"xx foo bar foo\nnone\nfoo\n", b"1:foo\n1:foo\n3:foo\n", 0),
     ("grep -o -i foo", b"FooBAR foo\n", b"Foo\nfoo\n", 0),
     ("grep -oiF ΣΟΣ", "ΣΟΣ\n".as_bytes(), "ΣΟΣ\n".as_bytes(), 0),
+    (r"grep -o '\b[[:alpha:]]\+\b'", "é Ж 日\n".as_bytes(), "é\nЖ\n日\n".as_bytes(), 0),
+    (r"grep -oE '\w+'", "Núñez!日本\n".as_bytes(), "Núñez\n日本\n".as_bytes(), 0),
+    ("grep -iE 'école|ж'", "ÉCOLE\nЖ\n".as_bytes(), "ÉCOLE\nЖ\n".as_bytes(), 0),
+    (r"sed -n '/[[:upper:]]/s/\bж\b/X/ip'", "Ж ж\nж\n".as_bytes(), "X ж\n".as_bytes(), 0),
+    (r"sed -En '/[[:alpha:]]/s/(\w+)\s+(\w+)/\2 \1/p'", "春\u{3000}été\n".as_bytes(), "été 春\n".as_bytes(), 0),
+    (r"awk -F '[[:alpha:]]+' '{print $1, $2}'", "1日Жé2\n".as_bytes(), b"1 2\n", 0),
+    (r"grep -oE '\b\w{4,8}\b'", "Núñez abcd 日\n".as_bytes(), "Núñez\nabcd\n".as_bytes(), 0),
+    (r"grep -o '[[:alpha:]]\{4,\}'", "1café2\n".as_bytes(), "café\n".as_bytes(), 0),
+    (r"grep -oiE '.{0,80}(error|fail|timeout).{0,80}'", "é ERROR 日\n".as_bytes(), "é ERROR 日\n".as_bytes(), 0),
+    (r"grep -oiE '[[:upper:]]+'", "東京 Paris القاهرة 123\n".as_bytes(), "東京\nParis\nالقاهرة\n".as_bytes(), 0),
+    (r"grep -o '\<\w\+\>'", "می\u{200c}روم\n".as_bytes(), "می\nروم\n".as_bytes(), 0),
+    (r"sed -E 's/\w{4,}/X/g'", "Núñez abcd 日\n".as_bytes(), "X X 日\n".as_bytes(), 0),
+    (r"sed -n '/[[:alpha:]]\{4,\}/s/[[:alpha:]]\{4,\}/X/gp'", "café\n日\n".as_bytes(), b"X\n", 0),
+    (r"sed -E 's/^(\w+) (\w+) (\w+) (\w+)/\4 \3/'", "one two Ж 日\n".as_bytes(), "日 Ж\n".as_bytes(), 0),
+    (r"sed -E 's/[^[:lower:]]//gi'", "東京 Paris القاهرة 123\n".as_bytes(), "東京Parisالقاهرة\n".as_bytes(), 0),
+    (r"sed -E 's/\b\w+\b/X/g'", "می\u{200c}روم\n".as_bytes(), "X\u{200c}X\n".as_bytes(), 0),
+    (r"awk 'match($0,/[[:alpha:]]{4,}/){print RSTART}'", "1café\n".as_bytes(), b"2\n", 0),
+    (r"awk '/^\w+ \w+ \w+ \w+$/'", "one two Ж 日\n".as_bytes(), "one two Ж 日\n".as_bytes(), 0),
+    (r#"awk '{r="[[:alpha:]]{4,}"; gsub(r,"X"); print}'"#, "1café2\n".as_bytes(), b"1X2\n", 0),
+    (r"awk -F '[[:alpha:]]{4,}' '{print $1, $2}'", "1café2\n".as_bytes(), b"1 2\n", 0),
+    (r"awk '{print gsub(/\y\w+\y/,1)}'", "می\u{200c}روم\n".as_bytes(), b"2\n", 0),
+    (r#"awk '{r="\\y\\w+\\y"; print gsub(r,1)}'"#, "می\u{200c}روم\n".as_bytes(), b"2\n", 0),
+    (r"awk -F '\\y\\w+\\y' '{print NF,$2}'", "می\u{200c}روم\n".as_bytes(), "3 \u{200c}\n".as_bytes(), 0),
     ("grep -n -o -C 1 a", b"x\na\nb\nc\nd\na\ne\n", b"2:a\n--\n6:a\n", 0),
     ("grep -o -c a", b"aa\nb\n", b"1\n", 0),
     ("grep -o -E '[0-9]+'", b"a1b22\nc333", b"1\n22\n333\n", 0),
@@ -66,6 +90,9 @@ const SIPS: &[(&str, &[u8], &[u8], u8)] = &[
     ("cat -n", b"a\n\n", b"     1\ta\n     2\t\n", 0),
     ("cat -n", b"one\ntwo", b"     1\tone\n     2\ttwo", 0),
     ("cat -n", b"", b"", 0),
+    ("nl", b"a\n\nb\n", b"     1\ta\n       \n     2\tb\n", 0),
+    ("nl -ba -w2 -s': '", b"a\n\nb\n", b" 1: a\n 2: \n 3: b\n", 0),
+    ("nl -v10 -i5 -nrz -w4", b"a\n\nb", b"0010\ta\n     \n0015\tb\n", 0),
     ("jq '.output'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"\"done\"\n", 0),
     ("jq -r '.output'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"done\n", 0),
     ("jq -c '.n'", b"{\"output\":\"done\",\"n\":[1,2]}\n", b"[1,2]\n", 0),
@@ -83,7 +110,7 @@ struct Workspace {
     word: bool,
     grants: &'static [&'static str],
     rg: bool,
-    busy: Mutex<Option<CapabilityCallResult>>,
+    first_run: Mutex<Option<RunResult>>,
     proposals: Mutex<Vec<Value>>,
 }
 
@@ -93,7 +120,7 @@ impl Default for Workspace {
             word: true,
             grants: &["fs.read"],
             rg: false,
-            busy: Mutex::default(),
+            first_run: Mutex::default(),
             proposals: Mutex::default(),
         }
     }
@@ -130,6 +157,7 @@ fn cat(input: &Value, stdout: UnixStream) -> Result<(), CapabilityCallResult> {
     let path = input["path"].as_str().unwrap();
     let text = match path {
         "big.txt" => big_text(),
+        "notes" => "b\na\n".to_owned(),
         "unended.txt" => "a\nb".to_owned(),
         "empty.txt" => String::new(),
         "gaps.txt" => "a\n\n\nb\n\n".to_owned(),
@@ -232,8 +260,8 @@ impl CapabilityInvoker for Workspace {
 
     fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
         assert_eq!(call.word, "fs");
-        if let Some(result) = self.busy.lock().take() {
-            return RunResult::NotRun(result);
+        if let Some(result) = self.first_run.lock().take() {
+            return result;
         }
         let argv = call
             .argv
@@ -243,7 +271,7 @@ impl CapabilityInvoker for Workspace {
         let words = argv.iter().map(String::as_str).collect::<Vec<_>>();
         let mut input = match words.as_slice() {
             ["cat", "lost.txt"] => {
-                return RunResult::Uncertain(CapabilityCallResult::Denied {
+                return RunResult::Uncertain(CapabilityCallResult::Unanswered {
                     reason: "the broker went away".to_owned(),
                 });
             }
@@ -294,6 +322,84 @@ fn run(script: &str) -> (ScriptOutcome, Vec<Value>) {
     let workspace = Workspace::default();
     let outcome = run_in(&workspace, script);
     (outcome, workspace.proposals.into_inner())
+}
+
+#[test]
+fn file_input_reads_the_workspace_once_unless_a_buffer_supplies_it() {
+    for (script, expected, path) in [
+        ("sort < notes", "a\nb", Some("notes")),
+        ("x=$(< notes); echo \"$x\"", "b\na", Some("notes")),
+        ("wc -l < notes", "2", Some("notes")),
+        ("cat < -n", "dashed", Some("./-n")),
+        (
+            "while read -r line; do echo \"[$line]\"; done < notes",
+            "[b]\n[a]",
+            Some("notes"),
+        ),
+        ("echo local > notes; cat < notes", "local", None),
+        ("cat < /dev/null", "", None),
+    ] {
+        let (outcome, calls) = run(script);
+        assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+        assert_eq!(outcome.output, expected, "{script}");
+        assert_eq!(
+            calls,
+            path.into_iter()
+                .map(|path| json!({"path": path}))
+                .collect::<Vec<_>>(),
+            "{script}"
+        );
+    }
+    let workspace = Workspace {
+        grants: &[],
+        ..Workspace::default()
+    };
+    let outcome = run_in(&workspace, "sort < notes");
+    assert_eq!(outcome.exit_code.get(), 1);
+    assert!(
+        outcome.output.contains("this agent has no `fs.read`"),
+        "{outcome:?}"
+    );
+    assert!(workspace.proposals.lock().is_empty());
+}
+
+#[test]
+fn failed_file_input_preserves_the_cause_and_skips_the_command_and_its_outputs() {
+    for (path, reason) in [
+        ("nope", "not-found: no such file or directory"),
+        ("denied.txt", "policy refused this path"),
+        ("cut-off.txt", "read failed at byte 8"),
+        ("src", "is a directory"),
+        ("lost.txt", "the broker went away"),
+    ] {
+        for command in ["fs cat notes", "{ echo ran; }", "[[ a < b ]]"] {
+            let (outcome, calls) = run(&format!(
+                "echo kept > out; {command} > out < {path}; echo $?; cat out"
+            ));
+            assert!(
+                outcome
+                    .output
+                    .starts_with(&format!("`< {path}` did not run")),
+                "{outcome:?}"
+            );
+            assert!(outcome.output.contains(reason), "{outcome:?}");
+            assert!(outcome.output.ends_with("\n1\nkept"), "{outcome:?}");
+            assert!(calls.iter().all(|call| call["path"] == path), "{calls:?}");
+            assert_eq!(outcome.capability_calls, 1, "{outcome:?}");
+        }
+    }
+}
+
+#[test]
+fn only_an_explicit_retry_reads_again_after_a_failed_input_redirect() {
+    let workspace = Workspace {
+        first_run: Mutex::new(Some(RunResult::NotRun(failed("busy")))),
+        ..Workspace::default()
+    };
+    let outcome = run_in(&workspace, "sort < notes; echo $?; sort < notes");
+    assert_eq!(outcome.output, "`< notes` did not run: cat: busy\n1\na\nb");
+    assert_eq!(outcome.capability_calls, 1);
+    assert_eq!(workspace.proposals.into_inner(), [json!({"path": "notes"})]);
 }
 
 #[test]
@@ -756,6 +862,19 @@ const SEVERAL: &[(&str, &str, u8)] = &[
 ];
 
 #[test]
+fn a_file_read_warning_precedes_the_next_files_output_in_a_shared_stream() {
+    let workspace = Workspace {
+        first_run: Mutex::new(Some(RunResult::Returned(
+            CapabilityCallResult::SucceededWithStderr("warning".to_owned()),
+        ))),
+        ..Workspace::default()
+    };
+    let outcome = run_in(&workspace, "{ echo x | cat empty.txt notes; } 2>&1");
+    assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
+    assert_eq!(outcome.output, "warning\nb\na");
+}
+
+#[test]
 fn several_files_are_read_in_order_past_one_that_cannot_be_read() {
     for (script, output, status) in SEVERAL {
         let (outcome, _) = run(script);
@@ -1136,9 +1255,11 @@ fn an_append_with_no_file_to_start_from_starts_empty_and_says_nothing() {
 #[test]
 fn an_append_to_a_file_that_cannot_be_read_whole_stops_the_command() {
     let long = long_name();
+    let whole = format!("fs cat: '{long}': name-too-long\n");
     let long_refusal = format!(
-        "{}\u{2026}[truncated]",
-        &format!("fs cat: '{long}")[..dekopon_core::MAX_FAILURE_MESSAGE_BYTES]
+        "{}…[truncated]{}",
+        &whole[..512],
+        &whole[whole.len() - 512..]
     );
     for (path, cause, status) in [
         (
@@ -1153,8 +1274,8 @@ fn an_append_to_a_file_that_cannot_be_read_whole_stops_the_command() {
             "fs cat: 'a': not-found: b': is-a-directory",
             1,
         ),
-        ("unanswered.txt", "fs.read: denied: nobody answered", 126),
-        ("lost.txt", "fs: denied: the broker went away", 126),
+        ("unanswered.txt", "fs.read: nobody answered", 5),
+        ("lost.txt", "fs: the broker went away", 5),
         (
             "stopped-early.txt",
             "stopped-early.txt: `fs cat` exited with status 141",
@@ -1182,19 +1303,42 @@ fn an_append_to_a_file_that_cannot_be_read_whole_stops_the_command() {
         let (outcome, _) = run(&format!("true >> \"{path}\"; cat \"{path}\""));
         assert_ne!(outcome.exit_code.get(), 0, "{path}: {outcome:?}");
     }
+
+    let whole = format!("fs cat: '{}': not-found", "x".repeat(1100));
+    let cut = dekopon_core::ProviderFailureDetail::new("provider-exit", &whole).message;
+    assert!(cut.ends_with("': not-found"));
+    let workspace = Workspace {
+        first_run: Mutex::new(Some(RunResult::Invoked {
+            capability: "fs.read".to_owned(),
+            input: json!({"path": "two.rs"}),
+            secret_use: None,
+            result: failed(&cut),
+        })),
+        ..Workspace::default()
+    };
+    let outcome = run_in(&workspace, "echo new >> two.rs; echo $?; cat two.rs");
+    assert_eq!(
+        outcome.output,
+        format!(
+            "`>> two.rs` did not run: {cut}; a name that isn't in the workspace starts empty\n1\nhit b\nq"
+        )
+    );
 }
 
 #[test]
 fn an_append_whose_read_never_ran_stops_the_command_and_a_retry_finds_the_file() {
-    let exited = |stderr: &str| CapabilityCallResult::Exited {
-        status: NonZeroU8::new(2).unwrap(),
+    let exited = |code, stderr: &str| CapabilityCallResult::Exited {
+        status: NonZeroU8::new(code).unwrap(),
         stderr: stderr.to_owned(),
     };
     let denied = CapabilityCallResult::Denied {
         reason: "its call thread could not start".to_owned(),
     };
     for (result, cause, status) in [
-        (exited("out of memory"), "out of memory", 2),
+        (exited(75, "out of memory"), "out of memory", 75),
+        (exited(126, "could not run"), "could not run", 126),
+        (exited(124, "time ran out"), "time ran out", 124),
+        (exited(5, "check first"), "check first", 5),
         (denied, "fs: denied: its call thread could not start", 126),
     ] {
         for append in [
@@ -1203,7 +1347,7 @@ fn an_append_whose_read_never_ran_stops_the_command_and_a_retry_finds_the_file()
             "{ echo new >&2; } 2>> two.rs",
         ] {
             let workspace = Workspace {
-                busy: Mutex::new(Some(result.clone())),
+                first_run: Mutex::new(Some(RunResult::NotRun(result.clone()))),
                 ..Workspace::default()
             };
             let outcome = run_in(
@@ -1254,4 +1398,17 @@ fn two_jobs_that_append_to_one_name_never_see_each_others_line() {
         "{outcome:?}"
     );
     assert_eq!(proposals.len(), 2, "{proposals:?}");
+}
+
+#[test]
+fn nl_continues_across_buffers_and_reads_a_workspace_file_for_one_call() {
+    let (outcome, proposals) = run("printf first > a; echo second > b; nl a b");
+    assert_eq!(outcome.output, "     1\tfirst\n     2\tsecond");
+    assert_eq!(outcome.capability_calls, 0);
+    assert!(proposals.is_empty());
+    let (outcome, proposals) = run("nl unended.txt");
+    assert_eq!(outcome.output, "     1\ta\n     2\tb");
+    assert_eq!(outcome.exit_code.get(), 0);
+    assert_eq!(outcome.capability_calls, 1);
+    assert_eq!(proposals, [json!({"path": "unended.txt"})]);
 }

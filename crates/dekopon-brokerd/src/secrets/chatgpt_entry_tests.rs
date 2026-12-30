@@ -84,7 +84,7 @@ async fn chatgpt_credential_load_is_reported_only_at_boot_and_when_a_change_appl
     let loaded = || {
         capture.events_where(
             "dekopon_brokerd",
-            &[("event", "broker_chatgpt_credential_loaded")],
+            &[("message", "broker.chatgpt.credential.loaded")],
         )
     };
     async {

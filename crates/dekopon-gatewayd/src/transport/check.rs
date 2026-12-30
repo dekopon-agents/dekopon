@@ -207,7 +207,7 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
     let permit = match state.sender.try_reserve() {
         Ok(permit) => permit,
         Err(error) => {
-            tracing::debug!(error = %error, "gateway.check.queue");
+            tracing::debug!(name: "gateway.check.queue", error = %error, "gateway.check.queue");
             return busy(state, "queue");
         }
     };
@@ -224,7 +224,9 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         conversation,
         message_id: MessageId::Native(message_id),
         text: bound_inbound(&check.text),
+        comment: None,
         control_text: None,
+        request_name: None,
         slack_private_follow: false,
         slack_room_text: None,
         trigger_instructions: None,
@@ -269,7 +271,7 @@ impl Drop for StopUnanswered<'_> {
 
 fn busy(state: &StateData, reason: &'static str) -> Response {
     tracing::info!(
-        event = "gateway_check_busy",
+        name: "gateway.check.busy",
         transport = %state.name,
         reason,
         "gateway.check.busy"
@@ -279,7 +281,7 @@ fn busy(state: &StateData, reason: &'static str) -> Response {
 
 fn parse(body: &Bytes) -> Result<CheckRequest, Refusal> {
     let check = serde_json::from_slice::<CheckRequest>(body).map_err(|error| {
-        tracing::debug!(error = %error, "gateway.check.malformed");
+        tracing::debug!(name: "gateway.check.malformed", error = %error, "gateway.check.malformed");
         Refusal::Malformed
     })?;
     let now = SystemTime::now()

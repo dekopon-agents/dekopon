@@ -1,4 +1,5 @@
 use super::*;
+use crate::memory::journal::ResetReason;
 use dekopon_agent::memory::{Call as CapturedCall, Exchange, ToolResult};
 use dekopon_model::model::{Backend, OpaqueReasoning};
 use std::{
@@ -20,6 +21,7 @@ pub(crate) fn fixture() -> TurnRecord {
         original: vec![Item::User(Kept::new("a\n🦀\\\"z", 1024))],
         summaries: vec![Slot::Queued; 3],
         plan: Some(SummaryPlan {
+            claim: None,
             model: "summary".to_owned(),
             parts: vec![NonZeroU32::new(8).unwrap(); 3],
             max_input_bytes: NonZeroU32::new(128 * 1024).unwrap(),
@@ -154,7 +156,7 @@ fn a_torn_tail_is_skipped_by_an_unlocked_reader() {
     assert_eq!(std::fs::read(path).unwrap(), before);
     assert!(matches!(
         journal.record_snapshot("reviewer/record", true),
-        Err(JournalError::Corrupt)
+        Err(JournalError::Corrupt(_))
     ));
 }
 
@@ -504,27 +506,47 @@ fn boot_resets_an_inconsistent_plan() {
 }
 
 #[test]
+fn only_an_unknown_letter_in_a_side_tag_names_a_new_format() {
+    for (line, reason) in [
+        (
+            r#"{"x":{"record":1}}"#,
+            ResetReason::NewerFormat("x".into()),
+        ),
+        (r#"{"private chat text":{}}"#, ResetReason::Damaged),
+        (r#"{"!":{}}"#, ResetReason::Damaged),
+        (r#"{"x" {}}"#, ResetReason::Damaged),
+        (r#"{"h":{}}"#, ResetReason::Damaged),
+    ] {
+        let Err(JournalError::Corrupt(actual)) = Side::decode(line.as_bytes()) else {
+            panic!("expected an unreadable side line");
+        };
+        assert_eq!(actual, reason);
+    }
+}
+
+#[test]
 fn an_unknown_tag_is_refused_before_reading_its_large_payload() {
     use std::io::Seek as _;
     let (_dir, journal) = journal();
     journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
     let path = journal.path(STEM);
-    let mut out = OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .unwrap();
-    out.write_all(b"{\"version\":2,\"user\":\"").unwrap();
-    out.write_all(&vec![b'x'; 2 * 1024 * 1024]).unwrap();
-    out.write_all(b"\"}\n").unwrap();
-    drop(out);
-    let mut probe = File::open(path).unwrap();
-    let reader = probe.try_clone().unwrap();
-    assert!(matches!(
-        scan(reader, true, None),
-        Err(JournalError::Corrupt)
-    ));
-    assert!(probe.stream_position().unwrap() <= BUFFER as u64);
+    for (prefix, reason) in [
+        (r#"{"version":2,"user":""#, ResetReason::Damaged),
+        (r#"{"x":""#, ResetReason::NewerFormat("x".into())),
+    ] {
+        let mut out = File::create(&path).unwrap();
+        out.write_all(prefix.as_bytes()).unwrap();
+        out.write_all(&vec![b'x'; 2 * 1024 * 1024]).unwrap();
+        out.write_all(b"\"}\n").unwrap();
+        drop(out);
+        let mut probe = File::open(&path).unwrap();
+        let reader = probe.try_clone().unwrap();
+        let Err(JournalError::Corrupt(actual)) = scan(reader, true, None) else {
+            panic!("expected an unreadable journal");
+        };
+        assert_eq!(actual, reason);
+        assert!(probe.stream_position().unwrap() <= BUFFER as u64);
+    }
 }
 
 #[test]
@@ -897,7 +919,10 @@ fn arrival_entries_and_lines_survive_the_horizon_sweep_and_the_cap() {
     journal.maintain(STEM, now, 1, &mut |_| {});
     assert_eq!(raw_of(&journal), (1, arrived, lines, body));
     let expired: Vec<_> = capture
-        .events_where("dekopon_gatewayd", &[("event", "gateway_journal_expired")])
+        .events_where(
+            "dekopon_gatewayd",
+            &[("message", "gateway.journal.expired")],
+        )
         .iter()
         .map(|record| {
             (
@@ -989,7 +1014,7 @@ fn an_asset_number_zero_is_refused_at_decode() {
         std::fs::write(&path, &changed).unwrap();
         assert!(matches!(
             journal.record_snapshot(STEM, true),
-            Err(JournalError::Corrupt)
+            Err(JournalError::Corrupt(_))
         ));
     }
 }
@@ -1072,7 +1097,7 @@ fn only_one_trailing_body_is_an_append_in_flight() {
         file.write_all(tail).unwrap();
         let window = journal.record_window("agent/hash", 4.try_into().unwrap());
         if tail.starts_with(b"{\"b\":[]}\n{\"b\":") {
-            assert!(matches!(window, Err(JournalError::Corrupt)));
+            assert!(matches!(window, Err(JournalError::Corrupt(_))));
         } else {
             assert_eq!(window.unwrap().unwrap().records.len(), 1);
         }
@@ -1087,7 +1112,7 @@ fn only_one_trailing_body_is_an_append_in_flight() {
         .unwrap();
     assert!(matches!(
         journal.record_window("agent/hash", 4.try_into().unwrap()),
-        Err(JournalError::Corrupt)
+        Err(JournalError::Corrupt(_))
     ));
 }
 

@@ -10,11 +10,18 @@ const HELP: &str = " `memory --help` shows how to read one.]";
 const FACTS: &str =
     "CREATE TABLE agent_fact(key TEXT PRIMARY KEY, value TEXT, source TEXT, updated TEXT);";
 
+#[derive(Clone, Copy)]
+enum Refusal {
+    Busy,
+    Denied,
+}
+
 struct Stored {
     name: &'static str,
     about: String,
     access: StorageAccess,
     schema: String,
+    refusal: Option<Refusal>,
 }
 
 fn stored(name: &'static str, schema: &str) -> Stored {
@@ -23,11 +30,23 @@ fn stored(name: &'static str, schema: &str) -> Stored {
         about: format!("about {name}"),
         access: StorageAccess::ReadWrite,
         schema: schema.to_owned(),
+        refusal: None,
     }
 }
 
 // Every memory is open to the first speaker and to nobody else.
 fn memories(directory: &Path, words: &[&str], stored: Vec<Stored>) -> BrokerFixture {
+    serve(directory, words, stored, |mut stdout, printed| {
+        std::thread::spawn(move || stdout.write_all(printed.as_bytes()).unwrap());
+    })
+}
+
+fn serve(
+    directory: &Path,
+    words: &[&str],
+    stored: Vec<Stored>,
+    mut print: impl FnMut(fs::File, String) + Send + 'static,
+) -> BrokerFixture {
     let words = words
         .iter()
         .map(|word| (*word).to_owned())
@@ -45,7 +64,8 @@ fn memories(directory: &Path, words: &[&str], stored: Vec<Stored>) -> BrokerFixt
         .map(|memory| {
             let database = Connection::open_in_memory().unwrap();
             database.execute_batch(&memory.schema).unwrap();
-            (memory.name, database)
+            let database = (!memory.schema.is_empty()).then_some(database);
+            (memory.name, (memory.refusal, database))
         })
         .collect::<HashMap<_, _>>();
     BrokerFixture::scripted(directory, move |request, mut descriptors| {
@@ -72,14 +92,33 @@ fn memories(directory: &Path, words: &[&str], stored: Vec<Stored>) -> BrokerFixt
         let [Arg::Text(name), Arg::Text(sql)] = argv.as_slice() else {
             panic!("a name and one SQL argument")
         };
-        let result = match learned::rows(&databases[name.as_str()], sql) {
-            Ok(rows) => {
-                let mut stdout = fs::File::from(descriptors.pop().unwrap());
-                let printed = learned::envelope(sql, rows);
-                std::thread::spawn(move || stdout.write_all(printed.as_bytes()).unwrap());
-                record_success()
+        let (refusal, database) = &databases[name.as_str()];
+        let result = match refusal {
+            Some(Refusal::Busy) => {
+                return Some((
+                    ResponseEnvelope::error(
+                        dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED,
+                        "busy",
+                    ),
+                    vec![],
+                ));
             }
-            Err(error) => record_result(InvocationOutcome::Failed, Some(&error.to_string())),
+            Some(Refusal::Denied) => {
+                record_result(InvocationOutcome::Denied, Some("policy refused"))
+            }
+            None => match database
+                .as_ref()
+                .map_or_else(|| Ok(Vec::new()), |database| learned::rows(database, sql))
+            {
+                Ok(rows) => {
+                    print(
+                        fs::File::from(descriptors.pop().unwrap()),
+                        learned::envelope(sql, rows),
+                    );
+                    record_success()
+                }
+                Err(error) => record_result(InvocationOutcome::Failed, Some(&error.to_string())),
+            },
         };
         let response = ResponseEnvelope {
             api_version: request.api_version,
@@ -149,23 +188,121 @@ async fn in_one_room_a_turn_lists_only_the_memories_of_the_person_who_asked() {
 }
 
 #[tokio::test]
-async fn a_memory_whose_keys_cannot_be_read_still_shows_its_name_and_what_it_holds() {
+async fn empty_and_failed_reads_leave_room_for_later_keys_and_only_the_failure_is_logged() {
     let (capture, _guard) = capture_spans();
     let dir = temporary();
-    let broker = memories(
+    let keys = ["a", "b", "c", "d"].map(|letter| letter.repeat(200));
+    let mut schema = FACTS.to_owned();
+    for key in &keys {
+        schema.push_str(&format!(
+            "INSERT INTO agent_fact VALUES ('{key}', '', '', '2026-12-10');"
+        ));
+    }
+    let mut broker = memories(
         dir.path(),
         &["memory"],
-        vec![stored("house", "CREATE TABLE agent_fact(key TEXT)")],
+        vec![
+            stored("house", ""),
+            stored("team", "CREATE TABLE agent_fact(key TEXT)"),
+            stored("work", &schema),
+        ],
     );
-    let prompts = room_prompts(&broker, &[1], 256).await;
+    let prompts = room_prompts(&broker, &[1], 20).await;
     assert_eq!(
         listed(&prompts[0]),
-        format!("{HEADING}{HELP}\n- house: about house")
+        format!(
+            "{HEADING}{HELP}\n- house: about house\n- team: about team\n- work: about work\n  - {}",
+            keys.join("\n  - ")
+        )
     );
-    assert!(capture.records().iter().any(|record| {
-        record.field("event") == Some("gateway_memory_keys_failed")
-            && record.field("memory") == Some("house")
-    }));
+    let requests = broker.recorded();
+    let mut reads = Vec::new();
+    for request in &requests {
+        if let BrokerRequest::Run { argv, .. } = &request.request
+            && let [Arg::Text(name), _] = argv.as_slice()
+        {
+            reads.push(name.as_str());
+        }
+    }
+    reads.sort_unstable();
+    assert_eq!(reads, ["house", "team", "work"]);
+    let failures = capture.events_where(
+        "dekopon_gatewayd",
+        &[("message", "gateway.memory.keys.failed")],
+    );
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].field("memory"), Some("team"));
+}
+
+#[tokio::test]
+async fn three_lookups_start_together_and_join_even_when_the_turn_is_cancelled() {
+    for stop in [false, true] {
+        let dir = temporary();
+        let (send, mut held) = mpsc::channel(3);
+        let stored = ["house", "team", "work"].map(|name| {
+            stored(
+                name,
+                &format!("{FACTS} INSERT INTO agent_fact VALUES ('{name}', '', '', '2026-12-10');"),
+            )
+        });
+        let broker = serve(
+            dir.path(),
+            &["memory"],
+            stored.into(),
+            move |stdout, printed| {
+                send.try_send((stdout, printed)).unwrap();
+            },
+        );
+        let mut route = participants::shared_route();
+        route.limits.max_capability_calls = 24;
+        let models = ModelScript::new([answer("ready")]);
+        let runner = runner(learned::endpoint(&broker), Arc::clone(&models), 4);
+        let inbound = participants::speaker(1, "hello");
+        let key = (inbound.transport.clone(), inbound.conversation.key());
+        let turn = run_session(
+            Arc::clone(&runner),
+            route,
+            inbound,
+            Arc::new(RecordingDriver::default()),
+        );
+        let mut writers = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(turn, async {
+                for _ in 0..3 {
+                    writers.push(held.recv().await.unwrap());
+                }
+                if stop {
+                    assert!(
+                        runner
+                            .gate
+                            .cancel_for_test(&key, dekopon_agent::CancelSource::Operator)
+                    );
+                } else {
+                    while let Some((mut stdout, printed)) = writers.pop() {
+                        stdout.write_all(printed.as_bytes()).unwrap();
+                    }
+                }
+            });
+        })
+        .await
+        .expect("all three start before any output is released");
+        if stop {
+            assert_eq!(models.requests(), 0);
+            for (mut stdout, _) in writers {
+                assert_eq!(
+                    stdout.write(b"x").unwrap_err().kind(),
+                    std::io::ErrorKind::BrokenPipe
+                );
+            }
+        } else {
+            assert_eq!(
+                listed(&models.prompt(0).last().unwrap().1),
+                format!(
+                    "{HEADING}{HELP}\n- house: about house\n  - house\n- team: about team\n  - team\n- work: about work\n  - work"
+                )
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -233,9 +370,60 @@ async fn long_keys_are_listed_whole_or_marked_as_cut() {
 }
 
 #[tokio::test]
+async fn a_refused_lookup_leaves_its_unused_allowance_for_the_next_memory() {
+    let kept = format!("{FACTS} INSERT INTO agent_fact VALUES ('kept', '', '', '2026-12-10');");
+    for (schema, refusal, calls, keys) in [
+        (kept.as_str(), Some(Refusal::Busy), 8, "\n  - kept"),
+        (&kept, Some(Refusal::Denied), 8, ""),
+        (&kept, Some(Refusal::Denied), 12, "\n  - kept"),
+        ("CREATE TABLE agent_fact(key TEXT)", None, 12, ""),
+    ] {
+        let dir = temporary();
+        let mut house = stored("house", schema);
+        house.refusal = refusal;
+        let broker = memories(dir.path(), &["memory"], vec![house, stored("team", &kept)]);
+        let prompts = room_prompts(&broker, &[1], calls).await;
+        assert_eq!(
+            listed(&prompts[0]),
+            format!("{HEADING}{HELP}\n- house: about house\n- team: about team{keys}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_free_thread_pair_lists_both_memories_in_order() {
+    let dir = temporary();
+    let kept = format!("{FACTS} INSERT INTO agent_fact VALUES ('kept', '', '', '2026-12-10');");
+    let broker = memories(
+        dir.path(),
+        &["memory"],
+        vec![stored("house", &kept), stored("team", &kept)],
+    );
+    let models = ModelScript::new([answer("ready")]);
+    let runner = thread_budget::with_thread_cap(
+        runner(learned::endpoint(&broker), Arc::clone(&models), 4),
+        4,
+    );
+    let _held = runner.shell_threads.reserve::<1>().unwrap();
+    let mut route = participants::shared_route();
+    route.limits.max_capability_calls = 16;
+    run_session(
+        runner,
+        route,
+        participants::speaker(1, "hello"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    assert_eq!(
+        listed(&models.prompt(0).last().unwrap().1),
+        format!("{HEADING}{HELP}\n- house: about house\n  - kept\n- team: about team\n  - kept")
+    );
+}
+
+#[tokio::test]
 async fn listing_keys_leaves_three_quarters_of_the_turns_calls() {
     let kept = format!("{FACTS} INSERT INTO agent_fact VALUES ('kept', '', '', '2026-12-10');");
-    for (calls, keys, runs) in [(8, "\n  - kept", 2), (7, "", 0)] {
+    for (calls, keys, runs) in [(8, "\n  - kept", 1), (7, "", 0)] {
         let dir = temporary();
         let mut broker = memories(
             dir.path(),

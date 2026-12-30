@@ -15,11 +15,14 @@ fn audio_route(base: &str, models: &[(&str, Value)]) -> crate::routes::BoundRout
     config["models"] = models
         .iter()
         .map(|(name, modalities)| {
-            json!({
-                "kind": "openaiCompatible", "name": name, "model": name,
-                "endpoint": format!("{base}/v1"), "stream": false, "timeoutMs": 60_000,
-                "modalities": modalities
-            })
+            (
+                (*name).to_owned(),
+                json!({
+                    "kind": "openaiCompatible", "model": name,
+                    "endpoint": format!("{base}/v1"), "stream": false, "timeoutMs": 60_000,
+                    "modalities": modalities
+                }),
+            )
         })
         .collect();
     config["routes"][0]["failover"] = models
@@ -265,18 +268,18 @@ fn listening_route_within(
     listener: &str,
 ) -> crate::routes::BoundRoute {
     let mut config = document(Path::new("/tmp"));
-    config["models"] = json!([
-        {
-            "kind": "openaiCompatible", "name": "agent", "model": "agent",
+    config["models"] = json!({
+        "agent": {
+            "kind": "openaiCompatible", "model": "agent",
             "endpoint": format!("{agent}/v1"), "stream": false, "timeoutMs": 60_000,
             "modalities": ["image"], "generation": {"maxOutputTokens": 64}
         },
-        {
-            "kind": "openaiCompatible", "name": "listener", "model": "listener",
+        "listener": {
+            "kind": "openaiCompatible", "model": "listener",
             "endpoint": format!("{listener}/v1"), "stream": false, "timeoutMs": timeout_ms,
             "modalities": [{"audio": ["ogg"]}], "generation": {"maxOutputTokens": 10_000}
         }
-    ]);
+    });
     config["routes"][0]["model"] = json!("agent");
     config["listenModels"] = json!({"reviewer": "listener"});
     let mut route = super::failover::chain(config);
@@ -580,13 +583,37 @@ async fn a_failed_listening_call_is_the_tools_error_and_the_turn_goes_on() {
             "{result}"
         );
         assert!(asked.iter().all(|request| audio_parts(request).is_empty()));
-        assert!(capture.text().contains("agent_asset_listen_failed"));
+        assert!(capture.text().contains("agent.asset.listen.failed"));
         ear.peer.finish().await;
     }
 }
 
-#[tokio::test]
-async fn a_listening_answer_that_drops_partway_is_asked_for_again() {
+#[test]
+fn retrying_a_dropped_listening_answer_keeps_the_conversation_id() {
+    let spans = Messages::of(traced(retry_listening()));
+    let sessions = spans.named("gateway.session");
+    let [session] = sessions.as_slice() else {
+        panic!("one voice note")
+    };
+    let id = attribute(session, "gen_ai.conversation.id").unwrap();
+    let calls = spans.named("model.complete");
+    assert_eq!(calls.len(), 4);
+    for (call, model) in calls
+        .into_iter()
+        .zip(["agent", "listener", "listener", "agent"])
+    {
+        assert_eq!(
+            attribute(call, "gen_ai.request.model").as_deref(),
+            Some(model)
+        );
+        assert_eq!(
+            attribute(call, "gen_ai.conversation.id").as_ref(),
+            Some(&id)
+        );
+    }
+}
+
+async fn retry_listening() {
     use super::failover::{answer_events, dropped_after, streamed};
     let ear = Ear::voice().await;
     let (agent, asked) = model_server(vec![listen_call(json!({"id": 1})), answer("A cat.")]);
@@ -620,7 +647,7 @@ async fn a_listening_answer_that_drops_partway_is_asked_for_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_spent_budget_refuses_the_listening_call_before_it_is_sent() {
     const LIMIT: u64 = 20_000;
-    for (already, requests) in [(1, 1), (15_000, 0)] {
+    for (already, requests, shared) in [(1, 1, false), (15_000, 0, false), (1, 0, true)] {
         let ear = Ear::voice().await;
         let (agent, asked) = model_server(vec![
             spending(listen_call(json!({"id": 1})), 1, already),
@@ -628,8 +655,12 @@ async fn a_spent_budget_refuses_the_listening_call_before_it_is_sent() {
         ]);
         let (listener, heard) = model_server(vec![spending(answer("A cat."), 10, 1)]);
         let journal = temporary();
+        let mut runner = ear.runner(journal.path(), LIMIT);
+        if shared {
+            Arc::get_mut(&mut runner).unwrap().metering = model_limit("listener", 10);
+        }
         run_session(
-            ear.runner(journal.path(), LIMIT),
+            runner,
             listening_route(&agent, &listener),
             ear.note.clone(),
             Arc::new(RecordingDriver::default()),
@@ -639,7 +670,9 @@ async fn a_spent_budget_refuses_the_listening_call_before_it_is_sent() {
         let [result] = &tool_results(&asked.lock()[1])[..] else {
             panic!("one tool result");
         };
-        if requests == 0 {
+        if shared {
+            assert!(result.contains("model listener"), "{result}");
+        } else if requests == 0 {
             assert!(
                 result.starts_with("chat-asset:1 was not heard: ") && result.contains("budget"),
                 "{result}"

@@ -51,8 +51,6 @@ pub enum Problem {
         crate::transport::MAX_INBOUND_TEXT_BYTES
     )]
     Notice,
-    #[error("use limits.toolOutput instead")]
-    Retired,
 }
 
 struct Check<'a> {
@@ -302,9 +300,6 @@ impl Strategies {
             route: Some(index),
             problems,
         };
-        if limits.spool_over_bytes.is_some() {
-            check.error("limits.spoolOverBytes", Problem::Retired);
-        }
         if name.is_empty() {
             check.error("strategy", Problem::Missing);
             return Arc::default();

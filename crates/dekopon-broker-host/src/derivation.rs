@@ -286,7 +286,7 @@ mod tests {
         ));
         assert!(!marked(
             AssetOutputs {
-                sent: vec![1],
+                sent: vec![dekopon_broker_protocol::AssetSend::Unnamed(1)],
                 ..one()
             },
             b"done\n"

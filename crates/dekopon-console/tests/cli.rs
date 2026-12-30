@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![allow(
     clippy::unwrap_used,
     clippy::disallowed_methods,
@@ -799,7 +800,7 @@ fn a_console_failure_is_one_line_on_stderr_and_nothing_on_stdout() {
         ),
         (
             run(&fixture, stranger),
-            "the broker refused agent reviewer for drn:slack:user:t0123abc:u7xyz; its log says why under event=broker_capabilities_refused",
+            "the broker refused agent reviewer for drn:slack:user:t0123abc:u7xyz; its log says why under message=broker.capabilities.refused",
         ),
     ] {
         let output = command.arg("echo hi").output().unwrap();

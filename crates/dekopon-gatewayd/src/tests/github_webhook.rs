@@ -94,16 +94,49 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
         .as_object_mut()
         .unwrap()
         .remove("githubEvents");
-    assert!(reports(
-        &load(directory.path(), &bad).await.unwrap_err(),
-        |p| matches!(p, ConfigProblem::InvalidGithubEvents { route: 0 })
+    let config = load(directory.path(), &bad).await.unwrap();
+    assert!(matches!(
+        config.warnings.first(),
+        Some(crate::Warning::NoEvents { route: 0 })
     ));
-    for events in [
-        json!(null),
-        json!([]),
-        json!(["pull_request", "pull_request"]),
-        json!(["unknown"]),
+    for events in [json!([]), json!(["pull_request", "pull_request"])] {
+        bad["routes"][0]["githubEvents"] = events;
+        assert!(
+            load(directory.path(), &bad)
+                .await
+                .unwrap()
+                .warnings
+                .is_empty()
+        );
+    }
+    for receives in [
+        json!({"acme":["issues"],"Acme":["workflow_run"]}),
+        json!({"bad/owner":["issues"]}),
+        json!({"acme":["issues","issues"]}),
     ] {
+        let mut bad = doc.clone();
+        bad["transports"][0]["receives"] = receives;
+        assert!(reports(
+            &load(directory.path(), &bad).await.unwrap_err(),
+            |p| matches!(p, ConfigProblem::InvalidReceives { .. })
+        ));
+    }
+    for receives in [json!(null), json!({"acme":["unknown"]})] {
+        let mut bad = doc.clone();
+        bad["transports"][0]["receives"] = receives;
+        let error = load(directory.path(), &bad).await.unwrap_err();
+        assert!(matches!(error, ConfigError::Decode { .. }), "{error:?}");
+    }
+    for setting in ["all", "failed"] {
+        let mut bad = doc.clone();
+        bad["routes"][0]["githubEvents"] = json!(["workflow_run"]);
+        bad["routes"][0]["githubRunsWithoutPullRequest"] = json!(setting);
+        assert!(matches!(
+            load(directory.path(), &bad).await,
+            Err(ConfigError::Decode { .. })
+        ));
+    }
+    for events in [json!(null), json!(["unknown"])] {
         let mut bad = doc.clone();
         bad["routes"][0]["githubEvents"] = events;
         assert!(load(directory.path(), &bad).await.is_err());
@@ -145,15 +178,26 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
     bad["transports"].as_array_mut().unwrap().push(json!({
         "name": "dev", "kind": "fauxlack", "server": "acme", "bot": "udekopon"
     }));
-    assert!(reports(
-        &load(directory.path(), &bad).await.unwrap_err(),
-        |problem| matches!(problem, ConfigProblem::InvalidGithubEvents { route: 0 })
+    bad["routes"][0]["conversation"] = json!({"kind":["channel"]});
+    let config = load(directory.path(), &bad).await.unwrap();
+    assert!(config.routes[0].github_events.is_none());
+    assert!(matches!(
+        config.warnings.first(),
+        Some(crate::Warning::Unused {
+            key: "githubEvents",
+            ..
+        })
     ));
     let mut bad = doc.clone();
     bad["routes"][0]["memory"] = json!({"mode": "persistent"});
-    assert!(reports(
-        &load(directory.path(), &bad).await.unwrap_err(),
-        |p| matches!(p, ConfigProblem::GithubRequiresOneShot { .. })
+    let config = load(directory.path(), &bad).await.unwrap();
+    assert_eq!(config.routes[0].memory, MemoryPolicy::OneShot);
+    assert!(matches!(
+        config.warnings.first(),
+        Some(crate::Warning::Unused {
+            key: "memory.mode",
+            ..
+        })
     ));
     let mut bad = doc.clone();
     bad["routes"][0]["conversation"]["ids"] = json!(["owner"]);
@@ -161,37 +205,6 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
         &load(directory.path(), &bad).await.unwrap_err(),
         |p| matches!(p, ConfigProblem::InvalidRouteConversation { .. })
     ));
-}
-
-#[tokio::test]
-async fn a_runs_setting_is_refused_on_a_route_that_does_not_list_workflow_run() {
-    let directory = catalog_root();
-    let mut doc = document(directory.path());
-    doc["transports"][0] = json!({"kind": "githubWebhook", "name": "github", "bind": "127.0.0.1:9080", "secretEnv": "PATH"});
-    doc["routes"][0]["transport"] = json!("github");
-    doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
-    doc["routes"][0]["conversation"] =
-        json!({"kind": ["channel"], "container": "owner", "ids": ["owner.repo"]});
-    doc["routes"][0]["githubEvents"] = json!(["workflow_run"]);
-    let mut second = doc["routes"][0].clone();
-    second["conversation"]["ids"] = json!(["owner.other"]);
-    doc["routes"].as_array_mut().unwrap().push(second);
-    for setting in ["all", "failed"] {
-        doc["routes"][1]["githubRunsWithoutPullRequest"] = json!(setting);
-        doc["routes"][1]["githubEvents"] = json!(["workflow_run"]);
-        load(directory.path(), &doc).await.unwrap();
-        doc["routes"][1]["githubEvents"] = json!(["pull_request", "workflow_job"]);
-        assert!(
-            reports(
-                &load(directory.path(), &doc).await.unwrap_err(),
-                |problem| matches!(
-                    problem,
-                    ConfigProblem::GithubRunsWithoutWorkflowRun { route: 1 }
-                )
-            ),
-            "{setting}"
-        );
-    }
 }
 
 async fn signed_github_request(
@@ -217,10 +230,19 @@ async fn take_github_delivery(
     transport: &mut crate::transport::github::GithubTransport,
     posting: impl std::future::Future<Output = reqwest::StatusCode>,
 ) -> Box<InboundMessage> {
+    delivery_with_reason(transport, posting, None).await
+}
+
+async fn delivery_with_reason(
+    transport: &mut crate::transport::github::GithubTransport,
+    posting: impl std::future::Future<Output = reqwest::StatusCode>,
+    reason: Option<&str>,
+) -> Box<InboundMessage> {
     let receive = async {
         let TransportEvent::Delivery(message, ticket) = transport.next().await.unwrap() else {
             panic!("delivery")
         };
+        assert_eq!(ticket.refused(), reason);
         ticket.answer(crate::transport::github::Acked::Ignored);
         message
     };
@@ -277,16 +299,12 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
     transport.connect().await.unwrap();
     let client = reqwest::Client::new();
     let send = |guid, event, repo| signed_reload_delivery(&client, address, guid, event, repo);
-    assert_eq!(
-        send("run-before", "workflow_run", "REPO").await,
-        reqwest::StatusCode::OK
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(30), transport.next())
-            .await
-            .is_err(),
-        "initially unconfigured workflow event must not enter the queue"
-    );
+    delivery_with_reason(
+        &mut transport,
+        send("run-before", "workflow_run", "REPO"),
+        Some("not-listed"),
+    )
+    .await;
     let control_before = take_github_delivery(
         &mut transport,
         send("control-before", "pull_request", "CONTROL"),
@@ -490,18 +508,25 @@ async fn github_signed_mount_dedupes_in_process_but_accepts_after_restart_and_ev
     }
     let run_body =
         serde_json::to_vec(&crate::transport::github::tests::sample("workflow_run")).unwrap();
-    let run_status = post_signed(
-        &client,
-        format!("http://{address}/webhooks/github"),
-        b"secret",
-        run_body,
-        &[
-            ("x-github-delivery", "run-guid"),
-            ("x-github-event", "workflow_run"),
-        ],
+    delivery_with_reason(
+        &mut transport,
+        async {
+            post_signed(
+                &client,
+                format!("http://{address}/webhooks/github"),
+                b"secret",
+                run_body,
+                &[
+                    ("x-github-delivery", "run-guid"),
+                    ("x-github-event", "workflow_run"),
+                ],
+            )
+            .await
+            .status()
+        },
+        Some("not-listed"),
     )
     .await;
-    assert_eq!(run_status.status(), reqwest::StatusCode::OK);
     let mut pending = crate::transport::github::tests::sample("workflow_run");
     pending["action"] = json!("requested");
     pending["workflow_run"]["conclusion"] = Value::Null;
@@ -543,8 +568,7 @@ async fn github_signed_mount_dedupes_in_process_but_accepts_after_restart_and_ev
     )
     .await;
     assert_eq!(evicted.message_id.to_string(), "first");
-    drop(transport);
-    tokio::task::yield_now().await;
+    transport.shutdown_for_test().await;
     let mut restarted = GithubTransport::new(
         "github".into(),
         address,
@@ -568,13 +592,7 @@ async fn github_and_whatsapp_share_one_listener_with_distinct_secrets() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = probe.local_addr().unwrap();
     drop(probe);
-    let wa = whatsapp_transport(
-        "wa",
-        address,
-        "http://127.0.0.1:9",
-        "wa-secret",
-        LivenessSettings::default(),
-    );
+    let wa = whatsapp_transport("wa", address, "http://127.0.0.1:9", "wa-secret");
     let combined = GithubTransport::new(
         "github".into(),
         address,
@@ -590,13 +608,7 @@ async fn github_and_whatsapp_share_one_listener_with_distinct_secrets() {
     assert!(drivers.contains_key("github") && drivers.contains_key("wa"));
     assert!(fetchers.contains_key("wa"));
     assert!(!fetchers.contains_key("github"));
-    let lone = whatsapp_transport(
-        "wa-alone",
-        address,
-        "http://127.0.0.1:9",
-        "wa-secret",
-        LivenessSettings::default(),
-    );
+    let lone = whatsapp_transport("wa-alone", address, "http://127.0.0.1:9", "wa-secret");
     let _lone = crate::register_transport(Box::new(lone), &mut drivers, &mut fetchers, &mut owners);
     assert!(drivers.contains_key("wa-alone") && fetchers.contains_key("wa-alone"));
     combined.connect().await.unwrap();

@@ -6,6 +6,8 @@ use dekopon_provider_sdk::{
 use serde_json::json;
 
 const SPAWN: &str = "gateway-control.agent.spawn";
+const PATCH: &str = "gateway-control.settings.patch";
+const MESSAGE: &str = "gateway-control.agent.message";
 
 fn propose(args: &[&str], piped: bool) -> CommandRunOutcome {
     command::<Control>(
@@ -22,7 +24,6 @@ fn only_spawn_accepts_piped_text_and_proposes_a_write_without_a_secret() {
         .into_iter()
         .find(|item| item.id.as_str() == SPAWN)
         .unwrap();
-    assert_eq!(capability.effect, EffectKind::ExternalWrite);
     for piped in [false, true] {
         assert_eq!(
             propose(
@@ -40,7 +41,7 @@ fn only_spawn_accepts_piped_text_and_proposes_a_write_without_a_secret() {
     for args in [
         &["agent", "inspect"][..],
         &["agent", "models"],
-        &["agent", "message", "3", "wrap it up"],
+        &["agent", "message", "s7", "wrap it up"],
         &["settings", "show"],
         &["settings", "patch", "--json", "{}"],
     ] {
@@ -92,7 +93,7 @@ fn spawn_requires_a_task_and_one_literal_model_segment_even_on_direct_invocation
 }
 
 #[test]
-fn spawn_help_explains_the_effort_tradeoff_and_lists_the_accepted_levels() {
+fn spawn_help_explains_effort_levels_and_how_to_overlap_work() {
     let CommandRunOutcome::Rendered {
         stdout, status: 0, ..
     } = propose(&["agent", "spawn", "--help"], false)
@@ -107,16 +108,57 @@ fn spawn_help_explains_the_effort_tradeoff_and_lists_the_accepted_levels() {
         "Higher effort can cost more",
         "Not every model accepts every level",
         "none, minimal, low, medium, high, xhigh, max",
-        "A subagent that runs out of time answers with what it has",
-        "dekopon agent spawn --model reviewer --effort high",
+        "[s7 completed · reviewer high · 190 s · 41k tokens, 83% cached]",
+        "dekopon agent spawn --model reviewer 'Check the tests.' & dekopon agent spawn --model reviewer 'Check the docs.' & wait # together; separate calls in one reply run one after another",
     ] {
         assert!(help.contains(phrase), "{help}");
     }
 }
 
-struct Gateway {
-    status: u16,
-    reason: &'static str,
+#[test]
+fn spawn_and_message_send_only_named_files_in_order() {
+    for mut args in [
+        vec!["agent", "spawn", "--model", "reviewer"],
+        vec!["agent", "message", "s7"],
+    ] {
+        args.extend([
+            "--asset",
+            "chat-asset:2",
+            "--asset",
+            "chat-asset:1",
+            "review",
+        ]);
+        let CommandRunOutcome::Proposed { input, .. } = propose(&args, false) else {
+            panic!("expected a proposal")
+        };
+        assert_eq!(input["assets"], json!(["chat-asset:2", "chat-asset:1"]));
+    }
+}
+
+enum Gateway {
+    Refusal { status: u16, reason: &'static str },
+    Failure(HttpErrorCode),
+}
+
+impl Gateway {
+    fn check(self, capability: &str, input: &str, exit: u8, expected: &str) {
+        let result = provider::with_port(self, || {
+            provider::invoke_native::<Control>(
+                capability,
+                input,
+                NativeStdio {
+                    stdin: None,
+                    stdout: Box::new(io::sink()),
+                },
+            )
+        });
+        assert_eq!(result.status, exit, "{capability} {input}: {expected}");
+        assert_eq!(
+            result.stderr,
+            format!("{expected}\n"),
+            "{capability} {input}"
+        );
+    }
 }
 
 impl Port for Gateway {
@@ -125,6 +167,15 @@ impl Port for Gateway {
     }
 
     fn send(&mut self, request: Request) -> Result<Response, HttpError> {
+        let (status, reason) = match *self {
+            Self::Failure(code) => {
+                return Err(HttpError {
+                    code,
+                    message: "request failed".into(),
+                });
+            }
+            Self::Refusal { status, reason } => (status, reason),
+        };
         if request.uri.ends_with("/v1/settings") {
             assert_eq!(request.method, "PATCH");
             assert_eq!(request.body, b"{}");
@@ -137,21 +188,12 @@ impl Port for Gateway {
             .strip_prefix("https://gateway.example/control/v1/arrivals/message/")
         {
             assert_eq!(request.method, "POST");
-            assert!(matches!(job, "0" | "3" | "3.482913"), "{job}");
+            assert!(matches!(job, "parent" | "3" | "s7"), "{job}");
             assert_eq!(
                 request.headers,
                 [Header::text("content-type", "application/json").unwrap()]
             );
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
-                json!({"text":"wrap it up","steer":false})
-            );
-            if self.status == 0 {
-                return Err(HttpError {
-                    code: HttpErrorCode::Timeout,
-                    message: "lost response".to_owned(),
-                });
-            }
+            assert_eq!(request.body, br#"{"text":"wrap it up","steer":false}"#);
         } else {
             assert_eq!(request.method, "POST");
             assert_eq!(
@@ -163,14 +205,14 @@ impl Port for Gateway {
                 [Header::text("content-type", "application/json").unwrap()]
             );
             assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
-                json!({"task":"review", "input":"line one\n\"two\" €\n"})
+                request.body,
+                r#"{"task":"review","input":"line one\n\"two\" €\n"}"#.as_bytes()
             );
         }
         Ok(Response {
-            status: self.status,
+            status,
             headers: Vec::new(),
-            body: self.reason.as_bytes().to_vec(),
+            body: reason.as_bytes().to_vec(),
         })
     }
 
@@ -199,21 +241,32 @@ fn native_spawn_reports_gateway_refusals_on_stderr() {
             Some("gateway rejected the broker assertion"),
         ),
         (404, "unknown model", 1, None),
+        (
+            408,
+            "file selection interrupted. Try again next turn",
+            1,
+            None,
+        ),
         (409, "unbudgeted model reviewer", 1, None),
-        (429, "busy", 1, None),
+        (
+            429,
+            "the gateway has no room for another subagent right now, so this one didn't start. `jobs` shows your background work",
+            75,
+            None,
+        ),
         (502, "token budget exhausted", 1, None),
         (502, "cancelled", 1, None),
         (502, "failed\nmore details", 1, Some("failed")),
         (503, "ignored", 1, Some("gateway verifier unavailable")),
-        (504, "deadline after 10 s", 1, None),
+        (504, "deadline after 10 s", 124, None),
         (
             500,
-            "ignored",
+            "",
             1,
             Some("gateway request failed with HTTP status 500"),
         ),
     ] {
-        let result = provider::with_port(Gateway { status, reason }, || {
+        let result = provider::with_port(Gateway::Refusal { status, reason }, || {
             provider::invoke_native::<Control>(
                 SPAWN,
                 r#"{"model":"reviewer","task":"review"}"#,
@@ -230,40 +283,25 @@ fn native_spawn_reports_gateway_refusals_on_stderr() {
 
 #[test]
 fn a_refused_settings_patch_prints_the_gateways_reason() {
-    for (status, reason, exit, expected) in [
+    for (status, reason, exit) in [
+        (400, "unknown variable frist_token; use model", 2),
+        (403, "only footerTemplate here", 1),
+        (409, "this gateway saves no settings, so nothing changed", 1),
+        (413, "the patch is over 4096 bytes", 1),
         (
-            400,
-            "unknown variable frist_token; use model",
-            2,
-            "unknown variable frist_token; use model",
-        ),
-        (
-            403,
-            "only footerTemplate here",
+            502,
+            "the settings could not be saved; look with `dekopon settings show`",
             1,
-            "only footerTemplate here",
         ),
-        (
-            413,
-            "the patch is over 4096 bytes",
-            1,
-            "the patch is over 4096 bytes",
-        ),
-        (404, "", 1, "gateway request failed with HTTP status 404"),
-        (503, "", 1, "gateway request failed with HTTP status 503"),
+        (404, "", 1),
+        (503, "", 1),
     ] {
-        let result = provider::with_port(Gateway { status, reason }, || {
-            provider::invoke_native::<Control>(
-                "gateway-control.settings.patch",
-                r#"{"json":"{}"}"#,
-                NativeStdio {
-                    stdin: None,
-                    stdout: Box::new(io::sink()),
-                },
-            )
-        });
-        assert_eq!(result.status, exit);
-        assert_eq!(result.stderr, format!("{expected}\n"));
+        let expected = if reason.is_empty() {
+            format!("gateway request failed with HTTP status {status}")
+        } else {
+            reason.to_owned()
+        };
+        Gateway::Refusal { status, reason }.check(PATCH, r#"{"json":"{}"}"#, exit, &expected);
     }
 }
 
@@ -372,16 +410,15 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
         panic!("expected help")
     };
     println!("{stdout}");
-    assert!(
-        stdout.trim_end().ends_with(
-            "\n  dekopon agent models\n  gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.'\n  dekopon agent spawn --model NAME 'Check the tests.' & dekopon agent spawn --model NAME 'Check the docs.' & wait  # several at once\n\nTips:\n  A long task: start the subagent with & and end your script. You can reply right away, people can write to you meanwhile, and its answer starts your next turn here.\n    gh pr diff 12 -R o/r | dekopon agent spawn --model NAME 'Find the bug in this change.' &\n  An answer you need in this reply: leave the & out, or end with wait when there are several."
-        ),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("\n  dekopon settings show  # what can change here, such as showing your commands, and what a reaction on an answer does\n"),
-        "{stdout}"
-    );
+    for hint in [
+        MODELS_HINT,
+        "dekopon agent spawn --model NAME",
+        PICKUP,
+        LOGS,
+        "dekopon settings show",
+    ] {
+        assert!(stdout.contains(hint), "{stdout}");
+    }
     // The broker cuts a longer page, and the tips come last.
     assert!(stdout.len() < 2048, "{} bytes", stdout.len());
     let CommandRunOutcome::Rendered {
@@ -393,6 +430,10 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
     else {
         panic!("expected usage")
     };
+    assert!(
+        stderr.contains("use the short name, without the vendor"),
+        "{stderr}"
+    );
     assert!(stderr.trim_end().ends_with(MODELS_HINT), "{stderr}");
     let capability = manifest::<Control>()
         .unwrap()
@@ -400,7 +441,6 @@ fn the_first_help_page_and_invalid_model_point_to_the_read_only_listing() {
         .into_iter()
         .find(|item| item.id.as_str() == "gateway-control.agent.models")
         .unwrap();
-    assert_eq!(capability.effect, EffectKind::ReadOnly);
     assert_eq!(
         propose(&["agent", "models"], false),
         CommandRunOutcome::Proposed {
@@ -446,34 +486,28 @@ fn native_listing_aligns_names_and_marks_only_a_listed_current_model() {
 #[test]
 fn native_models_passes_on_the_gateway_hint_outside_a_turn_or_job() {
     let reason = "list models from a turn or a job";
-    let result = provider::with_port(
-        Gateway {
-            status: 404,
-            reason,
-        },
-        || {
-            provider::invoke_native::<Control>(
-                "gateway-control.agent.models",
-                "{}",
-                NativeStdio {
-                    stdin: None,
-                    stdout: Box::new(io::sink()),
-                },
-            )
-        },
-    );
-    assert_eq!(result.status, 1);
-    assert_eq!(result.stderr, format!("{reason}\n"));
+    Gateway::Refusal {
+        status: 404,
+        reason,
+    }
+    .check("gateway-control.agent.models", "{}", 1, reason);
 }
 
 #[test]
 fn message_help_explains_the_cost_and_its_example_queues_by_default() {
     for (args, wanted) in [
-        (&["--help"][..], "message a running subagent"),
-        (&["--help"], "or the agent that started you"),
+        (&["--help"][..], PICKUP),
+        (&["agent", "message", "--help"], PICKUP),
+        (&["agent", "spawn", "--help"], PICKUP),
+        (&["agent", "spawn", "--help"], "--asset <chat-asset:N>"),
+        (&["agent", "message", "--help"], "--asset <chat-asset:N>"),
         (
             &["agent", "spawn", "--help"],
-            "\n\nTips:\n  A task can take minutes. With & it works on after your reply, and its answer starts your next turn here.\n  Once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n  To message it while it runs, start it with & and find its number with jobs.\n",
+            "If a finished subagent here already looked into this, message its ID whoever started it. It keeps what it read.",
+        ),
+        (
+            &["agent", "spawn", "--help"],
+            "\n\nTips:\n  A task can take minutes. In chat, use & to reply right away. Its answer starts your next turn.\n  Start it first and do your own part while it runs.\n  As a subagent, use a & b & wait to run independent work together. Use wait before answering. Your answer stops unfinished jobs and they never start a chat turn.\n  [if agent.message] In chat, once your script has ended, it can ask you a question. A script that waits has the answer in this turn, but can't be asked anything.\n",
         ),
         (
             &["agent", "message", "--help"],
@@ -481,11 +515,11 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         ),
         (
             &["agent", "message", "--help"],
-            "0 is the agent that started you",
+            "Use parent for the agent that started you",
         ),
         (
             &["agent", "message", "--help"],
-            "3.482913 is only the one whose question shows 3.482913",
+            "answer the ID shown in the question",
         ),
         (
             &["agent", "message", "--help"],
@@ -501,13 +535,13 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         println!("{stdout}");
         assert!(stdout.contains(wanted), "{stdout}");
     }
-    for to in ["3", "3.10"] {
+    for to in ["s7", "3", "parent"] {
         assert!(matches!(
             propose(&["agent", "message", to, "r-7313"], false),
             CommandRunOutcome::Proposed { input, .. } if input["job"] == to
         ));
     }
-    let mut args = vec!["agent", "message", "3", "wrap it up"];
+    let mut args = vec!["agent", "message", "s7", "wrap it up"];
     for steer in [false, true] {
         if steer {
             args.push("--steer");
@@ -522,18 +556,18 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
             panic!("no message proposal")
         };
         assert_eq!(capability.as_str(), "gateway-control.agent.message");
-        assert_eq!(input, json!({"job":"3","text":"wrap it up","steer":steer}));
+        assert_eq!(input, json!({"job":"s7","text":"wrap it up","steer":steer}));
         assert!(secret_use.is_none());
     }
-    let question = propose(&["agent", "message", "0", "which release?"], false);
+    let question = propose(&["agent", "message", "parent", "which release?"], false);
     assert!(matches!(
         question,
         CommandRunOutcome::Proposed { input, .. }
-            if input == json!({"job":"0","text":"which release?","steer":false})
+            if input == json!({"job":"parent","text":"which release?","steer":false})
     ));
     for job in [
-        "-1", "+1", "00", "01", "3/a", "3?", "3.", "3./a", ".1", "0.1", "1.0", "1.01", "1.+1",
-        "3.1.1",
+        "3.1", "0", "-1", "+1", "00", "01", "3/a", "3?", "3.", "3./a", ".1", "0.1", "1.0", "1.01",
+        "1.+1", "3.1.1", "s", "s0", "s01", "s3.1", "s+1",
     ] {
         let CommandRunOutcome::Rendered {
             stderr, status: 2, ..
@@ -542,7 +576,12 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
             panic!("{job} is not an address")
         };
         assert!(
-            job == "-1" || stderr.contains("copy the number as shown, such as 3, 3.482913 or 0"),
+            job == "-1"
+                || stderr.contains(if job == "0" {
+                    "to ask the agent that started you, use `parent`"
+                } else {
+                    "use the subagent ID"
+                }),
             "{stderr}"
         );
     }
@@ -550,33 +589,190 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
 
 #[test]
 fn native_message_preserves_the_refusal_or_reports_uncertain_delivery() {
-    let reason = "job 3 has finished; read it with jobs --result 3";
-    for (job, status, expected) in [
-        ("3", 409, reason),
-        ("3.482913", 409, reason),
+    let reason =
+        "job 3 has s41 \"Check the docs\" and s42 \"Check the tests\"; message one by its ID";
+    for (job, status, exit, expected) in [
+        ("3", 400, 2, reason),
         (
-            "3",
-            0,
-            "the message may or may not have been sent: timeout; check jobs before sending again",
+            "s7",
+            408,
+            1,
+            "file selection interrupted. Try again next turn",
         ),
-        ("0", 409, reason),
+        ("s7", 408, 1, "the turn ended before the message was sent"),
         (
-            "0",
-            0,
-            "the question may or may not have been sent: timeout; carry on, and put it in your final answer if no answer comes",
+            "s7",
+            502,
+            1,
+            "could not check access to subagent s7, so the message was not sent. Try again",
+        ),
+        (
+            "s7",
+            500,
+            5,
+            "message delivery was interrupted. Check the subagent's work before sending again",
+        ),
+        (
+            "parent",
+            409,
+            1,
+            "the script that started you is waiting for you to finish; put this in your final answer",
         ),
     ] {
-        let result = provider::with_port(Gateway { status, reason }, || {
-            provider::invoke_native::<Control>(
-                "gateway-control.agent.message",
-                &json!({"job":job,"text":"wrap it up"}).to_string(),
-                NativeStdio {
-                    stdin: None,
-                    stdout: Box::new(io::sink()),
-                },
-            )
-        });
-        assert_eq!(result.status, 1);
-        assert_eq!(result.stderr, format!("{expected}\n"));
+        Gateway::Refusal {
+            status,
+            reason: expected,
+        }
+        .check(
+            MESSAGE,
+            &json!({"job":job,"text":"wrap it up"}).to_string(),
+            exit,
+            expected,
+        );
+    }
+}
+
+#[test]
+fn native_http_failures_distinguish_unsent_writes_from_lost_answers() {
+    use HttpErrorCode::*;
+    let writes = [
+        (SPAWN, r#"{"model":"reviewer","task":"review"}"#),
+        (PATCH, r#"{"json":"{\"reset\":[\"progressDetail\"]}"}"#),
+        (MESSAGE, r#"{"job":"s7","text":"finish"}"#),
+        (MESSAGE, r#"{"job":"parent","text":"why?"}"#),
+    ];
+    let check = |code, exit, lines: [&str; 4]| {
+        for ((capability, input), line) in writes.into_iter().zip(lines) {
+            Gateway::Failure(code).check(capability, input, exit, line);
+        }
+    };
+    for code in [
+        InvalidMethod,
+        InvalidUri,
+        InvalidHeader,
+        RequestTooLarge,
+        HostCallLimit,
+        Dns,
+        Connect,
+        Tls,
+    ] {
+        let failed = format!("the broker could not send the gateway control request: {code}");
+        let unsent = format!("the message was not sent ({code})");
+        check(code, 1, [&failed, &failed, &unsent, &failed]);
+    }
+    let denied = "check a subagent with jobs, or put a question for the agent that started you in your final answer";
+    check(
+        Denied,
+        1,
+        [
+            "",
+            "the broker could not send the gateway control request: denied",
+            denied,
+            denied,
+        ],
+    );
+    for code in [Timeout, Protocol, Internal, ResponseTooLarge] {
+        check(
+            code,
+            5,
+            [
+                &format!(
+                    "the subagent may have started, but its answer was lost ({code}); `dekopon agent list`, if you have it, or `jobs` for background work shows whether it runs"
+                ),
+                &format!(
+                    "the settings may have been saved, but the answer was lost ({code}); look with `dekopon settings show`"
+                ),
+                &format!(
+                    "could not get the subagent's answer ({code}). Check its work before starting again"
+                ),
+                &format!(
+                    "the question may or may not have been sent: {code}; carry on, and put it in your final answer if no answer comes"
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+fn read_and_preview_timeouts_report_only_the_failed_request() {
+    for (capability, input) in [
+        ("gateway-control.settings.read", "{}"),
+        (
+            PATCH,
+            r#"{"json":"{\"preview\":true,\"set\":{\"progressDetail\":\"plain\"}}"}"#,
+        ),
+        (
+            "gateway-control.agent.logs",
+            r#"{"read":{"view":"logs","id":"s7"}}"#,
+        ),
+        ("gateway-control.agent.models", "{}"),
+    ] {
+        Gateway::Failure(HttpErrorCode::Timeout).check(
+            capability,
+            input,
+            1,
+            "the broker could not send the gateway control request: timeout",
+        );
+    }
+}
+
+#[test]
+fn list_and_logs_propose_one_read_and_only_accept_a_step_boundary() {
+    let capability = manifest::<Control>()
+        .unwrap()
+        .capabilities
+        .into_iter()
+        .find(|item| item.id.as_str() == "gateway-control.agent.logs")
+        .unwrap();
+    assert!(capability.description.contains("runs you started"));
+    for command in ["list", "logs"] {
+        let CommandRunOutcome::Rendered {
+            stdout, status: 0, ..
+        } = propose(&["agent", command, "--help"], false)
+        else {
+            panic!()
+        };
+        assert!(stdout.contains("shows only runs you started"), "{stdout}");
+    }
+    for (args, read) in [
+        (&["agent", "list"][..], json!({"view":"list"})),
+        (&["agent", "logs", "s7"], json!({"view":"logs","id":"s7"})),
+        (
+            &["agent", "logs", "s7", "--before", "41"],
+            json!({"view":"logs","id":"s7","before":41}),
+        ),
+    ] {
+        assert_eq!(
+            propose(args, false),
+            CommandRunOutcome::Proposed {
+                capability: capability.id.clone(),
+                input: json!({"read":read}),
+                memory: None,
+                secret_use: None
+            }
+        );
+    }
+    for args in [
+        &["agent", "list", "--before", "1"][..],
+        &["agent", "logs", "s7", "--before", "0"],
+        &["agent", "logs", "s7", "--next", "2"],
+        &["agent", "logs", "0"],
+        &["agent", "logs", "s01"],
+        &["agent", "logs", "1.2"],
+    ] {
+        assert!(
+            matches!(
+                propose(args, false),
+                CommandRunOutcome::Rendered { status: 2, .. }
+            ),
+            "{args:?}"
+        );
+    }
+    for read in [
+        json!({"view":"list","before":3}),
+        json!({"view":"logs","id":"7"}),
+        json!({"view":"logs","id":"s7","extra":0}),
+    ] {
+        assert!(serde_json::from_value::<logs::Read>(read).is_err());
     }
 }

@@ -25,8 +25,24 @@ use crate::{
 
 const LAPSE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_TICKETS: usize = 1024;
-pub(crate) const LEAVE: &str = "dekopon-provider-follow.leave";
-pub(crate) const STAY: &str = "dekopon-provider-follow.stay";
+pub(crate) const LEAVE: &str = dekopon_agent::BrokerLeg::LEAVE;
+pub(crate) const STAY: &str = dekopon_agent::BrokerLeg::STAY;
+
+pub(crate) fn receipt_time(received: tokio::time::Instant) -> SystemTime {
+    SystemTime::now()
+        .checked_sub(received.elapsed())
+        .unwrap_or(UNIX_EPOCH)
+}
+
+pub(crate) fn message_time(message: &InboundMessage) -> SystemTime {
+    // All lines read in one catch-up share a receipt, so order them by their original timestamps.
+    if message.tracking.missed().is_some()
+        && let Some(sent) = message.tracking.line().and_then(|line| line.sent())
+    {
+        return sent;
+    }
+    receipt_time(message.received_at)
+}
 
 pub(crate) struct Overheard<'a>(pub &'a InboundMessage);
 
@@ -121,6 +137,7 @@ impl Marked {
 struct Leaving {
     invitation: MarkerSeq,
     home: FollowHome,
+    stopped_at: Option<SystemTime>,
     save: Save,
 }
 
@@ -148,6 +165,32 @@ pub(crate) enum FollowError {
 }
 
 impl FollowError {
+    fn refusal(self) -> CapabilityCallResult {
+        let error = match self {
+            Self::Leaving => {
+                return CapabilityCallResult::Exited {
+                    status: std::num::NonZeroU8::MIN.saturating_add(74),
+                    stderr: "a leave from this chat is still being saved. It takes a moment."
+                        .to_owned(),
+                };
+            }
+            Self::Absent => {
+                "this follow has ended. A message that mentions you can start it again."
+            }
+            Self::Full => "this gateway already follows as many chats as it can.",
+            Self::Store | Self::Clock => "the follow could not be saved.",
+            Self::Stopped => {
+                "not following this chat: after this request somebody here said stop \
+                             or mute, or gave a thumbs-down. The next message that mentions you \
+                             can start a follow again."
+            }
+        };
+        CapabilityCallResult::Failed {
+            error: error.to_owned(),
+            detail: None,
+        }
+    }
+
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Store => "store",
@@ -451,10 +494,11 @@ impl FollowTable {
         let invited = self.stay(key, home, now, route, by);
         match &invited {
             Ok(_) => tracing::info!(
-                audit.event = "gateway.follow",
+                name: "gateway.follow",
+                { audit.event = "gateway.follow",
                 operation,
                 cause = by.cause(),
-                route,
+                route },
                 "gateway.follow"
             ),
             Err(error) => by.refused(route, *error),
@@ -476,8 +520,11 @@ impl FollowTable {
             Inviter::Answer { .. } => None,
         };
         let leaving = self.leaving.lock();
-        if leaving.contains_key(key) {
-            return Err(FollowError::Leaving);
+        if let Some(entry) = leaving.get(key) {
+            return Err(match entry.save {
+                Save::Running(_) => FollowError::Leaving,
+                Save::Failed => FollowError::Store,
+            });
         }
         let mut resident = self.resident.lock();
         if let Some(expected) = expected
@@ -495,9 +542,10 @@ impl FollowTable {
         for (old, _) in &lapsed {
             if resident.remove(old).is_some() {
                 tracing::info!(
-                    audit.event = "gateway.follow",
+                    name: "gateway.follow",
+                    { audit.event = "gateway.follow",
                     operation = "banished",
-                    cause = "lapse",
+                    cause = "lapse" },
                     "gateway.follow"
                 );
             }
@@ -573,18 +621,27 @@ impl FollowTable {
         self.persist_leave(key, None)
     }
 
+    pub(crate) fn stop_bids(&self, key: &str, at: SystemTime) -> Result<(), FollowError> {
+        if let Some(store) = &self.store {
+            store
+                .stop_bids(key, at)
+                .map_err(|StoreFailed| FollowError::Store)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish_group_stop(&self, key: &str, invitation: u64) -> Result<(), FollowError> {
         let _disk = self.disk.lock();
         self.persist_leave(key, Some(invitation))
     }
 
     fn persist_leave(&self, key: &str, expected: Option<u64>) -> Result<(), FollowError> {
-        let home = self.leaving.lock().get(key).and_then(|leaving| {
+        let pending = self.leaving.lock().get(key).and_then(|leaving| {
             expected
                 .is_none_or(|id| id == leaving.invitation.0)
-                .then(|| leaving.home.clone())
+                .then(|| (leaving.home.clone(), leaving.stopped_at))
         });
-        let Some(home) = home else {
+        let Some((home, stopped_at)) = pending else {
             return Ok(());
         };
         if let Some(store) = &self.store {
@@ -592,7 +649,7 @@ impl FollowTable {
                 FollowHome::Conversation(owner) => Some(owner),
                 FollowHome::Retained | FollowHome::Memory => None,
             };
-            if let Err(StoreFailed) = store.leave_follow(key, owner) {
+            if let Err(StoreFailed) = store.leave_follow(key, owner, stopped_at) {
                 if let Some(leaving) = self.leaving.lock().get_mut(key) {
                     leaving.save = Save::Failed;
                 }
@@ -605,11 +662,16 @@ impl FollowTable {
     }
 
     pub(crate) fn suspend(&self, key: &str) -> bool {
-        self.suspend_if(key, |_| true)
+        self.suspend_if(key, None, |_| true)
     }
 
+    #[cfg(test)]
     pub(crate) fn suspend_invitation(&self, key: &str, invitation: u64) -> bool {
-        self.suspend_if(key, |entry| {
+        self.suspend_invitation_at(key, invitation, SystemTime::now())
+    }
+
+    pub(crate) fn suspend_invitation_at(&self, key: &str, invitation: u64, at: SystemTime) -> bool {
+        self.suspend_if(key, Some(at), |entry| {
             if entry.invitation.0 == invitation {
                 entry.cancel.cancel();
                 true
@@ -620,10 +682,15 @@ impl FollowTable {
     }
 
     pub(crate) fn suspend_lapsed(&self, key: &str, now: SystemTime) -> bool {
-        self.suspend_if(key, |entry| entry.marker.until_ms <= millis(now))
+        self.suspend_if(key, None, |entry| entry.marker.until_ms <= millis(now))
     }
 
-    fn suspend_if(&self, key: &str, eligible: impl FnOnce(&Marked) -> bool) -> bool {
+    fn suspend_if(
+        &self,
+        key: &str,
+        stopped_at: Option<SystemTime>,
+        eligible: impl FnOnce(&Marked) -> bool,
+    ) -> bool {
         let mut leaving = self.leaving.lock();
         let mut resident = self.resident.lock();
         if !resident.get(key).is_some_and(eligible) {
@@ -637,6 +704,7 @@ impl FollowTable {
             Leaving {
                 invitation: marked.invitation,
                 home: marked.home,
+                stopped_at,
                 save: Save::Running(watch::Sender::new(())),
             },
         );
@@ -907,17 +975,16 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
         secret_use: Option<&dekopon_core::SecretUseProposal>,
         result: CapabilityCallResult,
     ) -> CapabilityCallResult {
-        let stay = capability == STAY
-            && secret_use.is_none()
-            && input.as_object().is_some_and(serde_json::Map::is_empty);
-        let leave = capability == LEAVE
-            && secret_use.is_none()
-            && input.as_object().is_some_and(serde_json::Map::is_empty);
-        if leave
-            && matches!(
+        if secret_use.is_some()
+            || !input.as_object().is_some_and(serde_json::Map::is_empty)
+            || !matches!(
                 result,
                 CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
             )
+        {
+            return result;
+        }
+        if capability == LEAVE
             && let Some((_, key, _, _)) = &self.ticket
         {
             *self.leave.lock() = Some(target);
@@ -925,53 +992,45 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
                 file.leaves(key);
             }
         }
-        if stay
-            && matches!(
-                result,
-                CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_)
-            )
-            && let Some((table, key, home, route)) = &self.ticket
-        {
+        if capability == STAY {
+            let turn = match &self.role {
+                FollowRole::Asker(turn) => turn,
+                FollowRole::Joined => return CapabilityCallResult::Exited {
+                    status: std::num::NonZeroU8::MIN.saturating_add(125),
+                    stderr: "follow: only the person who started this turn can ask for a follow. Nothing changed.".to_owned(),
+                },
+            };
+            let Some((table, key, home, route)) = &self.ticket else {
+                return result;
+            };
             let expected = target.invitation().or(self.admission);
             let invite = |asked_at| {
                 let by = Inviter::Agent { expected, asked_at };
                 table.invite(key, home.clone(), *route, by)
             };
-            let invited = match &self.role {
-                FollowRole::Asker(Some(turn)) => turn.stay(*route, invite),
-                FollowRole::Asker(None) => invite(None),
-                FollowRole::Joined => return result,
+            let invited = match turn {
+                Some(turn) => turn.stay(*route, invite),
+                None => invite(None),
             };
             match invited {
                 Ok(pending) => {
-                    self.pending.lock().push(pending);
                     if let Some(file) = &self.file {
                         file.follows(key);
                     }
+                    self.pending.lock().push(pending);
                 }
-                Err(error) => {
-                    let error = match error {
-                        FollowError::Stopped => {
-                            "not following this chat: after this request somebody here said stop \
-                             or mute, or gave a thumbs-down. The next message that mentions you \
-                             can start a follow again."
-                        }
-                        FollowError::Store
-                        | FollowError::Full
-                        | FollowError::Leaving
-                        | FollowError::Absent
-                        | FollowError::Clock => "follow marker was not persisted",
-                    };
-                    return CapabilityCallResult::Failed {
-                        error: error.to_owned(),
-                        detail: None,
-                    };
-                }
+                Err(error) => return error.refusal(),
             }
         }
         result
     }
 }
+
+#[cfg(test)]
+const AGENT: Inviter = Inviter::Agent {
+    expected: None,
+    asked_at: None,
+};
 
 #[cfg(test)]
 impl FollowTable {
@@ -981,18 +1040,13 @@ impl FollowTable {
         home: FollowHome,
         now: SystemTime,
     ) -> Result<(), FollowError> {
-        self.stay(
-            key,
-            home,
-            now,
-            0,
-            Inviter::Agent {
-                expected: None,
-                asked_at: None,
-            },
-        )?
-        .write();
+        self.stay(key, home, now, 0, AGENT)?.write();
         Ok(())
+    }
+
+    #[track_caller]
+    pub(crate) fn hold_writes_for_test(&self) -> dekopon_concurrency::MutexGuard<'_, ()> {
+        self.disk.lock()
     }
 
     pub(crate) fn writing_for_test(&self) -> bool {
@@ -1384,18 +1438,19 @@ mod tests {
             ResultLeg(CapabilityCallResult::Succeeded),
             ticket(&table, &key),
         );
-        assert!(matches!(
-            call(
-                &success.for_joined(ResultLeg(CapabilityCallResult::Succeeded)),
-                STAY,
-                json!({})
-            ),
+        let joined = success.for_joined(ResultLeg(CapabilityCallResult::Succeeded));
+        assert_eq!(
+            call(&joined, STAY, json!({})),
+            CapabilityCallResult::Exited {
+                status: 126.try_into().unwrap(),
+                stderr: "follow: only the person who started this turn can ask for a follow. Nothing changed.".into(),
+            }
+        );
+        assert_eq!(
+            call(&joined, LEAVE, json!({})),
             CapabilityCallResult::Succeeded
-        ));
-        assert!(matches!(
-            call(&success, "dekopon-provider-follow.leave", json!({})),
-            CapabilityCallResult::Succeeded
-        ));
+        );
+        assert!(success.leave_request().lock().is_some());
         assert!(matches!(
             call(
                 &success,
@@ -1419,7 +1474,7 @@ mod tests {
         for pending in std::mem::take(&mut *success.pending_follows().lock()) {
             pending.write();
         }
-        drop((denied, success));
+        drop((denied, joined, success));
         assert!(matches!(
             reloaded(dir.path(), store, table, &key, SystemTime::now()),
             FollowTicket::Active { .. }
@@ -1481,6 +1536,30 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_stay_says_why_and_only_a_pending_leave_invites_a_retry() {
+        for (cause, message) in [
+            (
+                FollowError::Absent,
+                "this follow has ended. A message that mentions you can start it again.",
+            ),
+            (
+                FollowError::Full,
+                "this gateway already follows as many chats as it can.",
+            ),
+            (FollowError::Store, "the follow could not be saved."),
+            (FollowError::Clock, "the follow could not be saved."),
+        ] {
+            assert_eq!(
+                cause.refusal(),
+                CapabilityCallResult::Failed {
+                    error: message.to_owned(),
+                    detail: None
+                }
+            );
+        }
+    }
+
+    #[test]
     fn a_banished_ticket_cannot_be_reinvited_before_marker_removal() {
         let (_dir, _store, table) = follow_table();
         let now = SystemTime::now();
@@ -1492,8 +1571,56 @@ mod tests {
             table.stay_and_write(&key, home(), now),
             Err(FollowError::Leaving)
         ));
+        let invoker = FollowInvoker::new(
+            ResultLeg(CapabilityCallResult::Succeeded),
+            ticket(&table, &key),
+        );
+        assert_eq!(
+            call(&invoker, STAY, json!({})),
+            CapabilityCallResult::Exited {
+                status: 75.try_into().unwrap(),
+                stderr: "a leave from this chat is still being saved. It takes a moment.".into(),
+            }
+        );
         table.leave(&key).unwrap();
         assert!(table.stay_and_write(&key, home(), now).is_ok());
+    }
+
+    #[test]
+    fn a_failed_stop_time_rolls_back_the_removal_and_can_be_retried_after_restart() {
+        let (dir, store, table) = follow_table();
+        let now = SystemTime::now();
+        let key = "a".repeat(64);
+        table
+            .stay_and_write(&key, FollowHome::Retained, now)
+            .unwrap();
+        let id = table.invited(&key).unwrap().0;
+        assert!(table.suspend_invitation(&key, id));
+        store.hold_for_test().execute_batch(
+            "CREATE TEMP TRIGGER fail_stop BEFORE INSERT ON meta WHEN NEW.name GLOB 'follow-stop/*'
+             BEGIN SELECT RAISE(ABORT, 'denied'); END;",
+        ).unwrap();
+        assert_eq!(table.finish_group_stop(&key, id), Err(FollowError::Store));
+        assert!(store.has_failed());
+        drop((table, store));
+
+        let store = acquire(dir.path());
+        assert!(store.meta_for_test("follow-stop/").is_empty());
+        let restored = store.restore(now).unwrap();
+        let table = FollowTable::restored(
+            Some(Arc::clone(&store)),
+            restored
+                .follows
+                .into_iter()
+                .map(|(_, row)| (FollowHome::Retained, row))
+                .collect(),
+            now,
+        );
+        let id = table.invited(&key).unwrap().0;
+        assert!(table.suspend_invitation(&key, id));
+        table.finish_group_stop(&key, id).unwrap();
+        assert!(store.restore(now).unwrap().follows.is_empty());
+        assert_eq!(store.meta_for_test("follow-stop/").len(), 1);
     }
 
     #[tokio::test]
@@ -1520,7 +1647,7 @@ mod tests {
             .expect("nothing waits for a save that has failed");
         assert!(matches!(
             table.stay_and_write(&key, home(), now),
-            Err(FollowError::Leaving)
+            Err(FollowError::Store)
         ));
     }
 
@@ -1811,18 +1938,7 @@ mod tests {
         }
         let fresh = "f".repeat(64);
         let (capture, _guard) = crate::tests::capture_spans();
-        let pending = table
-            .stay(
-                &fresh,
-                home(),
-                now,
-                0,
-                Inviter::Agent {
-                    expected: None,
-                    asked_at: None,
-                },
-            )
-            .unwrap();
+        let pending = table.stay(&fresh, home(), now, 0, AGENT).unwrap();
         let swept = capture.events_where(
             "dekopon_gatewayd",
             &[("audit.event", "gateway.follow"), ("cause", "lapse")],
@@ -1848,30 +1964,8 @@ mod tests {
         let now = SystemTime::now();
         let key = "a".repeat(64);
         lapse(&table, &key, now);
-        let first = table
-            .stay(
-                &"b".repeat(64),
-                home(),
-                now,
-                0,
-                Inviter::Agent {
-                    expected: None,
-                    asked_at: None,
-                },
-            )
-            .unwrap();
-        let second = table
-            .stay(
-                &key,
-                home(),
-                now,
-                1,
-                Inviter::Agent {
-                    expected: None,
-                    asked_at: None,
-                },
-            )
-            .unwrap();
+        let first = table.stay(&"b".repeat(64), home(), now, 0, AGENT).unwrap();
+        let second = table.stay(&key, home(), now, 1, AGENT).unwrap();
         second.write();
         first.write();
         assert!(matches!(
@@ -1904,17 +1998,8 @@ mod tests {
             let (sent, stayed) = std::sync::mpsc::sync_channel(1);
             let (staying, staying_key) = (&table, &key);
             let staying = scope.spawn(move || {
-                sent.send(staying.stay(
-                    staying_key,
-                    home(),
-                    now,
-                    0,
-                    Inviter::Agent {
-                        expected: None,
-                        asked_at: None,
-                    },
-                ))
-                .unwrap()
+                sent.send(staying.stay(staying_key, home(), now, 0, AGENT))
+                    .unwrap()
             });
             let pending = stayed.recv_timeout(Duration::from_secs(2));
             assert!(table.writing_for_test());

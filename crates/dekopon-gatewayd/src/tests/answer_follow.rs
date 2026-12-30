@@ -263,14 +263,12 @@ impl Room {
         responses: Vec<ResponseEnvelope>,
         models: impl ModelFactory + 'static,
     ) -> Self {
-        let agent = SlackExperience::Agent;
         let responses = responses.into_iter().map(plain_response).collect();
-        Self::open_as(directory, agent, frames, responses, models, None).await
+        Self::open_as(directory, frames, responses, models, None).await
     }
 
     async fn open_as(
         directory: &Path,
-        experience: SlackExperience,
         frames: Vec<Value>,
         responses: Vec<(ResponseEnvelope, Vec<std::os::fd::OwnedFd>)>,
         models: impl ModelFactory + 'static,
@@ -282,7 +280,7 @@ impl Room {
         doc["routes"][0]["conversation"] = json!({"kind": "any"});
         doc["routes"][0]["memory"] = json!({"mode": "persistent"});
         doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
-            "appTokenEnv": "APP", "botTokenEnv": "BOT", "indicators": {"mode": "native"}});
+            "appTokenEnv": "APP", "botTokenEnv": "BOT"});
         doc["sessions"] = json!({"memory": {"path": directory.join("journal")},
             "assets": {"path": directory.join("assets")},
             "durable": {"path": directory.join("state").join("state.sqlite")}});
@@ -307,8 +305,7 @@ impl Room {
             uploads,
         ));
         base.set(http.base.clone()).unwrap();
-        let mut transport = slack_with(&http.base, experience, LivenessConfig::default())
-            .with_generation(generation.clone());
+        let mut transport = slack(&http.base).with_generation(generation.clone());
         let identity = transport.connect().await.unwrap();
         let broker_directory = temporary();
         let (broker, asked) =
@@ -390,10 +387,11 @@ impl Room {
                 received_at,
             ),
             TransportEvent::Connected { .. }
-            | TransportEvent::SlackCatchup { .. }
+            | TransportEvent::Catchup { .. }
             | TransportEvent::LateForward(_)
             | TransportEvent::Delivery(..)
             | TransportEvent::CancelRequested(_)
+            | TransportEvent::Probe(_)
             | TransportEvent::Question(_) => panic!("neither a line nor a thumbs-down"),
         }
     }
@@ -440,7 +438,7 @@ impl Room {
     }
 
     fn ticket(&self, message: &InboundMessage) -> FollowTicket {
-        let key = self.routes.routes()[0].follow_key(&message.conversation);
+        let key = self.routes.first_route().follow_key(&message.conversation);
         self.table.ticket(&key, SystemTime::now())
     }
 
@@ -497,15 +495,12 @@ fn said_once(prompt: &[(String, String)], text: &str, case: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_answer_to_a_tag_lets_a_second_persons_untagged_reply_start_a_turn() {
-    for (place, experience) in PLACES.into_iter().flat_map(|place| {
-        [SlackExperience::Agent, SlackExperience::Classic].map(|kind| (place, kind))
-    }) {
-        let case = format!("{place:?} {experience:?}");
+    for place in PLACES {
+        let case = format!("{place:?}");
         let directory = temporary();
         let models = ModelScript::new([answer("409."), answer("When a precondition failed.")]);
         let mut room = Room::open_as(
             directory.path(),
-            experience,
             vec![
                 place.tag(ALICE, ASKED),
                 place.reply(BOB, SECOND, "and when would you pick 412 instead?"),
@@ -692,7 +687,6 @@ async fn a_reply_posted_while_slack_is_asked_where_an_answers_file_landed_starts
         ]);
         let mut room = Room::open_as(
             directory.path(),
-            SlackExperience::Agent,
             vec![
                 place.tag(ALICE, ASKED),
                 place.reply(BOB, SECOND, "and 412?"),
@@ -1031,7 +1025,6 @@ async fn a_question_with_buttons_is_an_answer_that_starts_a_follow() {
     let (_release, held) = std::sync::mpsc::channel();
     let mut room = Room::open_as(
         directory.path(),
-        SlackExperience::Agent,
         vec![place.tag(ALICE, ASKED)],
         stays(1).into_iter().map(plain_response).collect(),
         ModelScript::new([script_call("ask 'Which one?' 409 412")]),
@@ -1124,7 +1117,7 @@ async fn only_a_delivered_answer_to_a_persons_tag_starts_a_follow() {
         ),
         (
             "pressed choice",
-            from(MessageId::QuestionAnswer(SECOND.to_owned())),
+            from(MessageId::question_answer(SECOND.to_owned(), None)),
             ok(),
             false,
         ),
@@ -1547,7 +1540,7 @@ async fn a_line_that_nobody_listens_to_is_not_logged_above_debug() {
     let ignored = capture.events_where(
         "dekopon_gatewayd",
         &[
-            ("event", "gateway_message_ignored"),
+            ("message", "gateway.message.ignored"),
             ("reason", "not-addressed"),
         ],
     );
@@ -1607,9 +1600,9 @@ async fn a_late_preview_goes_as_quietly_as_the_line_it_belongs_to() {
     let (capture, _guard) = capture_spans();
     release.send(()).unwrap();
     room.settle().await;
-    let named = |event| capture.events_where("dekopon_gatewayd", &[("event", event)]);
-    assert_eq!(named("gateway_message_ignored").len(), 2);
-    assert_eq!(named("gateway_untagged_line_dropped").len(), 0);
+    let named = |event| capture.events_where("dekopon_gatewayd", &[("message", event)]);
+    assert_eq!(named("gateway.message.ignored").len(), 2);
+    assert_eq!(named("gateway.untagged_line.dropped").len(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

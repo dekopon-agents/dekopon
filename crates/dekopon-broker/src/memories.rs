@@ -299,6 +299,7 @@ impl Broker {
                         self.authorize_capability(
                             context,
                             set.policy_target(capability, Some(name)),
+                            None,
                         )
                         .allowed
                     })

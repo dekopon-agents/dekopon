@@ -3,7 +3,6 @@ use std::ops::ControlFlow;
 use aws_smithy_eventstream::frame::{DecodedFrame, MessageFrameDecoder};
 use aws_smithy_types::event_stream::Message;
 use bytes::BytesMut;
-use dekopon_model_token_governor::ModelUsage;
 use serde::Deserialize;
 
 use crate::{
@@ -15,6 +14,7 @@ use crate::{
     model::{AssistantTurn, ModelFunctionCall, ModelToolCall},
     sse::MAX_STREAM_BYTES,
     stream::{ModelText, TurnEvent},
+    wire::MessagesUsage,
 };
 
 #[derive(Deserialize)]
@@ -85,7 +85,10 @@ struct Metadata {
 struct Usage {
     input_tokens: u64,
     output_tokens: u64,
-    total_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_write_input_tokens: Option<u64>,
+    #[serde(rename = "totalTokens")]
+    _total_tokens: Option<u64>,
 }
 
 #[derive(Default)]
@@ -194,7 +197,9 @@ impl Answer {
                         ));
                         return Ok(StreamEvent::NonText);
                     }
-                    None => tracing::trace!("unknown Bedrock block start"),
+                    None => {
+                        tracing::trace!(name: "unknown.bedrock.block.start", "unknown.bedrock.block.start")
+                    }
                 }
             }
             "contentBlockDelta" => {
@@ -221,7 +226,9 @@ impl Answer {
                         Some(reasoning) => {
                             return Ok(StreamEvent::non_text(!reasoning.text.is_empty()));
                         }
-                        None => tracing::trace!("unknown Bedrock delta"),
+                        None => {
+                            tracing::trace!(name: "unknown.bedrock.delta", "unknown.bedrock.delta")
+                        }
                     },
                 }
             }
@@ -249,14 +256,17 @@ impl Answer {
             "messageStop" => self.stop = Some(decode(message, secrets)?),
             "metadata" => {
                 let Metadata { usage } = decode(message, secrets)?;
-                progress.usage = Some(ModelUsage {
-                    input_tokens: Some(usage.input_tokens),
-                    output_tokens: Some(usage.output_tokens),
-                    total_tokens: usage.total_tokens,
-                    ..ModelUsage::default()
-                });
+                progress.usage = Some(
+                    MessagesUsage {
+                        input_tokens: Some(usage.input_tokens),
+                        output_tokens: Some(usage.output_tokens),
+                        cache_read_input_tokens: usage.cache_read_input_tokens,
+                        cache_creation_input_tokens: usage.cache_write_input_tokens,
+                    }
+                    .into(),
+                );
             }
-            _ => tracing::trace!("unknown Bedrock event"),
+            _ => tracing::trace!(name: "unknown.bedrock.event", "unknown.bedrock.event"),
         }
         Ok(StreamEvent::Framing)
     }

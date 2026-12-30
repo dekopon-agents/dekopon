@@ -9,13 +9,15 @@ use dekopon_broker_protocol::{
     Arg, Attestation, BrokerClient, FrameLimits, RunOutcome, RunRequest,
 };
 use dekopon_brokerd::{BrokerdConfig, ShutdownDeadline, capabilities};
-use dekopon_capability::{EffectKind, InvocationOutcome};
-use dekopon_core::{AgentId, CapabilityId, PrincipalId, ProviderId, RiskLevel};
+use dekopon_capability::InvocationOutcome;
+use dekopon_core::{AgentId, CapabilityId, PrincipalId, ProviderId};
 use dekopon_policy::{PolicyContext, PolicyRequest, PolicyTarget};
 use dekopon_test_support::{LoopbackServer, provider_fixture, shutdown_on};
 use serde::Deserialize;
 
 use crate::server::{TRACE_PARENT, stdio, wait_for_socket};
+
+mod github_app;
 
 const GRANTED: [&str; 2] = ["http-probe.conditional-write", "http-probe.fetch"];
 const UNGRANTED: [&str; 1] = ["http-probe.purge"];
@@ -74,18 +76,8 @@ fn constraint_sets(
     config: &BrokerdConfig,
     registry: &BrokerProviderRegistry,
 ) -> BTreeMap<CapabilityId, ConstraintSet> {
-    let (sets, problems) = capabilities::constraint_sets(&config.capabilities, |provider| {
-        let declared = registry
-            .capabilities()
-            .filter(|(owner, _)| *owner == provider)
-            .map(|(_, capability)| capabilities::ManifestCapability {
-                id: &capability.id,
-                effect: capability.effect,
-                risk: capability.risk,
-            })
-            .collect::<Vec<_>>();
-        (!declared.is_empty()).then_some(declared)
-    });
+    let (sets, problems) =
+        capabilities::constraint_sets(&config.capabilities, registry.manifests());
     assert_eq!(
         problems,
         [],
@@ -121,8 +113,6 @@ fn capability_request(
         target: PolicyTarget::Capability {
             capability: id,
             provider: set.provider.clone(),
-            effect: set.effect,
-            risk: set.risk,
         },
         context,
     }
@@ -241,12 +231,70 @@ async fn the_sender_may_write_through_the_gateway_and_nothing_else_may() {
             target: PolicyTarget::Capability {
                 capability: id,
                 provider: "http-probe".parse::<ProviderId>().expect("valid provider"),
-                effect: EffectKind::ExternalWrite,
-                risk: RiskLevel::High,
             },
             context: attested(Some(GATEWAY), Some(AGENT)),
         });
         assert!(!decision.allowed, "{name} is not part of this example");
+    }
+}
+
+#[test]
+fn the_broker_login_example_allows_search_but_refuses_retrieval_for_the_same_sender() {
+    let root = repository_root().join("examples/broker-logins");
+    let config: BrokerdConfig =
+        serde_yaml::from_str(&read_file(&root.join("broker.yaml"))).expect("broker configuration");
+    let cases = [
+        ("backstage", "backstage.search", true),
+        ("backstage", "backstage.retrieve", false),
+        ("http-probe", "http-probe.fetch", true),
+    ]
+    .map(|(provider, name, allowed)| {
+        (
+            provider.parse::<ProviderId>().expect("provider"),
+            capability(name),
+            allowed,
+        )
+    });
+    let world = PolicyWorld::new(
+        config.principals.keys().cloned(),
+        cases
+            .iter()
+            .map(|(provider, id, _)| (id.clone(), provider.clone())),
+    )
+    .expect("both Backstage actions exist");
+    let policy = PolicyEngine::new(&read_file(&root.join("policies.cedar")), &world)
+        .expect("broker login policy");
+    let context = attested(Some(GATEWAY), Some("reader"));
+    let prompt = prompt_request("reader", context.clone());
+    let subject = &config.principals[&prompt.principal].subjects[0];
+    assert_eq!(context.subject, Some(subject.canonical()));
+    assert!(config.identities.iter().any(|peer| {
+        peer.principal.as_str() == GATEWAY
+            && peer
+                .attestor
+                .iter()
+                .flat_map(|grant| grant.namespaces.iter().flatten())
+                .any(|scope| scope.covers(subject))
+    }));
+    assert!(policy.authorize(prompt).allowed);
+    for (provider, id, allowed) in cases {
+        assert_eq!(
+            config.capabilities[&provider]
+                .capabilities
+                .contains_key(&id),
+            allowed,
+            "{id}"
+        );
+        let decision = policy.authorize(PolicyRequest {
+            principal: PRINCIPAL.parse().expect("principal"),
+            target: PolicyTarget::Capability {
+                capability: id.clone(),
+                provider,
+            },
+            context: context.clone(),
+        });
+        assert!(!decision.errors_present, "{id}");
+        assert_eq!(decision.allowed, allowed, "{id}");
     }
 }
 
@@ -256,7 +304,7 @@ async fn every_example_constraint_set_matches_the_manifest_it_will_be_checked_ag
     let registry = probe_registry().await;
     let manifest = registry
         .capabilities()
-        .map(|(provider, capability)| (capability.id.clone(), (provider.clone(), capability)))
+        .map(|(provider, capability)| (capability.id.clone(), provider))
         .collect::<BTreeMap<_, _>>();
 
     let sets = constraint_sets(&config, &registry);
@@ -275,11 +323,9 @@ async fn every_example_constraint_set_matches_the_manifest_it_will_be_checked_ag
     );
 
     for (id, set) in &sets {
-        let (provider, capability) = manifest
+        let &provider = manifest
             .get(id)
             .unwrap_or_else(|| panic!("{id} exists in the loaded http-probe manifest"));
-        assert_eq!(set.effect, capability.effect, "{id} effect");
-        assert_eq!(set.risk, capability.risk, "{id} risk");
         assert_eq!(&set.provider, provider, "{id} provider route");
 
         let http = set
@@ -296,7 +342,7 @@ async fn every_example_constraint_set_matches_the_manifest_it_will_be_checked_ag
             !http.allow_plaintext_loopback,
             "{id} talks to the upstream API only"
         );
-        let (methods, requests) = if capability.effect == EffectKind::ExternalWrite {
+        let (methods, requests) = if id.as_str() == "http-probe.conditional-write" {
             (vec!["GET".to_owned(), "POST".to_owned()], 2)
         } else {
             (vec!["GET".to_owned()], 1)
@@ -513,6 +559,11 @@ fn copied_broker_examples_pass_check() {
             "examples/providers/gateway-actions/progress.cedar",
             "gateway-actions-provider.wasm",
         ),
+        (
+            "examples/providers/gateway-actions/broker.yaml",
+            "examples/providers/gateway-actions/watches.cedar",
+            "gateway-actions-provider.wasm",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -625,6 +676,15 @@ fn chart_values(name: &str) -> serde_json::Value {
     .expect("chart values")
 }
 
+fn copy_component(root: &std::path::Path, name: &str) -> PathBuf {
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    let path = root.join(name);
+    fs::copy(provider_fixture(name), &path).expect("copy component");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private component");
+    path
+}
+
 fn write_chart_sample_broker(
     root: &std::path::Path,
     sample: &serde_json::Value,
@@ -647,7 +707,7 @@ fn write_chart_sample_broker(
         .as_object_mut()
         .expect("the sample is a mapping")
         .remove("providerSet");
-    config["providers"] = serde_json::json!([provider_fixture("gh-provider.wasm")]);
+    config["providers"] = serde_json::json!([copy_component(root, "gh-provider.wasm")]);
     adjust(&mut config);
     write_broker_fixture(&root.join("policies.cedar"), inline("policies"));
     let path = root.join("broker.yaml");
@@ -683,7 +743,7 @@ fn the_chart_sample_broker_passes_check_and_reads_the_set_its_hook_writes() {
         assert_eq!(sample["broker"][hook]["enabled"], true, "{hook}");
     }
 
-    let temporary = tempfile::tempdir().expect("fixture root");
+    let temporary = crate::env_file::private_directory();
     let path = write_chart_sample_broker(temporary.path(), &sample, |_| {});
     assert_broker_check_passes(
         "charts/dekopon/values-pr-summarizer-linter.yaml",
@@ -1026,6 +1086,155 @@ async fn access_requires_the_managed_lock_and_store() {
     dekopon_brokerd::check_access(&config, None)
         .await
         .expect("synced providers");
+}
+
+#[test]
+fn broker_diff_compares_generated_permits_only_when_both_sets_resolve() {
+    use serde_json::{Value, json};
+
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let first = temporary.path().join("first");
+    let second = temporary.path().join("second");
+    let previous = managed_broker_diff_config(&first, false);
+    let proposed = managed_broker_diff_config(&second, false);
+    let mut document: Value = serde_json::from_str(&read_file(&previous)).unwrap();
+    document["toolSets"] = json!({"read": {"agents": [AGENT], "actions": ["http-probe.fetch"]}});
+    document["principals"][PRINCIPAL]["use"] = json!(["read"]);
+    for path in [&previous, &proposed] {
+        write_broker_fixture(path, &document.to_string());
+    }
+
+    let compare =
+        |new: &std::path::Path, old: &std::path::Path, swap: &[&str], skipped: &[&str]| {
+            let output = broker_diff(new, old, &["--output", "json"]);
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let mut expected = json!({"restart_required": [], "swap": swap});
+            if !skipped.is_empty() {
+                expected["managed_set_validation_skipped"] = json!(skipped);
+            }
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                expected
+            );
+        };
+    compare(&proposed, &previous, &[], &["previous", "proposed"]);
+    write_managed_diff_lock(&first, &["http-probe"]);
+    compare(&proposed, &previous, &[], &["proposed"]);
+    compare(&previous, &proposed, &[], &["previous"]);
+    let text = broker_diff(&previous, &proposed, &[]);
+    assert_eq!(text.status.code(), Some(0), "{text:?}");
+    assert_eq!(
+        text.stdout,
+        b"ok\nmanaged_set_validation_skipped\tprevious (local lock and store absent)\n"
+    );
+
+    let policy = proposed.with_file_name("policies.cedar");
+    write_broker_fixture(
+        &policy,
+        r#"@id("deny") forbid(principal, action, resource);"#,
+    );
+    compare(&proposed, &previous, &["policies"], &["proposed"]);
+    write_broker_fixture(&policy, &read("policies.cedar"));
+
+    document["principals"][PRINCIPAL]["use"] = json!([]);
+    document["toolSets"]["read"]["actions"] = json!(["http-probe.conditional-write"]);
+    document["rooms"] =
+        json!({"team": {"transport": "work", "id": "cteam", "use": {"alice": ["read"]}}});
+    write_broker_fixture(&proposed, &document.to_string());
+    compare(
+        &proposed,
+        &previous,
+        &["principals", "rooms", "toolSets"],
+        &["proposed"],
+    );
+    write_managed_diff_lock(&second, &["http-probe"]);
+    compare(
+        &proposed,
+        &previous,
+        &["policies", "principals", "rooms", "toolSets"],
+        &[],
+    );
+}
+
+#[test]
+fn broker_diff_reports_local_tool_references_together_without_managed_artifacts() {
+    use serde_json::{Value, json};
+
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let previous = managed_broker_diff_config(&temporary.path().join("previous"), true);
+    let proposed = managed_broker_diff_config(&temporary.path().join("proposed"), true);
+    let mut document: Value = serde_json::from_str(&read_file(&proposed)).unwrap();
+    document["principals"][PRINCIPAL]["use"] = json!(["missing"]);
+    document["toolSets"] = json!({
+        "read": {"agents": [], "actions": ["http-probe.fetch"], "login": "drn:secret:example/missing"}
+    });
+    document["rooms"] =
+        json!({"team": {"transport": "work", "id": "cteam", "use": {"bob": ["absent"]}}});
+    write_broker_fixture(&proposed, &document.to_string());
+    let output = broker_diff(
+        proposed.parent().unwrap(),
+        previous.parent().unwrap(),
+        &["--output", "json"],
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    for problem in [
+        "rooms.team.use names unknown principal bob",
+        "rooms.team.use.bob names unknown tool set absent",
+        "principals.alice.use names unknown tool set missing",
+        "toolSets.read.agents must be a nonempty list",
+        "toolSets.read.login names unknown secret drn:secret:example/missing",
+    ] {
+        assert!(diagnostic.contains(problem), "{diagnostic}");
+    }
+}
+
+#[test]
+fn broker_diff_checks_action_names_offline_and_defers_provider_membership() {
+    use serde_json::{Value, json};
+
+    let temporary = tempfile::tempdir().expect("fixture root");
+    let previous = managed_broker_diff_config(&temporary.path().join("previous"), false);
+    let proposed = managed_broker_diff_config(&temporary.path().join("proposed"), false);
+    let mut document: Value = serde_json::from_str(&read_file(&proposed)).unwrap();
+    document["actionGroups"] = json!({"ops:read": ["other.fetch"]});
+    document["toolSets"] = json!({
+        "read": {"agents": [AGENT], "actions": ["other.fetch", "other:*", "ops:read"]}
+    });
+    write_broker_fixture(&proposed, &document.to_string());
+    let valid = broker_diff(&proposed, &previous, &["--output", "json"]);
+    assert_eq!(valid.status.code(), Some(0), "{valid:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&valid.stdout).unwrap(),
+        json!({
+            "restart_required": [],
+            "swap": ["actionGroups", "toolSets"],
+            "managed_set_validation_skipped": ["previous", "proposed"]
+        })
+    );
+
+    let invalid = [
+        "http-probe:read-only",
+        "http-probe:read",
+        "bad..id:*",
+        "agent.prompt",
+        "secret.use",
+    ];
+    document["toolSets"]["read"]["actions"] = json!(invalid);
+    write_broker_fixture(&proposed, &document.to_string());
+    let output = broker_diff(&proposed, &previous, &["--output", "json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    for action in invalid {
+        assert!(
+            diagnostic.contains(&format!(
+                "toolSets.read.actions names unknown provider action {action:?}"
+            )),
+            "{diagnostic}"
+        );
+    }
 }
 
 #[test]

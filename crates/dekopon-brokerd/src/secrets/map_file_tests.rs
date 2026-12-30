@@ -123,12 +123,18 @@ async fn a_templated_source_does_not_hide_another_entrys_mistake() {
     super::load_shapes(&map, uid(), None, &mut Vec::new())
         .await
         .expect("a templated source passes check");
-    write(&map, document("  - drn: drn:secret:example/other\n    source: { kind: secureFile, path: /absent }\n    destinations: [api.example.test]\n").as_bytes()).await;
-    assert!(matches!(
-        super::load_shapes(&map, uid(), None, &mut Vec::new()).await,
-        Err(SecretMapError::Decode { diagnostic })
-            if diagnostic.starts_with("missing field") && diagnostic.ends_with("(bindings)")
-    ));
+    let other =
+        "  - drn: drn:secret:example/other\n    source: { kind: secureFile, path: /absent }\n";
+    write(&map, document(other).as_bytes()).await;
+    let Err(SecretMapError::Validation { problems }) =
+        super::load_shapes(&map, uid(), None, &mut Vec::new()).await
+    else {
+        panic!("expected missing destinations and bindings")
+    };
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    for field in ["destinations", "binding"] {
+        assert!(problems.iter().any(|issue| issue.starts_with("drn:secret:example/other") && issue.contains(field)));
+    }
 }
 
 #[tokio::test]

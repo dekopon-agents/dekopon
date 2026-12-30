@@ -6,10 +6,20 @@ use crate::{
 use dekopon_process::pipe::{self, PipeReader, WriteOutcome};
 use dekopon_process::{ExitCode, LimitExceeded, Limits};
 
+const STREAMING: [Builtin; 6] = [
+    Builtin::Cut,
+    Builtin::Uniq,
+    Builtin::Wc,
+    Builtin::Sort,
+    Builtin::Nl,
+    Builtin::Tr,
+];
+
 fn arguments(command: Builtin) -> Vec<String> {
     match command {
         Builtin::Cut => vec!["-c".into(), "1".into()],
-        Builtin::Uniq | Builtin::Wc | Builtin::Sort => Vec::new(),
+        Builtin::Tr => vec!["x".into(), "y".into()],
+        Builtin::Nl | Builtin::Uniq | Builtin::Wc | Builtin::Sort => Vec::new(),
         Builtin::Awk
         | Builtin::Echo
         | Builtin::Printf
@@ -17,11 +27,14 @@ fn arguments(command: Builtin) -> Vec<String> {
         | Builtin::TestBracket
         | Builtin::True
         | Builtin::False
+        | Builtin::Record
         | Builtin::Ask
         | Builtin::Wake
         | Builtin::Progress
         | Builtin::Sleep
         | Builtin::Cat
+        | Builtin::Command
+        | Builtin::Type
         | Builtin::Jobs
         | Builtin::Wait
         | Builtin::Kill
@@ -41,8 +54,8 @@ fn arguments(command: Builtin) -> Vec<String> {
 }
 
 #[test]
-fn four_text_commands_charge_each_small_pipe_chunk() {
-    for command in [Builtin::Cut, Builtin::Uniq, Builtin::Wc, Builtin::Sort] {
+fn text_commands_charge_each_small_pipe_chunk() {
+    for command in STREAMING {
         let (mut writer, mut reader) = pipe::pipe(
             None,
             None,
@@ -68,8 +81,8 @@ fn four_text_commands_charge_each_small_pipe_chunk() {
 }
 
 #[test]
-fn four_text_commands_notice_cancellation_between_chunks() {
-    for command in [Builtin::Cut, Builtin::Uniq, Builtin::Wc, Builtin::Sort] {
+fn text_commands_notice_cancellation_between_chunks() {
+    for command in STREAMING {
         let failure = crate::builtins::test_support::cancel_after_first_step(|reader, budget| {
             command.run_text(&arguments(command), reader, budget, |_| Ok(true))
         })
@@ -296,4 +309,102 @@ fn uniq_count_of_empty_input_prints_nothing() {
         .expect("uniq runs");
     assert_eq!(status, ExitCode::SUCCESS);
     assert!(output.is_empty(), "{output:?}");
+}
+
+#[test]
+fn nl_streams_wide_fields_and_separators_in_bounded_chunks() {
+    let width = pipe::CHUNK_BYTES + 1;
+    let separator = ":".repeat(width);
+    for (style, field) in [
+        ("ln", format!("{:<width$}", -1)),
+        ("rn", format!("{:>width$}", -1)),
+        ("rz", format!("{:0width$}", -1)),
+    ] {
+        let mut reader = PipeReader::from_bytes(
+            b"x\n\n".to_vec(),
+            None,
+            crate::interp::telemetry::stage_read,
+        );
+        let mut budget = Budget::start(Limits::default());
+        let mut output = Vec::new();
+        Builtin::Nl
+            .run_text(
+                &[
+                    format!("-n{style}"),
+                    format!("-w{width}"),
+                    "-v-1".into(),
+                    format!("-s{separator}"),
+                ],
+                &mut reader,
+                &mut budget,
+                |bytes| {
+                    assert!(bytes.len() <= pipe::CHUNK_BYTES);
+                    output.extend_from_slice(bytes);
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        let blank = " ".repeat(2 * width);
+        assert_eq!(output, format!("{field}{separator}x\n{blank}\n").as_bytes());
+    }
+}
+
+#[test]
+fn tr_keeps_split_characters_and_squeezes_across_chunks() {
+    let (mut writer, mut reader) = pipe::pipe(
+        None,
+        None,
+        crate::interp::telemetry::stage_read,
+        crate::interp::telemetry::stage_write,
+    );
+    for chunk in [b"\xc3".as_slice(), b"\xa9", b"\xc3\xa9!"] {
+        assert_eq!(writer.write(chunk), WriteOutcome::Accepted);
+    }
+    drop(writer);
+    let mut output = Vec::new();
+    let mut budget = Budget::start(Limits::default());
+    Builtin::Tr
+        .run_text(
+            &["-s".into(), "é".into(), "e".into()],
+            &mut reader,
+            &mut budget,
+            |part| {
+                output.extend_from_slice(part);
+                Ok(true)
+            },
+        )
+        .unwrap();
+    assert_eq!(output, b"e!");
+}
+
+#[test]
+fn text_filters_report_invalid_input_before_wrapping_or_losing_characters() {
+    for (command, args, input, cause) in [
+        (
+            Builtin::Nl,
+            vec!["-v".into(), i64::MAX.to_string()],
+            b"x\nx\n".as_slice(),
+            "nl: line number overflow, lower -v or -i",
+        ),
+        (
+            Builtin::Tr,
+            arguments(Builtin::Tr),
+            b"\xc3",
+            "tr: incomplete UTF-8 character at end of input, pipe complete text",
+        ),
+        (
+            Builtin::Tr,
+            arguments(Builtin::Tr),
+            b"\xff",
+            "tr: pipe UTF-8 text, invalid utf-8 sequence of 1 bytes from index 0",
+        ),
+    ] {
+        let mut reader =
+            PipeReader::from_bytes(input.to_vec(), None, crate::interp::telemetry::stage_read);
+        let mut budget = Budget::start(Limits::default());
+        let error = command
+            .run_text(&args, &mut reader, &mut budget, |_| Ok(true))
+            .unwrap_err();
+        assert_eq!(error, CommandFailure::failed(cause));
+    }
 }

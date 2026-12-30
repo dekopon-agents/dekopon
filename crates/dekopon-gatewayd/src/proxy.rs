@@ -195,7 +195,7 @@ pub(crate) fn grants(
             Guest::Listed(models) => Granted::Listed(models.clone()),
             Guest::Inherit => {
                 let mut served = BTreeMap::new();
-                for route in routes.routes().iter().filter(|route| &route.agent == agent) {
+                for route in routes.routes().filter(|route| &route.agent == agent) {
                     served.insert(route.model.name(), route.model.as_ref());
                 }
                 let mut served = served.into_iter();
@@ -289,7 +289,7 @@ pub(crate) async fn start_with(
     metering: &Arc<Metering>,
     tasks: &mut tokio::task::JoinSet<()>,
     resolve: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> Result<std::net::SocketAddr, ProxyStartError> {
+) -> Result<(SocketAddr, tokio::task::AbortHandle), ProxyStartError> {
     let credentials = ConfiguredModels::default();
     let router = build_with(grants, models, &credentials, metering, resolve)?.router();
     listen(proxy, router, tasks).await
@@ -398,7 +398,7 @@ pub(crate) async fn listen(
     proxy: &ResolvedProxy,
     router: axum::Router,
     tasks: &mut tokio::task::JoinSet<()>,
-) -> Result<std::net::SocketAddr, ProxyStartError> {
+) -> Result<(SocketAddr, tokio::task::AbortHandle), ProxyStartError> {
     let listener =
         Listener::bind(proxy.bind, proxy.files.clone(), proxy.jail_identity.clone()).await?;
     let address =
@@ -408,13 +408,13 @@ pub(crate) async fn listen(
                 bind: proxy.bind,
                 source,
             })?;
-    tasks.spawn(listener.serve(router, proxy.max_connections, std::future::pending()));
+    let task = tasks.spawn(listener.serve(router, proxy.max_connections, std::future::pending()));
     tracing::info!(
-        event = "gateway_proxy_listening",
-        proxy.port = address.port(),
+        name: "gateway.proxy.listening",
+        { proxy.port = address.port() },
         "gateway.proxy.listening"
     );
-    Ok(address)
+    Ok((address, task))
 }
 
 #[cfg(test)]
@@ -492,9 +492,9 @@ pub(crate) mod tests {
              fauxlack: {{socketPath: fauxlack.sock, servers: [{{id: acme, users: [{{id: udekopon, name: dekopon, bot: true}}]}}]}}\n\
              transports: [{{name: dev, kind: fauxlack, server: acme, bot: udekopon}}]\n\
              models:\n\
-             - {{name: local, kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: q, timeoutMs: 1000, classes: [reasoning]}}\n\
-             - {{name: claude-opus, kind: anthropic, model: claude-opus-4-1, apiKeyEnv: ANTHROPIC_API_KEY}}\n\
-             - {{name: glm-flash, kind: openrouter, model: z-ai/glm-4.5-air, apiKeyEnv: OPENROUTER_API_KEY, timeoutMs: 1000}}\n\
+             \x20 local: {{kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: q, timeoutMs: 1000, classes: [reasoning]}}\n\
+             \x20 claude-opus: {{kind: anthropic, model: claude-opus-4-1, apiKeyEnv: ANTHROPIC_API_KEY}}\n\
+             \x20 glm-flash: {{kind: openrouter, model: z-ai/glm-4.5-air, apiKeyEnv: OPENROUTER_API_KEY, timeoutMs: 1000}}\n\
              routes:\n\
              - {{transport: dev, conversation: {{kind: [directMessage]}}, agent: gylmar}}\n\
              proxy:\n\
@@ -629,7 +629,7 @@ pub(crate) mod tests {
         .unwrap();
         let metering = Arc::new(Metering::new(Vec::new(), Metering::system_clock()));
         let mut tasks = tokio::task::JoinSet::new();
-        let address = start_with(
+        let (address, listener) = start_with(
             config.proxy.as_ref().unwrap(),
             &grants(config.proxy.as_ref(), &RoutingTable::default()).unwrap(),
             &config.models,
@@ -665,8 +665,9 @@ pub(crate) mod tests {
             ),
             "{ungranted}"
         );
+        assert!(!listener.is_finished());
         tasks.shutdown().await;
-        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+        assert!(listener.is_finished());
     }
     fn gylmar() -> dekopon_config::LocalCatalog {
         dekopon_config::LocalCatalog::from_str(
@@ -718,7 +719,7 @@ pub(crate) mod tests {
         );
         let metering = Arc::new(Metering::new(Vec::new(), Metering::system_clock()));
         let mut tasks = tokio::task::JoinSet::new();
-        let address = start_with(
+        let (address, _) = start_with(
             config.proxy.as_ref().unwrap(),
             routes.guests(),
             &config.models,
@@ -758,12 +759,11 @@ pub(crate) mod tests {
             "[directMessage]}, agent: gylmar, model: glm-flash}",
         );
         let path = directory.join("gatewayd.yaml");
-        std::fs::write(&path, config).unwrap();
-        std::fs::write(
+        crate::tests::write_source(&path, config);
+        crate::tests::write_source(
             directory.join("dekopon.yaml"),
             crate::tests::catalog_text(true, None).replace("reviewer", "gylmar"),
-        )
-        .unwrap();
+        );
         let report = crate::check(&path, None, None).await;
         assert!(report.problems.is_empty(), "{:?}", report.problems);
         let deprecated = report

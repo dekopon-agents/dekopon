@@ -5,7 +5,7 @@ use super::*;
 const WORD: &str = "fs";
 const READ: &str = "fs.read";
 const WRITE: &str = "fs.write";
-const READER_GONE: u8 = 141;
+pub(super) const READER_GONE: u8 = 141;
 const SEARCH_WORD: &str = "rg";
 const UNEXPANDED: &str = "file names aren't expanded here";
 const DIRECTORY_SEARCH: &str =
@@ -20,6 +20,15 @@ pub(crate) fn reads_workspace(invoker: &dyn CapabilityInvoker) -> bool {
 enum FileRead {
     Read(ExitCode),
     Absent(CommandFailure),
+}
+
+// `fs` would take a leading dash for an option.
+fn redirect_path(name: &str) -> Cow<'_, str> {
+    if name.starts_with('-') {
+        Cow::Owned(format!("./{name}"))
+    } else {
+        Cow::Borrowed(name)
+    }
 }
 
 impl Evaluator<'_> {
@@ -65,13 +74,24 @@ impl Evaluator<'_> {
         }
     }
 
+    pub(super) fn file_input(&mut self, name: &str) -> Result<StageInput, CommandFailure> {
+        match self.named_input("cat", name)? {
+            TextInput::Stream(input) => Ok(input),
+            TextInput::File(path) => {
+                let mut whole = StageOut::collecting();
+                self.run_on_file(
+                    "cat",
+                    &redirect_path(path),
+                    ParsedStream::Cat(&[]),
+                    &mut whole,
+                )?;
+                Ok(StageInput::bytes(whole.into_collected()))
+            }
+        }
+    }
+
     pub(super) fn file_to_append(&mut self, name: &str) -> Result<CapturedBytes, CommandFailure> {
-        // `fs` would take a leading dash for an option.
-        let path = if name.starts_with('-') {
-            Cow::Owned(format!("./{name}"))
-        } else {
-            Cow::Borrowed(name)
-        };
+        let path = redirect_path(name);
         let command = format!("`>> {name}` did not run");
         let mut whole = StageOut::collecting();
         match self.read_file(&command, &path, ParsedStream::Cat(&[]), &mut whole) {
@@ -134,7 +154,7 @@ impl Evaluator<'_> {
             stdout: OwnedFd::from(provider_stdout),
         };
         let invoker = self.invoker;
-        let tree = self.budget.tree().clone();
+        let call_budget = self.budget.fork();
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
         #[expect(
             clippy::disallowed_methods,
@@ -143,12 +163,13 @@ impl Evaluator<'_> {
         let outcome = thread::scope(|scope| {
             let call = match permit.spawn(scope, CALL_THREAD, || {
                 tracing::dispatcher::with_default(&dispatcher, || {
-                    span.in_scope(|| invoker.run(call, streams, &tree))
+                    span.in_scope(|| call_budget.run(invoker, call, streams))
                 })
             }) {
                 Ok(call) => call,
                 Err(error) => {
                     self.budget.refund_capability_call();
+                    dekopon_core::SpanOutcome::Failed.record(&span);
                     return Err(CommandFailure::failed(format!(
                         "{command}: {WORD}: failed: its call thread could not start: {error}"
                     )));
@@ -158,6 +179,7 @@ impl Evaluator<'_> {
                 call.join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
             });
+            let read = || result.as_ref().map_err(|&limit| limit);
             let mut budget = self.budget.fork();
             let (_, mut target) = WriteTarget::split(self);
             let outcome = operation.run(
@@ -167,49 +189,75 @@ impl Evaluator<'_> {
                     // Output computed at the end of input, such as a count, is wrong if the read failed.
                     if ended.load(atomic::Ordering::Relaxed)
                         && let Some(failure) =
-                            read_failure(command, (path, pointer), &result, &ended)
+                            read_failure(command, (path, pointer), read()?, &ended)
                     {
                         return Err(failure);
                     }
                     output.write(&mut target, bytes)
                 },
             );
+            let result = read().inspect_err(|&limit| {
+                let fatal = FatalError::Limit(limit);
+                let status = telemetry::fatal_exit_code(&fatal);
+                self.counters.record_status(status);
+                span.record("shell.command.exit_code", status.get());
+                telemetry::record_fatal(&span, &fatal);
+            })?;
             let outcome = outcome.and_then(|status| {
-                match read_failure(command, (path, pointer), &result, &ended) {
+                match read_failure(command, (path, pointer), result, &ended) {
                     Some(failure) => Err(failure),
                     None => Ok(status),
                 }
             });
 
-            let (_, returned) = called(&result);
+            let (capability, returned) = called(result);
             let status = ExitCode::from(returned);
             span.record("shell.command.exit_code", status.get());
-            let stopped = match &*result {
+            let stopped = match result {
                 crate::RunResult::Uncertain(_) => self.budget.check_deadline().err(),
                 crate::RunResult::Invoked { .. }
                 | crate::RunResult::Returned(_)
                 | crate::RunResult::NotRun(_) => None,
             };
-            let label = match stopped {
-                Some(limit) => telemetry::fatal_outcome(&FatalError::Limit(limit)),
-                None => telemetry::outcome_label(status),
-            };
-            span.record("outcome", label);
-            self.counters.record_status(status);
-            if let CapabilityCallResult::SucceededWithStderr(stderr) = returned {
-                for line in stderr.lines() {
-                    self.write_line(line);
+            match stopped {
+                Some(limit) => {
+                    telemetry::record_fatal(&span, &FatalError::Limit(limit));
+                }
+                None => {
+                    match returned {
+                        CapabilityCallResult::Exited { stderr, .. } => {
+                            telemetry::record_error(&span, status, stderr)
+                        }
+                        CapabilityCallResult::Denied { .. }
+                        | CapabilityCallResult::Unanswered { .. }
+                        | CapabilityCallResult::Failed { .. } => telemetry::record_error(
+                            &span,
+                            status,
+                            &ended_call(capability, returned),
+                        ),
+                        CapabilityCallResult::Succeeded
+                        | CapabilityCallResult::SucceededWithStderr(_)
+                        | CapabilityCallResult::NotFound => {}
+                    }
+                    telemetry::record_exit(&span, status);
                 }
             }
-            match &*result {
+            self.counters.record_status(status);
+            match result {
                 crate::RunResult::Returned(_) | crate::RunResult::NotRun(_) => {
                     self.budget.refund_capability_call();
                 }
                 crate::RunResult::Invoked { .. } | crate::RunResult::Uncertain(_) => {}
             }
+            if let CapabilityCallResult::SucceededWithStderr(stderr) = returned {
+                for line in stderr.lines() {
+                    self.write_line(line);
+                }
+                self.flush_shared_stderr().map_err(CommandFailure::Fatal)?;
+            }
             match outcome {
                 Ok(status) => Ok(FileRead::Read(status)),
-                Err(failure @ CommandFailure::Status { .. }) if no_file(&result) => {
+                Err(failure @ CommandFailure::Status { .. }) if no_file(result) => {
                     Ok(FileRead::Absent(failure))
                 }
                 Err(failure) => Err(failure),
@@ -289,13 +337,10 @@ fn read_failure(
             "" => format!("{path}: `{WORD} cat` exited with status {status}"),
             stderr => stderr.to_owned(),
         },
-        CapabilityCallResult::Denied { reason } | CapabilityCallResult::Unanswered { reason } => {
-            denied(capability, reason)
-        }
-        CapabilityCallResult::Failed { error, detail } => {
-            call_failed(capability, error, detail.as_ref())
-        }
-        CapabilityCallResult::NotFound => call_not_found(capability),
+        CapabilityCallResult::Denied { .. }
+        | CapabilityCallResult::Unanswered { .. }
+        | CapabilityCallResult::Failed { .. }
+        | CapabilityCallResult::NotFound => ended_call(capability, result),
     };
     Some(CommandFailure::Status {
         message: pointed(format!("{command}: {message}"), pointer),

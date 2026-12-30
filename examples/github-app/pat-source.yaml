@@ -1,0 +1,9 @@
+# Instead of the App, issue a fine-grained personal access token for resource owner
+# acme, only widgets, Contents read-only. Save it as a broker-owned 0600 file.
+# In the local secret-map.yaml replace the entire widgets source with this block.
+# Remove the manual entry, reader's gh pick and the manual-reader agent. In policies.cedar
+# remove the alice-picks-manual permit and both references to manual-reader.
+# Skip the PEM and run the materialized check before the first read.
+source:
+  kind: secureFile
+  path: /etc/dekopon/private/widgets.pat

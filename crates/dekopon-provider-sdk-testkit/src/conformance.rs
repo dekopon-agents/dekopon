@@ -91,6 +91,7 @@ fn decoded_imports(bytes: &[u8]) -> Result<BTreeSet<String>, ConformanceError> {
     Ok(imports)
 }
 
+const NAMED_SEND: &str = "dekopon:asset-send/named@0.1.0";
 const ASSET_IMPORT: &str = "dekopon:asset/asset@0.1.0";
 
 fn declared_imports(set: ImportSet) -> BTreeSet<String> {
@@ -107,7 +108,6 @@ fn declared_imports(set: ImportSet) -> BTreeSet<String> {
         (ImportSet::WORKSPACE, "dekopon:storage/workspace@0.2.0"),
         (ImportSet::ASSETS, ASSET_IMPORT),
         (ImportSet::SPAWN, "dekopon:spawn/run@0.2.0"),
-        (ImportSet::STOP, "dekopon:stop/work@0.1.0"),
     ]
     .into_iter()
     .filter_map(|(bit, name)| set.contains(bit).then_some(name.to_owned()))
@@ -128,6 +128,9 @@ fn check_imports(declared: ImportSet, component: BTreeSet<String>) -> Result<(),
             required.remove("dekopon:http/client@1.1.0");
             required.insert(ASSET_IMPORT.to_owned());
         }
+    }
+    if declared.contains(ImportSet::ASSETS) && component.contains(ASSET_IMPORT) {
+        allowed.insert(NAMED_SEND.to_owned());
     }
     if required.is_subset(&component) && component.is_subset(&allowed) {
         Ok(())
@@ -168,8 +171,12 @@ pub fn conformance<P: Provider>(component: impl AsRef<Path>) -> Result<(), Confo
     let imports = decoded_imports(&bytes)?;
     check_imports(<P::Capabilities as Capabilities<P>>::IMPORTS, imports)?;
     let native = provider::manifest::<P>()?;
-    let registry =
-        super::typed::cached_registry::<P>(path.canonicalize()?, BrokerHostLimits::default())?;
+    let runtime = super::typed::runtime()?;
+    let registry = super::typed::cached_registry::<P>(
+        runtime,
+        path.canonicalize()?,
+        BrokerHostLimits::default(),
+    )?;
     let real = registry
         .manifests()
         .next()
@@ -205,8 +212,7 @@ pub fn conformance<P: Provider>(component: impl AsRef<Path>) -> Result<(), Confo
             (&["--definitely-invalid-option".to_owned()][..], false),
         ] {
             let native_outcome = provider::command::<P>(argv, false);
-            let real_outcome =
-                super::typed::runtime().block_on(registry.run_command(word, argv, false))?;
+            let real_outcome = runtime.block_on(registry.run_command(word, argv, false))?;
             if !rendered(&native_outcome, help) || !rendered(&real_outcome, help) {
                 return Err(ConformanceError::HelpUsage {
                     word: word.to_owned(),
@@ -247,6 +253,16 @@ mod tests {
 
     const HTTP: &str = "dekopon:http/client@1.1.0";
     const STDIO: &str = "dekopon:stdio/streams@0.1.0";
+
+    #[test]
+    fn assets_allow_either_send_import_with_the_original_handle() {
+        let assets = <provider::Assets as provider::Needs>::IMPORTS;
+        check_imports(assets, imports(&[STDIO, ASSET_IMPORT])).unwrap();
+        check_imports(assets, imports(&[STDIO, ASSET_IMPORT, NAMED_SEND])).unwrap();
+        assert!(check_imports(assets, imports(&[STDIO, NAMED_SEND])).is_err());
+        let http = <provider::Http as provider::Needs>::IMPORTS;
+        assert!(check_imports(http, imports(&[STDIO, HTTP, NAMED_SEND])).is_err());
+    }
 
     #[test]
     fn http_need_conforms_without_the_asset_import_stream_would_add() {

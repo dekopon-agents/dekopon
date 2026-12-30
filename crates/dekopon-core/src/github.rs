@@ -1,3 +1,4 @@
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use std::{fmt, num::NonZeroU64, str::FromStr};
 use thiserror::Error;
@@ -225,7 +226,26 @@ string_fact!(GithubWord, |v: &str| !v.is_empty()
     && v.bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)));
 
+string_fact!(WorkflowFile, |v: &str| v.len() <= 255
+    && !v.contains('/')
+    && !v.chars().any(char::is_control)
+    && (v.ends_with(".yml") || v.ends_with(".yaml")));
+
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+const BRANCH_PATH: &AsciiSet = &SEGMENT.remove(b'/');
+
+pub const FOLLOW_COMMENTS_CAPABILITY: &str = "gateway-actions.follow-comments";
+pub const FOLLOW_CAPABILITY: &str = "gateway-actions.follow";
+pub const SUBSCRIBE_CAPABILITY: &str = "gateway-actions.subscribe";
+pub const DELIVER_WAKE_CAPABILITY: &str = "gateway-actions.deliver-wake";
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PullRequestRef {
     pub repository: RepoFullName,
     pub number: GithubNumber,
@@ -244,7 +264,11 @@ impl fmt::Display for PullRequestRef {
 impl FromStr for PullRequestRef {
     type Err = PullRequestRefError;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let (repository, number) = value.split_once('#').ok_or(PullRequestRefError)?;
+        let (repository, number) = match value.strip_prefix("https://github.com/") {
+            Some(path) => path.trim_end_matches('/').rsplit_once("/pull/"),
+            None => value.split_once('#'),
+        }
+        .ok_or(PullRequestRefError)?;
         let number = number
             .parse::<u64>()
             .map_err(|_invalid_decimal| PullRequestRefError)?;
@@ -253,6 +277,236 @@ impl FromStr for PullRequestRef {
                 .map_err(|GithubFactError| PullRequestRefError)?,
             number: GithubNumber::new(number).map_err(|GithubNumberError| PullRequestRefError)?,
         })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum WakeEvent {
+    Numbered(PullRequestRef),
+    Repository { repository: RepoFullName },
+}
+
+impl WakeEvent {
+    pub fn repository(&self) -> &RepoFullName {
+        match self {
+            Self::Numbered(target) => &target.repository,
+            Self::Repository { repository } => repository,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GithubLink {
+    Pull(PullRequestRef),
+    Issue(PullRequestRef),
+    Run {
+        repository: RepoFullName,
+        id: GithubId,
+        attempt: Option<GithubNumber>,
+    },
+    Workflow {
+        repository: RepoFullName,
+        file: WorkflowFile,
+    },
+    Branch {
+        repository: RepoFullName,
+        branch: GitRefName,
+    },
+    Discussion(PullRequestRef),
+}
+
+impl Serialize for GithubLink {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for GithubLink {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(D::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CommentKind {
+    #[default]
+    Issue,
+    Discussion,
+}
+
+impl GithubLink {
+    pub const fn comment_target(&self) -> Option<(CommentKind, &PullRequestRef)> {
+        match self {
+            Self::Issue(target) | Self::Pull(target) => Some((CommentKind::Issue, target)),
+            Self::Discussion(target) => Some((CommentKind::Discussion, target)),
+            Self::Run { .. } | Self::Branch { .. } | Self::Workflow { .. } => None,
+        }
+    }
+
+    pub const fn accepts_comments(&self) -> bool {
+        self.comment_target().is_some()
+    }
+
+    pub fn event(&self) -> WakeEvent {
+        match self {
+            Self::Pull(target) | Self::Issue(target) | Self::Discussion(target) => {
+                WakeEvent::Numbered(target.clone())
+            }
+            Self::Run { repository, .. }
+            | Self::Workflow { repository, .. }
+            | Self::Branch { repository, .. } => WakeEvent::Repository {
+                repository: repository.clone(),
+            },
+        }
+    }
+
+    pub const fn capability(&self) -> &'static str {
+        match self {
+            Self::Pull(_) => SUBSCRIBE_CAPABILITY,
+            Self::Issue(_)
+            | Self::Run { .. }
+            | Self::Workflow { .. }
+            | Self::Branch { .. }
+            | Self::Discussion(_) => FOLLOW_CAPABILITY,
+        }
+    }
+}
+
+impl fmt::Display for GithubLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("https://github.com/")?;
+        match self {
+            Self::Pull(t) => write!(f, "{}/pull/{}", t.repository, t.number),
+            Self::Issue(t) => write!(f, "{}/issues/{}", t.repository, t.number),
+            Self::Discussion(t) => write!(f, "{}/discussions/{}", t.repository, t.number),
+            Self::Workflow { repository, file } => write!(
+                f,
+                "{repository}/actions/workflows/{}",
+                utf8_percent_encode(file.as_str(), SEGMENT)
+            ),
+            Self::Branch { repository, branch } => write!(
+                f,
+                "{repository}/tree/{}",
+                utf8_percent_encode(branch.as_str(), BRANCH_PATH)
+            ),
+            Self::Run {
+                repository,
+                id,
+                attempt,
+            } => {
+                write!(f, "{repository}/actions/runs/{id}")?;
+                if let Some(attempt) = attempt {
+                    write!(f, "/attempts/{attempt}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum LinkError {
+    #[error("unsupported GitHub URL")]
+    Path,
+    #[error("a query could filter the watch")]
+    Query,
+    #[error("invalid owner or repository")]
+    Repository(#[from] GithubFactError),
+    #[error("invalid UTF-8 in the link: {0}")]
+    Encoding(#[from] std::str::Utf8Error),
+    #[error("invalid branch name")]
+    Branch(#[source] GithubFactError),
+    #[error("expected a workflow file ending in .yml or .yaml")]
+    Workflow(#[source] GithubFactError),
+    #[error("invalid GitHub number")]
+    Number(#[from] GithubNumberError),
+    #[error("invalid decimal: {0}")]
+    Decimal(#[from] std::num::ParseIntError),
+}
+
+impl FromStr for GithubLink {
+    type Err = LinkError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let path = value.strip_prefix("https://").ok_or(LinkError::Path)?;
+        let (host, path) = path.split_once('/').ok_or(LinkError::Path)?;
+        if !host.eq_ignore_ascii_case("github.com") {
+            return Err(LinkError::Path);
+        }
+        let (path, fragment) = path
+            .split_once('#')
+            .map_or((path, None), |(path, f)| (path, Some(f)));
+        if path.contains('?') {
+            return Err(LinkError::Query);
+        }
+        let mut parts = path.strip_suffix('/').unwrap_or(path).split('/');
+        let owner = parts.next().ok_or(LinkError::Path)?;
+        let repo = parts.next().ok_or(LinkError::Path)?;
+        let repository = RepoFullName::new(&format!("{owner}/{repo}").to_ascii_lowercase())?;
+        let number = |n: &str| -> Result<GithubNumber, LinkError> {
+            if !n.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(LinkError::Path);
+            }
+            Ok(GithubNumber::new(n.parse()?)?)
+        };
+        let target = |n: &str| -> Result<_, LinkError> {
+            Ok(PullRequestRef {
+                repository: repository.clone(),
+                number: number(n)?,
+            })
+        };
+        match parts.collect::<Vec<_>>().as_slice() {
+            ["pull", n] | ["pull", n, "files" | "changes" | "commits" | "checks"] => {
+                Ok(Self::Pull(target(n)?))
+            }
+            ["issues", n] => Ok(Self::Issue(target(n)?)),
+            ["discussions", n] => {
+                if let Some(fragment) = fragment {
+                    number(
+                        fragment
+                            .strip_prefix("discussioncomment-")
+                            .ok_or(LinkError::Path)?,
+                    )?;
+                }
+                Ok(Self::Discussion(target(n)?))
+            }
+            ["actions", "workflows", file] if fragment.is_none() => Ok(Self::Workflow {
+                repository,
+                file: WorkflowFile::new(&percent_decode_str(file).decode_utf8()?)
+                    .map_err(LinkError::Workflow)?,
+            }),
+            ["tree" | "commits", tail @ ..] if fragment.is_none() => {
+                let path = tail.join("/");
+                let name = percent_decode_str(&path).decode_utf8()?;
+                if name.starts_with('/') || name.ends_with('/') {
+                    return Err(LinkError::Path);
+                }
+                Ok(Self::Branch {
+                    repository,
+                    branch: GitRefName::new(&name).map_err(LinkError::Branch)?,
+                })
+            }
+            ["actions", "runs", id, tail @ ..] if fragment.is_none() => {
+                let attempt = match tail {
+                    [] => None,
+                    ["attempts", n] => Some(number(n)?),
+                    ["job", n] => {
+                        number(n)?;
+                        None
+                    }
+                    _ => return Err(LinkError::Path),
+                };
+                Ok(Self::Run {
+                    id: GithubId::new(number(id)?.into())?,
+                    repository,
+                    attempt,
+                })
+            }
+            _ => Err(LinkError::Path),
+        }
     }
 }
 
@@ -898,7 +1152,12 @@ mod tests {
     fn a_typed_pull_request_is_lowercased_and_anything_else_is_refused() {
         let named: PullRequestRef = "Acme/Widget#42".parse().unwrap();
         assert_eq!(named.to_string(), "acme/widget#42");
+        assert_eq!("https://github.com/ACME/Widget/pull/42".parse(), Ok(named));
         for refused in [
+            "https://example.com/acme/widget/pull/42",
+            "https://github.com/acme/widget/issues/42",
+            "https://github.com/acme/widget/pull/0",
+            "https://github.com/acme/widget/pull/42/files",
             "42",
             "acme/widget",
             "widget#42",

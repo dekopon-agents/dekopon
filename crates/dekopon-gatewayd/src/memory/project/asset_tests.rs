@@ -28,15 +28,15 @@ fn project_world(world: &World, prior: &[PriorRecord], native_inputs: NativeInpu
         max_bytes: 64 * 1024,
         model: &fixture().model,
         assets: Some(MemoryAssets {
-            store: &world.store,
-            access: &world.access,
+            store: Arc::clone(&world.store),
+            access: world.access.clone(),
             native_inputs,
         }),
     })
     .unwrap()
 }
 
-fn memory_tools(world: &World, native_inputs: NativeInputs) -> JournalMemoryTools<'_> {
+fn memory_tools(world: &World, native_inputs: NativeInputs) -> JournalMemoryTools {
     JournalMemoryTools::new(
         &world.journal,
         world.stem.clone(),
@@ -46,8 +46,8 @@ fn memory_tools(world: &World, native_inputs: NativeInputs) -> JournalMemoryTool
         },
     )
     .with_assets(MemoryAssets {
-        store: &world.store,
-        access: &world.access,
+        store: Arc::clone(&world.store),
+        access: world.access.clone(),
         native_inputs,
     })
 }
@@ -57,7 +57,7 @@ fn pin(world: &World, header: &Header, index: usize, rung: &str) {
     tools
         .set_pin(Target::Asset(header.arrived[index].number), rung)
         .unwrap();
-    for (turn, line) in tools.into_pins() {
+    for (turn, line) in tools.take_pins() {
         assert!(
             world
                 .journal
@@ -76,7 +76,7 @@ async fn request(world: &World, projected: Projected) -> serde_json::Value {
     let (_cancel, cancelled) = tokio::sync::watch::channel(false);
     let client = resources
         .models
-        .client_bound(model, tokio::runtime::Handle::current(), cancelled)
+        .client_bound(model, tokio::runtime::Handle::current(), cancelled, None)
         .unwrap();
     tokio::task::spawn_blocking(move || {
         client.complete(
@@ -260,7 +260,7 @@ async fn a_pin_on_an_image_without_image_modality_is_unavailable() {
             tools
                 .read(Target::Asset(asset.number), "summary-1", None)
                 .unwrap(),
-            "caption"
+            dekopon_agent::memory_tools::MemoryRead::Replay("caption".into())
         );
         assert!(
             matches!(tools.read(Target::Asset(asset.number), "native", None), Err(MemoryRefusal::RepresentationUnavailable { available }) if available == [Rung::Summary(NonZeroU8::MIN), Rung::Metadata])
@@ -312,7 +312,7 @@ async fn clearing_all_pins_covers_each_record_and_asset_subject() {
             .unwrap();
     }
     tools.clear_pin(None).unwrap();
-    let pins = tools.into_pins();
+    let pins = tools.take_pins();
     assert_eq!(pins.len(), 6);
     for (turn, line) in pins {
         assert!(
@@ -451,7 +451,7 @@ async fn attachment_memory_off_refuses_asset_pins_and_keeps_their_replay_inert()
         matches!(off.read(Target::Asset(number), "summary-1", None), Err(MemoryRefusal::RepresentationUnavailable { available }) if available.is_empty())
     );
     off.clear_pin(None).unwrap();
-    assert!(off.into_pins().is_empty());
+    assert!(off.take_pins().is_empty());
     let projected = project_off(&prior);
     assert_eq!(projected.assets.native_bytes, 0);
     assert_eq!(projected.assets.rungs, RungCounts::default());

@@ -512,10 +512,10 @@ fn a_span_carries_the_outcome_exit_code_and_argument_count() {
 fn a_denied_capability_is_not_flattened_into_a_generic_failure() {
     for (script, outcome, exit_code) in [
         ("probe upper --text hi", "succeeded", "0"),
-        ("probe broken", "failed", "1"),
-        ("probe denied", "denied", "126"),
-        ("probe ungranted", "not-found", "127"),
-        ("nosuchcommand", "not-found", "127"),
+        ("probe broken", "exited_nonzero", "1"),
+        ("probe denied", "refused_by_policy", "126"),
+        ("probe ungranted", "exited_nonzero", "127"),
+        ("nosuchcommand", "exited_nonzero", "127"),
     ] {
         let telemetry = capture(script);
         let completed = telemetry
@@ -543,7 +543,8 @@ fn a_refused_word_reports_the_reason_it_aborted_the_script() {
 
     assert_eq!(completed.field("shell.command.kind"), Some("rejected"));
     assert_eq!(completed.field("shell.command.name"), Some("eval"));
-    assert_eq!(completed.field("outcome"), Some("rejected"));
+    assert_eq!(completed.field("outcome"), Some("exited_nonzero"));
+    assert_eq!(completed.field("error.type"), Some("rejected"));
     assert_eq!(telemetry.outcome.exit_code.get(), 2);
 }
 
@@ -562,7 +563,8 @@ fn an_exhausted_budget_is_reported_as_a_limit_rather_than_a_failure() {
         .iter()
         .rfind(|span| span.span.as_deref() == Some("shell.command"))
         .expect("a shell.command span");
-    assert_eq!(completed.field("outcome"), Some("limit-exceeded"));
+    assert_eq!(completed.field("outcome"), Some("over_limit"));
+    assert_eq!(completed.field("error.type"), Some("limit-exceeded"));
 }
 
 #[test]
@@ -790,7 +792,8 @@ fn a_failed_last_command_of_a_pipe_finishes_its_span_and_respects_stderr() {
             .find(|span| span.field("shell.command.name") == Some("save"))
             .unwrap();
         assert_eq!(save.field("shell.command.exit_code"), Some("1"));
-        assert_eq!(save.field("outcome"), Some("failed"));
+        assert_eq!(save.field("outcome"), Some("exited_nonzero"));
+        assert_eq!(save.field("error.type"), Some("failed"));
         let script_span = telemetry
             .spans
             .iter()
@@ -820,11 +823,75 @@ fn a_fatal_producer_leaves_the_last_command_its_own_exit_code() {
         .find(|span| span.field("shell.command.name") == Some("save"))
         .unwrap();
     assert_eq!(save.field("shell.command.exit_code"), Some("1"));
-    assert_eq!(save.field("outcome"), Some("failed"));
+    assert_eq!(save.field("outcome"), Some("exited_nonzero"));
+    assert_eq!(save.field("error.type"), Some("failed"));
     let script = telemetry
         .spans
         .iter()
         .find(|span| span.span.as_deref() == Some("shell.script"))
         .unwrap();
     assert_eq!(script.field("shell.script.failed_commands"), Some("1"));
+}
+
+#[test]
+fn commands_and_scripts_report_their_own_exit_and_only_faults_turn_red() {
+    let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
+    for (script, word) in [
+        ("true", "succeeded"),
+        ("probe broken", "exited_nonzero"),
+        ("probe denied", "refused_by_policy"),
+        ("exit 5", "outcome_unknown"),
+        ("exit 75", "over_limit"),
+        ("exit 124", "timed_out"),
+        ("exit 130", "cancelled"),
+        ("exit 141", "cancelled"),
+    ] {
+        spans.clear();
+        let result =
+            Interpreter::new(Limits::default(), crate::test_threads()).run(script, &Fixture);
+        assert_eq!(
+            result.span_outcome().label(),
+            word,
+            "{script}: {}",
+            result.output
+        );
+        spans.assert_outcome("shell.command", word);
+        spans.assert_outcome("shell.script", word);
+    }
+}
+
+#[test]
+fn a_dead_worker_closes_the_replayed_script_and_command_as_faults() {
+    use super::relay::{Fields, Kind, Replay, TraceEvent};
+    let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
+    let commands =
+        dekopon_concurrency::Mutex::new("shell.commands", crate::CommandSummary::default());
+    let mut replay = Replay::new(&commands);
+    for (id, parent, kind) in [(1, None, Kind::Script), (2, Some(1), Kind::Command)] {
+        replay.apply(TraceEvent::Open {
+            id,
+            parent,
+            kind,
+            fields: Fields::default(),
+        });
+    }
+    replay.close_all(&super::FatalError::Process(
+        crate::script_process::ProcessError::StackOverflow,
+    ));
+    for name in ["shell.script", "shell.command"] {
+        spans.assert_outcome(name, "failed");
+        assert!(
+            spans
+                .find(name, &[("error.type", "process-failed")])
+                .is_some()
+        );
+    }
+    assert!(
+        spans
+            .find(
+                "shell.command",
+                &[("shell.command.close_reason", "process-failed")]
+            )
+            .is_some()
+    );
 }

@@ -77,21 +77,26 @@ impl Pod {
     }
 
     fn start(&self) -> Gateway {
-        let settings = DurableSettings {
-            path: self.path(),
-            sync: SyncMode::Normal,
-        };
-        let acquired = DurableStore::acquire(&settings).unwrap();
         let resolved = ResolvedMetering {
+            models: BTreeMap::new(),
             budgets: vec![ResolvedBudget {
                 agent: "reviewer".parse().unwrap(),
                 models: Some(BTreeSet::from(["local".to_owned()])),
                 meters: self.meters.clone(),
             }],
         };
+        self.start_with(&resolved)
+    }
+
+    fn start_with(&self, resolved: &ResolvedMetering) -> Gateway {
+        let settings = DurableSettings {
+            path: self.path(),
+            sync: SyncMode::Normal,
+        };
+        let acquired = DurableStore::acquire(&settings).unwrap();
         let clock = Arc::clone(&self.clock);
         let now = Arc::new(move || UnixMillis(clock.load(Ordering::Relaxed)));
-        let metering = at_boot(&resolved, now, Some(Arc::clone(&acquired.store))).unwrap();
+        let metering = at_boot(resolved, now, Some(Arc::clone(&acquired.store))).unwrap();
         Gateway {
             metering: Arc::new(metering),
             acquired,
@@ -515,9 +520,11 @@ async fn check_says_when_budgets_are_only_in_memory_and_names_the_store_for_the_
     assert_eq!(
         warnings,
         [
-            "sessions.durable is unset. Token budgets are counted in memory, so a restart gives every agent its whole budget back. Set sessions.durable.path to keep the count"
+            "sessions.durable is unset. Token budgets are counted in memory, so a restart resets all token budgets. Set sessions.durable.path to keep the count"
         ]
     );
+    config["metering"] = json!({"models":{"local-qwen":{"meters":[{"kind":"rolling","period":"30d","limit":10_000_000}]}}});
+    assert_eq!(lines(config.clone()).await, (Vec::new(), warnings));
     config["sessions"] = json!({"durable": {"path": root.path().join("state.sqlite")}});
     assert_eq!(lines(config.clone()).await, (Vec::new(), Vec::new()));
     for old in [
@@ -533,5 +540,292 @@ async fn check_says_when_budgets_are_only_in_memory_and_names_the_store_for_the_
             ),
             "{problems:?}"
         );
+    }
+}
+
+fn shared(meter: MeterSpec, agent: Vec<MeterSpec>) -> ResolvedMetering {
+    ResolvedMetering {
+        models: BTreeMap::from([("local".into(), vec![meter])]),
+        budgets: vec![ResolvedBudget {
+            agent: "reviewer".parse().unwrap(),
+            models: None,
+            meters: agent,
+        }],
+    }
+}
+
+fn refused(result: Result<Admission, NotAdmitted>) -> dekopon_model_token_governor::Refusal {
+    match result {
+        Err(NotAdmitted::OverBudget(refusal)) => refusal,
+        Err(NotAdmitted::Unsaved(error)) => panic!("{error}"),
+        Ok(_) => panic!("unexpected admission"),
+    }
+}
+
+#[test]
+fn the_model_and_agent_share_one_charge_even_after_a_kill() {
+    use dekopon_model_token_governor::BudgetOwner;
+    for (meter, expiry) in [
+        (rolling(100), 5 * HOUR + 5 * MINUTE),
+        (
+            MeterSpec::Fixed {
+                limit: Tokens(100),
+                period: hours(1),
+            },
+            HOUR,
+        ),
+    ] {
+        let limits = shared(meter, vec![rolling(300)]);
+        let pod = Pod::new(&[]);
+        let gateway = pod.start_with(&limits);
+        let held = gateway.admit(100).unwrap();
+        let killed = pod.killed();
+        held.settle(Outcome::NotSent);
+        gateway.spend(100);
+        drop(gateway);
+        for store in [&pod, &killed] {
+            for _ in 0..2 {
+                let restarted = store.start_with(&limits);
+                assert_eq!(restarted.used(), [100]);
+                let refusal = refused(restarted.admit(1));
+                assert_eq!(refusal.owner, BudgetOwner::Model("local".into()));
+                assert_eq!(refusal.remaining, 0);
+                assert_eq!(
+                    refusal.retry_after(),
+                    Some(Duration::from_millis(expiry.try_into().unwrap()))
+                );
+                assert_eq!(refused(restarted.admit_as("planner", "local", 1)), refusal);
+                let general = refused(restarted.admit_as("reviewer", "other", 201));
+                assert_eq!(
+                    general.owner,
+                    BudgetOwner::Agent("reviewer".parse().unwrap())
+                );
+                assert_eq!(general.remaining, 200);
+                restarted
+                    .admit_as("reviewer", "other", 200)
+                    .unwrap()
+                    .settle(Outcome::NotSent);
+            }
+            store.wait(expiry - 1);
+            assert_eq!(refused(store.start_with(&limits).admit(1)).remaining, 0);
+            store.wait(1);
+            store
+                .start_with(&limits)
+                .admit(100)
+                .unwrap()
+                .settle(Outcome::NotSent);
+        }
+    }
+}
+
+#[test]
+fn competing_agents_reserve_both_limits_or_neither() {
+    use dekopon_model_token_governor::BudgetOwner;
+    use std::{sync::Barrier, thread};
+    let pod = Pod::new(&[]);
+    let mut limits = shared(rolling(100), vec![rolling(80)]);
+    limits.budgets.push(ResolvedBudget {
+        agent: "planner".parse().unwrap(),
+        models: None,
+        meters: vec![rolling(80)],
+    });
+    let gateway = pod.start_with(&limits);
+    let agent = refused(gateway.admit(81));
+    assert_eq!(agent.owner, BudgetOwner::Agent("reviewer".parse().unwrap()));
+    let gate = &Barrier::new(2);
+    let shared = &gateway;
+    let [first, second] = thread::scope(|scope| {
+        ["planner", "reviewer"]
+            .map(|name| {
+                scope.spawn(move || {
+                    gate.wait();
+                    (name, shared.admit_as(name, "local", 60))
+                })
+            })
+            .map(|thread| thread.join().unwrap())
+    });
+    let (winner, held, loser, refusal) = match (first, second) {
+        ((winner, Ok(held)), (loser, result)) | ((loser, result), (winner, Ok(held))) => {
+            (winner, held, loser, refused(result))
+        }
+        _ => panic!("one call must fit"),
+    };
+    assert_eq!(gateway.rows(), 1);
+    assert_eq!(refusal.owner, BudgetOwner::Model("local".into()));
+    assert_eq!(refusal.remaining, 40);
+    gateway
+        .admit_as(loser, "other", 80)
+        .unwrap()
+        .settle(Outcome::NotSent);
+    gateway
+        .admit_as(winner, "other", 20)
+        .unwrap()
+        .settle(Outcome::NotSent);
+    let rest = gateway.admit_as(loser, "local", 40).unwrap();
+    drop(held);
+    drop(rest);
+    drop(gateway);
+    let restarted = pod.start_with(&limits);
+    assert_eq!(
+        refused(restarted.admit_as("third", "local", 11)).remaining,
+        10
+    );
+}
+
+#[test]
+fn a_filtered_agent_still_spends_the_shared_model_limit() {
+    let pod = Pod::new(&[]);
+    let mut limits = shared(rolling(50), vec![rolling(10)]);
+    limits.budgets[0].models = Some(["other".to_owned()].into());
+    let gateway = pod.start_with(&limits);
+    assert!(
+        !gateway
+            .metering
+            .covers(&"reviewer".parse().unwrap(), "local")
+    );
+    gateway.spend(30);
+    drop(gateway);
+    let gateway = pod.start_with(&limits);
+    assert_eq!(gateway.used(), [0]);
+    assert_eq!(
+        refused(gateway.admit_as("planner", "local", 21)).remaining,
+        20
+    );
+}
+
+#[test]
+fn model_retention_preserves_credit_without_keeping_unrelated_calls() {
+    let limits = shared(
+        MeterSpec::Rolling {
+            limit: Tokens(5000),
+            period: hours(30 * 24),
+        },
+        vec![credit(1000, 100, 1000)],
+    );
+    for serving in [false, true] {
+        let pod = Pod::new(&[]);
+        let gateway = pod.start_with(&limits);
+        gateway.spend(300);
+        pod.wait(HOUR);
+        let other = gateway.admit_as("reviewer", "other", 400).unwrap();
+        gateway.spend(1300);
+        other.observe_usage(ModelUsage {
+            input_tokens: Some(400),
+            output_tokens: Some(0),
+            ..ModelUsage::default()
+        });
+        other.settle(Outcome::Succeeded);
+        pod.wait(11 * HOUR);
+        assert_eq!(gateway.used(), [800]);
+        if serving {
+            gateway.admit(1).unwrap().settle(Outcome::NotSent);
+            assert_eq!(gateway.rows(), 3);
+        }
+        drop(gateway);
+        for _ in 0..2 {
+            let restarted = pod.start_with(&limits);
+            assert_eq!(
+                restarted.sql("SELECT count(*) FROM budgeted_calls WHERE model = 'other'"),
+                0
+            );
+            assert_eq!(restarted.used(), [800]);
+            assert_eq!(
+                refused(restarted.admit_as("planner", "local", 3401)).remaining,
+                3400
+            );
+        }
+        pod.wait(31 * 24 * HOUR);
+        let restarted = pod.start_with(&limits);
+        assert_eq!(restarted.rows(), 0);
+        assert_eq!(restarted.used(), [0]);
+    }
+}
+
+#[tokio::test]
+async fn check_collects_unknown_zero_unsupported_and_summary_model_limits() {
+    use crate::metering::MeteringProblem;
+    let root = catalog_root();
+    let mut input = document(root.path());
+    input["sessions"] = json!({"memory":{"path":"journal"},"assets":{"path":"assets"}});
+    input["routes"][0]["memory"] = json!({"mode":"persistent","summaries":{"model":"local-qwen"}});
+    input["metering"]["models"] = json!({
+        "absent":{"meters":[{"kind":"rolling","period":"30d","limit":0}]},
+        "local-qwen":{"meters":[{"kind":"session","length":"5h","limit":10},
+           {"kind":"credit","per":"1h","refill":1,"capacity":10,"initial":"full"}]}
+    });
+    let report = crate::check(write_config(root.path(), &input), None, None).await;
+    let [crate::GatewaydError::Config(ConfigError::Invalid { problems, .. })] =
+        report.problems.as_slice()
+    else {
+        panic!("{report:?}")
+    };
+    assert!(
+        matches!(problems.as_slice(), [
+        ConfigProblem::Metering(MeteringProblem::UnknownBudgetModel {model}),
+        ConfigProblem::Metering(MeteringProblem::ZeroLimit {budget, meter:0}),
+        ConfigProblem::Metering(MeteringProblem::UnsupportedModelMeter {meter:0,..}),
+        ConfigProblem::Metering(MeteringProblem::UnsupportedModelMeter {meter:1,..}),
+    ] if model=="absent" && budget=="metering.models.absent"),
+        "{problems:?}"
+    );
+    input["metering"]["models"] =
+        json!({"local-qwen":{"meters":[{"kind":"fixed","period":"1d","limit":1000}]}});
+    for (model, summary) in [
+        (None, json!({"model":"local-qwen"})),
+        (None, json!({})),
+        (Some("local-qwen"), json!({})),
+    ] {
+        input["routes"][0]["model"] = json!(model);
+        input["routes"][0]["memory"]["summaries"] = summary;
+        let report = crate::check(write_config(root.path(), &input), None, None).await;
+        assert!(report.problems.is_empty(), "{report:?}");
+        assert_eq!(report.warnings.iter().filter(|w| matches!(w, crate::CheckWarning::Route(crate::Warning::UncountedSummaries {route:0,model}) if model=="local-qwen")).count(),1);
+    }
+}
+
+#[tokio::test]
+async fn the_agent_only_example_still_shares_one_budget_across_models() {
+    let root = temporary();
+    let path = root.path().join("gateway.yaml");
+    write_source(
+        &path,
+        include_bytes!("../../../../examples/conditional-write/gatewayd.yaml"),
+    );
+    let config = config::load(&path, crate::current_uid()).await.unwrap();
+    let pod = Pod::new(&[]);
+    let gateway = pod.start_with(&config.metering);
+    let agent = "conditional-writer";
+    let held = gateway.admit_as(agent, "local-reasoning", 150_000).unwrap();
+    assert_eq!(
+        refused(gateway.admit_as(agent, "other", 60_000)).remaining,
+        50_000
+    );
+    gateway
+        .admit_as("other", "local-reasoning", 300_000)
+        .unwrap()
+        .settle(Outcome::NotSent);
+    held.settle(Outcome::NotSent);
+}
+
+#[test]
+fn upgrade_from_released_store() {
+    let pod = Pod::new(&[rolling(1000), credit(1000, 100, 1000)]);
+    pod.wait(11 * HOUR);
+    let acquired = DurableStore::acquire(&DurableSettings {
+        path: pod.path(),
+        sync: SyncMode::Normal,
+    })
+    .unwrap();
+    // v0.249.0 retained the model on the call but had already folded earlier debt into agent credit.
+    acquired.store.hold_for_test().execute_batch(r#"
+        INSERT INTO budgeted_calls VALUES (1,'reviewer','local',1800039600000,0,1800039600000,60);
+        INSERT INTO budget_openings VALUES ('reviewer','[{"credit":{"atMs":1800000000000,"perMs":3600000,"shortTokenMs":4320000000}}]');
+    "#).unwrap();
+    drop(acquired);
+    let limits = shared(rolling(100), pod.meters.clone());
+    for _ in 0..2 {
+        let gateway = pod.start_with(&limits);
+        assert_eq!(gateway.used(), [60, 160]);
+        assert_eq!(refused(gateway.admit(41)).remaining, 40);
     }
 }

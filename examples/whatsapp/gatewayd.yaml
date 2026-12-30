@@ -15,7 +15,7 @@ transports:
     phoneNumberId: "REPLACE_WITH_CANONICAL_NUMERIC_RECEIVING_PHONE_NUMBER_ID"
     graphApiVersion: v25.0
 models:
-  - name: local
+  local:
     kind: openaiCompatible
     endpoint: http://127.0.0.1:11434/v1
     model: REPLACE_WITH_IMAGE_CAPABLE_MODEL
@@ -26,5 +26,4 @@ routes:
   - transport: support-whatsapp
     conversation: { kind: [directMessage] }
     agent: image-editor
-    # To size route and model limits, see https://github.com/dekopon-agents/dekopon/blob/main/docs/deploy.md#route-and-model-limits
     # A handle-aware image provider attaches; a separately granted asset.send delivers PNG/JPEG.

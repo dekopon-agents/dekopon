@@ -111,14 +111,14 @@ jobs:
           cache-workspace-crates: "false"
           cache-bin: "false"
           save-if: "false"
-      # macOS has no main-branch warmer yet; preserve its tag-local retry cache.
-      - name: Cache macOS Cargo artifacts
+      - name: Restore macOS Cargo artifacts
         if: runner.os == 'macOS'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
           cache-workspace-crates: true
           cache-bin: false
+          save-if: "false"
       - name: Build CLIs
         run: cargo build --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console --target ${{ matrix.target }}
       # Linux runs this test in CI; macOS passes SCM_RIGHTS descriptors differently.
@@ -250,6 +250,21 @@ jobs:
       # workflow reads `github.*` from its caller, so it cannot re-derive the tag itself.
       tag: ${{ steps.published.outputs.tag }}
     steps:
+      - name: Check out release history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Generate notes since the previous core release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B .github/scripts/release_notes.py "$RELEASE_TAG" |
+            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" --input - |
+            jq -er '.body | select(length > 0)' > "$RUNNER_TEMP/release-notes.md"
       - name: Download CLI archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -265,7 +280,8 @@ jobs:
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          generate_release_notes: true
+          name: ${{ env.RELEASE_TAG }}
+          body_path: ${{ runner.temp }}/release-notes.md
           fail_on_unmatched_files: true
           files: dist/*
       - name: Record the published tag
@@ -547,56 +563,83 @@ jobs:
             -f event_type=core-release -f "client_payload[tag]=$TAG"
           echo "Dispatched the website re-pin to \`$TAG\`." >> "$GITHUB_STEP_SUMMARY"
 
-  # An authorized release tag is the publication gate. Routine tag pushes publish every configured
-  # artifact, including crates.io packages; workflow_dispatch remains idempotent recovery for an
-  # existing tag because the loop skips versions crates.io already holds.
+  verify-crates:
+    name: verify crates.io packages
+    if: github.event_name == 'push' || inputs.publish_to_crates
+    needs: validate
+    runs-on: ubuntu-24.04
+    outputs:
+      digests: ${{ steps.package.outputs.digests }}
+    steps:
+      - &checkout-automation
+        name: Check out release automation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - &stage-crates
+        name: Stage crates.io automation
+        run: cp .github/release-crates.txt .github/scripts/publish-credential.py "$RUNNER_TEMP/"
+      - &checkout-tag
+        name: Check out release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - &select-crates
+        name: Select release crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          plan=.github/release-crates.txt
+          if [[ ! -f "$plan" ]]; then
+            plan="$RUNNER_TEMP/release-crates.txt"
+          fi
+          grep -Ev '^[[:space:]]*(#|$)' "$plan" > "$RUNNER_TEMP/crates"
+      - &install-rust
+        name: Install Rust
+        run: rustup toolchain install
+      - name: Compile and hash release packages
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          archives=()
+          while read -r crate; do
+            args+=(-p "$crate")
+            archives+=("$crate-${RELEASE_TAG#v}.crate")
+          done < "$RUNNER_TEMP/crates"
+          cargo package --locked "${args[@]}"
+          cd target/package
+          {
+            echo 'digests<<EOF'
+            sha256sum "${archives[@]}"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
   crates-io:
     name: publish crates.io packages
-    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_to_crates) }}
-    needs: validate
+    needs: verify-crates
     runs-on: ubuntu-24.04
     environment: crates-io
     permissions:
       contents: read
       id-token: write
     steps:
-      - name: Check out release automation
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-      - name: Stage release automation
-        shell: bash
-        run: |
-          set -euo pipefail
-          automation="$RUNNER_TEMP/release-automation"
-          rm -rf "$automation"
-          mkdir -p "$automation"
-          cp .github/release-crates.txt \
-            .github/scripts/prepare-package-cache.sh \
-            .github/scripts/verify_changelog.py \
-            .github/scripts/verify-release-metadata.py \
-            "$automation/"
-      - name: Check out release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ env.RELEASE_TAG }}
-          persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install
-      # Share the package-cache shape with the pull-request gate and manual recovery runs. GitHub
-      # still applies its normal ref-scoping rules to caches created by a release tag.
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: package
-          cache-bin: false
+      - *checkout-automation
+      - *stage-crates
+      - *checkout-tag
+      - *select-crates
+      - *install-rust
       - name: Request short-lived crates.io credential
         id: crates-auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish in dependency order
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+          CARGO_REGISTRY_CREDENTIAL_PROVIDER: ${{ runner.temp }}/publish-credential.py
+          CRATES_IO_TOKEN: ${{ steps.crates-auth.outputs.token }}
+          VERIFIED_DIGESTS: ${{ needs.verify-crates.outputs.digests }}
         shell: bash
         run: |
           set -euo pipefail
@@ -621,9 +664,19 @@ jobs:
                 ;;
             esac
             publish_output=$(mktemp)
-            while ! cargo publish --locked -p "$crate" 2>&1 | tee "$publish_output"; do
+            while ! cargo publish --locked --no-verify -p "$crate" 2>&1 | tee "$publish_output"; do
               if ! grep -q '429 Too Many Requests' "$publish_output"; then
                 rm -f "$publish_output"
+                return 1
+              fi
+              if grep -Fq 'You have published too many versions of this crate in the last 24 hours' "$publish_output"; then
+                rm -f "$publish_output"
+                if [[ $published == false ]]; then
+                  echo "::warning::Skipping crates for $RELEASE_TAG. $crate reached the crates.io daily version limit."
+                  exit 0
+                fi
+                echo "::error::crates.io refused $crate $version. Too many versions of this crate were published in the last 24 hours." \
+                  "When the limit clears, dispatch Release from main with tag=$RELEASE_TAG and publish_to_crates=true." >&2
                 return 1
               fi
               delay=$(python3 -c 'import datetime, email.utils, re, sys; output = open(sys.argv[1], encoding="utf-8").read(); match = re.search(r"after (.+? GMT)", output); now = datetime.datetime.now(datetime.timezone.utc); print(max(5, int((email.utils.parsedate_to_datetime(match.group(1)) - now).total_seconds()) + 5) if match else 610)' "$publish_output")
@@ -656,13 +709,9 @@ jobs:
               "$crate" "$version" >&2
             return 1
           }
-          plan=.github/release-crates.txt
-          if [[ ! -f "$plan" ]]; then
-            plan="$RUNNER_TEMP/release-automation/release-crates.txt"
-          fi
-          mapfile -t crates < <(grep -Ev '^[[:space:]]*(#|$)' "$plan")
+          mapfile -t crates < "$RUNNER_TEMP/crates"
+          published=false
           for crate in "${crates[@]}"; do
             publish "$crate"
+            published=true
           done
-      - name: Prepare package cache for saving
-        run: '"$RUNNER_TEMP/release-automation/prepare-package-cache.sh"'

@@ -629,7 +629,7 @@ async fn an_unsaved_login_is_saved_on_the_next_use_once_the_folder_is_writable()
         &client,
         accepted,
         release,
-        "chatgpt_credential_save_failed",
+        "chatgpt.credential.save.failed",
     )
     .await
     {

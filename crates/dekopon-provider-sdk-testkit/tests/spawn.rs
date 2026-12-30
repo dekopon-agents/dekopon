@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![allow(
     clippy::unwrap_used,
     clippy::disallowed_methods,
@@ -6,7 +7,6 @@
 use std::{fmt, io::Write as _, sync::mpsc, time::Duration};
 
 use dekopon_provider_sdk::{
-    EffectKind, RiskLevel,
     clap::Parser,
     provider::{
         Capability, ChildStdin, Code, Exit, Failure, Monotonic, Proposal, Provider, Spawn,
@@ -95,8 +95,6 @@ impl Capability for Relay {
     type Provider = Kit;
     const NAME: &'static str = "relay";
     const DESCRIPTION: &'static str = "Relays a child that inherits stdin";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Empty;
     type Needs = Spawn;
     type Error = KitError;
@@ -111,8 +109,6 @@ impl Capability for ReaderRelay {
     type Provider = Kit;
     const NAME: &'static str = "reader";
     const DESCRIPTION: &'static str = "Passes a piped reader to a child";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Empty;
     type Needs = Spawn;
     type Error = KitError;
@@ -127,8 +123,6 @@ impl Capability for Waits {
     type Provider = Kit;
     const NAME: &'static str = "wait";
     const DESCRIPTION: &'static str = "Waits on a child without reading it";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Empty;
     type Needs = Spawn;
     type Error = KitError;
@@ -141,8 +135,6 @@ impl Capability for Elapsed {
     type Provider = Kit;
     const NAME: &'static str = "elapsed";
     const DESCRIPTION: &'static str = "Measures a child's wait on the monotonic clock";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Empty;
     type Needs = (Spawn, Monotonic);
     type Error = KitError;
@@ -159,8 +151,6 @@ impl Capability for Accounts {
     type Provider = Kit;
     const NAME: &'static str = "accounts";
     const DESCRIPTION: &'static str = "Writes what a child cost";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Empty;
     type Needs = Spawn;
     type Error = KitError;
@@ -185,8 +175,6 @@ fn documents() -> (String, String, String) {
         json!({
             "id": format!("spawn-kit.{name}"),
             "description": name,
-            "effect": "read-only",
-            "risk": "Low",
             "inputSchema": {"type": "object", "additionalProperties": false}
         })
     };
@@ -629,8 +617,6 @@ impl Capability for Plain {
     type Provider = Undeclared;
     const NAME: &'static str = "elapsed";
     const DESCRIPTION: &'static str = "Reads the monotonic clock";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Empty;
     type Needs = Monotonic;
     type Error = KitError;

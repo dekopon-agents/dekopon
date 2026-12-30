@@ -10,14 +10,12 @@ use std::{
 
 use crate::secrets::signed_jwt_tests::{KEY, published};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use dekopon_broker::SignedLogin;
 use dekopon_broker_protocol::gateway_control::jwks::{Location, PublishedKeys};
 use dekopon_broker_protocol::{
     ChatTransportKind, Conversation, ConversationKind,
     gateway_control::{RequestBody, Scope, Verifier},
 };
-use dekopon_capability::{HttpConstraints, HttpPathRule, SecretUseGrant};
-use dekopon_core::SecretSinkKind;
+use dekopon_capability::{HttpConstraints, SecretUseGrant};
 use dekopon_http_host::{
     AssertionIssuer, AssertionScope, BoundCredential, BufferedHttpClient, ErrorCode, Header,
     HttpHostCeilings, LoopbackHttpsPin, Request,
@@ -261,6 +259,57 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ),
     (KUBERNETES_API, r#"{ key: a/b, name: "" }"#, TEXT),
 ];
+
+#[test]
+fn mounted_files_check_keeps_literal_paths_in_templated_sources() {
+    use super::SourceShape;
+
+    for (base, field, expected) in [
+        (GITHUB_APP, "appId", "/run/key"),
+        (ONE_PASSWORD, "timeoutMs", "/run/op"),
+        (VAULT_KV1, "timeoutMs", "/run/vault"),
+        (VAULT_KV2, "version", "/run/vault"),
+        (AWS_SECRETS, "timeoutMs", "/run/aws"),
+        (AWS_SSM, "timeoutMs", "/run/aws"),
+        (GCP, "timeoutMs", "/run/gcp"),
+        (AZURE, "timeoutMs", "/run/azure"),
+        (KUBERNETES_API, "timeoutMs", "/run/kube"),
+        (OAUTH2, "timeoutMs", "/run/seed"),
+    ] {
+        let mut source: serde_yaml::Value = serde_yaml::from_str(base).unwrap();
+        if base == OAUTH2 {
+            source["seedPath"] = "/run/seed".into();
+        }
+        let resolved: SourceShape = serde_yaml::from_value(source.clone()).unwrap();
+        source[field] = "{{ .number }}".into();
+        let template: SourceShape = serde_yaml::from_value(source).unwrap();
+        assert_eq!(
+            resolved.login_file().map(|(_, path)| path),
+            Some(Path::new(expected)),
+            "{base}"
+        );
+        assert_eq!(template.login_file(), resolved.login_file(), "{base}");
+    }
+    let chatgpt: SourceShape = serde_yaml::from_str(CHATGPT).unwrap();
+    assert_eq!(
+        chatgpt.login_file(),
+        Some(("authFile", Path::new("/run/auth")))
+    );
+    for issuer in ["https://broker.example", "{{ .issuer }}"] {
+        let source: SourceShape = serde_yaml::from_str(&format!(
+            "kind: signedJwt\nprivateKey: /run/key\njwksUri: /run/keys.json\niss: {issuer}"
+        ))
+        .unwrap();
+        assert_eq!(
+            source.login_file(),
+            Some(("privateKey", Path::new("/run/key")))
+        );
+        assert_eq!(source.control_jwks(), Some("/run/keys.json"));
+    }
+    let unresolved: SourceShape =
+        serde_yaml::from_str("kind: secureFile\npath: '/run/{{ .file }}'").unwrap();
+    assert_eq!(unresolved.login_file(), None);
+}
 
 #[test]
 fn every_source_reports_its_first_fault_in_row_order() {
@@ -523,7 +572,7 @@ async fn assert_signed_posts(count: &str, permitted: usize) {
     let config = assertion_map(
         &key,
         &authority,
-        &format!("[POST]{count}"),
+        &format!("[GET, POST]{count}\n        allowQuery: true"),
         SUBAGENTS_PREFIX,
     );
     write(&map, config.as_bytes()).await;
@@ -540,27 +589,26 @@ async fn assert_signed_posts(count: &str, permitted: usize) {
         )
     });
     let file: SecretMapFile = serde_yaml::from_str(&config).unwrap();
+    let binding = &file.secrets[0].bindings[0];
     let grant = SecretUseGrant {
-        secret: ASSERTION_DRN.parse().unwrap(),
-        sink: SecretSinkKind::HttpBearer,
+        secret: file.secrets[0].drn.clone(),
+        sink: binding.sink,
         basic_username: None,
         header: None,
-        allowed_hosts: vec![authority.clone()],
-        allowed_methods: vec!["POST".to_owned()],
-        allowed_paths: vec![HttpPathRule::SegmentPrefix {
-            path: "/v1/subagents".to_owned(),
-        }],
-        allow_query: false,
-        max_injections: file.secrets[0].bindings[0].max_injections,
-        binding_id: "spawn".to_owned(),
+        allowed_hosts: binding.allowed_hosts.clone(),
+        allowed_methods: binding.allowed_methods.clone(),
+        allowed_paths: binding.allowed_paths.clone(),
+        allow_query: binding.allow_query,
+        max_injections: binding.max_injections,
+        binding_id: binding.id.clone(),
         map_revision: None,
     };
     let scope = AssertionScope::try_from(&grant).unwrap();
-    let credential = BoundCredential::attested_bearer(&grant, scope, issue);
+    let credential = BoundCredential::attested_bearer(&grant, scope, issue, None);
     let mut client = BufferedHttpClient::authorized_with_secret_credential(
         HttpConstraints {
             allowed_hosts: vec![authority.clone()],
-            allowed_methods: vec!["POST".to_owned()],
+            allowed_methods: binding.allowed_methods.clone(),
             max_requests: 8,
             max_request_bytes: 4096,
             max_response_bytes: 4096,
@@ -585,7 +633,7 @@ async fn assert_signed_posts(count: &str, permitted: usize) {
         client
             .send(Request {
                 method: "POST".to_owned(),
-                uri: format!("{audience}/v1/subagents/kimi-k3.1-pro"),
+                uri: format!("{audience}/v1/subagents/kimi-k3.1-pro?mode=brief"),
                 headers: vec![Header {
                     name: "content-type".to_owned(),
                     value: b"application/json".to_vec(),
@@ -606,7 +654,7 @@ async fn assert_signed_posts(count: &str, permitted: usize) {
         assert_eq!(post(&body).await.unwrap().status, 200);
         let request = api.requests.recv_timeout(Duration::from_secs(5)).unwrap();
         let request = std::str::from_utf8(&request).unwrap();
-        assert!(request.starts_with("POST /v1/subagents/kimi-k3.1-pro HTTP/1.1\r\n"));
+        assert!(request.starts_with("POST /v1/subagents/kimi-k3.1-pro?mode=brief HTTP/1.1\r\n"));
         let (headers, received) = request.split_once("\r\n\r\n").unwrap();
         assert_eq!(received, body);
         let token = headers
@@ -637,36 +685,34 @@ async fn assert_signed_posts(count: &str, permitted: usize) {
 }
 
 #[tokio::test]
-async fn an_assertion_binding_outside_exact_get_or_patch_and_prefixed_post_is_refused() {
+async fn a_signed_http_login_requires_an_operation_and_a_bearer_sink() {
     let directory = tempfile::tempdir().unwrap();
     let key = directory.path().join("signing-key.pem");
     let map = directory.path().join("map.yaml");
     write(&key, KEY).await;
-    for (methods, paths) in [
-        ("[POST]", "[{ match: exact, path: /v1/subagents }]"),
-        ("[DELETE]", "[{ match: exact, path: /v1/subagents }]"),
-        ("[DELETE]", SUBAGENTS_PREFIX),
-        ("[POST, PATCH]", SUBAGENTS_PREFIX),
-        ("[GET, PATCH]", "[{ match: exact, path: /v1/settings }]"),
-        ("[POST]\n        allowQuery: true", SUBAGENTS_PREFIX),
+    let valid = assertion_map(&key, "localhost:8443", "[GET, PATCH]", SUBAGENTS_PREFIX);
+    for invalid in [
+        valid.replace("operation: agent.spawn", ""),
+        valid.replace("operation: agent.spawn", "operation: bad operation"),
+        valid.replace("httpBearer", "httpBot"),
     ] {
-        write(
-            &map,
-            assertion_map(&key, "localhost:8443", methods, paths).as_bytes(),
-        )
-        .await;
-        let Err(SecretMapError::Validation { problems }) = load(&map, crate::current_uid()).await
-        else {
-            panic!("{methods} on {paths} must be refused");
-        };
-        assert_eq!(
-            problems,
-            [format!(
-                "{ASSERTION_DRN} binding #1 requires a signedJwt control operation of [a-z0-9._-] on one exact GET or PATCH, \
-                 or one segment-prefix POST, with an httpBearer sink and no query"
-            )],
-            "{methods} on {paths}"
-        );
+        write(&map, invalid.as_bytes()).await;
+        for result in [
+            super::load_shapes(&map, crate::current_uid(), None, &mut Vec::new())
+                .await
+                .map(drop),
+            load(&map, crate::current_uid()).await.map(drop),
+        ] {
+            let Err(SecretMapError::Validation { problems }) = result else {
+                panic!("expected invalid signed binding");
+            };
+            assert_eq!(
+                problems,
+                [format!(
+                    "{ASSERTION_DRN} binding #1 requires a signedJwt operation of [a-z0-9._-] and an httpBearer sink"
+                )]
+            );
+        }
     }
 }
 
@@ -676,7 +722,7 @@ fn assert_resolution_failure(capture: &dekopon_test_support::CaptureLayer, categ
             .events_where(
                 "dekopon_brokerd::secrets",
                 &[
-                    ("event", "secret_source_resolution_failed"),
+                    ("message", "secret.source.resolution.failed"),
                     ("error.type", category)
                 ]
             )
@@ -762,13 +808,13 @@ async fn control_signing_survives_outages_but_removal_also_stops_a_held_signer()
     let events = |name: &str| {
         capture.events_where(
             "dekopon_broker_protocol::gateway_control::jwks",
-            &[("event", name)],
+            &[("message", name)],
         )
     };
     tokio::time::advance(Duration::from_secs(299)).await;
     resolve().await.unwrap();
     assert!(sign().is_ok());
-    assert!(events("gateway_control_jwks_outage").is_empty());
+    assert!(events("gateway.control.jwks.outage").is_empty());
     tokio::time::advance(Duration::from_secs(1)).await;
     resolve().await.unwrap();
     assert!(sign().is_ok());
@@ -798,26 +844,26 @@ async fn control_signing_survives_outages_but_removal_also_stops_a_held_signer()
     tokio::time::advance(Duration::from_secs(59)).await;
     resolve().await.unwrap();
     assert!(sign().is_ok());
-    let outage = events("gateway_control_jwks_outage");
+    let outage = events("gateway.control.jwks.outage");
     assert_eq!(outage.len(), 1);
     assert_eq!(outage[0].field("error.type"), Some("jwks-unreachable"));
     assert_eq!(outage[0].field("jwks.age_seconds"), Some("300"));
-    assert!(events("gateway_control_jwks_recovered").is_empty());
+    assert!(events("gateway.control.jwks.recovered").is_empty());
     tokio::time::advance(Duration::from_secs(1)).await;
     assert_eq!(resolve().await.unwrap_err().category, "jwks-kid-not-served");
     assert!(matches!(sign(), Err(AssertionError::Stale)));
-    assert_eq!(events("gateway_control_jwks_recovered").len(), 1);
+    assert_eq!(events("gateway.control.jwks.recovered").len(), 1);
     assert_resolution_failure(&capture, "jwks-kid-not-served");
     std::fs::rename(&jwks, directory.path().join("removed")).unwrap();
     tokio::time::advance(Duration::from_secs(300)).await;
     assert_eq!(resolve().await.unwrap_err().category, "jwks-kid-not-served");
     assert!(matches!(sign(), Err(AssertionError::Stale)));
-    assert_eq!(events("gateway_control_jwks_outage").len(), 2);
+    assert_eq!(events("gateway.control.jwks.outage").len(), 2);
     write(&jwks, keys.to_string().as_bytes()).await;
     tokio::time::advance(Duration::from_secs(60)).await;
     resolve().await.unwrap();
     assert!(sign().is_ok());
-    assert_eq!(events("gateway_control_jwks_recovered").len(), 2);
+    assert_eq!(events("gateway.control.jwks.recovered").len(), 2);
 }
 
 #[tokio::test]
@@ -948,9 +994,8 @@ async fn any_operation_on_an_attested_shape_reaches_the_issuer() {
         else {
             panic!("expected control issuer for {operation}");
         };
-        let SignedLogin(operations) = &issuer.login;
         assert_eq!(
-            **operations,
+            *issuer.login.operations,
             BTreeMap::from([("spawn".to_owned(), Arc::from(operation))]),
         );
     }

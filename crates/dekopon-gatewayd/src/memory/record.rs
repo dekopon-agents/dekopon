@@ -76,6 +76,16 @@ pub(crate) struct RoomMessage {
 }
 
 impl RoomMessage {
+    pub(crate) const UNREGISTERED: &str = ", not registered here]";
+
+    pub(crate) fn quoted(text: &str) -> bool {
+        text.starts_with("[gateway: ")
+            && text
+                .lines()
+                .next()
+                .is_some_and(|line| line.ends_with(Self::UNREGISTERED))
+    }
+
     // The record holds the words of each of these, or an answer that read them.
     pub(crate) fn posts(&self) -> impl Iterator<Item = &String> {
         std::iter::once(&self.message_id).chain(&self.others)
@@ -91,13 +101,30 @@ pub(crate) struct AssetRow {
     pub mime: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "stored_source",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub source: Option<AssetSourceRef>,
+}
+
+fn stored_source<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<AssetSourceRef>, D::Error> {
+    let source = serde_value::Value::deserialize(deserializer)?;
+    match source.deserialize_into::<Option<AssetSourceRef>>() {
+        Ok(source) => Ok(source),
+        Err(serde_value::DeserializerError::UnknownVariant(kind, _)) if kind == "local" => Ok(None),
+        Err(error) => Err(error.into_error()),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SummaryPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<dekopon_broker_protocol::Attestation>,
     pub model: String,
     pub parts: Vec<NonZeroU32>,
     pub max_input_bytes: NonZeroU32,

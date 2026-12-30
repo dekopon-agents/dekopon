@@ -229,7 +229,6 @@ fn begin(
     driver: &Arc<dyn ChatDriver>,
     channel: &str,
 ) -> (ProgressPolicy, Arc<crate::progress::ProgressAdapter>) {
-    let liveness = Arc::clone(&fixture_liveness()[&ConversationKind::DirectMessage]);
     let (policy, sink) = ProgressPolicy::start(ProgressInputs {
         turn: std::sync::Arc::default(),
         driver: Arc::clone(driver),
@@ -240,13 +239,13 @@ fn begin(
         },
         transport: "scientist-slack".to_owned(),
         detail: ProgressDetail::Plain,
-        settings: liveness.settings,
-        keep_alive: liveness.keep_alive.clone(),
-        liveness,
+        settings: LivenessSettings {
+            working: WorkingReaction::On,
+            ..Default::default()
+        },
         cancellation: SessionCancellation::new(),
         max_duration: None,
         visibility: Visibility::Normal,
-        answer: crate::progress::AnswerPlace::Progress,
         sign: None,
     });
     sink.emit(ProgressEvent::Started {
@@ -272,33 +271,17 @@ async fn answer_turn(mut policy: ProgressPolicy) {
     );
 }
 
-// Refusing the edit that would turn the progress message into the answer makes the turn delete it.
-fn answer_is_posted(method: &str) -> Reply {
-    if method == "chat.update" {
-        Reply::Refused("cant_update_message")
-    } else {
-        Reply::Taken
-    }
-}
-
 #[tokio::test]
 async fn a_throttled_edit_in_one_chat_holds_back_no_other_kind_of_call_in_another() {
     let slack_api = ScriptedSlack::start(|method, _| match method {
         "chat.update" => Reply::Throttled,
         _ => Reply::Taken,
     });
-    let driver = slack_with(
-        &slack_api.base,
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    )
-    .driver();
+    let driver = slack(&slack_api.base).driver();
     let progress = driver.progress().expect("Slack edits its progress");
-    let line = fixture_liveness()[&ConversationKind::DirectMessage]
-        .templates
-        .working(ProgressDetail::Plain, &Default::default());
+    let line = ProgressText::for_test("Checking");
     progress
-        .edit(&progress_message("d0123abc"), &line, false)
+        .edit(&progress_message("d0123abc"), &line)
         .await
         .expect_err("Slack asks for a pause");
 
@@ -324,9 +307,7 @@ async fn a_throttled_edit_in_one_chat_holds_back_no_other_kind_of_call_in_anothe
         .attachment(&conversation, ROOT, "F0123")
         .await
         .expect("the history read goes through");
-    let held = progress
-        .edit(&progress_message("d0456def"), &line, false)
-        .await;
+    let held = progress.edit(&progress_message("d0456def"), &line).await;
 
     assert!(
         matches!(held, Err(TransportError::ProgressCooldown)),
@@ -349,16 +330,14 @@ async fn two_refused_calls_pause_their_method_until_the_later_wait_ends() {
         });
         let driver = slack(&slack_api.base).driver();
         let progress = driver.progress().expect("Slack edits its progress");
-        let line = fixture_liveness()[&ConversationKind::DirectMessage]
-            .templates
-            .working(ProgressDetail::Plain, &Default::default());
+        let line = ProgressText::for_test("Checking");
         let (first, second) = (progress_message("d0123abc"), progress_message("d0456def"));
 
         // Both calls are out before either answer, and the first answer is handled before the second.
         tokio::join!(
             async {
                 progress
-                    .edit(&first, &line, false)
+                    .edit(&first, &line)
                     .await
                     .expect_err("Slack asks for a pause");
                 releases[1].notify_one();
@@ -366,7 +345,7 @@ async fn two_refused_calls_pause_their_method_until_the_later_wait_ends() {
             async {
                 slack_api.reached("chat.update", 1).await;
                 progress
-                    .edit(&second, &line, false)
+                    .edit(&second, &line)
                     .await
                     .expect_err("Slack asks for a pause");
             },
@@ -378,7 +357,7 @@ async fn two_refused_calls_pause_their_method_until_the_later_wait_ends() {
         let started = capture.events_where(
             "dekopon_gatewayd",
             &[
-                ("event", "gateway_slack_cooldown_started"),
+                ("message", "gateway.slack.cooldown.started"),
                 ("slack.method", "chat.update"),
             ],
         );
@@ -391,7 +370,7 @@ async fn two_refused_calls_pause_their_method_until_the_later_wait_ends() {
         );
 
         pass(Duration::from_secs(2)).await;
-        let held = progress.edit(&first, &line, false).await;
+        let held = progress.edit(&first, &line).await;
         assert!(
             matches!(held, Err(TransportError::ProgressCooldown)),
             "the longer wait holds after {waits:?}: {held:?}"
@@ -400,7 +379,7 @@ async fn two_refused_calls_pause_their_method_until_the_later_wait_ends() {
 
         pass(PAUSE).await;
         progress
-            .edit(&first, &line, false)
+            .edit(&first, &line)
             .await
             .expect("the pause has ended");
     }
@@ -410,11 +389,17 @@ async fn two_refused_calls_pause_their_method_until_the_later_wait_ends() {
 async fn throttled_marks_are_removed_after_the_pause_by_a_turn_that_already_ended() {
     let slack_api = ScriptedSlack::start(|method, nth| match (method, nth) {
         ("chat.delete" | "reactions.remove", 1) => Reply::Throttled,
-        _ => answer_is_posted(method),
+        _ => Reply::Taken,
     });
     let driver = slack(&slack_api.base).driver();
     let (policy, _sink) = begin(&driver, "d0123abc");
-    slack_api.reached("chat.postMessage", 1).await;
+    slack_api.reached("reactions.add", 1).await;
+    driver
+        .progress()
+        .unwrap()
+        .delete(&progress_message("d0123abc"))
+        .await
+        .expect_err("deletion is paused");
     answer_turn(policy).await;
     settle().await;
     for method in ["chat.delete", "reactions.remove"] {
@@ -437,7 +422,7 @@ async fn throttled_marks_are_removed_after_the_pause_by_a_turn_that_already_ende
 async fn a_mark_held_back_by_another_chats_pause_is_removed_once_it_ends() {
     let slack_api = ScriptedSlack::start(|method, nth| match (method, nth) {
         ("chat.delete", 1) => Reply::Throttled,
-        _ => answer_is_posted(method),
+        _ => Reply::Taken,
     });
     let driver = slack(&slack_api.base).driver();
     driver
@@ -447,7 +432,13 @@ async fn a_mark_held_back_by_another_chats_pause_is_removed_once_it_ends() {
         .await
         .expect_err("Slack asks for a pause");
     let (policy, _sink) = begin(&driver, "d0123abc");
-    slack_api.reached("chat.postMessage", 1).await;
+    slack_api.reached("reactions.add", 1).await;
+    driver
+        .progress()
+        .unwrap()
+        .delete(&progress_message("d0123abc"))
+        .await
+        .expect_err("deletion is paused");
     answer_turn(policy).await;
     settle().await;
     assert_eq!(slack_api.of("chat.delete").len(), 1, "the pause holds");
@@ -466,19 +457,26 @@ async fn a_mark_held_back_by_another_chats_pause_is_removed_once_it_ends() {
 async fn marks_whose_calls_never_answer_are_still_removed() {
     let slack_api = ScriptedSlack::start(|method, nth| match (method, nth) {
         ("reactions.add" | "chat.delete" | "reactions.remove", 1) => Reply::Never,
-        _ => answer_is_posted(method),
+        _ => Reply::Taken,
     });
     let driver = slack(&slack_api.base).driver();
     let (policy, _sink) = begin(&driver, "d0123abc");
     slack_api.reached("reactions.add", 1).await;
     pass(Duration::from_secs(2)).await;
-    slack_api.reached("chat.postMessage", 1).await;
-    tokio::join!(answer_turn(policy), async {
-        for method in ["chat.delete", "reactions.remove"] {
-            slack_api.reached(method, 1).await;
-            pass(Duration::from_secs(2)).await;
+    tokio::join!(
+        async {
+            let progress = driver.progress().unwrap();
+            let message = progress_message("d0123abc");
+            progress.delete(&message).await.expect_err("delete stalls");
+            answer_turn(policy).await;
+        },
+        async {
+            for method in ["chat.delete", "reactions.remove"] {
+                slack_api.reached(method, 1).await;
+                pass(Duration::from_secs(2)).await;
+            }
         }
-    });
+    );
     slack_api.reached("chat.delete", 2).await;
     slack_api.reached("reactions.remove", 2).await;
 }
@@ -520,7 +518,10 @@ async fn a_mark_refused_twice_is_left_and_said_so_once() {
     pass(PAUSE).await;
     settle().await;
     assert_eq!(slack_api.of("chat.delete").len(), 2);
-    let left = capture.events_where("dekopon_gatewayd", &[("event", "gateway_slack_mark_left")]);
+    let left = capture.events_where(
+        "dekopon_gatewayd",
+        &[("message", "gateway.slack.mark.left")],
+    );
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].field("slack.method"), Some("chat.delete"));
 }
@@ -550,12 +551,7 @@ async fn an_idle_status_is_tried_again_unless_the_thread_is_working_by_then() {
             1 => Reply::Throttled,
             _ => Reply::Taken,
         });
-        let driver = slack_with(
-            &slack_api.base,
-            SlackExperience::Agent,
-            LivenessConfig::default(),
-        )
-        .driver();
+        let driver = slack(&slack_api.base).driver();
         let status = driver.status().expect("the agent experience has a status");
         let target = target("d0123abc");
         status
@@ -649,7 +645,10 @@ async fn only_so_many_second_tries_wait_and_the_next_says_its_mark_is_left() {
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_slack_mark_left"), ("error.type", "full")],
+                &[
+                    ("message", "gateway.slack.mark.left"),
+                    ("error.type", "full"),
+                ],
             )
             .len()
     };

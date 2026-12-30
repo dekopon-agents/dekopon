@@ -24,7 +24,7 @@ async fn gateway_instructions_precede_agent_instructions() {
         doc["systemInstructions"] = shared;
         let config = resolved(directory.path(), &doc).await;
         let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
-        assert_eq!(routes.routes()[0].instructions.as_deref(), Some(expected));
+        assert_eq!(routes.first_route().instructions.as_deref(), Some(expected));
     }
 }
 
@@ -50,20 +50,54 @@ async fn routes_bind_to_a_catalog_agent_and_a_class_matched_model() {
 }
 
 #[tokio::test]
-async fn only_agent_slack_dm_routes_bind_private_thread_models() {
+async fn ambiguous_classes_list_all_choices_in_either_order_until_the_route_selects_one() {
+    let root = temporary();
+    let mut doc = document(root.path());
+    let model = doc.as_object_mut().unwrap().remove("models").unwrap();
+    let settings = &model["local-qwen"];
+    let path = root.path().join("gateway.yaml");
+    let catalog = catalog(true, Some("reasoning"));
+    for (first, second) in [("alpha", "beta"), ("beta", "alpha")] {
+        write_source(
+            &path,
+            format!(
+                "{}models:\n  {first}: {settings}\n  {second}: {settings}\n",
+                serde_yaml::to_string(&doc).unwrap()
+            ),
+        );
+        let config = config::load(&path, crate::current_uid()).await.unwrap();
+        let error = RoutingTable::bind(&config, &catalog).unwrap_err();
+        assert!(matches!(only_route_problem(&error),
+            RouteProblem::AmbiguousModelClass { route: 0, agent, class, models }
+                if agent == "reviewer" && class == "reasoning" && models == &["alpha", "beta"]
+        ));
+        let message = error.to_string();
+        for detail in ["alpha", "beta", "Set model on the route"] {
+            assert!(message.contains(detail), "{message}");
+        }
+    }
+
+    doc["models"] = json!({"alpha": settings, "beta": settings});
+    doc["routes"][0]["failover"] = json!([{"model":"beta"}, {"model":"alpha"}]);
+    doc["routes"][0]["failoverSticky"] = json!("conversation");
+    let table = RoutingTable::bind(&resolved(root.path(), &doc).await, &catalog).unwrap();
+    assert_eq!(table.first_route().model.name(), "beta");
+}
+
+#[tokio::test]
+async fn only_slack_dm_routes_bind_private_thread_models() {
     let root = temporary();
     let mut config = document(root.path());
-    let mut alternate = config["models"][0].clone();
-    alternate["name"] = json!("alternate");
-    config["models"].as_array_mut().unwrap().push(alternate);
+    config["models"]["alternate"] = config["models"]["local-qwen"].clone();
+    config["routes"][0]["model"] = json!("local-qwen");
     config["privateThreadModels"] = json!({"reviewer":["alternate"]});
-    let table = |experience, kind| {
+    let table = |kind| {
         let mut config = config.clone();
         let root = root.path();
         async move {
             config["transports"][0] = json!({
                 "name":"dev", "kind":"slackSocketMode", "appTokenEnv":"APP",
-                "botTokenEnv":"BOT", "experience":experience
+                "botTokenEnv":"BOT"
             });
             config["routes"][0]["conversation"]["kind"] = json!([kind]);
             RoutingTable::bind(
@@ -73,12 +107,11 @@ async fn only_agent_slack_dm_routes_bind_private_thread_models() {
             .unwrap()
         }
     };
-    let classic = table("classic", "directMessage").await;
-    let shared = table("agent", "channel").await;
-    let private = table("agent", "directMessage").await;
-    assert_eq!(private.routes()[0].model.name(), "local-qwen");
+    let shared = table("channel").await;
+    let private = table("directMessage").await;
+    assert_eq!(private.first_route().model.name(), "local-qwen");
     assert_eq!(private.bound_models().len(), 2);
-    assert!(private.new_binding("alternate", &classic));
+    assert!(private.new_binding("alternate", &shared));
     assert_eq!(private.serving("alternate"), ["dev:reviewer"]);
     assert!(shared.serving("alternate").is_empty());
 }
@@ -87,18 +120,17 @@ async fn only_agent_slack_dm_routes_bind_private_thread_models() {
 async fn a_listening_model_is_bound_to_every_route_of_its_agent() {
     let root = temporary();
     let mut config = document(root.path());
-    let mut ears = config["models"][0].clone();
-    ears["name"] = json!("ears");
+    let mut ears = config["models"]["local-qwen"].clone();
     ears["classes"] = json!([]);
     ears["modalities"] = json!([{"audio": ["ogg"]}]);
-    config["models"].as_array_mut().unwrap().push(ears);
+    config["models"]["ears"] = ears;
     config["listenModels"] = json!({"reviewer": "ears"});
     let table = RoutingTable::bind(
         &resolved(root.path(), &config).await,
         &catalog(true, Some("reasoning")),
     )
     .unwrap();
-    assert_eq!(table.routes()[0].model.name(), "local-qwen");
+    assert_eq!(table.first_route().model.name(), "local-qwen");
     assert_eq!(table.serving("ears"), ["dev:reviewer"]);
 }
 
@@ -158,21 +190,9 @@ async fn a_route_no_catalog_can_satisfy_fails_at_startup() {
     ));
 
     assert!(matches!(
-        RoutingTable::bind(&config, &catalog(false, Some("reasoning")))
-            .expect_err("a disabled agent is a startup failure"),
-        ref error if matches!(only_route_problem(error), RouteProblem::DisabledAgent { .. })
-    ));
-
-    assert!(matches!(
         RoutingTable::bind(&config, &catalog(true, Some("vision")))
             .expect_err("an unmatched model class is a startup failure"),
         ref error if matches!(only_route_problem(error), RouteProblem::NoModelForClass { .. })
-    ));
-
-    assert!(matches!(
-        RoutingTable::bind(&config, &catalog(true, None))
-            .expect_err("an agent with no class and no override is a startup failure"),
-        ref error if matches!(only_route_problem(error), RouteProblem::NoModelClass { .. })
     ));
 }
 
@@ -190,12 +210,11 @@ async fn every_unsatisfiable_route_is_reported_in_one_refusal() {
         }));
     let config = resolved(directory.path(), &document).await;
 
-    let error = RoutingTable::bind(&config, &catalog(false, Some("reasoning")))
-        .expect_err("a disabled agent and an absent one are both startup failures");
-    assert_eq!(error.problems.len(), 2, "{:?}", error.problems);
+    let error = RoutingTable::bind(&config, &catalog(true, Some("missing"))).unwrap_err();
+    assert_eq!(error.problems.len(), 2);
     assert!(matches!(
         error.problems[0],
-        RouteProblem::DisabledAgent { .. }
+        RouteProblem::NoModelForClass { .. }
     ));
     assert!(matches!(
         error.problems[1],
@@ -207,7 +226,7 @@ async fn every_unsatisfiable_route_is_reported_in_one_refusal() {
         "{rendered}"
     );
     assert!(
-        rendered.contains("which the catalog disables"),
+        rendered.contains("which no configured model offers"),
         "{rendered}"
     );
     assert!(
@@ -220,17 +239,13 @@ async fn every_unsatisfiable_route_is_reported_in_one_refusal() {
 async fn an_explicit_route_model_outranks_class_matching() {
     let directory = temporary();
     let mut document = document(directory.path());
-    document["models"]
-        .as_array_mut()
-        .expect("models array")
-        .push(json!({
-            "name": "big-model",
-            "kind": "openaiCompatible",
-            "endpoint": "http://127.0.0.1:11434/v1",
-            "model": "qwen3-max",
-            "timeoutMs": 120_000,
-            "classes": []
-        }));
+    document["models"]["big-model"] = json!({
+        "kind": "openaiCompatible",
+        "endpoint": "http://127.0.0.1:11434/v1",
+        "model": "qwen3-max",
+        "timeoutMs": 120_000,
+        "classes": []
+    });
     document["routes"][0]["model"] = json!("big-model");
     let config = resolved(directory.path(), &document).await;
 
@@ -421,4 +436,36 @@ async fn the_route_table_matches_on_kind_container_id_and_subjects_in_declaratio
         table.route(&stranger).is_none(),
         "a subject the route does not list is unrouted, not answered"
     );
+}
+
+#[tokio::test]
+async fn a_silent_match_shadows_later_answers_without_renumbering_routes() {
+    let root = temporary();
+    let catalog = root.path().join("catalog");
+    create_source_dir(&catalog);
+    write_source(
+        catalog.join("other.yaml"),
+        catalog_text(true, Some("reasoning")).replace("name: reviewer", "name: other"),
+    );
+    let mut doc = document(root.path());
+    doc["catalogPath"] = json!(catalog);
+    let mut other = doc["routes"][0].clone();
+    other["agent"] = json!("other");
+    doc["routes"].as_array_mut().unwrap().push(other);
+    doc["routes"][0]["conversation"]["ids"] = json!(["dev"]);
+    let config = resolved(root.path(), &doc).await;
+    for (enabled, class) in [(false, Some("reasoning")), (true, None)] {
+        write_source(catalog.join("reviewer.yaml"), catalog_text(enabled, class));
+        let table = active_routes(&config);
+        assert!(
+            table
+                .route(&routed("dev", ConversationKind::DirectMessage, "dev"))
+                .is_none()
+        );
+        let (index, route) = table
+            .route_index(&routed("dev", ConversationKind::DirectMessage, "other"))
+            .unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(route.agent.as_str(), "other");
+    }
 }

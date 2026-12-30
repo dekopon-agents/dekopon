@@ -23,98 +23,32 @@ struct Variable {
     read: fn(&Reading<'_>) -> Value,
 }
 
-const VARIABLES: &[Variable] = &[
-    Variable {
-        name: "model",
-        means: "model that answered",
-        read: |line| Value::from(line.model),
-    },
-    Variable {
-        name: "effort",
-        means: "its reasoning effort",
-        read: |line| optional(line.stats.effort.map(dekopon_core::Effort::label)),
-    },
-    Variable {
-        name: "steps",
-        means: "model steps",
-        read: |line| Value::from(line.steps),
-    },
-    Variable {
-        name: "tokens",
-        means: "tokens used",
-        read: |line| optional(line.stats.tokens),
-    },
-    Variable {
-        name: "work_time",
-        means: "start of work to the line",
-        read: |line| seconds(line.work),
-    },
-    Variable {
-        name: "queue_wait",
-        means: "wait before work started",
-        read: |line| seconds(line.queue),
-    },
-    Variable {
-        name: "retries",
-        means: "model retries",
-        read: |line| Value::from(line.stats.retries),
-    },
-    Variable {
-        name: "failed_attempts",
-        means: "failed model calls",
-        read: |line| Value::from(line.stats.failed),
-    },
-    Variable {
-        name: "retry_wait",
-        means: "wait between retries",
-        read: |line| seconds(line.stats.wait),
-    },
-    Variable {
-        name: "cache",
-        means: "🔥 hit, ☃️ miss or ? unknown on the first model call, then any retry's",
-        read: |line| Value::from(line.stats.cache()),
-    },
-    Variable {
-        name: "arrival",
-        means: "chat service's timestamp to the gateway receiving the message",
-        read: |line| measured(line.arrival),
-    },
-    Variable {
-        name: "prepare",
-        means: "start of work to the first byte of the first model request",
-        read: |line| measured(line.prepare),
-    },
-    Variable {
-        name: "first_token",
-        means: "that byte to the first content the model sent, if it streams",
-        read: |line| measured(line.first_token),
-    },
-    Variable {
-        name: "model_time",
-        means: "all model calls added up, subagents included, without retry_wait",
-        read: |line| measured(line.stats.model_time),
-    },
-    Variable {
-        name: "tool_time",
-        means: "time with any tool running, subagents included",
-        read: |line| seconds(line.tools),
-    },
-    Variable {
-        name: "total",
-        means: "chat service's timestamp to the line",
-        read: |line| measured(line.total),
-    },
-    Variable {
-        name: "cost",
-        means: "dollars for priced calls, finished subagents included",
-        read: |line| optional(line.bill.total.dollars()),
-    },
-    Variable {
-        name: "helper_cost",
-        means: "the subagents' part of cost",
-        read: |line| optional(line.bill.helpers.dollars()),
-    },
-];
+macro_rules! variables {
+    ($( $name:literal, $means:literal, $read:expr; )*) => {
+        &[$(Variable { name: $name, means: $means, read: $read }),*]
+    };
+}
+
+const VARIABLES: &[Variable] = variables! {
+    "model", "model that answered", |line| Value::from(line.model);
+    "effort", "its reasoning effort", |line| optional(line.stats.effort.map(dekopon_core::Effort::label));
+    "steps", "shell tool runs, zero if none", |line| Value::from(line.steps);
+    "tokens", "tokens used", |line| optional(line.stats.tokens);
+    "work_time", "start of work to the line", |line| seconds(line.work);
+    "queue_wait", "wait before work started", |line| seconds(line.queue);
+    "retries", "model retries", |line| Value::from(line.stats.retries);
+    "failed_attempts", "failed model calls", |line| Value::from(line.stats.failed);
+    "retry_wait", "wait between retries", |line| seconds(line.stats.wait);
+    "cache", "🔥 hit, ☃️ miss or ? unknown on the first model call, then any retry's", |line| Value::from(line.stats.cache());
+    "arrival", "chat service's timestamp to the gateway receiving the message", |line| measured(line.arrival);
+    "prepare", "start of work to the first byte of the first model request", |line| measured(line.prepare);
+    "first_token", "that byte to the first content the model sent, if it streams", |line| measured(line.first_token);
+    "model_time", "all model calls added up, subagents included, without retry_wait", |line| measured(line.stats.model_time);
+    "tool_time", "time with any tool running, subagents included", |line| seconds(line.tools);
+    "total", "chat service's timestamp to the line", |line| measured(line.total);
+    "cost", "dollars for priced calls, finished subagents included", |line| optional(line.bill.total.dollars());
+    "helper_cost", "the subagents' part of cost", |line| optional(line.bill.helpers.dollars());
+};
 
 const EXAMPLE: &str = "{% if first_token > 5 %}🐌{% else %}⚡{% endif %} {{ first_token|default('?') }} s to first token · {{ cache }}";
 const EXAMPLE_SAMPLE: &str = "⚡ 2.1 s to first token · 🔥 (retry ☃️)";

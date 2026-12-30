@@ -39,7 +39,7 @@ async fn a_provider_attachment_reaches_the_reply_without_entering_the_transcript
     let (broker, _observed) = stub_broker_assets(
         directory.path(),
         vec![
-            plain_response(probe_listing()),
+            plain_response(asset_ls::listing(&["cli-probe.upper", "asset.send"])),
             plain_response(upper_proposal("kitty")),
             asset_response(PICTURE, "image/png"),
             plain_response(upper_proposal("send")),
@@ -80,7 +80,7 @@ async fn a_provider_attachment_reaches_the_reply_without_entering_the_transcript
     }
     assert!(
         tool.lines().any(|line| line
-            == "[gateway: chat-asset:1 (image/png, 20 stored bytes) attached, not sent]"),
+            == "[gateway: chat-asset:1 (image/png, 20 stored bytes) is ready, not in your reply yet; `asset send chat-asset:1` adds it]"),
         "the asset note is its own stdout line: {tool}"
     );
 
@@ -88,7 +88,7 @@ async fn a_provider_attachment_reaches_the_reply_without_entering_the_transcript
     let (broker, _observed) = stub_broker_assets(
         directory.path(),
         vec![
-            plain_response(probe_listing()),
+            plain_response(asset_ls::listing(&["cli-probe.upper", "asset.ls"])),
             plain_response(upper_proposal("clip")),
             asset_response(b"mp4\0frames", "video/mp4"),
         ],
@@ -105,5 +105,8 @@ async fn a_provider_attachment_reaches_the_reply_without_entering_the_transcript
     .await;
     assert_eq!(driver.replies(), ["Attached."]);
     assert_eq!(driver.image_bytes(), [Vec::<usize>::new()]);
-    assert!(tool_message(&models, 1).contains("(video/mp4, 10 stored bytes) attached, not sent"));
+    assert!(
+        tool_message(&models, 1)
+            .contains("(video/mp4, 10 stored bytes) is ready, not in your reply yet]")
+    );
 }

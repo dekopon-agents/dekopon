@@ -4,8 +4,8 @@ use dekopon_broker::{
     PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
-use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints};
-use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, PrincipalId, RiskLevel, Subject};
+use dekopon_capability::{ExecutionConstraints, HttpConstraints};
+use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, PrincipalId, Subject};
 use dekopon_test_support::provider_fixture;
 
 pub(crate) const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
@@ -130,8 +130,6 @@ pub(crate) async fn http_probe_broker(authority: &str) -> Broker {
             ConstraintSet {
                 egress_profile: None,
                 provider: "http-probe".parse().expect("provider"),
-                effect: EffectKind::ReadOnly,
-                risk: RiskLevel::Low,
                 constraints: loopback_constraints(authority),
             },
         )])

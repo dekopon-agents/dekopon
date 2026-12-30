@@ -17,7 +17,7 @@ impl Floor {
     fn leave_slack_waiters(&mut self) {
         for holder in self.holders.values_mut() {
             if let Holder::Session(mailbox) = holder {
-                drop(mailbox.withdraw(|_, entry| entry.message.tracking.leave_for_readback()));
+                drop(mailbox.withdraw(|_, entry| leave_for_readback(&entry.message)));
             }
         }
     }
@@ -133,6 +133,7 @@ impl Unserved {
 pub(super) fn record_wait(outcome: &'static str, since: tokio::time::Instant) {
     let waited = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
     tracing::info!(
+        name: "gateway.place.wait",
         target: "dekopon_gatewayd::audit",
         { audit.event = "gateway.place.wait", outcome, wait.duration_ms = waited },
         "gateway.place.wait"
@@ -170,8 +171,8 @@ pub(super) fn refused_when_full(message: &InboundMessage) -> bool {
 
 pub(super) enum Next<T> {
     Turn(Box<ResolvedFollowUp<T>>),
-    Wait(Waiting, tracing::Span),
-    TurnedAway(Unserved, Vec<FollowUp>, tracing::Span),
+    Wait(Waiting, Arc<crate::summary::Message>),
+    TurnedAway(Unserved, Vec<FollowUp>, Arc<crate::summary::Message>),
 }
 
 impl Line {
@@ -414,11 +415,12 @@ impl Waiting {
                     Next::Turn(_) => true,
                     Next::Wait(..) | Next::TurnedAway(..) => false,
                 });
-                let outcome = match (started, asked) {
-                    (true, _) => "started",
-                    (false, true) => "route-lost",
-                    (false, false) => "stopped",
+                let (outcome, result) = match (started, asked) {
+                    (true, _) => ("started", MessageOutcome::Queued),
+                    (false, true) => ("route-lost", MessageOutcome::RouteLost),
+                    (false, false) => ("stopped", MessageOutcome::Cancelled),
                 };
+                crate::summary::outcome(result);
                 self.span.in_scope(|| record_wait(outcome, self.since));
                 next
             }

@@ -1,4 +1,3 @@
-use dekopon_core::github::PullRequestRef;
 use dekopon_process::{CallBudget, Limits, TreeContext};
 use dekopon_shell::{CapabilityCallResult, CapabilityInvoker, CommandProposal, Questions, Streams};
 use serde_json::json;
@@ -20,6 +19,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Chat {
     pending: Mutex<Option<WakeSummary>>,
+    unanswered: bool,
     pub(super) questions: Questions,
     invoked: Mutex<Vec<String>>,
 }
@@ -52,12 +52,22 @@ impl CapabilityInvoker for Chat {
     ) -> CapabilityCallResult {
         assert_eq!(proposal.input, json!({}));
         self.invoked.lock().push(proposal.capability);
-        CapabilityCallResult::Succeeded
+        if self.unanswered {
+            CapabilityCallResult::Unanswered {
+                reason: "lost reply".into(),
+            }
+        } else {
+            CapabilityCallResult::Succeeded
+        }
     }
 }
 
 impl WakeRegistrar for Chat {
-    fn subscribe(&self, _: PullRequestRef, _: String) -> Result<Subscribed, WakeRefusal> {
+    fn subscribe(
+        &self,
+        _: crate::wake::SubscriptionRequest,
+        _: &TreeContext,
+    ) -> Result<Subscribed, WakeRefusal> {
         panic!("only a one-shot wake should reach the registrar")
     }
 
@@ -65,7 +75,11 @@ impl WakeRegistrar for Chat {
         Ok(Vec::new())
     }
 
-    fn cancel_subscription(&self, _id: WakeId) -> Result<CancelledWake, WakeRefusal> {
+    fn cancel_subscription(
+        &self,
+        _id: WakeId,
+        _: Option<&dekopon_core::github::GithubLink>,
+    ) -> Result<CancelledWake, WakeRefusal> {
         Err(WakeRefusal::NotFound)
     }
 
@@ -170,27 +184,29 @@ fn calls_spent_before_the_session_leave_a_first_turn_decline_available() {
 }
 
 #[test]
-fn a_wake_authorized_as_a_host_action_cannot_be_followed_by_a_silent_decline() {
-    for spent in 0..=1 {
-        let runtime = runtime();
-        for _ in 0..spent {
-            runtime.calls.charge().unwrap();
-        }
+fn only_an_unanswered_wake_call_forces_a_reply() {
+    for (unanswered, disposition) in [
+        (false, ReplyDisposition::Suppress),
+        (true, ReplyDisposition::Send),
+    ] {
+        let mut runtime = runtime();
+        runtime.invoker.unanswered = unanswered;
         let model = ScriptedModel::new([
             script_call("reminder", "wake at 120s 'probe ping'"),
             decline(json!({})),
-            answer("Scheduled a reminder."),
+            answer("I lost the reply."),
         ]);
         let inputs = SessionInputs::new("maybe remind me", limits(4, 4)).with_optional_reply();
         let outcome = run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap();
-        assert_eq!(outcome.disposition, ReplyDisposition::Send);
-        assert_eq!(outcome.capability_invocations, spent + 1);
-        assert!(runtime.invoker.pending.lock().is_some());
-        assert!(
+        assert_eq!(outcome.disposition, disposition);
+        assert_eq!(outcome.capability_invocations, 1);
+        assert_eq!(runtime.invoker.pending.lock().is_none(), unanswered);
+        assert_eq!(
             model
                 .tool_messages()
                 .iter()
-                .any(|message| message == DECLINE_AFTER_WORK_RESULT)
+                .any(|message| message == DECLINE_AFTER_WORK_RESULT),
+            unanswered
         );
     }
 }
@@ -233,6 +249,99 @@ fn invalid_arguments_never_reach_the_broker() {
 }
 
 #[test]
+fn invalid_watches_explain_the_supported_forms_without_invoking_or_asking() {
+    use super::ScriptRuntime as _;
+    let runtime = runtime();
+    let repo = "https://github.com/owner/repo";
+    for form in [
+        "owner/repo#42".to_owned(),
+        "https://example.org/owner/repo/pull/42".to_owned(),
+        repo.to_owned(),
+        format!("{repo}/pulls"),
+        format!("{repo}/issues"),
+        format!("{repo}/blob/main/file"),
+        format!("{repo}/commit/abc"),
+        format!("{repo}/tree/"),
+        format!("{repo}/commits/%FF"),
+        format!("{repo}/tree/main?filter=all"),
+        format!("{repo}/actions/workflows/"),
+        format!("{repo}/actions/workflows/sub%2Fci.yml"),
+        format!("{repo}/pull/42?filter=all"),
+        format!("{repo}/issues/0"),
+        format!("{repo}/actions/runs/1/attempts/0"),
+        format!("{repo}/actions/runs/1#job"),
+        format!("{repo}/pull/1 ").repeat(17),
+    ] {
+        let result = runtime.run_script(&format!("wake on {form} check"), None);
+        assert_eq!(
+            result.exit_code,
+            dekopon_process::ExitCode::SYNTAX,
+            "{form}"
+        );
+        for hint in [
+            "1 to 16",
+            "/pull/42",
+            "/issues/42",
+            "/actions/runs/981[/attempts/2]",
+            "/actions/workflows/ci.yml",
+            "/tree/main",
+            "/commits/main",
+        ] {
+            assert!(result.output.contains(hint), "{form}: {result:?}");
+        }
+    }
+    for (link, filter, hint) in [
+        ("issues/42", "conclusion=success", "needs a pull request"),
+        ("tree/main", "branch=other", "needs a workflow"),
+        ("pull/42", "branch=main", "needs a workflow"),
+        ("actions/workflows/ci.yml", "branch=", "Use --where branch"),
+        (
+            "actions/workflows/ci.yml",
+            "branch=main --where branch=other",
+            "at most once",
+        ),
+        ("pull/42", "status=completed", "Use --where"),
+        ("pull/42", "conclusion=success,", "Use --where"),
+    ] {
+        let result = runtime.run_script(
+            &format!("wake on {repo}/{link} check --where {filter}"),
+            None,
+        );
+        assert_eq!(result.exit_code, dekopon_process::ExitCode::SYNTAX);
+        assert!(result.output.contains(hint), "{result:?}");
+    }
+    for links in [
+        format!("{repo}/issues/42"),
+        format!("{repo}/actions/runs/981"),
+        format!("{repo}/issues/42 {repo}/actions/runs/981"),
+    ] {
+        let result = runtime.run_script(&format!("wake on {links} --script 'exit 1' check"), None);
+        assert_eq!(result.exit_code, dekopon_process::ExitCode::SYNTAX);
+        assert!(
+            result.output.contains(
+                "--script needs a pull request, workflow or branch. Leave it off or add a /pull/42 link."
+            ),
+            "{result:?}"
+        );
+    }
+    for (old, flag) in [
+        ("Owner/Repo#42", " --asked"),
+        ("https://github.com/owner/repo/pull/42", ""),
+    ] {
+        let result = runtime.run_script(&format!("wake pr {old} \"don't miss it\"{flag}"), None);
+        assert_eq!(result.exit_code, dekopon_process::ExitCode::SYNTAX);
+        assert!(
+            result
+                .output
+                .contains(&format!("wake on {repo}/pull/42 'don'\\''t miss it'{flag}")),
+            "{result:?}"
+        );
+    }
+    assert!(runtime.invoker.invoked.lock().is_empty());
+    assert!(runtime.invoker.questions.take().is_none());
+}
+
+#[test]
 fn a_clock_time_is_confirmed_and_listed_in_utc_beside_how_long_it_is() {
     use super::ScriptRuntime as _;
     for when in [
@@ -245,7 +354,11 @@ fn a_clock_time_is_confirmed_and_listed_in_utc_beside_how_long_it_is() {
         let script = format!("wake at {when} 'Post the standup.'; wake list");
         let output = runtime().run_script(&script, None).output;
         let shown = "wake 1: due 2026-12-24T14:00:00Z, in 1day 11h\nnote: Post the standup.";
-        assert_eq!(output, format!("Scheduled.\n{shown}\n{shown}"), "{when}");
+        assert_eq!(
+            output,
+            format!("Scheduled.\n{shown}\n{shown}\nUse wake subscriptions to see GitHub watches."),
+            "{when}"
+        );
     }
 }
 
@@ -296,9 +409,9 @@ fn a_script_can_list_and_cancel_its_reminder() {
         2
     );
     assert!(
-        result
-            .output
-            .ends_with("Cancelled wake 1.\nNo pending wakes."),
+        result.output.ends_with(
+            "Cancelled wake 1.\nNo pending wakes.\nUse wake subscriptions to see GitHub watches."
+        ),
         "{result:?}"
     );
     assert_eq!(

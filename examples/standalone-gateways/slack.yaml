@@ -12,7 +12,7 @@ transports:
     appTokenEnv: SLACK_APP_TOKEN
     botTokenEnv: SLACK_BOT_TOKEN
 models:
-  - name: openrouter
+  openrouter:
     kind: openrouter
     model: openai/gpt-4o-mini
     apiKeyEnv: OPENROUTER_API_KEY

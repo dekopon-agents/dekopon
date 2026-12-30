@@ -6,12 +6,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use dekopon_agent::wake::SubscriptionRequest;
 use dekopon_agent::wake::{
     CancelledWake, ListedWake, Subscribed, SubscriptionSummary, WakeId, WakeRefusal, WakeSummary,
     WatchSummary,
 };
 use dekopon_broker_protocol::ConversationKind;
-use dekopon_core::github::PullRequestRef;
+use dekopon_core::github::{CommentKind, GithubLink, PullRequestRef, WakeEvent};
 use dekopon_core::{AttestedSubject, PrincipalKind};
 use dekopon_process::{CancelHandle, CancelSignal, JobId};
 use dekopon_shell::{CapabilityInvoker, Interpreter};
@@ -26,14 +27,17 @@ use super::{
 };
 use crate::{
     config::WakeBounds,
+    gateway::stop,
     jobs::FinishedJob,
-    pr_subscription::{News, PullRequestReport, Subscription, Words},
+    pr_subscription::{
+        Batch, CommentKey, Ending, PendingQuote, PullRequestReport, Subscription, Words,
+    },
     store::{
         AnchorRow, CameDue, Change, CheckOutput, CheckState, ConversationKey, Durability,
         DurableStore, JobPhase, JobRow, Owed, PendingDelivery, RepeatCheck, RepeatRow, StoreFailed,
         WaitLine, WakeRow, WakeRowKind, WatchRow, millis,
     },
-    transport::{InboundMessage, ReplyTarget, local},
+    transport::{InboundMessage, ReplyTarget},
 };
 
 const REOFFER: Duration = Duration::from_secs(30);
@@ -87,7 +91,6 @@ struct Wake {
     kind: WakeKind,
     run_as: Option<RunAs>,
     pending: Option<Pending>,
-    _owed: Option<Arc<local::Owed>>,
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +104,8 @@ impl Pending {
     fn new(due: SystemTime, id: WakeId, note: &str, reason: &str, output: Option<&str>) -> Self {
         Self {
             delivery: PendingDelivery {
+                ended_subscription: None,
+                cut: None,
                 text: fired_text(id, note, reason, output),
                 notice: match output {
                     Some(output) => format!("{note}\n\n{output}"),
@@ -115,10 +120,19 @@ impl Pending {
         }
     }
 
+    fn consumed(&self) -> bool {
+        match self.offer {
+            Offer::Consumed => self.delivery.owed == Owed::Turn,
+            Offer::InFlight | Offer::At(_) => false,
+        }
+    }
+
     fn ends_with_digest(&self) -> bool {
         match (self.delivery.digest_check, self.offer) {
             (CheckState::Failed, Offer::At(_)) => true,
-            (CheckState::Failed, Offer::InFlight) | (CheckState::Ready, _) => false,
+            (CheckState::Failed, Offer::InFlight | Offer::Consumed) | (CheckState::Ready, _) => {
+                false
+            }
         }
     }
 }
@@ -126,20 +140,21 @@ impl Pending {
 #[derive(Clone, Copy, Debug)]
 enum Offer {
     InFlight,
+    Consumed,
     At(SystemTime),
 }
 
 impl Offer {
     fn due(self, now: SystemTime) -> bool {
         match self {
-            Self::InFlight => false,
+            Self::InFlight | Self::Consumed => false,
             Self::At(at) => at <= now,
         }
     }
 
     const fn at(self) -> Option<SystemTime> {
         match self {
-            Self::InFlight => None,
+            Self::InFlight | Self::Consumed => None,
             Self::At(at) => Some(at),
         }
     }
@@ -197,13 +212,6 @@ impl Wake {
             .is_some_and(|subscription| subscription.hears(report))
     }
 
-    fn hear(&mut self, news: News, now: SystemTime) {
-        if let WakeKind::Subscription(subscription) = &mut self.kind {
-            subscription.hear(news);
-            self.tell_news(now);
-        }
-    }
-
     fn expire_subscription(&mut self, now: SystemTime) {
         let between_turns = self
             .pending
@@ -211,11 +219,11 @@ impl Wake {
             .is_none_or(|pending| pending.offer.at().is_some());
         if self.next_at <= now
             && between_turns
-            && self
-                .subscription()
-                .is_some_and(|subscription| subscription.end().is_none())
+            && let WakeKind::Subscription(subscription) = &mut self.kind
+            && subscription.end().is_none()
         {
-            self.hear(News::Expired, now);
+            subscription.expire();
+            self.tell_news(now);
         }
     }
 
@@ -224,16 +232,18 @@ impl Wake {
         let WakeKind::Subscription(subscription) = &mut self.kind else {
             return;
         };
-        if !subscription.has_news() {
+        if !subscription.has_news() || self.pending.as_ref().is_some_and(Pending::consumed) {
             return;
         }
-        let words = subscription.words(self.id, &self.note);
+        let text = subscription.leading_batch().text(self.id, &self.note);
         match &mut self.pending {
             None => {
                 self.pending = Some(Pending {
                     delivery: PendingDelivery {
-                        text: words.text,
-                        notice: words.notice,
+                        ended_subscription: None,
+                        cut: None,
+                        text,
+                        notice: self.note.clone(),
                         digest_check: CheckState::Ready,
                         owed: Owed::Turn,
                         due: Some(CameDue::at(now)),
@@ -245,31 +255,36 @@ impl Wake {
             Some(pending) => {
                 let taken = match (&pending.delivery.owed, pending.offer) {
                     (Owed::Post(_) | Owed::Finding(_), _) => false,
+                    (Owed::Turn, Offer::Consumed) => false,
                     (Owed::Turn, Offer::At(_)) => true,
-                    (Owed::Turn, Offer::InFlight) => pending.turn.retell(&Words {
-                        text: late_note(pending.delivery.due, now) + &words.text,
-                        notice: words.notice.clone(),
-                    }),
+                    (Owed::Turn, Offer::InFlight) => pending.turn.state() == TurnState::Waiting,
                 };
                 if !taken {
                     return;
                 }
-                pending.delivery.text = words.text;
-                pending.delivery.notice = words.notice;
+                pending.delivery.text = text;
+                pending.delivery.notice.clone_from(&self.note);
             }
         }
-        subscription.told_all();
+        subscription.told_leading();
+    }
+
+    fn offer_due(&mut self, now: SystemTime) -> bool {
+        if let Some(pending) = &mut self.pending
+            && pending.offer.due(now)
+        {
+            pending.offer = Offer::InFlight;
+            return true;
+        }
+        false
     }
 
     fn settled(&mut self, now: SystemTime) -> bool {
         self.pending = None;
         match &mut self.kind {
             WakeKind::Subscription(subscription) => {
-                let ended = subscription.end().is_some();
                 subscription.settle_told();
-                let over = ended && !subscription.has_news();
-                self.tell_news(now);
-                !over
+                !subscription.finished()
             }
             WakeKind::Repeat(repeat) => {
                 self.next_at = repeat.next_after(self.next_at, now);
@@ -284,6 +299,14 @@ impl Wake {
             WakeKind::Repeat(_) => Some("repeating wake"),
             WakeKind::Subscription(_) => Some("subscription"),
             WakeKind::Once | WakeKind::Watch { .. } => None,
+        }
+    }
+
+    fn cut_jobs(&self) -> Option<&[JobId]> {
+        let pending = &self.pending.as_ref()?.delivery;
+        match pending.owed {
+            Owed::Turn => pending.cut.as_deref(),
+            Owed::Post(_) | Owed::Finding(_) => None,
         }
     }
 
@@ -309,7 +332,7 @@ impl Wake {
 
     fn owned_by(&self, person: &Anchor, space: Option<&Anchor>) -> bool {
         match self.run_as {
-            None => self.anchor.subject() == person.subject(),
+            None => self.anchor.same_owner(person),
             Some(RunAs::Space) => space.is_some_and(|space| self.anchor.same_channel(space)),
         }
     }
@@ -321,10 +344,21 @@ impl Wake {
                 || self.anchor.same_chat(person))
     }
 
+    fn cancelled_during_turn(&self) -> CancelledWake {
+        match self.anchor.subject().principal_kind() {
+            PrincipalKind::Person => CancelledWake::DuringAPersonsTurn,
+            PrincipalKind::Space | PrincipalKind::Repository | PrincipalKind::Service => {
+                CancelledWake::DuringAChannelsTurn
+            }
+        }
+    }
+
     fn durable(&self) -> bool {
-        match self.anchor.durability {
-            Durability::Durable => true,
-            Durability::Memory => false,
+        match self.subscription() {
+            Some(subscription) => {
+                !subscription.finished() || !self.pending.as_ref().is_some_and(Pending::consumed)
+            }
+            None => self.anchor.durability == Durability::Durable,
         }
     }
 
@@ -339,23 +373,34 @@ impl Wake {
 
     fn settled_as(&self) -> WakeOperation {
         match self.subscription().and_then(Subscription::end) {
-            Some(News::Closed { .. }) => WakeOperation::Closed,
-            Some(News::Expired) => WakeOperation::Expired,
-            Some(News::RunFinished(_)) | None => WakeOperation::Fired,
+            Some(Ending::Closed) => WakeOperation::Closed,
+            Some(Ending::Expired) => WakeOperation::Expired,
+            None => WakeOperation::Fired,
         }
     }
 
-    fn due_at(&self) -> SystemTime {
-        self.retry_at.unwrap_or(self.next_at)
+    fn due_at(&self) -> Option<SystemTime> {
+        let Some(subscription) = self.subscription() else {
+            return Some(self.retry_at.unwrap_or(self.next_at));
+        };
+        let check = subscription
+            .check_at()
+            .map(|due| self.retry_at.unwrap_or(due));
+        if subscription.end().is_some() {
+            check
+        } else {
+            Some(check.map_or(self.next_at, |due| due.min(self.next_at)))
+        }
     }
 
     fn summary(&self, now: SystemTime) -> WakeSummary {
+        let due_at = self.retry_at.unwrap_or(self.next_at);
         let until = |at: SystemTime| at.duration_since(now).unwrap_or_default();
         WakeSummary {
             id: self.id,
             note: self.note.clone(),
-            due_at: self.due_at(),
-            due_in: until(self.due_at()),
+            due_at,
+            due_in: until(due_at),
             watch: match &self.kind {
                 WakeKind::Once | WakeKind::Subscription(_) => None,
                 WakeKind::Repeat(repeat) => Some(WatchSummary::Repeat {
@@ -398,14 +443,21 @@ impl Wake {
 
     fn origin(&self, pending: &Pending) -> WakeOrigin {
         match &self.kind {
-            WakeKind::Subscription(_) => WakeOrigin::Subscription,
+            WakeKind::Subscription(subscription) => {
+                WakeOrigin::Subscription(subscription.batch_for_turn())
+            }
             WakeKind::Repeat(repeat) => {
                 WakeOrigin::Repeat(repeat.check.as_ref().map(|check| check.state))
             }
             WakeKind::Watch { .. } if self.is_digest() => {
                 WakeOrigin::Digest(pending.delivery.digest_check)
             }
-            WakeKind::Once | WakeKind::Watch { .. } => WakeOrigin::Scheduled,
+            WakeKind::Once => pending
+                .delivery
+                .ended_subscription
+                .clone()
+                .map_or(WakeOrigin::Scheduled, WakeOrigin::Subscription),
+            WakeKind::Watch { .. } => WakeOrigin::Scheduled,
         }
     }
 
@@ -427,13 +479,22 @@ impl Wake {
 
     fn fired(&self) -> Option<Fired> {
         let pending = self.pending.as_ref()?;
+        let origin = self.origin(pending);
+        let request_name = match origin {
+            WakeOrigin::Scheduled | WakeOrigin::Repeat(_) => {
+                stop::names_requests(self.anchor.kind, self.anchor.conversation.kind)
+                    .then(|| stop::prefix(&self.note))
+            }
+            WakeOrigin::Subscription(_) | WakeOrigin::Digest(_) => None,
+        };
         Some(Fired {
             anchor: self.anchor.clone(),
             id: self.id,
             text: pending.delivery.text.clone(),
             due: pending.delivery.due,
             notice: pending.delivery.notice.clone(),
-            origin: self.origin(pending),
+            request_name,
+            origin,
             owed: pending.delivery.owed.clone(),
             under_another_agent: self.removed_once_delivered().then(|| {
                 match &pending.delivery.owed {
@@ -450,7 +511,9 @@ impl Wake {
 
     fn record_lifecycle(&self, operation: WakeOperation) {
         if let Some(subscription) = self.subscription() {
-            record_subscription(self.id, &self.anchor, &subscription.target, operation);
+            for link in subscription.links() {
+                record_subscription(self.id, &self.anchor, link, operation);
+            }
         }
         if self.is_digest() {
             let cause = match operation {
@@ -476,7 +539,11 @@ impl Wake {
                 WakeKind::Once => WakeRowKind::Once,
                 WakeKind::Repeat(repeat) => WakeRowKind::Repeat(repeat.clone()),
                 WakeKind::Subscription(subscription) => {
-                    WakeRowKind::Subscription(subscription.clone())
+                    let mut saved = Box::new(subscription.clone());
+                    if self.pending.as_ref().is_some_and(Pending::consumed) {
+                        saved.clear_admitted();
+                    }
+                    WakeRowKind::Subscription(saved)
                 }
                 WakeKind::Watch {
                     probe,
@@ -499,7 +566,14 @@ impl Wake {
             pending: self
                 .pending
                 .as_ref()
-                .map(|pending| pending.delivery.clone()),
+                .filter(|pending| !pending.consumed())
+                .map(|pending| {
+                    let mut delivery = pending.delivery.clone();
+                    if self.subscription().is_some() {
+                        delivery.text.clear();
+                    }
+                    delivery
+                }),
         }
     }
 
@@ -527,7 +601,7 @@ impl Wake {
             WakeRowKind::Watch(row) => watch(row, WatchPurpose::Ordinary),
             WakeRowKind::Digest(row) if space => watch(row, WatchPurpose::Digest),
             WakeRowKind::Digest(_) => return None,
-            WakeRowKind::Subscription(subscription) => WakeKind::Subscription(subscription),
+            WakeRowKind::Subscription(subscription) => WakeKind::Subscription(*subscription),
         };
         let mut wake = Self {
             id: row.id,
@@ -542,7 +616,6 @@ impl Wake {
                 offer,
                 turn: WakeTurn::default(),
             }),
-            _owed: None,
         };
         if wake.run_as.is_some() {
             let space = wake.anchor.as_space()?;
@@ -561,15 +634,61 @@ impl Wake {
                 return None;
             }
         }
-        wake.tell_news(SystemTime::now());
+        // A saved prompt fixes an older offer's prefix even when more runs are queued behind it.
+        if wake
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.delivery.text.is_empty())
+        {
+            wake.tell_news(SystemTime::now());
+        }
+        if let WakeKind::Subscription(subscription) = &wake.kind
+            && let Some(ids) = wake
+                .pending
+                .as_mut()
+                .and_then(|pending| pending.delivery.cut.as_mut())
+            && !ids.is_empty()
+            && subscription.batch_for_turn().writer().is_some()
+        {
+            ids.clear();
+        }
         Some(wake)
     }
 }
 
 impl WakeRow {
+    pub(crate) fn bound_news(&mut self) -> bool {
+        let WakeRowKind::Subscription(subscription) = &mut self.kind else {
+            return false;
+        };
+        let dropped = subscription.bound();
+        let Some(pending) = &mut self.pending else {
+            return dropped;
+        };
+        if !subscription.has_news() || pending.text.is_empty() {
+            return dropped;
+        }
+        if let Owed::Post(post) = &mut pending.owed {
+            subscription.settle_told();
+            let reason = post
+                .strip_prefix(&format!("Reminder: {}\n\n", pending.notice))
+                .unwrap_or(crate::progress::UNDELIVERED_REPLY);
+            *post = super::reminder_text(&self.note, reason);
+            pending.text.clear();
+        } else if dropped {
+            pending.text = subscription.batch_for_turn().text(self.id, &self.note);
+        } else if pending.notice == self.note {
+            return false;
+        }
+        pending.notice.clone_from(&self.note);
+        true
+    }
+
     // The ending is never saved, so a chat given back to its agent before the post lands keeps its watch.
     pub(crate) fn under_another_agent(mut self) -> Option<Self> {
-        let ended = match &self.kind {
+        let mut news = None;
+        let mut ended_subscription = None;
+        let ended = match self.kind {
             WakeRowKind::Once => return Some(self),
             WakeRowKind::Watch(_) if self.pending.is_some() => return Some(self),
             WakeRowKind::Watch(_) => "This watch has ended because this chat got another agent",
@@ -579,8 +698,17 @@ impl WakeRow {
             WakeRowKind::Digest(_) => {
                 "This daily digest has ended because this chat got another agent"
             }
-            WakeRowKind::Subscription(_) => {
-                "This pull request is no longer followed because this chat got another agent"
+            WakeRowKind::Subscription(subscription) => {
+                ended_subscription = Some(if subscription.has_admitted_links() {
+                    subscription.batch_for_turn()
+                } else {
+                    let batch = subscription.leading_batch();
+                    if subscription.has_news() {
+                        news = Some(batch.notice(&self.note));
+                    }
+                    batch
+                });
+                "This GitHub watch has ended because this chat got another agent"
             }
         };
         let (notice, owed) = match self.pending {
@@ -588,11 +716,13 @@ impl WakeRow {
             None => (self.note.clone(), Owed::Turn),
         };
         let post = match owed {
-            Owed::Turn => format!("{ended}: {notice}"),
+            Owed::Turn => format!("{ended}: {}", news.as_deref().unwrap_or(&notice)),
             Owed::Post(text) | Owed::Finding(text) => format!("{text}\n\n{ended}."),
         };
         self.kind = WakeRowKind::Once;
         self.pending = Some(PendingDelivery {
+            ended_subscription,
+            cut: None,
             text: post.clone(),
             notice,
             digest_check: CheckState::Ready,
@@ -607,9 +737,10 @@ impl Anchor {
     pub(crate) fn restored(row: AnchorRow) -> Option<Self> {
         Some(Self {
             origin: crate::session::JobOrigin::Restored,
+            comment: row.comment,
             transport: row.transport,
             reply: match row.reply {
-                ReplyTarget::Local { .. } | ReplyTarget::Check => return None,
+                ReplyTarget::Check => return None,
                 reply @ (ReplyTarget::Slack { .. }
                 | ReplyTarget::Fauxlack { .. }
                 | ReplyTarget::Discord { .. }
@@ -635,6 +766,7 @@ impl Anchor {
 
     pub(crate) fn row(&self) -> AnchorRow {
         AnchorRow {
+            comment: self.comment.clone(),
             transport: self.transport.clone(),
             kind: self.kind,
             subject: self.subject.name().clone(),
@@ -660,12 +792,44 @@ impl Anchor {
     }
 }
 
+pub(crate) struct CutWake {
+    pub(crate) jobs: Option<(String, DeliveryTicket)>,
+}
+
+impl CutWake {
+    pub(crate) async fn settle(self, delivery: &DeliveryDisposition) {
+        let Some((_, ticket)) = self.jobs else { return };
+        let disposition = match delivery {
+            DeliveryDisposition::Rejected | DeliveryDisposition::OverBudget { .. } => {
+                ticket.park();
+                return;
+            }
+            DeliveryDisposition::Unposted(_) | DeliveryDisposition::Handled => {
+                DeliveryDisposition::Handled
+            }
+            DeliveryDisposition::Unread
+            | DeliveryDisposition::Orphaned
+            | DeliveryDisposition::Refused => delivery.clone(),
+        };
+        match dekopon_concurrency::offload(move || ticket.settle(disposition)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(StoreFailed)) => {
+                dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed")
+            }
+            Err(error) => {
+                dekopon_core::warn_event!(event: "gateway_job_record_failed", class: dekopon_core::TaskOutcome::from(error).category())
+            }
+        }
+    }
+}
+
 pub(crate) struct Fired {
     anchor: Anchor,
     id: WakeId,
     text: String,
     due: Option<CameDue>,
     notice: String,
+    request_name: Option<String>,
     origin: WakeOrigin,
     owed: Owed,
     under_another_agent: Option<String>,
@@ -673,12 +837,24 @@ pub(crate) struct Fired {
 }
 
 impl Fired {
+    pub(crate) fn owes_turn(&self) -> bool {
+        self.owed == Owed::Turn
+    }
+
     pub(crate) const fn id(&self) -> WakeId {
         self.id
     }
 
     pub(crate) const fn anchor(&self) -> &Anchor {
         &self.anchor
+    }
+
+    pub(crate) fn job_anchor(&self) -> Option<&Anchor> {
+        self.origin
+            .batch()
+            .and_then(Batch::writer)
+            .is_none()
+            .then_some(&self.anchor)
     }
 
     pub(crate) fn owe_post(&mut self) -> bool {
@@ -701,16 +877,20 @@ impl Fired {
                 "[gateway: daily space digest] Verify the waiting items through granted reads. Post one concise threaded digest of stale PRs, unanswered review requests and unassigned issues only if nonempty and changed. Write GitHub logins as plain text so nobody gets pinged. Otherwise call decline_chat_reply, including after read work. This turn runs as the space alone.\n{}",
                 self.text
             ),
-            WakeOrigin::Scheduled | WakeOrigin::Repeat(_) | WakeOrigin::Subscription => self.text,
+            WakeOrigin::Scheduled | WakeOrigin::Repeat(_) | WakeOrigin::Subscription(_) => {
+                self.text
+            }
         };
         let now = SystemTime::now();
-        self.anchor.inbound(
+        let mut message = self.anchor.inbound(
             (self.id, self.due.map_or(now, CameDue::time)),
             late_note(self.due, now) + &text,
             (self.notice, self.owed),
             self.origin,
             self.turn,
-        )
+        );
+        message.request_name = self.request_name;
+        message
     }
 }
 
@@ -719,6 +899,7 @@ pub(crate) struct Tick {
     id: WakeId,
     anchor: Anchor,
     probe: Probe,
+    pub(super) batch: Option<Box<Batch>>,
     due: SystemTime,
 }
 
@@ -734,6 +915,7 @@ impl Tick {
         Self {
             id,
             anchor,
+            batch: None,
             probe: Probe::scripted_for_test("echo"),
             due: UNIX_EPOCH,
         }
@@ -755,12 +937,52 @@ impl Tick {
         self.due
     }
 
+    pub(super) fn resolve_check(
+        self,
+        store: &WakeStore,
+        verdict: Option<Verdict>,
+        now: SystemTime,
+    ) -> Result<Resolved, StoreFailed> {
+        let outcome = match verdict {
+            None => "denied",
+            Some(Verdict::Wait { .. }) => "waiting",
+            Some(Verdict::Fire { .. }) => "ready",
+            Some(Verdict::Failed { .. }) => "failed",
+        };
+        let fired = store.mutate(Wake::settled_as, |wakes| {
+            let index = wakes.iter().position(|wake| wake.id == self.id)?;
+            let wake = &mut wakes[index];
+            wake.expire_subscription(now);
+            let WakeKind::Subscription(subscription) = &mut wake.kind else {
+                return None;
+            };
+            subscription.finish_check(self.batch.as_deref()?, verdict, now);
+            if subscription.finished() && wake.pending.is_none() {
+                wakes.remove(index);
+                return None;
+            }
+            wake.tell_news(now);
+            Some(wake.offer_due(now))
+        })?;
+        tracing::info!(name: "gateway.subscription.checked", { wake.id = %self.id, outcome }, "gateway.subscription.checked");
+        Ok(match fired {
+            None => Resolved::Gone,
+            Some(false) => Resolved::Rearmed,
+            Some(true) => store.delivery(self.id).map_or(Resolved::Gone, |delivery| {
+                Resolved::Fired(Box::new(delivery))
+            }),
+        })
+    }
+
     pub(crate) fn resolve(
         self,
         store: &WakeStore,
         verdict: Verdict,
         now: SystemTime,
     ) -> Result<Resolved, StoreFailed> {
+        if self.batch.is_some() {
+            return self.resolve_check(store, Some(verdict), now);
+        }
         let digest = self.probe.purpose == WatchPurpose::Digest;
         let fired = store.mutate(
             |_| WakeOperation::Expired,
@@ -877,7 +1099,7 @@ impl Tick {
                     WakeOrigin::Digest(CheckState::Ready)
                     | WakeOrigin::Scheduled
                     | WakeOrigin::Repeat(_)
-                    | WakeOrigin::Subscription => {
+                    | WakeOrigin::Subscription(_) => {
                         record_digest(self.id, WakeOperation::Fired, None);
                     }
                 },
@@ -902,20 +1124,25 @@ struct EndedJob {
     due: CameDue,
     owes: Owed,
     offer: Offer,
-    _owed: Option<local::Owed>,
 }
 
 impl EndedJob {
-    fn id(&self) -> JobId {
-        self.report.id()
+    fn paired_with(&self, anchor: &Anchor, ids: &[JobId]) -> bool {
+        !self.withdrawn()
+            && self.owes == Owed::Turn
+            && self
+                .report
+                .anchor()
+                .is_some_and(|job| anchor.same_thread(job))
+            && self
+                .report
+                .files()
+                .iter()
+                .any(|file| ids.contains(&file.id))
     }
 
-    fn row(&self) -> JobRow {
-        JobRow {
-            due: Some(self.due),
-            owed: self.owes.clone(),
-            ..self.report.row()
-        }
+    fn id(&self) -> JobId {
+        self.report.id()
     }
 
     fn withdrawn(&self) -> bool {
@@ -934,10 +1161,82 @@ struct State {
     next_id: u32,
 }
 
+#[derive(Clone)]
+pub(crate) struct WaitingQuotes {
+    until: SystemTime,
+    space: bool,
+    pub(crate) id: WakeId,
+    pub(crate) anchor: Anchor,
+    pub(crate) quotes: Arc<[PendingQuote]>,
+}
+
+fn quote_snapshot(wakes: &[Wake]) -> Vec<WaitingQuotes> {
+    wakes
+        .iter()
+        .filter_map(|wake| {
+            let subscription = wake.subscription()?;
+            (subscription.comments && !subscription.quotes.is_empty()).then(|| WaitingQuotes {
+                until: wake.next_at,
+                space: wake.run_as.is_some(),
+                id: wake.id,
+                anchor: wake.anchor.clone(),
+                quotes: Arc::from(subscription.quotes.as_slice()),
+            })
+        })
+        .collect()
+}
+
+pub(crate) struct NewsAdmission {
+    store: Arc<WakeStore>,
+    id: Option<WakeId>,
+    turn: WakeTurn,
+    links: Vec<GithubLink>,
+    pub(crate) offer: crate::session::quotes::Offer,
+}
+
+impl NewsAdmission {
+    pub(crate) fn for_message(
+        store: &Arc<WakeStore>,
+        message: &InboundMessage,
+        offer: crate::session::quotes::Offer,
+    ) -> Option<Arc<Self>> {
+        let (id, turn, links) = match message.message_id.subscription_turn() {
+            Some((id, turn)) => (
+                Some(id),
+                turn.clone(),
+                message.message_id.wake_origin()?.batch()?.admitted_links(),
+            ),
+            None if offer.keys.is_empty() => return None,
+            None => (None, WakeTurn::default(), Vec::new()),
+        };
+        Some(Arc::new(Self {
+            store: Arc::clone(store),
+            id,
+            turn,
+            links,
+            offer,
+        }))
+    }
+
+    pub(crate) fn consumed(&self) -> Option<&[CommentKey]> {
+        self.turn.consumed()
+    }
+
+    pub(crate) fn admit(&self, selected: &[CommentKey]) -> Result<(), StoreFailed> {
+        self.turn.admit(|| {
+            let keys = self.store.admit_news(self, selected)?;
+            self.offer.selected(&keys);
+            Ok(keys)
+        })
+    }
+}
+
 pub(crate) struct WakeStore {
     durable: Option<Arc<DurableStore>>,
     bounds: WakeBounds,
     state: Mutex<State>,
+    // Chat must not wait behind an unrelated wake's durable commit.
+    quotes: arc_swap::ArcSwap<Vec<WaitingQuotes>>,
     stop: CancelHandle,
     stopping: CancelSignal,
     me: Weak<Self>,
@@ -1014,13 +1313,13 @@ impl WakeStore {
                 owes: row.owed.clone(),
                 report: JobReport::restored(rooms.remove(&row.id), row),
                 offer: Offer::InFlight,
-                _owed: None,
             })
             .collect();
         let (stop, stopping) = CancelSignal::pair();
         let store = Arc::new_cyclic(|me| Self {
             durable: durable.cloned(),
             bounds,
+            quotes: arc_swap::ArcSwap::from_pointee(quote_snapshot(&wakes)),
             state: Mutex::new(
                 "wake.state",
                 State {
@@ -1076,47 +1375,131 @@ impl WakeStore {
     }
 
     fn job_notice(&self, job: &EndedJob) -> JobNotice {
+        let mut ticket =
+            DeliveryTicket::issue(job.key.clone(), Delivered::Job(job.id()), self.me.upgrade());
+        if job.owes == Owed::Turn {
+            ticket.files.extend_from_slice(job.report.files());
+        }
         JobNotice {
             report: job.report.clone(),
             due: job.due,
             owed: job.owes.clone(),
-            ticket: DeliveryTicket::issue(
-                job.key.clone(),
-                Delivered::Job(job.id()),
-                self.me.upgrade(),
-            ),
+            ticket,
         }
     }
 
-    pub(crate) fn hold_job(&self, job: FinishedJob) -> DeliveryTicket {
-        let held = EndedJob {
-            key: job.key(),
-            _owed: job.anchor().owe(),
-            due: CameDue::at(job.ended()),
-            owes: Owed::Turn,
-            report: JobReport::Finished(Box::new(job)),
-            offer: Offer::InFlight,
-        };
-        let ticket = self.job_notice(&held).ticket;
-        self.state.lock().jobs.push(held);
-        ticket
+    pub(crate) fn pair_cut_wake(
+        &self,
+        id: WakeId,
+        jobs: Option<DeliveryTicket>,
+    ) -> Result<(), StoreFailed> {
+        let ids = jobs.map_or_else(Vec::new, |ticket| {
+            let ids = ticket.files().iter().map(|file| file.id).collect();
+            ticket.park();
+            ids
+        });
+        self.amend(
+            Delivered::Wake(id),
+            |pending| pending.cut = Some(ids),
+            |_| {},
+        )
     }
 
-    pub(crate) fn collected_job(&self, id: JobId) -> Result<(), StoreFailed> {
-        self.withdraw_jobs(|job| job.id() == id);
-        self.retire_jobs(&mut self.state.lock(), |job| {
-            job.id() == id && job.withdrawn()
+    pub(crate) fn paired_jobs(&self) -> BTreeMap<JobId, WakeId> {
+        let state = self.state.lock();
+        state
+            .wakes
+            .iter()
+            .filter_map(|wake| Some((wake.id, wake.cut_jobs()?)))
+            .flat_map(|(wake, ids)| ids.iter().map(move |id| (*id, wake)))
+            .collect()
+    }
+
+    pub(crate) fn cut_wake(&self, message: &InboundMessage) -> Option<CutWake> {
+        let id = message.message_id.wake_id()?;
+        let mut state = self.state.lock();
+        let State { jobs, wakes, .. } = &mut *state;
+        let wake = wakes.iter_mut().find(|wake| wake.id == id)?;
+        let ids = wake.cut_jobs()?;
+        let job = jobs
+            .iter_mut()
+            .find(|job| job.paired_with(&wake.anchor, ids));
+        // A waiting batch can switch to a writer after recovery paired the subscriber's jobs.
+        if message.message_id.writer().is_some() {
+            if let Some(job) = job {
+                job.offer = Offer::At(SystemTime::now());
+            }
+            wake.pending.as_mut()?.delivery.cut.as_mut()?.clear();
+            return Some(CutWake { jobs: None });
+        }
+        let notice = job.map(|job| {
+            if let JobReport::Finished(report) = &mut job.report {
+                report.next_report();
+            }
+            self.job_notice(job)
+        });
+        drop(state);
+        Some(CutWake {
+            jobs: notice.and_then(JobNotice::into_note),
         })
     }
 
-    pub(crate) fn withdraw_jobs(&self, withdrawn: impl Fn(&JobReport) -> bool) -> Vec<JobReport> {
-        let state = self.state.lock();
-        let reports = state.jobs.iter().map(|job| &job.report);
-        reports
+    pub(crate) fn hold_job(&self, job: FinishedJob) -> DeliveryTicket {
+        let due = CameDue::at(job.ended());
+        self.hold_report(job, due, Owed::Turn).ticket
+    }
+
+    pub(crate) fn hold_report(&self, job: FinishedJob, due: CameDue, owes: Owed) -> JobNotice {
+        let held = EndedJob {
+            key: job.key(),
+            due,
+            owes,
+            report: JobReport::Finished(Box::new(job)),
+            offer: Offer::InFlight,
+        };
+        let notice = self.job_notice(&held);
+        self.state.lock().jobs.push(held);
+        notice
+    }
+
+    pub(crate) fn collected_job(&self, id: JobId) -> Result<(), StoreFailed> {
+        let mut state = self.state.lock();
+        let Some(job) = state.jobs.iter_mut().find(|job| match job.report.files() {
+            [] => job.id() == id,
+            files => files.iter().any(|file| file.id == id),
+        }) else {
+            return Ok(());
+        };
+        if let JobReport::Finished(report) = &mut job.report
+            && report.files().len() > 1
+        {
+            report.collect(id);
+            return Ok(());
+        }
+        let report = job.id();
+        job.report.withdrawal().withdraw();
+        self.retire_jobs(&mut state, |job| job.id() == report)
+    }
+
+    pub(crate) fn withdraw_jobs(
+        &self,
+        retired: &mut BTreeMap<JobId, Arc<crate::jobs::JobFile>>,
+        withdrawn: impl Fn(&JobReport) -> bool,
+    ) -> Vec<JobReport> {
+        let reports: Vec<_> = self
+            .state
+            .lock()
+            .jobs
+            .iter()
+            .map(|job| &job.report)
             .filter(|report| !report.withdrawal().is_withdrawn() && withdrawn(report))
             .inspect(|report| report.withdrawal().withdraw())
             .cloned()
-            .collect()
+            .collect();
+        for file in reports.iter().flat_map(JobReport::files) {
+            retired.insert(file.id, Arc::clone(file));
+        }
+        reports
     }
 
     fn retire_jobs(
@@ -1127,7 +1510,7 @@ impl WakeStore {
         let ended: Vec<_> = state
             .jobs
             .iter()
-            .filter(|job| retired(job) && job.report.durable())
+            .filter(|job| retired(job) && matches!(job.report, JobReport::Restored(_)))
             .map(|job| (job.key.clone(), Change::JobEnded(job.id())))
             .collect();
         if !ended.is_empty()
@@ -1145,24 +1528,80 @@ impl WakeStore {
         self.issue(wake)
     }
 
+    pub(super) fn check_links(
+        &self,
+        anchor: &Anchor,
+        links: &[GithubLink],
+    ) -> Result<(), WakeRefusal> {
+        self.check_subscription(&self.state.lock().wakes, anchor, links, SystemTime::now())
+            .map(drop)
+    }
+
+    fn check_subscription(
+        &self,
+        wakes: &[Wake],
+        anchor: &Anchor,
+        links: &[GithubLink],
+        now: SystemTime,
+    ) -> Result<Option<WakeId>, WakeRefusal> {
+        let mut following = 0;
+        for wake in wakes {
+            let Some(subscription) = wake.follows_on(now) else {
+                continue;
+            };
+            if wake.anchor.agent() == anchor.agent() {
+                following += 1;
+            }
+            if wake.anchor.same_thread(anchor)
+                && let Some(link) = links
+                    .iter()
+                    .find(|link| subscription.links().contains(link))
+            {
+                if links.len() == subscription.links().len()
+                    && links.iter().all(|l| subscription.links().contains(l))
+                {
+                    return Ok(Some(wake.id));
+                }
+                return Err(WakeRefusal::Overlap {
+                    link: link.clone(),
+                    id: wake.id,
+                });
+            }
+        }
+        let maximum = self.bounds.max_subscriptions_per_agent;
+        if following >= maximum {
+            return Err(WakeRefusal::SubscriptionsFull { maximum });
+        }
+        Ok(None)
+    }
+
     pub(crate) fn subscribe(
         &self,
         anchor: Anchor,
-        (target, note): (PullRequestRef, String),
+        request: SubscriptionRequest,
         now: SystemTime,
         expiry: Duration,
     ) -> Result<Subscribed, WakeRefusal> {
         let run_as = RunAs::of(&anchor)?;
-        let maximum = self.bounds.max_subscriptions_per_agent;
         let subscribed = self.mutate_with_id(
             |_| WakeOperation::Expired,
-            |wakes, next_id| {
-                if let Some(wake) = wakes.iter_mut().find(|wake| {
-                    wake.anchor.same_thread(&anchor)
-                        && wake
-                            .follows_on(now)
-                            .is_some_and(|subscription| subscription.target == target)
-                }) {
+            |wakes, next_id| -> Result<_, WakeRefusal> {
+                let found = self.check_subscription(wakes, &anchor, &request.links, now)?;
+                let SubscriptionRequest {
+                    comments,
+                    links,
+                    conclusions,
+                    branches,
+                    script,
+                    note,
+                    ..
+                } = request;
+                if let Some(wake) = wakes.iter_mut().find(|wake| Some(wake.id) == found) {
+                    if let WakeKind::Subscription(subscription) = &mut wake.kind {
+                        subscription.comments = comments;
+                        subscription.renew(conclusions, branches, script);
+                        wake.retry_at = None;
+                    }
                     let previous_note = std::mem::replace(&mut wake.note, note);
                     wake.next_at = now + expiry;
                     // An older release stored no mark for a private channel.
@@ -1171,31 +1610,31 @@ impl WakeStore {
                     }
                     wake.tell_news(now);
                     return Ok(Subscribed::Again {
-                        now: subscription_summary(wake, &target, now),
+                        now: subscription_summary(
+                            wake,
+                            wake.subscription().ok_or(WakeRefusal::NotFound)?,
+                            now,
+                        ),
                         previous_note,
                     });
                 }
-                let following = wakes
-                    .iter()
-                    .filter(|wake| {
-                        wake.anchor.agent() == anchor.agent() && wake.follows_on(now).is_some()
-                    })
-                    .count();
-                if following >= maximum {
-                    return Err(WakeRefusal::SubscriptionsFull { maximum });
-                }
+                let mut subscription = Subscription::new(links, conclusions, branches, script);
+                subscription.comments = comments;
                 let wake = Wake {
                     id: next_id.take(),
-                    _owed: anchor.owe().map(Arc::new),
                     anchor,
                     note,
                     next_at: now + expiry,
                     retry_at: None,
-                    kind: WakeKind::Subscription(Subscription::new(target.clone())),
+                    kind: WakeKind::Subscription(subscription),
                     run_as,
                     pending: None,
                 };
-                let summary = subscription_summary(&wake, &target, now);
+                let summary = subscription_summary(
+                    &wake,
+                    wake.subscription().ok_or(WakeRefusal::NotFound)?,
+                    now,
+                );
                 wakes.push(wake);
                 Ok(Subscribed::New(summary))
             },
@@ -1224,9 +1663,80 @@ impl WakeStore {
             .iter()
             .filter(|wake| wake.shown_to(person, space))
             .filter_map(|wake| {
-                let subscription = wake.follows_on(now)?;
-                Some(subscription_summary(wake, &subscription.target, now))
+                let subscription = wake.subscription()?;
+                (wake.follows_on(now).is_some()
+                    || subscription.has_waiting()
+                    || wake
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| !pending.consumed()))
+                .then(|| subscription_summary(wake, subscription, now))
             })
+            .collect()
+    }
+
+    pub(crate) fn watches_comments(
+        &self,
+        target: (CommentKind, &PullRequestRef),
+        now: SystemTime,
+    ) -> bool {
+        self.state.lock().wakes.iter().any(|wake| {
+            wake.follows_on(now)
+                .is_some_and(|sub| sub.watches_comments(target))
+        })
+    }
+
+    pub(crate) fn quote(
+        &self,
+        comment: &crate::transport::github::VerifiedComment,
+        now: SystemTime,
+    ) -> Result<(), StoreFailed> {
+        self.mutate(Wake::settled_as, |wakes| {
+            for wake in wakes {
+                if wake.follows_on(now).is_some()
+                    && let WakeKind::Subscription(subscription) = &mut wake.kind
+                {
+                    let anchor = &wake.anchor;
+                    let mut conversation = anchor.conversation.clone();
+                    conversation.thread =
+                        crate::routes::session_thread(&conversation, anchor.level)
+                            .map(str::to_owned);
+                    subscription.quote(
+                        comment,
+                        &ConversationKey::of(&anchor.transport, &conversation),
+                    );
+                }
+            }
+        })
+    }
+
+    pub(crate) fn waiting_quotes(
+        &self,
+        here: &Anchor,
+        scope: crate::session::quotes::Scope<'_>,
+        now: SystemTime,
+    ) -> Vec<WaitingQuotes> {
+        use crate::session::quotes::Scope;
+        self.quotes
+            .load()
+            .iter()
+            .filter(|waiting| {
+                let saved = &waiting.anchor;
+                if waiting.until <= now
+                    || !saved.same_chat(here)
+                    || crate::routes::session_thread(&saved.conversation, here.level)
+                        != crate::routes::session_thread(&here.conversation, here.level)
+                {
+                    return false;
+                }
+                match scope {
+                    Scope::Personal => saved.same_owner(here),
+                    Scope::Room => saved.room.is_recorded(),
+                    Scope::Space => waiting.space,
+                    Scope::Shared(_) => !waiting.space,
+                }
+            })
+            .cloned()
             .collect()
     }
 
@@ -1240,27 +1750,116 @@ impl WakeStore {
         report: &PullRequestReport,
         now: SystemTime,
     ) -> Result<(), StoreFailed> {
+        struct Heard {
+            id: WakeId,
+            anchor: Anchor,
+            links: Vec<GithubLink>,
+        }
         let heard: Vec<_> = self.mutate(
             |_| WakeOperation::Expired,
             |wakes| {
-                wakes
-                    .iter_mut()
-                    .filter(|wake| wake.hears(report, now))
-                    .map(|wake| {
-                        wake.hear(report.news.clone(), now);
-                        wake.clone()
-                    })
-                    .collect()
+                let mut heard = Vec::new();
+                for wake in wakes.iter_mut().filter(|wake| wake.hears(report, now)) {
+                    if let WakeKind::Subscription(subscription) = &mut wake.kind {
+                        heard.push(Heard {
+                            id: wake.id,
+                            anchor: wake.anchor.clone(),
+                            links: subscription.hear(report, millis(now)),
+                        });
+                        wake.tell_news(now);
+                    }
+                }
+                heard
             },
         )?;
         for wake in heard {
-            wake.record_lifecycle(WakeOperation::Fired);
+            for link in &wake.links {
+                record_subscription(wake.id, &wake.anchor, link, WakeOperation::Fired);
+            }
         }
         Ok(())
     }
 
+    pub(crate) fn start_news(&self, id: WakeId, turn: &WakeTurn) -> Option<Words> {
+        let state = self.state.lock();
+        let wake = state.wakes.iter().find(|wake| wake.id == id)?;
+        let pending = wake
+            .pending
+            .as_ref()
+            .filter(|pending| pending.turn == *turn)?;
+        let subscription = wake.subscription()?;
+        if pending.consumed() {
+            turn.cancel();
+            return None;
+        }
+        if !turn.starts() {
+            return None;
+        }
+        Some(Words {
+            text: late_note(pending.delivery.due, SystemTime::now()) + &pending.delivery.text,
+            notice: pending.delivery.notice.clone(),
+            batch: subscription.batch_for_turn(),
+        })
+    }
+
+    fn admit_news(
+        &self,
+        admission: &NewsAdmission,
+        selected: &[CommentKey],
+    ) -> Result<Vec<CommentKey>, StoreFailed> {
+        self.mutate_and_commit(
+            Wake::settled_as,
+            |wakes, _| {
+                let now = SystemTime::now();
+                let mut consumed = Vec::new();
+                for wake in wakes {
+                    if let WakeKind::Subscription(subscription) = &mut wake.kind {
+                        if wake.next_at > now && subscription.comments {
+                            subscription.quotes.retain(|q| {
+                                if selected.contains(&q.key)
+                                    && admission.offer.keys.contains(&(wake.id, q.key))
+                                {
+                                    consumed.push(q.key);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+                        if Some(wake.id) == admission.id
+                            && let Some(pending) = &mut wake.pending
+                            && pending.turn == admission.turn
+                        {
+                            subscription.admit(&admission.links);
+                            pending.delivery.text.clear();
+                            pending.delivery.cut = None;
+                            pending.offer = Offer::Consumed;
+                        }
+                    }
+                }
+                consumed
+            },
+            |store, changes, keys| admission.offer.commit(store, changes, keys),
+        )
+    }
+
     pub(crate) const fn bounds(&self) -> WakeBounds {
         self.bounds
+    }
+
+    pub(super) fn repeat_policy(
+        &self,
+        principal: Option<&dekopon_core::PrincipalId>,
+        agent: &dekopon_core::AgentId,
+    ) -> Result<Option<crate::settings::RepeatPolicy>, WakeRefusal> {
+        let Some((store, principal)) = self.durable.as_ref().zip(principal) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            store
+                .settings(principal, agent)?
+                .repeating_wakes(SystemTime::now()),
+        ))
     }
 
     pub(super) fn check_repeat(
@@ -1360,7 +1959,6 @@ impl WakeStore {
                 }
                 let wake = Wake {
                     id: next_id.take(),
-                    _owed: anchor.owe().map(Arc::new),
                     anchor,
                     note,
                     next_at,
@@ -1425,10 +2023,58 @@ impl WakeStore {
         person: &Anchor,
         space: Option<&Anchor>,
         id: WakeId,
+        link: Option<&GithubLink>,
     ) -> Result<CancelledWake, WakeRefusal> {
-        self.cancel_where(|wake| {
-            wake.id == id && wake.owned_by(person, space) && wake.is_subscription()
-        })
+        let owned =
+            |wake: &Wake| wake.id == id && wake.owned_by(person, space) && wake.is_subscription();
+        let Some(link) = link else {
+            return self.cancel_where(owned);
+        };
+        let mut outcome = CancelledWake::LinkRemoved;
+        let removed = self.mutate(
+            |_| WakeOperation::Cancelled,
+            |wakes| {
+                let index = wakes.iter().position(owned).ok_or(WakeRefusal::NotFound)?;
+                let wake = &mut wakes[index];
+                let WakeKind::Subscription(subscription) = &mut wake.kind else {
+                    return Err(WakeRefusal::NotFound);
+                };
+                if !subscription.includes(link) {
+                    return Err(WakeRefusal::NotFound);
+                }
+                let admitted = subscription.has_admitted_links();
+                subscription.remove(link);
+                if subscription.links().is_empty() {
+                    return Ok(Some(wakes.remove(index)));
+                }
+                if subscription.end().is_some()
+                    && !subscription.has_news()
+                    && wake.pending.as_ref().is_some_and(Pending::consumed)
+                {
+                    outcome = wake.cancelled_during_turn();
+                    return Ok(None);
+                }
+                let withdraw = if admitted {
+                    !subscription.has_admitted_links()
+                } else {
+                    !subscription.has_news()
+                        && wake.pending.as_ref().is_some_and(|pending| {
+                            !pending.consumed() && matches!(pending.delivery.owed, Owed::Turn)
+                        })
+                };
+                if withdraw && let Some(pending) = &mut wake.pending {
+                    if pending.offer.at().is_some() {
+                        wake.pending = None;
+                    } else {
+                        pending.delivery.owed = Owed::Turn;
+                        pending.offer = Offer::Consumed;
+                    }
+                }
+                wake.tell_news(SystemTime::now());
+                Ok(None)
+            },
+        )??;
+        Ok(removed.map_or(outcome, |wake| self.cancelled(&wake)))
     }
 
     fn cancel_where(
@@ -1443,23 +2089,33 @@ impl WakeStore {
             },
         )?;
         let wake = removed.ok_or(WakeRefusal::NotFound)?;
+        Ok(self.cancelled(&wake))
+    }
+
+    fn cancelled(&self, wake: &Wake) -> CancelledWake {
         // Only after the save, so a cancel that failed leaves the turn in line.
-        Ok(match wake.pending.map(|pending| pending.turn.cancel()) {
-            None | Some(TurnState::Waiting | TurnState::Cancelled) => CancelledWake::BeforeItsTurn,
-            Some(TurnState::Started) => match wake.anchor.subject().principal_kind() {
-                PrincipalKind::Person => CancelledWake::DuringAPersonsTurn,
-                PrincipalKind::Space | PrincipalKind::Repository | PrincipalKind::Service => {
-                    CancelledWake::DuringAChannelsTurn
+        let state = wake.pending.as_ref().map(|pending| pending.turn.cancel());
+        match state {
+            None | Some(TurnState::Waiting | TurnState::Cancelled) => {
+                if let Some(ids) = wake.cut_jobs() {
+                    for job in &mut self.state.lock().jobs {
+                        if job.paired_with(&wake.anchor, ids) {
+                            job.offer = Offer::At(SystemTime::now());
+                        }
+                    }
                 }
-            },
-        })
+                CancelledWake::BeforeItsTurn
+            }
+            Some(TurnState::Started) => wake.cancelled_during_turn(),
+        }
     }
 
     pub(crate) fn next_at(&self) -> Option<SystemTime> {
         let state = self.state.lock();
         let wakes = state.wakes.iter().filter_map(|wake| match &wake.pending {
             Some(pending) => pending.offer.at(),
-            None => Some(wake.due_at()),
+            None if wake.subscription().is_some_and(Subscription::has_news) => Some(UNIX_EPOCH),
+            None => wake.due_at(),
         });
         let jobs = state.jobs.iter().filter_map(EndedJob::next_at);
         wakes.chain(jobs).min()
@@ -1483,30 +2139,41 @@ impl WakeStore {
                     if wake
                         .pending
                         .as_ref()
-                        .is_some_and(|pending| pending.offer.due(now))
+                        .is_none_or(|pending| pending.offer.due(now))
                     {
                         wake.tell_news(now);
                     }
-                    if let Some(pending) = &mut wake.pending {
-                        if pending.offer.due(now) {
-                            pending.offer = Offer::InFlight;
+                    if wake.pending.is_some() {
+                        if wake.offer_due(now) {
                             fired.push(wake.id);
                         }
                         return true;
                     }
-                    if wake.due_at() > now {
+                    if wake.due_at().is_none_or(|due| due > now) {
                         return true;
                     }
                     wake.retry_at = None;
                     let due = wake.next_at;
-                    match &wake.kind {
-                        WakeKind::Subscription(_) => true,
+                    match &mut wake.kind {
+                        WakeKind::Subscription(subscription) => {
+                            if let Some((script, batch)) = subscription.take_check() {
+                                ticks.push(Tick {
+                                    id: wake.id,
+                                    anchor: wake.anchor.clone(),
+                                    probe: Probe::for_events(script),
+                                    batch: Some(batch),
+                                    due: now,
+                                });
+                            }
+                            true
+                        }
                         WakeKind::Repeat(repeat) => {
                             wake.next_at = repeat.next_after(wake.next_at, now);
                             if let Some(check) = &repeat.check {
                                 ticks.push(Tick {
                                     id: wake.id,
                                     anchor: wake.anchor.clone(),
+                                    batch: None,
                                     probe: Probe {
                                         script: check.script.clone(),
                                         prev: check.prev.clone(),
@@ -1536,6 +2203,7 @@ impl WakeStore {
                             ticks.push(Tick {
                                 id: wake.id,
                                 anchor: wake.anchor.clone(),
+                                batch: None,
                                 probe: probe.clone(),
                                 due,
                             });
@@ -1549,11 +2217,15 @@ impl WakeStore {
         let jobs = {
             let mut state = self.state.lock();
             self.retire_jobs(&mut state, |job| {
-                job.withdrawn() && job.offer.at().is_some()
+                job.withdrawn() && (job.offer.at().is_some() || !job.report.files().is_empty())
             })?;
             let mut due = Vec::new();
             for job in &mut state.jobs {
                 if job.offer.due(now) {
+                    // A ticket already in flight still settles under the old number.
+                    if let JobReport::Finished(report) = &mut job.report {
+                        report.next_report();
+                    }
                     job.offer = Offer::InFlight;
                     due.push(self.job_notice(job));
                 }
@@ -1574,17 +2246,21 @@ impl WakeStore {
         self.mutate(
             |_| WakeOperation::Expired,
             |wakes| {
-                if let Some(wake) = wakes
-                    .iter_mut()
-                    .find(|wake| wake.id == id && wake.pending.is_none())
-                {
-                    match &wake.kind {
+                if let Some(wake) = wakes.iter_mut().find(|wake| wake.id == id) {
+                    match &mut wake.kind {
+                        WakeKind::Subscription(subscription) => {
+                            if subscription.release_check() {
+                                wake.retry_at = Some(at);
+                            }
+                        }
+                        WakeKind::Repeat(_) | WakeKind::Once | WakeKind::Watch { .. }
+                            if wake.pending.is_some() => {}
                         // The skipped time stays stored, because later ones count from it.
                         WakeKind::Repeat(repeat) => {
                             wake.next_at -= repeat.every();
                             wake.retry_at = Some(at);
                         }
-                        WakeKind::Once | WakeKind::Subscription(_) | WakeKind::Watch { .. } => {
+                        WakeKind::Once | WakeKind::Watch { .. } => {
                             wake.next_at = at;
                         }
                     }
@@ -1602,6 +2278,13 @@ impl WakeStore {
         let now = SystemTime::now();
         let lost = match disposition {
             DeliveryDisposition::Handled => None,
+            DeliveryDisposition::Unread => match delivered {
+                Delivered::Wake(_) => None,
+                Delivered::Job(_) => {
+                    self.reoffer(delivered, now);
+                    return Ok(None);
+                }
+            },
             DeliveryDisposition::Orphaned => Some("its agent no longer answers here"),
             DeliveryDisposition::Refused => {
                 Some("the person or channel it ran for no longer has access here")
@@ -1652,16 +2335,34 @@ impl WakeStore {
                     None
                 })?;
                 Ok(ended.map(|(what, reason)| {
-                    tracing::info!(event = "gateway_wake_removed", wake.id = %id, reason, "gateway.wake.removed");
+                    tracing::info!(name: "gateway.wake.removed", { wake.id = %id, reason }, "gateway.wake.removed");
                     // The note stays out: it can hold what this chat may no longer read.
                     format!("I removed {what} {id}, because {reason}.")
                 }))
             }
-            Delivered::Job(id) => self
-                .retire_jobs(&mut self.state.lock(), |job| {
-                    job.id() == id && job.key == conversation
-                })
-                .map(|()| None),
+            Delivered::Job(id) => {
+                let mut state = self.state.lock();
+                let matches = |job: &EndedJob| job.id() == id && job.key == conversation;
+                let files = state
+                    .jobs
+                    .iter()
+                    .find(|job| matches(job))
+                    .filter(|job| match &job.report {
+                        // The cancelled turn can settle before the stop withdraws its report.
+                        JobReport::Finished(report) => {
+                            lost.is_some() || job.owes != Owed::Turn || report.invitation_ended()
+                        }
+                        JobReport::Restored(_) => false,
+                    })
+                    .map(|job| job.report.files().to_vec())
+                    .unwrap_or_default();
+                self.retire_jobs(&mut state, matches)?;
+                drop(state);
+                for file in files {
+                    file.remove();
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -1701,6 +2402,11 @@ impl WakeStore {
                 let Some(wake) = state.wakes.iter_mut().find(|wake| wake.id == id) else {
                     return Ok(());
                 };
+                if wake.pending.as_ref().is_some_and(Pending::consumed)
+                    && wake.subscription().is_some_and(|s| !s.has_admitted_links())
+                {
+                    return Ok(());
+                }
                 let before = wake.clone();
                 if let Some(held) = &mut wake.pending {
                     pending(&mut held.delivery);
@@ -1712,10 +2418,22 @@ impl WakeStore {
                     return Ok(());
                 };
                 ended(job);
-                if !job.report.durable() {
-                    return Ok(());
+                match &job.report {
+                    JobReport::Restored(legacy) => {
+                        let row = JobRow {
+                            due: Some(job.due),
+                            owed: job.owes.clone(),
+                            ..legacy.row.clone()
+                        };
+                        vec![(job.key.clone(), Change::JobStarted(row))]
+                    }
+                    JobReport::Finished(report) => {
+                        for file in report.files() {
+                            file.pending(job.id(), job.due, &job.owes);
+                        }
+                        return Ok(());
+                    }
                 }
-                vec![(job.key.clone(), Change::JobStarted(job.row()))]
             }
         };
         match &self.durable {
@@ -1745,14 +2463,18 @@ impl WakeStore {
         let mut state = self.state.lock();
         match delivered {
             Delivered::Wake(id) => {
-                if let Some(pending) = state
-                    .wakes
-                    .iter_mut()
-                    .find(|wake| wake.id == id)
-                    .and_then(|wake| wake.pending.as_mut())
+                if let Some(index) = state.wakes.iter().position(|wake| wake.id == id)
+                    && let Some(pending) = &mut state.wakes[index].pending
                 {
-                    pending.offer = at;
-                    pending.turn = WakeTurn::default();
+                    if pending.consumed() {
+                        if !state.wakes[index].settled(SystemTime::now()) {
+                            state.wakes.remove(index);
+                            self.quotes.store(Arc::new(quote_snapshot(&state.wakes)));
+                        }
+                    } else {
+                        pending.offer = at;
+                        pending.turn = WakeTurn::default();
+                    }
                 }
             }
             Delivered::Job(id) => {
@@ -1761,6 +2483,13 @@ impl WakeStore {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_job_ids(&self) -> Vec<JobId> {
+        let mut ids: Vec<_> = self.state.lock().jobs.iter().map(EndedJob::id).collect();
+        ids.sort_unstable();
+        ids
     }
 
     pub(crate) fn reserved_job_ids(&self) -> Option<JobId> {
@@ -1785,18 +2514,38 @@ impl WakeStore {
         operation: impl Fn(&Wake) -> WakeOperation,
         change: impl FnOnce(&mut Vec<Wake>, &mut NextId) -> T,
     ) -> Result<T, StoreFailed> {
+        self.mutate_and_commit(operation, change, |store, changes, _| store.commit(changes))
+    }
+
+    fn mutate_and_commit<T>(
+        &self,
+        operation: impl Fn(&Wake) -> WakeOperation,
+        change: impl FnOnce(&mut Vec<Wake>, &mut NextId) -> T,
+        commit: impl FnOnce(
+            &DurableStore,
+            Vec<(ConversationKey, Change)>,
+            &T,
+        ) -> Result<(), StoreFailed>,
+    ) -> Result<T, StoreFailed> {
         let mut state = self.state.lock();
         let mut wakes = state.wakes.clone();
         let mut next_id = NextId(state.next_id);
         let result = change(&mut wakes, &mut next_id);
         if let Some(store) = &self.durable {
-            store.commit(changes(&state.wakes, &wakes))?;
+            commit(store, changes(&state.wakes, &wakes), &result)?;
         }
         let retained: std::collections::BTreeSet<_> = wakes.iter().map(|wake| wake.id).collect();
         for wake in &state.wakes {
             if !retained.contains(&wake.id) {
                 wake.record_lifecycle(operation(wake));
             }
+        }
+        if !self.quotes.load().is_empty()
+            || wakes
+                .iter()
+                .any(|wake| wake.subscription().is_some_and(|s| !s.quotes.is_empty()))
+        {
+            self.quotes.store(Arc::new(quote_snapshot(&wakes)));
         }
         state.wakes = wakes;
         state.next_id = next_id.0;
@@ -1805,7 +2554,7 @@ impl WakeStore {
 }
 
 impl CameDue {
-    fn at(at: SystemTime) -> Self {
+    pub(crate) fn at(at: SystemTime) -> Self {
         Self {
             at_ms: millis(at),
             waited: None,
@@ -1860,28 +2609,49 @@ fn at(millis: u64) -> SystemTime {
 
 fn subscription_summary(
     wake: &Wake,
-    target: &PullRequestRef,
+    subscription: &Subscription,
     now: SystemTime,
 ) -> SubscriptionSummary {
+    let mut queued = if wake.pending.as_ref().is_some_and(Pending::consumed) {
+        subscription.news_links()
+    } else {
+        subscription.queued_links()
+    };
+    let links = if wake.follows_on(now).is_some() {
+        queued.retain(|link| !subscription.links().contains(link));
+        subscription.links().to_vec()
+    } else {
+        if queued.is_empty() {
+            queued.extend_from_slice(subscription.links());
+        }
+        Vec::new()
+    };
     SubscriptionSummary {
         id: wake.id,
-        pull_request: target.clone(),
+        links,
+        queued,
+        conclusions: subscription.conclusions.clone(),
+        branches: subscription.branches.clone(),
+        comments: subscription.comments,
+        has_script: subscription.has_script(),
+        last_heard: subscription.last_heard_ms.map(at),
         note: wake.note.clone(),
         expires_in: wake.next_at.duration_since(now).unwrap_or_default(),
     }
 }
 
-fn record_subscription(
-    id: WakeId,
-    anchor: &Anchor,
-    target: &PullRequestRef,
-    operation: WakeOperation,
-) {
+fn record_subscription(id: WakeId, anchor: &Anchor, link: &GithubLink, operation: WakeOperation) {
+    let target = link.event();
+    let number = match &target {
+        WakeEvent::Numbered(target) => Some(u64::from(target.number)),
+        WakeEvent::Repository { .. } => None,
+    };
     tracing::info!(
-        audit.event = "gateway.admission", admission.trigger = "pr-subscription",
+        name: "gateway.admission",
+        { audit.event = "gateway.admission", admission.trigger = "pr-subscription",
         subscription.operation = operation.as_str(), wake.id = %id,
-        github.repository = target.repository.as_str(), github.number = %target.number,
-        agent = %anchor.agent(), conversation.id = %anchor.conversation().key(),
+        github.repository = target.repository().as_str(), github.number = number, github.link = %link,
+        agent = %anchor.agent(), conversation.id = %anchor.conversation().key() },
         "gateway.admission"
     );
 }

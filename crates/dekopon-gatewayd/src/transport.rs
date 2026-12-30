@@ -25,6 +25,7 @@ use crate::{
 use futures_util::future::BoxFuture;
 use thiserror::Error;
 
+pub(crate) mod catchup;
 pub(crate) mod check;
 pub(crate) mod deadline;
 pub(crate) mod discord;
@@ -32,7 +33,8 @@ pub(crate) mod fauxlack;
 pub(crate) mod github;
 mod hydration;
 pub(crate) mod limits;
-pub(crate) mod local;
+pub(crate) mod marks;
+pub(crate) mod receipt;
 pub(crate) mod recovery;
 pub(crate) mod slack;
 pub(crate) mod telegram;
@@ -50,10 +52,12 @@ pub(crate) struct InboundMessage {
     pub transport: String,
     pub transport_kind: ChatTransportKind,
     pub subject: AttestedSubject,
+    pub comment: Option<Box<dekopon_broker_protocol::CommentOrigin>>,
     pub conversation: Conversation,
     pub message_id: MessageId,
     pub text: String,
     pub control_text: Option<String>,
+    pub request_name: Option<String>,
     pub slack_private_follow: bool,
     pub slack_room_text: Option<SlackRoomText>,
     pub trigger_instructions: Option<slack::SlackTrigger>,
@@ -107,11 +111,39 @@ impl SlackRoomText {
 }
 
 impl InboundMessage {
+    pub(crate) fn state_subject(&self) -> &Subject {
+        crate::wake::state_subject(
+            self.message_id
+                .writer()
+                .map_or(&self.subject, |writer| &writer.subject),
+        )
+    }
+
+    pub(crate) fn state_owner(&self) -> crate::conversation::StateOwner {
+        let principal = self
+            .message_id
+            .writer()
+            .map(|writer| &writer.principal)
+            .or_else(|| self.comment.as_ref().map(|origin| &origin.principal));
+        crate::conversation::StateOwner::new(self.state_subject(), principal)
+    }
+
     pub(crate) fn reaction_agent(&self) -> Option<&dekopon_core::AgentId> {
         match &self.trigger_instructions {
             Some(slack::SlackTrigger::ThumbsUp(agent)) => Some(agent),
             Some(slack::SlackTrigger::Message(_)) | None => None,
         }
+    }
+
+    pub(crate) fn discord_id(&self) -> Option<u64> {
+        if self.transport_kind != ChatTransportKind::Discord {
+            return None;
+        }
+        let id = match self.message_id.resumed() {
+            Some(resumed) => resumed.origin.delivery(),
+            None => self.message_id.native_id(),
+        };
+        discord::snowflake(id?)
     }
 
     // A job's report arrives when the job ends, but a stop goes by when its work was asked for.
@@ -255,9 +287,15 @@ impl InputRefusal {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct QuestionAnswer {
+    pub id: String,
+    pub repeat_once: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MessageId {
     Native(String),
-    QuestionAnswer(String),
+    QuestionAnswer(QuestionAnswer),
     Github(Box<dekopon_core::github::GithubBatch>),
     Follow(String, u64),
     // Nobody has decided yet whether the agent listens to this one.
@@ -297,6 +335,10 @@ fn unposted_room_id(at: std::time::SystemTime, source: std::fmt::Arguments<'_>) 
 }
 
 impl MessageId {
+    pub(crate) fn question_answer(id: String, repeat_once: Option<[u8; 32]>) -> Self {
+        Self::QuestionAnswer(QuestionAnswer { id, repeat_once })
+    }
+
     pub(crate) fn withdrawn(&self) -> bool {
         match self {
             Self::Subagent { ended, .. } => ended.is_cancelled(),
@@ -412,7 +454,7 @@ impl MessageId {
     pub(crate) fn room_id(&self) -> Option<String> {
         match self {
             Self::Native(id)
-            | Self::QuestionAnswer(id)
+            | Self::QuestionAnswer(QuestionAnswer { id, .. })
             | Self::Follow(id, _)
             | Self::Untagged(id) => Some(id.clone()),
             Self::Subagent { asker, asked, .. } => Some(unposted_room_id(
@@ -429,7 +471,7 @@ impl MessageId {
     pub(crate) fn native_id(&self) -> Option<&str> {
         match self {
             Self::Native(id)
-            | Self::QuestionAnswer(id)
+            | Self::QuestionAnswer(QuestionAnswer { id, .. })
             | Self::Follow(id, _)
             | Self::Untagged(id) => Some(id),
             Self::Github(_)
@@ -446,7 +488,7 @@ impl MessageId {
                 notice,
                 origin:
                     WakeOrigin::Scheduled
-                    | WakeOrigin::Subscription
+                    | WakeOrigin::Subscription(_)
                     | WakeOrigin::Repeat(None | Some(crate::store::CheckState::Failed)),
                 ..
             } => Some(notice),
@@ -506,6 +548,33 @@ impl MessageId {
         }
     }
 
+    pub(crate) const fn subscription_turn(&self) -> Option<(WakeId, &crate::wake::WakeTurn)> {
+        match self {
+            Self::Wake {
+                id,
+                origin: WakeOrigin::Subscription(_),
+                owed: Owed::Turn,
+                turn,
+                ..
+            } => Some((*id, turn)),
+            Self::Wake { .. }
+            | Self::Native(_)
+            | Self::QuestionAnswer(_)
+            | Self::Github(_)
+            | Self::Follow(..)
+            | Self::Untagged(_)
+            | Self::Subagent { .. }
+            | Self::Job { .. }
+            | Self::Resumed(_) => None,
+        }
+    }
+
+    pub(crate) fn writer(&self) -> Option<&crate::pr_subscription::Writer> {
+        self.wake_origin()
+            .and_then(WakeOrigin::batch)
+            .and_then(crate::pr_subscription::Batch::writer)
+    }
+
     pub(crate) const fn wake_origin(&self) -> Option<&WakeOrigin> {
         match self {
             Self::Wake { origin, .. } => Some(origin),
@@ -533,7 +602,7 @@ impl MessageId {
                 ..
             } => Trigger::Probe,
             Self::Wake {
-                origin: WakeOrigin::Scheduled | WakeOrigin::Repeat(_) | WakeOrigin::Subscription,
+                origin: WakeOrigin::Scheduled | WakeOrigin::Repeat(_) | WakeOrigin::Subscription(_),
                 ..
             } => Trigger::Wake,
             Self::Job { .. } | Self::Subagent { .. } => Trigger::Job,
@@ -545,7 +614,7 @@ impl fmt::Display for MessageId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Native(id)
-            | Self::QuestionAnswer(id)
+            | Self::QuestionAnswer(QuestionAnswer { id, .. })
             | Self::Follow(id, _)
             | Self::Untagged(id) => formatter.write_str(id),
             Self::Github(batch) => formatter.write_str(batch.lead().delivery.as_str()),
@@ -597,16 +666,28 @@ pub(crate) fn record_conversation(span: &tracing::Span, conversation: &Conversat
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PendingDelivery {
+    pub(crate) chats: usize,
+    pub(crate) sessions: usize,
+    pub(crate) controls: usize,
+    pub(crate) choices: usize,
+    pub(crate) untagged: bool,
+}
+
 #[derive(Debug)]
 pub(crate) enum TransportEvent {
+    #[cfg(test)]
+    Probe(tokio::sync::oneshot::Sender<PendingDelivery>),
     Connected {
         name: String,
         identity: TransportIdentity,
     },
     Message(Box<InboundMessage>),
-    SlackCatchup {
+    Catchup {
         transport: String,
-        chat: slack::marks::ChatKey,
+        chat: marks::ChatKey,
         opened: tokio::time::Instant,
         lines: Vec<InboundMessage>,
     },
@@ -627,11 +708,13 @@ pub(crate) enum TransportEvent {
 impl TransportEvent {
     pub(crate) fn message_span(&self) -> tracing::Span {
         match self {
+            #[cfg(test)]
+            Self::Probe(_) => tracing::Span::none(),
             Self::Message(message) | Self::LateForward(message) | Self::Delivery(message, _) => {
                 message.receive_span.clone()
             }
             Self::Connected { .. }
-            | Self::SlackCatchup { .. }
+            | Self::Catchup { .. }
             | Self::CancelRequested(_)
             | Self::Question(_)
             | Self::FollowLeave { .. } => tracing::Span::none(),
@@ -643,14 +726,26 @@ impl TransportEvent {
 pub(crate) enum OwnerStop {
     All,
     Through(std::time::Instant),
+    DiscordThrough { at: std::time::Instant, id: u64 },
     ExplicitThrough(std::time::Instant),
 }
 
 impl OwnerStop {
+    pub(crate) fn through_message(message: &InboundMessage) -> Self {
+        let at = message.received_at.into_std();
+        if message.tracking.missed().is_some()
+            && let Some(id) = message.discord_id()
+        {
+            Self::DiscordThrough { at, id }
+        } else {
+            Self::Through(at)
+        }
+    }
+
     pub(crate) fn includes(self, asked: std::time::Instant, followed: bool) -> bool {
         match self {
             Self::All => true,
-            Self::Through(cutoff) => asked <= cutoff,
+            Self::Through(cutoff) | Self::DiscordThrough { at: cutoff, .. } => asked <= cutoff,
             Self::ExplicitThrough(cutoff) => !followed && asked <= cutoff,
         }
     }
@@ -836,9 +931,6 @@ pub(crate) enum LivenessTarget {
         recipient: String,
         inbound_message_id: String,
     },
-    Local {
-        connection: u64,
-    },
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -888,28 +980,6 @@ pub(crate) struct StreamLimits {
     pub max_chars: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum AckToken {
-    Discord {
-        interaction_id: String,
-        interaction_token: String,
-    },
-    Telegram {
-        callback_query_id: String,
-    },
-    Slack {
-        envelope_id: String,
-    },
-    Local,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CancelPress {
-    pub target: LivenessTarget,
-    pub subject: String,
-    pub ack: AckToken,
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
@@ -941,11 +1011,6 @@ pub(crate) enum ReplyTarget {
     },
     GithubTrace,
     Check,
-    Local {
-        connection: u64,
-        #[serde(skip)]
-        place: local::Place,
-    },
 }
 
 impl ReplyTarget {
@@ -958,35 +1023,30 @@ impl ReplyTarget {
             Self::WhatsApp { .. } => "WhatsApp",
             Self::GithubTrace => "GitHub",
             Self::Check => "the check",
-            Self::Local { .. } => "the terminal",
         }
     }
 
-    // A post in several messages can land in part, and what is missing is never sent again.
-    pub(crate) fn bound_to_one_message(&self, text: &str) -> String {
-        let (max_units, unit) = match self {
+    fn message_limit(&self) -> (usize, TextUnit) {
+        match self {
             Self::Slack { .. } => (slack::ONE_MESSAGE_MAX_CHARS, TextUnit::Scalar),
             Self::Discord { .. } => (limits::discord::MAX_DESCRIPTION, TextUnit::Utf16),
             Self::Telegram { .. } => (limits::telegram::MAX_MESSAGE_CHARS, TextUnit::Utf16),
             Self::WhatsApp { .. } => (limits::whatsapp::MAX_WHATSAPP_TEXT_CHARS, TextUnit::Scalar),
-            Self::Fauxlack { .. } | Self::GithubTrace | Self::Check | Self::Local { .. } => {
-                return bound_outbound(text);
+            Self::Fauxlack { .. } | Self::GithubTrace | Self::Check => {
+                (usize::MAX, TextUnit::Scalar)
             }
-        };
-        bound_outbound_to(text, max_units, unit)
+        }
     }
 
-    pub(crate) fn owe(&self) -> Option<local::Owed> {
-        match self {
-            Self::Local { place, .. } => Some(place.owe()),
-            Self::Fauxlack { .. }
-            | Self::Slack { .. }
-            | Self::Discord { .. }
-            | Self::Telegram { .. }
-            | Self::WhatsApp { .. }
-            | Self::GithubTrace
-            | Self::Check => None,
-        }
+    pub(crate) fn fits_one_message(&self) -> impl Fn(&str) -> bool + use<> {
+        let (max_units, unit) = self.message_limit();
+        move |text| units(text, unit) <= max_units
+    }
+
+    // A post in several messages can land in part, and what is missing is never sent again.
+    pub(crate) fn bound_to_one_message(&self, text: &str) -> String {
+        let (max_units, unit) = self.message_limit();
+        bound_outbound_to(text, max_units, unit)
     }
 }
 
@@ -1153,13 +1213,6 @@ pub(crate) trait StatusText: Send + Sync {
     async fn clear(&self, target: &LivenessTarget) -> Result<(), TransportError>;
 }
 
-#[derive(Debug)]
-pub(crate) enum LinkPreviews {
-    Default,
-    Disabled,
-    Enabled,
-}
-
 #[async_trait]
 pub(crate) trait ProgressMessage: Send + Sync {
     fn limits(&self) -> ProgressLimits;
@@ -1167,28 +1220,17 @@ pub(crate) trait ProgressMessage: Send + Sync {
         &self,
         target: &LivenessTarget,
         text: &ProgressText,
-        cancel: bool,
     ) -> Result<MessageRef, TransportError>;
-    async fn edit(
-        &self,
-        message: &MessageRef,
-        text: &ProgressText,
-        cancel: bool,
-    ) -> Result<(), TransportError>;
+    async fn edit(&self, message: &MessageRef, text: &ProgressText) -> Result<(), TransportError>;
     // The last edit of a message that stays.
     async fn settle(
         &self,
         message: &MessageRef,
         text: &ProgressText,
     ) -> Result<(), TransportError> {
-        self.edit(message, text, false).await
+        self.edit(message, text).await
     }
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError>;
-    async fn finalize(
-        &self,
-        message: &MessageRef,
-        reply: &OutboundReply,
-    ) -> Result<(), TransportError>;
 }
 
 #[async_trait]
@@ -1205,7 +1247,6 @@ pub(crate) trait TextStream: Send + Sync {
         target: &LivenessTarget,
         message: Option<&MessageRef>,
         text: &StreamedText,
-        cancel: bool,
     ) -> Result<MessageRef, TransportError>;
     async fn finalize(
         &self,
@@ -1229,11 +1270,6 @@ pub(crate) trait InboundReaction: Send + Sync {
 #[async_trait]
 pub(crate) trait SteerAck: Send + Sync {
     async fn seen(&self, target: &LivenessTarget) -> Result<(), TransportError>;
-}
-
-#[async_trait]
-pub(crate) trait CancelButton: Send + Sync {
-    async fn ack(&self, press: &CancelPress) -> Result<(), TransportError>;
 }
 
 #[derive(Debug, Serialize)]
@@ -1290,6 +1326,21 @@ pub(crate) trait ChatDriver: Send + Sync {
     async fn reply(&self, target: &ReplyTarget, reply: OutboundReply)
     -> Result<(), TransportError>;
 
+    async fn send(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        receipt: &mut receipt::Receipt,
+    ) -> Result<(), TransportError> {
+        let mut sending = receipt.sending(receipt::Part::Batch(reply.text.len()));
+        sending.mark(receipt::Attempt::Unconfirmed);
+        sending.finish(self.reply(target, reply).await)
+    }
+
+    fn catchup_marks(&self) -> Option<&Arc<marks::Marks>> {
+        None
+    }
+
     fn slack(&self) -> Option<&slack::SlackReplier> {
         None
     }
@@ -1335,10 +1386,6 @@ pub(crate) trait ChatDriver: Send + Sync {
     }
 
     fn steer_ack(&self) -> Option<&dyn SteerAck> {
-        None
-    }
-
-    fn cancel_button(&self) -> Option<&dyn CancelButton> {
         None
     }
 
@@ -1431,31 +1478,6 @@ pub(crate) fn asset_buffer(declared: Option<u64>, limit: usize) -> Vec<u8> {
     Vec::with_capacity(hint)
 }
 
-pub(crate) fn compact_json<T>(value: &T, suffix: &[u8]) -> Result<Vec<u8>, serde_json::Error>
-where
-    T: serde::Serialize + ?Sized,
-{
-    let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, value)?;
-    let mut buffer = Vec::with_capacity(counter.0.saturating_add(suffix.len()));
-    serde_json::to_writer(&mut buffer, value)?;
-    buffer.extend_from_slice(suffix);
-    Ok(buffer)
-}
-
-struct ByteCounter(usize);
-
-impl std::io::Write for ByteCounter {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buffer.len());
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 pub(crate) fn reserve_for_chunk(buffer: &mut Vec<u8>, chunk: usize, limit: usize) {
     let needed = buffer.len().saturating_add(chunk);
     if needed <= buffer.capacity() {
@@ -1515,29 +1537,14 @@ pub enum TransportError {
     Response,
     #[error("chat service response was not valid JSON")]
     MalformedResponse(#[source] serde_json::Error),
-    #[error("answer delivery stopped after {confirmed} bytes")]
-    AnswerStopped { confirmed: usize },
-    #[error("chat service did not take the answer ({confirmed} bytes confirmed)")]
-    Undelivered {
-        confirmed: usize,
-        fate: PostFate,
-        files: PostFate,
-        #[source]
-        source: Box<TransportError>,
-    },
+    #[error("answer delivery stopped")]
+    AnswerStopped,
+    #[error("the chat service may have taken this")]
+    Unclear(#[source] Box<TransportError>),
+    #[error("the target belongs to another chat service or has no usable ID, so nothing was sent")]
+    Misaddressed,
     #[error("chat service did not take the media, so its message was not sent")]
     MediaUpload(#[source] Box<TransportError>),
-    #[error("chat service accepted only part of the reply")]
-    PartialDelivery {
-        confirmed: usize,
-        failed_attachments: Vec<usize>,
-        #[source]
-        source: Box<TransportError>,
-    },
-    #[error("chat service posted the reply without {} of its attachments", failed.len())]
-    AttachmentsMissing { failed: Vec<usize> },
-    #[error("chat service posted the reply but gave no clear answer about its attachments")]
-    AttachmentsUnconfirmed,
     #[error("chat transport connection attempt exceeded its deadline")]
     ConnectTimeout,
     #[error("chat transport recovery exhausted after {failures} failures")]
@@ -1566,16 +1573,18 @@ fn request_failed(source: reqwest::Error) -> TransportError {
     TransportError::Request(Box::new(source.without_url()))
 }
 
+fn refusal_fate(status: u16) -> PostFate {
+    match status {
+        500..=599 => PostFate::Unconfirmed,
+        _ => PostFate::Refused,
+    }
+}
+
 impl TransportError {
     // Whether the service can have taken the message whose post ended this way.
     pub(crate) fn fate(&self) -> PostFate {
         match self {
-            Self::Undelivered { fate, .. } => *fate,
-            Self::PartialDelivery { source, .. } => source.fate(),
-            Self::ReplyRefused { status, .. } => match status {
-                500..=599 => PostFate::Unconfirmed,
-                _ => PostFate::Refused,
-            },
+            Self::ReplyRefused { status, .. } => refusal_fate(*status),
             // Only a connection that never opened proves the service never saw the request.
             Self::Request(source) => {
                 if source
@@ -1587,17 +1596,16 @@ impl TransportError {
                     PostFate::Unconfirmed
                 }
             }
-            Self::Response
-            | Self::MalformedResponse(_)
-            | Self::Io(_)
-            | Self::AttachmentsMissing { .. }
-            | Self::AttachmentsUnconfirmed => PostFate::Unconfirmed,
+            Self::Response | Self::MalformedResponse(_) | Self::Io(_) | Self::Unclear(_) => {
+                PostFate::Unconfirmed
+            }
             Self::MediaUpload(_)
+            | Self::Misaddressed
             | Self::Service { .. }
             | Self::RestCooldown
             | Self::ProgressCooldown
             | Self::Closed
-            | Self::AnswerStopped { .. }
+            | Self::AnswerStopped
             | Self::Attachment(_)
             | Self::AttachmentTask { .. }
             | Self::AssetType { .. }
@@ -1620,7 +1628,8 @@ impl TransportError {
 
     pub const fn category(&self) -> &'static str {
         match self {
-            Self::MediaUpload(source) => (**source).category(),
+            Self::MediaUpload(source) | Self::Unclear(source) => source.category(),
+            Self::Misaddressed => "misaddressed",
             Self::Attachment(_) => "attachment-storage",
             Self::AttachmentTask { .. } => "attachment-task",
             Self::AssetType { .. } => "asset-type",
@@ -1639,11 +1648,7 @@ impl TransportError {
             Self::DisallowedIntents => "disallowed-intents",
             Self::Response => "response",
             Self::MalformedResponse(_) => "malformed-response",
-            Self::AnswerStopped { .. } => "answer-stopped",
-            Self::Undelivered { .. } => "undelivered",
-            Self::PartialDelivery { .. } => "partial-delivery",
-            Self::AttachmentsMissing { .. } => "attachments-missing",
-            Self::AttachmentsUnconfirmed => "attachments-unconfirmed",
+            Self::AnswerStopped => "answer-stopped",
             Self::Closed => "closed",
             Self::ConnectTimeout => "connect-timeout",
             Self::RecoveryExhausted { .. } => "recovery-exhausted",
@@ -1698,12 +1703,14 @@ pub(crate) fn credential_client(timeout: Duration) -> reqwest::ClientBuilder {
     )
 }
 
+pub(crate) const INBOUND_TRUNCATION: &str = "\n[message truncated by the gateway]";
+
 pub(crate) fn bound_inbound(text: &str) -> String {
     if text.len() <= MAX_INBOUND_TEXT_BYTES {
         return text.to_owned();
     }
     let head = floor_boundary(text, MAX_INBOUND_TEXT_BYTES);
-    format!("{}\n[message truncated by the gateway]", &text[..head])
+    format!("{}{INBOUND_TRUNCATION}", &text[..head])
 }
 
 pub(crate) fn bound_outbound(text: &str) -> String {
@@ -2052,6 +2059,8 @@ impl RateLimitRetry {
             return false;
         }
         let delay = delay.unwrap_or(Duration::from_secs(1));
+        #[cfg(test)]
+        tracing::info!(name: "rate.limit.wait", "rate.limit.wait");
         tokio::time::sleep(delay.min(Self::LIMIT)).await;
         true
     }
@@ -2077,6 +2086,7 @@ fn reply_body(
         Ok(bytes) => bytes,
         Err(error) if !status.is_success() => {
             tracing::debug!(
+                name: "gateway.reply.unread_error_body",
                 category = error.category(),
                 error = dekopon_core::cause_chain(&error),
                 "gateway.reply.unread_error_body"
@@ -2089,6 +2099,7 @@ fn reply_body(
         Ok(body) => Ok(body),
         Err(error) if !status.is_success() => {
             tracing::debug!(
+                name: "gateway.reply.invalid_error_body",
                 line = error.line(),
                 column = error.column(),
                 cause = ?error.classify(),
@@ -2097,19 +2108,6 @@ fn reply_body(
             Ok(Value::Null)
         }
         Err(error) => Err(TransportError::MalformedResponse(error)),
-    }
-}
-
-fn reply_refused(status: reqwest::StatusCode, service_code: Option<i64>) -> TransportError {
-    dekopon_core::warn_event!(
-        event: "gateway_reply_refused",
-        class: "service",
-        http.response.status_code = status.as_u16(),
-        service_code
-    );
-    TransportError::ReplyRefused {
-        status: status.as_u16(),
-        service_code,
     }
 }
 

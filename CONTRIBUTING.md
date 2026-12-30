@@ -1,67 +1,49 @@
 # Contributing to Dekopon
 
-A change is judged by the three goals in the [constitution](docs/design.md#constitution); a subsystem that serves none of them is a deletion candidate. Small, reviewable changes with explicit trust assumptions beat speculative framework code.
-
-For behavior or architecture changes, read the relevant sections of [`docs/design.md`](docs/design.md). Select the applicable [validation](docs/development.md#validation), and find source and tests in the crate that owns the behavior.
+A change is judged by the three goals in the [constitution](docs/design.md#constitution); a
+subsystem that serves none of them is a deletion candidate. Small, reviewable changes beat
+speculative framework code. Open an issue or a draft pull request before a large architectural
+change.
 
 ## Development setup
 
-Install `rustup`. [`rust-toolchain.toml`](rust-toolchain.toml) selects the pinned compiler with `rustfmt` and Clippy, and that compiler is also the workspace MSRV.
+Install `rustup`; it picks up the pinned compiler from the repository. Then:
 
 ```console
 rustup component add rustfmt clippy
 cargo install cargo-machete --version 0.9.2 --locked
+cargo install cargo-deny --locked
 ci/fetch-external-provider-components.sh examples/providers
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 cargo machete
-```
-
-The fetch installs the ignored provider fixtures that core tests read, building `gateway-actions` and `gateway-control` from the checkout. The complete gate list is [`ci.yml`](.github/workflows/ci.yml).
-
-Install `cargo-deny` to run the dependency policy:
-
-```console
-cargo install cargo-deny --locked
 cargo deny --all-features check
 ```
 
-The pinned compiler is the MSRV, so the required `test (Rust)` check is the compile/run/doctest sequence in [`ci.yml`](.github/workflows/ci.yml) and there is no second MSRV run. Run `cargo package --workspace --locked` from a clean tree when changing package metadata, crate dependencies, or include lists. Validate workflow and shell-script edits with `actionlint .github/workflows/*.yml` and `shellcheck <SCRIPT>`; the exact file list CI shellchecks is the `shellcheck` step in [`ci.yml`](.github/workflows/ci.yml).
+The fetch script installs provider components that the tests read and Git doesn't hold. The
+providers under `examples/providers/` are a separate workspace that these commands don't reach: see
+[Provider contract or host](docs/development.md#provider-contract-or-host).
+[`ci.yml`](.github/workflows/ci.yml) is the whole list of checks.
 
-Documentation follows [AGENTS.md#documentation](AGENTS.md#documentation); the `docs` CI job fails when tracked Markdown exceeds its word budget.
-
-## Exercise changed behavior
-
-Exercise the affected executable before submitting a CLI, config, or provider-host change:
-
-```console
-ci/fetch-external-provider-components.sh examples/providers
-cargo test -p dekopon-config --test examples --locked
-cargo run -p dekopon-gatewayd -- auth chatgpt --help
-```
-
-The fixtures under `examples/providers/` share a Cargo workspace that root commands do not cover. They, the WIT mirrors, generated `.wasm` files, and the OpenObserve smoke test have their own validation rules: follow [Provider contract or host](docs/development.md#provider-contract-or-host) for every affected fixture, and run `examples/otel-traces/smoke-test.sh` for daemon telemetry, OpenObserve example, or observability CI changes.
+Documentation follows [AGENTS.md#documentation](AGENTS.md#documentation). The `docs` CI job warns
+when tracked Markdown exceeds its word budget.
 
 ## Change guidelines
 
-- Open an issue or draft pull request before a large architectural change.
-- Keep model proposals, broker authorization, storage grants, and effect execution distinct in APIs and documentation.
-- Do not commit credentials, real private endpoints, local paths, generated coverage data, or local configuration.
-- Reject unknown authored fields unless a documented compatibility need overrides that default.
-- Treat model tool arguments and provider responses as untrusted; providers validate their capability-specific input.
-- Name tests for the behavior they pin and keep them beside the owning crate. Failure-path tests assert the surfaced error or log carries the cause; validation tests construct at least two simultaneous conflicts and assert both are reported. Mock network peers on loopback; never read another application's credential store. Cover stable CLI output where relevant.
-- Don't edit [`CHANGELOG.md`](CHANGELOG.md) in a pull request. Put each user-visible change on its own line in a commit message as `Changelog: <Added|Changed|Deprecated|Removed|Fixed|Security>: <text>`; release prep collects those lines from Git history ([details](docs/development.md#releases)).
-- Avoid `unsafe`, panics on user input and unnecessary async dependencies.
-- Use conventional commit subjects when practical, for example `feat(config): detect duplicate agents`. Preserve `Co-Authored-By:` and `Claude-Session:` trailers added by the agent harness; model and session identifiers belong nowhere else in source or documentation.
+[AGENTS.md](AGENTS.md) holds the rules for code, tests and documentation, for people as well as
+agents. Two things concern your commits:
 
-## Review checklist
-
-Reviews follow [AGENTS.md § Review checklist](AGENTS.md#review-checklist).
+- Don't edit [`CHANGELOG.md`](CHANGELOG.md). Put each change a user would notice on its own line in
+  a commit message, as `Changelog: <Added|Changed|Deprecated|Removed|Fixed|Security>: <text>`. The
+  release collects those lines.
+- Never commit credentials, private endpoints, local paths or your own configuration.
 
 ## Pull requests
 
-Pull requests require CI and review. Under a plan the owner approved, a fresh adversarial reviewer that did not write the change stands in for human review ([AGENTS.md](AGENTS.md#boundaries-that-must-survive)); otherwise the review is a human's. Automated agents must not approve their own changes. Follow the checklist in [Before opening a pull request](docs/development.md#before-opening-a-pull-request).
-
-Security vulnerabilities follow [`SECURITY.md`](SECURITY.md), not the public issue tracker.
+Fill in the template with the checks you ran on the exact head you pushed. A pull request needs
+green CI and a review by somebody who didn't write the change. The review is a human's, except under
+a plan the owner approved, where a fresh adversarial reviewer stands in
+([AGENTS.md](AGENTS.md#boundaries-that-must-survive)). Automated agents never approve their own
+changes.

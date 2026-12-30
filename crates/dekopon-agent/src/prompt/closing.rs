@@ -94,7 +94,7 @@ impl CancellationProbe for Clock<'_> {
 
 fn refusal() -> Refusal {
     Refusal {
-        agent: "reviewer".parse().unwrap(),
+        owner: dekopon_model_token_governor::BudgetOwner::Agent("reviewer".parse().unwrap()),
         meter: MeterKind::Credit,
         limit: Tokens(100),
         remaining: 1,
@@ -122,6 +122,58 @@ fn run(
 ) -> (Result<PromptOutcome, PromptError>, CapturedTurn) {
     let (result, captured) = run_prompt_session(model, runtime, inputs, &[]);
     (result, captured.unwrap())
+}
+
+#[test]
+fn the_parents_own_cutoff_prevents_more_messages_to_a_helper() {
+    let runtime = RecordingRuntime::new(1);
+    let clock = Clock {
+        runtime: &runtime,
+        out_after: 1,
+    };
+    let model = Model::new([work("one"), Ok(answer("found it"))]);
+    let notes = dekopon_concurrency::Mutex::new("test.notes", super::ScriptNotes::default());
+    notes.lock().runs.update(dekopon_process::SubagentSummary {
+        details: dekopon_process::SubagentDetails {
+            id: "s7".into(),
+            model: "reviewer".into(),
+            task: "review".into(),
+            remaining: None,
+            unread: 0,
+            unavailable: None,
+        },
+        run: 1,
+        one_shot: None,
+        report: Some(dekopon_process::SubagentReport::Interrupted(
+            "timed out after 2 s".into(),
+        )),
+    });
+    let (result, _) = run(
+        &model,
+        &runtime,
+        SessionInputs::new("review", limits(8, 8))
+            .with_script_notes(Some(&notes))
+            .with_cancellation(&clock),
+    );
+    assert_eq!(
+        result.unwrap().limit,
+        Some(Limit::Time { allowed: ALLOWED })
+    );
+    let requests = model.requests.lock();
+    let mut messages = requests[1]
+        .messages
+        .iter()
+        .rev()
+        .filter_map(ModelMessage::content);
+    let closing = messages.next().unwrap();
+    assert!(
+        closing.contains("your time limit of 265 seconds")
+            && closing.contains("no more commands will run"),
+        "{closing}"
+    );
+    let result = messages.next().unwrap();
+    assert!(result.ends_with("[s7 timed out after 2 s]"), "{result}");
+    assert!(!result.contains("time limit"), "{result}");
 }
 
 #[test]
@@ -200,6 +252,27 @@ fn any_limit_reached_mid_job_makes_one_more_call_that_answers_with_the_findings(
                     .clone()
                     .with_spending(Spending::WithinBudget)
         }));
+    }
+}
+
+#[test]
+fn an_interrupted_failed_or_over_budget_request_still_exports_its_turn() {
+    for (response, reason) in [
+        (Err(InferenceError::Cancelled), "cancelled"),
+        (failed(), "protocol"),
+        (refused(), "over-budget"),
+    ] {
+        let model = Model::new([response]);
+        let (result, spans) = super::tool_traces::traced(1, || {
+            run(
+                &model,
+                &RecordingRuntime::new(0),
+                SessionInputs::new("go", limits(2, 4)),
+            )
+            .0
+        });
+        assert_eq!(result.unwrap_err().telemetry_kind(), reason);
+        assert!(spans.statuses("tool.call").is_empty());
     }
 }
 

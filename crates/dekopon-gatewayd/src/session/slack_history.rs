@@ -43,7 +43,55 @@ pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {
     })
 }
 
-pub(super) const UNREGISTERED_ROOM_MESSAGE: &str = "[ message from unregistered user, ignore ]";
+pub(super) fn unregistered(message: &InboundMessage, cap: usize) -> String {
+    use crate::transport::{INBOUND_TRUNCATION, SlackRoomText};
+    let source = match message.message_id {
+        MessageId::Follow(..) | MessageId::Untagged(_) => "untagged room post",
+        MessageId::QuestionAnswer(_) => "room answer",
+        MessageId::Native(_) if message.reaction_agent().is_some() => "room reaction",
+        MessageId::Native(_) => match message.addressed {
+            Some(false) => "untagged room post",
+            Some(true) => "tagged room post",
+            None => "room post",
+        },
+        MessageId::Github(_)
+        | MessageId::Wake { .. }
+        | MessageId::Job { .. }
+        | MessageId::Subagent { .. }
+        | MessageId::Resumed(_) => return String::new(),
+    };
+    let cap = cap.min(Shown::MAX_BYTES);
+    let speaker = message.subject.name().id();
+    let mut post = format!(
+        "[gateway: {source} from {speaker}{}\n",
+        RoomMessage::UNREGISTERED
+    );
+    let (text, files) = match &message.slack_room_text {
+        Some(SlackRoomText::Authored(text)) => (text, message.assets.as_slice()),
+        // Forwarded files share the post's inventory, so only a plain post can name its own.
+        Some(SlackRoomText::WithPreview(text)) => (text, &[][..]),
+        None => return String::new(),
+    };
+    let Some(kept) = quotes::prefix(
+        text,
+        cap.saturating_sub(post.len()),
+        INBOUND_TRUNCATION.len(),
+    ) else {
+        return String::new();
+    };
+    post.push_str(&serde_json::json!(kept).to_string());
+    if kept.len() < text.len() {
+        post.push_str(INBOUND_TRUNCATION);
+    }
+    for file in files {
+        let name = format!("\n[filename: {}]", serde_json::json!(file.name));
+        if post.len() + name.len() > cap {
+            break;
+        }
+        post.push_str(&name);
+    }
+    post
+}
 
 pub(super) async fn record_refusal(
     runner: &SessionRunner,
@@ -52,8 +100,8 @@ pub(super) async fn record_refusal(
     message: &InboundMessage,
     participant: Option<&SessionParticipant>,
 ) {
-    // Nobody posted a wake's words, and its news may be more than the chat may see once its person lost access.
-    if message.message_id.wake_id().is_some() {
+    // Only a refused post is kept. Nobody posted a wake's words, or a job's.
+    if message.message_id.native_id().is_none() {
         return;
     }
     let room = Room {
@@ -136,8 +184,13 @@ impl Previews {
         self.staged.push(id.to_owned());
     }
 
-    pub(super) fn sent(&mut self) {
-        self.sent.extend(self.staged.drain(..));
+    pub(super) fn sent(&mut self) -> Vec<String> {
+        self.staged.retain(|id| self.sent.insert(id.clone()));
+        std::mem::take(&mut self.staged)
+    }
+
+    pub(super) fn restore_sent(&mut self, ids: Vec<String>) {
+        self.sent.extend(ids);
     }
 
     pub(super) fn any_sent(&self) -> bool {
@@ -203,6 +256,7 @@ impl Previews {
                 }
                 Item::Asset(_) => return false,
                 Item::Instruction(_)
+                | Item::Quote(_)
                 | Item::Assistant(_)
                 | Item::Exchange(_)
                 | Item::Reasoning(_)
@@ -285,7 +339,7 @@ pub(super) fn capture_cap(route: &BoundRoute) -> usize {
         .memory_knobs
         .as_ref()
         .map_or(crate::transport::MAX_INBOUND_TEXT_BYTES, |knobs| {
-            knobs.capture_max_item_bytes.get() as usize
+            knobs.capture_max_item_bytes as usize
         })
 }
 
@@ -315,6 +369,7 @@ async fn record_message(
         others: posts.ids(),
         ..source
     };
+    let cap = capture_cap(route);
     let text = match participant {
         Some(participant) => {
             let Some(authored) = message.slack_authored() else {
@@ -322,13 +377,11 @@ async fn record_message(
             };
             attributed_prompt(Some(participant), authored)
         }
-        None if message.message_id.native_id().is_none() => return,
-        None => UNREGISTERED_ROOM_MESSAGE.to_owned(),
+        None => unregistered(message, cap),
     };
     let stem = key
         .slack_room(route.session_thread(&message.conversation))
         .journal_stem();
-    let cap = capture_cap(route);
     let mut captured = match said {
         Said::Turn(turn) => turn,
         Said::Posts { memories } => CapturedTurn {
@@ -430,64 +483,107 @@ pub(super) async fn append(runner: &SessionRunner, window: MemoryWindow, record:
 // Resolving a move's source reads Slack more than a recall does; it happens once per marker.
 const LINEAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
-// A marker that fails for a reason that may pass is left for the next turn's scan.
-pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: &IdSequence) {
-    let (Some(journal), Some(history), Some(before)) = (
-        recall.runner.journal.clone(),
-        recall.driver.history(),
-        recall.message.message_id.native_id(),
-    ) else {
-        return;
-    };
-    let pooled = dekopon_broker_protocol::Conversation {
+pub(super) struct Moves<'a> {
+    journal: Arc<Journal>,
+    history: &'a dyn crate::transport::ChatHistory,
+    pooled: Conversation,
+    destination: &'a ConversationKey,
+    mark: String,
+    after: SystemTime,
+    before: String,
+    scan: crate::transport::MoveScan,
+}
+
+pub(super) async fn scan_moves<'a>(
+    runner: &SessionRunner,
+    route: &BoundRoute,
+    message: &InboundMessage,
+    driver: &'a dyn ChatDriver,
+    destination: &'a ConversationKey,
+) -> Option<Moves<'a>> {
+    message.slack_authored()?;
+    let before = message.message_id.native_id()?;
+    let journal = runner.journal.clone()?;
+    let history = driver.history()?;
+    let pooled = Conversation {
         thread: None,
-        ..recall.message.conversation.clone()
+        ..message.conversation.clone()
     };
-    let destination =
-        ConversationKey::of(&recall.route.agent, &recall.route.transport, &pooled, None);
     let mark = destination.slack_room(None).journal_stem();
-    let after = horizon(window);
+    let after = horizon(route.memory.window()?);
     let read = {
         let (journal, mark) = (Arc::clone(&journal), mark.clone());
         offload(move || journal.moved_through(&mark)).await
     };
     let through = match read {
         Ok(Ok(through)) => through,
-        Ok(Err(error)) => return journal_failed(&error),
-        Err(source) => return lineage_failed(dekopon_core::TaskOutcome::from(source).category()),
+        Ok(Err(error)) => {
+            journal_failed(&error);
+            return None;
+        }
+        Err(source) => {
+            lineage_failed(dekopon_core::TaskOutcome::from(source).category());
+            return None;
+        }
     };
     if through.as_deref().is_some_and(|through| through >= before) {
-        return;
+        return None;
     }
-    let mut scan = match crate::transport::deadline::within(
+    let scan = match crate::transport::deadline::within(
         CHAT_HISTORY_TIMEOUT,
         history.group_moves(&pooled, after, through.as_deref(), before),
     )
     .await
     {
         Ok(Ok(scan)) => scan,
-        Ok(Err(error)) => return history_failed(&error),
-        Err(_elapsed) => return lineage_failed("timeout"),
+        Ok(Err(error)) => {
+            history_failed(&error);
+            return None;
+        }
+        Err(_elapsed) => {
+            lineage_failed("timeout");
+            return None;
+        }
     };
+    Some(Moves {
+        journal,
+        history,
+        pooled,
+        destination,
+        mark,
+        after,
+        before: before.to_owned(),
+        scan,
+    })
+}
+
+// A marker that fails for a reason that may pass is left for the next turn's scan.
+pub(super) async fn carry_moves(
+    recall: &Recall<'_>,
+    window: MemoryWindow,
+    ids: &IdSequence,
+    moves: Moves<'_>,
+) {
+    let mut scan = moves.scan;
     if scan.capped {
         tracing::info!(
-            event = "gateway_room_lineage_capped",
+            name: "gateway.room.lineage.capped",
             "gateway.room.lineage.capped"
         );
     }
     scan.markers.sort_by(|left, right| left.at.cmp(&right.at));
     scan.markers.dedup_by(|left, right| left.at == right.at);
-    let mut carried = Some(before.to_owned());
+    let lineage = Lineage {
+        recall,
+        window,
+        ids,
+        history: moves.history,
+        pooled: &moves.pooled,
+        destination: moves.destination,
+        after: moves.after,
+    };
+    let mut carried = Some(moves.before);
     for marker in &scan.markers {
-        let lineage = Lineage {
-            recall,
-            window,
-            ids,
-            history,
-            pooled: &pooled,
-            destination: &destination,
-            after,
-        };
         if !lineage.carry(marker).await {
             carried = scan
                 .markers
@@ -499,7 +595,7 @@ pub(super) async fn carry_moves(recall: &Recall<'_>, window: MemoryWindow, ids: 
         }
     }
     if let Some(carried) = carried {
-        match offload(move || journal.carried_through(&mark, &carried)).await {
+        match offload(move || moves.journal.carried_through(&moves.mark, &carried)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => journal_failed(&error),
             Err(source) => lineage_failed(dekopon_core::TaskOutcome::from(source).category()),
@@ -522,7 +618,7 @@ fn history_failed(error: &TransportError) {
 fn journal_failed(error: &journal::JournalError) {
     let kind = match error {
         journal::JournalError::Io { kind } => Some(*kind),
-        journal::JournalError::Corrupt => None,
+        journal::JournalError::Corrupt(_) => None,
     };
     dekopon_core::warn_event!(
         event: "gateway_room_lineage_failed",
@@ -602,13 +698,13 @@ impl Lineage<'_> {
             }
         };
         tracing::info!(
-            event = "gateway_room_lineage",
-            moved.ts = %marker.at,
+            name: "gateway.room.lineage",
+            { moved.ts = %marker.at,
             lineage.outcome = if pool.is_some() { "carried" } else { "retry" },
             lineage.records.copied = records.copied,
             lineage.records.skipped = records.skipped,
             lineage.pool = pool.unwrap_or("retry"),
-            lineage.capped = moved.capped,
+            lineage.capped = moved.capped },
             "gateway.room.lineage"
         );
         pool.is_some()
@@ -650,7 +746,7 @@ impl Lineage<'_> {
                     );
                     let adopted = match adopted {
                         Ok(adopted) => adopted,
-                        Err(journal::JournalError::Corrupt) => {
+                        Err(journal::JournalError::Corrupt(_)) => {
                             corrupt += 1;
                             continue;
                         }
@@ -740,10 +836,10 @@ impl Lineage<'_> {
 
 fn unconfirmed(marker: &crate::transport::MoveMarker, reason: &str) -> bool {
     tracing::info!(
-        event = "gateway_room_lineage",
-        moved.ts = %marker.at,
+        name: "gateway.room.lineage",
+        { moved.ts = %marker.at,
         lineage.outcome = "unconfirmed",
-        lineage.reason = reason,
+        lineage.reason = reason },
         "gateway.room.lineage"
     );
     true
@@ -783,6 +879,51 @@ fn marker_micros(ts: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_request_reports_only_new_preview_ids() {
+        let mut previews = Previews::default();
+        previews.stage("1");
+        previews.stage("1");
+        assert_eq!(previews.sent(), ["1"]);
+        previews.stage("1");
+        previews.stage("2");
+        assert_eq!(previews.sent(), ["2"]);
+        assert!(previews.sent().is_empty());
+    }
+
+    #[test]
+    fn every_capture_cut_keeps_a_complete_room_quote_or_no_words() {
+        let words = "09:20\n\"west\"\\\u{1}🛳 and the rest of the ship's log";
+        let mut post = crate::tests::group_turn("u3", "1");
+        post.slack_room_text = Some(crate::transport::SlackRoomText::Authored(words.into()));
+        post.assets.clear();
+        let header = "[gateway: room post from u3, not registered here]\n";
+        let warning = "\n[message truncated by the gateway]";
+        let whole = format!("{header}{}", serde_json::json!(words));
+        for cap in 0..whole.len() {
+            let shown = unregistered(&post, cap);
+            assert!(shown.len() <= cap);
+            if cap < header.len() + 2 + warning.len() {
+                assert!(shown.is_empty());
+            } else {
+                let body = shown
+                    .strip_prefix(header)
+                    .unwrap()
+                    .strip_suffix(warning)
+                    .unwrap();
+                let retained: String = serde_json::from_str(body).unwrap();
+                let next = words
+                    .strip_prefix(&retained)
+                    .unwrap()
+                    .chars()
+                    .next()
+                    .unwrap();
+                assert!(shown.len() + serde_json::json!(next).to_string().len() - 2 > cap);
+            }
+        }
+        assert_eq!(unregistered(&post, whole.len()), whole);
+    }
 
     #[test]
     fn posts_are_kept_in_the_order_they_were_heard_around_the_lead() {

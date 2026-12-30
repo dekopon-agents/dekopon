@@ -1,11 +1,13 @@
+mod missed;
+
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
-use dekopon_agent::{CancelVia, CommandWord, ToolOutcome};
+use dekopon_agent::{CommandWord, ToolOutcome};
 use dekopon_broker_protocol::{ChatTransportKind, Conversation, ConversationKind};
 use dekopon_core::{AttestedSubject, Redacted, Subject};
 use futures_util::{SinkExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
@@ -14,28 +16,31 @@ use tokio::{net::TcpStream, time::Instant};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tracing::{Instrument as _, Span};
 
+use super::{SeenIds, catchup, marks};
+
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
-    config::{DISCORD_ENDPOINT, LivenessMode, LivenessSettings},
-    progress::{ProgressDetail, ProgressText},
+    config::DISCORD_ENDPOINT,
+    progress::ProgressDetail,
     transport::{
-        AckToken, Arrival, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
-        ChatTransport, InboundMessage, InboundReaction, InputRefusal, LinkPreviews, LivenessTarget,
-        MessageId, MessageRef, OutboundReply, ProgressLimits, ProgressMessage, RateLimitRetry,
-        ReplyTarget, SteerAck, StopPlace, StreamLimits, StreamedText, TextStream, TextUnit,
-        TransportError, TransportEvent, TransportIdentity, TypingLease, asset_buffer,
-        bound_inbound, credential_client, floor_boundary, jitter_below,
+        Arrival, AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction,
+        InputRefusal, LivenessTarget, MessageId, MessageRef, OutboundReply, RateLimitRetry,
+        ReplyTarget, SteerAck, StreamLimits, StreamedText, TextStream, TextUnit, TransportError,
+        TransportEvent, TransportIdentity, TypingLease, asset_buffer, bound_inbound,
+        credential_client, floor_boundary, jitter_below,
         limits::discord::{
             ATTACHMENTS_PER_REPLY, MAX_ATTACHMENTS, MAX_DESCRIPTION, MAX_MESSAGE_CHARS,
         },
+        receipt::{Part, Receipt, Sending},
         receive_span, record_conversation, reserve_for_chunk, retry_after_from_body, split_answer,
-        split_message,
     },
 };
 
 const API_VERSION: u8 = 10;
 const INTENTS: u64 = (1 << 9) | (1 << 12);
 const MESSAGE_CONTENT_INTENT: u64 = 1 << 15;
+const DEDUP_CAPACITY: usize = 4096;
+pub(super) const READBACK_ROWS: usize = catchup::PAGES * missed::PAGE_SIZE;
 const CHANNEL_SHAPE_CAPACITY: usize = 512;
 const GUILD_ROLE_CAPACITY: usize = 128;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -53,8 +58,6 @@ const ANSWER_COLOR: u32 = 0xf28c28;
 const LIVE_LINES: usize = 5;
 const LIVE_CHARS: usize = 320;
 const LIVENESS_REACTION: &str = "🍊";
-const CANCEL_CUSTOM_ID_PREFIX: &str = "stop:";
-const MAX_INTERACTION_TOKEN_BYTES: usize = 256;
 const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
 const MAX_REST_COOLDOWN_WAITS: u8 = 2;
 
@@ -87,8 +90,10 @@ pub(crate) struct DiscordTransport {
     resolving: FuturesUnordered<ChannelLookup>,
     waiting: HashMap<String, Vec<(String, DiscordMessage)>>,
     bot_roles: Lookups<BotRole>,
-    pending: VecDeque<TransportEvent>,
-    native: bool,
+    pending: VecDeque<Pending>,
+    seen: SeenIds,
+    look: Option<catchup::Look<missed::Chat>>,
+    mark_flush: Option<BoxFuture<'static, ()>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,13 +135,33 @@ impl SessionStarts {
 enum PumpResult {
     Idle,
     Ready,
+    Event(Pending),
+}
+
+#[derive(Debug)]
+enum Pending {
+    Message(Routed),
     Event(TransportEvent),
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Opening,
+    Serving,
+}
+
+enum Routing<'a> {
+    Live,
+    History {
+        conversation: &'a Conversation,
+        role: Option<&'a BotRole>,
+    },
 }
 
 struct DiscordMessage {
     user_id: String,
     channel_id: String,
-    message_id: String,
+    message_id: u64,
     text: String,
     control_text: Option<String>,
     assets: Vec<PendingAsset>,
@@ -146,6 +171,59 @@ struct DiscordMessage {
     mentions_only_others: bool,
     received: Span,
     arrival: Option<Arrival>,
+    unresolved_role: Option<UnresolvedRole>,
+}
+
+#[derive(Debug)]
+struct Routed {
+    message: Box<InboundMessage>,
+    unresolved_role: Option<UnresolvedRole>,
+}
+
+#[derive(Debug)]
+struct UnresolvedRole {
+    mentioned: Vec<String>,
+    own: String,
+    quote: Option<String>,
+}
+
+impl Routed {
+    fn resolve_role(&mut self, role: &BotRole, bot: Option<&str>) {
+        let Some(unresolved) = self.unresolved_role.take() else {
+            return;
+        };
+        if let BotRole::Managed { id } = role
+            && unresolved.mentioned.contains(id)
+        {
+            self.message.addressed = Some(true);
+            self.message.mentions_only_others = false;
+            (self.message.text, self.message.control_text) =
+                words(&unresolved.own, unresolved.quote.as_deref(), Some(id), bot);
+        }
+    }
+}
+
+fn words(
+    own: &str,
+    quote: Option<&str>,
+    role: Option<&str>,
+    bot: Option<&str>,
+) -> (String, Option<String>) {
+    let own = match (role, bot) {
+        (Some(role), Some(bot)) => {
+            std::borrow::Cow::Owned(own.replace(&format!("<@&{role}>"), &format!("<@{bot}>")))
+        }
+        (None, _) | (Some(_), None) => std::borrow::Cow::Borrowed(own),
+    };
+    // The quote stays out of the control text, so "stop" as a reply is still only a stop word.
+    match quote {
+        None => (bound_inbound(&own), None),
+        Some(quote) if own.trim().is_empty() => (bound_inbound(quote), Some(String::new())),
+        Some(quote) => (
+            bound_inbound(&format!("{own}\n{quote}")),
+            Some(bound_inbound(&own)),
+        ),
+    }
 }
 
 #[derive(Default)]
@@ -257,11 +335,26 @@ fn attachment_count(message: &Value) -> usize {
     message["attachments"].as_array().map_or(0, Vec::len)
 }
 
-fn arrival(message_id: &str, received: Instant) -> Option<Arrival> {
+const SNOWFLAKE_LOW_BITS: u32 = 22;
+
+pub(super) fn snowflake_time(id: u64) -> SystemTime {
     const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
-    let id = message_id.parse::<u64>().ok()?;
+    SystemTime::UNIX_EPOCH + Duration::from_millis((id >> SNOWFLAKE_LOW_BITS) + DISCORD_EPOCH_MS)
+}
+
+pub(super) fn snowflake_before(cutoff: SystemTime) -> u64 {
+    let Ok(since_epoch) = cutoff.duration_since(snowflake_time(0)) else {
+        return 0;
+    };
+    let first_ms = since_epoch.as_nanos().div_ceil(1_000_000);
+    u64::try_from((first_ms << SNOWFLAKE_LOW_BITS).saturating_sub(1)).unwrap_or(u64::MAX)
+}
+
+fn arrival(message_id: &str, received: Instant) -> Option<Arrival> {
     Arrival::new(
-        Duration::from_millis((id >> 22) + DISCORD_EPOCH_MS),
+        snowflake_time(message_id.parse().ok()?)
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()?,
         received,
     )
 }
@@ -272,16 +365,16 @@ impl DiscordTransport {
         endpoint: String,
         token: String,
         message_content: MessageContent,
-        liveness: LivenessSettings,
     ) -> Result<Self, TransportError> {
         let http = client()?;
         let production = endpoint == DISCORD_ENDPOINT;
         Ok(Self {
-            name,
+            name: name.clone(),
             endpoint: endpoint.clone(),
             token: Redacted::new(token.clone()),
             http: http.clone(),
             driver: Arc::new(DiscordDriver {
+                marks: Arc::new(marks::Marks::new(marks::Service::Discord, &name)),
                 endpoint,
                 token: Redacted::new(token),
                 http,
@@ -308,7 +401,9 @@ impl DiscordTransport {
             waiting: HashMap::new(),
             bot_roles: Lookups::new(GUILD_ROLE_CAPACITY),
             pending: VecDeque::new(),
-            native: liveness.mode == LivenessMode::Native,
+            seen: SeenIds::new(DEDUP_CAPACITY),
+            look: None,
+            mark_flush: None,
         })
     }
 
@@ -375,7 +470,7 @@ impl DiscordTransport {
         self.heartbeat_acked = true;
 
         loop {
-            let Some(frame) = self.read_payload().await? else {
+            let Some(frame) = self.read_payload(Phase::Opening).await? else {
                 continue;
             };
             if frame["op"].as_u64() == Some(10) {
@@ -412,8 +507,22 @@ impl DiscordTransport {
         }
 
         loop {
-            match self.pump().await? {
+            match self.pump(Phase::Opening).await? {
                 PumpResult::Ready => {
+                    let opened = (SystemTime::now(), Instant::now());
+                    let bot = self
+                        .identity
+                        .user_id
+                        .as_deref()
+                        .ok_or(TransportError::Response)?;
+                    let saved = self.driver.marks.snapshot_for_look(bot, opened);
+                    self.look = Some(catchup::Look::open(
+                        self.look.take(),
+                        saved,
+                        opened,
+                        &self.name,
+                        bot,
+                    ));
                     return Ok(());
                 }
                 PumpResult::Event(event) => self.pending.push_back(event),
@@ -467,13 +576,25 @@ impl DiscordTransport {
         Ok(())
     }
 
-    async fn read_payload(&mut self) -> Result<Option<Value>, TransportError> {
+    async fn read_payload(&mut self, phase: Phase) -> Result<Option<Value>, TransportError> {
         loop {
             let frame = if let Some(deadline) = self.next_heartbeat {
                 let result = {
                     let socket = self.socket.as_mut().ok_or(TransportError::Closed)?;
                     tokio::select! {
                         result = tokio::time::timeout_at(deadline, socket.next()) => result,
+                        released = async {
+                            match &mut self.look {
+                                Some(look) => look.next(&self.driver, &mut self.bot_roles).await,
+                                None => std::future::pending().await,
+                            }
+                        }, if matches!(phase, Phase::Serving) => {
+                            self.release_look(released).await;
+                            return Ok(None);
+                        }
+                        () = self.driver.marks.flush_on_change(&mut self.mark_flush) => {
+                            return Ok(None);
+                        }
                         Some((channel, shape)) = self.resolving.next() => {
                             self.finish_lookup(channel, shape)?;
                             return Ok(None);
@@ -545,8 +666,8 @@ impl DiscordTransport {
         }
     }
 
-    async fn pump(&mut self) -> Result<PumpResult, TransportError> {
-        let Some(frame) = self.read_payload().await? else {
+    async fn pump(&mut self, phase: Phase) -> Result<PumpResult, TransportError> {
+        let Some(frame) = self.read_payload(phase).await? else {
             return Ok(PumpResult::Idle);
         };
         match frame["op"].as_u64().ok_or(TransportError::Response)? {
@@ -586,36 +707,13 @@ impl DiscordTransport {
                     "MESSAGE_CREATE" => {
                         let received = receive_span(ChatTransportKind::Discord);
                         let routed = self
-                            .routable(&frame["d"], &received)
+                            .routable_with(&frame["d"], &received, Routing::Live)
                             .instrument(received.clone())
                             .await?;
                         Ok(match routed {
-                            Some(message) => {
-                                PumpResult::Event(TransportEvent::Message(Box::new(message)))
-                            }
+                            Some(message) => PumpResult::Event(Pending::Message(message)),
                             None => PumpResult::Idle,
                         })
-                    }
-                    // The cancel-button acknowledgment must happen before the event reaches the
-                    // routing loop, since that handoff blocks on a bounded queue and Discord fails
-                    // the interaction after three seconds.
-                    "INTERACTION_CREATE" => {
-                        let received = receive_span(ChatTransportKind::Discord);
-                        let press =
-                            received.in_scope(|| self.cancel_press(&frame["d"], &received))?;
-                        let Some((press, request)) = press else {
-                            return Ok(PumpResult::Idle);
-                        };
-                        let driver = Arc::clone(&self.driver);
-                        if let Err(error) = driver.ack(&press).instrument(received).await {
-                            tracing::debug!(
-                                event = "gateway_cancel_ack_failed",
-                                transport = %self.name,
-                                category = error.category(),
-                                "gateway.cancel.ack.failed"
-                            );
-                        }
-                        Ok(PumpResult::Event(TransportEvent::CancelRequested(request)))
                     }
                     _ => Ok(PumpResult::Idle),
                 }
@@ -688,6 +786,7 @@ impl DiscordTransport {
         match reason {
             DropReason::MessageType | DropReason::BotAuthored | DropReason::SelfAuthored => {
                 tracing::debug!(
+                    name: "gateway.message.dropped",
                     target: "dekopon_gatewayd::audit",
                     { audit.event = "gateway.message.dropped",
                     drop.reason = why,
@@ -701,6 +800,7 @@ impl DiscordTransport {
             | DropReason::ContentWithheld { .. }
             | DropReason::ConversationUnresolved => {
                 tracing::info!(
+                    name: "gateway.message.dropped",
                     target: "dekopon_gatewayd::audit",
                     { audit.event = "gateway.message.dropped",
                     drop.reason = why,
@@ -714,11 +814,160 @@ impl DiscordTransport {
         }
     }
 
+    async fn release_look(&mut self, released: catchup::Released<Conversation, Routed>) {
+        let catchup::Released {
+            chat,
+            history,
+            live,
+            opened,
+        } = released;
+        let role = match &history {
+            Some((conversation, _)) => conversation
+                .container
+                .as_deref()
+                .and_then(|guild| self.bot_roles.get(guild)),
+            None => {
+                let guild = live.iter().find_map(|routed| {
+                    routed.unresolved_role.as_ref()?;
+                    routed.message.conversation.container.as_deref()
+                });
+                match guild {
+                    Some(guild) => self.bot_role(guild).await,
+                    None => None,
+                }
+            }
+        };
+        let mut lines = Vec::new();
+        for mut routed in live {
+            let missed = routed
+                .message
+                .tracking
+                .line()
+                .and_then(|line| line.sent())
+                .is_some_and(|sent| sent <= opened.0);
+            if routed.unresolved_role.is_some() {
+                if let Some(role) = &role {
+                    routed.resolve_role(role, self.identity.user_id.as_deref());
+                } else if missed && routed.message.addressed != Some(true) {
+                    continue;
+                }
+                if !self.keep_id(&routed) {
+                    continue;
+                }
+            }
+            let message = *routed.message;
+            if missed {
+                message
+                    .tracking
+                    .missed_at(marks::Service::Discord, opened.0);
+            }
+            lines.push(message);
+        }
+        if let Some((conversation, rows)) = history {
+            for mut row in rows {
+                row["guild_id"] = json!(conversation.container);
+                let received = receive_span(ChatTransportKind::Discord);
+                let routing = Routing::History {
+                    conversation: &conversation,
+                    role: role.as_ref(),
+                };
+                match self
+                    .routable_with(&row, &received, routing)
+                    .instrument(received.clone())
+                    .await
+                {
+                    Ok(Some(Routed {
+                        message,
+                        unresolved_role,
+                    })) => {
+                        let mut message = *message;
+                        if (unresolved_role.is_none() || message.addressed == Some(true))
+                            && self.first_seen(&message)
+                        {
+                            message.received_at = opened.1;
+                            message
+                                .tracking
+                                .missed_at(marks::Service::Discord, opened.0);
+                            lines.push(message);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => dekopon_core::warn_event!(
+                        event: "gateway_discord_catchup_row_ignored", class: error.category(),
+                        error: &error, transport = %self.name, channel = %chat.channel
+                    ),
+                }
+            }
+        }
+        lines.sort_by_key(|message| {
+            message
+                .message_id
+                .native_id()
+                .and_then(|id| id.parse::<u64>().ok())
+        });
+        self.pending
+            .push_back(Pending::Event(TransportEvent::Catchup {
+                transport: self.name.clone(),
+                chat,
+                opened: opened.1,
+                lines,
+            }));
+    }
+
+    fn first_seen(&mut self, message: &InboundMessage) -> bool {
+        message
+            .message_id
+            .native_id()
+            .is_some_and(|id| self.seen.insert(id.to_owned()))
+    }
+
+    fn keep_id(&mut self, routed: &Routed) -> bool {
+        if routed.unresolved_role.is_none() || routed.message.addressed == Some(true) {
+            return self.first_seen(&routed.message);
+        }
+        routed
+            .message
+            .message_id
+            .native_id()
+            .is_some_and(|id| !self.seen.contains(id))
+    }
+
+    fn deliver(&mut self, pending: Pending) -> Option<TransportEvent> {
+        let routed = match pending {
+            Pending::Event(event) => return Some(event),
+            Pending::Message(message) => message,
+        };
+        if routed.unresolved_role.is_none() && !self.keep_id(&routed) {
+            return None;
+        }
+        let routed = match (&mut self.look, routed.message.tracking.line()) {
+            (Some(look), Some(line)) => look.hold_line(&line, routed).err()?,
+            (Some(_), None) | (None, _) => routed,
+        };
+        if routed.unresolved_role.is_some() && !self.keep_id(&routed) {
+            return None;
+        }
+        Some(TransportEvent::Message(routed.message))
+    }
+
+    #[cfg(test)]
     async fn routable(
         &mut self,
         message: &Value,
         received: &Span,
     ) -> Result<Option<InboundMessage>, TransportError> {
+        Ok(self
+            .routable_with(message, received, Routing::Live)
+            .await?
+            .map(|routed| *routed.message))
+    }
+
+    async fn routable_with(
+        &mut self,
+        message: &Value,
+        received: &Span,
+        routing: Routing<'_>,
+    ) -> Result<Option<Routed>, TransportError> {
         let received_at = Instant::now();
         let message_type = message["type"].as_u64().unwrap_or_default();
         if !matches!(message_type, 0 | REPLY_MESSAGE_TYPE) {
@@ -738,8 +987,13 @@ impl DiscordTransport {
             self.dropped(received, DropReason::MalformedEnvelope, None);
             return Ok(None);
         };
-        if !is_snowflake(user_id) || !is_snowflake(channel_id) || !is_snowflake(message_id) {
+        let Some(id) =
+            snowflake(message_id).filter(|_| is_snowflake(user_id) && is_snowflake(channel_id))
+        else {
             self.dropped(received, DropReason::MalformedEnvelope, None);
+            return Ok(None);
+        };
+        if self.driver.marks.discord_cut(channel_id, id) {
             return Ok(None);
         }
         let origin = Some((user_id, channel_id));
@@ -768,24 +1022,42 @@ impl DiscordTransport {
         };
 
         let guild = message["guild_id"].as_str().filter(|id| is_snowflake(id));
-        let role_mention = self.role_mention(guild, mention_roles).await;
-        // A managed-role mention is rewritten to the bot's user mention so stop words and the
-        // prompt treat both "@Dekopon" pills alike.
-        let own = match (&role_mention, self.identity.user_id.as_deref()) {
-            (Some(role), Some(bot)) => content
-                .own
-                .replace(&format!("<@&{role}>"), &format!("<@{bot}>")),
-            (None, _) | (Some(_), None) => content.own.to_owned(),
+        let found;
+        let role = match routing {
+            Routing::Live => {
+                found = match guild.filter(|_| !mention_roles.is_empty()) {
+                    Some(guild) => self.bot_role(guild).await,
+                    None => None,
+                };
+                found.as_ref()
+            }
+            Routing::History { role, .. } => role,
         };
-        // The quote stays out of the control text, so "stop" as a reply is still only a stop word.
-        let (text, control_text) = match content.quote {
-            None => (bound_inbound(&own), None),
-            Some(quote) if own.trim().is_empty() => (bound_inbound(&quote), Some(String::new())),
-            Some(quote) => (
-                bound_inbound(&format!("{own}\n{quote}")),
-                Some(bound_inbound(&own)),
-            ),
+        let role_mention = match role {
+            Some(BotRole::Managed { id })
+                if mention_roles.iter().any(|role| role.as_str() == Some(id)) =>
+            {
+                Some(id)
+            }
+            Some(BotRole::Managed { .. } | BotRole::Absent) | None => None,
         };
+        let (text, control_text) = words(
+            content.own,
+            content.quote.as_deref(),
+            role_mention.map(String::as_str),
+            self.identity.user_id.as_deref(),
+        );
+        let unresolved_role = (role.is_none() && guild.is_some() && !mention_roles.is_empty())
+            .then(|| UnresolvedRole {
+                mentioned: mention_roles
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|id| is_snowflake(id))
+                    .map(str::to_owned)
+                    .collect(),
+                own: bound_inbound(content.own),
+                quote: content.quote.as_deref().map(bound_inbound),
+            });
         let mentions = message["mentions"]
             .as_array()
             .map(Vec::as_slice)
@@ -798,7 +1070,7 @@ impl DiscordTransport {
         let incoming = DiscordMessage {
             user_id: user_id.to_owned(),
             channel_id: channel_id.to_owned(),
-            message_id: message_id.to_owned(),
+            message_id: id,
             text,
             control_text,
             assets: content.assets,
@@ -808,7 +1080,11 @@ impl DiscordTransport {
             mentions_only_others: !addressed && !mentions.is_empty(),
             received: received.clone(),
             arrival: arrival(message_id, received_at),
+            unresolved_role,
         };
+        if let Routing::History { conversation, .. } = routing {
+            return self.place(incoming, conversation.clone()).map(Some);
+        }
         let conversation = match (direct, guild) {
             (true, _) => Conversation {
                 kind: ConversationKind::DirectMessage,
@@ -817,11 +1093,18 @@ impl DiscordTransport {
                 thread: None,
             },
             (false, Some(guild)) => {
-                let Some(shape) = self.channels.get(channel_id) else {
+                if let Some(shape) = self.channels.get(channel_id) {
+                    shape.conversation(guild.to_owned(), channel_id)
+                } else if let Some(conversation) = self
+                    .look
+                    .as_ref()
+                    .and_then(|look| look.guild_conversation(guild, channel_id))
+                {
+                    conversation.clone()
+                } else {
                     self.defer(guild, incoming);
                     return Ok(None);
-                };
-                shape.conversation(guild.to_owned(), channel_id)
+                }
             }
             (false, None) => {
                 self.dropped(received, DropReason::ConversationUnresolved, origin);
@@ -878,7 +1161,7 @@ impl DiscordTransport {
     fn defer(&mut self, guild: &str, message: DiscordMessage) {
         if self.waiting.values().map(Vec::len).sum::<usize>() >= MAX_WAITING_MESSAGES {
             tracing::debug!(
-                event = "gateway_conversation_unresolved",
+                name: "gateway.conversation.unresolved",
                 cause = "queue-full",
                 "gateway.conversation.unresolved"
             );
@@ -901,7 +1184,7 @@ impl DiscordTransport {
                     Ok(shape) => shape,
                     Err(_) => {
                         tracing::debug!(
-                            event = "gateway_conversation_unresolved",
+                            name: "gateway.conversation.unresolved",
                             transport = %name,
                             cause = "timeout",
                             "gateway.conversation.unresolved"
@@ -932,8 +1215,7 @@ impl DiscordTransport {
             let _entered = message.received.clone().entered();
             if let Some(shape) = &shape {
                 let inbound = self.place(message, shape.conversation(guild, &channel))?;
-                self.pending
-                    .push_back(TransportEvent::Message(Box::new(inbound)));
+                self.pending.push_back(Pending::Message(inbound));
             } else {
                 self.dropped(
                     &message.received,
@@ -949,7 +1231,7 @@ impl DiscordTransport {
         &self,
         message: DiscordMessage,
         conversation: Conversation,
-    ) -> Result<InboundMessage, TransportError> {
+    ) -> Result<Routed, TransportError> {
         let DiscordMessage {
             user_id,
             channel_id,
@@ -963,15 +1245,22 @@ impl DiscordTransport {
             mentions_only_others,
             received,
             arrival,
+            unresolved_role,
         } = message;
+        let id = message_id;
+        let message_id = id.to_string();
         record_conversation(&received, &conversation);
         received.record("message.id", message_id.as_str());
         // The conversation id is minted once here and carried onto the button rather than
         // re-derived, because a thread's channel id differs from its keyed parent-thread identity.
         let conversation_id = conversation.key();
         let direct = conversation.kind == ConversationKind::DirectMessage;
-        Ok(InboundMessage {
+        let tracking = crate::message_status::Tracking::default();
+        tracking.mark_line(self.driver.marks.discord_line(&conversation, id));
+        let message = InboundMessage {
+            comment: None,
             control_text,
+            request_name: None,
             slack_private_follow: false,
             slack_room_text: None,
             trigger_instructions: None,
@@ -991,7 +1280,7 @@ impl DiscordTransport {
                 channel_id: channel_id.clone(),
                 reply_to: (!direct).then(|| message_id.clone()),
             },
-            liveness: self.native.then_some(LivenessTarget::Discord {
+            liveness: Some(LivenessTarget::Discord {
                 channel_id,
                 message_id,
                 conversation_id,
@@ -999,21 +1288,14 @@ impl DiscordTransport {
             receive_span: received,
             received_at: Instant::now(),
             arrival,
-            tracking: Default::default(),
+            tracking,
             asset_overflow,
             input_refusal,
+        };
+        Ok(Routed {
+            message: Box::new(message),
+            unresolved_role,
         })
-    }
-
-    async fn role_mention(&mut self, guild: Option<&str>, mentioned: &[Value]) -> Option<String> {
-        let guild = guild.filter(|_| !mentioned.is_empty())?;
-        match self.bot_role(guild).await? {
-            BotRole::Managed { id } => mentioned
-                .iter()
-                .any(|role| role.as_str() == Some(id.as_str()))
-                .then_some(id),
-            BotRole::Absent => None,
-        }
     }
 
     async fn bot_role(&mut self, guild_id: &str) -> Option<BotRole> {
@@ -1021,105 +1303,10 @@ impl DiscordTransport {
             return Some(role);
         }
         let bot = self.identity.user_id.as_deref()?;
-        let body = self
-            .driver
-            .lookup(
-                &Route::new(Call::FetchRoles, guild_id),
-                &format!("guilds/{guild_id}/roles"),
-                &self.name,
-                "gateway_role_unresolved",
-                LOOKUP_TIMEOUT,
-            )
-            .await
-            .ok()?;
-        let Some(role) = BotRole::of(&body, bot) else {
-            tracing::debug!(
-                event = "gateway_role_unresolved",
-                transport = %self.name,
-                cause = "role-shape",
-                "gateway.role.unresolved"
-            );
-            return None;
-        };
+        let body = self.driver.guild_roles(guild_id, &self.name).await.ok()?;
+        let role = BotRole::read(&body, bot, &self.name)?;
         self.bot_roles.insert(guild_id.to_owned(), role.clone());
         Some(role)
-    }
-
-    fn cancel_press(
-        &self,
-        interaction: &Value,
-        received: &Span,
-    ) -> Result<Option<(CancelPress, CancelRequest)>, TransportError> {
-        // Interaction type 3 is a message component and component type 2 is a button; anything else
-        // is an application command or modal this gateway never registered.
-        if interaction["type"].as_u64() != Some(3)
-            || interaction["data"]["component_type"].as_u64() != Some(2)
-        {
-            received.record("drop.reason", "not-a-component-press");
-            return Ok(None);
-        }
-        let custom_id = interaction["data"]["custom_id"]
-            .as_str()
-            .unwrap_or_default();
-        let Some(conversation_id) = custom_id
-            .strip_prefix(CANCEL_CUSTOM_ID_PREFIX)
-            .filter(|conversation| is_conversation_key(conversation))
-        else {
-            received.record("drop.reason", "not-a-cancel-button");
-            return Ok(None);
-        };
-        let presser = if interaction["member"].is_null() {
-            &interaction["user"]
-        } else {
-            &interaction["member"]["user"]
-        };
-        let (Some(user_id), Some(interaction_id), Some(token), Some(message_id)) = (
-            presser["id"].as_str(),
-            interaction["id"].as_str(),
-            interaction["token"].as_str(),
-            interaction["message"]["id"].as_str(),
-        ) else {
-            received.record("drop.reason", "malformed-envelope");
-            return Ok(None);
-        };
-        if !is_snowflake(user_id)
-            || !is_snowflake(interaction_id)
-            || !is_snowflake(message_id)
-            || !is_interaction_token(token)
-        {
-            received.record("drop.reason", "malformed-envelope");
-            return Ok(None);
-        }
-        let channel_id = key_channel(conversation_id);
-        if interaction["channel_id"].as_str() != Some(channel_id) {
-            received.record("drop.reason", "conversation-mismatch");
-            return Ok(None);
-        }
-        if self.identity.user_id.as_deref() == Some(user_id) {
-            received.record("drop.reason", "self-authored");
-            return Ok(None);
-        }
-        received.record("message.id", message_id);
-        let subject = Subject::discord_user(user_id).map_err(TransportError::Subject)?;
-        let press = CancelPress {
-            target: LivenessTarget::Discord {
-                channel_id: channel_id.to_owned(),
-                message_id: message_id.to_owned(),
-                conversation_id: conversation_id.to_owned(),
-            },
-            subject: subject.canonical(),
-            ack: AckToken::Discord {
-                interaction_id: interaction_id.to_owned(),
-                interaction_token: token.to_owned(),
-            },
-        };
-        let request = CancelRequest {
-            transport: self.name.clone(),
-            place: StopPlace::Key(conversation_id.to_owned()),
-            subject: subject.canonical(),
-            via: CancelVia::Button,
-        };
-        Ok(Some((press, request)))
     }
 
     fn clear_session(&mut self) {
@@ -1164,10 +1351,13 @@ impl ChatTransport for DiscordTransport {
         Box::pin(async move {
             loop {
                 if let Some(event) = self.pending.pop_front() {
-                    return Ok(event);
+                    if let Some(event) = self.deliver(event) {
+                        return Ok(event);
+                    }
+                    continue;
                 }
-                match self.pump().await {
-                    Ok(PumpResult::Event(event)) => return Ok(event),
+                match self.pump(Phase::Serving).await {
+                    Ok(PumpResult::Event(event)) => self.pending.push_back(event),
                     Ok(PumpResult::Ready | PumpResult::Idle) => {}
                     Err(error) => {
                         self.socket = None;
@@ -1255,6 +1445,19 @@ enum BotRole {
 }
 
 impl BotRole {
+    fn read(roles: &Value, bot_user: &str, transport: &str) -> Option<Self> {
+        let role = Self::of(roles, bot_user);
+        if role.is_none() {
+            tracing::debug!(
+                name: "gateway.role.unresolved",
+                transport,
+                cause = "role-shape",
+                "gateway.role.unresolved"
+            );
+        }
+        role
+    }
+
     fn of(roles: &Value, bot_user: &str) -> Option<Self> {
         let Some(role) = roles
             .as_array()?
@@ -1302,6 +1505,7 @@ impl<V: Clone> Lookups<V> {
 }
 
 enum LookupFailure {
+    RateLimited,
     Transient,
     Permanent,
 }
@@ -1315,6 +1519,7 @@ enum Call {
     Edit,
     Delete,
     FetchMessage,
+    FetchHistory,
     FetchChannel,
     FetchRoles,
 }
@@ -1347,6 +1552,14 @@ struct Cooldowns {
     routes: HashMap<Route, Instant>,
 }
 
+#[cfg(test)]
+impl DiscordTransport {
+    pub(crate) fn cool_posts(&self, channel: &str, wait: Duration) {
+        let mut cooldowns = self.driver.rest_cooldowns.lock();
+        cooldowns.begin(&Route::new(Call::Post, channel), LimitScope::Route, wait);
+    }
+}
+
 impl Cooldowns {
     fn begin(&mut self, route: &Route, scope: LimitScope, wait: Duration) {
         let now = Instant::now();
@@ -1363,15 +1576,19 @@ impl Cooldowns {
         }
     }
 
+    fn until(&self, route: &Route) -> Option<Instant> {
+        self.global.max(self.routes.get(route).copied())
+    }
+
     fn remaining(&self, route: &Route) -> Option<Duration> {
-        self.global
-            .max(self.routes.get(route).copied())?
+        self.until(route)?
             .checked_duration_since(Instant::now())
             .filter(|wait| !wait.is_zero())
     }
 }
 
 pub(crate) struct DiscordDriver {
+    marks: Arc<marks::Marks>,
     endpoint: String,
     token: Redacted<String>,
     http: reqwest::Client,
@@ -1381,6 +1598,10 @@ pub(crate) struct DiscordDriver {
 
 #[async_trait]
 impl ChatDriver for DiscordDriver {
+    fn catchup_marks(&self) -> Option<&Arc<marks::Marks>> {
+        Some(&self.marks)
+    }
+
     fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
         dekopon_agent::attachment::AttachmentLimit::new(ATTACHMENTS_PER_REPLY, super::HELD_REPLY)
     }
@@ -1390,55 +1611,98 @@ impl ChatDriver for DiscordDriver {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
-        super::hydration::validate_file_types(&reply.images)?;
-        let posts = answer_posts(&reply);
-        let mut images = super::hydration::ImageQueue::new(reply.images);
+        let mut receipt = Receipt::of(&reply);
+        self.send(target, reply, &mut receipt).await
+    }
+
+    async fn send(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        receipt: &mut Receipt,
+    ) -> Result<(), TransportError> {
         let ReplyTarget::Discord {
             channel_id,
             reply_to,
         } = target
         else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
         if !is_snowflake(channel_id) || reply_to.as_deref().is_some_and(|id| !is_snowflake(id)) {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         }
-        let mut arrived = None;
-        for (index, Post { mut body, confirms }) in posts.into_iter().enumerate() {
-            if index == 0
-                && let Some(message_id) = reply_to
-            {
+        let mut reply = reply;
+        let reference = |body: &mut Value| {
+            if let Some(message_id) = reply_to {
                 body["message_reference"] = json!({
                     "message_id": message_id,
                     "fail_if_not_exists": false,
                 });
             }
-            let result = if images.is_empty() {
-                self.create_message(channel_id, &body).await
-            } else {
-                self.create_message_with_images(channel_id, &body, std::mem::take(&mut images))
-                    .await
-            };
-            match (result, arrived) {
-                (Ok(()), _) => arrived = Some(confirms),
-                (Err(error), Some(confirmed)) => {
-                    return Err(TransportError::PartialDelivery {
-                        confirmed,
-                        source: Box::new(error),
-                        failed_attachments: Vec::new(),
-                    });
+        };
+        if receipt.is_answer() && !reply.images.is_empty() {
+            let mut posts = answer_posts(&reply);
+            for (index, image) in std::mem::take(&mut reply.images).into_iter().enumerate() {
+                receipt.check_stop()?;
+                if let Err(error) = super::hydration::validate_file_type(image.media_type()) {
+                    receipt.refused(index, error)?;
+                    continue;
                 }
-                (Err(error), None) => return Err(error),
+                let images = super::hydration::ImageQueue::single(index, image);
+                let (mut body, caption) = match posts.as_mut_slice() {
+                    [post] if index == 0 => (std::mem::take(&mut post.body), Some(post.confirms)),
+                    _ => (text_body(""), None),
+                };
+                if !receipt.has_confirmed() {
+                    reference(&mut body);
+                }
+                let mut sending = receipt.sending(Part::File { index, caption });
+                let result = self
+                    .create_message_with_images(channel_id, &body, images, &mut sending)
+                    .await;
+                if let Err(error) = sending.finish(result) {
+                    if receipt.file_failed(index, error)?.is_break() {
+                        break;
+                    }
+                } else if caption.is_some() {
+                    reply.footer = None;
+                    reply.steps = None;
+                }
+            }
+            receipt.remaining_text(&mut reply.text)?;
+            if reply.text.is_empty() {
+                return Ok(());
             }
         }
-        arrived.map(drop).ok_or(TransportError::Response)
+        super::hydration::validate_file_types(&reply.images)?;
+        let posts = answer_posts(&reply);
+        let mut images = super::hydration::ImageQueue::new(reply.images);
+        for (index, Post { mut body, confirms }) in posts.into_iter().enumerate() {
+            if index == 0 && !receipt.has_confirmed() {
+                reference(&mut body);
+            }
+            let mut sending = receipt.sending(if images.is_empty() {
+                Part::Words(confirms)
+            } else {
+                Part::Batch(confirms)
+            });
+            let result = if images.is_empty() {
+                self.create_message(channel_id, &body, &mut sending).await
+            } else {
+                self.create_message_with_images(
+                    channel_id,
+                    &body,
+                    std::mem::take(&mut images),
+                    &mut sending,
+                )
+                .await
+            };
+            sending.finish(result)?;
+        }
+        Ok(())
     }
 
     fn typing(&self) -> Option<&dyn TypingLease> {
-        Some(self)
-    }
-
-    fn progress(&self) -> Option<&dyn ProgressMessage> {
         Some(self)
     }
 
@@ -1451,10 +1715,6 @@ impl ChatDriver for DiscordDriver {
     }
 
     fn steer_ack(&self) -> Option<&dyn SteerAck> {
-        Some(self)
-    }
-
-    fn cancel_button(&self) -> Option<&dyn CancelButton> {
         Some(self)
     }
 }
@@ -1511,62 +1771,6 @@ impl SteerAck for DiscordDriver {
 }
 
 #[async_trait]
-impl ProgressMessage for DiscordDriver {
-    fn limits(&self) -> ProgressLimits {
-        ProgressLimits {
-            max_chars: MAX_MESSAGE_CHARS,
-            min_edit_interval: MIN_EDIT_INTERVAL,
-        }
-    }
-
-    async fn post(
-        &self,
-        target: &LivenessTarget,
-        text: &ProgressText,
-        cancel: bool,
-    ) -> Result<MessageRef, TransportError> {
-        let content = one_message(text.as_str()).ok_or(TransportError::Response)?;
-        self.post_liveness_message(target, text_body(&content), cancel, LinkPreviews::Disabled)
-            .await
-    }
-
-    async fn edit(
-        &self,
-        message: &MessageRef,
-        text: &ProgressText,
-        cancel: bool,
-    ) -> Result<(), TransportError> {
-        let content = one_message(text.as_str()).ok_or(TransportError::Response)?;
-        self.edit_liveness_message(message, text_body(&content), cancel, LinkPreviews::Disabled)
-            .await
-    }
-
-    async fn delete(&self, message: &MessageRef) -> Result<(), TransportError> {
-        let (channel_id, _, _) = discord_coordinates(&message.target)?;
-        if !is_snowflake(&message.id) {
-            return Err(TransportError::Response);
-        }
-        self.liveness_empty(
-            &Route::new(Call::Delete, channel_id),
-            self.http.delete(format!(
-                "{}/api/v{API_VERSION}/channels/{channel_id}/messages/{}",
-                self.endpoint, message.id
-            )),
-        )
-        .await
-    }
-
-    async fn finalize(
-        &self,
-        message: &MessageRef,
-        reply: &OutboundReply,
-    ) -> Result<(), TransportError> {
-        self.finalize_in_place(message, reply, LinkPreviews::Enabled)
-            .await
-    }
-}
-
-#[async_trait]
 impl TextStream for DiscordDriver {
     fn limits(&self) -> StreamLimits {
         StreamLimits {
@@ -1587,24 +1791,30 @@ impl TextStream for DiscordDriver {
         target: &LivenessTarget,
         message: Option<&MessageRef>,
         text: &StreamedText,
-        cancel: bool,
     ) -> Result<MessageRef, TransportError> {
         let body = live_body(text);
         match message {
             Some(message) => {
-                self.edit_liveness_message(message, body, cancel, LinkPreviews::Default)
-                    .await?;
+                self.edit_liveness_message(message, body).await?;
                 Ok(message.clone())
             }
-            None => {
-                self.post_liveness_message(target, body, cancel, LinkPreviews::Default)
-                    .await
-            }
+            None => self.post_liveness_message(target, body).await,
         }
     }
 
     async fn discard(&self, message: &MessageRef) -> Result<(), TransportError> {
-        ProgressMessage::delete(self, message).await
+        let (channel_id, _, _) = discord_coordinates(&message.target)?;
+        if !is_snowflake(&message.id) {
+            return Err(TransportError::Misaddressed);
+        }
+        self.liveness_empty(
+            &Route::new(Call::Delete, channel_id),
+            self.http.delete(format!(
+                "{}/api/v{API_VERSION}/channels/{channel_id}/messages/{}",
+                self.endpoint, message.id
+            )),
+        )
+        .await
     }
 
     async fn finalize(
@@ -1613,49 +1823,7 @@ impl TextStream for DiscordDriver {
         reply: &OutboundReply,
         _generation: u64,
     ) -> Result<(), TransportError> {
-        self.finalize_in_place(message, reply, LinkPreviews::Default)
-            .await
-    }
-}
-
-#[async_trait]
-impl CancelButton for DiscordDriver {
-    async fn ack(&self, press: &CancelPress) -> Result<(), TransportError> {
-        let LivenessTarget::Discord { .. } = &press.target else {
-            return Err(TransportError::Response);
-        };
-        let AckToken::Discord {
-            interaction_id,
-            interaction_token,
-        } = &press.ack
-        else {
-            return Err(TransportError::Response);
-        };
-        if !is_snowflake(interaction_id) || !is_interaction_token(interaction_token) {
-            return Err(TransportError::Response);
-        }
-        let body = json!({"type": 6});
-        let response = self
-            .http
-            .post(format!(
-                "{}/api/v{API_VERSION}/interactions/{interaction_id}/{interaction_token}/callback",
-                self.endpoint
-            ))
-            .header("content-type", "application/json")
-            .body(encode(&body)?)
-            .timeout(LIVENESS_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(super::request_failed)?;
-        if response.status().is_success() {
-            return Ok(());
-        }
-        Err(TransportError::Service {
-            code: dekopon_core::RemoteText::numbered(
-                "http-",
-                i64::from(response.status().as_u16()),
-            ),
-        })
+        self.finalize_in_place(message, reply).await
     }
 }
 
@@ -1675,21 +1843,12 @@ impl DiscordDriver {
             } else {
                 CHANNEL_LOOKUP_BUDGET
             };
-            match self
-                .lookup(
-                    &route,
-                    &path,
-                    transport,
-                    "gateway_conversation_unresolved",
-                    timeout,
-                )
-                .await
-            {
+            match self.lookup(&route, &path, transport, timeout).await {
                 Ok(body) => {
                     let shape = ChannelShape::of(&body);
                     if shape.is_none() {
                         tracing::debug!(
-                            event = "gateway_conversation_unresolved",
+                            name: "gateway.conversation.unresolved",
                             transport,
                             cause = "channel-type",
                             "gateway.conversation.unresolved"
@@ -1698,7 +1857,7 @@ impl DiscordDriver {
                     return shape;
                 }
                 Err(LookupFailure::Permanent) => return None,
-                Err(LookupFailure::Transient) => {}
+                Err(LookupFailure::RateLimited | LookupFailure::Transient) => {}
             }
         }
         None
@@ -1709,17 +1868,17 @@ impl DiscordDriver {
         route: &Route,
         path: &str,
         transport: &str,
-        event: &'static str,
         timeout: Duration,
     ) -> Result<Value, LookupFailure> {
         if self.rest_cooldown(route).is_some() {
             tracing::debug!(
-                event,
+                name: "gateway.discord.lookup.failed",
+                lookup = ?route.call,
                 transport,
                 cause = "rest-cooldown",
                 "gateway.discord.lookup.failed"
             );
-            return Err(LookupFailure::Transient);
+            return Err(LookupFailure::RateLimited);
         }
         let response = self
             .http
@@ -1730,7 +1889,8 @@ impl DiscordDriver {
             .await
             .map_err(|source| {
                 tracing::debug!(
-                    event, transport, cause = "request", cause_type = %source,
+                    name: "gateway.discord.lookup.failed",
+                    lookup = ?route.call, transport, cause = "request", cause_type = %source,
                     "gateway.discord.lookup.failed"
                 );
                 LookupFailure::Transient
@@ -1739,7 +1899,8 @@ impl DiscordDriver {
         if status.is_success() {
             return decode(response).await.map_err(|source| {
                 tracing::debug!(
-                    event, transport, cause = "body", cause_type = %dekopon_core::error_chain(&source),
+                    name: "gateway.discord.lookup.failed",
+                    lookup = ?route.call, transport, cause = "body", cause_type = %dekopon_core::error_chain(&source),
                     "gateway.discord.lookup.failed"
                 );
                 LookupFailure::Transient
@@ -1749,26 +1910,37 @@ impl DiscordDriver {
             && let Err(source) = self.rate_limit(route, response).await
         {
             tracing::debug!(
-                event, transport, cause = "rate-limit", cause_type = %dekopon_core::error_chain(&source),
+                name: "gateway.discord.lookup.failed",
+                lookup = ?route.call, transport, cause = "rate-limit", cause_type = %dekopon_core::error_chain(&source),
                 "gateway.discord.lookup.failed"
             );
             return Err(LookupFailure::Transient);
         }
         tracing::debug!(
-            event,
+            name: "gateway.discord.lookup.failed",
+            lookup = ?route.call,
             transport,
             cause = "status",
             status = status.as_u16(),
             "gateway.discord.lookup.failed"
         );
-        if status.is_server_error()
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || status == reqwest::StatusCode::REQUEST_TIMEOUT
-        {
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            Err(LookupFailure::RateLimited)
+        } else if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
             Err(LookupFailure::Transient)
         } else {
             Err(LookupFailure::Permanent)
         }
+    }
+
+    async fn guild_roles(&self, guild: &str, transport: &str) -> Result<Value, LookupFailure> {
+        self.lookup(
+            &Route::new(Call::FetchRoles, guild),
+            &format!("guilds/{guild}/roles"),
+            transport,
+            LOOKUP_TIMEOUT,
+        )
+        .await
     }
 
     async fn liveness_send(
@@ -1786,7 +1958,23 @@ impl DiscordDriver {
             .await
             .map_err(super::request_failed)?;
         if response.status().as_u16() == 429 {
-            self.rate_limit(route, response).await?;
+            if let Err(error) = self.rate_limit(route, response).await {
+                if route.call != Call::Edit {
+                    return Err(error);
+                }
+                if let TransportError::Request(source) = &error
+                    && source
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(reqwest::Error::is_timeout)
+                {
+                    return Err(error);
+                }
+                tracing::debug!(
+                    name: "gateway.discord.rate_limit.unreadable",
+                    cause = error.category(),
+                    "gateway.discord.rate_limit.unreadable"
+                );
+            }
             return Err(TransportError::Service {
                 code: "http-429".into(),
             });
@@ -1803,6 +1991,12 @@ impl DiscordDriver {
         if response.status().is_success() {
             return Ok(());
         }
+        if route.call == Call::Edit {
+            return Err(TransportError::ReplyRefused {
+                status: response.status().as_u16(),
+                service_code: None,
+            });
+        }
         Err(TransportError::Service {
             code: dekopon_core::RemoteText::numbered(
                 "http-",
@@ -1815,14 +2009,8 @@ impl DiscordDriver {
         &self,
         target: &LivenessTarget,
         mut body: Value,
-        cancel: bool,
-        previews: LinkPreviews,
     ) -> Result<MessageRef, TransportError> {
-        let (channel_id, inbound_message_id, conversation_id) = discord_coordinates(target)?;
-        body["components"] = cancel_components(cancel, conversation_id);
-        if let LinkPreviews::Disabled = previews {
-            body["flags"] = json!(4);
-        }
+        let (channel_id, inbound_message_id, _) = discord_coordinates(target)?;
         body["message_reference"] = json!({
             "message_id": inbound_message_id,
             "fail_if_not_exists": false,
@@ -1857,19 +2045,11 @@ impl DiscordDriver {
     async fn edit_liveness_message(
         &self,
         message: &MessageRef,
-        mut body: Value,
-        cancel: bool,
-        previews: LinkPreviews,
+        body: Value,
     ) -> Result<(), TransportError> {
-        let (channel_id, _, conversation_id) = discord_coordinates(&message.target)?;
+        let (channel_id, _, _) = discord_coordinates(&message.target)?;
         if !is_snowflake(&message.id) {
-            return Err(TransportError::Response);
-        }
-        body["components"] = cancel_components(cancel, conversation_id);
-        match previews {
-            LinkPreviews::Default => {}
-            LinkPreviews::Disabled => body["flags"] = json!(4),
-            LinkPreviews::Enabled => body["flags"] = json!(0),
+            return Err(TransportError::Misaddressed);
         }
         self.liveness_empty(
             &Route::new(Call::Edit, channel_id),
@@ -1888,7 +2068,6 @@ impl DiscordDriver {
         &self,
         message: &MessageRef,
         reply: &OutboundReply,
-        previews: LinkPreviews,
     ) -> Result<(), TransportError> {
         if !reply.images.is_empty() {
             return Err(TransportError::Service {
@@ -1905,11 +2084,15 @@ impl DiscordDriver {
         if body.get("embeds").is_none() {
             body["embeds"] = json!([]);
         }
-        self.edit_liveness_message(message, body, false, previews)
-            .await
+        self.edit_liveness_message(message, body).await
     }
 
-    async fn create_message(&self, channel_id: &str, body: &Value) -> Result<(), TransportError> {
+    async fn create_message(
+        &self,
+        channel_id: &str,
+        body: &Value,
+        sending: &mut Sending<'_>,
+    ) -> Result<(), TransportError> {
         let url = format!(
             "{}/api/v{API_VERSION}/channels/{channel_id}/messages",
             self.endpoint
@@ -1918,7 +2101,7 @@ impl DiscordDriver {
         let encoded = encode(body)?;
         let mut retry = RateLimitRetry::Once;
         loop {
-            let response = self.post_message(&route, &url, &encoded).await?;
+            let response = self.post_message(&route, &url, &encoded, sending).await?;
             let Some(response) = self.post_result(&route, response, &mut retry).await? else {
                 continue;
             };
@@ -1938,6 +2121,7 @@ impl DiscordDriver {
         channel_id: &str,
         body: &Value,
         mut images: super::hydration::ImageQueue,
+        sending: &mut Sending<'_>,
     ) -> Result<(), TransportError> {
         let url = format!(
             "{}/api/v{API_VERSION}/channels/{channel_id}/messages",
@@ -1988,6 +2172,7 @@ impl DiscordDriver {
                         .post(&url)
                         .header("authorization", format!("Bot {}", self.token.expose()))
                         .multipart(form),
+                    Some(sending),
                 )
                 .await?;
             let Some(response) = self.post_result(&route, response, &mut retry).await? else {
@@ -1999,10 +2184,9 @@ impl DiscordDriver {
                 .ok_or(TransportError::Response)?;
             let accepted_images = response["attachments"].as_array().is_some_and(|accepted| {
                 accepted.len() == attachments.len()
-                    && accepted.iter().zip(&attachments).all(|(value, filename)| {
-                        value["id"].as_str().is_some_and(is_snowflake)
-                            && value["filename"].as_str() == Some(filename.as_str())
-                    })
+                    && accepted
+                        .iter()
+                        .all(|value| value["id"].as_str().is_some_and(is_snowflake))
             });
             if !is_snowflake(response_id) || response_channel != channel_id || !accepted_images {
                 return Err(TransportError::Response);
@@ -2041,6 +2225,7 @@ impl DiscordDriver {
         route: &Route,
         url: &str,
         encoded: &[u8],
+        sending: &mut Sending<'_>,
     ) -> Result<reqwest::Response, TransportError> {
         self.send_rest(
             route,
@@ -2049,6 +2234,7 @@ impl DiscordDriver {
                 .header("authorization", format!("Bot {}", self.token.expose()))
                 .header("content-type", "application/json")
                 .body(encoded.to_vec()),
+            Some(sending),
         )
         .await
     }
@@ -2057,6 +2243,7 @@ impl DiscordDriver {
         &self,
         route: &Route,
         request: reqwest::RequestBuilder,
+        sending: Option<&mut Sending<'_>>,
     ) -> Result<reqwest::Response, TransportError> {
         for _ in 0..MAX_REST_COOLDOWN_WAITS {
             let Some(wait) = self.rest_cooldown(route) else {
@@ -2065,12 +2252,18 @@ impl DiscordDriver {
             if wait > MAX_RATE_LIMIT_WAIT {
                 break;
             }
+            #[cfg(test)]
+            tracing::info!(name: "rate.limit.wait", "rate.limit.wait");
             tokio::time::sleep(wait).await;
         }
         if self.rest_cooldown(route).is_some() {
             return Err(TransportError::RestCooldown);
         }
-        request.send().await.map_err(super::request_failed)
+        match sending {
+            Some(sending) => sending.send(request).await,
+            None => request.send().await,
+        }
+        .map_err(super::request_failed)
     }
 
     async fn rate_limit(
@@ -2273,13 +2466,13 @@ fn discord_coordinates(target: &LivenessTarget) -> Result<(&str, &str, &str), Tr
         conversation_id,
     } = target
     else {
-        return Err(TransportError::Response);
+        return Err(TransportError::Misaddressed);
     };
     if !is_snowflake(channel_id)
         || !is_snowflake(message_id)
         || !is_conversation_key(conversation_id)
     {
-        return Err(TransportError::Response);
+        return Err(TransportError::Misaddressed);
     }
     Ok((channel_id, message_id, conversation_id))
 }
@@ -2289,12 +2482,6 @@ fn is_conversation_key(value: &str) -> bool {
         || is_snowflake(value),
         |(parent, thread)| is_snowflake(parent) && is_snowflake(thread),
     )
-}
-
-fn key_channel(conversation_id: &str) -> &str {
-    conversation_id
-        .split_once(':')
-        .map_or(conversation_id, |(_, thread)| thread)
 }
 
 fn text_body(content: &str) -> Value {
@@ -2415,6 +2602,12 @@ struct Post {
 fn answer_posts(reply: &OutboundReply) -> Vec<Post> {
     let footer = reply.footer.as_ref();
     if reply.steps.is_none() && reply.text.encode_utf16().count() <= MAX_MESSAGE_CHARS {
+        if footer.is_none() && !reply.images.is_empty() && reply.text.trim().is_empty() {
+            return vec![Post {
+                body: text_body(""),
+                confirms: 0,
+            }];
+        }
         let suffix = footer.map(crate::progress::Footer::discord_suffix);
         let chunks = crate::progress::Footer::chunks(
             &reply.text,
@@ -2461,27 +2654,6 @@ fn allowed_mentions_none() -> Value {
     })
 }
 
-fn cancel_components(cancel: bool, conversation_id: &str) -> Value {
-    if !cancel {
-        return json!([]);
-    }
-    json!([{
-        "type": 1,
-        "components": [{
-            "type": 2,
-            "style": 4,
-            "label": "Stop",
-            "custom_id": format!("{CANCEL_CUSTOM_ID_PREFIX}{conversation_id}"),
-        }],
-    }])
-}
-
-fn one_message(text: &str) -> Option<String> {
-    split_message(text, MAX_MESSAGE_CHARS, TextUnit::Utf16)
-        .into_iter()
-        .next()
-}
-
 #[allow(
     clippy::map_err_ignore,
     reason = "serializing a serde_json::Value cannot fail: it holds no non-string map keys and \
@@ -2504,18 +2676,15 @@ fn percent_encoded(value: &str) -> String {
         .collect()
 }
 
-fn is_interaction_token(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_INTERACTION_TOKEN_BYTES
-        && value.bytes().all(|byte| {
-            byte.is_ascii_graphic() && !matches!(byte, b'/' | b'?' | b'#' | b'%' | b'\\')
-        })
+fn is_snowflake(value: &str) -> bool {
+    snowflake(value).is_some()
 }
 
-fn is_snowflake(value: &str) -> bool {
+pub(super) fn snowflake(value: &str) -> Option<u64> {
     value
         .parse::<u64>()
-        .is_ok_and(|parsed| parsed != 0 && parsed.to_string() == value)
+        .ok()
+        .filter(|parsed| *parsed != 0 && parsed.to_string() == value)
 }
 
 fn is_fatal(error: &TransportError) -> bool {
@@ -2619,7 +2788,7 @@ async fn decode(response: reqwest::Response) -> Result<Value, TransportError> {
 mod unit_tests {
     use std::{sync::Arc, time::Duration};
 
-    use dekopon_agent::{CancelVia, ProgressEvent, ProgressSink, attachment::GeneratedImage};
+    use dekopon_agent::{ProgressEvent, ProgressSink, attachment::GeneratedImage};
     use dekopon_broker_protocol::ChatTransportKind;
     use dekopon_core::Redacted;
     use dekopon_test_support::{CaptureLayer, Record};
@@ -2632,28 +2801,20 @@ mod unit_tests {
     use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
     use super::{
-        CANCEL_CUSTOM_ID_PREFIX, Call, ChannelShape, ConversationKind, Cooldowns, DiscordDriver,
-        DiscordTransport, InboundReaction as _, LimitScope, LinkPreviews, MAX_MESSAGE_CHARS,
-        MessageContent, Route, SessionStarts, SteerAck as _, TextUnit, TypingLease as _,
-        allowed_asset_url, cancel_components, client, gateway_url, is_fatal, is_interaction_token,
-        percent_encoded, split_message,
+        Call, ChannelShape, ConversationKind, Cooldowns, DiscordDriver, DiscordTransport,
+        InboundReaction as _, LimitScope, MAX_MESSAGE_CHARS, MessageContent, Route, SessionStarts,
+        SteerAck as _, TextUnit, TypingLease as _, allowed_asset_url, client, gateway_url,
+        is_fatal,
     };
     use crate::{
-        config::{
-            IndicatorSurface, LivenessMode, LivenessSettings, ResolvedLiveness, WorkingReaction,
-        },
-        progress::{
-            Footer, KeepAlive, ProgressDetail, ProgressInputs, ProgressPolicy, ProgressText,
-            Templates, Terminal, Visibility,
-        },
-        session::{Admit, CancelOutcome, SessionCancellation, SessionGate},
+        config::LivenessSettings,
+        progress::{Footer, ProgressDetail, ProgressInputs, ProgressPolicy, Terminal, Visibility},
+        session::SessionCancellation,
         transport::{
-            AckToken, CancelPress, ChatDriver as _, LivenessTarget, MessageRef, OutboundReply,
-            ReplyTarget, TransportError, TransportIdentity, receive_span,
+            ChatDriver as _, LivenessTarget, MessageRef, OutboundReply, ReplyTarget,
+            TransportError, TransportIdentity, receive_span,
         },
     };
-
-    const MAX_CUSTOM_ID_BYTES: usize = 100;
 
     #[derive(Debug)]
     struct Recorded {
@@ -2740,10 +2901,6 @@ mod unit_tests {
             UNREACHABLE.to_owned(),
             "test-token".to_owned(),
             MessageContent::Withheld,
-            LivenessSettings {
-                mode: LivenessMode::Native,
-                ..LivenessSettings::default()
-            },
         )
         .expect("transport builds")
     }
@@ -2752,6 +2909,10 @@ mod unit_tests {
 
     fn driver(endpoint: &str) -> DiscordDriver {
         DiscordDriver {
+            marks: Arc::new(super::marks::Marks::new(
+                super::marks::Service::Discord,
+                "discord",
+            )),
             endpoint: endpoint.to_owned(),
             token: Redacted::new("bot-secret".to_owned()),
             http: client().expect("the shared client builds"),
@@ -2776,10 +2937,6 @@ mod unit_tests {
             target: target(),
             id: "555".to_owned(),
         }
-    }
-
-    fn progress_text(text: &str) -> ProgressText {
-        ProgressText::for_test(text)
     }
 
     #[test]
@@ -2849,7 +3006,7 @@ mod unit_tests {
     #[test]
     fn long_answers_split_without_losing_text() {
         let answer = format!("{}\n{}", "a".repeat(1_999), "🦀".repeat(2_001));
-        let chunks = split_message(&answer, MAX_MESSAGE_CHARS, TextUnit::Utf16);
+        let chunks = crate::transport::split_message(&answer, MAX_MESSAGE_CHARS, TextUnit::Utf16);
         assert!(
             chunks
                 .iter()
@@ -2913,110 +3070,14 @@ mod unit_tests {
         assert_eq!(recorded[2].path, recorded[1].path);
     }
 
-    #[tokio::test]
-    async fn a_progress_message_is_posted_edited_and_deleted() {
-        let (endpoint, server) = loopback(vec![
-            (200, json!({ "id": "555", "channel_id": "100" }).to_string()),
-            (200, "{}".to_owned()),
-            (204, String::new()),
-        ]);
-        let driver = driver(&endpoint);
-        let progress = driver.progress().expect("Discord posts progress messages");
-
-        let message = progress
-            .post(&target(), &progress_text("Working on it…"), true)
-            .await
-            .expect("the progress message is posted");
-        assert_eq!(message, progress_message());
-        progress
-            .edit(&message, &progress_text("Running gpt-image…"), true)
-            .await
-            .expect("the same message is rewritten");
-        progress.delete(&message).await.expect("and removed");
-
-        let recorded = server.await.expect("the stand-in joins");
-        assert_eq!(recorded[0].method, "POST");
-        assert_eq!(recorded[0].path, "/api/v10/channels/100/messages");
-        assert_eq!(recorded[0].body["content"], "Working on it…");
-        assert_eq!(
-            recorded[0].body["message_reference"]["message_id"], "200",
-            "the surface answers the question it was asked"
-        );
-        let button = &recorded[0].body["components"][0]["components"][0];
-        assert_eq!(button["type"], 2);
-        assert_eq!(button["style"], 4, "a stop control is danger-styled");
-        assert_eq!(button["custom_id"], format!("{CANCEL_CUSTOM_ID_PREFIX}100"));
-        assert_eq!(recorded[1].method, "PATCH");
-        assert_eq!(recorded[1].path, "/api/v10/channels/100/messages/555");
-        assert_eq!(recorded[1].body["content"], "Running gpt-image…");
-        for request in &recorded[..2] {
-            assert_eq!(
-                request.body["allowed_mentions"]["parse"],
-                json!([]),
-                "no edit of gateway text may ping a channel"
-            );
-        }
-        assert_eq!(recorded[2].method, "DELETE");
-        assert_eq!(recorded[2].path, "/api/v10/channels/100/messages/555");
-    }
-
-    #[tokio::test]
-    async fn progress_finalization_clears_the_stored_suppression_flag() {
-        use parking_lot::Mutex;
-        use std::sync::Arc;
-
-        let states = Arc::new(Mutex::new(Vec::new()));
-        let observed = Arc::clone(&states);
-        let mut flags = 0;
-        let (endpoint, server) = loopback_observed(
-            vec![
-                (200, json!({"id": "555", "channel_id": "100"}).to_string()),
-                (200, "{}".to_owned()),
-                (200, "{}".to_owned()),
-            ],
-            move |request| {
-                if let Some(updated) = request.body["flags"].as_u64() {
-                    flags = updated;
-                }
-                observed.lock().push(flags);
-            },
-        );
-        let driver = driver(&endpoint);
-        let progress = driver.progress().unwrap();
-        let text = progress_text("https://example.com…");
-        let message = progress.post(&target(), &text, false).await.unwrap();
-        progress.edit(&message, &text, false).await.unwrap();
-        progress
-            .finalize(&message, &OutboundReply::text("https://example.com"))
-            .await
-            .unwrap();
-        let recorded = server.await.unwrap();
-        for request in &recorded[..2] {
-            assert_eq!(request.body["flags"], 4);
-            assert_eq!(request.body["allowed_mentions"]["parse"], json!([]));
-        }
-        assert_eq!(*states.lock(), [4, 4, 0]);
-    }
-
     fn start_stream(
         driver: Arc<DiscordDriver>,
         cancellation: SessionCancellation,
     ) -> (ProgressPolicy, Arc<crate::progress::ProgressAdapter>) {
         let settings = LivenessSettings {
-            mode: LivenessMode::Native,
-            typing: IndicatorSurface::Off,
             stream: true,
-            cancel_button: true,
             ..LivenessSettings::default()
         };
-        start_progress(driver, cancellation, settings)
-    }
-
-    fn start_progress(
-        driver: Arc<DiscordDriver>,
-        cancellation: SessionCancellation,
-        settings: LivenessSettings,
-    ) -> (ProgressPolicy, Arc<crate::progress::ProgressAdapter>) {
         let (policy, sink) = ProgressPolicy::start(ProgressInputs {
             turn: std::sync::Arc::default(),
             driver,
@@ -3027,18 +3088,10 @@ mod unit_tests {
             },
             transport: "dev".into(),
             detail: ProgressDetail::Plain,
-            liveness: Arc::new(ResolvedLiveness {
-                settings,
-                keep_alive: KeepAlive::default(),
-                templates: Templates::resolve(&crate::config::TemplateOverrides::default()).0,
-                strangers: crate::config::StrangerReply::default(),
-            }),
             settings,
-            keep_alive: KeepAlive::default(),
             cancellation,
             max_duration: None,
             visibility: Visibility::Normal,
-            answer: crate::progress::AnswerPlace::Progress,
             sign: None,
         });
         sink.emit(ProgressEvent::Started {
@@ -3046,131 +3099,6 @@ mod unit_tests {
             max_steps: 8,
         });
         (policy, sink)
-    }
-
-    fn message_only() -> LivenessSettings {
-        LivenessSettings {
-            mode: LivenessMode::Native,
-            typing: IndicatorSurface::Off,
-            working: WorkingReaction::Off,
-            stream: false,
-            ..LivenessSettings::default()
-        }
-    }
-
-    async fn tool_started(word: &str) -> ProgressEvent {
-        crate::progress::producer_events("checking", None, Some(word))
-            .await
-            .into_iter()
-            .find(|event| matches!(event, ProgressEvent::ToolStarted { .. }))
-            .expect("the call starts")
-    }
-
-    #[tokio::test]
-    async fn updates_held_back_by_a_rate_limit_are_skipped_and_the_next_one_is_sent() {
-        let (held, newest) = (tool_started("probe").await, tool_started("search").await);
-        let capture = CaptureLayer::workspace();
-        let _subscriber = tracing_subscriber::registry()
-            .with(capture.clone())
-            .set_default();
-        let posted = Arc::new(tokio::sync::Notify::new());
-        let notify = Arc::clone(&posted);
-        let (endpoint, server) = loopback_observed(
-            vec![
-                (429, json!({"retry_after":1}).to_string()),
-                (200, json!({"id":"555","channel_id":"100"}).to_string()),
-                (200, "{}".into()),
-            ],
-            move |request| {
-                if request.body["content"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("search"))
-                {
-                    notify.notify_one();
-                }
-            },
-        );
-        let driver = Arc::new(driver(&endpoint));
-        let turn = tracing::info_span!("turn", progress.cooldown_skips = tracing::field::Empty);
-        let (mut policy, sink) = turn.in_scope(|| {
-            start_progress(
-                Arc::clone(&driver),
-                SessionCancellation::new(),
-                message_only(),
-            )
-        });
-        for _ in 0..4 {
-            sink.emit(held.clone());
-        }
-        let post = Route::new(Call::Post, "100");
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while driver.rest_cooldown(&post).is_none() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-            while let Some(wait) = driver.rest_cooldown(&post) {
-                tokio::time::sleep(wait).await;
-            }
-            sink.emit(newest);
-            posted.notified().await;
-        })
-        .await
-        .expect("the update after the wait is sent");
-        let answer = Terminal::Answered(OutboundReply::text("answer"));
-        assert!(policy.terminal(answer).await.accepted());
-        let requests = server.await.unwrap();
-        assert_eq!(
-            requests
-                .iter()
-                .map(|request| &*request.method)
-                .collect::<Vec<_>>(),
-            ["POST", "POST", "PATCH"]
-        );
-        assert_eq!(requests[2].body["content"], "answer");
-        let skips: Vec<_> = capture
-            .records()
-            .iter()
-            .filter_map(|record| record.field("progress.cooldown_skips").map(str::to_owned))
-            .collect();
-        assert_eq!(skips, ["3"]);
-    }
-
-    #[tokio::test]
-    async fn two_refusals_end_the_progress_of_the_turn() {
-        let started = tool_started("probe").await;
-        let refused = json!({"code":50013}).to_string();
-        let (asked, mut asks) = tokio::sync::mpsc::unbounded_channel();
-        let (endpoint, server) = loopback_observed(
-            vec![
-                (403, refused.clone()),
-                (403, refused),
-                (200, json!({"id":"555","channel_id":"100"}).to_string()),
-            ],
-            move |_| asked.send(()).unwrap(),
-        );
-        let (mut policy, sink) = start_progress(
-            Arc::new(driver(&endpoint)),
-            SessionCancellation::new(),
-            message_only(),
-        );
-        for _ in 0..3 {
-            sink.emit(started.clone());
-        }
-        for _ in 0..2 {
-            tokio::time::timeout(Duration::from_secs(5), asks.recv())
-                .await
-                .unwrap();
-        }
-        let third = tokio::time::timeout(Duration::from_millis(200), asks.recv()).await;
-        assert!(third.is_err(), "progress has ended, so nothing is sent");
-        let answer = Terminal::Answered(OutboundReply::text("answer"));
-        assert!(policy.terminal(answer).await.accepted());
-        let requests = server.await.unwrap();
-        assert!(
-            requests[..2]
-                .iter()
-                .all(|request| request.body["content"].as_str().unwrap().contains("probe"))
-        );
-        assert_eq!(requests[2].body["content"], "answer");
     }
 
     fn model_text(fragment: &str) -> dekopon_model::ModelText {
@@ -3204,11 +3132,18 @@ mod unit_tests {
         let notify = Arc::clone(&changed);
         let (endpoint, server) = loopback_observed(
             vec![
+                (204, String::new()),
                 (200, json!({"id":"555","channel_id":"100"}).to_string()),
+                (200, "{}".into()),
+                (204, String::new()),
                 (200, "{}".into()),
                 (200, "{}".into()),
             ],
-            move |_| notify.notify_one(),
+            move |request| {
+                if !request.path.ends_with("/typing") {
+                    notify.notify_one()
+                }
+            },
         );
         let (mut policy, sink) =
             start_stream(Arc::new(driver(&endpoint)), SessionCancellation::new());
@@ -3230,11 +3165,22 @@ mod unit_tests {
         tokio::time::timeout(Duration::from_secs(5), changed.notified())
             .await
             .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        crate::tests::step_clock(Duration::from_secs(15)).await;
+        tokio::time::timeout(Duration::from_secs(5), changed.notified())
+            .await
+            .expect("the live card refreshes without another delta");
         let line = "queue 3 s · 42 tokens";
         let reply = OutboundReply::text(&answer).with_footer(Some(Footer::Custom(line.into())));
         assert!(policy.terminal(Terminal::Answered(reply)).await.accepted());
         assert_eq!(policy.accepted_text().as_ref(), Some(&answer));
         let requests = server.await.unwrap();
+        assert!(requests[0].path.ends_with("/typing"));
+        assert!(requests[3].path.ends_with("/typing"));
+        let requests: Vec<_> = requests
+            .iter()
+            .filter(|r| !r.path.ends_with("/typing"))
+            .collect();
         assert_eq!(requests[0].method, "POST");
         for edit in &requests[1..] {
             assert_eq!(edit.method, "PATCH");
@@ -3242,12 +3188,7 @@ mod unit_tests {
         }
         for request in &requests {
             assert_eq!(request.body["allowed_mentions"]["parse"], json!([]));
-        }
-        for request in &requests[..2] {
-            assert_eq!(
-                request.body["components"][0]["components"][0]["custom_id"],
-                "stop:100"
-            );
+            assert!(request.body.get("components").is_none());
         }
         let first = &requests[0].body["embeds"][0];
         assert_eq!(first["description"], format!("…{}🦀", "a".repeat(319)));
@@ -3270,8 +3211,10 @@ mod unit_tests {
             .unwrap();
         assert!(seconds.parse::<u64>().unwrap() >= 2);
         assert_eq!(steps, summary);
-        let final_body = &requests[2].body;
-        assert_eq!(final_body["components"], json!([]));
+        let refreshed = &requests[2].body["embeds"][0];
+        assert_eq!(refreshed["description"], second["description"]);
+        assert_ne!(refreshed["footer"], second["footer"]);
+        let final_body = &requests[3].body;
         let embed = &final_body["embeds"][0];
         assert_eq!(embed["description"], answer);
         assert_eq!(embed["fields"], json!([{"name":"Steps", "value":summary}]));
@@ -3284,10 +3227,15 @@ mod unit_tests {
         let notify = Arc::clone(&changed);
         let (endpoint, server) = loopback_observed(
             vec![
+                (204, String::new()),
                 (200, json!({"id":"555","channel_id":"100"}).to_string()),
                 (200, "{}".into()),
             ],
-            move |_| notify.notify_one(),
+            move |request| {
+                if !request.path.ends_with("/typing") {
+                    notify.notify_one()
+                }
+            },
         );
         let (mut policy, sink) =
             start_stream(Arc::new(driver(&endpoint)), SessionCancellation::new());
@@ -3301,6 +3249,8 @@ mod unit_tests {
             .terminal(Terminal::Answered(OutboundReply::text(&answer)))
             .await;
         let requests = server.await.unwrap();
+        assert!(requests[0].path.ends_with("/typing"));
+        let requests = &requests[1..];
         assert_eq!(
             requests[0].body["embeds"][0]["description"],
             format!("…{}end", "語".repeat(317))
@@ -3475,7 +3425,13 @@ mod unit_tests {
             (429, json!({"retry_after":1, "global":true}).to_string()),
         ]);
         let driver = driver(&endpoint);
-        let post = driver.create_message("100", &json!({})).await;
+        let post = driver
+            .create_message(
+                "100",
+                &json!({}),
+                &mut super::Receipt::default().sending(super::Part::Words(0)),
+            )
+            .await;
         assert!(matches!(
             post,
             Err(TransportError::ReplyRefused {
@@ -3491,13 +3447,18 @@ mod unit_tests {
         let refresh = driver.refresh_asset_url("300", "200", "400").await;
         assert!(matches!(refresh, Err(TransportError::Service { code }) if code == "http-429"));
         assert_eq!(driver.rest_cooldowns.lock().global, Some(until));
-        let other = driver.create_message("300", &json!({})).await.unwrap_err();
+        let other = driver
+            .create_message(
+                "300",
+                &json!({}),
+                &mut super::Receipt::default().sending(super::Part::Words(0)),
+            )
+            .await
+            .unwrap_err();
         assert!(matches!(other, TransportError::RestCooldown));
         assert_eq!(other.category(), "rest-cooldown");
         let edit = driver
-            .progress()
-            .unwrap()
-            .finalize(&progress_message(), &OutboundReply::text("answer"))
+            .finalize_in_place(&progress_message(), &OutboundReply::text("answer"))
             .await;
         assert!(
             matches!(edit, Err(TransportError::ProgressCooldown)),
@@ -3557,18 +3518,27 @@ mod unit_tests {
         let lookup = async |call, path: &str| {
             let route = Route::new(call, "100");
             let limit = super::LOOKUP_TIMEOUT;
-            driver.lookup(&route, path, "dev", "event", limit).await
+            driver.lookup(&route, path, "dev", limit).await
         };
         let round = async || {
-            let progress = driver.progress().unwrap();
+            let stream = driver.stream().unwrap();
             assert!(lookup(Call::FetchChannel, "channels/100").await.is_err());
             assert!(lookup(Call::FetchRoles, "guilds/100/roles").await.is_err());
-            assert!(driver.create_message("100", &json!({})).await.is_err());
+            assert!(
+                driver
+                    .create_message(
+                        "100",
+                        &json!({}),
+                        &mut super::Receipt::default().sending(super::Part::Words(0))
+                    )
+                    .await
+                    .is_err()
+            );
             [
                 driver.set(&target, true).await,
                 driver.set(&target, false).await,
-                progress.finalize(&message, &text).await,
-                progress.delete(&message).await,
+                driver.finalize_in_place(&message, &text).await,
+                stream.discard(&message).await,
                 driver.renew(&target).await,
             ]
         };
@@ -3580,7 +3550,7 @@ mod unit_tests {
         }
         assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 8);
         let live = driver
-            .post_liveness_message(&target, json!({}), false, LinkPreviews::Default)
+            .post_liveness_message(&target, json!({}))
             .await
             .map(|_| ());
         let held = round().await;
@@ -3726,18 +3696,51 @@ mod unit_tests {
     }
 
     #[tokio::test]
+    async fn a_discord_final_edit_is_unconfirmed_only_when_the_429_body_times_out() {
+        use crate::transport::PostFate;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let driver = driver(&format!("http://{}", listener.local_addr().unwrap()));
+        let message = progress_message();
+        let reply = OutboundReply::text("the answer");
+        let edit = async |body: &[u8]| {
+            let finalize = driver.finalize_in_place(&message, &reply);
+            tokio::pin!(finalize);
+            let (mut socket, _) = tokio::select! {
+                request = request(&listener, "100/messages/555") => request,
+                result = &mut finalize => panic!("expected an edit request, got {result:?}"),
+            };
+            socket
+                .write_all(b"HTTP/1.1 429 Busy\r\nContent-Length: 1\r\n\r\n")
+                .await
+                .unwrap();
+            socket.write_all(body).await.unwrap();
+            finalize.await.unwrap_err()
+        };
+
+        let stalled = edit(b"").await;
+        assert_eq!(stalled.fate(), PostFate::Unconfirmed, "{stalled:?}");
+        assert!(matches!(&stalled, TransportError::Request(source)
+            if source.downcast_ref::<reqwest::Error>()
+                .is_some_and(|error| error.is_timeout() && error.is_decode())));
+
+        let malformed = edit(b"{").await;
+        assert_eq!(malformed.fate(), PostFate::Refused, "{malformed:?}");
+        assert!(matches!(&malformed, TransportError::Service { code } if code == "http-429"));
+    }
+
+    #[tokio::test]
     async fn an_answer_finalizes_in_place_or_says_why_it_cannot() {
         let (endpoint, server) = loopback(vec![(200, "{}".to_owned())]);
         let driver = driver(&endpoint);
-        let progress = driver.progress().expect("Discord posts progress messages");
 
-        progress
-            .finalize(&progress_message(), &OutboundReply::text("the answer"))
+        driver
+            .finalize_in_place(&progress_message(), &OutboundReply::text("the answer"))
             .await
-            .expect("the answer replaces the progress message");
+            .expect("the answer completes the live card");
 
-        let too_long = progress
-            .finalize(
+        let too_long = driver
+            .finalize_in_place(
                 &progress_message(),
                 &OutboundReply::text("x".repeat(super::MAX_DESCRIPTION + 1)),
             )
@@ -3749,8 +3752,8 @@ mod unit_tests {
         );
 
         let png = GeneratedImage::from_png(b"\x89PNG\r\n\x1a\n".to_vec()).expect("a PNG fixture");
-        let attached = progress
-            .finalize(
+        let attached = driver
+            .finalize_in_place(
                 &progress_message(),
                 &OutboundReply::with_images("here it is", vec![png]),
             )
@@ -3769,286 +3772,7 @@ mod unit_tests {
         );
         assert_eq!(recorded[0].method, "PATCH");
         assert_eq!(recorded[0].body["content"], "the answer");
-        assert_eq!(
-            recorded[0].body["components"],
-            json!([]),
-            "the stop control goes with the answer"
-        );
-    }
-
-    #[tokio::test]
-    async fn only_the_requesters_stop_changes_the_partial_answer_and_controls() {
-        let mut transport = transport("dev");
-        let incoming = transport
-            .routable(
-                &message(json!({})),
-                &receive_span(ChatTransportKind::Discord),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        let gate = SessionGate::new(1);
-        let Admit::Admitted(admission, _, _) = gate.admit(
-            &crate::tests::journal_route(),
-            incoming,
-            crate::collection::Dispositions::new(Vec::new()),
-        ) else {
-            panic!("admitted the question")
-        };
-        let (posted, mut posts) = tokio::sync::mpsc::channel(4);
-        let (endpoint, server) = loopback_observed(
-            vec![
-                (200, json!({"id": "555", "channel_id": "100"}).to_string()),
-                (204, String::new()),
-                (204, String::new()),
-                (200, "{}".into()),
-            ],
-            move |request| posted.try_send(request.body.clone()).unwrap(),
-        );
-        let driver = Arc::new(driver(&endpoint));
-        let (mut policy, sink) = start_stream(Arc::clone(&driver), admission.cancellation());
-        sink.emit(delta("partial", 7));
-        let live = tokio::time::timeout(Duration::from_secs(5), posts.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(live["embeds"][0]["description"], "partial");
-        let button = &live["components"][0]["components"][0];
-        assert_eq!(button["label"], "Stop");
-        for (id, user, expected) in [
-            ("300", "43", CancelOutcome::OtherSubject),
-            ("301", "42", CancelOutcome::Cancelled),
-        ] {
-            let (press, request) = transport
-                .cancel_press(
-                    &json!({
-                        "id": id, "token":"interaction-token-1", "type":3, "channel_id":"100",
-                        "data": {"component_type":2, "custom_id":button["custom_id"]},
-                        "message":{"id":"555"}, "member":{"user":{"id":user}}
-                    }),
-                    &receive_span(ChatTransportKind::Discord),
-                )
-                .unwrap()
-                .unwrap();
-            driver.cancel_button().unwrap().ack(&press).await.unwrap();
-            assert_eq!(posts.recv().await.unwrap(), json!({"type":6}));
-            assert_eq!(gate.cancel(&request).running, expected);
-            assert_eq!(admission.cancellation().source().is_some(), user == "42");
-        }
-        let requests = tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap();
-        policy.terminal(Terminal::Silent).await;
-        for ack in &requests[1..3] {
-            assert_eq!(ack.method, "POST");
-            assert!(!ack.head.to_ascii_lowercase().contains("authorization"));
-        }
-        assert_eq!(
-            requests[1].path,
-            "/api/v10/interactions/300/interaction-token-1/callback"
-        );
-        assert_eq!(requests[3].method, "PATCH");
-        assert_eq!(requests[3].path, "/api/v10/channels/100/messages/555");
-        assert_eq!(
-            requests[3].body["content"],
-            format!("partial\n\n{}", crate::session::STOPPED_REPLY)
-        );
-        assert_eq!(requests[3].body["embeds"], json!([]));
-        assert_eq!(requests[3].body["components"], json!([]));
-    }
-
-    #[tokio::test]
-    async fn an_acknowledgment_token_that_is_not_discords_is_refused() {
-        let driver = driver(UNREACHABLE);
-        let button = driver.cancel_button().expect("Discord has a stop button");
-
-        for ack in [
-            AckToken::Local,
-            AckToken::Telegram {
-                callback_query_id: "9".to_owned(),
-            },
-            AckToken::Discord {
-                interaction_id: "300".to_owned(),
-                interaction_token: "../../channels/100/messages".to_owned(),
-            },
-            AckToken::Discord {
-                interaction_id: "not-a-snowflake".to_owned(),
-                interaction_token: "interaction-token-1".to_owned(),
-            },
-        ] {
-            let refused = button
-                .ack(&CancelPress {
-                    target: target(),
-                    subject: "drn:discord:user::42".to_owned(),
-                    ack,
-                })
-                .await
-                .expect_err("the acknowledgment is refused");
-            assert_eq!(refused.category(), "response");
-        }
-
-        assert!(is_interaction_token("aW50ZXJhY3Rpb246MTIz.abc-_~"));
-        assert!(!is_interaction_token(""));
-        assert!(!is_interaction_token("has space"));
-        assert!(!is_interaction_token("has/slash"));
-    }
-
-    #[test]
-    fn only_this_gateways_button_becomes_a_cancel_request() {
-        let mut transport = transport("elote");
-        transport.identity = TransportIdentity {
-            user_id: Some("999".to_owned()),
-            handle: None,
-        };
-        let press = |overrides: Value| {
-            let mut interaction = json!({
-                "id": "300",
-                "token": "interaction-token-1",
-                "type": 3,
-                "channel_id": "100",
-                "data": { "component_type": 2, "custom_id": "stop:100" },
-                "message": { "id": "555" },
-                "member": { "user": { "id": "42" } },
-            });
-            for (key, value) in overrides.as_object().expect("an object of overrides") {
-                interaction[key] = value.clone();
-            }
-            interaction
-        };
-
-        let span = receive_span(ChatTransportKind::Discord);
-        let (pressed, request) = transport
-            .cancel_press(&press(json!({})), &span)
-            .expect("a well-formed envelope")
-            .expect("this gateway's own button");
-        assert_eq!(request.transport, "elote");
-        assert_eq!(
-            request.place,
-            crate::transport::StopPlace::Key("100".to_owned())
-        );
-        assert_eq!(request.subject, "drn:discord:user::42");
-        assert_eq!(request.via, CancelVia::Button);
-        assert_eq!(pressed.subject, request.subject);
-        assert_eq!(
-            pressed.ack,
-            AckToken::Discord {
-                interaction_id: "300".to_owned(),
-                interaction_token: "interaction-token-1".to_owned(),
-            }
-        );
-        assert_eq!(
-            pressed.target,
-            LivenessTarget::Discord {
-                channel_id: "100".to_owned(),
-                message_id: "555".to_owned(),
-                conversation_id: "100".to_owned(),
-            },
-            "the press names the message the button was on"
-        );
-
-        let direct = press(json!({ "member": null, "user": { "id": "42" } }));
-        assert!(
-            transport
-                .cancel_press(&direct, &span)
-                .expect("a well-formed envelope")
-                .is_some()
-        );
-
-        for ignored in [
-            press(json!({ "type": 2 })),
-            press(json!({ "data": { "component_type": 2, "custom_id": "vote:100" } })),
-            press(json!({ "channel_id": "101" })),
-            press(json!({ "token": null })),
-            press(json!({ "member": { "user": { "id": "999" } } })),
-        ] {
-            assert!(
-                transport
-                    .cancel_press(&ignored, &span)
-                    .expect("a refusal is not a transport failure")
-                    .is_none(),
-                "{ignored} should not stop a run"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_stop_pressed_in_a_thread_names_the_conversation_routing_minted() {
-        let mut transport = transport("elote");
-        transport.identity = TransportIdentity {
-            user_id: Some("999".to_owned()),
-            handle: None,
-        };
-        transport.channels.insert(
-            "100".to_owned(),
-            ChannelShape::Thread {
-                parent: "50".to_owned(),
-            },
-        );
-        let span = receive_span(ChatTransportKind::Discord);
-        let routed = transport
-            .routable(
-                &message(json!({ "guild_id": "300", "mentions": [{ "id": "999" }] })),
-                &span,
-            )
-            .instrument(span.clone())
-            .await
-            .expect("a routable message")
-            .expect("the thread places the message");
-        drop(span);
-        let target = routed.liveness.clone().expect("a live Discord message");
-
-        let (endpoint, server) = loopback(vec![(
-            200,
-            json!({ "id": "555", "channel_id": "100" }).to_string(),
-        )]);
-        driver(&endpoint)
-            .progress()
-            .expect("Discord posts progress messages")
-            .post(&target, &progress_text("Working on it…"), true)
-            .await
-            .expect("the progress message is posted");
-        let recorded = server.await.expect("the stand-in joins");
-        let custom_id = recorded[0].body["components"][0]["components"][0]["custom_id"]
-            .as_str()
-            .expect("the button carries a custom_id")
-            .to_owned();
-
-        let span = receive_span(ChatTransportKind::Discord);
-        let (_, request) = transport
-            .cancel_press(
-                &json!({
-                    "id": "300",
-                    "token": "interaction-token-1",
-                    "type": 3,
-                    "channel_id": "100",
-                    "data": { "component_type": 2, "custom_id": custom_id },
-                    "message": { "id": "555" },
-                    "member": { "user": { "id": "42" } },
-                }),
-                &span,
-            )
-            .expect("a well-formed envelope")
-            .expect("this gateway's own button");
-
-        assert_eq!(
-            request.place,
-            crate::transport::StopPlace::Key(routed.conversation.key())
-        );
-        assert_eq!(routed.conversation.key(), "50:100");
-        assert_eq!(request.via, CancelVia::Button);
-    }
-
-    #[test]
-    fn a_stop_buttons_custom_id_fits_discords_ceiling() {
-        let components = cancel_components(true, &format!("{0}:{0}", u64::MAX));
-        let widest = components[0]["components"][0]["custom_id"]
-            .as_str()
-            .expect("the button carries a custom_id");
-        assert!(widest.starts_with(CANCEL_CUSTOM_ID_PREFIX), "{widest}");
-        assert!(widest.len() <= MAX_CUSTOM_ID_BYTES, "{widest}");
-        assert_eq!(percent_encoded("🍊"), "%F0%9F%8D%8A");
-        assert_eq!(percent_encoded("a-b_c.d~e"), "a-b_c.d~e");
+        assert!(recorded[0].body.get("components").is_none());
     }
 
     #[tokio::test]
@@ -4174,7 +3898,6 @@ mod unit_tests {
             endpoint,
             "test-token".to_owned(),
             MessageContent::Withheld,
-            LivenessSettings::default(),
         )
         .unwrap();
         transport.identity = TransportIdentity {
@@ -4200,10 +3923,10 @@ mod unit_tests {
         transport
             .finish_lookup("100".to_owned(), Some(ChannelShape::Channel))
             .unwrap();
-        let Some(super::TransportEvent::Message(placed)) = transport.pending.pop_front() else {
+        let Some(super::Pending::Message(placed)) = transport.pending.pop_front() else {
             panic!("the resolved channel places the message");
         };
-        let arrival = placed.arrival.unwrap();
+        let arrival = placed.message.arrival.unwrap();
         assert!(arrival.took >= Duration::from_secs(60), "{arrival:?}");
         assert!(
             arrival.elapsed() - arrival.took >= LOOKUP * 2,
@@ -4444,21 +4167,8 @@ mod unit_tests {
 
     #[tokio::test]
     async fn a_routed_message_carries_its_liveness_coordinates() {
-        let identity = TransportIdentity {
-            user_id: Some("999".to_owned()),
-            handle: None,
-        };
         let mut publishing = transport("elote");
-        publishing.identity = identity.clone();
-        let mut quiet = DiscordTransport::new(
-            "elote".to_owned(),
-            UNREACHABLE.to_owned(),
-            "test-token".to_owned(),
-            MessageContent::Withheld,
-            LivenessSettings::default(),
-        )
-        .expect("transport builds");
-        quiet.identity = identity;
+        publishing.identity.user_id = Some("999".to_owned());
 
         let span = receive_span(ChatTransportKind::Discord);
         let routed = publishing
@@ -4475,18 +4185,6 @@ mod unit_tests {
                 conversation_id: "100".to_owned(),
             })
         );
-
-        let span = receive_span(ChatTransportKind::Discord);
-        let routed = quiet
-            .routable(&message(json!({})), &span)
-            .instrument(span.clone())
-            .await
-            .expect("a routable message")
-            .expect("the message still routes");
-        assert!(
-            routed.liveness.is_none(),
-            "liveness off leaves nothing for the policy to render on"
-        );
     }
 
     #[tokio::test]
@@ -4499,9 +4197,7 @@ mod unit_tests {
             Duration::from_millis(7999),
         )));
         driver
-            .progress()
-            .unwrap()
-            .finalize(&progress_message(), &reply)
+            .finalize_in_place(&progress_message(), &reply)
             .await
             .unwrap();
         let posted = server.await.unwrap();

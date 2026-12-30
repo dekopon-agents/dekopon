@@ -50,7 +50,7 @@ pub async fn tool_text(
 }
 
 fn print(shell: &ShellRuntime<BrokerLeg>, script: &str) -> Printed {
-    tracing::info!(target: "dekopon_tui::audit", script, "console manual script");
+    tracing::info!(name: "console.manual.script", target: "dekopon_tui::audit", script, "console.manual.script");
     let mut outcome = shell.run_for_model(script, shell.tool_output());
     if let Some(whole) = outcome.whole.take() {
         let id = shell.invoker.session_trace().to_string();
@@ -58,7 +58,7 @@ fn print(shell: &ShellRuntime<BrokerLeg>, script: &str) -> Printed {
         let (preview, receipt) = whole.settle(kept);
         outcome.output = format!("{preview}\n{receipt}");
     }
-    tracing::info!(target: "dekopon_tui::audit", output = outcome.output.as_str(), exit_code = outcome.exit_code.get(), "console manual output");
+    tracing::info!(name: "console.manual.output", target: "dekopon_tui::audit", output = outcome.output.as_str(), exit_code = outcome.exit_code.get(), "console.manual.output");
     Printed {
         output: outcome.output,
         exit_code: outcome.exit_code,

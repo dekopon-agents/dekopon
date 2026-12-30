@@ -3,7 +3,7 @@ use dekopon_broker_protocol::gateway_control::ConfirmedKey;
 use serde_json::{Value, json};
 
 use crate::{
-    config::{LivenessMode, LivenessSettings, ProgressSurface, ResolvedLiveness},
+    config::{LivenessSettings, ProgressSurface, ResolvedLiveness},
     control::{
         router,
         tests::{AUDIENCE, routes, scope, signing_fixture, stores},
@@ -91,7 +91,6 @@ impl Gateway {
         for liveness in route.indicators.values_mut() {
             *liveness = Arc::new(ResolvedLiveness {
                 settings: LivenessSettings {
-                    mode: LivenessMode::Native,
                     progress: ProgressSurface::Card,
                     ..Default::default()
                 },
@@ -183,6 +182,24 @@ fn commands(rows: &[String]) -> bool {
 
 fn detailed() -> Value {
     json!({"set":{"progressDetail":"detailed"}})
+}
+
+#[tokio::test]
+async fn a_failed_save_points_to_the_current_settings() {
+    let directory = temporary();
+    let gateway = Gateway::start(directory.path()).await;
+    gateway
+        .store
+        .hold_for_test()
+        .execute_batch("PRAGMA query_only = ON")
+        .unwrap();
+    assert_eq!(
+        gateway.patch(&dm(), detailed()).await,
+        (
+            StatusCode::BAD_GATEWAY,
+            "the settings could not be saved; look with `dekopon settings show`".into()
+        )
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -284,6 +301,8 @@ async fn a_room_refuses_every_personal_setting_by_name_and_saves_nothing() {
         (group, "for everyone in this group"),
     ] {
         for (body, named) in [
+            (json!({"set":{"repeatingWakes":"yes"}}), "repeatingWakes"),
+            (json!({"reset":["repeatingWakes"]}), "repeatingWakes"),
             (json!({"set":{"footer":["steps"]}}), "footer"),
             (json!({"set":{"threadModel":"second-model"}}), "threadModel"),
             (

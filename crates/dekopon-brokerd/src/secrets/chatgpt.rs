@@ -131,7 +131,7 @@ impl ChatGptSubscription {
 
     pub(super) fn log_loaded(&self) {
         tracing::info!(
-            event = "broker_chatgpt_credential_loaded",
+            name: "broker.chatgpt.credential.loaded",
             credential = %self.drn,
             path = %self.status.path.display(),
             expires_at = self.status.expires_at,

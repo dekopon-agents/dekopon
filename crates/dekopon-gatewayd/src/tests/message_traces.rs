@@ -1,6 +1,57 @@
 use super::*;
 
 #[test]
+fn conversation_ids_separate_private_histories_and_skip_refused_turns() {
+    let other = "drn:tel:number::16035550100";
+    let journal = temporary();
+    let spans = Messages::of(traced(async {
+        let directory = temporary();
+        let mut replies = listings(2, &["cli-probe.upper"]);
+        replies.extend(listings(1, &[]));
+        let (broker, _) = stub_broker(directory.path(), replies).await;
+        let vendor = memory::vendor(vec![
+            memory::router_answer("first"),
+            memory::router_answer("second"),
+        ])
+        .await;
+        let runner = journaled_runner(
+            broker,
+            Arc::new(memory::Router::new(&vendor)),
+            journal.path(),
+        );
+        let driver = Arc::new(RecordingDriver::default());
+        for sender in [SUBJECT, other, SUBJECT] {
+            run_settled(
+                Arc::clone(&runner),
+                journal_route(),
+                message_from(sender, "hello"),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        assert_eq!(driver.replies(), ["first", "second", UNAUTHORIZED_REPLY]);
+    }));
+    let sessions = spans.named("gateway.session");
+    let calls = spans.named("model.complete");
+    assert_eq!(sessions.len(), 3);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(attribute(sessions[2], "gen_ai.conversation.id"), None);
+    let stems = [SUBJECT, other]
+        .map(|sender| private_conversation_key("dev", "dev", sender).journal_stem());
+    assert_ne!(stems[0], stems[1]);
+    for ((session, call), stem) in sessions.into_iter().zip(calls).zip(stems) {
+        let path = journal.path().join(&stem).with_extension("jsonl");
+        assert_eq!(journal_records(&path).len(), 1);
+        for span in [session, call] {
+            assert_eq!(
+                attribute(span, "gen_ai.conversation.id").as_deref(),
+                Some(stem.as_str())
+            );
+        }
+    }
+}
+
+#[test]
 fn spool_spans_never_record_payload_or_paths() {
     use dekopon_model::asset::DiskBlob;
     let (capture, _guard) = capture_spans();
@@ -178,7 +229,7 @@ fn a_queued_message_links_the_message_that_held_it() {
                     Vec::new(),
                     BTreeMap::new(),
                 ),
-                ResponseEnvelope::capabilities(Vec::new(), Vec::new(), BTreeMap::new()),
+                probe_listing(),
             ],
         )
         .await;
@@ -203,7 +254,7 @@ fn a_queued_message_links_the_message_that_held_it() {
         run_session(
             runner,
             route(model_config()),
-            message_from("drn:tel:number::999", "second"),
+            received(message_from("drn:tel:number::999", "second")),
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
         .await;
@@ -220,6 +271,30 @@ fn a_queued_message_links_the_message_that_held_it() {
             .cloned()
             .collect::<Vec<_>>();
         messages.sort_by_key(|span| span.start_time);
+        for span in &messages {
+            summary(span);
+        }
+        let receipt = exported
+            .0
+            .lock()
+            .iter()
+            .find(|span| span.name == "transport.receive")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            messages[2].span_context.trace_id(),
+            receipt.span_context.trace_id()
+        );
+        assert_eq!(
+            field(summary(&messages[2]), "summary.answered"),
+            Some(&"first turn".into())
+        );
+        let disposition = receipt
+            .events
+            .iter()
+            .find(|event| event.name == "gateway.input.disposition")
+            .unwrap();
+        assert!(field(disposition, "answered_by.trace_id").is_none());
         let messages = messages
             .iter()
             .map(|span| {
@@ -289,6 +364,86 @@ async fn a_stopped_turn_marks_its_stop_reply_delivered_as_cancelled() {
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].field("outcome"), Some("cancelled"));
     assert_eq!(delivered[0].parent(), Some("gateway.session"));
+}
+
+#[test]
+fn the_summary_reports_the_stop_sent_before_the_session_unwinds() {
+    use super::slack_removals::{Reply, ScriptedSlack};
+    use crate::session::STOPPED_REPLY;
+
+    for (response, silent, delivered, id) in [
+        (Some(Reply::Taken), false, true, Some("1700000000.000100")),
+        (None, false, true, None),
+        (
+            Some(Reply::Refused("channel_not_found")),
+            false,
+            false,
+            None,
+        ),
+        (Some(Reply::Taken), true, false, None),
+    ] {
+        let spans = traced(async {
+            let directory = temporary();
+            let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+            let mut runner = runner(broker, ModelScript::forbidden(), 4);
+            let local = Arc::new(RecordingDriver::default());
+            let http = response.map(|reply| ScriptedSlack::start(move |_, _| reply.clone()));
+            let (mut incoming, driver) = match &http {
+                Some(http) => (wakes::slack_message("stop me"), slack(&http.base).driver()),
+                None => (
+                    message("stop me"),
+                    Arc::clone(&local) as Arc<dyn ChatDriver>,
+                ),
+            };
+            if silent {
+                incoming.thread_continuation = Some(slack_thread_continuation(true));
+            }
+            let (model, session) =
+                begin_parked_turn(&mut runner, route(model_config()), incoming, driver).await;
+            assert_eq!(
+                runner
+                    .gate
+                    .cancel(&cancel(SUBJECT, CancelVia::NativeStop))
+                    .running,
+                CancelOutcome::Cancelled
+            );
+            if let Some(http) = &http {
+                http.reached("chat.postMessage", usize::from(!silent)).await;
+            } else {
+                yield_until("the worker posts the Stop", || !local.replies().is_empty()).await;
+            }
+            model.release_next();
+            session.await.unwrap();
+            runner.thread_owner.drain().await;
+            if let Some(http) = http {
+                assert_eq!(http.thread().len(), usize::from(delivered));
+                let posts = http.of("chat.postMessage");
+                assert_eq!(posts.len(), usize::from(!silent));
+                for post in posts {
+                    assert_eq!(post["text"], STOPPED_REPLY);
+                }
+            } else {
+                assert_eq!(local.replies(), [STOPPED_REPLY]);
+            }
+        });
+        let audits = spans
+            .iter()
+            .flat_map(|span| span.events.iter())
+            .filter(|event| event.name == "reply.delivered")
+            .map(|event| field(event, "outcome").unwrap().to_string());
+        assert!(audits.eq(delivered.then_some("cancelled")));
+        let messages = Messages::of(spans);
+        let [message] = messages.named("gateway.message")[..] else {
+            panic!("expected one message");
+        };
+        let row = summary(message);
+        assert_eq!(field(row, "summary.outcome"), Some(&"cancelled".into()));
+        assert_eq!(field(row, "summary.delivered"), Some(&delivered.into()));
+        assert_eq!(field(row, "summary.reply_id"), id.map(Into::into).as_ref());
+        if delivered {
+            assert_eq!(field(row, "summary.answered"), Some(&STOPPED_REPLY.into()));
+        }
+    }
 }
 
 #[tokio::test]
@@ -451,13 +606,8 @@ async fn a_whatsapp_delivery_opens_its_trace_around_the_signature_check() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe binds");
     let address = probe.local_addr().expect("probe address");
     drop(probe);
-    let mut transport = whatsapp_transport(
-        "support-whatsapp",
-        address,
-        "http://127.0.0.1:9",
-        "secret",
-        LivenessSettings::default(),
-    );
+    let mut transport =
+        whatsapp_transport("support-whatsapp", address, "http://127.0.0.1:9", "secret");
     transport
         .connect()
         .await
@@ -514,13 +664,7 @@ async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixe
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = probe.local_addr().unwrap();
     drop(probe);
-    let mut transport = whatsapp_transport(
-        "dev",
-        address,
-        "http://127.0.0.1:9",
-        "secret",
-        liveness_settings(LivenessMode::Off),
-    );
+    let mut transport = whatsapp_transport("dev", address, "http://127.0.0.1:9", "secret");
     transport.connect().await.unwrap();
     let body = serde_json::to_vec(&json!({
         "object": "whatsapp_business_account",
@@ -621,15 +765,10 @@ async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixe
                     .collect();
                 assert_eq!(links, [receipt.span_context.span_id()], "{id}");
             }
-            let recorded = |key: &'static str, value: &'static str| {
-                receipt.events.events.iter().filter(move |event| {
-                    event
-                        .attributes
-                        .iter()
-                        .any(|item| item.key.as_str() == key && item.value.to_string() == value)
-                })
-            };
-            let outcomes: Vec<_> = recorded("event", "gateway_input_disposition")
+            let outcomes: Vec<_> = receipt
+                .events
+                .iter()
+                .filter(|event| event.name == "gateway.input.disposition")
                 .flat_map(|event| &event.attributes)
                 .filter(|item| item.key.as_str() == "outcome")
                 .map(|item| item.value.to_string())
@@ -637,7 +776,15 @@ async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixe
             assert_eq!(outcomes, [outcome], "{id}");
             if index == 2 {
                 assert_eq!(
-                    recorded("audit.event", "gateway.message.received").count(),
+                    receipt
+                        .events
+                        .iter()
+                        .filter(|event| {
+                            field(event, "audit.event").is_some_and(|value| {
+                                value.to_string() == "gateway.message.received"
+                            })
+                        })
+                        .count(),
                     1,
                     "original input event for {id}"
                 );
@@ -658,32 +805,284 @@ async fn whatsapp_multi_message_webhook_exports_distinct_receipts_links_and_mixe
 }
 
 #[tokio::test]
-async fn a_local_request_opens_its_trace_on_the_line_it_arrived_on() {
-    use tokio::io::AsyncWriteExt as _;
-
+async fn a_fauxlack_message_opens_its_trace_at_receipt() {
     let (capture, _subscriber) = capture_spans();
-    let directory = temporary();
-    let socket_path = directory.path().join("dev.sock");
-    let mut transport = crate::transport::local::LocalTransport::new(
-        "dev".to_owned(),
-        socket_path.clone(),
-        [subject()].into(),
-        LivenessSettings::default(),
+    let chat =
+        crate::fauxlack::Fauxlack::from_manifest(include_str!("../../tests/gateway/team.yaml"))
+            .unwrap();
+    let server = chat.server("acme");
+    let mut transport = crate::transport::fauxlack::FauxlackTransport::new(
+        "dev".into(),
+        server.clone(),
+        "udekopon".into(),
     );
-    transport
-        .connect()
+    transport.connect().await.unwrap();
+    let post = server
+        .user("ualice")
+        .post("dalice", "a question")
         .await
-        .expect("the development transport binds");
-    let mut client = tokio::net::UnixStream::connect(&socket_path)
-        .await
-        .expect("a local caller connects");
-    let request = json!({"subject": SUBJECT, "text": "a question"});
-    client
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .expect("the request is written");
-
+        .unwrap();
     let message = next_message(&mut transport).await;
-    let message_id = message.message_id.to_string();
-    assert_trace_opens_at_receipt(&capture, message, "local", &message_id).await;
+    assert_trace_opens_at_receipt(&capture, message, "fauxlack", post.id()).await;
+}
+
+pub(super) fn summary(span: &opentelemetry_sdk::trace::SpanData) -> &opentelemetry::trace::Event {
+    let events: Vec<_> = span
+        .events
+        .iter()
+        .filter(|event| event.name.ends_with(".summary"))
+        .collect();
+    let [event] = events.as_slice() else {
+        panic!("expected one summary for {}: {events:?}", span.name)
+    };
+    assert_eq!(event.name, format!("{}.summary", span.name));
+    assert_eq!(
+        field(event, "summary.outcome").unwrap().to_string(),
+        attribute(span, "outcome").unwrap()
+    );
+    event
+}
+
+pub(super) fn field<'a>(
+    event: &'a opentelemetry::trace::Event,
+    name: &str,
+) -> Option<&'a opentelemetry::Value> {
+    event
+        .attributes
+        .iter()
+        .find(|kv| kv.key.as_str() == name)
+        .map(|kv| &kv.value)
+}
+
+pub(super) fn strings(event: &opentelemetry::trace::Event, name: &str) -> Vec<String> {
+    let Some(opentelemetry::Value::Array(opentelemetry::Array::String(values))) =
+        field(event, name)
+    else {
+        panic!("{name} missing from {event:?}")
+    };
+    values.iter().map(ToString::to_string).collect()
+}
+
+fn priced(mut turn: AssistantTurn, tokens: u64, dollars: f64) -> AssistantTurn {
+    use dekopon_model_token_governor::{Cost, ModelUsage};
+    turn.usage = Some(ModelUsage {
+        total_tokens: Some(tokens),
+        cost: Cost::from_dollars(dollars),
+        ..Default::default()
+    });
+    turn
+}
+
+#[test]
+fn the_summary_counts_checked_failures_and_points_to_the_commands_that_ended_first() {
+    let spans = traced(async {
+        let directory = temporary();
+        let mut responses = vec![ResponseEnvelope::capabilities(
+            Vec::new(),
+            vec!["gh".into(), "rg".into()],
+            BTreeMap::new(),
+        )];
+        for line in ["one\nnext", "two", "three", "four", "five"] {
+            responses.push(rendered("", line, 3));
+        }
+        responses.push(rendered("", "", 1));
+        responses.push(rendered("", "stopped", 130));
+        responses.push(rendered("", "reader closed", 141));
+        let (broker, _observed) = jobs_e2e::host_stub_broker(directory.path(), responses).await;
+        let mut tools = script_call("gh X || true; gh Y; gh Z; true");
+        tools.tool_calls.extend(
+            tool_call(
+                "second",
+                "bash",
+                json!({"command":"gh A; gh B; rg missing; gh stopped; gh pipe; true"}),
+            )
+            .tool_calls,
+        );
+        let model = ModelScript::new([
+            priced(tools, 12, 0.25),
+            priced(answer("the\nanswer"), 8, 0.5),
+        ]);
+        run_settled(
+            runner(broker, model, 4),
+            route(model_config()),
+            message("the\nquestion"),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+    });
+    let row = summary(spans.iter().find(|s| s.name == "gateway.message").unwrap());
+    let delivered = spans
+        .iter()
+        .flat_map(|span| span.events.iter())
+        .find(|event| event.name == "reply.delivered")
+        .unwrap();
+    assert!(row.timestamp >= delivered.timestamp);
+    for (name, value) in [
+        ("asked", "the question".into()),
+        ("answered", "the answer".into()),
+        ("outcome", "answered".into()),
+        ("delivered", true.into()),
+        ("steps", 2_i64.into()),
+        ("tool_calls", 2_i64.into()),
+        ("failed_tool_calls", 0_i64.into()),
+        ("failed_commands", 5_i64.into()),
+        ("exited_nonzero", 1_i64.into()),
+        ("tokens", 20_i64.into()),
+        ("cost_usd", 0.75.into()),
+        ("cost_complete", true.into()),
+    ] {
+        assert_eq!(
+            field(row, &format!("summary.{name}")),
+            Some(&value),
+            "{row:?}"
+        );
+    }
+    assert_eq!(strings(row, "summary.models"), ["portable"]);
+    assert_eq!(
+        strings(row, "summary.failure.commands"),
+        ["gh X", "gh Y", "gh Z"]
+    );
+    assert_eq!(
+        strings(row, "summary.failure.reasons"),
+        ["exit 3: one", "exit 3: two", "exit 3: three"]
+    );
+    let ids = strings(row, "summary.failure.spans");
+    assert_eq!(ids.len(), 3);
+    for (id, arg) in ids.iter().zip(["X", "Y", "Z"]) {
+        let cmd = spans
+            .iter()
+            .find(|s| s.name == "shell.command" && s.span_context.span_id().to_string() == *id)
+            .unwrap();
+        assert!(cmd.end_time <= delivered.timestamp);
+        assert_eq!(
+            attribute(cmd, "shell.command.arguments").unwrap(),
+            json!([arg]).to_string()
+        );
+    }
+}
+
+#[test]
+fn slack_summaries_keep_the_first_post_and_distinguish_unknown_usage_from_zero() {
+    use super::slack_removals::{Reply, ScriptedSlack};
+    for (size, posts) in [(12, 1), (13_000, 2), (0, 0)] {
+        let spans = traced(async {
+            let http = ScriptedSlack::start(move |_, _| {
+                if posts == 0 {
+                    Reply::Refused("channel_not_found")
+                } else {
+                    Reply::Taken
+                }
+            });
+            let directory = temporary();
+            let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+            let response = answer(&"a".repeat(size.max(1)));
+            let model = match posts {
+                2 => ModelScript::new([
+                    priced(script_call("false"), 6, 0.25),
+                    fetch_asset_call(1),
+                    response,
+                ]),
+                1 => ModelScript::new([priced(response, 0, 0.0)]),
+                _ => ModelScript::new([response]),
+            };
+            run_settled(
+                runner(broker, model, 4),
+                route(model_config()),
+                wakes::slack_message("hello"),
+                slack(&http.base).driver(),
+            )
+            .await;
+            let attempts = http.of("chat.postMessage").len();
+            if posts == 0 {
+                assert!(attempts > 0);
+            } else {
+                assert_eq!(attempts, posts);
+            }
+        });
+        let row = summary(spans.iter().find(|s| s.name == "gateway.message").unwrap());
+        assert_eq!(
+            field(row, "summary.reply_id")
+                .map(ToString::to_string)
+                .as_deref(),
+            (posts > 0).then_some("1700000000.000100")
+        );
+        assert_eq!(field(row, "summary.delivered"), Some(&(posts > 0).into()));
+        assert_eq!(
+            field(row, "summary.cost_complete"),
+            Some(&(posts == 1).into())
+        );
+        let (tokens, cost) = match posts {
+            2 => {
+                assert_eq!(field(row, "summary.tool_calls"), Some(&2_i64.into()));
+                assert_eq!(field(row, "summary.failed_tool_calls"), Some(&2_i64.into()));
+                assert_eq!(
+                    field(row, "summary.answered").unwrap().to_string(),
+                    format!("{}…", "a".repeat(199))
+                );
+                (Some(6_i64.into()), Some(0.25.into()))
+            }
+            1 => (Some(0_i64.into()), Some(0.0.into())),
+            _ => (None, None),
+        };
+        assert_eq!(field(row, "summary.tokens"), tokens.as_ref());
+        assert_eq!(field(row, "summary.cost_usd"), cost.as_ref());
+    }
+}
+
+fn received(mut incoming: InboundMessage) -> InboundMessage {
+    incoming.receive_span = tracing::info_span!(parent: None,"transport.receive");
+    incoming
+}
+
+#[test]
+fn a_steered_receipt_names_the_turn_that_took_it() {
+    let spans = traced(async {
+        let directory = temporary();
+        let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let models = InterruptibleModel::new([answer("final")]);
+        let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+        let driver = Arc::new(RecordingDriver::default());
+        let running = tokio::spawn(run_session(
+            Arc::clone(&runner),
+            route(model_config()),
+            received(message("first")),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        ));
+        models.wait_until_entered().await;
+        let mut follow = received(message("second"));
+        follow.message_id = MessageId::Native("second".into());
+        run_session(runner, route(model_config()), follow, driver).await;
+        running.await.unwrap();
+    });
+    let find = |word| {
+        spans
+            .iter()
+            .find(|s| {
+                s.name == "gateway.message" && attribute(s, "outcome").as_deref() == Some(word)
+            })
+            .unwrap()
+    };
+    let answered = find("answered");
+    let steered = find("steered");
+    assert_eq!(
+        field(summary(steered), "summary.asked"),
+        Some(&"second".into())
+    );
+    assert_eq!(
+        field(summary(answered), "summary.answered"),
+        Some(&"final".into())
+    );
+    let receipt = spans
+        .iter()
+        .find(|s| s.span_context.span_id() == steered.parent_span_id)
+        .unwrap();
+    let event = receipt
+        .events
+        .iter()
+        .find(|event| event.name == "gateway.input.disposition")
+        .unwrap();
+    assert_eq!(
+        field(event, "answered_by.trace_id").unwrap().to_string(),
+        answered.span_context.trace_id().to_string()
+    );
 }

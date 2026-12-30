@@ -34,11 +34,10 @@ impl Settings {
         let root = temporary();
         let reviewer = catalog_text(true, Some("reasoning"));
         let planner = reviewer.replace("name: reviewer", "name: planner");
-        fs::write(
+        write_source(
             root.path().join("dekopon.yaml"),
             format!("{reviewer}---\n{planner}"),
-        )
-        .unwrap();
+        );
         let mut document = document(root.path());
         document["broker"]["serverUid"] = json!(crate::current_uid());
         Self { root, document }
@@ -50,7 +49,7 @@ impl Settings {
     }
 
     fn change_something_else(&mut self, model: &str) {
-        self.document["models"][0]["model"] = json!(model);
+        self.document["models"]["local-qwen"]["model"] = json!(model);
         write_config(self.root.path(), &self.document);
     }
 

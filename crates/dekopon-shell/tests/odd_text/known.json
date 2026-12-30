@@ -1,0 +1,30 @@
+[
+  {
+    "reason": "The JSON stream parser emits the numeric prefix before rejecting the rest.",
+    "cases": [
+      {"texts": ["percent"], "places": ["jq-json"], "status": 0, "output": "100\n"},
+      {"texts": ["hex"], "places": ["jq-json"], "status": 0, "output": "0\n"}
+    ]
+  },
+  {
+    "reason": "The shell writes DEL literally and jq escapes it.",
+    "cases": [
+      {"texts": ["delete"], "places": ["jq-pass"], "status": 0, "output": "\"a\u007fb\"\n"}
+    ]
+  },
+  {
+    "reason": "The built-in jq word class excludes letters and combining marks outside ASCII.",
+    "cases": [
+      {"texts": ["accent", "cjk", "cyrillic", "sharp-s"], "places": ["jq-word"], "status": 0, "output": "[]\n"},
+      {"texts": ["combining"], "places": ["jq-word"], "status": 0, "output": "[\"e\"]\n"},
+      {"texts": ["dotted-i"], "places": ["jq-word"], "status": 0, "output": "[\"i\"]\n"}
+    ]
+  },
+  {
+    "reason": "The shell preserves the written exponent where jq normalizes it.",
+    "cases": [
+      {"texts": ["scientific"], "places": ["jq-json", "jq-number", "jq-pass"], "status": 0, "output": "1e3\n"},
+      {"texts": ["json-numbers"], "places": ["jq-json", "jq-pass"], "status": 0, "output": "[1.0,1e2,100000000000000000001]\n"}
+    ]
+  }
+]

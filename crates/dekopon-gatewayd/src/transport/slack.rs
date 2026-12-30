@@ -1,7 +1,6 @@
 mod call;
 pub(crate) mod card;
 mod cell;
-pub(crate) mod marks;
 mod message;
 mod missed;
 pub(crate) mod plan;
@@ -10,6 +9,11 @@ mod reactions;
 mod removal;
 mod request;
 mod stream;
+
+use super::{
+    catchup, marks,
+    receipt::{self, Attempt, Sending},
+};
 
 use call::{Call, Failed, Pauses, Retry};
 pub(crate) use message::Sent;
@@ -44,18 +48,17 @@ use tracing::{Instrument as _, Span};
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
-    config::{SLACK_ENDPOINT, SlackExperience},
+    config::SLACK_ENDPOINT,
     progress::ProgressText,
     session::SessionCancellation,
     transport::{
-        AckToken, Arrival, AssetFetcher, CancelButton, CancelPress, CancelRequest, ChatDriver,
-        ChatHistory, ChatTransport, InboundMessage, InboundReaction, LivenessTarget,
-        MAX_INBOUND_TEXT_BYTES, MessageId, MessageRef, MoveHistory, MoveLookup, MoveMarker,
-        MoveScan, MovedFrom, NativeStatus, OutboundReply, PostFate, ProgressLimits,
-        ProgressMessage, ReplyTarget, SeenIds, SlackRoomText, Status, StatusText, SteerAck,
-        StopPlace, ThreadClaim, ThreadContinuation, ThreadOwnership, TransportError,
-        TransportEvent, TransportIdentity, asset_buffer, bound_inbound, credential_client,
-        floor_boundary,
+        Arrival, AssetFetcher, CancelRequest, ChatDriver, ChatHistory, ChatTransport,
+        InboundMessage, InboundReaction, LivenessTarget, MAX_INBOUND_TEXT_BYTES, MessageId,
+        MessageRef, MoveHistory, MoveLookup, MoveMarker, MoveScan, MovedFrom, NativeStatus,
+        OutboundReply, PostFate, ProgressLimits, ProgressMessage, ReplyTarget, SeenIds,
+        SlackRoomText, Status, StatusText, SteerAck, StopPlace, ThreadClaim, ThreadContinuation,
+        ThreadOwnership, TransportError, TransportEvent, TransportIdentity, asset_buffer,
+        bound_inbound, credential_client, floor_boundary,
         limits::slack::{
             ATTACHMENTS_PER_REPLY, MARKDOWN_MAX_CHARS, MAX_ATTACHMENTS, MAX_IMAGE_BLOCKS,
             NOTIFICATION_MAX_LENGTH, PLAIN_MAX_CHARS,
@@ -80,7 +83,6 @@ const PROGRESS_MIN_EDIT_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_READER_STOPS: usize = 64;
 const MAX_PROGRESS_COOLDOWN: Duration = Duration::from_secs(60);
 const DEFAULT_PROGRESS_COOLDOWN: Duration = Duration::from_secs(5);
-const CANCEL_ACTION_ID: &str = "dekopon-cancel";
 const MAX_TRACKED_REACTIONS: usize = 256;
 const MAX_TRACKED_CHANNEL_KINDS: usize = 512;
 const HISTORY_PAGE_LIMIT: usize = 200;
@@ -127,7 +129,12 @@ struct Observation {
     catchup: Option<SystemTime>,
 }
 
+#[cfg(test)]
+pub(crate) const DELIVERY_PROBE: &str = r#"{"type":"test_probe"}"#;
+
 struct Socket {
+    #[cfg(test)]
+    probe: Option<tokio::sync::oneshot::Receiver<super::PendingDelivery>>,
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
     first_envelope: Option<UnixMillis>,
 }
@@ -143,7 +150,8 @@ pub(crate) struct SlackTransport {
     http: reqwest::Client,
     replier: Arc<SlackReplier>,
     socket: Option<Socket>,
-    look: Option<missed::Look>,
+    look: Option<catchup::Look<missed::Chat>>,
+    look_kinds: <missed::Chat as catchup::Readback>::Cache,
     mark_flush: Option<BoxFuture<'static, ()>>,
     identity: TransportIdentity,
     team_id: Option<String>,
@@ -153,7 +161,6 @@ pub(crate) struct SlackTransport {
     pending: VecDeque<TransportEvent>,
     reader_stops: dekopon_concurrency::Receiver<ReaderStop>,
     late_forwards: Tracked<LateForward>,
-    experience: SlackExperience,
     deadline: Duration,
     thread_ownership: Arc<SlackThreadOwnership>,
     generation: Option<crate::gateway::CurrentGeneration>,
@@ -165,7 +172,6 @@ impl SlackTransport {
         endpoint: String,
         app_token: String,
         bot_token: String,
-        experience: SlackExperience,
     ) -> Result<Self, TransportError> {
         let http = credential_client(SLACK_REQUEST_TIMEOUT)
             .build()
@@ -178,12 +184,11 @@ impl SlackTransport {
             app_token: Redacted::new(app_token),
             http: http.clone(),
             replier: Arc::new(SlackReplier {
-                marks: Arc::new(marks::Marks::new(&name)),
+                marks: Arc::new(marks::Marks::new(marks::Service::Slack, &name)),
                 name,
                 endpoint,
                 bot_token: Redacted::new(bot_token),
                 http,
-                experience,
                 agent_status_available: AtomicBool::new(true),
                 assistant_status_available: AtomicBool::new(true),
                 reaction_available: AtomicBool::new(true),
@@ -207,6 +212,7 @@ impl SlackTransport {
             }),
             socket: None,
             look: None,
+            look_kinds: Default::default(),
             mark_flush: None,
             identity: TransportIdentity::default(),
             team_id: None,
@@ -216,7 +222,6 @@ impl SlackTransport {
             pending: VecDeque::new(),
             reader_stops,
             late_forwards: Tracked::new(LATE_FORWARD_CAPACITY),
-            experience,
             deadline: LIVENESS_DEADLINE,
             thread_ownership,
             generation: None,
@@ -276,36 +281,41 @@ impl SlackTransport {
         let opened = (SystemTime::now(), tokio::time::Instant::now());
         let team = self.team_id.as_deref().ok_or(TransportError::Response)?;
         let saved = self.replier.marks.snapshot_for_look(team, opened);
-        self.look = Some(missed::Look::open(
+        self.look = Some(catchup::Look::open(
             self.look.take(),
             saved,
             opened,
             &self.name,
+            team,
         ));
+        self.look_kinds.clear();
         Ok(())
     }
 
     async fn pump(&mut self) -> Result<(), TransportError> {
         let deadline = self.deadline;
         let socket = self.socket.as_mut().ok_or(TransportError::Closed)?;
+        #[cfg(test)]
+        if let Some(probe) = socket.probe.take() {
+            let pending = timeout(deadline, probe).await.unwrap().unwrap();
+            socket
+                .stream
+                .send(Message::binary(serde_json::to_vec(&pending).unwrap()))
+                .await
+                .unwrap();
+        }
         let frame = tokio::select! {
             biased;
             released = async {
                 match &mut self.look {
-                    Some(look) => look.next(&self.replier).await,
+                    Some(look) => look.next(&self.replier, &mut self.look_kinds).await,
                     None => std::future::pending().await,
                 }
             } => {
                 self.release_look(released).await?;
                 return Ok(());
             }
-            () = self.replier.marks.changes(), if self.mark_flush.is_none() => {
-                let slack = Arc::clone(&self.replier);
-                self.mark_flush = Some(Box::pin(async move { slack.checkpoint_marks().await }));
-                return Ok(());
-            }
-            Some(()) = futures_util::future::OptionFuture::from(self.mark_flush.as_mut()) => {
-                self.mark_flush = None;
+            () = self.replier.marks.flush_on_change(&mut self.mark_flush) => {
                 return Ok(());
             }
             Some(stop) = self.reader_stops.recv() => {
@@ -333,6 +343,13 @@ impl SlackTransport {
                 return Err(TransportError::Closed);
             }
         };
+        #[cfg(test)]
+        if frame.as_str() == DELIVERY_PROBE {
+            let (reply, probe) = tokio::sync::oneshot::channel();
+            socket.probe = Some(probe);
+            self.pending.push_back(TransportEvent::Probe(reply));
+            return Ok(());
+        }
         let read_at = UnixMillis::now();
         let frame =
             serde_json::from_str::<Value>(&frame).map_err(TransportError::MalformedResponse)?;
@@ -370,99 +387,12 @@ impl SlackTransport {
             if let Some(press) = self.question_press(&frame, &received)? {
                 self.pending
                     .push_back(TransportEvent::Question(Box::new(press)));
-                return Ok(());
             }
-            return self
-                .cancel_pressed(&frame)
-                .instrument(received.clone())
-                .await;
+            return Ok(());
         }
         self.accept_observed(&frame, &received, observed)
             .instrument(received.clone())
             .await
-    }
-
-    async fn cancel_pressed(&mut self, frame: &Value) -> Result<(), TransportError> {
-        let Some((press, request)) = self.cancel_press(frame)? else {
-            return Ok(());
-        };
-        let replier = Arc::clone(&self.replier);
-        let Some(button) = ChatDriver::cancel_button(&*replier) else {
-            return Ok(());
-        };
-        if let Err(error) = button.ack(&press).await {
-            dekopon_core::warn_event!(
-                event: "gateway_progress_degraded",
-                class: error.category(),
-                error: &error,
-                transport = %self.name,
-                surface = "cancel-ack"
-            );
-        }
-        self.pending
-            .push_back(TransportEvent::CancelRequested(request));
-        Ok(())
-    }
-
-    fn cancel_press(
-        &self,
-        frame: &Value,
-    ) -> Result<Option<(CancelPress, CancelRequest)>, TransportError> {
-        let payload = &frame["payload"];
-        if payload["type"].as_str() != Some("block_actions") {
-            return Ok(None);
-        }
-        let Some(envelope_id) = frame["envelope_id"].as_str() else {
-            return Ok(None);
-        };
-        let Some(conversation_id) = payload["actions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|action| action["action_id"].as_str() == Some(CANCEL_ACTION_ID))
-            .and_then(|action| action["value"].as_str())
-            .filter(|value| !value.is_empty())
-        else {
-            return Ok(None);
-        };
-        let (Some(channel), Some(user), Some(message_ts)) = (
-            payload["channel"]["id"].as_str(),
-            payload["user"]["id"].as_str(),
-            payload["message"]["ts"].as_str(),
-        ) else {
-            return Ok(None);
-        };
-        let Some(team) = payload["team"]["id"].as_str().or(self.team_id.as_deref()) else {
-            return Ok(None);
-        };
-        let thread_ts = payload["message"]["thread_ts"]
-            .as_str()
-            .unwrap_or(message_ts);
-        let subject = Subject::slack_user(team, user)
-            .map_err(TransportError::Subject)?
-            .to_string();
-        Ok(Some((
-            CancelPress {
-                target: LivenessTarget::Slack {
-                    channel_id: channel.to_owned(),
-                    thread_ts: thread_ts.to_owned(),
-                    message_ts: message_ts.to_owned(),
-                    initiator_user_id: user.to_owned(),
-                    initiator_team_id: team.to_owned(),
-                    conversation_id: conversation_id.to_owned(),
-                },
-                subject: subject.clone(),
-                ack: AckToken::Slack {
-                    envelope_id: envelope_id.to_owned(),
-                },
-            },
-            CancelRequest {
-                transport: self.name.clone(),
-                place: StopPlace::Key(conversation_id.to_owned()),
-                subject,
-                via: CancelVia::Button,
-            },
-        )))
     }
 
     fn observe_receipt(&mut self, frame: &Value, received: &Span) -> Option<Observation> {
@@ -484,7 +414,7 @@ impl SlackTransport {
             if let Some(parent) = first.trace
                 && let Err(error) = dekopon_telemetry::parent_remote(received, parent)
             {
-                tracing::debug!(%error, "failed to join Slack receipt trace");
+                tracing::debug!(name: "gateway.slack.receipt.trace.join.failed", %error, detail = "failed to join Slack receipt trace", "gateway.slack.receipt.trace.join.failed");
             }
             return Some(first.observation.clone());
         }
@@ -573,9 +503,7 @@ impl SlackTransport {
         if event["type"].as_str() == Some("reaction_added") {
             self.reaction_added(&team, payload, received, observed)
                 .await?;
-        } else if self.experience == SlackExperience::Agent
-            && event["type"].as_str() == Some("agent_session_stopped")
-        {
+        } else if event["type"].as_str() == Some("agent_session_stopped") {
             if let Some(stopped) = self.session_stopped(&team, event)? {
                 self.pending
                     .push_back(TransportEvent::CancelRequested(stopped));
@@ -592,7 +520,7 @@ impl SlackTransport {
                         received.record("message.id", message.message_id.to_string().as_str());
                         self.remember_for_late_forward(&team, event, &message);
                         let result = match &mut self.look {
-                            Some(look) => look.hold(message),
+                            Some(look) => look.hold(Box::new(message)),
                             None => Err(Box::new(message)),
                         };
                         if let Err(message) = result {
@@ -605,46 +533,49 @@ impl SlackTransport {
         Ok(())
     }
 
-    async fn release_look(&mut self, released: missed::Released) -> Result<(), TransportError> {
+    async fn release_look(
+        &mut self,
+        released: catchup::Released<SlackChannelKind, InboundMessage>,
+    ) -> Result<(), TransportError> {
         let team = self.team_id.clone().ok_or(TransportError::Response)?;
-        let missed::Released {
+        let catchup::Released {
             chat,
-            kind,
-            rows,
+            history,
             mut live,
             opened,
         } = released;
-        for mut row in rows {
-            row["channel"] = json!(chat.channel);
-            row["channel_type"] = json!(kind.channel_type());
-            let received = receive_span(ChatTransportKind::Slack);
-            let observed = Some(Observation {
-                received_at: opened.1,
-                invitations: Arc::default(),
-                catchup: Some(opened.0),
-            });
-            match self
-                .routable_observed(&team, &row, &received, observed)
-                .instrument(received.clone())
-                .await
-            {
-                Ok(Some(message)) => {
-                    received.record("message.id", message.message_id.native_id());
-                    live.push(message);
+        if let Some((kind, rows)) = history {
+            for mut row in rows {
+                row["channel"] = json!(chat.channel);
+                row["channel_type"] = json!(kind.channel_type());
+                let received = receive_span(ChatTransportKind::Slack);
+                let observed = Some(Observation {
+                    received_at: opened.1,
+                    invitations: Arc::default(),
+                    catchup: Some(opened.0),
+                });
+                match self
+                    .routable_observed(&team, &row, &received, observed)
+                    .instrument(received.clone())
+                    .await
+                {
+                    Ok(Some(message)) => {
+                        received.record("message.id", message.message_id.native_id());
+                        live.push(message);
+                    }
+                    Ok(None) => {}
+                    Err(error) => dekopon_core::warn_event!(
+                        event: "gateway_slack_catchup_row_ignored",
+                        class: error.category(),
+                        error: &error,
+                        transport = %self.name,
+                        channel = %chat.channel,
+                    ),
                 }
-                Ok(None) => {}
-                Err(error) => dekopon_core::warn_event!(
-                    event: "gateway_slack_catchup_row_ignored",
-                    class: error.category(),
-                    error: &error,
-                    transport = %self.name,
-                    channel = %chat.channel,
-                ),
             }
         }
-
         live.sort_by(|a, b| a.message_id.native_id().cmp(&b.message_id.native_id()));
-        self.pending.push_back(TransportEvent::SlackCatchup {
+        self.pending.push_back(TransportEvent::Catchup {
             transport: self.name.clone(),
             chat,
             opened: opened.1,
@@ -688,7 +619,7 @@ impl SlackTransport {
         {
             Ok(body) => body,
             Err(error) => {
-                tracing::debug!(event = "gateway_follow_reaction_ignored", cause = "message-unresolved", error = %error, "gateway.follow.reaction.ignored");
+                tracing::debug!(name: "gateway.follow.reaction.ignored", cause = "message-unresolved", error = %error, "gateway.follow.reaction.ignored");
                 return Ok(());
             }
         };
@@ -858,21 +789,19 @@ impl SlackTransport {
         let mentions_agent =
             explicitly_addressed || user_mentions(&poster_text).any(|id| Some(id) == bot);
         let mentions_only_others = !mentions_agent && mentions_another_user(&poster_text, bot);
-        let continuation = (kind != ConversationKind::DirectMessage
-            && self.experience == SlackExperience::Agent)
-            .then(|| {
-                let claim = ThreadClaim::Slack {
-                    team_id: team.to_owned(),
-                    channel_id: channel.to_owned(),
-                    thread_ts: root_ts.clone(),
-                    user_id: user.to_owned(),
-                };
-                let inherited = !mentions_agent
-                    && !ambient
-                    && !mentions_only_others
-                    && self.thread_ownership.owns(&claim);
-                ThreadContinuation { claim, inherited }
-            });
+        let continuation = (kind != ConversationKind::DirectMessage).then(|| {
+            let claim = ThreadClaim::Slack {
+                team_id: team.to_owned(),
+                channel_id: channel.to_owned(),
+                thread_ts: root_ts.clone(),
+                user_id: user.to_owned(),
+            };
+            let inherited = !mentions_agent
+                && !ambient
+                && !mentions_only_others
+                && self.thread_ownership.owns(&claim);
+            ThreadContinuation { claim, inherited }
+        });
         // The thread becomes its asker's only once their turn starts, and until then a plain stop
         // must still reach the request that waits for a place.
         let stop = thread_ts.is_some()
@@ -893,11 +822,7 @@ impl SlackTransport {
         if kind != ConversationKind::DirectMessage {
             // Slack sends a mention twice, and only the first is read, so a line that goes on
             // untagged would hide its own mention.
-            addressed = match self.experience {
-                SlackExperience::Agent => mentions_agent,
-                SlackExperience::Classic if followable => mentions_agent,
-                SlackExperience::Classic => explicitly_addressed,
-            };
+            addressed = mentions_agent;
             let inherited = thread_continuation
                 .as_ref()
                 .is_some_and(|continuation| continuation.inherited);
@@ -905,25 +830,24 @@ impl SlackTransport {
                 return Ok(None);
             }
         }
-        let reply_thread = match (kind, self.experience) {
-            (ConversationKind::DirectMessage, SlackExperience::Classic) => None,
-            _ => Some(root_ts.clone()),
-        };
+        let reply_thread = Some(root_ts.clone());
         // The joined thread must come from reply_thread, not thread_ts, since Slack omits thread_ts
         // on a thread's own opening message, which would misfile that first turn if read directly.
         conversation.thread.clone_from(&reply_thread);
         let subject = AttestedSubject::one(subject).map_err(TransportError::Subject)?;
         self.seen.insert(delivery_key);
         record_conversation(received, &conversation);
-        // The conversation key is minted once and carried rather than re-derived, since a Stop
-        // button spelling it a second way would name no session at all.
         let conversation_id = conversation.key();
         let tracking = crate::message_status::Tracking::default();
         if let Some(opened) = catchup {
-            tracking.missed_at(opened);
+            tracking.missed_at(marks::Service::Slack, opened);
         }
-        if let Some(line) = self.replier.marks.line(channel, posted_in, &root_ts, ts) {
-            tracking.slack_line(line);
+        if let Some(line) = self
+            .replier
+            .marks
+            .slack_line(channel, posted_in, &root_ts, ts)
+        {
+            tracking.mark_line(line);
         }
         Ok(Some(InboundMessage {
             trigger_instructions: trigger_instructions.map(SlackTrigger::Message),
@@ -932,7 +856,9 @@ impl SlackTransport {
             subject,
             conversation,
             message_id: MessageId::Native(ts.to_owned()),
+            comment: None,
             control_text: Some(projection.control),
+            request_name: None,
             slack_private_follow: false,
             // Any private-channel turn carries its room text, since its turn may start the follow
             // that makes its thread a room, and that room's journal must begin with it.
@@ -1030,7 +956,9 @@ impl SlackTransport {
             conversation: late.conversation,
             message_id: MessageId::Native(ts.to_owned()),
             text: bound_inbound(text.trim_start_matches('\n')),
+            comment: None,
             control_text: Some(bound_inbound(control.trim_start_matches('\n'))),
+            request_name: None,
             slack_private_follow: false,
             slack_room_text: None,
             assets,
@@ -1108,7 +1036,7 @@ impl SlackTransport {
         &mut self,
         channel: &str,
     ) -> Result<SlackChannelKind, ChannelKindLookupError> {
-        if channel.is_empty() || !channel.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        if !valid_channel(channel) {
             return Err(ChannelKindLookupError::InvalidChannelId);
         }
         const METHOD: &str = "conversations.info";
@@ -1269,7 +1197,7 @@ impl ChannelKindLookupError {
             return;
         }
         tracing::debug!(
-            event = "gateway_conversation_unresolved",
+            name: "gateway.conversation.unresolved",
             transport = "slack",
             cause,
             cause_type,
@@ -1279,7 +1207,7 @@ impl ChannelKindLookupError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-enum SlackChannelKind {
+pub(super) enum SlackChannelKind {
     Im,
     Mpim,
     Channel,
@@ -1322,7 +1250,7 @@ impl SlackChannelKind {
         }
     }
 
-    const fn conversation_kind(self, threaded: bool) -> ConversationKind {
+    pub(super) const fn conversation_kind(self, threaded: bool) -> ConversationKind {
         match (self, threaded) {
             (Self::Im, _) => ConversationKind::DirectMessage,
             (Self::Mpim, _) => ConversationKind::GroupDirectMessage,
@@ -1354,6 +1282,8 @@ async fn open_socket(url: &str) -> Result<Socket, TransportError> {
         }
     }
     Ok(Socket {
+        #[cfg(test)]
+        probe: None,
         stream: socket,
         first_envelope: None,
     })
@@ -1420,8 +1350,16 @@ impl ChatTransport for SlackTransport {
     }
 
     fn thread_ownership(&self) -> Option<Arc<dyn ThreadOwnership>> {
-        (self.experience == SlackExperience::Agent)
-            .then(|| Arc::clone(&self.thread_ownership) as Arc<dyn ThreadOwnership>)
+        Some(Arc::clone(&self.thread_ownership) as Arc<dyn ThreadOwnership>)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PlanBlockId(u64);
+
+impl PlanBlockId {
+    fn for_message(self, message_ts: &str) -> String {
+        format!("dekopon-steps-{message_ts}-{}", self.0)
     }
 }
 
@@ -1431,7 +1369,6 @@ pub(crate) struct SlackReplier {
     endpoint: String,
     bot_token: Redacted<String>,
     http: reqwest::Client,
-    experience: SlackExperience,
     agent_status_available: AtomicBool,
     assistant_status_available: AtomicBool,
     reaction_available: AtomicBool,
@@ -1454,18 +1391,6 @@ pub(crate) struct TextPosts<'a> {
 }
 
 impl TextPosts<'_> {
-    pub(crate) fn fits_update(&self) -> bool {
-        fits_update(&self.reply.text) && tables_fit(&self.reply.text)
-    }
-
-    pub(crate) fn needs_split(&self) -> bool {
-        match self.parts().as_slice() {
-            [] => false,
-            [only] => only.form == Form::Plain && !fits_update(&only.text),
-            [_, _, ..] => true,
-        }
-    }
-
     fn fits_a_share(&self) -> bool {
         match self.parts().as_slice() {
             [] => true,
@@ -1498,7 +1423,7 @@ impl TextPosts<'_> {
         self,
         target: &ReplyTarget,
         stop: &CancelSignal,
-        sent: &mut Sent,
+        sent: &mut Sent<'_>,
     ) -> Result<(), TransportError> {
         let text = &self.reply.text;
         let mut parts = self.parts();
@@ -1510,27 +1435,32 @@ impl TextPosts<'_> {
                 form: Form::Blocks,
             });
         }
-        let mut confirmed = 0;
         for part in &parts {
             let posted = match part.form {
-                Form::Blocks => {
-                    self.post_blocks(target, part, stop, &mut confirmed, sent)
-                        .await
-                }
+                Form::Blocks => self.post_blocks(target, part, stop, sent).await,
                 Form::Plain => {
                     dekopon_core::warn_event!(
                         event: "gateway_slack_answer_plain",
                         class: "table-limits"
                     );
-                    self.post_plain(target, part, stop, &mut confirmed, sent)
-                        .await
+                    self.post_plain(target, part, stop, sent).await
                 }
             };
-            match posted {
-                Ok(()) => confirmed = part.source.end,
-                Err(failure) => return Err(failure.after(confirmed)),
+            if let Err(failure) = posted {
+                match &failure {
+                    PostFailure::Lost(PostFate::Refused, _) => {}
+                    PostFailure::Lost(PostFate::Unconfirmed, _) | PostFailure::Stopped => {
+                        sent.receipt.refusals_reported();
+                    }
+                }
+                let error = failure.into_error();
+                sent.receipt
+                    .sending(receipt::Part::Words(part.source.end))
+                    .mark(error.fate().into());
+                return Err(error);
             }
         }
+        sent.receipt.refusals_reported();
         Ok(())
     }
 
@@ -1539,20 +1469,20 @@ impl TextPosts<'_> {
         target: &ReplyTarget,
         part: &Part,
         stop: &CancelSignal,
-        confirmed: &mut usize,
-        sent: &mut Sent,
+        sent: &mut Sent<'_>,
     ) -> Result<(), PostFailure> {
         let last = part.source.end == self.reply.text.len();
         let footer = self.reply.footer.as_ref().filter(|_| last);
         let tables = Tables::of(&part.text);
         let formatting = Formatting::Blocks(footer, tables);
-        let mut posted = self.post(target, &part.text, formatting, stop, sent).await;
+        let words = (part.text.as_str(), part.source.end);
+        let mut posted = self.post(target, words, formatting, stop, sent).await;
         if tables == Tables::Wrapped
             && let Some(code) = posted.as_ref().err().and_then(PostFailure::refusal)
         {
             warn_table_refused(code);
             let formatting = Formatting::Blocks(footer, Tables::Markdown);
-            posted = self.post(target, &part.text, formatting, stop, sent).await;
+            posted = self.post(target, words, formatting, stop, sent).await;
         }
         let refusal = posted.as_ref().err().and_then(PostFailure::refusal);
         if let Some(code) = refusal
@@ -1563,7 +1493,7 @@ impl TextPosts<'_> {
                 class: "refused",
                 slack.error = &*code.logged()
             );
-            return self.post_plain(target, part, stop, confirmed, sent).await;
+            return self.post_plain(target, part, stop, sent).await;
         }
         posted
     }
@@ -1573,8 +1503,7 @@ impl TextPosts<'_> {
         target: &ReplyTarget,
         part: &Part,
         stop: &CancelSignal,
-        confirmed: &mut usize,
-        sent: &mut Sent,
+        sent: &mut Sent<'_>,
     ) -> Result<(), PostFailure> {
         let content_end = part.text.trim_end().len();
         let mut posts: Vec<_> = super::message_parts(
@@ -1598,9 +1527,8 @@ impl TextPosts<'_> {
             last.push_str(FORMATTING_DROPPED);
         }
         for (text, shown) in posts {
-            self.post(target, &text, Formatting::Plain, stop, sent)
+            self.post(target, (&text, shown), Formatting::Plain, stop, sent)
                 .await?;
-            *confirmed = shown;
         }
         Ok(())
     }
@@ -1623,6 +1551,7 @@ enum Form {
 enum Formatting<'a> {
     Blocks(Option<&'a crate::progress::Footer>, Tables),
     Plain,
+    Literal,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1654,15 +1583,11 @@ impl PostFailure {
         }
     }
 
-    fn after(self, confirmed: usize) -> TransportError {
+    fn into_error(self) -> TransportError {
         match self {
-            Self::Stopped => TransportError::AnswerStopped { confirmed },
-            Self::Lost(fate, source) => TransportError::Undelivered {
-                confirmed,
-                fate,
-                files: PostFate::Refused,
-                source: Box::new(source),
-            },
+            Self::Stopped => TransportError::AnswerStopped,
+            Self::Lost(PostFate::Refused, error) => error,
+            Self::Lost(PostFate::Unconfirmed, error) => TransportError::Unclear(Box::new(error)),
         }
     }
 }
@@ -1709,12 +1634,20 @@ fn fits_update(text: &str) -> bool {
 }
 
 fn notification_text(text: &str) -> &str {
+    notification_prefix(text, NOTIFICATION_MAX_LENGTH)
+}
+
+fn notification_prefix(text: &str, limit: usize) -> &str {
     let mut length = 0;
     let cut = text.char_indices().find_map(|(offset, character)| {
         length += slack_length(character);
-        (length > NOTIFICATION_MAX_LENGTH).then_some(offset)
+        (length > limit).then_some(offset)
     });
     &text[..cut.unwrap_or(text.len())]
+}
+
+pub(crate) fn notification_length(text: &str) -> usize {
+    text.chars().map(slack_length).sum()
 }
 
 // Slack counts `&` as `&amp;` and an emoji as its name, and 60 allows for a long one.
@@ -1735,10 +1668,6 @@ const fn slack_length(character: char) -> usize {
         | '\u{1f000}'..='\u{1faff}' => 60,
         _ => 1,
     }
-}
-
-fn tables_fit(text: &str) -> bool {
-    Table::scan(text).iter().all(|table| table.fits)
 }
 
 fn smaller_markdown_budget(
@@ -1784,10 +1713,8 @@ fn smaller_markdown_budget(
     budget
 }
 
-// The most characters of `text` whose markdown, once its bare list markers are escaped, still
-// fits a block.
 fn escaped_budget(text: &str) -> Option<usize> {
-    let escapes = list_marker_escapes(text);
+    let escapes = marker_escapes(text);
     text.chars()
         .nth(MARKDOWN_MAX_CHARS - escapes.len().min(MARKDOWN_MAX_CHARS))?;
     let mut pending = escapes.iter().peekable();
@@ -1989,35 +1916,12 @@ fn delimiter_columns(line: &str) -> Option<Vec<Align>> {
     Some(columns)
 }
 
-impl SlackReplier {
-    pub(crate) async fn restore_marks(
-        &self,
-        store: Arc<crate::store::DurableStore>,
-    ) -> Result<(), crate::store::StoreFailed> {
-        self.marks.restore(store).await
-    }
-
-    pub(crate) fn hold_cut(&self, posts: Vec<marks::Post>) {
-        self.marks.hold_cut(posts);
-    }
-
-    pub(crate) fn holds_live_for_catchup(&self) -> bool {
-        self.marks.holds_live()
-    }
-
-    pub(crate) fn open_caught_up_chat(&self, chat: &marks::ChatKey, opened: tokio::time::Instant) {
-        self.marks.open_chat(chat, opened);
-    }
-
-    pub(crate) async fn checkpoint_marks(&self) {
-        match self.marks.checkpoint().await {
-            Ok(()) | Err(crate::store::StoreFailed) => {}
-        }
-    }
-}
-
 #[async_trait]
 impl ChatDriver for SlackReplier {
+    fn catchup_marks(&self) -> Option<&Arc<marks::Marks>> {
+        Some(&self.marks)
+    }
+
     fn slack(&self) -> Option<&SlackReplier> {
         Some(self)
     }
@@ -2041,27 +1945,38 @@ impl ChatDriver for SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
+        let mut receipt = receipt::Receipt::of(&reply);
+        self.send(target, reply, &mut receipt).await
+    }
+
+    async fn send(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        receipt: &mut receipt::Receipt,
+    ) -> Result<(), TransportError> {
         let stop = ShareStop {
             signal: &CancelSignal::never(),
             session: None,
         };
-        self.send_and_find(target, reply, stop).await
+        self.send_and_find(target, reply, stop, &mut Sent::new(receipt))
+            .await
     }
 
     fn status(&self) -> Option<&dyn NativeStatus> {
-        (self.experience == SlackExperience::Agent
-            && self.agent_status_available.load(Ordering::Acquire))
-        .then_some(self as &dyn NativeStatus)
+        self.agent_status_available
+            .load(Ordering::Acquire)
+            .then_some(self as &dyn NativeStatus)
     }
 
     fn session_status_renewal(&self) -> Option<Duration> {
-        (self.experience == SlackExperience::Agent).then_some(SESSION_STATUS_RENEWAL)
+        Some(SESSION_STATUS_RENEWAL)
     }
 
     fn status_text(&self) -> Option<&dyn StatusText> {
-        (self.experience == SlackExperience::Agent
-            && self.assistant_status_available.load(Ordering::Acquire))
-        .then_some(self as &dyn StatusText)
+        self.assistant_status_available
+            .load(Ordering::Acquire)
+            .then_some(self as &dyn StatusText)
     }
 
     fn progress(&self) -> Option<&dyn ProgressMessage> {
@@ -2078,10 +1993,6 @@ impl ChatDriver for SlackReplier {
         self.reaction_available
             .load(Ordering::Acquire)
             .then_some(self as &dyn SteerAck)
-    }
-
-    fn cancel_button(&self) -> Option<&dyn CancelButton> {
-        (self.experience == SlackExperience::Classic).then_some(self as &dyn CancelButton)
     }
 
     fn history(&self) -> Option<&dyn ChatHistory> {
@@ -2163,7 +2074,7 @@ impl ChatHistory for SlackReplier {
             .await?
         {
             tracing::info!(
-                event = "gateway_room_move_listing_capped",
+                name: "gateway.room.move.listing.capped",
                 reason = %reason,
                 "gateway.room.move.listing.capped"
             );
@@ -2184,8 +2095,7 @@ impl ChatHistory for SlackReplier {
         let channel = conversation.id.to_ascii_uppercase();
         if !canonical_timestamp(root)
             || !canonical_timestamp(message_ts)
-            || channel.is_empty()
-            || !channel.bytes().all(|b| b.is_ascii_alphanumeric())
+            || !valid_channel(&channel)
         {
             return Ok(None);
         }
@@ -2371,6 +2281,34 @@ impl SteerAck for SlackReplier {
     }
 }
 
+fn valid_channel(channel: &str) -> bool {
+    !channel.is_empty() && channel.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn reply_address(target: &ReplyTarget) -> Result<(&str, Option<&str>), TransportError> {
+    let ReplyTarget::Slack { channel, thread_ts } = target else {
+        return Err(TransportError::Misaddressed);
+    };
+    if !valid_channel(channel)
+        || thread_ts
+            .as_deref()
+            .is_some_and(|ts| !canonical_timestamp(ts))
+    {
+        return Err(TransportError::Misaddressed);
+    }
+    Ok((channel, thread_ts.as_deref()))
+}
+
+fn progress_channel(message: &MessageRef) -> Result<&str, TransportError> {
+    let LivenessTarget::Slack { channel_id, .. } = &message.target else {
+        return Err(TransportError::Misaddressed);
+    };
+    if !valid_channel(channel_id) || !canonical_timestamp(&message.id) {
+        return Err(TransportError::Misaddressed);
+    }
+    Ok(channel_id)
+}
+
 #[async_trait]
 impl ProgressMessage for SlackReplier {
     fn limits(&self) -> ProgressLimits {
@@ -2384,24 +2322,19 @@ impl ProgressMessage for SlackReplier {
         &self,
         target: &LivenessTarget,
         text: &ProgressText,
-        cancel: bool,
     ) -> Result<MessageRef, TransportError> {
         let LivenessTarget::Slack { thread_ts, .. } = target else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
-        let mut body = self.progress_body(target, text, cancel)?;
+        let mut body = self.progress_body(target, text)?;
         body["thread_ts"] = json!(thread_ts);
         let answer = self.liveness_call("chat.postMessage", &body).await?;
         self.posted_progress(target, Some(thread_ts), &answer)
     }
 
-    async fn edit(
-        &self,
-        message: &MessageRef,
-        text: &ProgressText,
-        cancel: bool,
-    ) -> Result<(), TransportError> {
-        let mut body = self.progress_body(&message.target, text, cancel)?;
+    async fn edit(&self, message: &MessageRef, text: &ProgressText) -> Result<(), TransportError> {
+        progress_channel(message)?;
+        let mut body = self.progress_body(&message.target, text)?;
         body["ts"] = json!(message.id);
         self.liveness_call("chat.update", &body).await.map(|_| ())
     }
@@ -2412,7 +2345,8 @@ impl ProgressMessage for SlackReplier {
         text: &ProgressText,
     ) -> Result<(), TransportError> {
         const METHOD: &str = "chat.update";
-        let mut body = self.progress_body(&message.target, text, false)?;
+        progress_channel(message)?;
+        let mut body = self.progress_body(&message.target, text)?;
         body["ts"] = json!(message.id);
         let request = self.json_request(METHOD, &body)?;
         self.removals
@@ -2421,9 +2355,7 @@ impl ProgressMessage for SlackReplier {
     }
 
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError> {
-        let LivenessTarget::Slack { channel_id, .. } = &message.target else {
-            return Err(TransportError::Response);
-        };
+        let channel_id = progress_channel(message)?;
         self.remove(
             "chat.delete",
             &json!({ "channel": channel_id, "ts": message.id }),
@@ -2431,78 +2363,31 @@ impl ProgressMessage for SlackReplier {
         )
         .await
     }
-
-    async fn finalize(
-        &self,
-        message: &MessageRef,
-        reply: &OutboundReply,
-    ) -> Result<(), TransportError> {
-        let LivenessTarget::Slack { channel_id, .. } = &message.target else {
-            return Err(TransportError::Response);
-        };
-        if !reply.images.is_empty() {
-            return Err(TransportError::Service {
-                code: "answer-has-attachments".into(),
-            });
-        }
-        if !fits_update(&reply.text) {
-            return Err(TransportError::Service {
-                code: "answer-too-long".into(),
-            });
-        }
-        if !tables_fit(&reply.text) {
-            return Err(TransportError::Service {
-                code: "answer-table-limits".into(),
-            });
-        }
-        let body = json!({
-            "channel": channel_id,
-            "ts": message.id,
-            "text": notification_text(&reply.text),
-            "blocks": answer_blocks(
-                &reply.text,
-                reply.footer.as_ref(),
-                Tables::Wrapped,
-                footer_uuid,
-            )?,
-        });
-        self.change_message("chat.update", &body).await?;
-        self.remember_answer(
-            channel_id,
-            &message.id,
-            &reply.text,
-            reply.slack_turn.as_ref(),
-        );
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl CancelButton for SlackReplier {
-    async fn ack(&self, press: &CancelPress) -> Result<(), TransportError> {
-        let AckToken::Slack { envelope_id } = &press.ack else {
-            return Err(TransportError::Response);
-        };
-        if envelope_id.is_empty() {
-            return Err(TransportError::Response);
-        }
-        Ok(())
-    }
 }
 
 impl TextPosts<'_> {
+    pub(crate) async fn post_literal(&self, target: &ReplyTarget) -> Result<(), TransportError> {
+        self.post(
+            target,
+            (&self.reply.text, self.reply.text.len()),
+            Formatting::Literal,
+            &CancelSignal::never(),
+            &mut Sent::new(&mut receipt::Receipt::of(self.reply)),
+        )
+        .await
+        .map_err(PostFailure::into_error)
+    }
+
     async fn post(
         &self,
         target: &ReplyTarget,
-        text: &str,
+        (text, through): (&str, usize),
         formatting: Formatting<'_>,
         stop: &CancelSignal,
-        sent: &mut Sent,
+        sent: &mut Sent<'_>,
     ) -> Result<(), PostFailure> {
         let refused = |error| PostFailure::Lost(PostFate::Refused, error);
-        let ReplyTarget::Slack { channel, thread_ts } = target else {
-            return Err(refused(TransportError::Response));
-        };
+        let (channel, thread_ts) = reply_address(target).map_err(refused)?;
         let mut body = json!({ "channel": channel, "text": text });
         match formatting {
             Formatting::Blocks(footer, tables) => {
@@ -2511,26 +2396,46 @@ impl TextPosts<'_> {
             }
             // Without blocks Slack still renders `text` as mrkdwn unless told not to.
             Formatting::Plain => body["mrkdwn"] = Value::Bool(false),
+            Formatting::Literal => {
+                body["text"] = Value::String(encode_slack_text(text));
+                body["mrkdwn"] = Value::Bool(false);
+                body["parse"] = json!("none");
+                body["unfurl_links"] = Value::Bool(false);
+                body["unfurl_media"] = Value::Bool(false);
+            }
         }
         if let Some(thread_ts) = thread_ts {
             body["thread_ts"] = Value::String(thread_ts.to_owned());
         }
+        let mut sending = sent.receipt.sending(receipt::Part::Words(through));
         let replaced = match (&self.reply.replaces, formatting) {
             (Some(kept), Formatting::Blocks(..)) if sent.messages.is_empty() => {
                 self.driver
-                    .replace_kept(kept, text, &body["blocks"], stop)
+                    .replace_kept(kept, text, &body["blocks"], stop, &mut sending)
                     .await?
             }
-            (Some(_) | None, Formatting::Blocks(..) | Formatting::Plain) => None,
+            (Some(_) | None, Formatting::Blocks(..) | Formatting::Plain | Formatting::Literal) => {
+                None
+            }
         };
         let timestamp = match replaced {
             Some(timestamp) => timestamp,
-            None => self.driver.post_message(channel, &body, stop).await?,
+            None => {
+                self.driver
+                    .post_message(
+                        channel,
+                        &body,
+                        stop,
+                        Some(&mut sent.rate_limit_wait),
+                        Some(&mut sending),
+                    )
+                    .await?
+            }
         };
+        sending.mark(Attempt::Confirmed);
         self.driver
             .remember_answer(channel, &timestamp, text, self.reply.slack_turn.as_ref());
-        self.driver
-            .remember_posted(channel, thread_ts.as_deref(), &timestamp);
+        self.driver.remember_posted(channel, thread_ts, &timestamp);
         sent.messages.push(timestamp);
         Ok(())
     }
@@ -2542,12 +2447,19 @@ impl SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
         cancellation: &SessionCancellation,
+        sent: &mut Sent<'_>,
     ) -> Result<(), TransportError> {
+        cancellation.start_delivery();
         let stop = ShareStop {
             signal: &cancellation.signal(),
             session: Some(cancellation),
         };
-        self.send_and_find(target, reply, stop).await
+        let result = self.send_and_find(target, reply, stop, sent).await;
+        cancellation.finish_delivery();
+        if stop.signal.is_cancelled() {
+            sent.receipt.dismiss_files_line();
+        }
+        result
     }
 
     async fn send_and_find(
@@ -2555,12 +2467,14 @@ impl SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
         stop: ShareStop<'_>,
+        sent: &mut Sent<'_>,
     ) -> Result<(), TransportError> {
-        let mut sent = Sent::default();
-        let result = self.send_reply(target, reply, stop, &mut sent).await;
-        if let Some(file) = &sent.share {
-            self.find_share(target, file).await;
-        }
+        let result = self.send_reply(target, reply, stop, sent).await;
+        let share = match &sent.share {
+            Some(file) => self.find_share(target, file).await,
+            None => None,
+        };
+        sent.receipt.reply_id = sent.messages.first().cloned().or(share);
         result
     }
 
@@ -2569,6 +2483,8 @@ impl SlackReplier {
         channel: &str,
         body: &Value,
         stop: &CancelSignal,
+        rate_limit_wait: Option<&mut Duration>,
+        sending: Option<&mut Sending<'_>>,
     ) -> Result<String, PostFailure> {
         const METHOD: &str = "chat.postMessage";
         let request = self
@@ -2576,6 +2492,8 @@ impl SlackReplier {
             .map_err(|error| PostFailure::Lost(PostFate::Refused, error))?;
         let call = Call {
             limit: SLACK_REQUEST_TIMEOUT,
+            rate_limit_wait,
+            sending,
             ..Call::waiting(METHOD, stop, Retry::Post)
         };
         let sent = self.pauses.send(call, || request.try_clone()).await;
@@ -2608,47 +2526,48 @@ impl SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
         stop: &CancelSignal,
-        sent: &mut Sent,
+        sent: &mut Sent<'_>,
     ) -> Result<(), dekopon_agent::attachment::PostError> {
         use dekopon_agent::attachment::PostError;
-        let (text, files) = (reply.text.len(), reply.images.len());
+        *sent.receipt = receipt::Receipt::of(&reply);
         let stop = ShareStop {
             signal: stop,
             session: None,
         };
         let result = self.send_reply(target, reply, stop, sent).await;
-        result.map_err(|error| {
-            let cause = if let TransportError::Undelivered {
-                confirmed: 0,
-                source,
-                ..
-            } = &error
-            {
-                source.category()
-            } else {
-                error.category()
-            };
+        if let Err(error) = &result {
             dekopon_core::warn_event!(
                 event: "gateway_slack_post_failed",
                 class: error.category(),
-                error: &error
+                error: error
             );
-            if let TransportError::AttachmentsMissing { failed } = error {
-                PostError::Partial { failed }
-            } else if let TransportError::AttachmentsUnconfirmed = error {
-                PostError::FilesUnclear
-            } else if let TransportError::AnswerStopped { confirmed } = error {
-                if confirmed == 0 {
+        }
+        if sent.receipt.rest() == Attempt::Confirmed {
+            let files = sent.receipt.files();
+            if files.contains(&Attempt::Unconfirmed) {
+                return Err(PostError::FilesUnclear);
+            }
+            let failed: Vec<_> = files
+                .iter()
+                .enumerate()
+                .filter_map(|(i, file)| (*file != Attempt::Confirmed).then_some(i))
+                .collect();
+            if !failed.is_empty() {
+                return Err(PostError::Partial { failed });
+            }
+        }
+        result.map_err(|error| {
+            if let TransportError::AnswerStopped = error {
+                if sent.receipt.confirmed() == 0 {
                     PostError::Stopped
-                } else if confirmed >= text {
-                    PostError::Partial {
-                        failed: (0..files).collect(),
-                    }
                 } else {
                     PostError::Unclear {
-                        cause,
-                        files: sent.files,
+                        cause: error.category(),
                     }
+                }
+            } else if sent.receipt.confirmed() > 0 {
+                PostError::Unclear {
+                    cause: "undelivered",
                 }
             } else if let TransportError::Service { code } = &error
                 && code != "unknown"
@@ -2657,23 +2576,9 @@ impl SlackReplier {
                 PostError::Refused {
                     code: code.logged().into_owned(),
                 }
-            } else if let TransportError::Undelivered {
-                confirmed: 0,
-                fate: PostFate::Refused,
-                source,
-                ..
-            } = &error
-                && let TransportError::Service { code } = &**source
-                && code != "unknown"
-                && !may_pass(code)
-            {
-                PostError::Refused {
-                    code: code.logged().into_owned(),
-                }
             } else {
                 PostError::Unclear {
-                    cause,
-                    files: sent.files,
+                    cause: error.category(),
                 }
             }
         })
@@ -2684,7 +2589,7 @@ impl SlackReplier {
         target: &ReplyTarget,
         reply: OutboundReply,
         stop: ShareStop<'_>,
-        sent: &mut Sent,
+        sent: &mut Sent<'_>,
     ) -> Result<(), TransportError> {
         if let Some(parts) = self.text_posts(&reply) {
             return parts.send_into(target, stop.signal, sent).await;
@@ -2697,26 +2602,26 @@ impl SlackReplier {
         target: &ReplyTarget,
         mut reply: OutboundReply,
         stop: ShareStop<'_>,
-        sent: &mut Sent,
+        sent: &mut Sent<'_>,
     ) -> Result<(), TransportError> {
         let mut images = super::hydration::ImageQueue::new(std::mem::take(&mut reply.images));
-        let ReplyTarget::Slack { channel, thread_ts } = target else {
-            return Err(TransportError::Response);
-        };
-        let names = images.filenames();
-        let mut uploaded = Vec::with_capacity(names.len());
-        let mut missing = Vec::new();
+        let (channel, thread_ts) = reply_address(target)?;
+        let total = images.len();
+        let mut uploaded = Vec::with_capacity(total);
         while let Some(read) = images.next().await {
             if stop.signal.is_cancelled() {
-                return Err(TransportError::AnswerStopped { confirmed: 0 });
+                return Err(TransportError::AnswerStopped);
             }
-            let index = uploaded.len() + missing.len();
+            let index = total - images.len() - 1;
             let upload = match read {
-                Ok((_, image)) => self.upload_file(image, stop.signal).await,
+                Ok((_, image)) => {
+                    self.upload_file(image, stop.signal, &mut sent.rate_limit_wait)
+                        .await
+                }
                 Err(error) => Err(error),
             };
             match upload {
-                Ok(file) => uploaded.push(file),
+                Ok(file) => uploaded.push((index, file)),
                 Err(error) => {
                     dekopon_core::warn_event!(
                         event: "gateway_reply_attachment_failed",
@@ -2725,36 +2630,34 @@ impl SlackReplier {
                         transport = "slack",
                         attachment.index = index
                     );
-                    missing.push(index);
+                    sent.receipt
+                        .sending(receipt::Part::File {
+                            index,
+                            caption: None,
+                        })
+                        .mark(Attempt::Refused);
                 }
             }
         }
-        let files = ReplyFiles {
-            names,
-            uploaded,
-            missing,
-        };
-        if files.uploaded.is_empty() {
-            return self
-                .send_unattached(target, reply, &files.names, stop.signal, sent)
-                .await;
-        }
-        let comment = files.comment(&reply.text);
-        let text = std::mem::replace(&mut reply.text, comment);
+        let length = reply.text.len();
+        sent.receipt.append_refused_files(&mut reply.text);
         let posts = TextPosts {
             driver: self,
             reply: &reply,
         };
         // A share is a new message, so only text sent on its own can replace the kept one.
-        if posts.fits_a_share() && reply.replaces.is_none() {
+        if !uploaded.is_empty() && posts.fits_a_share() && reply.replaces.is_none() {
             if !stop.may_share() {
-                return Err(TransportError::AnswerStopped { confirmed: 0 });
+                return Err(TransportError::AnswerStopped);
             }
             let shared = self
-                .share_files(channel, thread_ts.as_deref(), &reply, &files.uploaded, sent)
+                .share_files(channel, thread_ts, &reply, &uploaded, sent)
                 .await;
             match shared {
-                Ok(()) => return files.shared(sent),
+                Ok(()) => {
+                    sent.receipt.refusals_reported();
+                    return Ok(());
+                }
                 Err((PostFate::Refused, TransportError::Service { code }))
                     if code == "msg_too_long" || BLOCK_REFUSALS.contains(&code.as_str()) =>
                 {
@@ -2766,110 +2669,80 @@ impl SlackReplier {
                     stop.share_refused();
                 }
                 Err((fate, error)) => {
-                    files.warn_unshared(fate, &error);
-                    return match fate {
-                        PostFate::Refused => {
-                            reply.text = text;
-                            self.send_unattached(target, reply, &files.names, stop.signal, sent)
-                                .await
-                        }
-                        PostFate::Unconfirmed => Err(TransportError::Undelivered {
-                            confirmed: 0,
-                            fate,
-                            files: PostFate::Unconfirmed,
-                            source: Box::new(error),
-                        }),
-                    };
+                    warn_unshared(&uploaded, fate, &error);
+                    if fate == PostFate::Unconfirmed {
+                        sent.receipt.refusals_reported();
+                        return Err(TransportError::Unclear(Box::new(error)));
+                    }
+                    sent.receipt
+                        .sending(receipt::Part::Batch(length))
+                        .mark(Attempt::Refused);
+                    reply.text.truncate(length);
+                    sent.receipt.append_refused_files(&mut reply.text);
+                    uploaded.clear();
                 }
             }
         }
-        self.share_after_text(target, &reply, files, stop, sent)
-            .await
-    }
-
-    async fn share_after_text(
-        &self,
-        target: &ReplyTarget,
-        reply: &OutboundReply,
-        files: ReplyFiles,
-        stop: ShareStop<'_>,
-        sent: &mut Sent,
-    ) -> Result<(), TransportError> {
-        let ReplyTarget::Slack { channel, thread_ts } = target else {
-            return Err(TransportError::Response);
-        };
-        let posts = |reply| TextPosts {
-            driver: self,
-            reply,
-        };
-        let every_file = (0..files.names.len()).collect();
-        let has_text = !reply.text.trim().is_empty();
-        if has_text {
-            posts(reply).send_into(target, stop.signal, sent).await?;
+        if !reply.text.trim().is_empty() {
+            TextPosts {
+                driver: self,
+                reply: &reply,
+            }
+            .send_into(target, stop.signal, sent)
+            .await?;
+        } else {
+            sent.receipt
+                .sending(receipt::Part::Words(0))
+                .mark(Attempt::Confirmed);
+        }
+        if uploaded.is_empty() {
+            return Ok(());
         }
         if !stop.may_share() {
-            return Err(TransportError::AnswerStopped {
-                confirmed: if has_text { reply.text.len() } else { 0 },
-            });
+            sent.receipt.dismiss_files_line();
+            return Err(TransportError::AnswerStopped);
         }
         let shared = self
             .share_files(
                 channel,
-                thread_ts.as_deref(),
+                thread_ts,
                 &OutboundReply::text(String::new()),
-                &files.uploaded,
+                &uploaded,
                 sent,
             )
             .await;
-        let Err((fate, error)) = shared else {
-            return files.shared(sent);
-        };
-        files.warn_unshared(fate, &error);
-        let titles: Vec<&str> = files
-            .uploaded
-            .iter()
-            .map(|file| file.title.as_str())
-            .collect();
-        let line = OutboundReply::text(match fate {
-            PostFate::Refused => not_attached("", &titles.join(", ")),
-            PostFate::Unconfirmed => may_not_have_attached(&titles.join(", ")),
-        });
-        if let Err(error) = posts(&line).send_into(target, stop.signal, sent).await {
-            dekopon_core::warn_event!(
-                event: "gateway_slack_post_failed",
-                class: error.category(),
-                error: &error
-            );
+        if let Err((fate, error)) = shared {
+            warn_unshared(&uploaded, fate, &error);
+            sent.receipt
+                .sending(receipt::Part::Batch(0))
+                .mark(fate.into());
+            let notice = match fate {
+                PostFate::Refused => sent.receipt.refused_files_line(),
+                PostFate::Unconfirmed => sent.receipt.take_files_line(),
+            };
+            if let Some(line) = notice
+                && let Err(error) = (TextPosts {
+                    driver: self,
+                    reply: &OutboundReply::text(line),
+                })
+                .send_into(target, stop.signal, sent)
+                .await
+            {
+                dekopon_core::warn_event!(
+                    event: "gateway_slack_post_failed",
+                    class: error.category(),
+                    error: &error
+                );
+            }
         }
-        Err(match fate {
-            PostFate::Refused => TransportError::AttachmentsMissing { failed: every_file },
-            PostFate::Unconfirmed => TransportError::AttachmentsUnconfirmed,
-        })
-    }
-
-    async fn send_unattached(
-        &self,
-        target: &ReplyTarget,
-        mut reply: OutboundReply,
-        names: &[String],
-        stop: &CancelSignal,
-        sent: &mut Sent,
-    ) -> Result<(), TransportError> {
-        reply.text = not_attached(&reply.text, &names.join(", "));
-        let parts = TextPosts {
-            driver: self,
-            reply: &reply,
-        };
-        parts.send_into(target, stop, sent).await?;
-        Err(TransportError::AttachmentsMissing {
-            failed: (0..names.len()).collect(),
-        })
+        Ok(())
     }
 
     async fn upload_file(
         &self,
         image: super::hydration::HydratedImage,
         stop: &CancelSignal,
+        rate_limit_wait: &mut Duration,
     ) -> Result<UploadedFile, TransportError> {
         const DESCRIBE: &str = "files.getUploadURLExternal";
         super::hydration::validate_file_type(&image.media_type)?;
@@ -2885,6 +2758,7 @@ impl SlackReplier {
             .form(&[("filename", filename.as_str()), ("length", length.as_str())]);
         let call = Call {
             limit: SLACK_REQUEST_TIMEOUT,
+            rate_limit_wait: Some(rate_limit_wait),
             ..Call::waiting(DESCRIBE, stop, Retry::Throttled)
         };
         let described = self.pauses.send(call, || request.try_clone()).await?;
@@ -2927,15 +2801,15 @@ impl SlackReplier {
         channel: &str,
         thread_ts: Option<&str>,
         reply: &OutboundReply,
-        files: &[UploadedFile],
-        sent: &mut Sent,
+        files: &[(usize, UploadedFile)],
+        sent: &mut Sent<'_>,
     ) -> Result<(), (PostFate, TransportError)> {
         let (comment, footer) = (reply.text.as_str(), reply.footer.as_ref());
         let refused = |error| (PostFate::Refused, error);
         let mut body = json!({
             "files": files
                 .iter()
-                .map(|file| json!({"id": file.id, "title": file.title}))
+                .map(|(_, file)| json!({"id": file.id, "title": file.title}))
                 .collect::<Vec<_>>(),
             "channel_id": channel,
         });
@@ -2952,9 +2826,11 @@ impl SlackReplier {
         const METHOD: &str = "files.completeUploadExternal";
         let request = self.json_request(METHOD, &body).map_err(refused)?;
         let never = CancelSignal::never();
+        let mut sending = sent.receipt.sending(receipt::Part::Batch(comment.len()));
         let call = Call {
             limit: SLACK_REQUEST_TIMEOUT,
-            fate: Some(&mut sent.files),
+            sending: Some(&mut sending),
+            rate_limit_wait: Some(&mut sent.rate_limit_wait),
             ..Call::waiting(METHOD, &never, Retry::Throttled)
         };
         let completed = self
@@ -2963,23 +2839,16 @@ impl SlackReplier {
             .await
             .map_err(Failed::into_parts)?;
         let shared = completed["files"].as_array();
-        let confirmed = files.iter().all(|file| {
+        let confirmed = files.iter().all(|(_, file)| {
             shared.is_some_and(|shared| shared.iter().any(|entry| entry["id"] == file.id.as_str()))
         });
         if !confirmed {
             return Err((PostFate::Unconfirmed, TransportError::Response));
         }
+        sending.mark(Attempt::Confirmed);
+        sent.share = files.first().map(|(_, file)| file.id.clone());
         Ok(())
     }
-}
-
-fn not_attached(text: &str, names: &str) -> String {
-    let gap = if text.is_empty() { "" } else { "\n\n" };
-    format!("{text}{gap}Not attached: {names}")
-}
-
-pub(crate) fn may_not_have_attached(names: &str) -> String {
-    format!("I may not have attached: {names}.")
 }
 
 struct UploadedFile {
@@ -3010,47 +2879,16 @@ impl ShareStop<'_> {
     }
 }
 
-struct ReplyFiles {
-    names: Vec<String>,
-    uploaded: Vec<UploadedFile>,
-    missing: Vec<usize>,
-}
-
-impl ReplyFiles {
-    fn comment(&self, text: &str) -> String {
-        if self.missing.is_empty() {
-            return text.to_owned();
-        }
-        let absent: Vec<&str> = self
-            .missing
-            .iter()
-            .filter_map(|index| self.names.get(*index).map(String::as_str))
-            .collect();
-        not_attached(text, &absent.join(", "))
-    }
-
-    fn shared(self, sent: &mut Sent) -> Result<(), TransportError> {
-        sent.share = self.uploaded.into_iter().next().map(|file| file.id);
-        if self.missing.is_empty() {
-            Ok(())
-        } else {
-            Err(TransportError::AttachmentsMissing {
-                failed: self.missing,
-            })
-        }
-    }
-
-    fn warn_unshared(&self, fate: PostFate, error: &TransportError) {
-        for index in (0..self.names.len()).filter(|index| !self.missing.contains(index)) {
-            dekopon_core::warn_event!(
-                event: "gateway_reply_attachment_failed",
-                class: error.category(),
-                error: error,
-                transport = "slack",
-                attachment.index = index,
-                attachment.may_have_posted = fate == PostFate::Unconfirmed
-            );
-        }
+fn warn_unshared(files: &[(usize, UploadedFile)], fate: PostFate, error: &TransportError) {
+    for (index, _) in files {
+        dekopon_core::warn_event!(
+            event: "gateway_reply_attachment_failed",
+            class: error.category(),
+            error: error,
+            transport = "slack",
+            attachment.index = index,
+            attachment.may_have_posted = fate == PostFate::Unconfirmed
+        );
     }
 }
 
@@ -3137,6 +2975,11 @@ impl SlackReplier {
             .map(|_| ())
     }
 
+    // Slack recommends a new block_id on edits, but that collapses the plan and open step details on desktop.
+    pub(crate) fn next_plan_block_id(&self) -> PlanBlockId {
+        PlanBlockId(self.cards_drawn.fetch_add(1, Ordering::Relaxed))
+    }
+
     pub(crate) fn working_card(&self) -> WorkingCard {
         self.working_cards.join()
     }
@@ -3145,24 +2988,20 @@ impl SlackReplier {
         self.pauses.until(method)
     }
 
-    // A classic DM is answered outside any thread, so the card goes where the answer will.
     pub(crate) async fn post_card(
         &self,
         target: &LivenessTarget,
         reply: &ReplyTarget,
         text: &ProgressText,
-        cancel: bool,
     ) -> Result<MessageRef, TransportError> {
-        let ReplyTarget::Slack { thread_ts, .. } = reply else {
-            return Err(TransportError::Response);
-        };
-        let mut body = self.progress_body(target, text, cancel)?;
+        let (_, thread_ts) = reply_address(reply)?;
+        let mut body = self.progress_body(target, text)?;
         if let Some(thread_ts) = thread_ts {
             body["thread_ts"] = json!(thread_ts);
         }
         // Tells a refused post from one that may have landed, which is never sent again.
         let answer = self.change_message("chat.postMessage", &body).await?;
-        self.posted_progress(target, thread_ts.as_deref(), &answer)
+        self.posted_progress(target, thread_ts, &answer)
     }
 
     fn posted_progress(
@@ -3172,7 +3011,7 @@ impl SlackReplier {
         answer: &Value,
     ) -> Result<MessageRef, TransportError> {
         let LivenessTarget::Slack { channel_id, .. } = target else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
         let (Some(posted_channel), Some(timestamp)) =
             (answer["channel"].as_str(), answer["ts"].as_str())
@@ -3193,41 +3032,26 @@ impl SlackReplier {
         &self,
         target: &LivenessTarget,
         text: &ProgressText,
-        cancel: bool,
     ) -> Result<Value, TransportError> {
         let LivenessTarget::Slack {
             channel_id,
             message_ts,
-            conversation_id,
             ..
         } = target
         else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
-        let mut blocks = vec![match text {
+        let blocks = vec![match text {
             ProgressText::Line(line) => markdown_block(line),
-            ProgressText::Plan { plan, .. } => plan.block(),
-            // A turn and the jobs it started can each draw a card on the same message.
-            ProgressText::Card { card, title } => card.block(
+            ProgressText::Plan { plan, block_id, .. } => {
+                plan.block(&block_id.for_message(message_ts))
+            }
+            ProgressText::Card {
+                card,
                 title,
-                &format!(
-                    "dekopon-steps-{message_ts}-{}",
-                    self.cards_drawn.fetch_add(1, Ordering::Relaxed)
-                ),
-            ),
+                block_id,
+            } => card.block(title, &block_id.for_message(message_ts)),
         }];
-        if cancel && self.experience == SlackExperience::Classic {
-            blocks.push(json!({
-                "type": "actions",
-                "elements": [{
-                    "type": "button",
-                    "action_id": CANCEL_ACTION_ID,
-                    "style": "danger",
-                    "text": { "type": "plain_text", "text": "Stop" },
-                    "value": conversation_id,
-                }],
-            }));
-        }
         let shown = notification_text(text.as_str());
         Ok(json!({
             "channel": channel_id,
@@ -3304,18 +3128,11 @@ impl SlackReplier {
             .await
     }
 
-    // A change that may have reached Slack comes back as `Undelivered` and `Unconfirmed`, so an
-    // answer's edit is never sent again.
     async fn change_message(&self, method: &str, body: &Value) -> Result<Value, TransportError> {
         let request = self.json_request(method, body)?;
         let sent = self.pauses.send(Call::now(method), || request.try_clone());
         sent.await.map_err(|failed| match failed {
-            Failed::Unclear(source) => TransportError::Undelivered {
-                confirmed: 0,
-                fate: PostFate::Unconfirmed,
-                files: PostFate::Refused,
-                source: Box::new(source),
-            },
+            Failed::Unclear(source) => TransportError::Unclear(Box::new(source)),
             Failed::Refused { .. } | Failed::Paused | Failed::Stopped => failed.into(),
         })
     }
@@ -3725,13 +3542,13 @@ fn is_footer_line(line: &str) -> bool {
 }
 
 fn markdown_block(text: &str) -> Value {
-    json!({ "type": "markdown", "text": escape_bare_list_markers(text) })
+    json!({ "type": "markdown", "text": escape_bare_markers(text) })
 }
 
-fn escape_bare_list_markers(text: &str) -> String {
+fn escape_bare_markers(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     let mut from = 0;
-    for at in list_marker_escapes(text) {
+    for at in marker_escapes(text) {
         escaped.push_str(&text[from..at]);
         escaped.push('\\');
         from = at;
@@ -3740,8 +3557,7 @@ fn escape_bare_list_markers(text: &str) -> String {
     escaped
 }
 
-// Where a backslash goes before the `.` or `)` of each bare list marker outside fenced code.
-fn list_marker_escapes(text: &str) -> Vec<usize> {
+fn marker_escapes(text: &str) -> Vec<usize> {
     let mut escapes = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     let mut offset = 0;
@@ -3762,9 +3578,9 @@ fn list_marker_escapes(text: &str) -> Vec<usize> {
         } else if indent <= 3 && run.is_some() {
             fence = run;
         } else if indent <= 3
-            && let Some(digits) = bare_list_marker(body)
+            && let Some(marker) = bare_marker(body)
         {
-            escapes.push(start + indent + digits);
+            escapes.push(start + indent + marker);
         }
     }
     escapes
@@ -3776,10 +3592,16 @@ fn fence_run(line: &str) -> Option<(char, usize)> {
     (count >= 3).then_some((mark, count))
 }
 
-fn bare_list_marker(line: &str) -> Option<usize> {
+fn bare_marker(line: &str) -> Option<usize> {
+    let line = line.trim_end();
+    if matches!(
+        line,
+        "#" | "##" | "###" | "####" | "#####" | "######" | "-" | "+" | "*" | ">"
+    ) {
+        return Some(0);
+    }
     let digits = line.bytes().take_while(u8::is_ascii_digit).count();
-    let rest = line[digits..].strip_prefix(['.', ')'])?;
-    ((1..=9).contains(&digits) && rest.trim().is_empty()).then_some(digits)
+    ((1..=9).contains(&digits) && matches!(&line[digits..], "." | ")")).then_some(digits)
 }
 
 struct Tracked<T> {
@@ -3865,9 +3687,6 @@ impl PermanentReactionError {
             | TransportError::RestCooldown
             | TransportError::ProgressCooldown
             | TransportError::MediaUpload(_)
-            | TransportError::PartialDelivery { .. }
-            | TransportError::AttachmentsMissing { .. }
-            | TransportError::AttachmentsUnconfirmed
             | TransportError::ConnectTimeout
             | TransportError::RecoveryExhausted { .. }
             | TransportError::IdentityChanged
@@ -3875,8 +3694,9 @@ impl PermanentReactionError {
             | TransportError::Io(_)
             | TransportError::InsecureSocket { .. }
             | TransportError::Subject(_)
-            | TransportError::AnswerStopped { .. }
-            | TransportError::Undelivered { .. }
+            | TransportError::AnswerStopped
+            | TransportError::Unclear(_)
+            | TransportError::Misaddressed
             | TransportError::Entropy(_) => None,
         }
     }
@@ -4628,14 +4448,14 @@ fn listed(
     }
 }
 
-fn slack_timestamp(at: SystemTime) -> String {
+pub(super) fn slack_timestamp(at: SystemTime) -> String {
     let since = at
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
     format!("{}.{:06}", since.as_secs(), since.subsec_micros())
 }
 
-fn slack_instant(ts: &str) -> Option<SystemTime> {
+pub(super) fn slack_instant(ts: &str) -> Option<SystemTime> {
     if !canonical_timestamp(ts) {
         return None;
     }
@@ -4759,6 +4579,7 @@ fn slack_error(body: &Value) -> dekopon_core::RemoteText {
 
 #[cfg(test)]
 mod driver_tests {
+    use crate::transport::receipt::Receipt;
     use parking_lot::Mutex;
     use std::{
         sync::{
@@ -4778,20 +4599,19 @@ mod driver_tests {
     use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
     use super::{
-        CANCEL_ACTION_ID, Conversation, ConversationKind, DEDUP_CAPACITY, HISTORY_PAGE_LIMIT,
+        Attempt, Conversation, ConversationKind, DEDUP_CAPACITY, HISTORY_PAGE_LIMIT,
         MAX_ATTACHMENTS, MAX_IMAGE_ALT_BYTES, MAX_IMAGE_BLOCKS, MAX_IMAGE_URL_BYTES,
-        MAX_INBOUND_TEXT_BYTES, MAX_TRACKED_REACTIONS, PROGRESS_MAX_CHARS, SLACK_REQUEST_TIMEOUT,
-        SlackReplier, SlackTransport, ThreadClaim, ThreadOwnership as _, Tracked,
-        decode_slack_text, floor_boundary, project_message,
+        MAX_INBOUND_TEXT_BYTES, MAX_TRACKED_REACTIONS, SLACK_REQUEST_TIMEOUT, Sent, SlackReplier,
+        SlackTransport, ThreadClaim, ThreadOwnership as _, Tracked, decode_slack_text,
+        floor_boundary, project_message,
     };
     use crate::{
-        config::{SlackExperience, TemplateOverrides},
-        progress::{ProgressDetail, ProgressText, Templates},
+        progress::{Delivery, ProgressDetail, ProgressText},
         transport::{
-            AckToken, CancelButton, CancelPress, ChatDriver, ChatHistory as _, InboundReaction,
-            LivenessTarget, MessageRef, MoveHistory, MoveLookup, MoveMarker, NativeStatus,
-            OutboundReply, ProgressMessage, ReplyTarget, Status, StatusText, SteerAck,
-            TransportError, TransportEvent, credential_client, receive_span,
+            ChatDriver, ChatHistory as _, InboundReaction, LivenessTarget, MessageRef, MoveHistory,
+            MoveLookup, MoveMarker, NativeStatus, OutboundReply, ProgressMessage, ReplyTarget,
+            Status, StatusText, SteerAck, TransportError, TransportEvent, credential_client,
+            receive_span,
         },
     };
 
@@ -4826,20 +4646,18 @@ mod driver_tests {
         }
     }
 
-    fn replier(endpoint: &str, experience: SlackExperience) -> SlackReplier {
-        replier_with(endpoint, experience)
-    }
-
-    fn replier_with(endpoint: &str, experience: SlackExperience) -> SlackReplier {
+    fn replier(endpoint: &str) -> SlackReplier {
         SlackReplier {
-            marks: Arc::new(super::marks::Marks::new("slack")),
+            marks: Arc::new(super::marks::Marks::new(
+                super::marks::Service::Slack,
+                "slack",
+            )),
             name: "scientist-slack".to_owned(),
             endpoint: endpoint.to_owned(),
             bot_token: Redacted::new("xoxb-test-bot-token".to_owned()),
             http: credential_client(SLACK_REQUEST_TIMEOUT)
                 .build()
                 .expect("credential client builds"),
-            experience,
             agent_status_available: AtomicBool::new(true),
             assistant_status_available: AtomicBool::new(true),
             reaction_available: AtomicBool::new(true),
@@ -4866,26 +4684,20 @@ mod driver_tests {
         }
     }
 
-    fn transport(endpoint: &str, experience: SlackExperience) -> SlackTransport {
+    fn transport(endpoint: &str) -> SlackTransport {
         SlackTransport::new(
             "scientist-slack".to_owned(),
             endpoint.to_owned(),
             "xapp-test-app-token".to_owned(),
             "xoxb-test-bot-token".to_owned(),
-            experience,
         )
         .expect("slack transport builds")
     }
 
     fn rendered() -> (ProgressText, ProgressText) {
-        let (templates, problems) = Templates::resolve(&TemplateOverrides::default());
-        assert!(
-            problems.is_empty(),
-            "the sentences this daemon ships render: {problems:?}"
-        );
         (
-            templates.working(ProgressDetail::Plain, &Default::default()),
-            templates.keep_alive(ProgressDetail::Plain, &Default::default()),
+            ProgressText::Line("Checking".into()),
+            ProgressText::Line("Checked".into()),
         )
     }
 
@@ -5061,27 +4873,18 @@ mod driver_tests {
     }
 
     #[tokio::test]
-    async fn the_agent_experience_owns_stop_while_the_classic_one_is_given_a_button() {
-        let agent = replier(UNREACHABLE, SlackExperience::Agent);
+    async fn slack_offers_native_status_and_checklist_messages() {
+        let agent = replier(UNREACHABLE);
         assert!(ChatDriver::status(&agent).is_some());
         assert!(ChatDriver::reaction(&agent).is_some());
-        assert!(ChatDriver::reaction(&replier(UNREACHABLE, SlackExperience::Classic)).is_some());
-        assert!(
-            ChatDriver::cancel_button(&agent).is_none(),
-            "Slack renders its own Stop control beside an Agent session"
-        );
         assert!(
             ChatDriver::typing(&agent).is_none(),
             "the modern Slack platform has no typing indicator"
         );
 
-        let classic = replier(UNREACHABLE, SlackExperience::Classic);
-        assert!(ChatDriver::status(&classic).is_none());
-        assert!(ChatDriver::reaction(&classic).is_some());
-        assert!(ChatDriver::cancel_button(&classic).is_some());
-        assert!(ChatDriver::progress(&classic).is_some());
-        assert!(ChatDriver::stream(&classic).is_none());
-        let limits = ProgressMessage::limits(&classic);
+        assert!(ChatDriver::progress(&agent).is_some());
+        assert!(ChatDriver::stream(&agent).is_none());
+        let limits = ProgressMessage::limits(&agent);
         assert_eq!(
             limits.max_chars, 4_000,
             "Slack's own ceiling on one message"
@@ -5096,7 +4899,7 @@ mod driver_tests {
     #[tokio::test]
     async fn assistant_status_uses_the_thread_line_and_clears_with_an_empty_status() {
         let mock = spawn_slack_mock(|_, _| (200, json!({"ok": true, "future": {"field": 1}})));
-        let replier = replier(&mock.base, SlackExperience::Agent);
+        let replier = replier(&mock.base);
         let status = ChatDriver::status_text(&replier).unwrap();
         assert_eq!(status.min_interval(), std::time::Duration::from_secs(3));
         status.show(&target(), &rendered().0).await.unwrap();
@@ -5107,7 +4910,7 @@ mod driver_tests {
             vec![
                 (
                     "/api/assistant.threads.setStatus".to_owned(),
-                    json!({"channel_id": CHANNEL, "thread_ts": INBOUND_TS, "status": "Working on it…"})
+                    json!({"channel_id": CHANNEL, "thread_ts": INBOUND_TS, "status": "Checking"})
                 ),
                 (
                     "/api/assistant.threads.setStatus".to_owned(),
@@ -5120,9 +4923,7 @@ mod driver_tests {
     #[tokio::test]
     async fn missing_assistant_scope_disables_only_the_agent_status_text_surface() {
         let mock = spawn_slack_mock(|_, _| (200, json!({"ok": false, "error": "missing_scope"})));
-        let classic = replier(&mock.base, SlackExperience::Classic);
-        assert!(ChatDriver::status_text(&classic).is_none());
-        let agent = replier(&mock.base, SlackExperience::Agent);
+        let agent = replier(&mock.base);
         assert!(
             matches!(StatusText::show(&agent, &target(), &rendered().0).await,
             Err(TransportError::Service { code }) if code == "missing_scope")
@@ -5137,7 +4938,7 @@ mod driver_tests {
     #[tokio::test]
     async fn the_agent_status_names_the_person_waiting_and_is_cleared_when_the_session_ends() {
         let mock = spawn_slack_mock(accepting);
-        let replier = replier(&mock.base, SlackExperience::Agent);
+        let replier = replier(&mock.base);
 
         NativeStatus::set(&replier, &target(), Status::Working)
             .await
@@ -5178,7 +4979,7 @@ mod driver_tests {
                 (200, json!({ "ok": true }))
             }
         });
-        let replier = replier(&mock.base, SlackExperience::Agent);
+        let replier = replier(&mock.base);
         assert!(
             ChatDriver::status(&replier).is_some(),
             "an Agent installation is asked for its own status first"
@@ -5209,7 +5010,7 @@ mod driver_tests {
     #[tokio::test]
     async fn steering_ack_is_not_removed_as_progress() {
         let mock = spawn_slack_mock(accepting);
-        let replier = replier(&mock.base, SlackExperience::Agent);
+        let replier = replier(&mock.base);
         assert!(ChatDriver::steer_ack(&replier).is_some());
         SteerAck::seen(&replier, &target())
             .await
@@ -5244,19 +5045,14 @@ mod driver_tests {
         let _subscriber = tracing_subscriber::registry()
             .with(capture.clone())
             .set_default();
-        let attempted = Arc::new(tokio::sync::Notify::new());
-        let observed = Arc::clone(&attempted);
         let mock = spawn_slack_mock(move |path, body| {
             if path == "/api/reactions.add" {
                 (200, json!({"ok": false, "error": code}))
             } else {
-                if path == "/api/chat.postMessage" {
-                    observed.notify_one();
-                }
                 accepting(path, body)
             }
         });
-        let transport = transport(&mock.base, SlackExperience::Classic);
+        let transport = transport(&mock.base);
         for message_ts in [INBOUND_TS, POSTED_TS] {
             let inputs = reaction_progress_inputs(&transport, message_ts);
             let target = inputs.target.clone().expect("Slack message target");
@@ -5265,16 +5061,13 @@ mod driver_tests {
                 agent: "tester".to_owned(),
                 max_steps: 8,
             });
-            sink.emit(ProgressEvent::Answered {
-                turn: 1,
-                tool_calls: 1,
-                duration: std::time::Duration::ZERO,
-                first_delta: None,
-            });
-            tokio::time::timeout(std::time::Duration::from_secs(5), attempted.notified())
-                .await
-                .expect("the started turn posts its progress surface");
-            assert!(ChatDriver::reaction(transport.replier.as_ref()).is_none());
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while ChatDriver::reaction(transport.replier.as_ref()).is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the installation disables reactions");
             assert!(
                 InboundReaction::set(transport.replier.as_ref(), &target, true)
                     .await
@@ -5301,7 +5094,7 @@ mod driver_tests {
         let answers: Vec<_> = mock
             .calls()
             .into_iter()
-            .filter(|(path, _)| path == "/api/chat.update")
+            .filter(|(path, _)| path == "/api/chat.postMessage")
             .collect();
         assert_eq!(answers.len(), 2);
         for (_, body) in answers {
@@ -5311,7 +5104,7 @@ mod driver_tests {
             .records()
             .into_iter()
             .filter(|record| {
-                record.field("event") == Some("gateway_progress_degraded")
+                record.field("message") == Some("gateway.progress.degraded")
                     && record.field("surface") == Some("reaction")
             })
             .collect();
@@ -5329,24 +5122,17 @@ mod driver_tests {
         message_ts: &str,
     ) -> crate::progress::ProgressInputs {
         use crate::{
-            config::{
-                LivenessMode, LivenessSettings, ProgressSurface, ResolvedLiveness, WorkingReaction,
-            },
-            progress::{KeepAlive, ProgressInputs},
+            config::{LivenessSettings, ProgressSurface, ResolvedLiveness, WorkingReaction},
+            progress::ProgressInputs,
             session::SessionCancellation,
             transport::ReplyTarget,
         };
-        let (templates, problems) = Templates::resolve(&TemplateOverrides::default());
-        assert!(problems.is_empty());
         let liveness = Arc::new(ResolvedLiveness {
             settings: LivenessSettings {
-                mode: LivenessMode::Native,
-                working: WorkingReaction::Auto,
-                progress: ProgressSurface::Message,
+                working: WorkingReaction::On,
+                progress: ProgressSurface::Off,
                 ..LivenessSettings::default()
             },
-            keep_alive: KeepAlive::default(),
-            templates,
             strangers: crate::config::StrangerReply::default(),
         });
         let target = LivenessTarget::Slack {
@@ -5368,12 +5154,9 @@ mod driver_tests {
             transport: transport.name.clone(),
             detail: ProgressDetail::Plain,
             settings: liveness.settings,
-            keep_alive: liveness.keep_alive.clone(),
-            liveness,
             cancellation: SessionCancellation::new(),
             max_duration: None,
             visibility: crate::progress::Visibility::Normal,
-            answer: crate::progress::AnswerPlace::Progress,
             sign: None,
         }
     }
@@ -5381,7 +5164,7 @@ mod driver_tests {
     #[tokio::test]
     async fn missing_reaction_scope_disables_further_steering_acks() {
         let mock = spawn_slack_mock(|_, _| (200, json!({"ok": false, "error": "missing_scope"})));
-        let replier = replier(&mock.base, SlackExperience::Agent);
+        let replier = replier(&mock.base);
         assert!(matches!(SteerAck::seen(&replier, &target()).await,
             Err(TransportError::Service { code }) if code == "missing_scope"));
         assert!(SteerAck::seen(&replier, &target()).await.is_err());
@@ -5392,7 +5175,7 @@ mod driver_tests {
     #[tokio::test]
     async fn the_marker_is_removed_only_by_the_run_that_added_it() {
         let mock = spawn_slack_mock(accepting);
-        let replier = replier(&mock.base, SlackExperience::Classic);
+        let replier = replier(&mock.base);
 
         InboundReaction::set(&replier, &target(), true)
             .await
@@ -5421,74 +5204,12 @@ mod driver_tests {
     }
 
     #[tokio::test]
-    async fn a_classic_progress_message_is_a_thread_reply_carrying_the_stop_button() {
-        let mock = spawn_slack_mock(accepting);
-        let replier = replier(&mock.base, SlackExperience::Classic);
-        let (working, still_working) = rendered();
-
-        let message = ProgressMessage::post(&replier, &target(), &working, true)
-            .await
-            .expect("Slack accepts the progress message");
-        ProgressMessage::edit(&replier, &message, &still_working, true)
-            .await
-            .expect("Slack accepts the edit");
-        ProgressMessage::delete(&replier, &message)
-            .await
-            .expect("Slack accepts the deletion");
-
-        assert_eq!(message.id, POSTED_TS);
-        let posted = mock.body("/api/chat.postMessage");
-        assert_eq!(posted["channel"], json!(CHANNEL));
-        assert_eq!(
-            posted["thread_ts"],
-            json!(INBOUND_TS),
-            "progress belongs in the thread it reports on, never in the channel"
-        );
-        assert_eq!(posted["text"], json!(working.as_str()));
-        assert_eq!(
-            posted["blocks"][0],
-            json!({ "type": "markdown", "text": working.as_str() }),
-            "the notification fallback and the rendered block say the same thing"
-        );
-        assert_eq!(
-            posted["blocks"][1]["elements"][0]["action_id"],
-            json!(CANCEL_ACTION_ID)
-        );
-        assert_eq!(
-            posted["blocks"][1]["elements"][0]["value"],
-            json!(CONVERSATION),
-            "the button names the conversation a press stops, in the canonical form the registry \
-             keys on rather than the original-case channel Slack sent"
-        );
-        let edited = mock.body("/api/chat.update");
-        assert_eq!(edited["channel"], json!(CHANNEL));
-        assert_eq!(
-            edited["ts"],
-            json!(POSTED_TS),
-            "the same message, edited in place"
-        );
-        assert_eq!(edited["text"], json!(still_working.as_str()));
-        assert_eq!(
-            edited["blocks"],
-            json!([
-                { "type": "markdown", "text": still_working.as_str() },
-                posted["blocks"][1],
-            ]),
-            "the button survives an edit; only the status line changes"
-        );
-        assert_eq!(
-            mock.body("/api/chat.delete"),
-            json!({ "channel": CHANNEL, "ts": POSTED_TS })
-        );
-    }
-
-    #[tokio::test]
     async fn an_agent_progress_message_carries_no_button_of_this_gateways_own() {
         let mock = spawn_slack_mock(accepting);
-        let replier = replier(&mock.base, SlackExperience::Agent);
+        let replier = replier(&mock.base);
         let (working, _) = rendered();
 
-        ProgressMessage::post(&replier, &target(), &working, true)
+        ProgressMessage::post(&replier, &target(), &working)
             .await
             .expect("Slack accepts the progress message");
 
@@ -5498,34 +5219,6 @@ mod driver_tests {
             1,
             "Slack's own Stop control is the one on an Agent session: {posted}"
         );
-    }
-
-    #[tokio::test]
-    async fn progress_disables_unfurls_without_changing_the_answer_body() {
-        let mock = spawn_slack_mock(accepting);
-        let replier = replier(&mock.base, SlackExperience::Classic);
-        let text = ProgressText::for_test("https://example.com…");
-        let message = ProgressMessage::post(&replier, &target(), &text, false)
-            .await
-            .unwrap();
-        ProgressMessage::edit(&replier, &message, &text, false)
-            .await
-            .unwrap();
-        ProgressMessage::finalize(
-            &replier,
-            &message,
-            &OutboundReply::text("https://example.com"),
-        )
-        .await
-        .unwrap();
-        let calls = mock.calls();
-        assert_eq!(calls.len(), 3);
-        for (_, body) in &calls[..2] {
-            assert_eq!(body["unfurl_links"], false);
-            assert_eq!(body["unfurl_media"], false);
-        }
-        assert!(calls[2].1.get("unfurl_links").is_none());
-        assert!(calls[2].1.get("unfurl_media").is_none());
     }
 
     #[test]
@@ -5555,19 +5248,29 @@ mod driver_tests {
     #[tokio::test]
     async fn every_footer_finalization_carries_a_fresh_v4_marker() {
         let mock = spawn_slack_mock(accepting);
-        let replier = replier(&mock.base, SlackExperience::Classic);
-        let reply = OutboundReply::text("All good.").with_footer(Some(
-            crate::progress::Footer::new(&["model-a".into()], 2, std::time::Duration::from_secs(3)),
-        ));
+        let replier = replier(&mock.base);
         for _ in 0..2 {
-            ProgressMessage::finalize(&replier, &progress_message(), &reply)
+            let reply =
+                OutboundReply::text("All good.").with_footer(Some(crate::progress::Footer::new(
+                    &["model-a".into()],
+                    2,
+                    std::time::Duration::from_secs(3),
+                )));
+            replier
+                .reply(
+                    &ReplyTarget::Slack {
+                        channel: CHANNEL.into(),
+                        thread_ts: Some(INBOUND_TS.into()),
+                    },
+                    reply,
+                )
                 .await
                 .unwrap();
         }
         let ids = mock
             .calls()
             .into_iter()
-            .filter(|(path, _)| path == "/api/chat.update")
+            .filter(|(path, _)| path == "/api/chat.postMessage")
             .map(|(_, body)| {
                 let id = body["blocks"][1]["block_id"]
                     .as_str()
@@ -5602,92 +5305,6 @@ mod driver_tests {
     }
 
     #[tokio::test]
-    async fn a_finalized_answer_ends_with_its_footer_context() {
-        let mock = spawn_slack_mock(accepting);
-        let replier = replier(&mock.base, SlackExperience::Classic);
-        let reply =
-            OutboundReply::text("All good.").with_footer(Some(crate::progress::Footer::new(
-                &["model-a".into()],
-                1,
-                std::time::Duration::from_millis(7999),
-            )));
-        ProgressMessage::finalize(&replier, &progress_message(), &reply)
-            .await
-            .unwrap();
-        let body = mock.body("/api/chat.update");
-        assert_eq!(body["text"], "All good.");
-        assert_eq!(
-            body["blocks"][0],
-            json!({"type":"markdown", "text":"All good."})
-        );
-        assert_eq!(body["blocks"][1]["type"], "context");
-        assert_eq!(
-            super::marked_footer(&body["blocks"]),
-            Some("\u{203a} model-a · 1 step · 8 s")
-        );
-    }
-
-    #[tokio::test]
-    async fn the_progress_message_becomes_the_answer_in_place() {
-        let mock = spawn_slack_mock(accepting);
-        let replier = replier(&mock.base, SlackExperience::Classic);
-
-        ProgressMessage::finalize(
-            &replier,
-            &progress_message(),
-            &OutboundReply::text("All good."),
-        )
-        .await
-        .expect("Slack accepts the final edit");
-
-        assert_eq!(
-            mock.body("/api/chat.update"),
-            json!({
-                "channel": CHANNEL,
-                "ts": POSTED_TS,
-                "text": "All good.",
-                "blocks": [{ "type": "markdown", "text": "All good." }],
-            }),
-            "the answer replaces the status line and the button with it"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_answer_this_message_cannot_hold_is_refused_before_slack_is_asked() {
-        let mock = spawn_slack_mock(accepting);
-        let replier = replier(&mock.base, SlackExperience::Classic);
-
-        let error = ProgressMessage::finalize(
-            &replier,
-            &progress_message(),
-            &OutboundReply::with_images("Here it is.", vec![png()]),
-        )
-        .await
-        .expect_err("an upload posts its own message, so this one cannot become the answer");
-
-        let too_long = ProgressMessage::finalize(
-            &replier,
-            &progress_message(),
-            &OutboundReply::text("x".repeat(PROGRESS_MAX_CHARS + 1)),
-        )
-        .await
-        .expect_err("an answer past Slack's ceiling for one message cannot become it either");
-
-        assert!(
-            matches!(&error, TransportError::Service { code } if code == "answer-has-attachments"),
-            "{error:?}"
-        );
-        assert!(
-            matches!(&too_long, TransportError::Service { code } if code == "answer-too-long"),
-            "{too_long:?}"
-        );
-        assert!(
-            mock.calls().is_empty(),
-            "both refusals are decided here, so the policy deletes and replies without a round trip"
-        );
-    }
-
-    #[tokio::test]
     async fn a_refused_share_reports_each_image_failed_once() {
         for refused_upload in [None, Some(0)] {
             let capture = CaptureLayer::workspace();
@@ -5718,7 +5335,7 @@ mod driver_tests {
                 _ => (200, json!({ "ok": true })),
             });
             base.lock().clone_from(&mock.base);
-            let replier = replier(&mock.base, SlackExperience::Classic);
+            let replier = replier(&mock.base);
 
             let error = ChatDriver::reply(
                 &replier,
@@ -5731,13 +5348,7 @@ mod driver_tests {
             .await
             .expect_err("Slack may not have taken the share");
 
-            let TransportError::Undelivered {
-                confirmed: 0,
-                fate: super::PostFate::Unconfirmed,
-                source,
-                ..
-            } = &error
-            else {
+            let TransportError::Unclear(source) = &error else {
                 panic!("{error:?}");
             };
             assert!(
@@ -5761,7 +5372,7 @@ mod driver_tests {
             );
             let failed = capture.events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_reply_attachment_failed")],
+                &[("message", "gateway.reply.attachment.failed")],
             );
             assert_eq!(
                 failed
@@ -5833,17 +5444,11 @@ mod driver_tests {
                 (path == refused)
                     .then(|| (status, json!({ "ok": false, "error": "access_denied" })))
             });
-            let error = ChatDriver::reply(
-                &replier(&mock.base, SlackExperience::Classic),
-                &answer_target(),
-                two_kittens(),
-            )
-            .await
-            .expect_err("the files are missing");
-            assert!(
-                matches!(&error, TransportError::AttachmentsMissing { failed } if *failed == [0, 1]),
-                "{refused}: {error:?}"
-            );
+            let delivery =
+                Delivery::send(&replier(&mock.base), &answer_target(), two_kittens()).await;
+            assert!(delivery.accepted(), "{delivery:?}");
+            assert_eq!(delivery.owed, None);
+            assert_eq!(delivery.files, [Attempt::Refused; 2]);
             let posts = answer_posts(&mock);
             let [post] = posts.as_slice() else {
                 panic!("{refused}: {posts:?}");
@@ -5864,6 +5469,140 @@ mod driver_tests {
     }
 
     #[tokio::test]
+    async fn only_a_refused_separate_file_notice_is_owed_after_the_answer_arrives() {
+        const LINE: &str = "Not attached: asset-1.png";
+        let answer = "a".repeat(super::MARKDOWN_MAX_CHARS - 2);
+        for (response, fate, owed) in [
+            (None, None, None),
+            (
+                Some((0, Value::Null)),
+                Some(super::PostFate::Unconfirmed),
+                None,
+            ),
+            (
+                Some((200, json!({"ok": false, "error": "access_denied"}))),
+                Some(super::PostFate::Refused),
+                Some(LINE),
+            ),
+        ] {
+            let mock = spawn_files_mock(move |path, body| match path {
+                "/upload" => Some((403, Value::Null)),
+                "/api/chat.postMessage" if body["text"] == LINE => response.clone(),
+                _ => None,
+            });
+            let reply = OutboundReply::with_images(&answer, vec![png()]);
+            let mut receipt = Receipt::of(&reply);
+            let target = answer_target();
+            let result = replier(&mock.base).send(&target, reply, &mut receipt).await;
+            assert_eq!(
+                posted_texts(&mock),
+                [format!("{answer}\n\n"), LINE.to_owned()]
+            );
+            assert_eq!(
+                mock.calls()
+                    .iter()
+                    .filter(|(path, _)| path == "/upload")
+                    .count(),
+                1
+            );
+            assert_eq!(shares(&mock), 0);
+            assert_eq!(result.as_ref().err().map(TransportError::fate), fate);
+            assert_eq!(receipt.confirmed(), answer.len());
+            let delivery = Delivery::of(result, receipt, target.service());
+            assert!(delivery.accepted(), "{delivery:?}");
+            assert_eq!(delivery.files, [Attempt::Refused]);
+            assert_eq!(delivery.owed.as_deref(), owed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_split_answers_refused_file_notice_is_handed_off_once_unless_stopped() {
+        use crate::progress::{ProgressPolicy, Terminal};
+        const LINE: &str = "Not attached: asset-1.png";
+        let answer = "a".repeat(super::MARKDOWN_MAX_CHARS - 2);
+        for (status, stop, notices) in [
+            (200, false, 1),
+            (0, false, 1),
+            (403, false, 2),
+            (403, true, 1),
+        ] {
+            let cancellation = crate::session::SessionCancellation::new();
+            assert!(cancellation.complete());
+            let button = cancellation.clone();
+            let mock = spawn_files_mock(move |path, body| match path {
+                "/upload" => Some((403, Value::Null)),
+                "/api/chat.postMessage" if body["text"] == LINE && status != 200 => {
+                    if stop && button.source().is_none() {
+                        assert!(button.cancel_for_owner(CancelVia::Button));
+                    }
+                    Some((status, json!({"ok": false, "error": "access_denied"})))
+                }
+                _ => None,
+            });
+            let transport = transport(&mock.base);
+            let mut inputs = reaction_progress_inputs(&transport, INBOUND_TS);
+            inputs.cancellation = cancellation.clone();
+            let (mut policy, _sink) = ProgressPolicy::start(inputs);
+            let reply = OutboundReply::with_images(&answer, vec![png()]);
+            let delivery = policy.terminal(Terminal::Answered(reply)).await;
+            assert_eq!(cancellation.source().is_some(), stop);
+            assert!(delivery.accepted(), "{delivery:?}");
+            assert_eq!(policy.accepted_text().as_ref(), Some(&answer));
+            assert_eq!(delivery.files, [Attempt::Refused]);
+            assert_eq!(delivery.owed, None);
+            let posts = posted_texts(&mock);
+            assert_eq!(posts[0], format!("{answer}\n\n"));
+            assert_eq!(posts[1..], vec![LINE; notices], "{status}, stop={stop}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_or_stopped_answer_owes_no_file_notice() {
+        use crate::progress::Words;
+        let first = "a".repeat(super::MARKDOWN_MAX_CHARS);
+        for stopped in [false, true] {
+            let cancellation = crate::session::SessionCancellation::new();
+            let stop = cancellation.clone();
+            let mock = spawn_files_mock(move |path, body| match path {
+                "/upload" => Some((403, Value::Null)),
+                "/api/chat.postMessage" if stopped => {
+                    assert!(stop.cancel(dekopon_agent::CancelSource::Operator));
+                    None
+                }
+                "/api/chat.postMessage" if body["text"] == "end\n\nNot attached: asset-1.png" => {
+                    Some((200, json!({"ok": false, "error": "access_denied"})))
+                }
+                _ => None,
+            });
+            let end = if stopped { "" } else { "end" };
+            let reply = OutboundReply::with_images(format!("{first}{end}"), vec![png()]);
+            let mut receipt = Receipt::of(&reply);
+            let target = answer_target();
+            let result = replier(&mock.base)
+                .answer(&target, reply, &cancellation, &mut Sent::new(&mut receipt))
+                .await;
+            let delivery = Delivery::of(result, receipt, target.service());
+            assert_eq!(delivery.owed, None);
+            assert_eq!(delivery.files, [Attempt::Refused]);
+            match delivery.words {
+                Words::Stopped { confirmed } => {
+                    assert!(stopped);
+                    assert_eq!(confirmed, first.len());
+                }
+                Words::Lost {
+                    confirmed, answer, ..
+                } => {
+                    assert!(!stopped);
+                    assert_eq!(confirmed, first.len());
+                    assert_eq!(answer.fate, super::PostFate::Refused);
+                }
+                Words::Unsaid | Words::Arrived => panic!("{delivery:?}"),
+            }
+            assert_eq!(answer_posts(&mock).len(), if stopped { 1 } else { 2 });
+        }
+    }
+
+    #[tokio::test]
     async fn files_slack_throttles_are_shared_once_after_the_pause_another_share_started() {
         for (throttled, tries) in [("/api/files.getUploadURLExternal", 2), (SHARE, 3)] {
             let refused = AtomicBool::new(false);
@@ -5871,10 +5610,13 @@ mod driver_tests {
                 (path == throttled && !refused.swap(true, Ordering::SeqCst))
                     .then(|| (429, json!({ "ok": false, "error": "ratelimited" })))
             });
-            let replier = replier(&mock.base, SlackExperience::Classic);
+            let replier = replier(&mock.base);
             let method = throttled.trim_start_matches("/api/");
             let target = answer_target();
-            let first = ChatDriver::reply(&replier, &target, two_kittens());
+            let stop = CancelSignal::never();
+            let mut receipt = Receipt::default();
+            let mut sent = Sent::new(&mut receipt);
+            let first = replier.post_now(&target, two_kittens(), &stop, &mut sent);
             let second = async {
                 while replier.pauses.until(method).is_none() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -5883,6 +5625,7 @@ mod driver_tests {
             };
             let (first, second) = tokio::join!(first, second);
             first.unwrap_or_else(|error| panic!("{throttled}: {error:?}"));
+            assert!(!sent.rate_limit_wait.is_zero(), "{throttled}");
             second.unwrap_or_else(|error| panic!("{throttled}: {error:?}"));
             assert_eq!(shares(&mock), tries, "{throttled}");
             assert!(answer_posts(&mock).is_empty(), "{throttled}: all attached");
@@ -5892,24 +5635,25 @@ mod driver_tests {
     #[tokio::test]
     async fn a_post_cut_off_while_its_share_waits_out_a_pause_sent_no_files() {
         let mock = spawn_files_mock(|path, _| (path == SHARE).then(|| (429, Value::Null)));
-        let replier = replier(&mock.base, SlackExperience::Classic);
+        let replier = replier(&mock.base);
         let (target, stop) = (answer_target(), CancelSignal::never());
-        // The first post waits after its own refusal, and the second before its first try.
-        for _ in 0..2 {
-            let mut sent = super::Sent::default();
+        for phase in ["after the 429", "before the first share attempt"] {
+            let mut receipt = Receipt::default();
+            let mut sent = Sent::new(&mut receipt);
             tokio::select! {
                 posted = replier.post_now(&target, two_kittens(), &stop, &mut sent) => {
-                    panic!("{posted:?}")
+                    panic!("{phase}: {posted:?}")
                 }
                 () = async {
-                    while replier.pauses.until("files.completeUploadExternal").is_none() {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::timeout(Duration::from_secs(10), replier.waiting_on_pause())
+                        .await
+                        .expect(phase);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 } => {}
             }
-            assert_eq!(sent.files, super::PostFate::Refused);
-            assert_eq!(shares(&mock), 1);
+            assert_eq!(sent.receipt.files(), [Attempt::Held; 2], "{phase}");
+            assert!(!sent.rate_limit_wait.is_zero(), "{phase}");
+            assert_eq!(shares(&mock), 1, "{phase}");
         }
     }
 
@@ -5923,12 +5667,12 @@ mod driver_tests {
                 (429, Value::Null)
             })
         });
-        let stopped = replier(&mock.base, SlackExperience::Classic)
+        let stopped = replier(&mock.base)
             .post_now(
                 &answer_target(),
                 two_kittens(),
                 &stop,
-                &mut super::Sent::default(),
+                &mut Sent::new(&mut Receipt::default()),
             )
             .await;
         assert!(
@@ -5948,17 +5692,10 @@ mod driver_tests {
             "not a type".to_owned(),
             dekopon_broker_protocol::AssetEncoding::Identity,
         );
-        let error = ChatDriver::reply(
-            &replier(&mock.base, SlackExperience::Classic),
-            &answer_target(),
-            reply,
-        )
-        .await
-        .expect_err("one file is missing");
-        assert!(
-            matches!(&error, TransportError::AttachmentsMissing { failed } if *failed == [0]),
-            "{error:?}"
-        );
+        let delivery = Delivery::send(&replier(&mock.base), &answer_target(), reply).await;
+        assert!(delivery.accepted(), "{delivery:?}");
+        assert_eq!(delivery.owed, None);
+        assert_eq!(delivery.files, [Attempt::Refused, Attempt::Confirmed]);
         let share = mock.body("/api/files.completeUploadExternal");
         assert_eq!(share["files"][0]["title"], "asset-2.png");
         let blocks: Value = serde_json::from_str(share["blocks"].as_str().unwrap()).unwrap();
@@ -5971,7 +5708,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn a_share_that_may_have_landed_posts_nothing_again_and_the_person_is_told() {
-        use crate::progress::{Delivery, ProgressPolicy, Terminal};
+        use crate::progress::{ProgressPolicy, Terminal, Words};
         for (status, response, said) in [
             (1, Value::Null, "request"),
             (0, Value::Null, "request"),
@@ -5988,23 +5725,31 @@ mod driver_tests {
             ),
             (200, json!({ "ok": true }), "response"),
         ] {
+            let share = Arc::new(tokio::sync::Notify::new());
+            let received = Arc::clone(&share);
             let mock = spawn_files_mock(move |path, _| {
-                (path == "/api/files.completeUploadExternal").then(|| (status, response.clone()))
+                (path == SHARE).then(|| {
+                    received.notify_one();
+                    (status, response.clone())
+                })
             });
-            let mut transport = transport(&mock.base, SlackExperience::Classic);
-            if status == 1 {
-                Arc::get_mut(&mut transport.replier)
-                    .expect("nothing else holds the driver yet")
-                    .http = credential_client(Duration::from_secs(1)).build().unwrap();
-            }
+            let transport = transport(&mock.base);
             let (mut policy, _sink) =
                 ProgressPolicy::start(reaction_progress_inputs(&transport, INBOUND_TS));
-            let delivery = policy.terminal(Terminal::Answered(two_kittens())).await;
-            let Delivery::Undelivered {
+            let (delivery, ()) =
+                tokio::join!(policy.terminal(Terminal::Answered(two_kittens())), async {
+                    if status == 1 {
+                        tokio::time::timeout(SLACK_REQUEST_TIMEOUT, share.notified())
+                            .await
+                            .expect("the mock received the share");
+                        crate::tests::step_clock(SLACK_REQUEST_TIMEOUT).await;
+                    }
+                });
+            let Words::Lost {
                 confirmed: 0,
                 answer,
                 ..
-            } = &delivery
+            } = &delivery.words
             else {
                 panic!("{status} {said}: {delivery:?}");
             };
@@ -6020,92 +5765,17 @@ mod driver_tests {
     }
 
     #[tokio::test]
-    async fn files_under_a_finalized_answer_get_one_line_when_they_do_not_arrive() {
-        const SHARE: &str = "/api/files.completeUploadExternal";
-        const DESCRIBE: &str = "/api/files.getUploadURLExternal";
-        use crate::progress::Delivery;
-        for (failing, times, error, expected, line) in [
-            (
-                DESCRIBE,
-                1,
-                "access_denied",
-                Delivery::MissingAttachments(vec![0]),
-                None,
-            ),
-            (
-                DESCRIBE,
-                2,
-                "access_denied",
-                Delivery::MissingAttachments(vec![0, 1]),
-                Some("Not attached: asset-1.png, asset-2.png"),
-            ),
-            (
-                SHARE,
-                1,
-                "access_denied",
-                Delivery::MissingAttachments(vec![0, 1]),
-                Some("Not attached: asset-1.png, asset-2.png"),
-            ),
-            (
-                SHARE,
-                1,
-                "internal_error",
-                Delivery::UnconfirmedAttachments,
-                Some("I may not have attached: asset-1.png, asset-2.png."),
-            ),
-        ] {
-            let case = format!("{failing} {times} {error}");
-            let failed = AtomicUsize::new(0);
-            let mock = spawn_files_mock(move |path, _| {
-                (path == failing && failed.fetch_add(1, Ordering::SeqCst) < times)
-                    .then(|| (200, json!({ "ok": false, "error": error })))
-            });
-            let delivery = finish_after_progress(
-                &mock,
-                crate::session::SessionCancellation::new(),
-                crate::progress::Terminal::Answered(two_kittens()),
-            )
-            .await;
-            assert_eq!(delivery, expected, "{case}");
-            assert_eq!(mock.body("/api/chat.update")["text"], "Two kittens.");
-            let posts = answer_posts(&mock);
-            assert_eq!(
-                posts[1..]
-                    .iter()
-                    .map(|post| post["text"].as_str().unwrap())
-                    .collect::<Vec<_>>(),
-                line.into_iter().collect::<Vec<_>>(),
-                "{case}"
-            );
-            assert!(
-                posts[1..]
-                    .iter()
-                    .all(|post| post["thread_ts"] == INBOUND_TS),
-                "{case}"
-            );
-            if line.is_none() {
-                assert_eq!(
-                    mock.body(SHARE)["initial_comment"],
-                    "Not attached: asset-1.png",
-                    "{case}"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn a_throttled_progress_call_is_never_retried_and_suppresses_the_next_one() {
         let mock = spawn_slack_mock(|_, _| (429, json!({ "ok": false, "error": "ratelimited" })));
-        let replier = replier(&mock.base, SlackExperience::Classic);
+        let replier = replier(&mock.base);
         let (working, still_working) = rendered();
 
-        let throttled = ProgressMessage::edit(&replier, &progress_message(), &working, false)
+        let throttled = ProgressMessage::edit(&replier, &progress_message(), &working)
             .await
             .expect_err("Slack refuses the edit");
-        let suppressed =
-            ProgressMessage::edit(&replier, &progress_message(), &still_working, false)
-                .await
-                .expect_err("the cooldown Slack named is honored");
+        let suppressed = ProgressMessage::edit(&replier, &progress_message(), &still_working)
+            .await
+            .expect_err("the cooldown Slack named is honored");
 
         assert!(
             matches!(&throttled, TransportError::Service { code } if code == "ratelimited"),
@@ -6142,15 +5812,16 @@ mod driver_tests {
             }
             accepting(path, body)
         });
-        let slack =
-            installed.get_or_init(|| Arc::new(replier(&mock.base, SlackExperience::Classic)));
+        let slack = installed.get_or_init(|| Arc::new(replier(&mock.base)));
         let task = super::question::Pending {
             question: dekopon_agent::prompt::Question {
+                kind: dekopon_shell::QuestionKind::Ask,
                 question: "Which format?".to_owned(),
                 choices: vec!["Text".to_owned(), "JSON".to_owned()],
                 snippet: None,
                 diff_url: None,
             },
+            request_name: None,
             request: "Format the result".to_owned(),
             agent: "reviewer".parse().unwrap(),
             received: std::time::Instant::now(),
@@ -6176,11 +5847,13 @@ mod driver_tests {
     fn which_format() -> Box<super::question::Pending> {
         Box::new(super::question::Pending {
             question: dekopon_agent::prompt::Question {
+                kind: dekopon_shell::QuestionKind::Ask,
                 question: "Which format?".to_owned(),
                 choices: vec!["Text".to_owned(), "JSON".to_owned()],
                 snippet: None,
                 diff_url: None,
             },
+            request_name: None,
             request: "Format the result".to_owned(),
             agent: "reviewer".parse().unwrap(),
             received: std::time::Instant::now(),
@@ -6202,7 +5875,7 @@ mod driver_tests {
     }
 
     fn asking_transport(mock: &SlackMock) -> SlackTransport {
-        let mut transport = transport(&mock.base, SlackExperience::Classic);
+        let mut transport = transport(&mock.base);
         transport.identity.user_id = Some(BOT_USER.to_owned());
         transport.team_id = Some(TEAM.to_owned());
         transport
@@ -6346,8 +6019,7 @@ mod driver_tests {
         let directory = crate::tests::temporary();
         let mut doc = crate::tests::document(directory.path());
         doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
-            "appTokenEnv": "APP", "botTokenEnv": "BOT",
-            "indicators": {"templates": {"stopped": crate::tests::HALTED}}});
+            "appTokenEnv": "APP", "botTokenEnv": "BOT"});
         doc["routes"][0] = json!({"transport": "scientist-slack", "conversation": {"kind": "any"},
             "agent": "reviewer", "memory": {"mode": "oneShot"}});
         let (runner, routes) = crate::tests::idle_routing_loop_from(directory.path(), doc).await;
@@ -6417,7 +6089,7 @@ mod driver_tests {
         let mut busy: Vec<_> = std::iter::from_fn(|| runner.gate.refusal()).collect();
         drop(busy.pop());
         let mock = spawn_slack_mock(accepting);
-        let mut transport = transport(&mock.base, SlackExperience::Agent);
+        let mut transport = transport(&mock.base);
         let mut question = which_format();
         question.conversation.kind = ConversationKind::DirectMessage;
         question.conversation.id = DIRECT_CHANNEL.to_ascii_lowercase();
@@ -6484,7 +6156,7 @@ mod driver_tests {
                 (
                     json!("1700000000.000900"),
                     json!(
-                        "Stopped 1 job. Closed 1 question. Anything I already did was not undone."
+                        "Stopped 1 job:\n• job 1, sleep 3600\nClosed 1 question. Anything I already did was not undone."
                     )
                 ),
                 (
@@ -6498,74 +6170,22 @@ mod driver_tests {
     #[tokio::test]
     async fn only_a_top_level_direct_message_or_mention_opens_a_slack_thread() {
         const TS: &str = "1700000000.000900";
-        for (experience, channel, kind, thread, text, opens) in [
+        for (channel, kind, thread, text, opens) in [
+            (DIRECT_CHANNEL, "im", None, "stop", true),
+            (DIRECT_CHANNEL, "im", Some(TS), "stop", true),
+            (DIRECT_CHANNEL, "im", Some(INBOUND_TS), "stop", false),
+            (CHANNEL, "channel", None, "<@B0123ABC> stop", true),
             (
-                SlackExperience::Agent,
-                DIRECT_CHANNEL,
-                "im",
-                None,
-                "stop",
-                true,
-            ),
-            (
-                SlackExperience::Agent,
-                DIRECT_CHANNEL,
-                "im",
-                Some(TS),
-                "stop",
-                true,
-            ),
-            (
-                SlackExperience::Agent,
-                DIRECT_CHANNEL,
-                "im",
-                Some(INBOUND_TS),
-                "stop",
-                false,
-            ),
-            (
-                SlackExperience::Classic,
-                DIRECT_CHANNEL,
-                "im",
-                None,
-                "stop",
-                false,
-            ),
-            (
-                SlackExperience::Agent,
-                CHANNEL,
-                "channel",
-                None,
-                "<@B0123ABC> stop",
-                true,
-            ),
-            (
-                SlackExperience::Classic,
-                CHANNEL,
-                "channel",
-                None,
-                "<@B0123ABC> stop",
-                true,
-            ),
-            (
-                SlackExperience::Agent,
                 CHANNEL,
                 "channel",
                 Some(INBOUND_TS),
                 "<@B0123ABC> stop",
                 false,
             ),
-            (
-                SlackExperience::Agent,
-                "G0123ABC",
-                "mpim",
-                None,
-                "<@B0123ABC> stop",
-                false,
-            ),
+            ("G0123ABC", "mpim", None, "<@B0123ABC> stop", false),
         ] {
             let mock = spawn_slack_mock(accepting);
-            let mut transport = transport(&mock.base, experience);
+            let mut transport = transport(&mock.base);
             let mut event = json!({"type": if kind == "im" { "message" } else { "app_mention" },
                 "channel": channel, "channel_type": kind, "user": USER, "ts": TS, "text": text});
             if let Some(thread) = thread {
@@ -6576,11 +6196,7 @@ mod driver_tests {
                 .await
                 .unwrap()
                 .expect("the message is routable");
-            assert_eq!(
-                message.opens_slack_thread(),
-                opens,
-                "{experience:?} {event}"
-            );
+            assert_eq!(message.opens_slack_thread(), opens, "{event}");
         }
     }
 
@@ -6622,8 +6238,8 @@ mod driver_tests {
         assert_eq!(questions, 1, "only the try Slack refused: {posts:?}");
         assert!(
             matches!(
-                delivery,
-                crate::progress::Delivery::Stopped { confirmed: 0 }
+                delivery.words,
+                crate::progress::Words::Stopped { confirmed: 0 }
             ),
             "{delivery:?}"
         );
@@ -6666,7 +6282,7 @@ mod driver_tests {
             let transport = asking_transport(&mock);
             if case == "cooldown" {
                 let (working, _) = rendered();
-                ProgressMessage::post(&*transport.replier, &target(), &working, false)
+                ProgressMessage::post(&*transport.replier, &target(), &working)
                     .await
                     .expect_err("Slack throttles another call's post");
                 assert!(transport.replier.pauses.until("chat.postMessage").is_some());
@@ -6689,154 +6305,9 @@ mod driver_tests {
     }
 
     #[tokio::test]
-    async fn a_stop_press_is_acknowledged_by_the_envelope_and_routed_to_its_conversation() {
-        let mock = spawn_slack_mock(accepting);
-        let mut transport = transport(&mock.base, SlackExperience::Classic);
-        let frame = json!({
-            "type": "interactive",
-            "envelope_id": "envelope-7",
-            "payload": {
-                "type": "block_actions",
-                "team": { "id": TEAM },
-                "user": { "id": USER },
-                "channel": { "id": CHANNEL },
-                "message": { "ts": POSTED_TS, "thread_ts": INBOUND_TS },
-                "actions": [{
-                    "action_id": CANCEL_ACTION_ID,
-                    "value": CONVERSATION,
-                }],
-            },
-        });
-
-        transport
-            .cancel_pressed(&frame)
-            .await
-            .expect("the press is acknowledged");
-
-        let event = transport
-            .pending
-            .pop_front()
-            .expect("the press is routed as a cancel request");
-        let TransportEvent::CancelRequested(request) = event else {
-            panic!("a press on the Stop button is routed as a cancel request");
-        };
-        assert_eq!(request.transport, "scientist-slack");
-        assert_eq!(
-            request.place,
-            crate::transport::StopPlace::Key(CONVERSATION.to_owned())
-        );
-        assert_eq!(request.subject, SUBJECT);
-        assert_eq!(request.via, CancelVia::Button);
-        assert!(
-            mock.calls().is_empty(),
-            "the envelope acknowledgment is the whole acknowledgment Slack asks for"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_press_on_another_apps_button_routes_nothing() {
-        let mut transport = transport(UNREACHABLE, SlackExperience::Classic);
-        let frame = json!({
-            "type": "interactive",
-            "envelope_id": "envelope-8",
-            "payload": {
-                "type": "block_actions",
-                "team": { "id": TEAM },
-                "user": { "id": USER },
-                "channel": { "id": CHANNEL },
-                "message": { "ts": POSTED_TS, "thread_ts": INBOUND_TS },
-                "actions": [{ "action_id": "other-app-stop", "value": "whatever" }],
-            },
-        });
-
-        transport
-            .cancel_pressed(&frame)
-            .await
-            .expect("another app's press is not this transport's failure");
-
-        assert!(transport.pending.is_empty());
-    }
-
-    #[tokio::test]
-    async fn an_acknowledgment_for_another_transport_reports_the_token_it_was_given() {
-        let replier = replier(UNREACHABLE, SlackExperience::Classic);
-        let press = CancelPress {
-            target: target(),
-            subject: SUBJECT.to_owned(),
-            ack: AckToken::Local,
-        };
-
-        let error = CancelButton::ack(&replier, &press)
-            .await
-            .expect_err("a token minted by another transport is a routing mistake");
-
-        assert!(matches!(&error, TransportError::Response), "{error:?}");
-    }
-
-    #[tokio::test]
-    async fn a_pressed_stop_button_names_the_conversation_the_registry_keys_on() {
-        let mock = spawn_slack_mock(accepting);
-        let mut transport = transport(&mock.base, SlackExperience::Classic);
-        let (working, _) = rendered();
-        let mention = json!({
-            "type": "app_mention",
-            "channel": CHANNEL,
-            "user": USER,
-            "ts": INBOUND_TS,
-            "text": "<@B0123ABC> how are things?",
-        });
-
-        let message = transport
-            .routable(TEAM, &mention, &Span::none())
-            .await
-            .expect("the mention is readable")
-            .expect("the mention is routable");
-        let target = message.liveness.clone().expect("a Slack message is live");
-        ProgressMessage::post(&*transport.replier, &target, &working, true)
-            .await
-            .expect("the progress message is posted");
-        let value = mock.body("/api/chat.postMessage")["blocks"][1]["elements"][0]["value"].clone();
-        let frame = json!({
-            "type": "interactive",
-            "envelope_id": "envelope-9",
-            "payload": {
-                "type": "block_actions",
-                "team": { "id": TEAM },
-                "user": { "id": USER },
-                "channel": { "id": CHANNEL },
-                "message": { "ts": POSTED_TS, "thread_ts": INBOUND_TS },
-                "actions": [{ "action_id": CANCEL_ACTION_ID, "value": value }],
-            },
-        });
-        transport
-            .cancel_pressed(&frame)
-            .await
-            .expect("the press is acknowledged");
-
-        let TransportEvent::CancelRequested(request) = transport
-            .pending
-            .pop_front()
-            .expect("the press is routed as a cancel request")
-        else {
-            panic!("a press on the Stop button is routed as a cancel request");
-        };
-        assert_eq!(
-            request.place,
-            crate::transport::StopPlace::Key(message.conversation.key()),
-            "the value on the button and the key the session is registered under are one value"
-        );
-        assert_eq!(
-            request.place,
-            crate::transport::StopPlace::Key(CONVERSATION.to_owned())
-        );
-        assert_eq!(request.subject, SUBJECT);
-        assert_eq!(request.via, CancelVia::Button);
-    }
-
-    #[tokio::test]
     async fn a_native_stop_names_the_conversation_routing_minted() {
         let mock = spawn_slack_mock(accepting);
-        let mut transport = transport(&mock.base, SlackExperience::Agent);
+        let mut transport = transport(&mock.base);
         let mention = json!({
             "type": "app_mention",
             "channel": CHANNEL,
@@ -6874,7 +6345,7 @@ mod driver_tests {
     #[tokio::test]
     async fn a_mention_resolves_its_kind_through_one_bounded_conversations_info() {
         let mock = spawn_slack_mock(accepting);
-        let mut transport = transport(&mock.base, SlackExperience::Classic);
+        let mut transport = transport(&mock.base);
         let mention = |channel: &str, ts: &str| {
             json!({
                 "type": "app_mention",
@@ -6929,7 +6400,7 @@ mod driver_tests {
                 json!({"ok": false, "error": "team_access_not_granted"}),
             )
         });
-        let mut transport = transport(&mock.base, SlackExperience::Agent);
+        let mut transport = transport(&mock.base);
         let mut event = json!({"type":"app_mention","channel":CHANNEL,"ts":POSTED_TS,
             "thread_ts":INBOUND_TS,"user":USER,"text":"hello"});
         for channel_type in [Value::Null, json!("unknown")] {
@@ -6980,7 +6451,7 @@ mod driver_tests {
     #[tokio::test]
     async fn a_mention_with_an_invalid_channel_id_drops_without_a_lookup() {
         let mock = spawn_slack_mock(accepting);
-        let mut transport = transport(&mock.base, SlackExperience::Classic);
+        let mut transport = transport(&mock.base);
         let mention = json!({
             "type": "app_mention",
             "channel": "C0123/ABC",
@@ -7014,7 +6485,7 @@ mod driver_tests {
                     .take()
                     .unwrap_or_else(|| accepting(path, body))
             });
-            let mut transport = transport(&mock.base, SlackExperience::Classic);
+            let mut transport = transport(&mock.base);
             let mention = json!({
                 "type": "app_mention",
                 "channel": CHANNEL,
@@ -7030,7 +6501,7 @@ mod driver_tests {
             assert!(first.is_none(), "{status} {code}");
             let drops = capture.events_where(
                 "dekopon_gatewayd::transport::slack",
-                &[("event", "gateway_conversation_unresolved")],
+                &[("message", "gateway.conversation.unresolved")],
             );
             assert_eq!(drops.len(), 1);
             assert!(matches!(
@@ -7103,7 +6574,7 @@ mod driver_tests {
                     accepting(path, body)
                 }
             });
-            let mut transport = transport(&mock.base, SlackExperience::Classic);
+            let mut transport = transport(&mock.base);
             let mention = json!({
                 "type": "app_mention",
                 "channel": CHANNEL,
@@ -7118,7 +6589,7 @@ mod driver_tests {
             assert!(routed.is_none(), "{code}");
             let drops = capture.events_where(
                 "dekopon_gatewayd::transport::slack",
-                &[("event", "gateway_conversation_unresolved")],
+                &[("message", "gateway.conversation.unresolved")],
             );
             assert_eq!(drops.len(), 1, "{code}");
             assert_eq!(drops[0].field("slack.error"), Some(logged));
@@ -7153,11 +6624,17 @@ mod driver_tests {
         reply: &OutboundReply,
         stop: &dekopon_process::CancelSignal,
     ) -> Result<(), TransportError> {
-        let replier = replier(endpoint, SlackExperience::Classic);
-        ChatDriver::text_posts(&replier, reply)
+        let replier = replier(endpoint);
+        let mut receipt = Receipt::of(reply);
+        let result = ChatDriver::text_posts(&replier, reply)
             .expect("a text answer posts as text")
-            .send_into(&answer_target(), stop, &mut super::Sent::default())
-            .await
+            .send_into(&answer_target(), stop, &mut Sent::new(&mut receipt))
+            .await;
+        if let Err(error) = &result {
+            assert_eq!(receipt.confirmed(), 0);
+            assert_eq!(receipt.rest(), Attempt::from(error.fate()));
+        }
+        result
     }
 
     fn table(rows: usize, cell: usize) -> String {
@@ -7411,7 +6888,7 @@ mod driver_tests {
             assert_eq!(posts[1]["blocks"][0]["text"], text.as_str());
             let refused = capture.events_where(
                 "dekopon_gatewayd::transport::slack",
-                &[("event", "gateway_slack_table_refused")],
+                &[("message", "gateway.slack.table.refused")],
             );
             assert_eq!(refused.len(), 1);
             assert_eq!(refused[0].field("slack.error"), Some(logged));
@@ -7433,7 +6910,7 @@ mod driver_tests {
             });
             let waits = async {
                 for _ in 1..tries {
-                    let limited = &[("event", "gateway_reply_rate_limited")];
+                    let limited = &[("message", "gateway.reply.rate.limited")];
                     crate::tests::wait_for_events(&capture, limited, 1).await;
                     crate::tests::step_clock(super::DEFAULT_PROGRESS_COOLDOWN).await;
                 }
@@ -7451,7 +6928,7 @@ mod driver_tests {
         mock: &SlackMock,
         text: &str,
     ) -> Result<Value, dekopon_agent::attachment::MessageError> {
-        let replier = replier(&mock.base, SlackExperience::Classic);
+        let replier = replier(&mock.base);
         replier.remember_posted(CHANNEL, None, INBOUND_TS);
         replier
             .act_on_message(
@@ -7509,38 +6986,18 @@ mod driver_tests {
                 "/api/chat.update" => (status, json!({"ok": false, "error": code})),
                 _ => accepting(path, body),
             });
-            edit_answer(&mock, &text).await.unwrap_err();
+            let error = edit_answer(&mock, &text).await.unwrap_err();
+            if code == "internal_error" || status == 503 {
+                assert!(
+                    matches!(
+                        error,
+                        dekopon_agent::attachment::MessageError::Unclear { cause: "service" }
+                    ),
+                    "{error:?}"
+                );
+            }
             assert_eq!(edits(&mock).len(), 1, "{status} {code}");
         }
-    }
-
-    #[tokio::test]
-    async fn a_table_refused_in_place_of_the_progress_message_is_posted_afresh_once() {
-        let mock = spawn_slack_mock(|path, body| {
-            if holds_table_block(body) {
-                (200, json!({"ok": false, "error": "no_such_table"}))
-            } else {
-                accepting(path, body)
-            }
-        });
-        let text = format!("Costs:\n\n{}", table(2, 5));
-        let delivery = finish_after_progress(
-            &mock,
-            crate::session::SessionCancellation::new(),
-            crate::progress::Terminal::Answered(OutboundReply::text(&text)),
-        )
-        .await;
-        assert!(
-            matches!(delivery, crate::progress::Delivery::Delivered),
-            "{delivery:?}"
-        );
-        assert!(edits(&mock).iter().any(holds_table_block));
-        let landed: Vec<_> = answer_posts(&mock)
-            .into_iter()
-            .filter(|post| post["text"] == text.as_str() && !holds_table_block(post))
-            .collect();
-        assert_eq!(landed.len(), 1);
-        assert_eq!(block_types(&landed[0]), ["markdown"]);
     }
 
     #[tokio::test]
@@ -7549,13 +7006,9 @@ mod driver_tests {
         let mut reply = footed(&format!("Costs:\n\n{}", table(2, 5)));
         reply.images = two_kittens().images;
         let text = reply.text.clone();
-        ChatDriver::reply(
-            &replier(&mock.base, SlackExperience::Classic),
-            &answer_target(),
-            reply,
-        )
-        .await
-        .unwrap();
+        ChatDriver::reply(&replier(&mock.base), &answer_target(), reply)
+            .await
+            .unwrap();
         assert_eq!(shares(&mock), 1);
         assert!(answer_posts(&mock).is_empty());
         let share = mock.body("/api/files.completeUploadExternal");
@@ -7617,7 +7070,7 @@ mod driver_tests {
                 Some((200, json!({ "ok": false, "error": code })))
             });
             ChatDriver::reply(
-                &replier(&mock.base, SlackExperience::Classic),
+                &replier(&mock.base),
                 &answer_target(),
                 OutboundReply {
                     images: vec![png()],
@@ -7653,13 +7106,11 @@ mod driver_tests {
                 (path == SHARE && shared_text(body).is_some())
                     .then(|| (200, json!({ "ok": false, "error": code })))
             });
-            ChatDriver::reply(
-                &replier(&mock.base, SlackExperience::Classic),
-                &answer_target(),
-                two_kittens(),
-            )
-            .await
-            .unwrap_or_else(|error| panic!("{code}: {error:?}, {:?}", posted_texts(&mock)));
+            let delivery =
+                Delivery::send(&replier(&mock.base), &answer_target(), two_kittens()).await;
+            assert!(delivery.accepted(), "{code}: {delivery:?}");
+            assert_eq!(delivery.files, [Attempt::Confirmed; 2], "{code}");
+            assert_eq!(delivery.owed, None, "{code}");
             assert_eq!(posted_texts(&mock), ["Two kittens."], "{code}");
             assert_eq!(footers(&mock), 1, "{code}");
             let shares = share_bodies(&mock);
@@ -7673,13 +7124,13 @@ mod driver_tests {
                 .count();
             assert_eq!(uploads, 2, "{code}: each file once");
             let events = |event| {
-                capture.events_where("dekopon_gatewayd::transport::slack", &[("event", event)])
+                capture.events_where("dekopon_gatewayd::transport::slack", &[("message", event)])
             };
             assert!(
-                events("gateway_reply_attachment_failed").is_empty(),
+                events("gateway.reply.attachment.failed").is_empty(),
                 "{code}"
             );
-            let apart = events("gateway_slack_share_text_refused");
+            let apart = events("gateway.slack.share.text.refused");
             assert_eq!(apart.len(), 1, "{code}");
             assert_eq!(apart[0].field("slack.error"), Some(code));
         }
@@ -7711,23 +7162,21 @@ mod driver_tests {
                         && described.fetch_add(1, Ordering::SeqCst) == 0);
                 fails.then(|| (200, json!({ "ok": false, "error": error })))
             });
-            let replier = replier(&mock.base, SlackExperience::Classic);
+            let replier = replier(&mock.base);
             let reply = || OutboundReply {
                 images: two_kittens().images,
                 ..footed(&long)
             };
-            let missing = ChatDriver::reply(&replier, &answer_target(), reply())
-                .await
-                .expect_err("the files are missing");
+            let delivery = Delivery::send(&replier, &answer_target(), reply()).await;
             let unclear = error == "internal_error";
-            assert!(
-                if unclear {
-                    matches!(&missing, TransportError::AttachmentsUnconfirmed)
-                } else {
-                    matches!(&missing, TransportError::AttachmentsMissing { failed } if *failed == [0, 1])
-                },
-                "{case}: {missing:?}"
-            );
+            let attempt = if unclear {
+                Attempt::Unconfirmed
+            } else {
+                Attempt::Refused
+            };
+            assert!(delivery.accepted(), "{case}: {delivery:?}");
+            assert_eq!(delivery.files, [attempt; 2], "{case}");
+            assert_eq!(delivery.owed, None, "{case}");
             let texts = posted_texts(&mock);
             let (last, answer) = texts.split_last().unwrap();
             assert_eq!(last, line, "{case}");
@@ -7743,7 +7192,7 @@ mod driver_tests {
                     &answer_target(),
                     reply(),
                     &CancelSignal::never(),
-                    &mut super::Sent::default(),
+                    &mut Sent::new(&mut Receipt::default()),
                 )
                 .await
                 .expect_err("the files are missing");
@@ -7759,6 +7208,7 @@ mod driver_tests {
     async fn a_stop_after_slack_refuses_the_shared_text_sends_nothing_more() {
         use dekopon_agent::attachment::PostError;
         for (stopped_at, posts) in [(SHARE, 0), ("/api/chat.postMessage", 1)] {
+            let (capture, _guard) = crate::tests::capture_spans();
             let (handle, stop) = CancelSignal::pair();
             let mock = spawn_files_mock(move |path, _| {
                 if path == stopped_at {
@@ -7766,8 +7216,9 @@ mod driver_tests {
                 }
                 (path == SHARE).then(|| (200, json!({ "ok": false, "error": "invalid_blocks" })))
             });
-            let mut sent = super::Sent::default();
-            let stopped = replier(&mock.base, SlackExperience::Classic)
+            let mut receipt = Receipt::default();
+            let mut sent = Sent::new(&mut receipt);
+            let stopped = replier(&mock.base)
                 .post_now(&answer_target(), two_kittens(), &stop, &mut sent)
                 .await
                 .unwrap_err();
@@ -7777,6 +7228,16 @@ mod driver_tests {
                 _ => matches!(&stopped, PostError::Partial { failed } if *failed == [0, 1]),
             };
             assert!(expected, "{stopped_at}: {stopped:?}");
+            let failures = capture.events_where(
+                "dekopon_gatewayd::transport::slack",
+                &[
+                    ("message", "gateway.slack.post.failed"),
+                    ("error.type", "answer-stopped"),
+                ],
+            );
+            assert_eq!(failures.len(), 1, "{stopped_at}");
+            assert_eq!(sent.receipt.files(), [Attempt::Held; 2]);
+            assert_eq!(sent.receipt.take_files_line(), None);
             assert_eq!(posted_texts(&mock).len(), posts, "{stopped_at}");
             assert_eq!(shares(&mock), 1, "{stopped_at}");
         }
@@ -7800,8 +7261,9 @@ mod driver_tests {
                 });
                 let reply =
                     OutboundReply::with_images(table(105, 20), (0..files).map(|_| png()).collect());
-                let mut sent = super::Sent::default();
-                let stopped = replier(&mock.base, SlackExperience::Classic)
+                let mut receipt = Receipt::default();
+                let mut sent = Sent::new(&mut receipt);
+                let stopped = replier(&mock.base)
                     .post_now(&answer_target(), reply, &stop, &mut sent)
                     .await
                     .unwrap_err();
@@ -7811,11 +7273,11 @@ mod driver_tests {
                         &stopped,
                         PostError::Unclear {
                             cause: "answer-stopped",
-                            files: super::PostFate::Refused,
                         }
                     ),
                 };
                 assert!(expected, "{case}: {stopped:?}");
+                assert_eq!(sent.receipt.files(), vec![Attempt::Held; files], "{case}");
                 assert_eq!(sent.messages.len(), landed, "{case}");
                 assert_eq!(answer_posts(&mock).len(), landed + 1, "{case}");
                 assert_eq!(shares(&mock), 0, "{case}");
@@ -7825,7 +7287,6 @@ mod driver_tests {
 
     #[tokio::test]
     async fn an_unclear_post_says_whether_its_files_may_have_arrived() {
-        use super::PostFate;
         use dekopon_agent::attachment::PostError;
         const POST: &str = "/api/chat.postMessage";
         let refused = || (200, json!({ "ok": false, "error": "access_denied" }));
@@ -7837,7 +7298,7 @@ mod driver_tests {
                 None,
                 0,
                 0,
-                PostFate::Refused,
+                Attempt::Held,
             ),
             (
                 "text lost after a refused share",
@@ -7845,7 +7306,7 @@ mod driver_tests {
                 Some(refused()),
                 0,
                 1,
-                PostFate::Refused,
+                Attempt::Refused,
             ),
             (
                 "share lost with its text",
@@ -7853,7 +7314,7 @@ mod driver_tests {
                 Some((0, Value::Null)),
                 200,
                 1,
-                PostFate::Unconfirmed,
+                Attempt::Unconfirmed,
             ),
         ] {
             let mock = spawn_files_mock(move |path, _| match path {
@@ -7865,39 +7326,107 @@ mod driver_tests {
                 images: two_kittens().images,
                 ..OutboundReply::text(text)
             };
-            let unclear = replier(&mock.base, SlackExperience::Classic)
+            let mut receipt = Receipt::default();
+            let unclear = replier(&mock.base)
                 .post_now(
                     &answer_target(),
                     reply,
                     &CancelSignal::never(),
-                    &mut super::Sent::default(),
+                    &mut Sent::new(&mut receipt),
                 )
                 .await
                 .unwrap_err();
             assert!(
-                matches!(&unclear, PostError::Unclear { files: fate, .. } if *fate == files),
+                matches!(&unclear, PostError::Unclear { cause: "request" }),
                 "{case}: {unclear:?}"
             );
+            assert_eq!(receipt.files(), [files; 2], "{case}");
             assert_eq!(shares(&mock), shared, "{case}");
         }
     }
 
     #[tokio::test]
+    async fn a_slack_command_leaves_no_second_file_notice_after_a_deadline_or_refusal() {
+        use crate::tests::{
+            ModelScript, answer, message, model_config, posts::photo_post, route, runner,
+            script_call, step_clock, stub_broker_assets, temporary, tool_message,
+        };
+        use dekopon_agent::attachment::PostService;
+
+        const LINE: &str = "Not attached: asset-1.png";
+        for (status, expected) in [
+            (1, "Slack delivery unclear (deadline)"),
+            (403, "Slack confirmed the post except for file indices [0]"),
+        ] {
+            let (received, notice) = CancelSignal::pair();
+            let held = notice.clone();
+            let mock = spawn_files_mock(move |path, body| match path {
+                SHARE if body["initial_comment"] == "update" => {
+                    Some((200, json!({"ok": false, "error": "msg_too_long"})))
+                }
+                SHARE => Some((200, json!({"ok": false, "error": "access_denied"}))),
+                "/api/chat.postMessage" if body["text"] == LINE && !held.is_cancelled() => {
+                    received.cancel();
+                    Some((status, json!({"ok": false, "error": "access_denied"})))
+                }
+                _ => None,
+            });
+            let directory = temporary();
+            let (replies, script) = photo_post(PostService::Slack, 1);
+            let (broker, _) = stub_broker_assets(directory.path(), replies).await;
+            let model = ModelScript::new([script_call(&script), answer("done")]);
+            let mut inbound = message("Send an update");
+            inbound.transport_kind = ChatTransportKind::Slack;
+            inbound.reply = answer_target();
+            let mut route = route(model_config());
+            route.script_timeout = Duration::from_secs(5);
+            let session = crate::session::run_session(
+                runner(broker, Arc::clone(&model), 1),
+                route,
+                inbound,
+                Arc::new(replier(&mock.base)),
+            );
+            tokio::join!(session, async {
+                tokio::time::timeout(Duration::from_secs(10), notice.cancelled())
+                    .await
+                    .expect("Slack received the separate notice");
+                if status == 1 {
+                    step_clock(Duration::from_secs(6)).await;
+                }
+            });
+            let tool = tool_message(&model, 1);
+            assert!(tool.contains(expected), "{tool}");
+            let shares = share_bodies(&mock);
+            assert_eq!(shares.len(), 2);
+            assert_eq!(shares[0]["initial_comment"], "update");
+            assert!(shares[1].get("initial_comment").is_none());
+            assert_eq!(shares[0]["files"], shares[1]["files"]);
+            assert_eq!(posted_texts(&mock), ["update", LINE, "done"], "{expected}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_post_cut_off_while_slack_holds_its_share_may_have_sent_its_files() {
-        use super::PostFate;
-        for (held, files) in [
-            ("/api/files.getUploadURLExternal", PostFate::Refused),
-            (SHARE, PostFate::Unconfirmed),
+        const DESCRIBE: &str = "/api/files.getUploadURLExternal";
+        for (held, refuse_first, files) in [
+            (DESCRIBE, false, [Attempt::Held; 2]),
+            (SHARE, false, [Attempt::Unconfirmed; 2]),
+            (SHARE, true, [Attempt::Refused, Attempt::Unconfirmed]),
         ] {
             let (reached, holding) = CancelSignal::pair();
+            let refuse = AtomicBool::new(refuse_first);
             let mock = spawn_files_mock(move |path, _| {
+                if path == DESCRIBE && refuse.swap(false, Ordering::SeqCst) {
+                    return Some((200, json!({"ok": false, "error": "access_denied"})));
+                }
                 (path == held).then(|| {
                     reached.cancel();
                     (1, Value::Null)
                 })
             });
-            let mut sent = super::Sent::default();
-            let replier = replier(&mock.base, SlackExperience::Classic);
+            let mut receipt = Receipt::default();
+            let mut sent = Sent::new(&mut receipt);
+            let replier = replier(&mock.base);
             let (target, stop) = (answer_target(), CancelSignal::never());
             tokio::select! {
                 posted = replier.post_now(&target, two_kittens(), &stop, &mut sent) => {
@@ -7905,7 +7434,7 @@ mod driver_tests {
                 }
                 () = holding.cancelled() => {}
             }
-            assert_eq!(sent.files, files, "{held}");
+            assert_eq!(sent.receipt.files(), files, "{held}");
         }
     }
 
@@ -7953,9 +7482,6 @@ mod driver_tests {
         let (capture, _guard) = crate::tests::capture_spans();
         let text = format!("Here it is:\n\n{}", table(101, 3));
         let reply = footed(&text);
-        let replier = replier(UNREACHABLE, SlackExperience::Classic);
-        let posts = ChatDriver::text_posts(&replier, &reply).unwrap();
-        assert!(!posts.fits_update(), "the edit in place would carry blocks");
         let mock = spawn_slack_mock(accepting);
         send_answer(&mock.base, &reply, &CancelSignal::never())
             .await
@@ -7975,7 +7501,7 @@ mod driver_tests {
         );
         let chosen = capture.events_where(
             "dekopon_gatewayd::transport::slack",
-            &[("event", "gateway_slack_answer_plain")],
+            &[("message", "gateway.slack.answer.plain")],
         );
         assert_eq!(chosen.len(), 1);
         assert_eq!(chosen[0].field("error.type"), Some("table-limits"));
@@ -8045,7 +7571,7 @@ mod driver_tests {
         assert_eq!(received.trim_end(), text.trim_end());
         let fallback = capture.events_where(
             "dekopon_gatewayd::transport::slack",
-            &[("event", "gateway_slack_answer_plain")],
+            &[("message", "gateway.slack.answer.plain")],
         );
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].field("error.type"), Some("refused"));
@@ -8069,14 +7595,7 @@ mod driver_tests {
         let error = send_answer(&mock.base, &footed("Answer."), &CancelSignal::never())
             .await
             .unwrap_err();
-        let TransportError::Undelivered {
-            confirmed: 0,
-            fate: super::PostFate::Refused,
-            ..
-        } = &error
-        else {
-            panic!("{error:?}");
-        };
+        assert_eq!(error.fate(), super::PostFate::Refused);
         let logged = dekopon_core::cause_chain(&error);
         assert!(logged.ends_with("msg_blocks_too_long"), "{logged}");
         assert!(!logged.contains("bytes of remote text"), "{logged}");
@@ -8088,7 +7607,7 @@ mod driver_tests {
         assert!(log.contains("[19 bytes of remote text]"), "{log}");
     }
 
-    const RETRIED: &[(&str, &str)] = &[("event", "gateway_slack_post_retried")];
+    const RETRIED: &[(&str, &str)] = &[("message", "gateway.slack.post.retried")];
 
     #[tokio::test]
     async fn a_post_that_never_reached_slack_is_tried_again() {
@@ -8111,7 +7630,7 @@ mod driver_tests {
         assert_eq!(answer_posts(&mock).len(), 1);
         let retried = capture.events_where(
             "dekopon_gatewayd::transport::slack",
-            &[("event", "gateway_slack_post_retried")],
+            &[("message", "gateway.slack.post.retried")],
         );
         assert_eq!(retried.len(), 2);
     }
@@ -8132,19 +7651,11 @@ mod driver_tests {
         .await
         .expect("the retries are bounded");
         let error = sent.unwrap_err();
-        let TransportError::Undelivered {
-            confirmed: 0,
-            fate: super::PostFate::Refused,
-            source,
-            ..
-        } = &error
-        else {
-            panic!("{error:?}");
-        };
-        assert_eq!(source.category(), "request");
+        assert_eq!(error.fate(), super::PostFate::Refused);
+        assert_eq!(error.category(), "request");
         let retried = capture.events_where(
             "dekopon_gatewayd::transport::slack",
-            &[("event", "gateway_slack_post_retried")],
+            &[("message", "gateway.slack.post.retried")],
         );
         assert_eq!(retried.len(), 2);
     }
@@ -8158,7 +7669,7 @@ mod driver_tests {
             while retries
                 .events_where(
                     "dekopon_gatewayd::transport::slack",
-                    &[("event", "gateway_slack_post_retried")],
+                    &[("message", "gateway.slack.post.retried")],
                 )
                 .is_empty()
             {
@@ -8173,13 +7684,10 @@ mod driver_tests {
         .await
         .expect("the stop ends the one-second wait");
         stopping.await.unwrap();
-        assert!(matches!(
-            sent,
-            Err(TransportError::AnswerStopped { confirmed: 0 })
-        ));
+        assert!(matches!(sent, Err(TransportError::AnswerStopped)));
         let retried = capture.events_where(
             "dekopon_gatewayd::transport::slack",
-            &[("event", "gateway_slack_post_retried")],
+            &[("message", "gateway.slack.post.retried")],
         );
         assert_eq!(retried.len(), 1);
     }
@@ -8210,13 +7718,7 @@ mod driver_tests {
             let error = send_answer(&mock.base, &footed(&table), &CancelSignal::never())
                 .await
                 .unwrap_err();
-            let TransportError::Undelivered {
-                confirmed: 0,
-                fate: super::PostFate::Unconfirmed,
-                source,
-                ..
-            } = &error
-            else {
+            let TransportError::Unclear(source) = &error else {
                 panic!("{cause}: {error:?}");
             };
             let said = if let TransportError::Service { code } = &**source {
@@ -8234,7 +7736,7 @@ mod driver_tests {
                 capture
                     .text()
                     .lines()
-                    .all(|line| !line.contains("gateway_slack_post_retried"))
+                    .all(|line| !line.contains("gateway.slack.post.retried"))
             );
         }
     }
@@ -8249,16 +7751,8 @@ mod driver_tests {
             let error = send_answer(&mock.base, &footed("Answer."), &CancelSignal::never())
                 .await
                 .unwrap_err();
-            let TransportError::Undelivered {
-                confirmed: 0,
-                fate: super::PostFate::Refused,
-                source,
-                ..
-            } = &error
-            else {
-                panic!("{code}: {error:?}");
-            };
-            assert!(matches!(&**source, TransportError::Service { code: said } if said == code));
+            assert_eq!(error.fate(), super::PostFate::Refused);
+            assert!(matches!(&error, TransportError::Service { code: said } if said == code));
             assert_eq!(answer_posts(&mock).len(), 1, "{code}");
         }
     }
@@ -8302,9 +7796,6 @@ mod driver_tests {
     async fn a_line_that_only_looks_like_a_fence_hides_no_table() {
         let text = format!("```example```\n\n{}", table(101, 3));
         let reply = footed(&text);
-        let replier = replier(UNREACHABLE, SlackExperience::Classic);
-        let posts = ChatDriver::text_posts(&replier, &reply).unwrap();
-        assert!(!posts.fits_update());
         let mock = spawn_slack_mock(accepting);
         send_answer(&mock.base, &reply, &CancelSignal::never())
             .await
@@ -8348,48 +7839,6 @@ mod driver_tests {
         }
     }
 
-    async fn answer_after_progress(
-        handler: impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
-        cancellation: crate::session::SessionCancellation,
-    ) -> (crate::progress::Delivery, SlackMock) {
-        let mock = spawn_slack_mock(handler);
-        let answer = crate::progress::Terminal::Answered(OutboundReply::text("All good."));
-        let delivery = finish_after_progress(&mock, cancellation, answer).await;
-        (delivery, mock)
-    }
-
-    async fn finish_after_progress(
-        mock: &SlackMock,
-        cancellation: crate::session::SessionCancellation,
-        terminal: crate::progress::Terminal,
-    ) -> crate::progress::Delivery {
-        use crate::progress::ProgressPolicy;
-        use dekopon_agent::{ProgressEvent, ProgressSink as _};
-
-        let transport = transport(&mock.base, SlackExperience::Classic);
-        let mut inputs = reaction_progress_inputs(&transport, INBOUND_TS);
-        inputs.cancellation = cancellation;
-        let (mut policy, sink) = ProgressPolicy::start(inputs);
-        sink.emit(ProgressEvent::Started {
-            agent: "tester".to_owned(),
-            max_steps: 8,
-        });
-        sink.emit(ProgressEvent::Answered {
-            turn: 1,
-            tool_calls: 1,
-            duration: Duration::ZERO,
-            first_delta: None,
-        });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while answer_posts(mock).is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the started turn posts its progress message");
-        policy.terminal(terminal).await
-    }
-
     fn posted_texts(mock: &SlackMock) -> Vec<String> {
         answer_posts(mock)
             .iter()
@@ -8397,137 +7846,9 @@ mod driver_tests {
             .collect()
     }
 
-    #[tokio::test]
-    async fn an_answer_edit_that_may_have_landed_is_left_in_place_and_never_posted_again() {
-        for (status, response, said) in [
-            (0, Value::Null, "request"),
-            (503, json!({"ok": false}), "Slack said http-503"),
-            (
-                200,
-                json!({"ok": false, "error": "internal_error"}),
-                "Slack said internal_error",
-            ),
-            (
-                200,
-                json!({"ok": false, "error": "fatal_error"}),
-                "Slack said fatal_error",
-            ),
-            (200, json!("not a Slack reply"), "response"),
-        ] {
-            let (delivery, mock) = answer_after_progress(
-                move |path, body| match path {
-                    "/api/chat.update" if body["text"] == "All good." => (status, response.clone()),
-                    _ => accepting(path, body),
-                },
-                crate::session::SessionCancellation::new(),
-            )
-            .await;
-            let crate::progress::Delivery::Undelivered {
-                confirmed: 0,
-                answer,
-                ..
-            } = &delivery
-            else {
-                panic!("{said}: {delivery:?}");
-            };
-            assert_eq!(answer.fate, super::PostFate::Unconfirmed, "{said}");
-            assert_eq!(answer.said, said);
-            let calls = mock.calls();
-            assert!(
-                calls.iter().all(|(path, _)| path != "/api/chat.delete"),
-                "{said}: the edit is left as it is"
-            );
-            let posts = posted_texts(&mock);
-            assert_eq!(
-                posts[1..],
-                ["I may not have delivered my answer."],
-                "{said}: the answer is not posted again"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn an_answer_edit_slack_refused_is_replaced_by_a_post() {
-        let (delivery, mock) = answer_after_progress(
-            |path, body| match path {
-                "/api/chat.update" if body["text"] == "All good." => {
-                    (200, json!({"ok": false, "error": "cant_update_message"}))
-                }
-                _ => accepting(path, body),
-            },
-            crate::session::SessionCancellation::new(),
-        )
-        .await;
-        assert!(delivery.accepted(), "{delivery:?}");
-        assert!(
-            mock.calls()
-                .iter()
-                .any(|(path, _)| path == "/api/chat.delete")
-        );
-        assert_eq!(posted_texts(&mock)[1..], ["All good."]);
-    }
-
-    #[tokio::test]
-    async fn a_stop_ends_the_wait_of_an_answer_posted_after_its_edit_was_refused() {
-        let cancellation = crate::session::SessionCancellation::new();
-        let stop = cancellation.clone();
-        let (delivery, mock) = answer_after_progress(
-            move |path, body| match path {
-                "/api/chat.update" if body["text"] == "All good." => {
-                    (200, json!({"ok": false, "error": "cant_update_message"}))
-                }
-                "/api/chat.postMessage" if body["text"] == "All good." => {
-                    assert!(stop.cancel(dekopon_agent::CancelSource::Operator));
-                    (429, json!({"ok": false, "error": "ratelimited"}))
-                }
-                _ => accepting(path, body),
-            },
-            cancellation,
-        )
-        .await;
-        assert!(
-            matches!(
-                delivery,
-                crate::progress::Delivery::Stopped { confirmed: 0 }
-            ),
-            "{delivery:?}"
-        );
-        let answers = posted_texts(&mock)
-            .into_iter()
-            .filter(|text| text == "All good.")
-            .count();
-        assert_eq!(answers, 1, "the stop ends the wait before another try");
-    }
-
-    #[tokio::test]
-    async fn an_edit_never_carries_a_table_over_its_limits() {
-        let mock = spawn_slack_mock(accepting);
-        let replier = replier(&mock.base, SlackExperience::Classic);
-        let message = MessageRef {
-            target: LivenessTarget::Slack {
-                channel_id: CHANNEL.to_owned(),
-                thread_ts: INBOUND_TS.to_owned(),
-                message_ts: INBOUND_TS.to_owned(),
-                initiator_user_id: USER.to_owned(),
-                initiator_team_id: TEAM.to_owned(),
-                conversation_id: CONVERSATION.to_owned(),
-            },
-            id: POSTED_TS.to_owned(),
-        };
-        let caption = OutboundReply::text(format!("A caption:\n\n{}", table(101, 1)));
-        let refused = ProgressMessage::finalize(&replier, &message, &caption)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&refused, TransportError::Service { code } if code == "answer-table-limits"),
-            "{refused:?}"
-        );
-        assert!(mock.calls().is_empty());
-    }
-
     #[tokio::test(start_paused = true)]
     async fn redelivered_room_stops_keep_the_first_receipt_cutoff() {
-        let mut transport = transport("http://127.0.0.1", SlackExperience::Classic);
+        let mut transport = transport("http://127.0.0.1");
         let mut frame = json!({"payload": {"team_id": TEAM, "event": {
             "type": "message", "channel": CHANNEL, "user": USER, "ts": INBOUND_TS, "text": "stop"
         }}});
@@ -8548,7 +7869,7 @@ mod driver_tests {
             std::thread::sleep(LOOKUP);
             accepting(path, body)
         });
-        let mut transport = transport(&mock.base, SlackExperience::Classic);
+        let mut transport = transport(&mock.base);
         for (ahead, late) in [(0, 60), (60, 0)] {
             let sent = std::time::SystemTime::now()
                 .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -8583,7 +7904,7 @@ mod driver_tests {
     #[tokio::test]
     async fn an_unaddressed_unresolved_message_is_reconsidered_when_redelivered() {
         let mock = spawn_slack_mock(|_, _| (200, json!({"ok": false, "error": "missing_scope"})));
-        let mut transport = transport(&mock.base, SlackExperience::Classic);
+        let mut transport = transport(&mock.base);
         let message = json!({
             "type": "message",
             "channel": CHANNEL,
@@ -8618,7 +7939,7 @@ mod driver_tests {
     async fn a_thread_root_is_the_conversation_it_was_posted_in_rather_than_a_thread_under_itself()
     {
         let mock = spawn_slack_mock(accepting);
-        let mut transport = transport(&mock.base, SlackExperience::Classic);
+        let mut transport = transport(&mock.base);
         let root = json!({
             "type": "app_mention",
             "channel": CHANNEL,
@@ -8714,7 +8035,7 @@ mod driver_tests {
     }
 
     async fn delivered(attachment: Value) -> (String, Vec<crate::transport::PendingAsset>) {
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         let mut event = forwarded_event("<@B0123ABC> look at this", attachment);
         event["type"] = json!("app_mention");
         let ingress = transport
@@ -8786,7 +8107,7 @@ mod driver_tests {
             json!("quoted from another conversation"),
             photo()
         )]);
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         let message = transport
             .routable(TEAM, &event, &Span::none())
             .await
@@ -8903,7 +8224,7 @@ mod driver_tests {
             let _subscriber = tracing_subscriber::registry()
                 .with(capture.clone())
                 .set_default();
-            let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+            let mut transport = transport(UNREACHABLE);
             let span = receive_span(ChatTransportKind::Slack);
             let frame = json!({"type": "events_api", "payload": {"team_id": TEAM, "event": event}});
 
@@ -8988,7 +8309,7 @@ mod driver_tests {
             unfurled_later(message_unfurl(json!("a quoted answer"), photo())),
             redelivered,
         ] {
-            let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+            let mut transport = transport(UNREACHABLE);
             let original = request(accepted(&mut transport, &bare_forward()).await);
             assert!(!original.text.contains("[quoted Slack forward"));
             assert!(original.assets.is_empty());
@@ -9015,7 +8336,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn a_late_forward_for_a_message_still_queued_in_the_transport_is_merged_into_it() {
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         let frame = |event: Value| json!({"type": "events_api", "payload": {"team_id": TEAM, "event": event}});
         for event in [
             bare_forward(),
@@ -9042,7 +8363,7 @@ mod driver_tests {
         let _subscriber = tracing_subscriber::registry()
             .with(capture.clone())
             .set_default();
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         request(accepted(&mut transport, &bare_forward()).await);
         let files = Value::Array(
             (0..=MAX_ATTACHMENTS)
@@ -9094,7 +8415,7 @@ mod driver_tests {
                     .collect(),
             )
         };
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         let mut original = bare_forward();
         original["files"] = files(3, "FTOP");
         assert_eq!(
@@ -9130,7 +8451,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn a_refused_late_forward_never_becomes_a_fresh_request_once_dedup_forgets_its_message() {
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         request(accepted(&mut transport, &bare_forward()).await);
         for index in 0..DEDUP_CAPACITY {
             let chatter = json!({
@@ -9175,13 +8496,13 @@ mod driver_tests {
             bot,
             unknown,
         ] {
-            let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+            let mut transport = transport(UNREACHABLE);
             request(accepted(&mut transport, &bare_forward()).await);
             assert!(accepted(&mut transport, &late).await.is_none(), "{late}");
             late_forward(accepted(&mut transport, &unfurled_later(unfurl())).await);
         }
 
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         let mut unowned = bare_forward();
         unowned["channel"] = json!(CHANNEL);
         unowned["channel_type"] = json!("channel");
@@ -9224,7 +8545,7 @@ mod driver_tests {
             },
         ];
         for (index, attachment) in cases.into_iter().enumerate() {
-            let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+            let mut transport = transport(UNREACHABLE);
             let top = format!("<@B0123ABC> wrapper {index}");
             let mut event = forwarded_event(&top, attachment);
             event["type"] = json!("app_mention");
@@ -9270,7 +8591,7 @@ mod driver_tests {
                     &"reviewer".parse().expect("agent id"),
                     &ingress.transport,
                     &ingress.conversation,
-                    Some(ingress.subject.name()),
+                    Some(ingress.state_owner()),
                 );
                 let registered =
                     store.assets_for(&key, ingress.assets.clone(), std::time::Instant::now());
@@ -9338,7 +8659,7 @@ mod driver_tests {
     #[tokio::test]
     async fn a_slack_gif_reaches_the_conversation_as_its_alt_text_and_url() {
         let mock = spawn_slack_mock(accepting);
-        let mut transport = transport(&mock.base, SlackExperience::Agent);
+        let mut transport = transport(&mock.base);
         transport.identity.user_id = Some(BOT_USER.to_owned());
         for (top, expected) in [
             ("", GIF_LINE.to_owned()),
@@ -9433,8 +8754,7 @@ mod driver_tests {
             ]),
         )
         .await;
-        let mut transport =
-            transport(UNREACHABLE, SlackExperience::Agent).with_generation(generation.clone());
+        let mut transport = transport(UNREACHABLE).with_generation(generation.clone());
         transport.identity.user_id = Some(BOT_USER.to_owned());
         let alt = format!("<@{BOT_USER}> stop");
         let gif =
@@ -9522,7 +8842,7 @@ mod driver_tests {
             std::time::SystemTime::now(),
         ));
         generation.set_follow(Some(Arc::clone(&table)));
-        let route = generation.load().routes_for_test().routes()[0].clone();
+        let route = generation.load().routes_for_test().first_route().clone();
         for (kind, id) in [
             (ConversationKind::GroupDirectMessage, "g0123abc"),
             (ConversationKind::Thread, "c0123abc"),
@@ -9541,8 +8861,7 @@ mod driver_tests {
                 )
                 .expect("follow recorded");
         }
-        let mut transport =
-            transport(UNREACHABLE, SlackExperience::Agent).with_generation(generation);
+        let mut transport = transport(UNREACHABLE).with_generation(generation);
         transport.identity.user_id = Some(BOT_USER.to_owned());
         let rooms = [(GROUP_CHANNEL, "mpim"), (CHANNEL, "channel")];
         for (index, (channel, channel_type)) in rooms.into_iter().enumerate() {
@@ -9587,7 +8906,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn every_kind_of_followed_slack_chat_knows_a_message_mentions_only_somebody_else() {
-        for experience in [SlackExperience::Agent, SlackExperience::Classic] {
+        {
             let directory = crate::tests::temporary();
             let generation = slack_generation(
                 directory.path(),
@@ -9602,8 +8921,8 @@ mod driver_tests {
                 std::time::SystemTime::now(),
             ));
             generation.set_follow(Some(Arc::clone(&table)));
-            let route = generation.load().routes_for_test().routes()[0].clone();
-            let mut transport = transport(UNREACHABLE, experience).with_generation(generation);
+            let route = generation.load().routes_for_test().first_route().clone();
+            let mut transport = transport(UNREACHABLE).with_generation(generation);
             transport.identity.user_id = Some(BOT_USER.to_owned());
             let rooms = [
                 (ConversationKind::GroupDirectMessage, "G0MPIM", "mpim", None),
@@ -9659,7 +8978,7 @@ mod driver_tests {
                         .expect("a followed chat admits every message");
                     assert_eq!(
                         inbound.mentions_only_others, expected,
-                        "{experience:?} {channel_type}: {text}"
+                        "{channel_type}: {text}"
                     );
                 }
             }
@@ -9748,7 +9067,7 @@ mod driver_tests {
         });
         let mut unfurl_with_image = unfurl.clone();
         unfurl_with_image["blocks"] = json!([gif_block(json!(GIF_ALT), json!(GIF_URL))]);
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         for (index, attachment) in [unfurl, unfurl_with_image].into_iter().enumerate() {
             let mut event = direct_message("read &lt;<https://example.com/post>&gt;");
             event["ts"] = json!(format!("1700000000.00040{index}"));
@@ -9776,7 +9095,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn a_bot_mention_after_the_top_level_budget_does_not_address_a_message() {
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         transport.identity.user_id = Some(BOT_USER.to_owned());
         let top = format!("{}<@{BOT_USER}>", "x".repeat(MAX_INBOUND_TEXT_BYTES));
         let event = forwarded_event(&top, forward(json!("quoted"), json!([])));
@@ -9793,7 +9112,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn a_quoted_mention_cannot_admit_or_claim_a_turn() {
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         transport.identity.user_id = Some(BOT_USER.to_owned());
         let quote = format!("<@{BOT_USER}> answer me");
         let event = forwarded_event("ordinary comment", forward(json!(quote), json!([])));
@@ -9840,7 +9159,7 @@ mod driver_tests {
     #[tokio::test]
     async fn a_request_carries_the_team_of_its_sender_as_slack_spells_it() {
         for (user_team, expected) in [(Value::Null, TEAM), (json!("T9Other"), "T9Other")] {
-            let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+            let mut transport = transport(UNREACHABLE);
             let mut event = direct_message("hello");
             event["user_team"] = user_team;
             let inbound = request(accepted(&mut transport, &event).await);
@@ -9856,7 +9175,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn an_escaped_mention_stays_literal_and_attributes_nothing() {
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         transport.identity.user_id = Some(BOT_USER.to_owned());
         let escaped = format!("&lt;@{BOT_USER}&gt; answer me &gt; f &amp;&amp; cat f");
         let mut channel = forwarded_event(&escaped, forward(json!("quoted"), json!([])));
@@ -9884,7 +9203,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn an_unaddressed_gif_alone_cannot_inherit_a_claimed_thread() {
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         transport.identity.user_id = Some(BOT_USER.to_owned());
         transport.thread_ownership.claim(ThreadClaim::Slack {
             team_id: TEAM.to_owned(),
@@ -9910,7 +9229,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn a_reply_mentioning_only_other_people_is_not_the_owners_continuation() {
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         transport.identity.user_id = Some(BOT_USER.to_owned());
         transport.thread_ownership.claim(ThreadClaim::Slack {
             team_id: TEAM.to_owned(),
@@ -9985,7 +9304,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn a_real_mention_still_addresses_and_a_link_label_is_decoded() {
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         transport.identity.user_id = Some(BOT_USER.to_owned());
         let text = format!(
             "<@{BOT_USER}> see <https://x?a=1&amp;b=2|a &amp; b> in <#C0123ABC|ops &gt; dev>"
@@ -10006,7 +9325,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn forward_metadata_is_unavailable_without_changing_speaker_or_fetch_failure() {
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         let mut attachment = forward(json!("quoted"), json!([photo()[0].clone()]));
         attachment["author_id"] = Value::Null;
         attachment["channel_id"] = json!({"id": "CORIGINAL"});
@@ -10041,7 +9360,7 @@ mod driver_tests {
 
     #[tokio::test]
     async fn forward_union_counts_files_and_gives_combined_text_one_budget() {
-        let mut transport = transport(UNREACHABLE, SlackExperience::Agent);
+        let mut transport = transport(UNREACHABLE);
         let mut event = forwarded_event(
             &format!("<@B0123ABC> {}", "x".repeat(16_300)),
             forward(json!("y".repeat(400)), json!(vec![photo()[0].clone(); 8])),
@@ -10146,7 +9465,7 @@ mod driver_tests {
                 )
             }
         });
-        let scan = replier(&mock.base, SlackExperience::Classic)
+        let scan = replier(&mock.base)
             .group_moves(&group(), UNIX_EPOCH, Some(&ts(10)), POSTED_TS)
             .await
             .unwrap();
@@ -10170,7 +9489,7 @@ mod driver_tests {
     #[tokio::test]
     async fn an_add_without_history_leaves_no_marker() {
         let mock = spawn_slack_mock(|_, _| page(vec![said(USER, &ts(60), "hello all")], ""));
-        let scan = replier(&mock.base, SlackExperience::Classic)
+        let scan = replier(&mock.base)
             .group_moves(&group(), UNIX_EPOCH, None, POSTED_TS)
             .await
             .unwrap();
@@ -10244,7 +9563,7 @@ mod driver_tests {
         mock: &SlackMock,
         deadline: tokio::time::Instant,
     ) -> Result<MoveLookup, TransportError> {
-        replier(&mock.base, SlackExperience::Classic)
+        replier(&mock.base)
             .moved_from(
                 &group(),
                 &lineage_marker(&ts(50), MoveHistory::All),
@@ -10435,7 +9754,7 @@ mod driver_tests {
                 }]}),
             )
         });
-        let driver = replier(&mock.base, SlackExperience::Agent);
+        let driver = replier(&mock.base);
         let mut conversation = direct_conversation();
         conversation.thread = Some(INBOUND_TS.to_owned());
         let asset = driver
@@ -10491,7 +9810,7 @@ mod driver_tests {
     async fn thread_attachment_lookup_caps_the_metadata_response() {
         let mock =
             spawn_slack_mock(|_, _| (200, json!({"ok": true, "padding": "x".repeat(512 * 1024)})));
-        let driver = replier(&mock.base, SlackExperience::Agent);
+        let driver = replier(&mock.base);
         let mut conversation = direct_conversation();
         conversation.thread = Some(INBOUND_TS.to_owned());
         assert!(matches!(
@@ -10596,19 +9915,37 @@ mod owned_thread_tests {
 
 #[cfg(test)]
 mod markdown_tests {
-    use super::{escape_bare_list_markers, markdown_block};
+    use super::{escape_bare_markers, markdown_block};
+
+    #[test]
+    fn bare_markdown_markers_are_escaped_only_outside_code() {
+        for mark in [
+            "#", "##", "###", "####", "#####", "######", "-", "+", "*", ">",
+        ] {
+            assert_eq!(markdown_block(mark)["text"], format!("\\{mark}"));
+            let reply = format!("Before\n{mark}\nAfter");
+            assert_eq!(
+                markdown_block(&reply)["text"],
+                format!("Before\n\\{mark}\nAfter")
+            );
+            let code = format!("```\n{mark}\n```\n~~~\n{mark}\n~~~");
+            assert_eq!(markdown_block(&code)["text"], code);
+        }
+        let markdown = "# Title\n- item\n> quote\n---\n#######";
+        assert_eq!(markdown_block(markdown)["text"], markdown);
+    }
 
     #[test]
     fn a_bare_ordered_list_marker_is_escaped_so_slack_renders_the_number() {
-        assert_eq!(escape_bare_list_markers("391."), r"391\.");
-        assert_eq!(escape_bare_list_markers("391)"), r"391\)");
+        assert_eq!(escape_bare_markers("391."), r"391\.");
+        assert_eq!(escape_bare_markers("391)"), r"391\)");
         assert_eq!(markdown_block("391.")["text"], r"391\.");
     }
 
     #[test]
     fn only_the_bare_marker_line_of_a_longer_message_is_escaped() {
         assert_eq!(
-            escape_bare_list_markers("The answer is\n\n  42.  \n\nDone."),
+            escape_bare_markers("The answer is\n\n  42.  \n\nDone."),
             "The answer is\n\n  42\\.  \n\nDone."
         );
     }
@@ -10616,13 +9953,13 @@ mod markdown_tests {
     #[test]
     fn a_list_item_with_content_is_left_as_a_list() {
         let list = "1. foo\n2) bar";
-        assert_eq!(escape_bare_list_markers(list), list);
+        assert_eq!(escape_bare_markers(list), list);
     }
 
     #[test]
     fn a_bare_marker_inside_a_fenced_block_is_left_alone_until_the_fence_closes() {
         assert_eq!(
-            escape_bare_list_markers("```\n7.\n```\n~~~~\n8)\n~~~\n~~~~\n9."),
+            escape_bare_markers("```\n7.\n```\n~~~~\n8)\n~~~\n~~~~\n9."),
             "```\n7.\n```\n~~~~\n8)\n~~~\n~~~~\n9\\."
         );
     }

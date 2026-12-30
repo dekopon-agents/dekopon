@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use std::sync::{
@@ -14,12 +15,10 @@ use dekopon_broker::{
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{AskedRequest, SendQuestion};
-use dekopon_capability::{
-    EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
-};
+use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, RiskLevel, SecretDrn,
-    SecretSinkKind, Subject,
+    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, SecretDrn, SecretSinkKind,
+    Subject,
 };
 use dekopon_test_support::{CaptureLayer, LoopbackServer, Record, provider_fixture};
 use sha2::{Digest, Sha256};
@@ -123,7 +122,7 @@ fn assert_a_question_leaves_one_info_record(
     );
     let asked = captured.events_where(
         "dekopon_broker::question",
-        &[("event", "broker_requests_asked")],
+        &[("message", "broker.requests.asked")],
     );
     let [asked] = asked.as_slice() else {
         panic!("one question leaves one record: {asked:?}")
@@ -141,7 +140,7 @@ fn assert_a_question_leaves_one_info_record(
     }
     let refused = captured.events_where(
         "dekopon_broker::question",
-        &[("event", "broker_request_would_not_pass")],
+        &[("message", "broker.request.would.not.pass")],
     );
     let causes = refused
         .iter()
@@ -284,8 +283,6 @@ fn assert_loaded_execution(captured: &CaptureLayer, expected_digest: &str) {
     for (name, value) in [
         ("invocation.id", "invoke-audited"),
         ("outcome", "Succeeded"),
-        ("effect", "ReadOnly"),
-        ("risk", "Low"),
         ("secret", SECRET_DRN),
     ] {
         assert_eq!(execution.field(name), Some(value), "{name}: {execution:?}");
@@ -305,14 +302,16 @@ async fn each_decision_emits_one_audit_record_inside_its_own_span() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let registry = BrokerProviderRegistry::load([fixture], BrokerHostLimits::default())
-        .await
-        .expect("HTTP provider fixture loads");
-    let artifact_digest = registry
-        .loaded_provider_metadata()
-        .next()
-        .expect("loaded fixture")
-        .artifact_sha256;
+    let registry = BrokerProviderRegistry::load(
+        [provider_fixture("cli-probe-provider.wasm"), fixture],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .expect("CLI and HTTP provider fixtures load");
+    assert_eq!(
+        registry.artifact_sha256(&"http-probe".parse().expect("provider")),
+        Some(expected_digest.as_str())
+    );
     let server = LoopbackServer::once(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
     );
@@ -338,8 +337,6 @@ async fn each_decision_emits_one_audit_record_inside_its_own_span() {
             ConstraintSet {
                 egress_profile: None,
                 provider: "http-probe".parse::<ProviderId>().expect("provider"),
-                effect: EffectKind::ReadOnly,
-                risk: RiskLevel::Low,
                 constraints: loopback_constraints(&authority),
             },
         )])
@@ -424,7 +421,6 @@ async fn each_decision_emits_one_audit_record_inside_its_own_span() {
     assert_eq!(request_decision.parent(), Some("http.request"));
     assert_eq!(request_decision.field("decision.allowed"), Some("true"));
 
-    assert_eq!(artifact_digest, expected_digest);
     assert_eq!(expected_digest.len(), 64);
     assert_loaded_execution(&captured, &expected_digest);
 

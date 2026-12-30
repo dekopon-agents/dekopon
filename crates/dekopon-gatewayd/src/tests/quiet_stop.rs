@@ -182,7 +182,7 @@ impl Room {
 
     fn say(&self, inbound: InboundMessage) {
         self.people
-            .try_send(Ok(inbound))
+            .try_send(Ok(TransportEvent::Message(Box::new(inbound))))
             .expect("the connection is open");
     }
 
@@ -253,14 +253,14 @@ fn stop_lines(capture: &dekopon_test_support::CaptureLayer) -> Vec<(String, Stri
         .iter()
         .filter(|record| {
             matches!(
-                record.field("event"),
-                Some("gateway_stop_requested" | "gateway_stop_begun")
+                record.field("message"),
+                Some("gateway.stop.requested" | "gateway.stop.begun")
             )
         })
         .map(|record| {
             let field = |name| record.field(name).unwrap_or_default().to_owned();
             (
-                field("message"),
+                field("detail"),
                 field("turns.running"),
                 field("jobs.running"),
             )
@@ -489,7 +489,7 @@ async fn a_watchs_check_and_the_job_it_started_do_not_hold_the_stop() {
         },
     );
     let anchor =
-        crate::wake::Anchor::from_inbound(&message("watch it"), &routes.routes()[0]).unwrap();
+        crate::wake::Anchor::from_inbound(&message("watch it"), routes.first_route()).unwrap();
     store
         .register(
             anchor,
@@ -564,7 +564,7 @@ async fn a_reminder_due_during_the_wait_is_posted_and_the_quiet_begins_again() {
     let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
     let store = wakes::wake_store(directory.path());
     let anchor =
-        crate::wake::Anchor::from_inbound(&message("remind me"), &routes.routes()[0]).unwrap();
+        crate::wake::Anchor::from_inbound(&message("remind me"), routes.first_route()).unwrap();
     let mut runner =
         Arc::into_inner(runner_with(broker, Arc::new(Arc::<Turns>::default()), 4)).unwrap();
     runner.wakes = Some(Arc::clone(&store));
@@ -591,6 +591,91 @@ async fn a_reminder_due_during_the_wait_is_posted_and_the_quiet_begins_again() {
     room.say(ignored);
     let ended = room.answered(1).await;
     room.stops_quietly_after(ended).await;
+}
+
+async fn held_turn() -> (Room, oneshot::Sender<()>) {
+    let directory = temporary();
+    let (broker, _asked) = stub_broker(directory.path(), listings(2, &["probe.upper"])).await;
+    let config = resolved(directory.path(), &document(directory.path())).await;
+    let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+    let (finish, held) = oneshot::channel();
+    let driver = Arc::new(steering_e2e::HeldReplyDriver {
+        recording: RecordingDriver::default(),
+        entered: tokio::sync::Notify::new(),
+        release: Mutex::new(Some(held)),
+    });
+    let room = Room::serve(
+        directory,
+        runner(broker, ModelScript::new([answer("done")]), 4),
+        Arc::new(routes),
+        "dev",
+        (Some(Arc::clone(&driver) as Arc<dyn ChatDriver>), None),
+    );
+    room.say(message("forever"));
+    yield_until("the turn reaches delivery", || {
+        driver.entered.notified().now_or_never().is_some()
+    })
+    .await;
+    room.running(1).await;
+    (room, finish)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_broker_ends_the_stop_wait_after_a_minute() {
+    let (capture, _guard) = capture_spans();
+    let (room, _never) = held_turn().await;
+    room.signal().await;
+    sleep(Duration::from_secs(10)).await;
+    fs::remove_file(&room.runner.broker.socket_path).unwrap();
+    let gone = Instant::now();
+    let stopped = room.stopped().await;
+    let waited = stopped.connections_closed - gone;
+    let events = capture.events_where("dekopon_gatewayd", &[("message", "gateway.stop.begun")]);
+    let [begun] = events.as_slice() else {
+        panic!("expected one stop, got {events:?}");
+    };
+    assert_eq!(
+        begun.field("reason"),
+        Some("broker-gone"),
+        "waited {:?} ms, {waited:?} without the broker",
+        begun.field("waited_ms")
+    );
+    assert!((60..=65).contains(&waited.as_secs()), "{waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broker_returning_after_forty_seconds_restarts_the_absence_wait() {
+    let (room, _never) = held_turn().await;
+    let socket = &room.runner.broker.socket_path;
+    let away = socket.with_extension("away");
+    fs::rename(socket, &away).unwrap();
+    room.signal().await;
+    sleep(Duration::from_secs(40)).await;
+    fs::rename(&away, socket).unwrap();
+    sleep(Duration::from_secs(30)).await;
+    assert!(!room.task.is_finished());
+    fs::remove_file(socket).unwrap();
+    let slow = UnixListener::bind(socket).unwrap();
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).unwrap();
+    sleep(Duration::from_secs(70)).await;
+    assert!(!room.task.is_finished());
+    drop(slow);
+    let refusing = Instant::now();
+    let stopped = room.stopped().await;
+    let waited = stopped.connections_closed - refusing;
+    assert!((60..=65).contains(&waited.as_secs()), "{waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_broker_does_not_request_a_stop() {
+    let (room, _never) = held_turn().await;
+    fs::remove_file(&room.runner.broker.socket_path).unwrap();
+    sleep(Duration::from_secs(90)).await;
+    assert!(!room.task.is_finished());
+    let asked = room.signal().await;
+    let stopped = room.stopped().await;
+    let waited = stopped.connections_closed - asked;
+    assert!((60..=65).contains(&waited.as_secs()), "{waited:?}");
 }
 
 #[tokio::test(start_paused = true)]

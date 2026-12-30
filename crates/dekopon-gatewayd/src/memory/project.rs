@@ -21,7 +21,7 @@ use super::{
     journal::{
         JournalError,
         records::{Field, Head, NamedTool, Snapshot, Span, Unescaped, escaped_text},
-        tools::envelope,
+        tools::{envelope, memory_label},
     },
     record::{RecordId, Slot, TurnId},
 };
@@ -56,13 +56,13 @@ pub(crate) struct ProjectionInput<'a> {
     pub max_bytes: usize,
     pub model: &'a ModelKey,
     pub thread_reader: Option<(Option<&'a str>, ThreadReader)>,
-    pub assets: Option<crate::asset::MemoryAssets<'a>>,
+    pub assets: Option<crate::asset::MemoryAssets>,
 }
 
 impl ProjectionInput<'_> {
     fn hot_from(&self) -> usize {
         match self.projection {
-            JournalProjection::Ladder => self.records.len().saturating_sub(self.hot_turns.max(1)),
+            JournalProjection::Ladder => self.records.len().saturating_sub(self.hot_turns),
             JournalProjection::NativeOnly => 0,
         }
     }
@@ -114,7 +114,7 @@ impl Projected {
         };
         let original_bytes = match span.field {
             Field::Instruction { original_bytes } => original_bytes,
-            Field::User { .. } => return true,
+            Field::User { .. } | Field::Quote(_) => return true,
             Field::Steer { .. }
             | Field::Assistant { .. }
             | Field::Plain { .. }
@@ -217,6 +217,7 @@ fn tool_lines(head: &Head) -> String {
                 lines.push_str(&format!("\n[tool: {}, {outcome}]", tool.name()));
             }
             Field::Instruction { .. }
+            | Field::Quote(_)
             | Field::User { .. }
             | Field::Steer { .. }
             | Field::Assistant { .. }
@@ -241,6 +242,7 @@ fn envelope_text(head: &Head, rung: Rung) -> String {
 }
 
 struct Native {
+    quote_words: std::collections::BTreeMap<usize, u64>,
     receipts: std::collections::BTreeMap<u64, String>,
     messages: Vec<ModelMessage>,
     bytes: u64,
@@ -262,6 +264,9 @@ fn marks_cuts(strategy: &Strategy) -> bool {
 }
 
 fn cut_result(strategy: &Strategy, original: &str, room: usize) -> String {
+    if room < RESULT_CUT.len() {
+        return String::new();
+    }
     let shown = dekopon_shell::context_slice(strategy, original, room);
     if original.len() <= room || (marks_cuts(strategy) && !original.contains(&shown)) {
         return shown;
@@ -294,15 +299,26 @@ impl Native {
                 let suffix = self.receipts.get(offset).map_or(0, String::len) as u64;
                 Some((len + suffix).saturating_sub(RESULT_CUT.len() as u64))
             })
+            .chain(self.quote_words.values().copied())
             .sum()
     }
 
     fn trim_results(&mut self, mut excess: u64, strategy: &Strategy) -> Result<u64, JournalError> {
         let before = self.bytes;
         self.cut = excess;
-        for message in self.messages.iter_mut() {
+        for (i, message) in self.messages.iter_mut().enumerate() {
             if excess == 0 {
                 break;
+            }
+            if let Some(len) = self.quote_words.remove(&i)
+                && let ModelMessage::Journal {
+                    message: ReplayMessage::User(parts),
+                } = message
+            {
+                parts.truncate(1);
+                self.bytes -= len;
+                excess = excess.saturating_sub(len);
+                continue;
             }
             let ModelMessage::Journal {
                 message: ReplayMessage::Tool { text, .. },
@@ -326,10 +342,10 @@ impl Native {
             let room = cost.saturating_sub(excess).max(RESULT_CUT.len() as u64);
             let mut original = whole(file, offset, len)?;
             original.push_str(suffix);
-            let shown = cut_result(
-                strategy,
+            let shown = dekopon_shell::FailedCommands::shorten_result(
                 &original,
                 usize::try_from(room).unwrap_or(usize::MAX),
+                |body, room| cut_result(strategy, body, room),
             );
             let saved = cost.saturating_sub(shown.len() as u64);
             let replacement = Text::Owned(shown);
@@ -375,7 +391,7 @@ impl Step {
 fn body_offset(head: &Head, rel_offset: u64) -> Result<u64, JournalError> {
     head.body_at
         .checked_add(rel_offset)
-        .ok_or(JournalError::Corrupt)
+        .ok_or(JournalError::DAMAGED)
 }
 
 fn slice(file: &Arc<File>, head: &Head, rel_offset: u64, len: u64) -> Result<Text, JournalError> {
@@ -407,7 +423,7 @@ impl Projected {
 fn is_object(file: &File, offset: u64, len: u64) -> Result<bool, JournalError> {
     object::is_json_object(Unescaped::new(file, offset, len, 16 * 1024)).map_err(|error| {
         if error.kind() == std::io::ErrorKind::InvalidData {
-            JournalError::Corrupt
+            JournalError::DAMAGED
         } else {
             JournalError::Io { kind: error.kind() }
         }
@@ -477,18 +493,12 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
     let mut out = Vec::new();
     let mut step = Step::default();
     let mut receipts = std::collections::BTreeMap::new();
+    let mut quote_words = std::collections::BTreeMap::new();
     let mut bytes = 0_u64;
     let mut opaque_dropped = 0;
-    let mut index = 0;
     let mut positions = Vec::new();
-    while index < spans.len() {
-        let item = spans[index].item;
-        let end = spans[index..]
-            .iter()
-            .position(|span| span.item != item)
-            .map_or(spans.len(), |count| index + count);
-        let group = &spans[index..end];
-        index = end;
+    let mut groups = spans.chunk_by(|a, b| a.item == b.item).peekable();
+    while let Some(group) = groups.next() {
         let first = &group[0];
         match &first.field {
             Field::Instruction { .. } => {
@@ -499,15 +509,22 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
                 }
             }
             Field::Step => step.flush(&mut out, model),
-            Field::User { .. } | Field::Steer { .. } => {
+            Field::Quote(_) | Field::User { .. } | Field::Steer { .. } => {
                 step.flush(&mut out, model);
                 bytes = bytes.saturating_add(first.len);
-                let text = slice(file, head, first.rel_offset, first.len)?;
+                let mut parts = Vec::new();
+                if let Field::Quote(by) = &first.field {
+                    let header = format!("{}\n", by.header());
+                    quote_words.insert(out.len(), first.len);
+                    bytes = bytes.saturating_add(header.len() as u64);
+                    parts.push(Text::Owned(header));
+                }
+                parts.push(slice(file, head, first.rel_offset, first.len)?);
                 out.push(ModelMessage::Journal {
-                    message: ReplayMessage::User(vec![text]),
+                    message: ReplayMessage::User(parts),
                 });
-                let next_item = spans.get(index).map_or(u32::MAX, |span| span.item);
-                positions.extend(asset_positions(head, item, next_item, out.len()));
+                let next_item = groups.peek().map_or(u32::MAX, |group| group[0].item);
+                positions.extend(asset_positions(head, first.item, next_item, out.len()));
             }
             Field::Assistant { .. } => {
                 if step.started() {
@@ -586,18 +603,19 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
                             result = Some(slice(file, head, span.rel_offset, span.len)?);
                         }
                         Field::Instruction { .. }
+                        | Field::Quote(_)
                         | Field::User { .. }
                         | Field::Steer { .. }
                         | Field::Assistant { .. }
                         | Field::Plain { .. }
                         | Field::Opaque { .. }
-                        | Field::Step => return Err(JournalError::Corrupt),
+                        | Field::Step => return Err(JournalError::DAMAGED),
                     }
                 }
                 let (Some(id), Some(name), Some(arguments), Some(text)) =
                     (id, name, arguments, result)
                 else {
-                    return Err(JournalError::Corrupt);
+                    return Err(JournalError::DAMAGED);
                 };
                 let id: dekopon_model::model::ToolCallId = id.into();
                 step.calls.push(ReplayCall {
@@ -612,6 +630,7 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
     step.flush(&mut out, model);
     Ok(Native {
         receipts,
+        quote_words,
         messages: out,
         bytes,
         opaque_dropped,
@@ -704,7 +723,11 @@ pub(crate) fn project_with_strategy(
         .collect();
     for (index, row) in rows.iter_mut().enumerate() {
         for asset in row {
-            asset.prepare(&records[index], input.assets, content_visible(rungs[index]));
+            asset.prepare(
+                &records[index],
+                input.assets.as_ref(),
+                content_visible(rungs[index]),
+            );
         }
     }
     let mut natives: Vec<_> = records
@@ -746,7 +769,11 @@ pub(crate) fn project_with_strategy(
         for (i, assets) in rows.iter_mut().enumerate() {
             for asset in assets {
                 asset.reset();
-                asset.prepare(&records[i], input.assets, content_visible(rungs[i]));
+                asset.prepare(
+                    &records[i],
+                    input.assets.as_ref(),
+                    content_visible(rungs[i]),
+                );
             }
         }
         for rung in rungs
@@ -853,7 +880,12 @@ fn assemble(
     let mut counts = RungCounts::default();
     let mut asset_counts = assets::Counts::default();
     let mut opaque_dropped = 0;
-    let mut bytes = 0;
+    let mut bytes: u64 = input
+        .records
+        .iter()
+        .enumerate()
+        .map(|(i, head)| projected_cost(head, rungs[i], &natives[i], &rows[i]))
+        .sum();
     let hot_from = input.hot_from();
     for (i, ((head, rung), native)) in input.records.iter().zip(&rungs).zip(natives).enumerate() {
         prior.push(PriorRecord {
@@ -873,7 +905,6 @@ fn assemble(
                 })
                 .collect(),
         });
-        bytes += projected_cost(head, *rung, &native, &rows[i]);
         asset_counts.lines += head.asset_lines.len() as u64;
         for asset in &rows[i] {
             asset.count(&mut asset_counts, content_visible(*rung));
@@ -915,10 +946,28 @@ fn assemble(
                 if earlier.is_empty() && earlier_messages.is_empty() {
                     earlier.push(Text::Owned(EARLIER.to_owned()));
                 }
-                let mut text = envelope(head, *rung);
+                let mut text = memory_label(head, *rung);
                 if let Rung::Summary(part) = rung {
                     text.push('\n');
                     text.push_str(&summary_text(head, *part));
+                }
+                for span in &head.header.spans {
+                    if let Field::Quote(by) = &span.field {
+                        text.push('\n');
+                        text.push_str(&by.header());
+                        let extra = span.len + 1;
+                        if matches!(rung, Rung::Summary(_))
+                            && extra <= (input.max_bytes as u64).saturating_sub(bytes)
+                        {
+                            text.push('\n');
+                            text.push_str(&whole(
+                                input.file,
+                                body_offset(head, span.rel_offset)?,
+                                span.len,
+                            )?);
+                            bytes += extra;
+                        }
+                    }
                 }
                 if content_visible(Some(*rung)) {
                     for asset in &rows[i] {
@@ -958,7 +1007,7 @@ fn assemble(
 }
 
 pub(crate) fn decider_candidate(records: &[Head], hot_turns: usize) -> Option<&Head> {
-    let hot_from = records.len().saturating_sub(hot_turns.max(1));
+    let hot_from = records.len().saturating_sub(hot_turns);
     records[..hot_from].iter().find(|head| {
         head.header.choice.is_none()
             && !head.header.summaries.iter().any(Slot::is_pending)

@@ -117,15 +117,13 @@ async fn first_indicator(driver: &RecordingDriver) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn working_reaction_is_additive_or_fallback_and_cleanup_is_turn_local() {
-    for (working, status, typing, status_off, typing_off, reaction_expected) in [
-        (WorkingReaction::Off, false, false, false, false, false),
-        (WorkingReaction::On, true, false, false, false, true),
-        (WorkingReaction::On, false, true, false, false, true),
-        (WorkingReaction::Auto, true, false, false, false, false),
-        (WorkingReaction::Auto, false, true, false, false, false),
-        (WorkingReaction::Auto, false, false, false, false, true),
-        (WorkingReaction::Auto, true, true, true, true, true),
-        (WorkingReaction::Auto, true, true, true, false, false),
+    for (working, status, typing, reaction_expected) in [
+        (WorkingReaction::Off, false, false, false),
+        (WorkingReaction::On, true, false, true),
+        (WorkingReaction::On, false, true, true),
+        (WorkingReaction::Auto, true, false, false),
+        (WorkingReaction::Auto, false, true, false),
+        (WorkingReaction::Auto, false, false, true),
     ] {
         let directory = temporary();
         let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
@@ -142,20 +140,8 @@ async fn working_reaction_is_additive_or_fallback_and_cleanup_is_turn_local() {
             ConversationKind::DirectMessage,
             Arc::new(ResolvedLiveness {
                 settings: LivenessSettings {
-                    mode: LivenessMode::Native,
                     working,
                     seen: SeenReaction::On,
-                    status: if status_off {
-                        IndicatorSurface::Off
-                    } else {
-                        IndicatorSurface::Auto
-                    },
-                    typing: if typing_off {
-                        IndicatorSurface::Off
-                    } else {
-                        IndicatorSurface::Auto
-                    },
-                    progress: ProgressSurface::Auto,
                     ..LivenessSettings::default()
                 },
                 ..ResolvedLiveness::default()
@@ -180,9 +166,7 @@ async fn working_reaction_is_additive_or_fallback_and_cleanup_is_turn_local() {
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         ));
         model.wait_until_entered().await;
-        let indicator_expected = reaction_expected
-            || (status && !status_off)
-            || (typing && !typing_off && (status_off || !status));
+        let indicator_expected = reaction_expected || status || typing;
         // The progress task opens indicators on `Started`, and a reply that beats it never shows one.
         if indicator_expected {
             first_indicator(&driver).await;
@@ -206,8 +190,7 @@ async fn working_reaction_is_additive_or_fallback_and_cleanup_is_turn_local() {
                 | DriverCall::Status { .. }
                 | DriverCall::Progress(_)
                 | DriverCall::Stream(_)
-                | DriverCall::Seen { .. }
-                | DriverCall::CancelAck { .. } => None,
+                | DriverCall::Seen { .. } => None,
             })
             .collect();
         let expected_target = rendered_target(&target);
@@ -234,14 +217,14 @@ async fn working_reaction_is_additive_or_fallback_and_cleanup_is_turn_local() {
                     }
                 ))
                 .count(),
-            usize::from(status && !status_off)
+            usize::from(status)
         );
         assert_eq!(
             calls
                 .iter()
                 .filter(|call| matches!(call, DriverCall::Typing { .. }))
                 .count(),
-            usize::from(typing && !typing_off && (status_off || !status))
+            usize::from(typing && !status)
         );
         assert!(
             !calls
@@ -273,9 +256,8 @@ async fn a_failed_working_reaction_is_cleared_without_losing_the_reply() {
         ConversationKind::DirectMessage,
         Arc::new(ResolvedLiveness {
             settings: LivenessSettings {
-                mode: LivenessMode::Native,
                 working: WorkingReaction::On,
-                progress: ProgressSurface::Auto,
+                progress: ProgressSurface::Off,
                 ..LivenessSettings::default()
             },
             ..ResolvedLiveness::default()
@@ -308,7 +290,7 @@ async fn a_failed_working_reaction_is_cleared_without_losing_the_reply() {
     let failures = capture.events_where(
         "dekopon_gatewayd",
         &[
-            ("event", "gateway_progress_rendered"),
+            ("message", "gateway.progress.rendered"),
             ("primitive", "reaction"),
             ("outcome", "error"),
         ],
@@ -357,7 +339,6 @@ async fn steer_seen_targets_only_the_second_persons_message_on_supported_drivers
             ConversationKind::DirectMessage,
             Arc::new(ResolvedLiveness {
                 settings: LivenessSettings {
-                    mode: LivenessMode::Native,
                     working: if transport == "discord" {
                         WorkingReaction::On
                     } else {
@@ -428,8 +409,7 @@ async fn steer_seen_targets_only_the_second_persons_message_on_supported_drivers
                     | DriverCall::Status { .. }
                     | DriverCall::Progress(_)
                     | DriverCall::Stream(_)
-                    | DriverCall::Reaction { .. }
-                    | DriverCall::CancelAck { .. } => None,
+                    | DriverCall::Reaction { .. } => None,
                 })
                 .collect::<Vec<_>>(),
             [rendered_target(&target("inbound-2"))],
@@ -472,8 +452,7 @@ async fn steer_seen_targets_only_the_second_persons_message_on_supported_drivers
                         | DriverCall::Status { .. }
                         | DriverCall::Progress(_)
                         | DriverCall::Stream(_)
-                        | DriverCall::Seen { .. }
-                        | DriverCall::CancelAck { .. } => None,
+                        | DriverCall::Seen { .. } => None,
                     })
                     .collect::<Vec<_>>(),
                 [
@@ -521,4 +500,178 @@ async fn unauthorized_work_never_publishes_liveness() {
         [format!("reply:{UNAUTHORIZED_REPLY}")],
         "liveness begins only after the broker's fresh grant"
     );
+}
+
+#[tokio::test]
+async fn waiting_and_running_use_native_indicators_without_posting_a_message() {
+    use crate::progress::{
+        ProgressInputs, ProgressPolicy, SignInputs, Terminal, Visibility, WaitingSign,
+        producer_events,
+    };
+    use crate::session::SessionCancellation;
+    use dekopon_agent::{ProgressEvent, ProgressSink as _};
+    use dekopon_broker_protocol::ChatTransportKind;
+
+    let api = spawn_http_mock(|path, _| {
+        if path.ends_with("sendMessage") {
+            json!({"ok":true,"result":{"message_id":9,"chat":{"id":42}}})
+        } else {
+            json!({"ok":true,"success":true,"result":true,"channel_id":"100","id":"101","messages":[{"id":"wamid.sent"}]})
+        }
+    });
+    let wa = whatsapp_transport("wa", "127.0.0.1:0".parse().unwrap(), &api.base, "test");
+    let events = producer_events("Looking", None, Some("probe")).await;
+    let mut route = route(model_config());
+    route.indicators.clear();
+    for (driver, kind, target, reply, indicator) in [
+        (
+            slack(&api.base).driver(),
+            ChatTransportKind::Slack,
+            LivenessTarget::Slack {
+                channel_id: "d0123abc".into(),
+                thread_ts: "1700000000.000001".into(),
+                message_ts: "1700000000.000001".into(),
+                initiator_user_id: "U9XYZ".into(),
+                initiator_team_id: "T0123ABC".into(),
+                conversation_id: "d0123abc".into(),
+            },
+            ReplyTarget::Slack {
+                channel: "d0123abc".into(),
+                thread_ts: Some("1700000000.000001".into()),
+            },
+            "agents.sessions.setStatus",
+        ),
+        (
+            discord(&api.base).driver(),
+            ChatTransportKind::Discord,
+            LivenessTarget::Discord {
+                channel_id: "100".into(),
+                message_id: "200".into(),
+                conversation_id: "100".into(),
+            },
+            ReplyTarget::Discord {
+                channel_id: "100".into(),
+                reply_to: Some("200".into()),
+            },
+            "/typing",
+        ),
+        (
+            telegram(&api.base).driver(),
+            ChatTransportKind::Telegram,
+            LivenessTarget::Telegram {
+                chat_id: 42,
+                message_thread_id: None,
+                message_id: 7,
+            },
+            ReplyTarget::Telegram {
+                chat_id: 42,
+                reply_to: Some(7),
+                message_thread_id: None,
+            },
+            "sendChatAction",
+        ),
+        (
+            wa.driver(),
+            ChatTransportKind::Whatsapp,
+            LivenessTarget::WhatsApp {
+                recipient: "1603".into(),
+                inbound_message_id: "wamid.inbound".into(),
+            },
+            ReplyTarget::WhatsApp {
+                recipient: "1603".into(),
+            },
+            "/messages",
+        ),
+    ] {
+        let mut inbound = message("check");
+        inbound.transport_kind = kind;
+        inbound.liveness = Some(target.clone());
+        inbound.reply = reply.clone();
+        let wait_for = async |count| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while api.calls.lock().len() < count {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("native activity");
+        };
+        api.calls.lock().clear();
+        let (sign, shown) = WaitingSign::raise(Box::new(SignInputs::of(&route, &inbound).unwrap()));
+        tokio::join!(shown.show(Arc::clone(&driver)), async {
+            wait_for(1).await;
+            sign.clear().await;
+        });
+        let waiting = api.calls();
+        assert!(waiting[0].0.ends_with(indicator), "{waiting:?}");
+        let (mut policy, sink) = ProgressPolicy::start(ProgressInputs {
+            driver: Arc::clone(&driver),
+            target: Some(target),
+            reply,
+            transport: inbound.transport.clone(),
+            detail: ProgressDetail::Plain,
+            settings: Default::default(),
+            turn: Arc::default(),
+            cancellation: SessionCancellation::new(),
+            max_duration: None,
+            visibility: Visibility::Normal,
+            sign: None,
+        });
+        sink.emit(ProgressEvent::Started {
+            agent: "tester".into(),
+            max_steps: 8,
+        });
+        sink.emit(ProgressEvent::StepStarted {
+            remark: None,
+            doing: None,
+            command: None,
+        });
+        for event in &events {
+            sink.emit(event.clone());
+        }
+        sink.emit(ProgressEvent::Retrying {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(80),
+        });
+        wait_for(waiting.len() + 1).await;
+        super::slack_removals::settle().await;
+        step_clock(Duration::from_secs(21)).await;
+        wait_for(waiting.len() + 2 + usize::from(driver.status_text().is_some())).await;
+        policy.terminal(Terminal::Silent).await;
+        let calls = api.calls();
+        assert!(calls[waiting.len()].0.ends_with(indicator), "{calls:?}");
+        check_activity(&calls, indicator, driver.as_ref());
+        if driver.status_text().is_none() {
+            let printed = super::slack_plan::note_script(
+                inbound,
+                driver,
+                Default::default(),
+                ProgressDetail::Plain,
+                &["Looking"],
+            )
+            .await;
+            assert_eq!(printed, format!("{}\n= 0", super::slack_plan::NOT_SHOWN));
+        }
+    }
+}
+
+fn check_activity(calls: &[(String, String)], indicator: &str, driver: &dyn ChatDriver) {
+    for (path, body) in calls {
+        assert!(
+            path.ends_with(indicator) || path.ends_with("assistant.threads.setStatus"),
+            "{calls:?}"
+        );
+        if path.ends_with("/messages") {
+            assert!(body.contains("typing_indicator"), "{body}");
+        }
+    }
+    if driver.status_text().is_some() {
+        assert!(
+            calls.iter().any(|(_, body)| body.contains("Looking")),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|(_, body)| body.contains("Retrying")),
+            "{calls:?}"
+        );
+    }
 }

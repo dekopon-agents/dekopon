@@ -85,9 +85,9 @@ impl SweepProgress {
                 let failures = std::mem::take(&mut self.failures);
                 if failures > 0 {
                     tracing::info!(
-                        event = "storage_sweep_recovered",
-                        sweep.sequence = self.sequence,
-                        failed_sweep.count = failures,
+                        name: "storage.sweep.recovered",
+                        { sweep.sequence = self.sequence,
+                        failed_sweep.count = failures },
                         "storage.sweep.recovered"
                     );
                 }
@@ -217,7 +217,7 @@ mod tests {
         );
         let failed = capture.events_where(
             "dekopon_brokerd::reaper",
-            &[("event", "storage_sweep_failed")],
+            &[("message", "storage.sweep.failed")],
         );
         assert_eq!(failed.len(), 2);
         assert_eq!(failed[0].field("sweep.sequence"), Some("1"));
@@ -225,7 +225,7 @@ mod tests {
         assert_eq!(failed[1].field("sweep.error_count"), Some("1"));
         let recovered = capture.events_where(
             "dekopon_brokerd::reaper",
-            &[("event", "storage_sweep_recovered")],
+            &[("message", "storage.sweep.recovered")],
         );
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].field("sweep.sequence"), Some("3"));

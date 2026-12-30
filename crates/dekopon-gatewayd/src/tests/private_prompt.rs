@@ -24,21 +24,15 @@ async fn an_owned_slack_dm_uses_the_saved_progress_detail_and_the_authored_reset
             direct_message("u9xyz", "1700000000.000001", "handle this"),
         )]);
         let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-        let mut transport = slack_with(
-            &http.base,
-            SlackExperience::Agent,
-            LivenessConfig {
-                mode: Some(LivenessMode::Native),
-                ..LivenessConfig::default()
-            },
-        );
+        let mut transport = slack(&http.base);
         transport.connect().await.unwrap();
         let message = next_message(&mut transport).await;
         let driver = transport.driver();
         let broker_directory = temporary();
         let (broker, _observed) =
             stub_broker(broker_directory.path(), principal_listings(&["alice"])).await;
-        let model = BlockedModel::new(answer);
+        let model =
+            InterruptibleModel::at_request([script_call("printf hello"), super::answer(answer)], 2);
         let mut runner = Arc::into_inner(runner_with(
             broker,
             Arc::new(Arc::clone(&model)) as Arc<dyn ModelFactory>,
@@ -49,14 +43,9 @@ async fn an_owned_slack_dm_uses_the_saved_progress_detail_and_the_authored_reset
         let mut route = route(model_config());
         let liveness = ResolvedLiveness {
             settings: LivenessSettings {
-                status: crate::config::IndicatorSurface::Off,
+                progress: ProgressSurface::Card,
                 stream: false,
                 ..route.indicators[&ConversationKind::DirectMessage].settings
-            },
-            keep_alive: KeepAlive {
-                at: vec![Duration::from_millis(10)],
-                every: Duration::from_secs(60),
-                max: 1,
             },
             ..ResolvedLiveness::default()
         };

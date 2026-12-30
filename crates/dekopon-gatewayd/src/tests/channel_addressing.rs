@@ -48,8 +48,10 @@ fn unrouted_channel(text: &str) -> InboundMessage {
 }
 
 fn unrouted_info(capture: &dekopon_test_support::CaptureLayer) -> dekopon_test_support::Record {
-    let mut records =
-        capture.events_where("dekopon_gatewayd", &[("event", "gateway_message_ignored")]);
+    let mut records = capture.events_where(
+        "dekopon_gatewayd",
+        &[("message", "gateway.message.ignored")],
+    );
     assert_eq!(records.len(), 1, "one ignored-message record");
     let record = records.pop().expect("ignored-message record");
     assert!(matches!(
@@ -116,8 +118,10 @@ async fn an_unaddressed_unrouted_channel_message_stays_at_debug() {
         inbound.addressed = addressed;
         let (capture, sessions) = dispatch_notice(inbound).await;
         assert_eq!(sessions, 0);
-        let records =
-            capture.events_where("dekopon_gatewayd", &[("event", "gateway_message_ignored")]);
+        let records = capture.events_where(
+            "dekopon_gatewayd",
+            &[("message", "gateway.message.ignored")],
+        );
         assert_eq!(records.len(), 1);
         assert!(matches!(
             records[0],
@@ -135,7 +139,10 @@ async fn a_routed_mention_still_starts_a_session_without_an_ignored_record() {
     assert_eq!(sessions, 1);
     assert!(
         capture
-            .events_where("dekopon_gatewayd", &[("event", "gateway_message_ignored")])
+            .events_where(
+                "dekopon_gatewayd",
+                &[("message", "gateway.message.ignored")]
+            )
             .is_empty()
     );
 }
@@ -275,71 +282,4 @@ async fn a_transport_owned_thread_continuation_bypasses_only_the_repeat_mention(
 
     assert_eq!(models.requests(), 1);
     assert_eq!(driver.replies(), ["Useful follow-up."]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_local_channel_line_reaches_its_route_without_a_mention() {
-    let directory = temporary();
-    let mut document = document(directory.path());
-    document["routes"][0]["conversation"] = json!({"kind": ["channel"], "ids": ["ops"]});
-    let config = resolved(directory.path(), &document).await;
-    let routes = Arc::new(
-        RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("route binds"),
-    );
-    let socket_path = directory.path().join("dispatch.sock");
-    let mut transport = crate::transport::local::LocalTransport::new(
-        "dev".to_owned(),
-        socket_path.clone(),
-        [subject()].into(),
-        LivenessSettings::default(),
-    );
-    transport
-        .connect()
-        .await
-        .expect("the development transport binds");
-    use tokio::io::AsyncWriteExt as _;
-    let mut client = tokio::net::UnixStream::connect(&socket_path)
-        .await
-        .expect("a local caller connects");
-    client
-        .write_all(
-            format!(
-                "{}\n",
-                json!({
-                    "subject": SUBJECT,
-                    "conversation": {"kind": "channel", "id": "ops"},
-                    "text": "what is the status?"
-                })
-            )
-            .as_bytes(),
-        )
-        .await
-        .expect("the request is written");
-
-    let message = next_message(&mut transport).await;
-    assert_eq!(message.conversation.kind, ConversationKind::Channel);
-
-    let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
-    let runner = runner(broker, ModelScript::forbidden(), 4);
-    let driver = Arc::new(RecordingDriver::default());
-    let identities = BTreeMap::from([(
-        "dev".to_owned(),
-        TransportIdentity {
-            user_id: Some("U0BOTBOT".to_owned()),
-            handle: None,
-        },
-    )]);
-    let repliers = BTreeMap::from([("dev".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
-    let mut dispatcher = Dispatcher::new(&runner, &routes)
-        .with_identities(identities)
-        .with_drivers(repliers);
-    dispatcher.dispatch(NO_STOP_WORDS, message);
-
-    assert_eq!(
-        dispatcher.sessions.len(),
-        1,
-        "the private socket is the authentication a mention stands in for elsewhere"
-    );
-    dispatcher.sessions.abort_all();
-    while dispatcher.sessions.join_next().await.is_some() {}
 }

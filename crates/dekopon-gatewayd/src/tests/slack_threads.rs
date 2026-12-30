@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slack_thread_or_direct_message_is_one_conversation_across_its_messages() {
+async fn slack_threads_are_separate_conversations_in_channels_and_direct_messages() {
     let socket = spawn_socket_mock(vec![
         events_envelope(
             "envelope-1",
@@ -70,17 +70,17 @@ async fn a_slack_thread_or_direct_message_is_one_conversation_across_its_message
         }
     );
 
-    assert_eq!(first.conversation.key(), "d0123abc");
-    assert_eq!(
+    assert_eq!(first.conversation.key(), "d0123abc:1700000000.000004");
+    assert_ne!(
         first.conversation.key(),
         second.conversation.key(),
-        "a direct message is one conversation across its messages"
+        "two roots in one direct message start separate conversations"
     );
     assert_eq!(
         first.reply,
         ReplyTarget::Slack {
             channel: "d0123abc".to_owned(),
-            thread_ts: None,
+            thread_ts: Some("1700000000.000004".to_owned()),
         }
     );
 }
@@ -129,11 +129,7 @@ async fn slack_agent_continues_only_an_exact_claimed_sender_thread() {
         ),
     ]);
     let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
-    let mut transport = slack_with(
-        &http.base,
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    );
+    let mut transport = slack(&http.base);
     transport.connect().await.expect("Slack Agent connects");
 
     let opening = next_message(&mut transport).await;
@@ -182,11 +178,7 @@ async fn slack_agent_status_uses_thread_sessions_and_explicit_lifecycle_states()
         "/api/agents.sessions.setStatus" => json!({"ok": true, "status": "processing"}),
         _ => json!({"ok": false, "error": "unknown_method"}),
     });
-    let mut transport = slack_with(
-        &http.base,
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    );
+    let mut transport = slack(&http.base);
     transport.connect().await.expect("Slack Agent connects");
     let message = next_message(&mut transport).await;
 

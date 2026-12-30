@@ -67,7 +67,6 @@ impl StreamFailure {
 }
 
 impl SlackReplier {
-    // Slack streams only into a thread, and a classic direct message is answered outside any.
     pub(crate) fn streams_to(target: &LivenessTarget, reply: &ReplyTarget) -> bool {
         matches!(target, LivenessTarget::Slack { .. })
             && matches!(
@@ -176,12 +175,16 @@ impl SlackReplier {
         text: &str,
         blocks: &Value,
         stop: &CancelSignal,
+        sending: &mut super::Sending<'_>,
     ) -> Result<Option<String>, PostFailure> {
         const METHOD: &str = "chat.update";
         let refused = |error| PostFailure::Lost(PostFate::Refused, error);
         let body = update_body(message, text, blocks.clone()).map_err(refused)?;
         let request = self.json_request(METHOD, &body).map_err(refused)?;
-        let call = Call::waiting(METHOD, stop, Retry::Throttled);
+        let call = Call {
+            sending: Some(sending),
+            ..Call::waiting(METHOD, stop, Retry::Throttled)
+        };
         match self.pauses.send(call, || request.try_clone()).await {
             Ok(_) => Ok(Some(message.id.clone())),
             Err(Failed::Stopped) => Err(PostFailure::Stopped),
@@ -189,7 +192,7 @@ impl SlackReplier {
             Err(failed @ (Failed::Paused | Failed::Refused { .. })) => {
                 let error = TransportError::from(failed);
                 tracing::debug!(
-                    event = "gateway_slack_kept_message_not_replaced",
+                    name: "gateway.slack.kept_message.not_replaced",
                     category = error.category(),
                     error = %error,
                     "gateway.slack.kept_message.not_replaced"
@@ -274,7 +277,7 @@ impl SlackReplier {
             .await
     }
 
-    async fn stream_call(&self, call: Call<'_>, body: &Value) -> Result<Value, StreamFailure> {
+    async fn stream_call(&self, call: Call<'_, '_>, body: &Value) -> Result<Value, StreamFailure> {
         let method = call.method;
         let request = self
             .json_request(method, body)

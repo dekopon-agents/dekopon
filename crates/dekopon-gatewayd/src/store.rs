@@ -1,6 +1,9 @@
+mod helpers;
 mod lock;
 mod mail;
 mod record;
+mod running;
+pub(crate) use running::{Running, Write};
 mod schema;
 mod settings;
 mod spend;
@@ -37,10 +40,27 @@ pub use schema::SchemaVersion;
 use schema::{STEPS, Step};
 
 const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const FOLLOW_STOP: &str = "follow-stop/";
 const FIRST_SERVED: &str = "first-served";
+
+#[derive(Default)]
+pub(crate) struct FollowStops(BTreeMap<String, (SystemTime, bool)>);
+
+impl FollowStops {
+    pub(crate) fn covering(&mut self, key: &str, asked: SystemTime) -> Option<SystemTime> {
+        let (at, needed) = self.0.get_mut(key)?;
+        if asked > *at {
+            return None;
+        }
+        *needed = true;
+        Some(*at)
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("a saved helper conversation could not be encoded or decoded")]
+    Helper(#[from] serde_json::Error),
     #[error("{}", io_failure(path.as_deref(), *kind))]
     Io {
         path: Option<PathBuf>,
@@ -54,6 +74,10 @@ pub enum StoreError {
     },
     #[error("another gateway owns the durable store at {path}")]
     Owned { path: PathBuf },
+    #[error("the gateway could not release the durable store before the shutdown deadline")]
+    ShutdownTimeout,
+    #[error("the final chat checkpoint task failed")]
+    CheckpointTask(#[source] dekopon_core::TaskOutcome),
     #[error("the durable store schema {found} is newer than this gateway's {known}")]
     SchemaTooNew {
         found: SchemaVersion,
@@ -90,9 +114,12 @@ pub enum StoreError {
 impl StoreError {
     pub(crate) const fn category(&self) -> &'static str {
         match self {
+            Self::Helper(_) => "helper",
             Self::Io { .. } => "io",
             Self::Sqlite { .. } => "sqlite",
             Self::Owned { .. } => "owned",
+            Self::ShutdownTimeout => "shutdown-timeout",
+            Self::CheckpointTask(_) => "checkpoint-task",
             Self::SchemaTooNew { .. } => "schema-too-new",
             Self::MigrationFailed { .. } => "migration-failed",
             Self::UpgradeUndone { .. } => "upgrade-undone",
@@ -106,7 +133,10 @@ impl StoreError {
             Self::Io { path, .. } | Self::Sqlite { path, .. } => {
                 path.get_or_insert_with(|| file.to_path_buf());
             }
-            Self::Owned { .. }
+            Self::Helper(_)
+            | Self::Owned { .. }
+            | Self::ShutdownTimeout
+            | Self::CheckpointTask(_)
             | Self::SchemaTooNew { .. }
             | Self::MigrationFailed { .. }
             | Self::UpgradeUndone { .. }
@@ -207,10 +237,15 @@ pub(crate) enum Persistence {
 }
 
 pub(crate) struct DurableStore {
-    _owner: dekopon_concurrency::FileLockGuard,
     path: PathBuf,
     connection: Mutex<rusqlite::Connection>,
+    sync: SyncMode,
+    pub(crate) reserved_job: u64,
+    #[cfg(test)]
+    pub(crate) waiting: std::sync::atomic::AtomicUsize,
     migrated: bool,
+    // Drop SQLite before releasing the sidecar, then close the fatal channel to signal release.
+    _owner: dekopon_concurrency::FileLockGuard,
     fatal: StoreFatal,
 }
 
@@ -269,10 +304,24 @@ impl DurableStore {
     }
 
     fn acquire_with(settings: &DurableSettings, steps: &[Step]) -> Result<Acquired, StoreError> {
-        Self::open(settings, steps).map_err(|error| error.at(&settings.path))
+        Self::open(settings, steps)
+            .and_then(|(acquired, files)| {
+                if !files.is_empty() {
+                    let dir = settings.path.with_file_name("running");
+                    for path in &files {
+                        fs::remove_file(path).map_err(|error| StoreError::from(error).at(path))?;
+                    }
+                    fs::File::open(dir)?.sync_all()?;
+                }
+                Ok(acquired)
+            })
+            .map_err(|error| error.at(&settings.path))
     }
 
-    fn open(settings: &DurableSettings, steps: &[Step]) -> Result<Acquired, StoreError> {
+    fn open(
+        settings: &DurableSettings,
+        steps: &[Step],
+    ) -> Result<(Acquired, Vec<PathBuf>), StoreError> {
         let path = &settings.path;
         if let Some(parent) = path
             .parent()
@@ -296,25 +345,34 @@ impl DurableStore {
         )?;
         lock::own(&mut connection, path, settings.sync)?;
         let (schema, migration) = upgrade(&mut connection, path, steps)?;
+        let mut reserved_job = 0;
+        let files = running::transfer(&mut connection, path, settings.sync, &mut reserved_job)?;
         let (sender, receiver) = oneshot::channel();
-        Ok(Acquired {
-            store: Arc::new(Self {
-                _owner: owner,
-                path: path.clone(),
-                connection: Mutex::new("gateway.store", connection),
-                migrated: migration.is_some(),
-                fatal: StoreFatal {
-                    first: Mutex::new("store.first_error", Some(sender)),
+        Ok((
+            Acquired {
+                store: Arc::new(Self {
+                    path: path.clone(),
+                    connection: Mutex::new("gateway.store", connection),
+                    sync: settings.sync,
+                    reserved_job,
+                    #[cfg(test)]
+                    waiting: Default::default(),
+                    migrated: migration.is_some(),
+                    _owner: owner,
+                    fatal: StoreFatal {
+                        first: Mutex::new("store.first_error", Some(sender)),
+                    },
+                }),
+                report: BootReport {
+                    schema,
+                    migration,
+                    old_wakes: Some(path.with_file_name("wakes.jsonl"))
+                        .filter(|old| old != path && fs::symlink_metadata(old).is_ok()),
                 },
-            }),
-            report: BootReport {
-                schema,
-                migration,
-                old_wakes: Some(path.with_file_name("wakes.jsonl"))
-                    .filter(|old| old != path && fs::symlink_metadata(old).is_ok()),
+                fatal: FatalWatch(receiver),
             },
-            fatal: FatalWatch(receiver),
-        })
+            files,
+        ))
     }
 
     pub(crate) fn restore(&self, now: SystemTime) -> Result<Restored, StoreError> {
@@ -337,7 +395,11 @@ impl DurableStore {
             let mut snapshot = stored.map_err(|()| StoreError::Corrupt {
                 conversation: key.clone(),
             })?;
-            if snapshot.expire(now_ms, retention_ms) {
+            let mut changed = snapshot.expire(now_ms, retention_ms);
+            for wake in &mut snapshot.wakes {
+                changed |= wake.bound_news();
+            }
+            if changed {
                 write_record(&transaction, &key, &snapshot, now_ms)?;
             }
             for wake in snapshot.wakes {
@@ -377,17 +439,77 @@ impl DurableStore {
         &self,
         changes: Vec<(ConversationKey, Change)>,
     ) -> Result<(), StoreFailed> {
+        self.commit_with(changes, |_| Ok(()))
+    }
+
+    pub(crate) fn commit_with(
+        &self,
+        changes: Vec<(ConversationKey, Change)>,
+        extra: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), StoreError>,
+    ) -> Result<(), StoreFailed> {
         if changes.is_empty() {
             return Ok(());
         }
-        if self.fatal.first.lock().is_none() {
-            return Err(StoreFailed);
+        let now_ms = millis(SystemTime::now());
+        let mut grouped: BTreeMap<ConversationKey, Vec<Change>> = BTreeMap::new();
+        for (key, change) in changes {
+            grouped.entry(key).or_default().push(change);
         }
-        let result = self.apply(changes);
-        result.map_err(|error| {
-            self.failed(error);
-            StoreFailed
+        self.serving(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (key, changes) in grouped {
+                let mut snapshot = read_record(&transaction, &key)?.unwrap_or_default();
+                for change in changes {
+                    snapshot.apply(change);
+                }
+                write_record(&transaction, &key, &snapshot, now_ms)?;
+            }
+            extra(&transaction)?;
+            transaction.commit()?;
+            Ok(())
         })
+    }
+
+    pub(crate) fn stop_bids(&self, key: &str, at: SystemTime) -> Result<(), StoreFailed> {
+        self.serving(|db| save_follow_stop(db, key, at))
+    }
+
+    pub(crate) fn recover_follow_stops(
+        &self,
+        apply: impl FnOnce(&mut FollowStops),
+    ) -> Result<(), StoreError> {
+        let read = || -> Result<(), StoreError> {
+            let mut connection = self.connection.lock();
+            let prune = !self.has_failed();
+            let tx = connection.transaction()?;
+            let mut query = tx.prepare("SELECT name, value FROM meta WHERE name GLOB ?1")?;
+            let mut rows = query.query([format!("{FOLLOW_STOP}*")])?;
+            let mut stops = FollowStops::default();
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(0)?;
+                let nanos =
+                    serde_json::from_str(&row.get::<_, String>(1)?).map_err(io::Error::from)?;
+                let at = UNIX_EPOCH + Duration::from_nanos(nanos);
+                stops
+                    .0
+                    .insert(name.trim_start_matches(FOLLOW_STOP).to_owned(), (at, false));
+            }
+            drop(rows);
+            drop(query);
+            apply(&mut stops);
+            for (key, (_, needed)) in stops.0 {
+                if prune && !needed {
+                    tx.execute(
+                        "DELETE FROM meta WHERE name = ?1",
+                        [format!("{FOLLOW_STOP}{key}")],
+                    )?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        };
+        read().map_err(|error| error.at(&self.path))
     }
 
     /// Remove every durable copy, including markers skipped at the resident ticket limit.
@@ -395,23 +517,24 @@ impl DurableStore {
         &self,
         follow: &str,
         owner: Option<&ConversationKey>,
+        stopped_at: Option<SystemTime>,
     ) -> Result<(), StoreFailed> {
-        if self.fatal.first.lock().is_none() {
-            return Err(StoreFailed);
-        }
-        self.erase_follow(follow, owner).map_err(|error| {
-            self.failed(error);
-            StoreFailed
+        self.serving(|db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            Self::erase_follow(&transaction, follow, owner)?;
+            if let Some(at) = stopped_at {
+                save_follow_stop(&transaction, follow, at)?;
+            }
+            transaction.commit()?;
+            Ok(())
         })
     }
 
     fn erase_follow(
-        &self,
+        transaction: &rusqlite::Transaction<'_>,
         follow: &str,
         owner: Option<&ConversationKey>,
     ) -> Result<(), StoreError> {
-        let mut connection = self.connection.lock();
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut statement = transaction.prepare(
             "SELECT key FROM conversations WHERE EXISTS (
                 SELECT 1 FROM json_each(snapshot, '$.follows') AS marker
@@ -430,7 +553,7 @@ impl DurableStore {
         }
         let now = millis(SystemTime::now());
         for home in homes {
-            if let Some(mut snapshot) = read_record(&transaction, &home)? {
+            if let Some(mut snapshot) = read_record(transaction, &home)? {
                 let change = if Some(&home) == owner {
                     Change::Leave {
                         follow: follow.to_owned(),
@@ -441,11 +564,10 @@ impl DurableStore {
                     }
                 };
                 snapshot.apply(change);
-                write_record(&transaction, &home, &snapshot, now)?;
+                write_record(transaction, &home, &snapshot, now)?;
             }
         }
         transaction.execute("DELETE FROM retained_follows WHERE key = ?1", [follow])?;
-        transaction.commit()?;
         Ok(())
     }
 
@@ -479,25 +601,6 @@ impl DurableStore {
             self.failed(error);
             StoreFailed
         })
-    }
-
-    fn apply(&self, changes: Vec<(ConversationKey, Change)>) -> Result<(), StoreError> {
-        let now_ms = millis(SystemTime::now());
-        let mut grouped: BTreeMap<ConversationKey, Vec<Change>> = BTreeMap::new();
-        for (key, change) in changes {
-            grouped.entry(key).or_default().push(change);
-        }
-        let mut connection = self.connection.lock();
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (key, changes) in grouped {
-            let mut snapshot = read_record(&transaction, &key)?.unwrap_or_default();
-            for change in changes {
-                snapshot.apply(change);
-            }
-            write_record(&transaction, &key, &snapshot, now_ms)?;
-        }
-        transaction.commit()?;
-        Ok(())
     }
 
     pub(crate) fn first_served(&self, at: SystemTime) -> Result<(), StoreFailed> {
@@ -565,13 +668,17 @@ impl DurableStore {
     ) -> Result<T, StoreFailed> {
         // Checked and marked under the connection lock, so no write follows a failed one.
         let mut connection = self.connection.lock();
-        if self.fatal.first.lock().is_none() {
+        if self.has_failed() {
             return Err(StoreFailed);
         }
         work(&mut connection).map_err(|error| {
             self.failed(error);
             StoreFailed
         })
+    }
+
+    pub(crate) fn has_failed(&self) -> bool {
+        self.fatal.first.lock().is_none()
     }
 
     fn failed(&self, error: StoreError) {
@@ -598,6 +705,13 @@ impl DurableStore {
 }
 
 impl FatalWatch {
+    pub(crate) async fn released(self) -> Result<(), StoreError> {
+        match dekopon_concurrency::wait("gateway.store_release", self.0).await {
+            Ok(error) => Err(error),
+            Err(_closed) => Ok(()),
+        }
+    }
+
     pub(crate) async fn failed(&mut self) -> StoreError {
         match (&mut self.0).await {
             Ok(error) => error,
@@ -654,9 +768,9 @@ fn upgrade(
     match version {
         (version, Some(backup)) => {
             tracing::info!(
-                event = "gateway_store_migrated",
-                store.schema.from = %found,
-                store.schema.to = %version,
+                name: "gateway.store.migrated",
+                { store.schema.from = %found,
+                store.schema.to = %version },
                 "gateway.store.migrated"
             );
             Ok((
@@ -804,6 +918,25 @@ fn write_record(
     Ok(())
 }
 
+fn save_follow_stop(
+    db: &rusqlite::Connection,
+    key: &str,
+    at: SystemTime,
+) -> Result<(), StoreError> {
+    db.execute(
+        "INSERT INTO meta (name, value) VALUES (?1, ?2)
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value
+         WHERE CAST(meta.value AS INTEGER) < CAST(excluded.value AS INTEGER)",
+        params![
+            format!("{FOLLOW_STOP}{key}"),
+            at.duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos())
+                .to_string()
+        ],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn millis(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |since| {
         u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
@@ -877,6 +1010,13 @@ pub(crate) mod testing {
         steps: &[Step],
     ) -> Result<Acquired, StoreError> {
         DurableStore::acquire_with(settings, steps)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn before_unlink(settings: &DurableSettings) -> Acquired {
+        let (acquired, files) = DurableStore::open(settings, STEPS).unwrap();
+        assert_eq!(files.len(), 3);
+        acquired
     }
 
     pub(crate) fn backup(

@@ -1,6 +1,6 @@
 use crate::{
     improvement::IMPROVEMENT_TOOL_NAME,
-    memory_tools::{FIND_TOOL_NAME, FORGET_TOOL_NAME},
+    memory_tools::Output,
     prompt::{AGENT_CONFIG_TOOL_NAME, ASSET_TOOL_NAME, SCRIPT_TOOL_NAME},
     skills::SKILL_TOOL_NAME,
 };
@@ -9,6 +9,7 @@ use dekopon_model::model::{
     AssistantTurn, ModelKey, ModelMessage, ModelToolCall, OpaqueReasoning, ToolCallId,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +37,7 @@ impl Kept {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Item {
+    Quote(Quote),
     Instruction(Kept),
     User(Kept),
     Steer(Kept),
@@ -44,6 +46,35 @@ pub enum Item {
     Exchange(Exchange),
     Asset(AssetNumber),
     Step,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unregistered {
+    pub source: String,
+    pub speaker: String,
+}
+
+impl Unregistered {
+    pub fn header(&self) -> String {
+        format!(
+            "[gateway: {} from {}, not registered here]",
+            self.source, self.speaker
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quote {
+    pub by: Unregistered,
+    pub words: String,
+}
+
+impl Quote {
+    pub fn render(&self) -> String {
+        format!("{}\n{}", self.by.header(), self.words)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -88,9 +119,9 @@ pub enum Tool {
 }
 
 // A search result copies record text into this turn's record, where it would outlive a forget.
-const FIND_RESULT_NOT_KEPT: &str = "[find_memory_records results are not kept in memory]";
+const FIND_RESULT_NOT_KEPT: &str = "[record find results are not kept in memory]";
 const READ_RESULT_NOT_KEPT: &str =
-    "[read_memory_record results are not kept in memory when the same turn forgets a record]";
+    "[record read results are not kept in memory when the same turn forgets a record]";
 
 impl Tool {
     fn named(name: &str, cap: usize) -> Self {
@@ -101,8 +132,8 @@ impl Tool {
             "read_memory_record" => Self::ReadMemoryRecord,
             "set_memory_pin" => Self::SetMemoryPin,
             "clear_memory_pin" => Self::ClearMemoryPin,
-            FIND_TOOL_NAME => Self::FindMemoryRecords,
-            FORGET_TOOL_NAME => Self::ForgetMemoryRecords,
+            "find_memory_records" => Self::FindMemoryRecords,
+            "forget_memory_records" => Self::ForgetMemoryRecords,
             AGENT_CONFIG_TOOL_NAME => Self::InspectAgentConfig,
             IMPROVEMENT_TOOL_NAME => Self::SuggestImprovement,
             "wake" => Self::Wake,
@@ -151,12 +182,14 @@ pub struct CapturedTurn {
 }
 
 impl CapturedTurn {
-    pub fn withhold_reads(&mut self, cap: usize) {
+    pub fn withhold_reads(&mut self, cap: usize, reads: &[bool]) {
+        let mut reads = reads.iter();
         for item in &mut self.original {
             if let Item::Exchange(exchange) = item
-                && exchange.call.tool == Tool::ReadMemoryRecord
+                && (reads.next() == Some(&true) || exchange.call.tool == Tool::ReadMemoryRecord)
             {
                 exchange.result.text = Kept::new(READ_RESULT_NOT_KEPT, cap);
+                exchange.result.receipt = None;
             }
         }
     }
@@ -167,7 +200,11 @@ pub enum TurnLine<'a> {
         model: &'a ModelKey,
         opening: &'a [Item],
     },
-    Item(&'a Item),
+    RecordRead(&'a Item),
+    Item {
+        item: &'a Item,
+        script_output: Option<&'a str>,
+    },
     // `replace_instruction` changes the first item after it was handed on.
     Instruction(Option<&'a Kept>),
     Script(&'a Call),
@@ -177,20 +214,18 @@ pub enum TurnLine<'a> {
     Forgot,
 }
 
-pub type TurnObserver = std::sync::Arc<dyn Fn(TurnLine<'_>) + Send + Sync>;
+pub type TurnObserver = Arc<dyn Fn(TurnLine<'_>) + Send + Sync>;
+
+pub(crate) struct ExchangeIndex(usize);
 
 pub(crate) struct RecordBuilder {
     original: Vec<Item>,
     model: ModelKey,
     observer: Option<TurnObserver>,
     cap: usize,
-    pub(crate) tool_output: std::sync::Arc<dekopon_core::tool_output::Strategy>,
-    reads: Reads,
-}
-
-enum Reads {
-    Kept,
-    Withheld,
+    pub(crate) tool_output: Arc<dekopon_core::tool_output::Strategy>,
+    reads: Vec<bool>,
+    pub(crate) forgot: Arc<std::sync::OnceLock<()>>,
 }
 
 impl RecordBuilder {
@@ -205,7 +240,8 @@ impl RecordBuilder {
             observer: None,
             cap,
             tool_output: Default::default(),
-            reads: Reads::Kept,
+            reads: Vec::new(),
+            forgot: Default::default(),
         }
     }
 
@@ -224,8 +260,26 @@ impl RecordBuilder {
     }
 
     fn push(&mut self, item: Item) {
-        self.tell(TurnLine::Item(&item));
+        self.push_with_output(item, None);
+    }
+
+    fn push_with_output(&mut self, item: Item, script_output: Option<&str>) {
+        self.tell(TurnLine::Item {
+            item: &item,
+            script_output,
+        });
         self.original.push(item);
+    }
+
+    pub(crate) fn script_records(
+        &self,
+        memory: &Arc<dyn crate::memory_tools::MemoryTools>,
+    ) -> Arc<crate::memory_tools::ScriptRecords> {
+        crate::memory_tools::ScriptRecords::new(
+            Arc::clone(memory),
+            Arc::clone(&self.forgot),
+            self.observer.clone(),
+        )
     }
 
     pub(crate) fn script_starts(&self, call: &ModelToolCall) {
@@ -250,13 +304,6 @@ impl RecordBuilder {
             None => drop(self.original.remove(0)),
         }
         self.tell(TurnLine::Instruction(replaced.as_ref()));
-    }
-
-    // Record numbers move when a forget rewrites the journal, so every read in the turn is
-    // withheld rather than matched to the removed records; surviving records keep their own text.
-    pub(crate) fn withhold_reads(&mut self) {
-        self.reads = Reads::Withheld;
-        self.tell(TurnLine::Forgot);
     }
 
     pub(crate) fn steer(&mut self, recorded: &str) {
@@ -313,7 +360,7 @@ impl RecordBuilder {
     }
 
     pub(crate) fn exchange(&mut self, call: &ModelToolCall, text: &str, outcome: Outcome) {
-        self.exchange_with_receipt(call, text, outcome, None);
+        self.exchange_with_receipt(call, text, outcome, None, None);
     }
 
     pub(crate) fn exchange_with_receipt(
@@ -322,20 +369,73 @@ impl RecordBuilder {
         text: &str,
         outcome: Outcome,
         receipt: Option<dekopon_core::spool::Receipt>,
-    ) {
+        script: Option<(&str, Output)>,
+    ) -> Option<ExchangeIndex> {
+        let (script_output, output) = match script {
+            Some((text, kind)) => (Some(text), kind),
+            None => (None, Output::Ordinary),
+        };
+        self.reads.push(output == Output::Read);
+        let placeholder = match output {
+            Output::Search => Some(FIND_RESULT_NOT_KEPT),
+            Output::Quoted => Some("[gateway: read the original record for the quoted post]"),
+            Output::Ordinary | Output::Read => None,
+        };
+        let (text, receipt, script_output) = match placeholder {
+            Some(placeholder) => (placeholder, None, None),
+            None => (text, receipt, script_output),
+        };
         let tool = Tool::named(&call.function.name, self.cap);
-        let original = tool.kept_result(text);
+        let result = self.capture_result(tool.kept_result(text), outcome, receipt);
+        let index = ExchangeIndex(self.original.len());
+        let item = Item::Exchange(Exchange {
+            call: Call {
+                id: call.id.clone(),
+                tool,
+                arguments: Kept::new(&call.function.arguments, usize::MAX),
+            },
+            result,
+        });
+        if output == Output::Read {
+            self.tell(TurnLine::RecordRead(&item));
+            self.original.push(item);
+        } else {
+            self.push_with_output(item, script_output);
+        }
+        placeholder.is_none().then_some(index)
+    }
+
+    pub(crate) fn revise_result(
+        &mut self,
+        index: ExchangeIndex,
+        text: &str,
+        outcome: Outcome,
+        receipt: Option<dekopon_core::spool::Receipt>,
+    ) {
+        let result = self.capture_result(text, outcome, receipt);
+        if let Some(Item::Exchange(exchange)) = self.original.get_mut(index.0) {
+            exchange.result = result;
+        }
+    }
+
+    fn capture_result(
+        &self,
+        original: &str,
+        outcome: Outcome,
+        receipt: Option<dekopon_core::spool::Receipt>,
+    ) -> ToolResult {
+        let shorten = |text: &str| {
+            dekopon_shell::FailedCommands::shorten_result(text, self.cap, |body, room| {
+                dekopon_shell::context_slice(&self.tool_output, body, room)
+            })
+        };
         let (text, receipt) = match (receipt, outcome) {
             (Some(receipt), Outcome::Exit(code)) => {
                 let suffix = format!("\n{receipt}\n[exit code: {code}]");
                 if original.len() + suffix.len() <= self.cap {
                     (Kept::new(original, self.cap), Some(receipt))
                 } else {
-                    let mut shown = dekopon_shell::context_slice(
-                        &self.tool_output,
-                        &format!("{original}{suffix}"),
-                        self.cap,
-                    );
+                    let mut shown = shorten(&format!("{original}{suffix}"));
                     let marker = if shown.ends_with(&suffix) {
                         shown.truncate(shown.len() - suffix.len());
                         Some(receipt)
@@ -353,24 +453,17 @@ impl RecordBuilder {
             }
             (receipt, _) => (
                 Kept {
-                    text: dekopon_shell::context_slice(&self.tool_output, original, self.cap),
+                    text: shorten(original),
                     original_bytes: original.len() as u64,
                 },
                 receipt,
             ),
         };
-        self.push(Item::Exchange(Exchange {
-            call: Call {
-                id: call.id.clone(),
-                tool,
-                arguments: Kept::new(&call.function.arguments, usize::MAX),
-            },
-            result: ToolResult {
-                outcome,
-                text,
-                receipt,
-            },
-        }));
+        ToolResult {
+            outcome,
+            text,
+            receipt,
+        }
     }
 
     pub(crate) fn result(
@@ -399,9 +492,8 @@ impl RecordBuilder {
             original: self.original,
             model: self.model,
         };
-        match self.reads {
-            Reads::Kept => {}
-            Reads::Withheld => captured.withhold_reads(self.cap),
+        if self.forgot.get().is_some() {
+            captured.withhold_reads(self.cap, &self.reads);
         }
         captured
     }
@@ -479,7 +571,7 @@ mod tests {
             id: "find".into(),
             kind: "function".into(),
             function: ModelFunctionCall {
-                name: FIND_TOOL_NAME.into(),
+                name: "find_memory_records".into(),
                 arguments: r#"{"terms":["deploy"]}"#.into(),
             },
         };
@@ -518,7 +610,7 @@ mod tests {
                 builder.exchange(&call, "the Friday plan", Outcome::Exit(0));
             }
             if forgets {
-                builder.withhold_reads();
+                builder.forgot.set(()).unwrap();
             }
             builder
                 .finish()
@@ -527,6 +619,7 @@ mod tests {
                 .filter_map(|item| match item {
                     Item::Exchange(exchange) => Some(exchange.result.text.text().to_owned()),
                     Item::Instruction(_)
+                    | Item::Quote(_)
                     | Item::User(_)
                     | Item::Steer(_)
                     | Item::Assistant(_)

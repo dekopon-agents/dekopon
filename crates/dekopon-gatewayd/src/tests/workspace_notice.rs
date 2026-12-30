@@ -20,7 +20,7 @@ struct Live {
 impl Live {
     async fn start(root: &Path, policy: &str) -> Self {
         let component = root.join("fs.wasm");
-        fs::write(&component, fs_component()).unwrap();
+        write_source(&component, fs_component());
         let mut storage = json!(dekopon_storage_host::StorageLimits::default());
         storage["rootPath"] = json!(root.join("storage"));
         storage["fs"]["reclaimBudgetBytes"] = json!(5);

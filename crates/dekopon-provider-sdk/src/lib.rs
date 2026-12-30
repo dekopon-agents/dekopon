@@ -8,9 +8,8 @@
         reason = "tests spawn, join and drain freely; production sites carry their own expectation"
     )
 )]
-pub use dekopon_capability::EffectKind;
 pub use dekopon_core::{
-    CapabilityId, IdentifierError, MemoryName, ProviderId, RiskLevel, SecretDrn, SecretUseProposal,
+    CapabilityId, IdentifierError, MemoryName, ProviderId, SecretDrn, SecretUseProposal,
     VmPrecondition,
 };
 use serde::{Deserialize, Serialize};
@@ -27,7 +26,6 @@ pub mod provider;
 mod random;
 pub mod signed_download;
 mod spawn;
-mod stop;
 mod storage;
 
 pub use provider::{
@@ -180,16 +178,51 @@ impl ProviderManifest {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CapabilityNeed {
+    Http,
+    Storage(dekopon_core::StorageInterface),
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "ManifestCapability")]
 pub struct ProviderCapability {
     pub id: CapabilityId,
     pub description: String,
-    pub effect: EffectKind,
-    pub risk: RiskLevel,
     pub input_schema: Value,
     #[serde(default, skip_serializing_if = "Reuse::is_never")]
     pub reuse: Reuse,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<CapabilityNeed>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ManifestCapability {
+    id: CapabilityId,
+    description: String,
+    input_schema: Value,
+    #[serde(default)]
+    reuse: Reuse,
+    #[serde(default)]
+    needs: Vec<CapabilityNeed>,
+    #[serde(default, rename = "effect")]
+    _effect: serde::de::IgnoredAny,
+    #[serde(default, rename = "risk")]
+    _risk: serde::de::IgnoredAny,
+}
+
+impl From<ManifestCapability> for ProviderCapability {
+    fn from(manifest: ManifestCapability) -> Self {
+        Self {
+            id: manifest.id,
+            description: manifest.description,
+            input_schema: manifest.input_schema,
+            reuse: manifest.reuse,
+            needs: manifest.needs,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -279,14 +312,27 @@ mod tests {
     fn upper() -> super::CapabilityId {
         UPPER.parse().expect("valid capability fixture")
     }
+
+    #[test]
+    fn published_labels_are_ignored_and_never_advertised() {
+        let current = json!({"id": UPPER, "description": "Upper-cases text", "inputSchema": {"type":"object"}});
+        let expected = serde_json::from_value::<ProviderCapability>(current.clone()).unwrap();
+        for (effect, risk) in [("read-only", "Low"), ("external-write", "High")] {
+            let mut published = current.clone();
+            published["effect"] = json!(effect);
+            published["risk"] = json!(risk);
+            let decoded = serde_json::from_value::<ProviderCapability>(published).unwrap();
+            assert_eq!(decoded, expected);
+            assert_eq!(serde_json::to_value(decoded).unwrap(), current);
+        }
+    }
+
     #[test]
     fn a_manifest_carrying_any_other_unknown_field_is_still_refused() {
         for unknown in ["idempotency", "retries", "idempotencyKey"] {
             let error = serde_json::from_value::<ProviderCapability>(json!({
                 "id": UPPER,
                 "description": "Upper-cases text",
-                "effect": "read-only",
-                "risk": "Low",
                 unknown: "whatever",
                 "inputSchema": {"type": "object"},
             }))
@@ -297,6 +343,29 @@ mod tests {
                 "the refusal must name {unknown}, got {error}"
             );
         }
+    }
+
+    #[test]
+    fn aws_signing_requires_a_named_login_service_and_region() {
+        let login = SecretUseProposal::AwsSigV4 {
+            secret: DRN.parse().unwrap(),
+            service: "s3".into(),
+            region: "us-east-1".into(),
+        };
+        let wire = json!({"kind":"awsSigV4","secret":DRN,"service":"s3","region":"us-east-1"});
+        assert_eq!(serde_json::to_value(&login).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<SecretUseProposal>(wire.clone()).unwrap(),
+            login
+        );
+        for field in ["secret", "service", "region"] {
+            let mut incomplete = wire.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<SecretUseProposal>(incomplete).is_err());
+        }
+        let mut extra = wire;
+        extra["roleArn"] = json!("unexpected");
+        assert!(serde_json::from_value::<SecretUseProposal>(extra).is_err());
     }
 
     #[test]

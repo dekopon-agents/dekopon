@@ -11,10 +11,10 @@ use dekopon_broker::{
     StartupWarning,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome};
-use dekopon_capability::{EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule};
+use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule};
 use dekopon_core::{
     Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderFailureDetail, ProviderId,
-    Redacted, RiskLevel, SecretDrn, SecretSinkKind, SecretUseProposal, Subject,
+    Redacted, SecretDrn, SecretSinkKind, SecretUseProposal, Subject,
 };
 use dekopon_test_support::{CaptureLayer, LoopbackServer, provider_fixture};
 use serde_json::json;
@@ -158,22 +158,11 @@ pub(super) fn request(id: &str, capability: &str, input: serde_json::Value) -> I
 }
 
 pub(super) fn set(provider: &str, constraints: ExecutionConstraints) -> ConstraintSet {
-    set_with_metadata(provider, EffectKind::ReadOnly, RiskLevel::Low, constraints)
-}
-
-pub(super) fn set_with_metadata(
-    provider: &str,
-    effect: EffectKind,
-    risk: RiskLevel,
-    constraints: ExecutionConstraints,
-) -> ConstraintSet {
     ConstraintSet {
         egress_profile: None,
         provider: provider
             .parse::<ProviderId>()
             .expect("valid provider fixture"),
-        effect,
-        risk,
         constraints,
     }
 }
@@ -622,38 +611,6 @@ async fn policy_metadata_and_host_ceilings_are_checked_at_startup() {
     .build()
     .expect_err("constraints cannot exceed the independent host timeout");
     assert!(matches!(error, BrokerBuildError::HostConstraint { .. }));
-
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("checked HTTP provider loads");
-    let error = TestBroker::new(
-        "broker-startup-ceilings",
-        registry,
-        engine(
-            "",
-            ["caller"],
-            [
-                ("http-probe.fetch", "http-probe"),
-                ("http-probe.conditional-write", "http-probe"),
-            ],
-        ),
-        catalog([(
-            "http-probe.conditional-write",
-            set("http-probe", ExecutionConstraints::default()),
-        )]),
-    )
-    .build()
-    .expect_err("external-write metadata cannot be downgraded to read-only");
-    assert!(matches!(
-        error,
-        BrokerBuildError::CapabilityMetadataMismatch {
-            field: "effect",
-            ..
-        }
-    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1223,14 +1180,13 @@ async fn a_response_over_max_response_bytes_tells_the_model_byte_limit() {
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len(),
     );
-    let server = LoopbackServer::once(response.as_bytes());
+    let server = LoopbackServer::answering(2, move |_| response.as_bytes().to_vec());
     let authority = server.authority().to_owned();
     let mut constraints = loopback_constraints(&authority);
-    constraints
-        .http
-        .as_mut()
-        .expect("HTTP grant")
-        .max_response_bytes = 128;
+    let grant = constraints.http.as_mut().expect("HTTP grant");
+    grant.allowed_methods.push("POST".into());
+    grant.max_response_bytes = 128;
+    grant.max_request_bytes = 256;
     let broker = TestBroker::new(
         "broker-response-byte-limit",
         registry,
@@ -1239,32 +1195,75 @@ async fn a_response_over_max_response_bytes_tells_the_model_byte_limit() {
     )
     .build()
     .expect("HTTP constraints match the provider and host ceilings");
-    let result = invoke_as(
-        &broker,
-        "caller",
-        "provider-test",
-        request(
-            "invoke-oversized-response",
-            "http-probe.fetch",
-            json!({"uri": format!("http://{authority}/large")}),
-        ),
-    )
-    .await
-    .expect("the host refusal is returned as an invocation result");
-    assert_eq!(result.result.error.as_deref(), Some("byte-limit"));
-    assert_eq!(
-        result
-            .result
-            .detail
-            .as_ref()
-            .map(|detail| detail.code.as_str()),
-        Some("maxResponseBytes")
+    let warning = format!(
+        ". The POST to {authority} may have gone through. Sending it again could do it twice."
     );
-    let wire = server.request_text();
-    let mut lines = wire.lines();
-    assert_eq!(lines.next(), Some("GET /large HTTP/1.1"));
-    assert!(lines.any(|line| line.eq_ignore_ascii_case(&format!("host: {authority}"))));
-    assert!(!wire.to_ascii_lowercase().contains("authorization:"));
+    for (id, method, data, key, prefix, suffix, status) in [
+        (
+            "read",
+            "GET",
+            "",
+            "maxResponseBytes",
+            "the grant allows 128 bytes and the response is at least ",
+            "",
+            1,
+        ),
+        (
+            "write",
+            "POST",
+            "",
+            "maxResponseBytes",
+            "the grant allows 128 bytes and the response is at least ",
+            warning.as_str(),
+            5,
+        ),
+        (
+            "unsent",
+            "POST",
+            body.as_str(),
+            "maxRequestBytes",
+            "the grant allows 256 bytes and the request is at least ",
+            "",
+            1,
+        ),
+    ] {
+        let result = invoke_as(
+            &broker,
+            "caller",
+            "provider-test",
+            request(
+                id,
+                "http-probe.fetch",
+                json!({"uri": format!("http://{authority}/large"), "method": method, "body": data}),
+            ),
+        )
+        .await
+        .expect("the host refusal is returned as an invocation result")
+        .result;
+        assert_eq!(result.error.as_deref(), Some("byte-limit"));
+        assert_eq!(
+            result.exit_status.map_or(1, std::num::NonZeroU8::get),
+            status
+        );
+        let detail = result.detail.unwrap();
+        assert_eq!(detail.code, key);
+        let size = detail
+            .message
+            .strip_prefix(prefix)
+            .unwrap()
+            .strip_suffix(&format!(" bytes{suffix}"))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert!(size >= body.len());
+        if data.is_empty() {
+            let wire = server.request_text();
+            let mut lines = wire.lines();
+            assert_eq!(lines.next().unwrap(), format!("{method} /large HTTP/1.1"));
+            assert!(lines.any(|line| line.eq_ignore_ascii_case(&format!("host: {authority}"))));
+            assert!(!wire.to_ascii_lowercase().contains("authorization:"));
+        }
+    }
     assert!(server.recorded().is_empty());
     server.join();
 }
@@ -1347,9 +1346,10 @@ async fn a_response_over_the_memory_budget_names_only_a_write_that_was_answered(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let authority = listener.local_addr().unwrap().to_string();
     let broker = broker_with_total_memory(8 * MIB, &authority).await;
-    for (method, expected) in [
+    for (method, status, expected) in [
         (
             "POST",
+            5,
             format!(
                 "The broker ran out of memory for this call. The POST to {authority} was sent and \
                  answered, so it may have gone through. Check before trying again."
@@ -1357,6 +1357,7 @@ async fn a_response_over_the_memory_budget_names_only_a_write_that_was_answered(
         ),
         (
             "GET",
+            75,
             "The broker ran out of memory for this call.".to_owned(),
         ),
     ] {
@@ -1382,7 +1383,9 @@ async fn a_response_over_the_memory_budget_names_only_a_write_that_was_answered(
             serve
         );
         assert!(sent.starts_with(format!("{method} /private-path").as_bytes()));
-        assert_eq!(ran_out_of_memory(&result.unwrap()), expected);
+        let result = result.unwrap();
+        assert_eq!(result.result.exit_status.unwrap().get(), status);
+        assert_eq!(ran_out_of_memory(&result), expected);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), listener.accept())
                 .await
@@ -1416,6 +1419,7 @@ async fn a_call_with_no_memory_to_start_says_it_sent_no_request() {
         refused
     };
     let (_, _, refused) = tokio::join!(call("invoke-first"), call("invoke-second"), third);
+    assert_eq!(refused.result.exit_status.unwrap().get(), 75);
     assert_eq!(
         ran_out_of_memory(&refused),
         "The broker ran out of memory for this call. This command sent no request itself."
@@ -1428,60 +1432,94 @@ async fn a_call_with_no_memory_to_start_says_it_sent_no_request() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn request_exhaustion_explains_the_grant_only_to_the_caller() {
+async fn conditional_write(
+    id: &str,
+    authority: &str,
+    max_requests: u32,
+    timeout_ms: u64,
+) -> dekopon_capability::InvocationResult {
     let registry = BrokerProviderRegistry::load(
         [provider_fixture("http-probe-provider.wasm")],
         BrokerHostLimits::default(),
     )
     .await
     .expect("HTTP provider fixture loads");
-    let server = LoopbackServer::once(
-        b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-    );
-    let mut constraints = loopback_constraints(server.authority());
-    constraints
-        .http
-        .as_mut()
-        .unwrap()
-        .allowed_methods
-        .push("POST".into());
+    let mut constraints = loopback_constraints(authority);
+    constraints.timeout_ms = timeout_ms;
+    let http = constraints.http.as_mut().unwrap();
+    http.max_requests = max_requests;
+    http.allowed_methods.push("POST".into());
     let capability = "http-probe.conditional-write";
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let (_audit, _guard) = capture_http_console(&log);
     let broker = TestBroker::new(
-        "broker-request-limit",
+        "broker-conditional-write",
         registry,
         engine(
             &http_policy("caller", "provider-test", capability),
             ["caller"],
             [(capability, "http-probe")],
         ),
-        catalog([(
-            capability,
-            set_with_metadata(
-                "http-probe",
-                EffectKind::ExternalWrite,
-                RiskLevel::High,
-                constraints,
-            ),
-        )]),
+        catalog([(capability, set("http-probe", constraints))]),
     )
     .build()
-    .expect("one request is allowed");
-    let result = invoke_as(
+    .expect("HTTP constraints match the provider and host ceilings");
+    invoke_as(
         &broker,
         "caller",
         "provider-test",
         request(
-            "invoke-request-limit",
+            id,
             capability,
-            json!({"uri": format!("http://{}/resource", server.authority())}),
+            json!({"uri": format!("http://{authority}/resource")}),
         ),
     )
     .await
     .unwrap()
-    .result;
+    .result
+}
+
+const READ_RESPONSE: &[u8] =
+    b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timeout_after_an_answered_read_names_the_unanswered_write() {
+    let (release, wait) = std::sync::mpsc::sync_channel(1);
+    let server = LoopbackServer::answering(2, move |request| {
+        if request.starts_with(b"GET ") {
+            std::thread::sleep(Duration::from_millis(250));
+            READ_RESPONSE.to_vec()
+        } else {
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            Vec::new()
+        }
+    });
+    let authority = server.authority();
+    let result = conditional_write("invoke-timeout", authority, 2, 1_000).await;
+    release.send(()).unwrap();
+    for method in ["get", "post"] {
+        let wire = server.request_text().to_ascii_lowercase();
+        assert!(wire.starts_with(&format!("{method} /resource http/1.1\r\n")));
+        assert!(wire.contains(&format!("\r\nhost: {authority}\r\n")));
+        assert!(!wire.contains("authorization:"));
+    }
+    assert_eq!(result.exit_status.unwrap().get(), 5);
+    assert_eq!(result.error.as_deref(), Some("provider-timeout"));
+    let message = format!(
+        "The POST to {authority} got no answer in time, so it may have gone through. \
+         Check before trying again."
+    );
+    assert_eq!(
+        result.detail,
+        Some(ProviderFailureDetail::new("provider-timeout", &message))
+    );
+    server.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_exhaustion_explains_the_grant_only_to_the_caller() {
+    let server = LoopbackServer::once(READ_RESPONSE);
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let (_audit, _guard) = capture_http_console(&log);
+    let result = conditional_write("invoke-request-limit", server.authority(), 1, 5_000).await;
     assert_eq!(
         result.outcome,
         dekopon_capability::InvocationOutcome::Failed
@@ -1821,24 +1859,15 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
                     "http-probe.fetch",
                     set("http-probe", loopback_constraints(&authority)),
                 ),
-                (
-                    "http-probe.purge",
-                    set_with_metadata(
-                        "http-probe",
-                        EffectKind::ExternalWrite,
-                        RiskLevel::High,
-                        constraints,
-                    ),
-                ),
+                ("http-probe.purge", set("http-probe", constraints)),
             ]),
         )
         .build()
-        .expect("the external-write constraint set exactly matches trusted provider metadata");
+        .expect("purge constraints accepted");
         if expected == Succeeded {
             let available = broker.capabilities(&session("caller", "provider-test"));
             assert_eq!(available.len(), 1);
-            assert_eq!(available[0].capability.effect, EffectKind::ExternalWrite);
-            assert_eq!(available[0].capability.risk, RiskLevel::High);
+            assert_eq!(available[0].capability.id.as_str(), "http-probe.purge");
             let read = invoke_as(
                 &broker,
                 "caller",
@@ -1918,7 +1947,6 @@ async fn external_writes_are_authorized_and_audited_even_when_the_provider_fails
         }
         let serialized = format!("{records:?}");
         assert!(serialized.contains(&authority));
-        assert!(serialized.contains(&format!("{:?}", EffectKind::ExternalWrite)));
         assert!(serialized.contains("DELETE"));
         assert_private_uri_absent(&serialized);
     }
@@ -2560,7 +2588,7 @@ async fn a_login_service_that_does_not_answer_marks_the_span_an_error_and_leaves
     let failures = audit.events_where(
         "dekopon_broker",
         &[
-            ("event", "broker_secret_resolution_failed"),
+            ("message", "broker.secret.resolution.failed"),
             ("secret", secret_drn().as_str()),
         ],
     );
@@ -2855,7 +2883,7 @@ async fn a_direct_peer_is_denied_every_capability_and_attested_sessions_follow_p
     assert_eq!(crossed.result.error.as_deref(), Some("policy-denied"));
 
     let visible = broker
-        .capability_surface(
+        .session_surface(
             &gateway,
             Some(&grant),
             Some(&Attestation::for_subject(
@@ -2863,6 +2891,7 @@ async fn a_direct_peer_is_denied_every_capability_and_attested_sessions_follow_p
                 agent("some-agent"),
             )),
         )
+        .ok()
         .expect("the attestation is honored")
         .0;
     assert_eq!(visible.len(), 1);
@@ -3019,7 +3048,8 @@ async fn only_the_literal_smoke_claim_passes_every_ordinary_attestation_entry() 
     let literal = smoke_claim();
     assert_eq!(
         broker
-            .capability_surface(&peer, Some(&grant), Some(&literal))
+            .session_surface(&peer, Some(&grant), Some(&literal))
+            .ok()
             .expect("granted peer may claim smoke")
             .0
             .len(),
@@ -3027,7 +3057,8 @@ async fn only_the_literal_smoke_claim_passes_every_ordinary_attestation_entry() 
     );
     assert!(
         broker
-            .capability_surface(&peer, None, Some(&literal))
+            .session_surface(&peer, None, Some(&literal))
+            .ok()
             .is_none()
     );
     let help = broker
@@ -3071,7 +3102,8 @@ async fn only_the_literal_smoke_claim_passes_every_ordinary_attestation_entry() 
     for (index, claim) in deviations.iter().enumerate() {
         assert!(
             broker
-                .capability_surface(&peer, Some(&grant), Some(claim))
+                .session_surface(&peer, Some(&grant), Some(claim))
+                .ok()
                 .is_none()
         );
         assert!(matches!(
@@ -3143,21 +3175,24 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
     scope.conversation.id = "c0123abc".to_owned();
     scope.conversation.thread = Some("1712345678.000100".to_owned());
     let refused_capabilities = broker
-        .capability_surface(&console, Some(&grant), Some(&real))
+        .session_surface(&console, Some(&grant), Some(&real))
+        .ok()
         .is_none();
     assert!(
         broker
-            .capability_surface(&gateway, Some(&grant), Some(&real))
+            .session_surface(&gateway, Some(&grant), Some(&real))
+            .ok()
             .is_some()
     );
     assert!(
         broker
-            .capability_surface(&console, Some(&grant), Some(&smoke_claim()))
+            .session_surface(&console, Some(&grant), Some(&smoke_claim()))
+            .ok()
             .is_some()
     );
     assert!(
         broker
-            .capability_surface(
+            .session_surface(
                 &console,
                 Some(&grant),
                 Some(&Attestation::for_subject(
@@ -3166,6 +3201,7 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
                     agent("some-agent")
                 ))
             )
+            .ok()
             .is_some()
     );
     assert!(
@@ -3196,7 +3232,8 @@ async fn authenticated_console_cannot_attest_a_real_scope() {
     );
     assert!(
         broker
-            .capability_surface(&console, Some(&grant), Some(&unknown))
+            .session_surface(&console, Some(&grant), Some(&unknown))
+            .ok()
             .is_none()
     );
     let CommandRunOutcome::Rendered {
@@ -3290,7 +3327,7 @@ async fn attested_capabilities_distinguishes_refusal_from_empty() {
 
     assert!(
         broker
-            .capability_surface(
+            .session_surface(
                 &gateway,
                 None,
                 Some(&Attestation::for_subject(
@@ -3298,12 +3335,13 @@ async fn attested_capabilities_distinguishes_refusal_from_empty() {
                     agent("some-agent"),
                 )),
             )
+            .ok()
             .is_none(),
         "a peer with no attestor authority learns nothing at all"
     );
 
     let granted = broker
-        .capability_surface(
+        .session_surface(
             &gateway,
             Some(&grant),
             Some(&Attestation::for_subject(
@@ -3311,13 +3349,14 @@ async fn attested_capabilities_distinguishes_refusal_from_empty() {
                 agent("some-agent"),
             )),
         )
+        .ok()
         .expect("the attestation is honored")
         .0;
     assert_eq!(granted.len(), 1);
     assert_eq!(granted[0].capability.id.as_str(), "cli-probe.upper");
 
     let bare = broker
-        .capability_surface(
+        .session_surface(
             &gateway,
             Some(&grant),
             Some(&Attestation::for_subject(
@@ -3326,6 +3365,7 @@ async fn attested_capabilities_distinguishes_refusal_from_empty() {
                 agent("some-agent"),
             )),
         )
+        .ok()
         .expect("the attestation is honored for every namespace in the grant")
         .0;
     assert!(bare.is_empty());
@@ -3429,57 +3469,97 @@ fn identity_directory_rejects_duplicates_and_resolves_exactly() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_capability_without_a_constraint_set_fails_closed_at_both_layers() {
-    let error = TestBroker::new(
-        "broker-unconstrained-capability",
-        probe_registry(BrokerHostLimits::default()).await,
-        probe_engine(
-            &probe_policy("caller", "provider-test", "cli-probe.reverse"),
-            ["caller"],
-        ),
-        catalog([(
-            "cli-probe.upper",
-            set("cli-probe", ExecutionConstraints::default()),
-        )]),
+    let registry = probe_registry(BrokerHostLimits::default()).await;
+    let world = PolicyWorld::new(
+        [principal("caller")],
+        registry
+            .capabilities()
+            .map(|(provider, capability)| (capability.id.clone(), provider.clone())),
     )
-    .build()
-    .expect_err("a grant nothing knows how to execute must refuse startup");
-    assert!(matches!(
-        error,
-        BrokerBuildError::UnconstrainedCapability { capability } if capability.as_str() == "cli-probe.reverse"
-    ));
-
-    let unscoped = r#"@id("caller-unconstrained")
-        permit(principal == Dekopon::Principal::"caller", action, resource);"#;
-    for (leniency, policy) in [
-        (Leniency::Strict, unscoped.to_owned()),
-        (
-            Leniency::Tolerant,
-            probe_policy("caller", "provider-test", "cli-probe.reverse"),
-        ),
-    ] {
-        let (broker, warnings) = TestBroker::new(
+    .unwrap()
+    .with_action_groups(
+        [(
+            "test:commands".into(),
+            ["cli-probe.reverse".parse().unwrap()].into(),
+        )]
+        .into(),
+    );
+    let start = |action: &str, commands: &[&str], leniency| {
+        let policy = format!(
+            r#"{}
+               @id("caller-commands")
+               permit(principal == Dekopon::Principal::"caller",
+                      {action}, resource == Dekopon::Provider::"cli-probe");"#,
+            agent_prompt_policy("caller", "provider-test", GATEWAY)
+        );
+        TestBroker::new(
             "broker-unconstrained-capability",
-            probe_registry(BrokerHostLimits::default()).await,
-            probe_engine(&policy, ["caller"]),
-            catalog([(
-                "cli-probe.upper",
-                set("cli-probe", ExecutionConstraints::default()),
-            )]),
+            registry.clone(),
+            PolicyEngine::new(&policy, &world).unwrap(),
+            catalog(
+                commands
+                    .iter()
+                    .map(|&command| (command, set("cli-probe", ExecutionConstraints::default()))),
+            ),
         )
         .start(leniency)
-        .expect("an unnamed or tolerated unexecutable grant starts");
+    };
+    let upper = &["cli-probe.upper"];
+    let both = &["cli-probe.upper", "cli-probe.reverse"];
+    let unused = StartupWarning::UnreachableCapability {
+        capability: "cli-probe.upper".parse().unwrap(),
+    };
+    let missing = StartupWarning::UnconstrainedCapability {
+        capability: "cli-probe.reverse".parse().unwrap(),
+    };
+    for leniency in [Leniency::Strict, Leniency::Tolerant] {
+        let (_, warnings) = start(
+            r#"action == Dekopon::Action::"cli-probe.upper""#,
+            upper,
+            leniency,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    let named = [
+        r#"action == Dekopon::Action::"cli-probe.reverse""#,
+        r#"action in Dekopon::Action::"test:commands""#,
+        r#"action in [Dekopon::Action::"test:commands", Dekopon::Action::"cli-probe.reverse"]"#,
+    ];
+    for action in named {
+        let error = start(action, upper, Leniency::Strict).expect_err(action);
+        assert!(matches!(
+            error,
+            BrokerBuildError::UnconstrainedCapability { capability }
+                if capability.as_str() == "cli-probe.reverse"
+        ));
+        for leniency in [Leniency::Strict, Leniency::Tolerant] {
+            let (broker, warnings) = start(action, both, leniency).unwrap();
+            assert_eq!(warnings, std::slice::from_ref(&unused), "{action}");
+            let listed = broker.capabilities(&session("caller", "provider-test"));
+            assert!(
+                matches!(listed.as_slice(), [only] if only.capability.id.as_str() == "cli-probe.reverse")
+            );
+        }
+    }
+
+    let expected = [unused, missing];
+    for (action, leniency) in [
+        ("action", Leniency::Strict),
+        (
+            r#"action in Dekopon::Action::"cli-probe:*""#,
+            Leniency::Strict,
+        ),
+    ]
+    .into_iter()
+    .chain(named.map(|action| (action, Leniency::Tolerant)))
+    {
+        let (broker, warnings) = start(action, upper, leniency).unwrap();
         if leniency == Leniency::Tolerant {
-            assert_eq!(warnings.len(), 2, "{warnings:?}");
-            assert!(matches!(
-                &warnings[0],
-                StartupWarning::UnreachableCapability { capability }
-                    if capability.as_str() == "cli-probe.upper"
-            ));
-            assert!(matches!(
-                &warnings[1],
-                StartupWarning::UnconstrainedCapability { capability }
-                    if capability.as_str() == "cli-probe.reverse"
-            ));
+            assert_eq!(warnings, expected, "{action}");
+        } else {
+            assert!(warnings.is_empty(), "{warnings:?}");
         }
         let result = invoke_as(
             &broker,

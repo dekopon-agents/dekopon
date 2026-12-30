@@ -8,6 +8,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+from release_notes import notes_request
 from release_prep import (
     CHANGELOG,
     CHART,
@@ -228,7 +229,7 @@ class ReleaseFromMainTests(unittest.TestCase):
     def preview(self, **options):
         return release_from_main("0.102.0", "0.89.0", self.source[:8], **options)
 
-    def test_preview_is_repeatable_and_only_the_reviewed_commit_can_ship(self):
+    def test_preview_is_repeatable_and_a_supplied_commit_must_match(self):
         refs = git("show-ref")
         MANIFEST.write_text("Local work")
         original = self.preview()
@@ -243,6 +244,24 @@ class ReleaseFromMainTests(unittest.TestCase):
         self.assertIn("- Wrong.", self.output.getvalue())
         with self.assertRaisesRegex(ValueError, "differs from preview"):
             self.preview(expect_commit=original, correction=("Wrong.", "Correct."))
+
+    def test_now_returns_the_preview_commit(self):
+        preview = self.preview()
+        record = Path("record.json")
+        self.assertEqual(self.preview(expect_commit="now", record=record), preview)
+        self.assertEqual(json.loads(record.read_text())["commit"], preview)
+
+    def test_only_now_skips_a_range_without_changelog_entries(self):
+        git("tag", "--no-sign", "v0.101.1", self.source)
+        self.source = self.commit_as("A person", "Update tests")
+        git("update-ref", "refs/remotes/origin/main", self.source)
+        record = Path("record.json")
+        self.assertIsNone(self.preview(expect_commit="now", record=record))
+        self.assertFalse(record.exists())
+        for expected in ("", self.source):
+            with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, "no Changelog trailers"):
+                self.preview(expect_commit=expected)
+        self.locks.assert_not_called()
 
     def test_next_cut_uses_the_main_parent_and_keeps_both_corrected_sections(self):
         commit = self.preview(correction=("Wrong.", "Correct."))
@@ -262,6 +281,18 @@ class ReleaseFromMainTests(unittest.TestCase):
         self.assertNotIn("- Wrong.", text)
         self.assertEqual(text.count("- Next."), 1)
         self.assertTrue(text.endswith(git("show", f"{commit}:{CHANGELOG}").split("\n\n", 1)[1]))
+
+    def test_release_notes_keep_the_same_core_range_after_a_later_cut(self):
+        git("tag", "--no-sign", "-a", "v0.102.0", "-m", "First", self.preview())
+        expected = {"tag_name": "v0.103.0", "previous_tag_name": "v0.102.0"}
+        for version, chart in (("0.103.0", "0.90.0"), ("0.104.0", "0.91.0")):
+            git("commit", "--quiet", "--allow-empty", "-m", f"Changelog: Added: Change for {version}.")
+            source = git("rev-parse", "HEAD").strip()
+            git("update-ref", "refs/remotes/origin/main", source)
+            commit = release_from_main(version, chart, source)
+            git("tag", "--no-sign", "-a", f"v{version}", "-m", version, commit)
+            git("tag", "--no-sign", f"dekopon-chart-{chart}", commit)
+            self.assertEqual(notes_request("v0.103.0"), expected)
 
     def test_record_holds_the_commit_the_log_prints(self):
         record = Path("record.json")

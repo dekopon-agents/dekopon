@@ -73,16 +73,8 @@ fn main() -> ExitCode {
         Err(error) => return dekopon_core::render_cli_error(error, Cli::command()),
     };
     match &cli.command {
-        Some(cli::Command::Chat(chat)) => {
-            return talk(&cli, "chat", builder, dekopon_gatewayd::chat::run(chat));
-        }
         Some(cli::Command::Fauxlack { command }) => {
-            return talk(
-                &cli,
-                "fauxlack",
-                builder,
-                dekopon_gatewayd::chat::fauxlack::run(command),
-            );
+            return talk(&cli, builder, dekopon_gatewayd::fauxlack::run(command));
         }
         Some(cli::Command::ToolOutput) => {
             return match serde_yaml::to_writer(
@@ -174,15 +166,10 @@ fn main() -> ExitCode {
 }
 
 #[cfg(unix)]
-fn talk(
-    cli: &Cli,
-    command: &str,
-    builder: tokio::runtime::Builder,
-    talk: impl Future<Output = u8>,
-) -> ExitCode {
+fn talk(cli: &Cli, builder: tokio::runtime::Builder, talk: impl Future<Output = u8>) -> ExitCode {
     if cli.config.is_some() {
         eprintln!(
-            "dekopon-gatewayd: {command} talks to a running gateway and takes no --config; name its socket with --socket"
+            "dekopon-gatewayd: fauxlack talks to a running gateway and takes no --config; name its socket with --socket"
         );
         return ExitCode::from(2);
     }
@@ -338,7 +325,7 @@ fn diff_problem(problem: &dekopon_gatewayd::GatewaydError) -> String {
         | GatewaydError::TransportsLost
         | GatewaydError::Journal { .. }
         | GatewaydError::CacheKeySecret(_)
-        | GatewaydError::SlackMarks
+        | GatewaydError::CatchupMarks { .. }
         | GatewaydError::Store(_)
         | GatewaydError::Proxy(_)
         | GatewaydError::ControlApi(_)

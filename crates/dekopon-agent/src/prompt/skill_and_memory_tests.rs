@@ -1,6 +1,7 @@
 use serde_json::json;
 
-use crate::memory_tools::{FORGET_TOOL_NAME, MemoryRefusal};
+use crate::memory_tools::{MemoryRefusal, Target};
+use std::sync::Arc;
 
 use super::{
     IMPROVEMENT_TOOL_NAME, PromptError, RecordingRuntime, ReplyDisposition, SKILL_TOOL_NAME,
@@ -168,7 +169,7 @@ fn a_session_without_skills_offers_no_listing_and_no_tool() {
     assert!(tools[0].iter().all(|tool| tool.name != SKILL_TOOL_NAME));
 }
 
-struct LocalMemory(crate::memory_tools::Target);
+struct LocalMemory(Target);
 
 impl crate::memory_tools::MemoryTools for LocalMemory {
     fn attachment_targets(&self) -> crate::memory_tools::AttachmentTargets {
@@ -182,21 +183,18 @@ impl crate::memory_tools::MemoryTools for LocalMemory {
         id: crate::memory_tools::Target,
         representation: &str,
         range: Option<(u64, u64)>,
-    ) -> Result<String, MemoryRefusal> {
+    ) -> Result<crate::memory_tools::MemoryRead, MemoryRefusal> {
         if range == Some((5, 2)) {
             return Err(MemoryRefusal::Range { len: 8 });
         }
         assert_eq!(
             (id, representation, range),
-            (self.0, "summary", Some((0, 4)))
+            (self.0, "summary-1", Some((0, 4)))
         );
-        Ok("text".into())
+        Ok(crate::memory_tools::MemoryRead::Replay("text".into()))
     }
-    fn set_pin(
-        &self,
-        _: crate::memory_tools::Target,
-        representation: &str,
-    ) -> Result<String, MemoryRefusal> {
+    fn set_pin(&self, target: Target, representation: &str) -> Result<String, MemoryRefusal> {
+        assert_eq!(target, self.0);
         if representation == "bogus" {
             return Err(MemoryRefusal::UnknownRepresentation {
                 available: vec![crate::memory_tools::Rung::Native],
@@ -204,8 +202,15 @@ impl crate::memory_tools::MemoryTools for LocalMemory {
         }
         Ok("pinned".into())
     }
-    fn clear_pin(&self, _: Option<crate::memory_tools::Target>) -> Result<String, MemoryRefusal> {
-        Ok("cleared".into())
+    fn clear_pin(&self, target: Option<Target>) -> Result<String, MemoryRefusal> {
+        Ok(match target {
+            Some(target) => {
+                assert_eq!(target, self.0);
+                "cleared one"
+            }
+            None => "cleared all",
+        }
+        .into())
     }
     fn forgetting(&self) -> crate::memory_tools::Forgetting {
         crate::memory_tools::Forgetting::On
@@ -229,20 +234,19 @@ impl crate::memory_tools::MemoryTools for LocalMemory {
 fn a_turn_that_removed_a_record_cannot_end_silently() {
     for (record, disposition) in [(7, ReplyDisposition::Send), (8, ReplyDisposition::Suppress)] {
         let model = ScriptedModel::new([
-            tool_call(
+            script_call(
                 "forget",
-                FORGET_TOOL_NAME,
-                json!({"topic": "the deploy", "recordIds": [record]}),
+                &format!("record forget --topic 'the deploy' {record}"),
             ),
             decline(json!({})),
             answer("I forgot the deploy."),
         ]);
         let outcome = run_prompt_session(
             &model,
-            &RecordingRuntime::new(0),
+            &super::chat_actions::runtime(),
             SessionInputs::new("forget the deploy", limits(4, 4))
                 .with_optional_reply()
-                .with_memory_tools(&LocalMemory(crate::memory_tools::Target::Record(7))),
+                .with_memory_tools(Arc::new(LocalMemory(Target::Record(7)))),
             &[],
         )
         .0
@@ -252,178 +256,107 @@ fn a_turn_that_removed_a_record_cannot_end_silently() {
 }
 
 #[test]
-fn a_forget_without_a_topic_or_a_record_is_refused_before_it_runs() {
-    for (topic, records, named) in [
-        (" ", json!([7]), &["topic"][..]),
-        ("the deploy", json!([]), &["recordIds"]),
-        ("", json!([]), &["topic", "recordIds"]),
-    ] {
-        let model = ScriptedModel::new([
-            tool_call(
-                "forget",
-                FORGET_TOOL_NAME,
-                json!({"topic": topic, "recordIds": records}),
-            ),
-            answer("done"),
-        ]);
-        run_prompt_session(
-            &model,
-            &RecordingRuntime::new(0),
-            SessionInputs::new("forget the deploy", limits(2, 2))
-                .with_memory_tools(&LocalMemory(crate::memory_tools::Target::Record(7))),
-            &[],
-        )
-        .0
-        .expect("the refusal is fed back");
-        let results = last_tool_results(&model);
-        assert_ne!(results, ["forgotten"]);
-        assert!(
-            named.iter().all(|field| results[0].contains(field)),
-            "{results:?}"
-        );
-    }
-}
-
-#[test]
-fn one_shot_offers_no_memory_tools_and_journal_session_dispatches_reads() {
-    let runtime = RecordingRuntime::new(0);
-    let one_shot = ScriptedModel::new([
-        tool_call(
-            "read-1",
-            "read_memory_record",
-            json!({"recordId":7,"representationId":"summary","range":[0,4]}),
-        ),
-        answer("done"),
-    ]);
-    let outcome = run_prompt_session(
-        &one_shot,
-        &runtime,
-        SessionInputs::new("hi", limits(2, 2)),
-        &[],
-    )
-    .0
-    .unwrap();
-    assert_eq!(outcome.answer, "done");
-    assert!(last_tool_results(&one_shot)[0].contains("no tool by that name"));
-    assert!(one_shot.observed_tools.lock()[0].iter().all(|tool| {
-        !tool.name.ends_with("memory_record") && !tool.name.ends_with("memory_pin")
-    }));
-
-    let model = ScriptedModel::new([
-        tool_call(
-            "read",
-            "read_memory_record",
-            json!({"recordId":7,"representationId":"summary","range":[0,4]}),
-        ),
-        answer("done"),
-    ]);
-    run_prompt_session(
-        &model,
-        &runtime,
-        SessionInputs::new("hi", limits(2, 2))
-            .with_memory_tools(&LocalMemory(crate::memory_tools::Target::Record(7))),
-        &[],
-    )
-    .0
-    .expect("read");
-    assert_eq!(last_tool_results(&model), vec!["text"]);
-    let offered = model.observed_tools.lock();
-    for expected in crate::memory_tools::tools(
-        crate::memory_tools::AttachmentTargets::Off,
-        crate::memory_tools::Forgetting::Off,
-    ) {
-        assert_eq!(
-            offered[0].iter().find(|tool| tool.name == expected.name),
-            Some(&expected)
-        );
-    }
-    drop(offered);
-    let asset = dekopon_core::AssetNumber::try_from(8).unwrap();
-    let model = ScriptedModel::new([
-        tool_call(
-            "read-asset",
-            "read_memory_record",
-            json!({"asset":8,"representationId":"summary","range":[0,4]}),
-        ),
-        answer("done"),
-    ]);
-    run_prompt_session(
-        &model,
-        &runtime,
-        SessionInputs::new("hi", limits(2, 2))
-            .with_memory_tools(&LocalMemory(crate::memory_tools::Target::Asset(asset))),
-        &[],
-    )
-    .0
-    .expect("asset read");
-    assert_eq!(last_tool_results(&model), vec!["text"]);
-}
-
-#[test]
-fn malformed_memory_calls_get_field_and_target_guidance() {
-    let runtime = RecordingRuntime::new(0);
-    for (tool, arguments, guidance) in [
+fn record_usage_and_journal_refusals_reach_the_script_caller() {
+    for (script, guidance) in [
+        ("record forget --topic ' ' 7", "give --topic"),
+        ("record forget --topic deploy", "at least one record"),
+        ("record find ' '", "non-empty search term"),
         (
-            "clear_memory_pin",
-            json!({"recordId":"other"}),
-            "recordId must be a number",
-        ),
-        (
-            "read_memory_record",
-            json!({"recordId":7,"asset":8,"representationId":"summary"}),
+            "record read --asset 8 summary-1",
             "attachment memory is off",
         ),
-        (
-            "read_memory_record",
-            json!({"representationId":"summary"}),
-            "select exactly one",
-        ),
-        (
-            "set_memory_pin",
-            json!({"recordId":7}),
-            "missing field `representationId`",
-        ),
-        (
-            "clear_memory_pin",
-            json!({"extra":7}),
-            "unknown field `extra`",
-        ),
+        ("record pin 7 bogus", "eligible representation IDs: native"),
+        ("record unpin 7 other", "check the action"),
+        ("record read 7 native --range 5 2", "range unavailable"),
     ] {
-        let model = ScriptedModel::new([tool_call("bad-target", tool, arguments), answer("done")]);
-        let outcome = run_prompt_session(
+        let model = ScriptedModel::new([script_call("bad", script), answer("done")]);
+        run_prompt_session(
             &model,
-            &runtime,
+            &super::chat_actions::runtime(),
             SessionInputs::new("hi", limits(2, 2))
-                .with_memory_tools(&LocalMemory(crate::memory_tools::Target::Record(7))),
+                .with_memory_tools(Arc::new(LocalMemory(Target::Record(7)))),
             &[],
         )
         .0
         .unwrap();
-        assert_eq!(outcome.answer, "done");
         let feedback = last_tool_results(&model);
         assert!(
-            feedback[0].contains(tool) && feedback[0].contains(guidance),
+            feedback[0].contains(guidance)
+                && feedback[0].contains("record --help")
+                && !feedback[0].contains("[exit code: 0]"),
             "{feedback:?}"
         );
     }
 }
 
 #[test]
-fn repeated_invalid_memory_and_skill_values_stop_before_the_step_limit() {
+fn one_shot_offers_no_memory_tools_and_journal_sessions_only_advertise_record() {
+    let runtime = RecordingRuntime::new(0);
+    for journal in [false, true] {
+        let model = ScriptedModel::new([answer("done")]);
+        let mut inputs = SessionInputs::new("hi", limits(2, 2));
+        if journal {
+            inputs = inputs.with_memory_tools(Arc::new(LocalMemory(Target::Record(7))));
+        }
+        run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap();
+        let offered = model.observed_tools.lock();
+        assert_eq!(offered[0][0].description.contains("record --help"), journal);
+        assert!(offered[0].iter().all(|tool| !tool.name.contains("memory")));
+    }
+}
+
+#[test]
+fn record_help_and_ranged_reads_follow_the_conversation_targets() {
+    let asset = dekopon_core::AssetNumber::try_from(8).unwrap();
+    for target in [Target::Record(7), Target::Asset(asset)] {
+        let model = ScriptedModel::new([
+            script_call("help", "record --help"),
+            script_call(
+                "pins",
+                &format!("record pin {target} metadata; record unpin {target}; record unpin"),
+            ),
+            script_call(
+                "read",
+                &format!("record read {target} summary-1 --range 0 4"),
+            ),
+            answer("done"),
+        ]);
+        let outcome = run_prompt_session(
+            &model,
+            &super::chat_actions::runtime(),
+            SessionInputs::new("hi", limits(4, 2)).with_memory_tools(Arc::new(LocalMemory(target))),
+            &[],
+        )
+        .0
+        .unwrap();
+        assert_eq!(outcome.capability_invocations, 0);
+        let feedback = last_tool_results(&model);
+        assert!(
+            feedback[0].contains("Only when the person asks")
+                && feedback[0].contains("Slack and the trace keep their own copies"),
+            "{feedback:?}"
+        );
+        assert_eq!(
+            feedback[0].contains("fetch_chat_asset"),
+            target == Target::Asset(asset)
+        );
+        assert!(feedback[2].starts_with("text"), "{feedback:?}");
+        assert!(
+            feedback[1].contains("pinned")
+                && feedback[1].contains("cleared one")
+                && feedback[1].contains("cleared all"),
+            "{feedback:?}"
+        );
+        let offered = model.observed_tools.lock();
+        assert!(offered.iter().all(|tools| tools == &offered[0]));
+    }
+}
+
+#[test]
+fn repeated_invalid_skill_values_stop_before_the_step_limit() {
     let (_root, skill) = mounted_skill();
     let skills = [skill];
-    let memory = LocalMemory(crate::memory_tools::Target::Record(7));
     for (tool, arguments, guidance) in [
-        (
-            "read_memory_record",
-            json!({"recordId":7,"representationId":"native","range":[5,2]}),
-            "range unavailable",
-        ),
-        (
-            "set_memory_pin",
-            json!({"recordId":7,"representationId":"bogus"}),
-            "eligible representation IDs: native",
-        ),
         (
             SKILL_TOOL_NAME,
             json!({"name":"absent"}),
@@ -441,9 +374,7 @@ fn repeated_invalid_memory_and_skill_values_stop_before_the_step_limit() {
         let (result, _) = run_prompt_session(
             &model,
             &RecordingRuntime::new(0),
-            SessionInputs::new("review", limits(100, 32))
-                .with_memory_tools(&memory)
-                .with_skills(&skills),
+            SessionInputs::new("review", limits(100, 32)).with_skills(&skills),
             &[],
         );
         assert_eq!(
@@ -453,10 +384,7 @@ fn repeated_invalid_memory_and_skill_values_stop_before_the_step_limit() {
         );
         assert!(matches!(
             result,
-            Err(PromptError::InvalidMemory(
-                MemoryRefusal::Range { .. } | MemoryRefusal::UnknownRepresentation { .. }
-            ) | PromptError::UnknownSkill
-                | PromptError::UnknownSkillResource)
+            Err(PromptError::UnknownSkill | PromptError::UnknownSkillResource)
         ));
         let results = last_tool_results(&model);
         assert_eq!(results.len(), 2);
@@ -468,7 +396,7 @@ fn repeated_invalid_memory_and_skill_values_stop_before_the_step_limit() {
 }
 
 #[test]
-fn invalid_record_ids_and_suggestion_values_share_the_rejection_limit() {
+fn retired_memory_tools_and_invalid_suggestions_share_the_rejection_limit() {
     let runtime = RecordingRuntime::new(0);
     let model = ScriptedModel::new([
         tool_call(
@@ -490,15 +418,13 @@ fn invalid_record_ids_and_suggestion_values_share_the_rejection_limit() {
         &model,
         &runtime,
         SessionInputs::new("hi", limits(100, 2))
-            .with_memory_tools(&LocalMemory(crate::memory_tools::Target::Record(7))),
+            .with_memory_tools(Arc::new(LocalMemory(Target::Record(7)))),
         &[],
     );
-    assert!(
-        matches!(result, Err(PromptError::InvalidArguments {tool, ..}) if tool == "clear_memory_pin")
-    );
+    assert!(matches!(result, Err(PromptError::UnknownTool(tool)) if tool == "clear_memory_pin"));
     let feedback = last_tool_results(&model);
     assert_eq!(feedback.len(), 2);
-    assert!(feedback[0].contains("recordId must be a number"));
+    assert!(feedback[0].contains("no tool by that name"));
     assert!(feedback[1].contains("`category`"));
 }
 

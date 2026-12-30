@@ -15,8 +15,7 @@ pub(crate) mod shared {
                 AssetSourceRef::Fauxlack { .. }
                 | AssetSourceRef::Slack { .. }
                 | AssetSourceRef::Discord { .. }
-                | AssetSourceRef::Generated { .. }
-                | AssetSourceRef::Local { .. },
+                | AssetSourceRef::Generated { .. },
             )
             | None => false,
         };
@@ -94,15 +93,8 @@ pub(super) mod webhook {
     // Not checked here: GitHub sends bodies of up to 25 MB: https://docs.github.com/en/webhooks/webhook-events-and-payloads#payload-cap
 }
 
-pub(super) mod local {
+pub(crate) mod fauxlack {
     pub(in crate::transport) const ATTACHMENTS_PER_REPLY: u8 = 10;
-}
-
-pub(super) mod fauxlack {
-    pub(in crate::transport) const ATTACHMENTS_PER_REPLY: u8 = 10;
-}
-
-pub(crate) mod local_and_fauxlack {
     // The gateway writes the sender and the file list into the same prompt allowance.
     pub(crate) const MAX_TEXT_BYTES: usize = super::shared::MAX_INBOUND_TEXT_BYTES - 1024;
 }

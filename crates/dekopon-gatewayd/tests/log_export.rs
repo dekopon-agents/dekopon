@@ -53,7 +53,8 @@ async fn gateway_logs_export_causes_audits_jobs_meters_and_sync_sites() {
     dekopon_telemetry::with_event_string_array("github.deliveries", &["first"], || {
         tracing::info!(target: "dekopon_gatewayd::audit", {audit.event = "gateway.admission"}, "admission");
     });
-    tracing::debug!(target: "job", "job.started");
+    tracing::info!(name: "gateway.message.summary", target: "dekopon_gatewayd::summary", parent: None, "gateway.message.summary");
+    tracing::debug!(name: "job.started", target: "job", "job.started");
     tracing::info!(target: "meter", "meter");
     let report = dekopon_concurrency::report();
     dekopon_concurrency::wait("test.gateway", std::future::ready(())).await;
@@ -77,11 +78,18 @@ async fn gateway_logs_export_causes_audits_jobs_meters_and_sync_sites() {
             "model",
             "dekopon_agent",
             "dekopon_gatewayd::audit",
+            "dekopon_gatewayd::summary",
             "job",
             "meter",
             "sync"
         ]
     );
+    let summary = &records[5];
+    assert_eq!(
+        summary.body(),
+        Some(&AnyValue::from("gateway.message.summary"))
+    );
+    assert_eq!(summary.severity_number(), Some(Severity::Info));
     let row = records.last().expect("sync site");
     assert_eq!(row.body(), Some(&AnyValue::from("sync.site")));
     assert_eq!(row.severity_number(), Some(Severity::Trace));
@@ -90,15 +98,18 @@ async fn gateway_logs_export_causes_audits_jobs_meters_and_sync_sites() {
             .any(|(key, value)| key.as_str() == "sync.acquired" && value == &AnyValue::Int(1))
     );
     for (record, (level, event)) in records.iter().zip([
-        (Severity::Warn, "gateway_transport_recovering"),
-        (Severity::Error, "gateway_transport_down"),
+        (Severity::Warn, "gateway.transport.recovering"),
+        (Severity::Error, "gateway.transport.down"),
     ]) {
         assert_eq!(record.severity_number(), Some(level));
-        for (key, value) in [
-            ("event", event),
-            ("error.type", "closed"),
-            ("error", "chat socket closed"),
-        ] {
+        assert_eq!(record.body(), Some(&AnyValue::from(event)));
+        assert_eq!(record.event_name(), Some(event));
+        assert!(
+            record
+                .attributes_iter()
+                .all(|(name, _)| name.as_str() != "event")
+        );
+        for (key, value) in [("error.type", "closed"), ("error", "chat socket closed")] {
             assert!(
                 record
                     .attributes_iter()

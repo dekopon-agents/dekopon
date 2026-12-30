@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 
-use dekopon_broker::{ConstraintSet, EgressProfile};
+use dekopon_broker::{ConstraintSet, EgressProfile, PolicyConstraintProblem};
+use dekopon_broker_host::{CapabilityNeed, ProviderCapability};
 use dekopon_capability::{
-    AssetConstraints, EffectKind, ExecutionConstraints, HttpConstraints, RequestTemplate,
-    SecretUseGrant, StorageConstraints,
+    AssetConstraints, ExecutionConstraints, FileBytes, FileBytesError, HttpConstraints,
+    RequestTemplate, SecretUseGrant, StorageConstraints, StorageInterface,
 };
-use dekopon_core::{CapabilityId, ProviderId, RiskLevel};
+use dekopon_core::{CapabilityId, ProviderId};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -14,6 +15,8 @@ use thiserror::Error;
 pub struct ProviderCapabilities {
     pub constraints: Option<ConstraintsPatch>,
     pub capabilities: BTreeMap<CapabilityId, CapabilityConfig>,
+    #[serde(skip)]
+    pub(crate) invalid: Vec<CapabilityProblem>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -25,12 +28,21 @@ pub struct CapabilityConfig {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-pub struct ConstraintsPatch {
+pub struct ConstraintsPatch<Limit: Default + PartialEq = FileLimit> {
     pub timeout_ms: Option<u64>,
     pub http: Option<HttpPatch>,
     pub storage: Option<StorageConstraints>,
-    pub asset: Option<AssetConstraints>,
+    pub asset: Option<AssetConstraints<Limit>>,
     pub secret_use: Option<SecretUseGrant>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub struct FileLimit(i128);
+
+impl Default for FileLimit {
+    fn default() -> Self {
+        Self(i128::from(FileBytes::default().get()))
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -47,20 +59,96 @@ pub struct HttpPatch {
     pub signed_download: Option<dekopon_capability::SignedDownload>,
 }
 
+impl ProviderCapabilities {
+    pub(crate) fn locate_invalid(
+        &mut self,
+        provider: &ProviderId,
+        file: &std::path::Path,
+        bytes: &[u8],
+    ) {
+        let defaults = ConstraintsPatch::default();
+        let base = self.constraints.as_ref().unwrap_or(&defaults);
+        let mut lines = BTreeMap::new();
+        for (capability, listed) in &self.capabilities {
+            let top = &listed.constraints;
+            let (timeout, secret) = top.policy_fields_over(base);
+            for problem in PolicyConstraintProblem::check(timeout, secret) {
+                let (key, local) = match problem {
+                    PolicyConstraintProblem::ZeroTimeout => ("timeoutMs", top.timeout_ms.is_some()),
+                    PolicyConstraintProblem::SecretUse => ("secretUse", top.secret_use.is_some()),
+                };
+                let line = *lines
+                    .entry((local.then_some(capability), key))
+                    .or_insert_with(|| {
+                        let mut path = vec!["capabilities", provider.as_str()];
+                        if local {
+                            path.extend(["capabilities", capability.as_str()]);
+                        }
+                        path.extend(["constraints", key]);
+                        crate::decode_refusal::key_line(bytes, &path)
+                    });
+                self.invalid
+                    .push(CapabilityProblem::InvalidPolicyConstraints {
+                        capability: capability.clone(),
+                        problem,
+                        file: file.to_owned(),
+                        line,
+                    });
+            }
+        }
+    }
+}
+
 impl ConstraintsPatch {
-    fn over(&self, base: &Self) -> Self {
-        Self {
-            timeout_ms: self.timeout_ms.or(base.timeout_ms),
+    fn policy_fields_over<'a>(
+        &'a self,
+        base: &'a Self,
+    ) -> (Option<u64>, Option<&'a SecretUseGrant>) {
+        (
+            self.timeout_ms.or(base.timeout_ms),
+            self.secret_use.as_ref().or(base.secret_use.as_ref()),
+        )
+    }
+
+    fn checked_asset(
+        &self,
+        name: &str,
+        problems: &mut Vec<CapabilityProblem>,
+    ) -> Option<AssetConstraints> {
+        let grant = self.asset.as_ref()?;
+        match FileBytes::try_from(grant.max_file_bytes.0) {
+            Ok(max_file_bytes) => Some(AssetConstraints {
+                attach: grant.attach,
+                remove: grant.remove,
+                send: grant.send,
+                max_file_bytes,
+            }),
+            Err(source) => {
+                problems.push(CapabilityProblem::InvalidFileBytes {
+                    name: name.to_owned(),
+                    source,
+                });
+                None
+            }
+        }
+    }
+
+    fn over(&self, base: &Self, asset: Option<AssetConstraints>) -> ConstraintsPatch<FileBytes> {
+        let (timeout_ms, secret_use) = self.policy_fields_over(base);
+        ConstraintsPatch {
+            timeout_ms,
             http: match (&self.http, &base.http) {
                 (Some(top), Some(bottom)) => Some(top.over(bottom)),
                 (top, bottom) => top.clone().or_else(|| bottom.clone()),
             },
             storage: self.storage.clone().or_else(|| base.storage.clone()),
-            asset: self.asset.clone().or_else(|| base.asset.clone()),
-            secret_use: self.secret_use.clone().or_else(|| base.secret_use.clone()),
+            asset,
+            secret_use: secret_use.cloned(),
         }
     }
+}
 
+impl ConstraintsPatch<FileBytes> {
     fn complete(
         self,
         capability: &CapabilityId,
@@ -142,6 +230,26 @@ pub enum CapabilityProblem {
         provider: ProviderId,
         capability: CapabilityId,
     },
+    #[error("{}{}: capability {capability}: {problem}", file.display(), line.map(|n| format!(", line {n}")).unwrap_or_default())]
+    InvalidPolicyConstraints {
+        capability: CapabilityId,
+        problem: PolicyConstraintProblem,
+        file: std::path::PathBuf,
+        line: Option<usize>,
+    },
+    #[error("{name}: {source}")]
+    InvalidFileBytes {
+        name: String,
+        source: FileBytesError,
+    },
+    #[error("capability {capability} needs http and its config has none")]
+    MissingHttp { capability: CapabilityId },
+    #[error("capability {capability} needs storage interface {required} and its config has {}", .configured.map_or_else(|| "none".to_owned(), |interface| interface.to_string()))]
+    MissingStorage {
+        capability: CapabilityId,
+        required: StorageInterface,
+        configured: Option<StorageInterface>,
+    },
     #[error("capability {capability} has no {field}")]
     MissingField {
         capability: CapabilityId,
@@ -154,55 +262,86 @@ impl CapabilityProblem {
     pub const fn is_unloaded_name(&self) -> bool {
         match self {
             Self::UnknownProvider { .. } => true,
-            Self::UnknownCapability { .. } | Self::MissingField { .. } => false,
+            Self::UnknownCapability { .. }
+            | Self::InvalidPolicyConstraints { .. }
+            | Self::InvalidFileBytes { .. }
+            | Self::MissingHttp { .. }
+            | Self::MissingStorage { .. }
+            | Self::MissingField { .. } => false,
         }
     }
 }
 
-pub struct ManifestCapability<'a> {
-    pub id: &'a CapabilityId,
-    pub effect: EffectKind,
-    pub risk: RiskLevel,
-}
-
 pub fn constraint_sets<'a>(
     providers: &BTreeMap<ProviderId, ProviderCapabilities>,
-    manifest: impl Fn(&ProviderId) -> Option<Vec<ManifestCapability<'a>>>,
+    manifests: impl Iterator<Item = &'a dekopon_broker_host::ProviderManifest>,
 ) -> (
     BTreeMap<CapabilityId, ConstraintSet>,
     Vec<CapabilityProblem>,
 ) {
     let mut sets = BTreeMap::new();
     let mut problems = Vec::new();
+    let defaults = ConstraintsPatch::default();
+    let manifests: BTreeMap<_, _> = manifests.map(|m| (&m.id, &m.capabilities)).collect();
     for (provider, block) in providers {
-        let Some(declared) = manifest(provider) else {
+        let base = block.constraints.as_ref().unwrap_or(&defaults);
+        let inherited = base.checked_asset(provider.as_str(), &mut problems);
+        let declared = manifests.get(provider);
+        if declared.is_none() {
             problems.push(CapabilityProblem::UnknownProvider {
                 provider: provider.clone(),
             });
-            continue;
-        };
-        for capability in block.capabilities.keys() {
-            if !declared.iter().any(|candidate| candidate.id == capability) {
+        } else {
+            problems.extend_from_slice(&block.invalid);
+        }
+        for (capability, listed) in &block.capabilities {
+            let local = listed
+                .constraints
+                .checked_asset(capability.as_str(), &mut problems);
+            let Some(declared) = declared else { continue };
+            let Some(ProviderCapability { needs, .. }) =
+                declared.iter().find(|entry| &entry.id == capability)
+            else {
                 problems.push(CapabilityProblem::UnknownCapability {
                     provider: provider.clone(),
                     capability: capability.clone(),
                 });
-            }
-        }
-        for capability in declared {
-            let Some(listed) = block.capabilities.get(capability.id) else {
                 continue;
             };
-            let base = block.constraints.clone().unwrap_or_default();
-            match listed.constraints.over(&base).complete(capability.id) {
+            let asset = if listed.constraints.asset.is_some() {
+                local
+            } else {
+                inherited.clone()
+            };
+            let merged = listed.constraints.over(base, asset);
+            for need in needs {
+                match *need {
+                    CapabilityNeed::Http => {
+                        if merged.http.is_none() {
+                            problems.push(CapabilityProblem::MissingHttp {
+                                capability: capability.clone(),
+                            });
+                        }
+                    }
+                    CapabilityNeed::Storage(required) => {
+                        let configured = merged.storage.as_ref().map(|storage| storage.interface);
+                        if configured != Some(required) {
+                            problems.push(CapabilityProblem::MissingStorage {
+                                capability: capability.clone(),
+                                required,
+                                configured,
+                            });
+                        }
+                    }
+                }
+            }
+            match merged.complete(capability) {
                 Ok(constraints) => {
                     sets.insert(
-                        capability.id.clone(),
+                        capability.clone(),
                         ConstraintSet {
                             egress_profile: listed.egress_profile.clone(),
                             provider: provider.clone(),
-                            effect: capability.effect,
-                            risk: capability.risk,
                             constraints,
                         },
                     );
@@ -218,12 +357,9 @@ pub fn constraint_sets<'a>(
 mod tests {
     use std::collections::BTreeMap;
 
-    use dekopon_capability::EffectKind;
-    use dekopon_core::{CapabilityId, ProviderId, RiskLevel};
+    use dekopon_core::{CapabilityId, ProviderId};
 
-    use super::{
-        CapabilityProblem, HttpPatch, ManifestCapability, ProviderCapabilities, constraint_sets,
-    };
+    use super::{CapabilityProblem, HttpPatch, ProviderCapabilities, constraint_sets};
 
     fn id(value: &str) -> CapabilityId {
         value.parse().expect("capability")
@@ -237,23 +373,16 @@ mod tests {
     ) {
         let providers: BTreeMap<ProviderId, ProviderCapabilities> =
             serde_yaml::from_str(yaml).expect("capabilities parse");
-        let (read, write) = (id("gh.repo.read"), id("gh.issue.comment"));
-        constraint_sets(&providers, |provider| {
-            (provider.as_str() == "gh").then(|| {
-                vec![
-                    ManifestCapability {
-                        id: &read,
-                        effect: EffectKind::ReadOnly,
-                        risk: RiskLevel::Low,
-                    },
-                    ManifestCapability {
-                        id: &write,
-                        effect: EffectKind::ExternalWrite,
-                        risk: RiskLevel::Medium,
-                    },
-                ]
-            })
-        })
+        let manifest = serde_json::from_value(serde_json::json!({
+            "apiVersion": "dekopon.dev/provider/v1alpha1",
+            "id": "gh", "description": "Fixture", "commandWords": ["gh"],
+            "capabilities": [
+                {"id": "gh.repo.read", "description": "Read", "inputSchema": {}, "needs": ["http"]},
+                {"id": "gh.issue.comment", "description": "Write", "inputSchema": {}}
+            ]
+        }))
+        .expect("fixture manifest");
+        constraint_sets(&providers, [&manifest].into_iter())
     }
 
     const DEFAULTS: &str = r#"
@@ -279,13 +408,37 @@ gh:
         ));
         assert!(problems.is_empty());
         let read = &sets[&id("gh.repo.read")];
-        assert_eq!(read.effect, EffectKind::ReadOnly);
+        assert_eq!(
+            read.constraints.http.as_ref().unwrap().allowed_methods,
+            ["GET"]
+        );
         let write = &sets[&id("gh.issue.comment")];
         let http = write.constraints.http.as_ref().expect("inherited http");
-        assert_eq!(write.effect, EffectKind::ExternalWrite);
         assert_eq!(http.allowed_methods, ["GET", "POST"]);
         assert_eq!(http.allowed_hosts, ["api.github.com"]);
         assert_eq!(http.max_requests, 2);
+    }
+
+    #[test]
+    fn a_commands_asset_grant_replaces_the_whole_provider_grant() {
+        let (sets, problems) = resolve(&format!(
+            "{DEFAULTS}    asset: {{attach: true, maxFileBytes: 41943040}}\n  capabilities:\n    gh.repo.read: {{}}\n    gh.issue.comment: {{constraints: {{asset: {{send: true}}}}}}\n"
+        ));
+        assert!(problems.is_empty(), "{problems:?}");
+        let read = sets[&id("gh.repo.read")]
+            .constraints
+            .asset
+            .as_ref()
+            .unwrap();
+        assert_eq!(read.max_file_bytes.get(), 41943040);
+        assert!(read.attach);
+        assert_eq!(
+            sets[&id("gh.issue.comment")].constraints.asset,
+            Some(super::AssetConstraints {
+                send: true,
+                ..Default::default()
+            })
+        );
     }
 
     #[test]
@@ -381,6 +534,13 @@ gh:
     }
 
     #[test]
+    fn an_unlisted_http_command_and_a_listed_legacy_command_need_no_http_config() {
+        let (_, problems) =
+            resolve("gh: {constraints: {timeoutMs: 100}, capabilities: {gh.issue.comment: {}}}");
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
     fn every_missing_field_and_unknown_name_is_reported_at_once() {
         let (_, problems) = resolve(
             r"
@@ -393,6 +553,9 @@ absent:
   constraints: { timeoutMs: 1 }
 ",
         );
+        assert!(problems.contains(&CapabilityProblem::MissingHttp {
+            capability: id("gh.repo.read"),
+        }));
         assert!(problems.contains(&CapabilityProblem::MissingField {
             capability: id("gh.repo.read"),
             field: "timeoutMs",

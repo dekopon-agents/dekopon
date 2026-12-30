@@ -1,5 +1,18 @@
 use super::*;
 
+#[tokio::test]
+async fn the_v1alpha1_lock_reader_accepts_a_pod_comment() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, paths) =
+        test_support::local_locked_fixture(directory.path(), &[("probe", vec![1])]).await;
+    let bytes = fs::read(&paths.lock_file).unwrap();
+    let marked = [b"# dekopon-pod: 0123456789abcdef\n".as_slice(), &bytes].concat();
+    assert_eq!(
+        decode_lock(&paths.lock_file, &marked).unwrap(),
+        decode_lock(&paths.lock_file, &bytes).unwrap()
+    );
+}
+
 #[test]
 fn a_provider_lock_write_leaves_sibling_locks_named_like_legacy_temporaries() {
     let directory = tempfile::tempdir().expect("manager fixture");
@@ -23,7 +36,7 @@ fn a_provider_lock_write_leaves_sibling_locks_named_like_legacy_temporaries() {
 
 #[test]
 fn lock_encoding_is_sorted_stable_and_timestamp_free() {
-    let lock = ProviderLock {
+    let mut lock = ProviderLock {
         api_version: ProviderLockApiVersion::V1Alpha1,
         providers: vec![
             LockedProvider {
@@ -33,7 +46,7 @@ fn lock_encoding_is_sorted_stable_and_timestamp_free() {
                 component_digest: format!("sha256:{}", "2".repeat(64)),
                 component_bytes: 12,
                 provider_id: "z".parse().expect("provider"),
-                access: None,
+                legacy_access: serde::de::IgnoredAny,
             },
             LockedProvider {
                 source: "ghcr.io/org/a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
@@ -42,12 +55,19 @@ fn lock_encoding_is_sorted_stable_and_timestamp_free() {
                 component_digest: format!("sha256:{}", "b".repeat(64)),
                 component_bytes: 34,
                 provider_id: "a".parse().expect("provider"),
-                access: None,
+                legacy_access: serde::de::IgnoredAny,
             },
         ],
     };
-    let first = encode_lock(&lock).expect("lock encodes");
-    let second = encode_lock(&lock).expect("lock encodes identically");
+    for index in 1..=18 {
+        lock.providers.push(LockedProvider {
+            source: format!("ghcr.io/org/plugin-{index}:1.0.0"),
+            provider_id: format!("plugin-{index}").parse().unwrap(),
+            ..lock.providers[0].clone()
+        });
+    }
+    let first = encode_lock(&lock, None).expect("lock encodes");
+    let second = encode_lock(&lock, None).expect("lock encodes identically");
     assert_eq!(first, second);
     let text = String::from_utf8(first).expect("YAML is UTF-8");
     assert!(text.find("providerId: a").unwrap() < text.find("providerId: z").unwrap());
@@ -65,7 +85,7 @@ fn lock_rejects_duplicate_sources_and_provider_ids() {
         component_digest: format!("sha256:{}", "2".repeat(64)),
         component_bytes: 12,
         provider_id: "same".parse().expect("provider"),
-        access: None,
+        legacy_access: serde::de::IgnoredAny,
     };
     let lock = ProviderLock {
         api_version: ProviderLockApiVersion::V1Alpha1,
@@ -98,7 +118,7 @@ fn lock_binds_digest_sources_and_resolved_versions() {
         component_digest: format!("sha256:{}", "c".repeat(64)),
         component_bytes: 12,
         provider_id: "provider".parse().expect("provider ID"),
-        access: None,
+        legacy_access: serde::de::IgnoredAny,
     };
     let lock = ProviderLock {
         api_version: ProviderLockApiVersion::V1Alpha1,

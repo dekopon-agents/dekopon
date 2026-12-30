@@ -65,8 +65,12 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
         }
         let mut route = persistent_route(model, window());
         route.transport = "wa".to_owned();
+        route
+            .indicators
+            .insert(inbound.conversation.kind, Arc::default());
         for edit in 0..3 {
             let mut message = inbound.clone();
+            message.liveness = None;
             if edit > 0 {
                 message.assets.clear();
                 message.text = "Edit the most recent generated result".to_owned();
@@ -86,11 +90,6 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
             first.iter().any(|(_, text)| text.contains("chat-asset:1")),
             "{first:?}"
         );
-        let tool = tool_message(&models, 2);
-        assert!(
-            tool.contains("chat-asset:2") && tool.contains("attached") && tool.contains("not sent"),
-            "{tool}"
-        );
         for index in 0..12 {
             for (_, text) in models.prompt(index) {
                 assert!(
@@ -101,9 +100,13 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
             }
         }
         for edit in 0..3 {
-            assert!(
-                tool_message(&models, edit * 4 + 2).contains(&format!("chat-asset:{}", edit + 2))
+            let tool = tool_message(&models, edit * 4 + 2);
+            let receipt = format!(
+                "[gateway: chat-asset:{} (image/png, {} stored bytes) is ready, not in your reply yet]",
+                edit + 2,
+                PNG.len() + 1
             );
+            assert!(tool.lines().any(|line| line == receipt), "{tool}");
             assert!(
                 models
                     .prompt(edit * 4)
@@ -197,7 +200,7 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
                     serde_json::from_slice(&requests[edit * 2 + 3].body).expect("image send");
                 let text = sent["image"]["caption"].as_str().unwrap();
                 let seconds = text
-                    .strip_prefix("Edited image.\n\n_portable · 4 steps · ")
+                    .strip_prefix("Edited image.\n\n_portable · 2 steps · ")
                     .unwrap()
                     .strip_suffix(" s_")
                     .unwrap()
@@ -205,7 +208,7 @@ async fn three_persistent_edits_reuse_each_generated_result_and_deliver_the_same
                     .unwrap();
                 assert_eq!(
                     sent["image"],
-                    json!({"id":"987","caption":format!("Edited image.\n\n_portable · 4 steps · {seconds} s_")})
+                    json!({"id":"987","caption":format!("Edited image.\n\n_portable · 2 steps · {seconds} s_")})
                 );
             }
         }

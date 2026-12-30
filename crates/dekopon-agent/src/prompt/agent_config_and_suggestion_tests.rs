@@ -134,7 +134,7 @@ fn agent_config_is_copied_once_per_session_across_turns() {
     );
 }
 
-fn suggestion(id: &str, target: &str) -> AssistantTurn {
+pub(super) fn suggestion(id: &str, target: &str) -> AssistantTurn {
     tool_call(
         id,
         IMPROVEMENT_TOOL_NAME,
@@ -302,9 +302,11 @@ fn runaway_suggestions_in_one_execution_are_refused_without_recording_more_notes
     use dekopon_test_support::CaptureLayer;
     use tracing_subscriber::prelude::*;
 
+    let spans = dekopon_test_support::ExportedSpans::default();
     let capture = CaptureLayer::workspace();
     let _guard = tracing_subscriber::registry()
         .with(capture.clone())
+        .with(spans.layer())
         .set_default();
     let model = ScriptedModel::new(
         (1..=12)
@@ -333,6 +335,19 @@ fn runaway_suggestions_in_one_execution_are_refused_without_recording_more_notes
     );
     assert_eq!(events.len(), 10);
     assert_eq!(events.last().unwrap().field("suggestion.index"), Some("10"));
+    for id in ["s-11", "s-12"] {
+        let span = spans
+            .find(
+                "tool.call",
+                &[
+                    ("gen_ai.tool.call.id", id),
+                    ("error.type", "session-limit"),
+                    ("outcome", "over_limit"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(span.status, opentelemetry::trace::Status::Unset);
+    }
     let refused = capture.events_where(
         "dekopon_agent::audit",
         &[("audit.event", "agent.improvement.refused")],

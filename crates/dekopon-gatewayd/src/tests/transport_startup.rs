@@ -76,7 +76,7 @@ async fn every_missing_transport_credential_is_named_before_anything_connects() 
         );
     }
 
-    let directory = temporary();
+    let directory = catalog_root();
     let slack = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback Slack stand-in");
     let telegram = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback Telegram stand-in");
     for listener in [&slack, &telegram] {
@@ -84,12 +84,6 @@ async fn every_missing_transport_credential_is_named_before_anything_connects() 
             .set_nonblocking(true)
             .expect("the listener is polled, never waited on");
     }
-
-    fs::write(
-        directory.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .expect("catalog fixture writes");
 
     let mut document = document(directory.path());
     document["transports"] = json!([
@@ -144,11 +138,10 @@ async fn bootable_with(
     directory: &Path,
     transports: Value,
 ) -> (PathBuf, mpsc::UnboundedReceiver<RequestEnvelope>) {
-    fs::write(
+    write_source(
         directory.join("dekopon.yaml"),
         catalog_text(true, Some("reasoning")),
-    )
-    .expect("write catalog");
+    );
     let mut responses = listings(2, &["cli-probe.upper"]);
     responses[1] = ResponseEnvelope {
         api_version: dekopon_broker_protocol::ProtocolVersion::V1Alpha2,
@@ -236,13 +229,13 @@ async fn a_transport_refused_at_boot_leaves_the_gateway_running_for_the_other() 
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("event", event), ("transport", transport)],
+                &[("message", event), ("transport", transport)],
             )
             .is_empty()
     };
     let settled = async {
-        while unseen("gateway_transport_down", "refused")
-            || unseen("gateway_transport_connected", "healthy")
+        while unseen("gateway.transport.down", "refused")
+            || unseen("gateway.transport.connected", "healthy")
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

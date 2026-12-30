@@ -480,7 +480,7 @@ fn asked_for(
         .collect()
 }
 
-fn watched(
+pub(super) fn watched(
     mut post: InboundMessage,
 ) -> (
     InboundMessage,
@@ -654,7 +654,7 @@ async fn leaving_the_chat_discards_what_a_refused_mention_left_waiting() {
         let mut outcomes: Vec<_> = capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_input_disposition")],
+                &[("message", "gateway.input.disposition")],
             )
             .iter()
             .filter_map(|event| event.field("outcome").map(str::to_owned))

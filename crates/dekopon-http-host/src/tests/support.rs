@@ -164,7 +164,7 @@ impl ListedLoopback {
         (parts, received)
     }
 
-    pub(super) async fn refuse_every_stream(
+    pub(super) async fn refuse_writes(
         self,
         attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
@@ -172,7 +172,13 @@ impl ListedLoopback {
             let mut connection = self.connection().await;
             let attempts = std::sync::Arc::clone(&attempts);
             tokio::spawn(async move {
-                while let Some(Ok((_request, mut respond))) = connection.accept().await {
+                while let Some(Ok((request, mut respond))) = connection.accept().await {
+                    if request.method() == http::Method::GET {
+                        respond
+                            .send_response(http::Response::new(()), true)
+                            .unwrap();
+                        continue;
+                    }
                     attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     respond.send_reset(h2::Reason::REFUSED_STREAM);
                 }

@@ -46,7 +46,7 @@ impl WireError {
             Named::ResetsItself => {
                 failure.retry_after = self.until_reset().or(failure.retry_after);
             }
-            Named::Unlisted | Named::Listed(_) => {}
+            Named::Unlisted | Named::RateLimited | Named::Listed(_) => {}
         }
     }
 
@@ -80,7 +80,12 @@ impl FailureClass {
 pub(crate) enum Named {
     Unlisted,
     ResetsItself,
+    RateLimited,
     Listed(FailureClass),
+}
+
+fn is_rate_limit(name: &str) -> bool {
+    matches!(name, "rate_limit_error" | "rate_limit_exceeded")
 }
 
 impl Named {
@@ -100,6 +105,8 @@ impl Named {
             Self::Listed(FailureClass::OutOfCredit)
         } else if has(|name| name == "context_length_exceeded") {
             Self::Listed(FailureClass::ContextTooLong)
+        } else if has(is_rate_limit) {
+            Self::RateLimited
         } else {
             Self::Unlisted
         }
@@ -379,16 +386,36 @@ impl ProviderFailure {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
     }
 
-    fn class(&self) -> Option<FailureClass> {
-        let status = match self.status {
+    pub(crate) fn effective_status(&self) -> Option<u16> {
+        match self.status {
             // A stream answers HTTP 200 first, so its error's numeric code is the status.
             Some(200..=299) => self.code.as_deref().and_then(|code| code.parse().ok()),
             status => status,
-        };
+        }
+    }
+
+    pub(crate) fn rate_limited(&self) -> bool {
+        match self.named {
+            Named::ResetsItself | Named::RateLimited => true,
+            Named::Unlisted | Named::Listed(_) => {
+                self.code.as_deref().is_some_and(is_rate_limit)
+                    || (self.effective_status().is_none()
+                        && self.upstream().is_some_and(|upstream| {
+                            [upstream.code.as_ref(), upstream.error_type.as_ref()]
+                                .into_iter()
+                                .flatten()
+                                .any(|name| is_rate_limit(name.as_str()))
+                        }))
+            }
+        }
+    }
+
+    fn class(&self) -> Option<FailureClass> {
+        let status = self.effective_status();
         let class = match self.named {
             Named::ResetsItself => None,
             Named::Listed(class) => Some(class),
-            Named::Unlisted => match (&self.billing, status) {
+            Named::Unlisted | Named::RateLimited => match (&self.billing, status) {
                 (Billing::OutOfCredit, _) | (Billing::Unspecified, Some(402)) => {
                     Some(FailureClass::OutOfCredit)
                 }
@@ -407,7 +434,7 @@ impl ProviderFailure {
     pub(crate) fn plan_reset(&self) -> Option<std::time::Duration> {
         match self.named {
             Named::ResetsItself => self.retry_after,
-            Named::Unlisted | Named::Listed(_) => None,
+            Named::Unlisted | Named::RateLimited | Named::Listed(_) => None,
         }
     }
 
@@ -620,6 +647,10 @@ impl FailurePhase {
 
 #[derive(Debug, Error)]
 pub enum AwsAuthError {
+    #[error("broker AWS login failed: {0}")]
+    Refused(dekopon_broker_protocol::aws::AwsRefusal),
+    #[error("could not reach the AWS signer: {0}")]
+    Broker(#[source] Box<dekopon_broker_protocol::ClientError>),
     #[error("AWS credential resolution failed: {0}")]
     Credentials(String),
     #[error("AWS signing parameters: {0}")]
@@ -628,6 +659,58 @@ pub enum AwsAuthError {
     Signing(#[source] aws_sigv4::http_request::SigningError),
     #[error("invalid AWS signing header: {0}")]
     Header(#[source] http::header::InvalidHeaderValue),
+}
+
+impl AwsAuthError {
+    pub fn is_temporary(&self) -> bool {
+        use dekopon_broker_protocol::{
+            ClientError, ERROR_BROKER_STOPPING, ERROR_BROKER_UNAVAILABLE, ERROR_CAPACITY_EXHAUSTED,
+            ProtocolError, aws::AwsRefusal,
+        };
+        match self {
+            Self::Refused(AwsRefusal::Timeout | AwsRefusal::Unavailable) => true,
+            Self::Broker(error) => match error.as_ref() {
+                ClientError::Remote { code, .. } => matches!(
+                    code.as_str(),
+                    ERROR_CAPACITY_EXHAUSTED | ERROR_BROKER_UNAVAILABLE | ERROR_BROKER_STOPPING
+                ),
+                ClientError::ConnectTimeout
+                | ClientError::Protocol {
+                    source: ProtocolError::Timeout | ProtocolError::Io { .. },
+                    ..
+                } => true,
+                ClientError::SocketMetadata { .. } | ClientError::Connect { .. }
+                    if error.is_absent_broker() =>
+                {
+                    true
+                }
+                ClientError::Connect { source } | ClientError::PeerCredentials { source } => {
+                    matches!(
+                        source.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::NotConnected
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                    )
+                }
+                ClientError::SocketMetadata { .. }
+                | ClientError::UnsafeSocket
+                | ClientError::ServerIdentity { .. }
+                | ClientError::Limits(_)
+                | ClientError::Protocol { .. }
+                | ClientError::SessionRefused(_)
+                | ClientError::MalformedRefusal { .. }
+                | ClientError::UnexpectedResponse => false,
+            },
+            Self::Refused(_)
+            | Self::Credentials(_)
+            | Self::SigningParameters(_)
+            | Self::Signing(_)
+            | Self::Header(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Error)]

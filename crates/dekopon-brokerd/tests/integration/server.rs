@@ -32,12 +32,10 @@ use dekopon_brokerd::{
     BrokerServer, BrokerdError, CONFIG_API_VERSION, MappedPeer, ServerError, ServerLimits,
     ShutdownDeadline, capabilities, current_uid, run,
 };
-use dekopon_capability::{
-    EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
-};
+use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
 use dekopon_core::{
-    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, RiskLevel, SecretDrn,
-    SecretSinkKind, SecretUseProposal, Subject,
+    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, SecretDrn, SecretSinkKind,
+    SecretUseProposal, Subject,
 };
 use dekopon_process::{CallBudget, ExitCode, JobId, JobSummary, Limits, TreeContext};
 use dekopon_shell::{
@@ -124,8 +122,6 @@ fn probe_constraint_set() -> ConstraintSet {
         provider: "cli-probe"
             .parse::<ProviderId>()
             .expect("valid provider fixture"),
-        effect: EffectKind::ReadOnly,
-        risk: RiskLevel::Low,
         constraints: ExecutionConstraints::default(),
     }
 }
@@ -798,101 +794,87 @@ async fn a_panicking_connection_leaves_the_broker_serving_the_next() {
         .expect("a panicked connection does not fail the drain");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_peer_hangup_during_parked_invoke_still_audits_and_closes_streams() {
-    dekopon_broker_host::enable_test_component_memoization();
-    let component = parked_component::component();
-    let registry = BrokerProviderRegistry::load([component.path()], BrokerHostLimits::default())
-        .await
-        .expect("typed parked provider loads");
-    install_capture();
-    let broker = Arc::new(
-        Broker::new(
-            registry,
-            "broker-parked-peer-hangup".parse().unwrap(),
-            probe_engine(POLICY, ["caller", "cpetersen"]),
-            probe_catalog(),
-            identities(),
-            BrokerLimits::default(),
-        )
-        .expect("broker starts"),
+    use dekopon_broker_protocol::{Arg, InvokeAssets, RunRequest, Streams};
+    use std::io::Write as _;
+    use tokio::time::timeout;
+
+    let spans = dekopon_test_support::ExportedSpans::default();
+    let capture = CaptureLayer::workspace();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::registry()
+            .with(spans.layer())
+            .with(capture.clone()),
     );
-    let uid = current_uid();
-    let directory = private_directory();
-    let socket_path = directory.path().join("broker.sock");
-    let listener = bind_fixture(&socket_path);
-    let identities = BTreeMap::from([(
-        uid,
-        MappedPeer {
-            context: context("caller"),
-            attestor: Some(attestor_grant()),
-        },
-    )]);
-    let limits = server_limits();
-    let server = BrokerServer::new(broker, identities, limits).expect("server starts");
-    let (shutdown, stop) = oneshot::channel::<()>();
-    let server_task = tokio::spawn(server.serve(listener, shutdown_on(stop)));
-    let client = BrokerClient::new(&socket_path, uid, limits.frame).expect("client starts");
-    let (stdin, _feeder) = std::os::unix::net::UnixStream::pair().unwrap();
-    let (stdout, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
-    reader
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let pending = tokio::spawn(async move {
-        client
-            .invoke(
-                Some(session()),
-                request("invoke-parked-peer-hangup"),
-                dekopon_broker_protocol::InvokeAssets {
-                    streams: Some(dekopon_broker_protocol::Streams {
-                        stdin: Some(stdin.into()),
-                        stdout: stdout.into(),
-                    }),
-                    ..Default::default()
-                },
-                async |_upcall| unreachable!(),
-            )
-            .await
-    });
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while audit_records(("invocation.id", "invoke-parked-peer-hangup")).is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    for (id, command) in [("parked-direct", false), ("parked-command", true)] {
+        let served = RunHarness::start("caller", id).await;
+        spans.clear();
+        let trace_parent = dekopon_broker_protocol::TraceParent::new([1; 16], [2; 8], 1).unwrap();
+        let (stdin, mut feeder) = std::os::unix::net::UnixStream::pair().unwrap();
+        feeder.write_all(b"x").unwrap();
+        let (stdout, mut reader) = UnixStream::pair().unwrap();
+        let assets = InvokeAssets {
+            streams: Some(Streams {
+                stdin: Some(stdin.try_clone().unwrap().into()),
+                stdout: stdout.into_std().unwrap().into(),
+            }),
+            ..Default::default()
+        };
+        let call = async {
+            if command {
+                let request = RunRequest {
+                    invocation: id.parse().unwrap(),
+                    trace_parent,
+                    word: "probe".to_owned(),
+                    argv: vec![Arg::Text("upper".into()), Arg::Text("-".into())],
+                };
+                served
+                    .client
+                    .run(Some(session()), request, assets, async |_| unreachable!())
+                    .await
+                    .map(|_| ())
+            } else {
+                let mut request = request(id);
+                request.trace_parent = trace_parent;
+                request.input = json!({"text": "", "piped": true});
+                served
+                    .client
+                    .invoke(Some(session()), request, assets, async |_| unreachable!())
+                    .await
+                    .map(|_| ())
+            }
+        };
+        let guest_read_input = async {
+            while rustix::io::ioctl_fionread(&stdin).unwrap() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            result = call => panic!("call returned before hangup: {result:?}"),
+            result = timeout(Duration::from_secs(3), guest_read_input) => result.expect("guest consumed stdin"),
         }
-    })
-    .await
-    .expect("decision audited before hangup");
-    pending.abort();
-    assert!(
-        pending
+        let read = timeout(Duration::from_secs(2), reader.read(&mut [0]))
             .await
-            .expect_err("client was aborted")
-            .is_cancelled()
-    );
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while audit_records(("invocation.id", "invoke-parked-peer-hangup")).len() < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            .expect("stdout closes after hangup")
+            .unwrap();
+        assert_eq!(read, 0);
+        served.stop().await;
+
+        assert!(
+            spans
+                .find("provider.invoke", &[("stdin.bytes", "1")])
+                .is_some()
+        );
+        let records = capture.events_where("dekopon_broker::audit", &[("invocation.id", id)]);
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(records[0].field("audit.event"), Some("broker.decision"));
+        assert_eq!(records[1].field("audit.event"), Some("broker.execution"));
+        assert_eq!(records[1].field("error"), Some("peer-disconnected"));
+        for name in ["provider.invoke", "broker.execute", "broker.invocation"] {
+            spans.assert_outcome(name, "cancelled");
         }
-    })
-    .await
-    .expect("terminal execution audit survives peer hangup");
-    assert_eq!(
-        audit_records(("invocation.id", "invoke-parked-peer-hangup"))[1].field("error"),
-        Some("peer-disconnected")
-    );
-    let read = tokio::task::spawn_blocking(move || {
-        use std::io::Read as _;
-        let mut byte = [0_u8; 1];
-        reader.read(&mut byte)
-    })
-    .await
-    .unwrap()
-    .expect("stdout closes after cleanup");
-    assert_eq!(read, 0, "host must release stdout on peer hangup");
-    shutdown.send(()).expect("stop broker");
-    server_task
-        .await
-        .expect("server task")
-        .expect("clean shutdown");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -975,6 +957,7 @@ async fn mismatched_attestation_binding_is_a_protocol_error() {
         .expect("connect to the fixture socket");
     let envelope = RequestEnvelope::invoke(
         Some(Attestation {
+            comment: None,
             subjects: dekopon_core::AttestedSubject::one(subject()).expect("one-form subject"),
             agent: agent("chat-agent"),
             scope: None,
@@ -1385,7 +1368,7 @@ async fn a_non_invoke_frame_with_descriptors_is_refused_without_a_broker_decisio
 #[expect(clippy::too_many_lines, reason = "one long test scenario")]
 async fn successful_asset_descriptors_and_send_effects_cross_the_real_server_with_ordinary_audit() {
     dekopon_broker_host::enable_test_component_memoization();
-    use dekopon_broker_protocol::{AssetEncoding, AssetRow, InvokeAssets};
+    use dekopon_broker_protocol::{AssetEncoding, AssetRow, AssetSend, InvokeAssets};
     use dekopon_capability::AssetConstraints;
     use dekopon_http_host::asset::AssetDirectory;
     use std::os::unix::fs::FileExt as _;
@@ -1426,13 +1409,11 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
         ConstraintSet {
             egress_profile: None,
             provider,
-            effect: EffectKind::ExternalWrite,
-            risk: RiskLevel::High,
             constraints: ExecutionConstraints {
                 asset: Some(AssetConstraints {
                     attach: true,
                     send: true,
-                    remove: false,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -1503,6 +1484,7 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
                     dekopon_broker_protocol::Arg::Asset(
                         dekopon_broker_protocol::AssetIndex::try_from(0).unwrap(),
                     ),
+                    dekopon_broker_protocol::Arg::Text("days.txt".to_owned()),
                 ],
             },
             InvokeAssets {
@@ -1525,7 +1507,7 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
         .unwrap();
     let dekopon_broker_protocol::RunOutcome::Invoked {
         result,
-        sent: sent_ids,
+        sent: sends,
         ..
     } = sent.outcome
     else {
@@ -1533,7 +1515,13 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
     };
     assert_eq!(result.outcome, InvocationOutcome::Succeeded);
     assert!(!sent_stdout.join().unwrap().is_empty());
-    assert_eq!(sent_ids, vec![1]);
+    assert_eq!(
+        sends,
+        [AssetSend::Named {
+            id: 1,
+            name: "days.txt".to_owned().try_into().unwrap()
+        }]
+    );
     assert!(sent.descriptors.is_empty());
     let records = audit_records(("authorized.by", "broker-asset-descriptors"));
     assert_eq!(records.len(), 4);
@@ -1622,18 +1610,7 @@ async fn a_capability_the_owner_did_not_list_gets_no_constraint_set() {
     );
     let providers = serde_json::from_value(probe_capabilities()).expect("capabilities decode");
 
-    let (sets, problems) = capabilities::constraint_sets(&providers, |provider| {
-        let declared = registry
-            .capabilities()
-            .filter(|(owner, _)| *owner == provider)
-            .map(|(_, capability)| capabilities::ManifestCapability {
-                id: &capability.id,
-                effect: capability.effect,
-                risk: capability.risk,
-            })
-            .collect::<Vec<_>>();
-        (!declared.is_empty()).then_some(declared)
-    });
+    let (sets, problems) = capabilities::constraint_sets(&providers, registry.manifests());
 
     assert_eq!(problems, []);
     assert_eq!(
@@ -1643,12 +1620,9 @@ async fn a_capability_the_owner_did_not_list_gets_no_constraint_set() {
 }
 
 fn spawn_catalog() -> ConstraintCatalog {
-    let mut write = probe_constraint_set();
-    write.effect = EffectKind::ExternalWrite;
-    write.risk = RiskLevel::High;
     ConstraintCatalog::new([
         ("cli-probe.upper".parse().unwrap(), probe_constraint_set()),
-        ("cli-probe.write".parse().unwrap(), write),
+        ("cli-probe.write".parse().unwrap(), probe_constraint_set()),
     ])
     .expect("both fixture capabilities have constraints")
 }
@@ -1669,7 +1643,7 @@ fn spawn_policy() -> PolicyEngine {
         ),
         &world,
     )
-    .expect("write allowed by policy but not by probe")
+    .expect("policy restricts writes to messages")
 }
 
 struct SpawnBroker {
@@ -1801,6 +1775,8 @@ impl JobControl for ProbeJobs {
             .start_seed(seed, &tree)?
             .run(leg.as_ref(), &tree);
         *self.result.lock() = Some(Arc::new(dekopon_shell::JobResult {
+            failed_commands: outcome.failed_commands.continued,
+            subagents: Vec::new(),
             outcome: dekopon_process::JobOutcome::Failed,
             exit: outcome.exit_code,
             output: outcome.output.settle_job(|_| dekopon_shell::Kept::Nowhere),
@@ -1980,14 +1956,7 @@ async fn real_broker_refuses_probe_and_job_child_writes_during_spawn_upcalls() {
             .await
             .expect("real broker answers child proposal");
         assert_eq!(result.result.outcome, InvocationOutcome::Denied);
-        assert_eq!(
-            result.result.error.as_deref(),
-            Some(match trigger {
-                Trigger::Probe => "probe-write",
-                Trigger::Job => "policy-denied",
-                Trigger::Message | Trigger::Wake => unreachable!(),
-            })
-        );
+        assert_eq!(result.result.error.as_deref(), Some("policy-denied"));
         drop(stdout);
         answer_upcall(&mut parent, 126, "").await;
         assert_eq!(
@@ -2309,7 +2278,8 @@ async fn a_stopping_broker_ends_a_command_line_that_never_finishes_parsing() {
     let (response, ()) = tokio::join!(call, stop);
     let outcome = response.expect("the broker answers").outcome;
     assert!(
-        matches!(&outcome, RunOutcome::Refused { error } if error.code == "broker-stopping"),
+        matches!(&outcome, RunOutcome::Refused { error } if error.code == "broker-stopping"
+            && error.message == "The broker is restarting. Nothing ran. Run it again in a moment."),
         "{outcome:?}"
     );
     server
@@ -2419,6 +2389,48 @@ async fn a_parent_trap_mid_upcall_still_ends_the_conversation() {
         InvocationOutcome::Failed
     );
     broker.stop().await;
+}
+
+#[tokio::test]
+async fn shutdown_answers_every_session_already_in_the_backlog() {
+    let directory = private_directory();
+    let socket = directory.path().join("broker.sock");
+    let listener = bind_fixture(&socket);
+    let peers = BTreeMap::from([(
+        current_uid(),
+        MappedPeer {
+            context: context("caller"),
+            attestor: Some(attestor_grant()),
+        },
+    )]);
+    let limits = ServerLimits {
+        max_connections: 16,
+        ..server_limits()
+    };
+    let server = BrokerServer::new(broker("broker-backlog").await, peers, limits).unwrap();
+    let request = RequestEnvelope::capabilities(Some(session()), None);
+    let mut clients = Vec::new();
+    for _ in 0..limits.max_connections {
+        let mut client = DescriptorStream::new(UnixStream::connect(&socket).await.unwrap());
+        client
+            .write_frame(&request, &[], limits.frame)
+            .await
+            .unwrap();
+        clients.push(client);
+    }
+
+    server
+        .serve(listener, std::future::ready(()))
+        .await
+        .unwrap();
+
+    for mut client in clients {
+        let (response, _) = read_response(&mut client).await;
+        assert!(
+            matches!(response, BrokerResponse::Capabilities { .. }),
+            "{response:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2664,8 +2676,6 @@ fn aliased_fs_component() -> tempfile::NamedTempFile {
         json!({
             "id": id,
             "description": "Alias fixture",
-            "effect": "read-only",
-            "risk": "Low",
             "inputSchema": {"type": "object"}
         })
     };
@@ -2818,7 +2828,7 @@ async fn fs_harness(
     let capability = |id: &str| id.parse::<CapabilityId>().unwrap();
     let provider = "fs".parse::<ProviderId>().unwrap();
     let world = PolicyWorld::new(
-        ["caller", "cpetersen"].map(|name| name.parse::<PrincipalId>().unwrap()),
+        ["dekopon-gatewayd", "cpetersen"].map(|name| name.parse::<PrincipalId>().unwrap()),
         [
             ("fs.list", "fs"),
             ("fs.read", "fs"),
@@ -2832,25 +2842,25 @@ async fn fs_harness(
 permit(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"agent.prompt",
        resource == Dekopon::Agent::"chat-agent")
-when { context.via == "caller" };
+when { context.via == "dekopon-gatewayd" };
 
 @id("chat-agent-read")
 permit(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"fs.read",
        resource == Dekopon::Provider::"fs")
-when { context.via == "caller" };
+when { context.via == "dekopon-gatewayd" };
 
 @id("probe-agent-session")
 permit(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"agent.prompt",
        resource == Dekopon::Agent::"probe-agent")
-when { context.via == "caller" };
+when { context.via == "dekopon-gatewayd" };
 
 @id("probe-agent-upper")
 permit(principal == Dekopon::Principal::"cpetersen",
        action == Dekopon::Action::"cli-probe.upper",
        resource == Dekopon::Provider::"cli-probe")
-when { context.via == "caller" && context.agent == "probe-agent" };
+when { context.via == "dekopon-gatewayd" && context.agent == "probe-agent" };
 "#;
     let mut set = ConstraintSet {
         provider: provider.clone(),
@@ -2884,7 +2894,7 @@ when { context.via == "caller" && context.agent == "probe-agent" };
     )
     .unwrap();
     RunHarness::serve(
-        "caller",
+        "dekopon-gatewayd",
         "broker-aliased",
         Arc::new(broker),
         directory,
@@ -2928,7 +2938,7 @@ async fn a_tool_list_too_long_to_send_is_named_and_the_next_session_opens() {
     let logged = CAPTURE.get().unwrap().events_where(
         "dekopon_brokerd",
         &[
-            ("event", "broker_connection_failed"),
+            ("message", "broker.connection.failed"),
             ("error.type", ERROR_TOOL_LIST_TOO_LONG),
         ],
     );
@@ -2936,8 +2946,78 @@ async fn a_tool_list_too_long_to_send_is_named_and_the_next_session_opens() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_moved_group_carries_only_thread_files_present_at_the_move() {
+    use dekopon_storage_host::{AttestedConversation, PoolIdentity, PoolIsolation, StorageHost};
+    use std::{io::Write as _, time::UNIX_EPOCH};
+
+    let directory = private_directory();
+    let root = directory.path().canonicalize().unwrap().join("storage");
+    let storage = StorageHost::open(&root, Default::default()).unwrap();
+    let mut claim = chat_session();
+    let scope = claim.scope.as_mut().unwrap();
+    scope.conversation.kind = ConversationKind::GroupDirectMessage;
+    scope.conversation.id = "g0destination".into();
+    let thread = scope.conversation.thread.clone().unwrap();
+    let from = "g0source";
+    let identity = PoolIdentity::new(
+        claim.agent.as_str(),
+        dekopon_capability::ConversationLevel::Thread,
+        PoolIsolation::Shared,
+        &AttestedConversation {
+            transport_kind: scope.kind.to_string(),
+            transport: scope.transport.to_string(),
+            channel: from.into(),
+            thread: Some(thread.clone()),
+        },
+    );
+    let spools = |group: &str| {
+        root.join("workspace/pools")
+            .join(claim.agent.as_str())
+            .join("thread/shared")
+            .join(scope.kind.to_string())
+            .join(scope.transport.as_str())
+            .join(group)
+            .join(&thread)
+            .join("tree/spool")
+    };
+    let source = spools(from);
+    let destination = spools(&scope.conversation.id);
+    let mut output = tempfile::tempfile().unwrap();
+    output.write_all(b"first").unwrap();
+    storage
+        .spool_output(&identity, "first", &output, 5)
+        .unwrap();
+    let modified = source.join("first").metadata().unwrap().modified().unwrap();
+    let moved_at =
+        u64::try_from(modified.duration_since(UNIX_EPOCH).unwrap().as_micros()).unwrap() + 1;
+    storage
+        .spool_output(&identity, "second", &output, 5)
+        .unwrap();
+    fs::File::open(source.join("second"))
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_micros(moved_at) + Duration::from_secs(1))
+        .unwrap();
+
+    let harness = fs_harness(directory, Some(storage), server_limits()).await;
+    harness
+        .client
+        .carry_workspace(
+            claim,
+            TRACE_PARENT.parse().unwrap(),
+            from.into(),
+            moved_at,
+            vec![thread],
+        )
+        .await
+        .unwrap();
+    assert_eq!(fs::read(destination.join("first")).unwrap(), b"first");
+    assert!(!destination.join("second").try_exists().unwrap());
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn spool_spans_distinguish_writes_from_refusals_and_absent_storage() {
-    use dekopon_broker_protocol::ERROR_STORAGE_ABSENT;
+    use dekopon_broker_protocol::{ERROR_STORAGE_ABSENT, SpoolOperation};
     use std::{io::Write as _, os::fd::AsFd as _};
 
     let directory = private_directory();
@@ -2966,6 +3046,24 @@ async fn spool_spans_distinguish_writes_from_refusals_and_absent_storage() {
         spool(&harness.client, chat_session()).await.unwrap(),
         "spool/result"
     );
+    let list = SpoolOperation::List {
+        before: std::time::SystemTime::now() + Duration::from_secs(1),
+        after: None,
+    };
+    let entries = harness.client.manage_spools(list.clone()).await.unwrap();
+    let [entry] = entries.as_slice() else {
+        panic!("expected one spool, got {entries:?}");
+    };
+    assert_eq!(entry.id, "result");
+    assert_eq!(entry.bytes, 100 * 1024);
+    harness
+        .client
+        .manage_spools(SpoolOperation::Remove {
+            id: entry.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(harness.client.manage_spools(list).await.unwrap().is_empty());
     harness.stop().await;
 
     let absent = RunHarness::start("caller", "broker-no-storage").await;
@@ -3488,8 +3586,6 @@ async fn serve_workspace(
     let set = ConstraintSet {
         egress_profile: None,
         provider: PROVIDER.parse().unwrap(),
-        effect: EffectKind::LocalWrite,
-        risk: RiskLevel::Low,
         constraints: ExecutionConstraints {
             storage: Some(StorageConstraints {
                 isolation: StorageIsolation::Shared,

@@ -1,3 +1,4 @@
 # dekopon-model-auth
 
-ChatGPT and Claude logins depend on revocable public CLI client IDs.
+Logs in to ChatGPT and Claude subscriptions with the public client IDs of their own command-line
+tools. OpenAI or Anthropic can revoke those, and the logins stop working.

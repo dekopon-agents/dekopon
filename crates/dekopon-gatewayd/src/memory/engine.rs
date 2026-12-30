@@ -512,8 +512,8 @@ fn summarize_span(task: &SlotTask, since: &Instant) -> tracing::Span {
         memory.summary.queue_wait_ms = since.elapsed().as_millis() as u64,
         gen_ai.request.model = tracing::field::Empty,
         gen_ai.response.model = tracing::field::Empty,
-        usage.input_tokens = tracing::field::Empty,
-        usage.cached_input_tokens = tracing::field::Empty,
+        gen_ai.usage.input_tokens = tracing::field::Empty,
+        gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
     )
 }
 
@@ -661,7 +661,10 @@ fn summarize(
         Some(SummaryInput::Image { .. } | SummaryInput::Binary { .. } | SummaryInput::Text(_))
         | None => {}
     }
-    let client = match resources.models.client_bound(model, runtime, cancel) {
+    let client = match resources
+        .models
+        .client_bound(model, runtime, cancel, plan.claim.as_ref())
+    {
         Ok(client) => client,
         Err(error) => {
             return fail(
@@ -883,9 +886,9 @@ fn complete_request(
     let span = tracing::Span::current();
     if let Some(usage) = usage {
         let count = |tokens| i64::try_from(tokens).unwrap_or(i64::MAX);
-        span.record("usage.input_tokens", usage.input_tokens.map(count));
+        span.record("gen_ai.usage.input_tokens", usage.input_tokens.map(count));
         span.record(
-            "usage.cached_input_tokens",
+            "gen_ai.usage.cache_read.input_tokens",
             usage.cached_input_tokens.map(count),
         );
     }
@@ -947,14 +950,14 @@ enum Dropped {
 
 fn dropped(task: &SlotTask, reason: Dropped) {
     tracing::info!(
-        event = "gateway_memory_summary_dropped",
-        memory.record.id = task.record.0.get(),
+        name: "gateway.memory.summary.dropped",
+        { memory.record.id = task.record.0.get(),
         memory.summary.part = task.part.get(),
         memory.summary.subject = task.subject.label(),
         memory.summary.failure = match reason {
             Dropped::Overflow => "overflow",
             Dropped::Evicted => "evicted",
-        },
+        } },
         "gateway.memory.summary.dropped"
     );
 }
@@ -983,8 +986,8 @@ fn transition(task: &SlotTask, from: &Slot, to: &Slot) {
         Slot::Queued | Slot::Running | Slot::Error(_) => None,
     };
     tracing::info!(
-        event = "gateway_memory_summary_transition",
-        memory.record.id = task.record.0.get(),
+        name: "gateway.memory.summary.transition",
+        { memory.record.id = task.record.0.get(),
         memory.summary.part = task.part.get(),
         memory.summary.from = from.label(),
         memory.summary.to = to.label(),
@@ -992,7 +995,7 @@ fn transition(task: &SlotTask, from: &Slot, to: &Slot) {
         io.kind = io_kind.map(tracing::field::display),
         memory.summary.bytes = text.map(str::len),
         memory.summary.text =
-            text.map(|text| &text[..text.floor_char_boundary(TRANSITION_TEXT_BYTES)]),
+            text.map(|text| &text[..text.floor_char_boundary(TRANSITION_TEXT_BYTES)]) },
         "gateway.memory.summary.transition"
     );
 }
@@ -1018,18 +1021,20 @@ fn input(snapshot: &Snapshot, head: &Head, cap: usize) -> Result<Vec<Text>, Jour
                 | Field::Plain { .. } => text_first,
                 Field::Arguments { .. } | Field::Result { .. } => !text_first,
                 Field::Instruction { .. }
+                | Field::Quote(_)
                 | Field::Opaque { .. }
                 | Field::CallId
                 | Field::RejectedTool
                 | Field::Step => false,
             };
-            if !selected || left == 0 {
+            // Generated prose cannot carry the gateway's attribution for an unregistered speaker.
+            if !selected || left == 0 || span.quote_bytes.is_some() {
                 continue;
             }
             let offset = head
                 .body_at
                 .checked_add(span.rel_offset)
-                .ok_or(JournalError::Corrupt)?;
+                .ok_or(JournalError::DAMAGED)?;
             if offset
                 .checked_add(span.len)
                 .is_none_or(|end| end > file_len)
@@ -1052,6 +1057,7 @@ fn input(snapshot: &Snapshot, head: &Head, cap: usize) -> Result<Vec<Text>, Jour
                 }
                 .prefix(left as u64)?,
                 Field::Instruction { .. }
+                | Field::Quote(_)
                 | Field::Opaque { .. }
                 | Field::CallId
                 | Field::RejectedTool
@@ -1131,7 +1137,7 @@ fn fail(
 fn io_failure(error: JournalError) -> SummaryFailure {
     match error {
         JournalError::Io { kind } => SummaryFailure::Io { kind },
-        JournalError::Corrupt => SummaryFailure::Io {
+        JournalError::Corrupt(_) => SummaryFailure::Io {
             kind: std::io::ErrorKind::InvalidData,
         },
     }
@@ -1163,8 +1169,8 @@ fn mark_later(
             continue;
         }
         let part =
-            NonZeroU8::new(u8::try_from(part + 1).map_err(|_invalid| JournalError::Corrupt)?)
-                .ok_or(JournalError::Corrupt)?;
+            NonZeroU8::new(u8::try_from(part + 1).map_err(|_invalid| JournalError::DAMAGED)?)
+                .ok_or(JournalError::DAMAGED)?;
         let later = SlotTask {
             part,
             ..task.clone()

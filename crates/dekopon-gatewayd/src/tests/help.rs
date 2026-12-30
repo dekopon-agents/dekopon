@@ -1,19 +1,25 @@
 use super::*;
 
 pub(super) fn fs_component() -> Vec<u8> {
-    use dekopon_capability::EffectKind;
+    fs_with_labels(None)
+}
 
-    let capability = |id: &str, effect: EffectKind| {
-        json!({"id": id, "description": id, "effect": effect, "risk": "Low",
-            "inputSchema": {"type": "object"}})
+fn fs_with_labels(labels: Option<(&str, &str)>) -> Vec<u8> {
+    let capability = |id: &str| {
+        let mut entry = json!({"id": id, "description": id, "inputSchema": {"type": "object"}});
+        if let Some((effect, risk)) = labels {
+            entry["effect"] = json!(effect);
+            entry["risk"] = json!(risk);
+        }
+        entry
     };
     let manifest = json!({
         "apiVersion": "dekopon.dev/provider/v1alpha1",
         "id": "fs", "description": "Workspace files", "commandWords": ["fs"],
         "aliases": [{"name": "ls", "word": "fs", "args": ["ls"]}],
         "capabilities": [
-            capability("fs.read", EffectKind::ReadOnly),
-            capability("fs.write", EffectKind::LocalWrite),
+            capability("fs.read"),
+            capability("fs.write"),
         ]
     })
     .to_string();
@@ -57,11 +63,80 @@ pub(super) fn fs_component() -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn changing_manifest_labels_leaves_check_grants_and_the_prompt_unchanged() {
+    let mut baseline = None;
+    for labels in [
+        None,
+        Some(("read-only", "Low")),
+        Some(("external-write", "High")),
+    ] {
+        let directory = temporary();
+        let root = directory.path().canonicalize().unwrap();
+        let component = root.join("fs.wasm");
+        write_source(&component, fs_with_labels(labels));
+        let config = json!({
+            "providers": [component],
+            "principals": {"alice":{"subjects":["drn:slack:user:t0123abc:u9xyz"]}},
+            "actionGroups": {"files:allowed": ["fs.read"]},
+            "capabilities":{"fs":{"constraints":{"timeoutMs":30000},
+                "capabilities":{"fs.read":{}, "fs.write":{}}}}
+        });
+        let policy = r#"
+            @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+            @id("files") permit(principal, action in Dekopon::Action::"files:allowed", resource);
+        "#;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (broker, task) = start_chat_broker(&root, policy, config, stopped).await;
+        let route = participants::shared_route();
+        let speaker = participants::speaker(9, "Check files");
+        let claim = Attestation::for_subject(speaker.subject.clone(), route.agent.clone());
+        let leg = dekopon_agent::BrokerLeg::connect(broker.leg_client().unwrap(), Some(claim))
+            .await
+            .unwrap();
+        let grants = leg.effective_capabilities();
+        assert_eq!(
+            grants
+                .iter()
+                .map(|grant| grant.id.as_str())
+                .collect::<Vec<_>>(),
+            ["fs.read"]
+        );
+        let models = ModelScript::new([answer("Done")]);
+        run_settled(
+            runner(broker, Arc::clone(&models), 1),
+            route,
+            speaker,
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        stop.send(()).unwrap();
+        task.await.unwrap();
+        let check = dekopon_brokerd::check(root.join("broker.json"), None, None).await;
+        assert!(check.problems.is_empty(), "{check:?}");
+        let tools = models.tools.lock()[0]
+            .iter()
+            .map(|tool| tool.description.clone())
+            .collect::<Vec<_>>();
+        let observed = (
+            check.policy_digest.unwrap(),
+            grants,
+            models.prompt(0),
+            tools,
+        );
+        if let Some(expected) = &baseline {
+            assert_eq!(expected, &observed);
+        } else {
+            baseline = Some(observed);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_first_request_bounds_each_grants_page_and_a_typed_help_prints_it_whole() {
     let directory = temporary();
     let root = directory.path().canonicalize().unwrap();
     let component = root.join("fs.wasm");
-    fs::write(&component, fs_component()).unwrap();
+    write_source(&component, fs_component());
     let config = json!({
         "providers": [component],
         "principals": {
@@ -148,9 +223,9 @@ async fn a_turn_sends_the_consoles_tool_text_and_adds_only_status_words() {
     let directory = temporary();
     let root = directory.path().canonicalize().unwrap();
     let component = root.join("fs.wasm");
-    fs::write(&component, fs_component()).unwrap();
+    write_source(&component, fs_component());
     let config = json!({
-        "providers": [component, dekopon_test_support::provider_fixture("gateway-actions-provider.wasm")],
+        "providers": [component, private_provider(&root, "gateway-actions-provider.wasm")],
         "principals": {"alice":{"subjects":["drn:slack:user:t0123abc:u9xyz"]}},
         "capabilities":{
             "fs":{"constraints":{"timeoutMs":30000},
@@ -231,7 +306,7 @@ async fn two_speakers_share_one_tool_page_and_each_types_help_for_their_own_logi
         &serde_json::to_vec(&map).unwrap(),
     );
     let config = json!({
-        "providers": [dekopon_test_support::provider_fixture("http-probe-provider.wasm")],
+        "providers": [private_provider(&root, "http-probe-provider.wasm")],
         "secretMapPath": root.join("secrets.json"),
         "principals": {
             "alice": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]},
@@ -356,7 +431,7 @@ async fn check_workspace_hold(session: Session) {
     let directory = temporary();
     let root = directory.path().canonicalize().unwrap();
     let component = root.join("fs.wasm");
-    fs::write(&component, fs_component()).unwrap();
+    write_source(&component, fs_component());
     let mut storage = json!(dekopon_storage_host::StorageLimits::default());
     storage["rootPath"] = json!(root.join("storage"));
     storage["fs"]["reclaimBudgetBytes"] = json!(2);
@@ -508,7 +583,7 @@ fn check_startup_sweep(root: &Path) {
 async fn a_refused_command_lists_only_the_speakers_grants_and_the_next_command_runs() {
     let directory = temporary();
     let config = json!({
-        "providers": [dekopon_test_support::provider_fixture("cli-probe-provider.wasm")],
+        "providers": [private_provider(directory.path(), "cli-probe-provider.wasm")],
         "principals": {
             "alice":{"subjects":["drn:slack:user:t0123abc:u9xyz"]},
             "bob":{"subjects":["drn:slack:user:t0123abc:u8xyz"]}

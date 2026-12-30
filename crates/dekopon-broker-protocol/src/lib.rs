@@ -22,16 +22,14 @@ use std::{
 };
 
 pub use dekopon_capability::{
-    ContinuityPolicy, ConversationLevel, EffectKind, InvocationOutcome, InvocationResult,
-    StorageAccess,
+    ContinuityPolicy, ConversationLevel, InvocationOutcome, InvocationResult, StorageAccess,
 };
 pub use dekopon_core::{CallUsage, ProviderFailureDetail};
 
+pub mod aws;
 mod conversation;
 #[cfg(unix)]
 mod descriptor;
-mod left_work;
-pub use left_work::{LeftWork, WorkLogin, WorkPhase, WorkSink};
 pub mod gateway_control;
 #[cfg(unix)]
 pub use descriptor::DescriptorStream;
@@ -64,6 +62,8 @@ use tokio::net::UnixStream;
 pub const PROTOCOL_VERSION: &str = "dekopon.dev/broker/v1alpha2";
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 pub const HARD_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_STDERR_BYTES: usize = 64 * 1024;
+pub const STDERR_TRUNCATION_MARKER: &str = "\u{2026}[truncated]";
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ERROR_UNAUTHENTICATED: &str = "unauthenticated";
 const ERROR_UNMAPPED_SUBJECT: &str = "unmapped-subject";
@@ -103,6 +103,9 @@ pub const ERROR_STORAGE_ABSENT: &str = "storage-absent";
 pub const MAX_CARRIED_THREADS: usize = 8_000;
 
 pub const ERROR_CAPACITY_EXHAUSTED: &str = "capacity-exhausted";
+pub const ERROR_HOST_MEMORY: &str = "host-memory-budget";
+pub const ERROR_BROKER_STOPPING: &str = "broker-stopping";
+pub const ERROR_COMMAND_FAILED: &str = "command-failed";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ProtocolVersion {
@@ -390,15 +393,39 @@ where
     deserializer.deserialize_string(Visitor::<MAXIMUM>)
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub enum WriterResolution {
+    Mapped { principal: PrincipalId },
+    Unmapped,
+    Refused,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct CommentOrigin {
+    pub destination: AttestedSubject,
+    pub target: dekopon_core::github::PullRequestRef,
+    pub principal: PrincipalId,
+}
+
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Attestation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<Box<CommentOrigin>>,
     pub subjects: AttestedSubject,
     pub agent: AgentId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<ChatScopeClaim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation: Option<InvocationId>,
+}
+
+impl fmt::Debug for CommentOrigin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CommentOrigin([REDACTED])")
+    }
 }
 
 impl fmt::Debug for Attestation {
@@ -411,6 +438,7 @@ impl Attestation {
     #[must_use]
     pub const fn for_subject(subjects: AttestedSubject, agent: AgentId) -> Self {
         Self {
+            comment: None,
             subjects,
             agent,
             scope: None,
@@ -425,6 +453,7 @@ impl Attestation {
         scope: ChatScopeClaim,
     ) -> Self {
         Self {
+            comment: None,
             subjects,
             agent,
             scope: Some(scope),
@@ -584,6 +613,18 @@ impl RequestEnvelope {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "operation", deny_unknown_fields, rename_all = "camelCase")]
 pub enum BrokerRequest {
+    SignAwsPost {
+        attestation: Attestation,
+        #[serde(rename = "traceParent")]
+        trace_parent: TraceParent,
+        target: aws::AwsTarget,
+        sha256: [u8; 32],
+    },
+    ResolveWriter {
+        writer: AttestedSubject,
+        #[serde(rename = "traceParent")]
+        trace_parent: Option<TraceParent>,
+    },
     Capabilities {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attestation: Option<Attestation>,
@@ -736,6 +777,8 @@ impl BrokerRequest {
             | Self::ManageSpools { .. }
             | Self::SpoolOutput { .. }
             | Self::UpcallResult { .. }
+            | Self::ResolveWriter { .. }
+            | Self::SignAwsPost { .. }
             | Self::WouldPass { .. }
             | Self::ObserveGeneration => Ok(()),
         }
@@ -817,20 +860,30 @@ pub enum RunOutcome {
         #[serde(default)]
         removed: Vec<u64>,
         #[serde(default)]
-        sent: Vec<u64>,
+        sent: Vec<AssetSend>,
     },
 }
 
 #[must_use]
-pub fn pre_execution_denial(capability: &str, mut reason: String) -> String {
-    match capability {
-        "gateway-control.agent.spawn" => {
-            reason.push_str("\nrun `dekopon agent models` to see what you can use")
-        }
-        gateway_control::MESSAGE_CAPABILITY => reason.push_str(
+pub fn pre_execution_denial(
+    capability: &str,
+    mut reason: String,
+    granted: impl FnOnce(&str) -> bool,
+) -> String {
+    if capability == gateway_control::SPAWN_CAPABILITY {
+        reason.push('\n');
+        reason.push_str(gateway_control::model_advice(granted));
+        return reason;
+    }
+    message_denial(capability, reason)
+}
+
+#[must_use]
+pub fn message_denial(capability: &str, mut reason: String) -> String {
+    if capability == gateway_control::MESSAGE_CAPABILITY {
+        reason.push_str(
             "\ncheck a subagent with jobs, or put a question for the agent that started you in your final answer",
-        ),
-        _ => {}
+        );
     }
     reason
 }
@@ -1040,6 +1093,85 @@ pub struct NewAsset {
     pub derivation: Option<Derivation>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum AssetSend {
+    Unnamed(u64),
+    Named { id: u64, name: AssetFilename },
+}
+
+impl AssetSend {
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Unnamed(id) | Self::Named { id, .. } => *id,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+pub struct AssetFilename(String);
+
+impl AssetFilename {
+    const MAX_BYTES: usize = 255;
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Error)]
+enum FilenameProblem {
+    #[error("Use a nonempty file name other than '.' or '..'.")]
+    Missing,
+    #[error("Remove slashes and backslashes from the file name.")]
+    Separator,
+    #[error("Remove control characters from the file name.")]
+    Control,
+    #[error("Shorten the file name to at most {} bytes.", AssetFilename::MAX_BYTES)]
+    TooLong,
+}
+
+#[derive(Debug, Error)]
+pub struct InvalidFilename(Vec<FilenameProblem>);
+
+impl fmt::Display for InvalidFilename {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, problem) in self.0.iter().enumerate() {
+            if index != 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{problem}")?;
+        }
+        Ok(())
+    }
+}
+
+impl TryFrom<String> for AssetFilename {
+    type Error = InvalidFilename;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        let mut problems = Vec::new();
+        if matches!(name.as_str(), "" | "." | "..") {
+            problems.push(FilenameProblem::Missing);
+        }
+        if name.contains(['/', '\\']) {
+            problems.push(FilenameProblem::Separator);
+        }
+        if name.chars().any(char::is_control) {
+            problems.push(FilenameProblem::Control);
+        }
+        if name.len() > Self::MAX_BYTES {
+            problems.push(FilenameProblem::TooLong);
+        }
+        if problems.is_empty() {
+            Ok(Self(name))
+        } else {
+            Err(InvalidFilename(problems))
+        }
+    }
+}
+
 #[cfg(unix)]
 #[derive(Debug, Default)]
 pub struct InvokeAssets {
@@ -1055,7 +1187,7 @@ pub struct AssetInvocationOutcome {
     pub result: InvocationResult,
     pub attached: Vec<NewAsset>,
     pub removed: Vec<u64>,
-    pub sent: Vec<u64>,
+    pub sent: Vec<AssetSend>,
     pub descriptors: Vec<OwnedFd>,
 }
 
@@ -1076,9 +1208,10 @@ impl ResponseEnvelope {
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1092,9 +1225,10 @@ impl ResponseEnvelope {
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1108,9 +1242,10 @@ impl ResponseEnvelope {
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1126,9 +1261,10 @@ impl ResponseEnvelope {
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1142,9 +1278,10 @@ impl ResponseEnvelope {
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1203,7 +1340,7 @@ impl ResponseEnvelope {
         result: InvocationResult,
         attached: Vec<NewAsset>,
         removed: Vec<u64>,
-        sent: Vec<u64>,
+        sent: Vec<AssetSend>,
     ) -> Self {
         Self {
             api_version: ProtocolVersion::V1Alpha2,
@@ -1277,6 +1414,10 @@ impl ResponseEnvelope {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", deny_unknown_fields, rename_all = "camelCase")]
 pub enum BrokerResponse {
+    AwsPost(Result<aws::AwsHeaders, aws::AwsRefusal>),
+    Writer {
+        resolution: WriterResolution,
+    },
     Spools {
         entries: Vec<dekopon_core::spool::SpoolInfo>,
     },
@@ -1319,7 +1460,7 @@ pub enum BrokerResponse {
         #[serde(default)]
         removed: Vec<u64>,
         #[serde(default)]
-        sent: Vec<u64>,
+        sent: Vec<AssetSend>,
     },
     Upcall {
         parent: InvocationId,
@@ -1331,12 +1472,6 @@ pub enum BrokerResponse {
         )]
         trace_parent: Option<TraceParent>,
         stdin: UpcallStdin,
-    },
-    // Unlike an upcall, the gateway sends no answer.
-    LeftWork {
-        work: LeftWork,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        login: Option<WorkLogin>,
     },
     Error {
         code: String,
@@ -1695,7 +1830,6 @@ pub struct BrokerClient {
     expected_server_uid: u32,
     limits: FrameLimits,
     connect_window: Duration,
-    work_sink: Option<WorkSink>,
 }
 
 #[cfg(unix)]
@@ -1770,17 +1904,7 @@ impl BrokerClient {
             expected_server_uid,
             limits: limits.validate().map_err(ClientError::Limits)?,
             connect_window: Duration::ZERO,
-            work_sink: None,
         })
-    }
-
-    pub fn set_work_sink(&mut self, sink: WorkSink) {
-        self.work_sink = Some(sink);
-    }
-
-    #[must_use]
-    pub const fn work_sink(&self) -> Option<&WorkSink> {
-        self.work_sink.as_ref()
     }
 
     #[must_use]
@@ -1852,8 +1976,9 @@ impl BrokerClient {
             BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }?;
@@ -1872,7 +1997,6 @@ impl BrokerClient {
         upcalls: impl AsyncFnMut(Upcall) -> UpcallExit,
     ) -> Result<RunResponse, ClientError> {
         let attestation = attestation.map(|claim| claim.bound_to(request.invocation.clone()));
-        let claim = self.work_sink.as_ref().and(attestation.clone());
         if assets.descriptors.len() > MAX_ASSET_DESCRIPTORS {
             return Err(ClientError::Protocol {
                 phase: ExchangePhase::Request,
@@ -1913,7 +2037,7 @@ impl BrokerClient {
                 &descriptors,
             )
             .await?;
-        let (response, descriptors) = self.converse(&mut stream, claim.as_ref(), upcalls).await?;
+        let (response, descriptors) = self.converse(&mut stream, upcalls).await?;
         match response {
             BrokerResponse::Ran { outcome } => Ok(RunResponse {
                 outcome,
@@ -1923,8 +2047,9 @@ impl BrokerClient {
             BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
@@ -1938,7 +2063,6 @@ impl BrokerClient {
         upcalls: impl AsyncFnMut(Upcall) -> UpcallExit,
     ) -> Result<AssetInvocationOutcome, ClientError> {
         let attestation = attestation.map(|claim| claim.bound_to(request.id.clone()));
-        let claim = self.work_sink.as_ref().and(attestation.clone());
         if assets.descriptors.len() > MAX_ASSET_DESCRIPTORS {
             return Err(ClientError::Protocol {
                 phase: ExchangePhase::Request,
@@ -1970,7 +2094,7 @@ impl BrokerClient {
                 &descriptors,
             )
             .await?;
-        let (response, descriptors) = self.converse(&mut stream, claim.as_ref(), upcalls).await?;
+        let (response, descriptors) = self.converse(&mut stream, upcalls).await?;
         match response {
             BrokerResponse::Invocation {
                 result,
@@ -1988,8 +2112,9 @@ impl BrokerClient {
             BrokerResponse::Capabilities { .. }
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
@@ -1998,7 +2123,6 @@ impl BrokerClient {
     async fn converse(
         &self,
         stream: &mut DescriptorStream,
-        claim: Option<&Attestation>,
         mut upcalls: impl AsyncFnMut(Upcall) -> UpcallExit,
     ) -> Result<(BrokerResponse, Vec<OwnedFd>), ClientError> {
         let mut unsent = None;
@@ -2020,17 +2144,13 @@ impl BrokerClient {
                     trace_parent,
                     stdin,
                 } => (parent, script, trace_parent, stdin),
-                BrokerResponse::LeftWork { work, login } => {
-                    if let (Some(sink), Some(claim)) = (&self.work_sink, claim) {
-                        sink.declare(claim, work, login);
-                    }
-                    continue;
-                }
                 response @ (BrokerResponse::Ran { .. }
                 | BrokerResponse::Capabilities { .. }
                 | BrokerResponse::Invocation { .. }
                 | BrokerResponse::Error { .. }
                 | BrokerResponse::Spools { .. }
+                | BrokerResponse::Writer { .. }
+                | BrokerResponse::AwsPost(_)
                 | BrokerResponse::WouldPass { .. }
                 | BrokerResponse::Generation(_)) => return Ok((response, descriptors)),
             };
@@ -2083,8 +2203,9 @@ impl BrokerClient {
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
@@ -2130,8 +2251,9 @@ impl BrokerClient {
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
@@ -2150,12 +2272,73 @@ impl BrokerClient {
         {
             BrokerResponse::Spools { entries } => Ok(entries),
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
-            BrokerResponse::WouldPass { .. }
+            BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
+            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn resolve_writer(
+        &self,
+        writer: AttestedSubject,
+        trace_parent: Option<TraceParent>,
+    ) -> Result<WriterResolution, ClientError> {
+        match self
+            .exchange(RequestEnvelope {
+                api_version: ProtocolVersion::V1Alpha2,
+                request: BrokerRequest::ResolveWriter {
+                    writer,
+                    trace_parent,
+                },
+            })
+            .await?
+        {
+            BrokerResponse::Writer { resolution } => Ok(resolution),
+            BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
+            BrokerResponse::AwsPost(_)
+            | BrokerResponse::WouldPass { .. }
+            | BrokerResponse::Ran { .. }
+            | BrokerResponse::Capabilities { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::Spools { .. }
+            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn sign_aws_post(
+        &self,
+        attestation: &Attestation,
+        trace_parent: TraceParent,
+        target: aws::AwsTarget,
+        sha256: [u8; 32],
+    ) -> Result<Result<aws::AwsHeaders, aws::AwsRefusal>, ClientError> {
+        match self
+            .exchange(RequestEnvelope {
+                api_version: ProtocolVersion::V1Alpha2,
+                request: BrokerRequest::SignAwsPost {
+                    attestation: attestation.clone(),
+                    trace_parent,
+                    target,
+                    sha256,
+                },
+            })
+            .await?
+        {
+            BrokerResponse::AwsPost(result) => Ok(result),
+            BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
+            BrokerResponse::Writer { .. }
+            | BrokerResponse::WouldPass { .. }
+            | BrokerResponse::Ran { .. }
+            | BrokerResponse::Capabilities { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2182,12 +2365,13 @@ impl BrokerClient {
         {
             BrokerResponse::WouldPass { passes } if passes.len() == asked => Ok(passes),
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
-            BrokerResponse::WouldPass { .. }
+            BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
@@ -2207,8 +2391,9 @@ impl BrokerClient {
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Invocation { .. }
             | BrokerResponse::Upcall { .. }
-            | BrokerResponse::LeftWork { .. }
             | BrokerResponse::Spools { .. }
+            | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2399,8 +2584,9 @@ fn validate_response_descriptors(
             outcome: RunOutcome::Rendered { .. } | RunOutcome::Refused { .. } | RunOutcome::NotFound,
         }
         | BrokerResponse::Spools { .. }
+        | BrokerResponse::Writer { .. }
+        | BrokerResponse::AwsPost(_)
         | BrokerResponse::WouldPass { .. }
-        | BrokerResponse::LeftWork { .. }
         | BrokerResponse::Error { .. }
         | BrokerResponse::Generation { .. } => 0,
     };
@@ -2501,7 +2687,7 @@ impl ClientError {
         clippy::wildcard_enum_match_arm,
         reason = "only the two pre-connect failures name an absent broker"
     )]
-    fn is_absent_broker(&self) -> bool {
+    pub fn is_absent_broker(&self) -> bool {
         match self {
             Self::SocketMetadata { source } => source.kind() == io::ErrorKind::NotFound,
             Self::Connect { source } => matches!(

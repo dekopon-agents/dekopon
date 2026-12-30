@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -15,7 +16,7 @@ mod common;
 use common::{save, size};
 use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
 use dekopon_storage_host::{
-    StorageGrantRequest, StorageHandle, StorageHost, StorageHostError, StorageLimits,
+    StorageGrantRequest, StorageHandle, StorageHost, StorageHostError, StorageLimit, StorageLimits,
 };
 use dekopon_test_support::snapshot_tree;
 use tempfile::TempDir;
@@ -138,7 +139,7 @@ fn a_save_that_fails_partway_keeps_its_accounting() {
     assert!(
         matches!(
             save(&mut writer, "history.db", full.len() as u64, b"0"),
-            Err(StorageHostError::QuotaExceeded)
+            Err(StorageHostError::Limit(StorageLimit::RootBytes))
         ),
         "usage is undercounted"
     );

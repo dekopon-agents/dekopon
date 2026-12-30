@@ -1,5 +1,11 @@
 use crate::tests::*;
 
+impl RoutingTable {
+    pub(crate) fn first_route(&self) -> &crate::routes::BoundRoute {
+        self.routes().next().expect("a serving route")
+    }
+}
+
 pub(crate) fn journal_route() -> crate::routes::BoundRoute {
     persistent_route(model_config(), window())
 }
@@ -23,7 +29,6 @@ pub(crate) fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         },
         subjects: None,
         github_events: None,
-        github_runs_without_pull_request: Default::default(),
         agent: "reviewer".parse().expect("valid agent fixture"),
         description: "Reviews things".to_owned(),
         model_class: Some("reasoning".to_owned()),
@@ -74,10 +79,9 @@ pub(crate) fn persistent_route(
 pub(crate) fn knobs(window: MemoryWindow) -> crate::config::MemoryKnobs {
     crate::config::MemoryKnobs {
         journal_projection: crate::config::memory::JournalProjection::Ladder,
-        hot_turns: std::num::NonZeroUsize::new(window.limits.max_turns.clamp(1, 10))
-            .expect("positive hot window"),
+        hot_turns: window.limits.max_turns.clamp(1, 10),
         summaries: None,
-        capture_max_item_bytes: std::num::NonZeroU32::new(256 * 1024).expect("positive cap"),
+        capture_max_item_bytes: 256 * 1024,
         selection: crate::config::memory::Selection::Ladder,
         forgetting: dekopon_agent::memory_tools::Forgetting::Off,
     }

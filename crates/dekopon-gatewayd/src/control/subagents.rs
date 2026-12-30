@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use crate::{
     calls::{Caller, Parent},
-    jobs::{Jobs, Landed, MessageRefusal, Reached, To},
+    jobs::{JobOwner, Jobs, Landed, MessageRefusal},
     session::When,
 };
 use axum::{
@@ -11,26 +11,40 @@ use axum::{
     http::{Request, StatusCode},
     response::{IntoResponse, Response},
 };
-use dekopon_agent::receipt::{Sent, message_id};
+use dekopon_agent::{
+    BrokerLeg, BrokerLegError,
+    arrival::{AnswerBy, Cause, RunsAs},
+    receipt::{ReadReceipt, Sent, message_id},
+};
 use dekopon_broker_protocol::{
-    TraceParent,
+    AskedRequest, ClientError, TraceParent,
     gateway_control::{
-        MESSAGE_OPERATION, MESSAGE_PATH, MODELS_OPERATION, Refusal, RequestBody, SPAWN_OPERATION,
-        SUBAGENT_MAX_REQUEST_BYTES, SUBAGENTS_PATH, Scope, SubagentListing, SubagentModel,
+        LOGS_CAPABILITY, LOGS_OPERATION, MESSAGE_OPERATION, MESSAGE_PATH, MODELS_OPERATION,
+        Refusal, RequestBody, SPAWN_CAPABILITY, SPAWN_OPERATION, SUBAGENT_MAX_REQUEST_BYTES,
+        SUBAGENTS_PATH, Scope, SubagentListing, SubagentModel,
     },
 };
 use dekopon_core::strict_json;
-use dekopon_process::{CallBudget, JobId, SubagentId};
+use dekopon_process::JobId;
+use dekopon_shell::CapabilityInvoker as _;
 use sha2::{Digest as _, Sha256};
 use tracing::Instrument as _;
 
-use crate::children::{ChildRefusal, MODEL_NAME_BYTES, Task, named};
+use crate::{
+    calls::ParentCall,
+    children::{
+        Assignment, ChildRefusal, Destination, HelperId, LogError, MODEL_NAME_BYTES, ModelFailure,
+        Task, Undelivered, named,
+    },
+    config::ModelConfig,
+};
 
-use super::{Control, Refused, clock, refuse, text, verify, verify_get};
+use super::{Control, Refused, clock, question::Question, refuse, text, verify, verify_get};
 
 const REFUSAL_BYTES: usize = 512;
 
 pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+    let asked_in = trace_parent(request.headers());
     let scope = match verify_get(&state, request, MODELS_OPERATION).await {
         Ok(assertion) => assertion.scope,
         Err(status) => return status.into_response(),
@@ -41,10 +55,20 @@ pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<B
             "list models from a turn or a job".to_owned(),
         );
     };
+    let startable = match startable(&state, &parent, &scope, asked_in).await {
+        Ok(startable) => startable,
+        Err(error) => {
+            dekopon_core::warn_event!(event: "gateway_agent_models_failed", class: "broker", error: &error);
+            // The provider reads every 503 as the verifier's and drops its text.
+            return text(
+                StatusCode::BAD_GATEWAY,
+                "the models you can start could not be checked; try again later".to_owned(),
+            );
+        }
+    };
     let mut you = None;
-    let models = state
-        .children
-        .available(&parent)
+    let models = startable
+        .into_iter()
         .map(|model| {
             let name = model.name();
             if name == parent.model.name() {
@@ -58,6 +82,55 @@ pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<B
         })
         .collect();
     axum::Json(SubagentListing { you, models }).into_response()
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Unlisted {
+    #[error("the assertion names no provider or the call no person")]
+    Unnamed,
+    #[error("invalid spawn capability")]
+    Capability(#[from] dekopon_core::IdentifierError),
+    #[error("the broker could not be asked")]
+    Broker(#[from] ClientError),
+}
+
+fn spawn_request(state: &Control, model: &str, body: String) -> AskedRequest {
+    AskedRequest {
+        method: "POST".to_owned(),
+        url: format!("{}{SUBAGENTS_PATH}/{model}", state.verifier.audience()),
+        headers: [("content-type".to_owned(), "application/json".to_owned())].into(),
+        body,
+    }
+}
+
+async fn startable<'a>(
+    state: &Control,
+    parent: &'a ParentCall,
+    scope: &Scope,
+    asked_in: Option<TraceParent>,
+) -> Result<Vec<&'a ModelConfig>, Unlisted> {
+    let (Some(claim), Some(provider)) = (&parent.claim, &scope.provider) else {
+        return Err(Unlisted::Unnamed);
+    };
+    let models: Vec<_> = state.children.available(parent).collect();
+    let requests: Vec<_> = models
+        .iter()
+        .map(|model| spawn_request(state, model.name(), r#"{"task":"","input":""}"#.to_owned()))
+        .collect();
+    let question = Question {
+        client: state.children.client()?,
+        claim,
+        trace_parent: asked_in.unwrap_or_else(|| parent.origin.identifiers.trace_parent()),
+        invocation: scope.invocation.clone(),
+        provider: provider.clone(),
+    };
+    let spawn = SPAWN_CAPABILITY.parse()?;
+    let passes = question.passes(&spawn, &requests).await?;
+    Ok(models
+        .into_iter()
+        .zip(passes)
+        .filter_map(|(model, passes)| passes.then_some(model))
+        .collect())
 }
 
 pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
@@ -119,6 +192,8 @@ struct Message {
     text: String,
     #[serde(default)]
     steer: When,
+    #[serde(default)]
+    assets: Vec<String>,
 }
 
 impl Message {
@@ -128,7 +203,9 @@ impl Message {
 #[derive(Clone, Copy)]
 enum Target {
     Parent,
-    Subagents(To),
+    Subagent(HelperId),
+    Job(JobId),
+    Zero,
 }
 
 impl Target {
@@ -137,20 +214,22 @@ impl Target {
             let plain = text.bytes().all(|b| b.is_ascii_digit()) && !text.starts_with('0');
             plain.then(|| text.parse().ok())?
         };
-        if address == "0" {
-            return Some(Self::Parent);
+        match address {
+            "parent" => Some(Self::Parent),
+            "0" => Some(Self::Zero),
+            _ => match address.strip_prefix('s') {
+                Some(id) => Some(Self::Subagent(HelperId(number(id)?))),
+                None => Some(Self::Job(JobId::new(number(address)?))),
+            },
         }
-        Some(Self::Subagents(match address.split_once('.') {
-            None => To::All(JobId::new(number(address)?)),
-            Some((job, one)) => To::One(SubagentId::new(JobId::new(number(job)?), number(one)?)),
-        }))
     }
 
     fn address(self) -> String {
         match self {
             Self::Parent => "parent".to_owned(),
-            Self::Subagents(To::All(job)) => format!("job {job}"),
-            Self::Subagents(To::One(id)) => format!("job {id}"),
+            Self::Subagent(id) => id.to_string(),
+            Self::Job(job) => format!("job {job}"),
+            Self::Zero => "0".to_owned(),
         }
     }
 }
@@ -161,12 +240,12 @@ fn sender(caller: Caller) -> Option<String> {
         Caller::Job(job) | Caller::Subagent(Parent::Blocked(Some(job))) => {
             Some(format!("job {job}"))
         }
-        Caller::Subagent(Parent::Free(id)) => Some(format!("job {id}")),
+        Caller::Subagent(Parent::Free(id)) => Some(id.to_string()),
         Caller::Subagent(Parent::Blocked(None)) => None,
     }
 }
 
-fn trace_parent(headers: &axum::http::HeaderMap) -> Option<TraceParent> {
+pub(super) fn trace_parent(headers: &axum::http::HeaderMap) -> Option<TraceParent> {
     headers.get("traceparent")?.to_str().ok()?.parse().ok()
 }
 
@@ -182,7 +261,7 @@ fn join_trace(span: &tracing::Span, trace_parent: Option<TraceParent>) {
         )
     {
         tracing::debug!(
-            event = "gateway_subagent_trace_parent_ignored",
+            name: "gateway.subagent.trace.parent.ignored",
             error = %error,
             "gateway.subagent.trace.parent.ignored"
         );
@@ -194,8 +273,55 @@ struct Taken {
     report: String,
 }
 
+const FINISHING: &str = "the subagent is finishing. Send the message again when it ends";
+const ACCESS_CHANGED: &str = "the subagent's access changed. Check its work before starting again";
+
+async fn select_files(
+    parent: &ParentCall,
+    names: &[String],
+) -> Result<crate::asset::Selection, Unsent> {
+    use dekopon_agent::attachment::{ChatAssetRefusal, RunRefusal};
+    let mut args = Vec::with_capacity(names.len());
+    for name in names {
+        let number = dekopon_core::AssetNumber::parse(name).ok_or(Unsent::InvalidAsset)?;
+        args.push(dekopon_shell::Arg::Asset(number));
+    }
+    let Some(dekopon_shell::Arg::Asset(first)) = args.first() else {
+        return Ok(Default::default());
+    };
+    let assets = parent
+        .origin
+        .assets
+        .as_ref()
+        .ok_or(Unsent::Files(RunRefusal::File {
+            id: first.get(),
+            reason: ChatAssetRefusal::UnknownAsset,
+        }))?;
+    tokio::select! {
+        biased;
+        () = parent.tree.cancelled() => Err(Unsent::Interrupted),
+        () = tokio::time::sleep(parent.tree.remaining()) => Err(Unsent::Interrupted),
+        result = assets.select(&args) => result.map_err(Unsent::Files),
+    }
+}
+
 enum Unsent {
+    InvalidAsset,
+    Files(dekopon_agent::attachment::RunRefusal),
+    Interrupted,
+    Unavailable(HelperId),
+    Lookup(HelperId),
+    TurnEnded,
+    Changed(String, &'static str),
+    Admitted(StatusCode, String),
+    Undelivered(Undelivered),
+    SteeredHelper,
+    SpawnDenied(&'static str),
+    Check(Unlisted),
+    Child(StatusCode, String),
     Address,
+    Job(String),
+    Zero,
     Body,
     TooLong,
     Refused(MessageRefusal),
@@ -210,7 +336,23 @@ impl From<MessageRefusal> for Unsent {
 impl Unsent {
     const fn name(&self) -> &'static str {
         match self {
-            Self::Address => "invalid-address",
+            Self::Unavailable(_) => "unavailable",
+            Self::Lookup(_) => "lookup-failed",
+            Self::TurnEnded => "turn-ended",
+            Self::Changed(..) => "model-changed",
+            Self::Undelivered(Undelivered::RunningForOther(_)) => "running-for-other",
+            Self::Undelivered(Undelivered::AccessChanged) => "access-changed",
+            Self::Undelivered(Undelivered::Mailbox(crate::children::Refused::Finished)) => {
+                "finishing"
+            }
+            Self::Undelivered(Undelivered::Mailbox(crate::children::Refused::Full)) => "full",
+            Self::SteeredHelper => "steered-helper",
+            Self::SpawnDenied(_) => "spawn-denied",
+            Self::Check(_) => "check-failed",
+            Self::Child(..) | Self::Admitted(..) => "helper-failed",
+            Self::Address | Self::Job(_) | Self::Zero => "invalid-address",
+            Self::InvalidAsset | Self::Files(_) => "invalid-asset",
+            Self::Interrupted => "interrupted",
             Self::Body => "invalid-body",
             Self::TooLong => "too-long",
             Self::Refused(reason) => reason.name(),
@@ -221,8 +363,74 @@ impl Unsent {
 impl IntoResponse for Unsent {
     fn into_response(self) -> Response {
         match self {
+            Self::Unavailable(id) => text(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "no subagent {id} of yours in this chat. Find the ID under the answer or in jobs"
+                ),
+            ),
+            Self::Lookup(id) => text(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "could not check access to subagent {id}, so the message was not sent. Try again"
+                ),
+            ),
+            Self::TurnEnded => text(
+                StatusCode::REQUEST_TIMEOUT,
+                "the turn ended before the message was sent".to_owned(),
+            ),
+            Self::Changed(name, advice) => text(
+                StatusCode::CONFLICT,
+                format!("model {name} changed or is missing. {advice}"),
+            ),
+            Self::Undelivered(Undelivered::RunningForOther(id)) => text(
+                StatusCode::CONFLICT,
+                dekopon_shell::JobRefusal::RunningForOther(id).to_string(),
+            ),
+            Self::Undelivered(Undelivered::AccessChanged) => {
+                text(StatusCode::FORBIDDEN, ACCESS_CHANGED.to_owned())
+            }
+            Self::Undelivered(Undelivered::Mailbox(crate::children::Refused::Finished)) => {
+                text(StatusCode::CONFLICT, FINISHING.to_owned())
+            }
+            Self::Undelivered(Undelivered::Mailbox(crate::children::Refused::Full)) => text(
+                StatusCode::TOO_MANY_REQUESTS,
+                "the subagent has no room for another message. Try again after its next step"
+                    .to_owned(),
+            ),
+            Self::SteeredHelper => {
+                usage("the subagent has stopped. Send the message without --steer")
+            }
+            Self::SpawnDenied(advice) => text(
+                StatusCode::FORBIDDEN,
+                format!("you can't start this subagent's model. {advice}"),
+            ),
+            Self::Check(error) => {
+                dekopon_core::warn_event!(event: "gateway_pickup_check_failed", class: "broker", error: &error);
+                text(
+                    StatusCode::BAD_GATEWAY,
+                    "could not check access to the subagent's model. Try again this turn"
+                        .to_owned(),
+                )
+            }
+            Self::Child(status, line) | Self::Admitted(status, line) => text(status, line),
             Self::Address => usage(
-                "use a job number from jobs, the number a subagent's question shows, or 0 for the agent that started you",
+                "use `dekopon agent message s7 \"...\"` with the ID from `jobs` or the question, or use `parent`",
+            ),
+            Self::Zero => usage(
+                "to ask the agent that started you, use `dekopon agent message parent \"...\"`",
+            ),
+            Self::Job(hint) => text(StatusCode::BAD_REQUEST, hint),
+            Self::InvalidAsset => usage(
+                "use --asset chat-asset:1001 with a number from `asset ls` and a subagent target",
+            ),
+            Self::Files(error) => text(
+                StatusCode::BAD_REQUEST,
+                format!("{error}. Check `asset ls` or omit --asset"),
+            ),
+            Self::Interrupted => text(
+                StatusCode::REQUEST_TIMEOUT,
+                "file selection interrupted. Try again next turn".to_owned(),
             ),
             Self::Body => usage(r#"send {"text": string} with an optional boolean "steer""#),
             Self::TooLong => usage("the message is over 8192 bytes as JSON; shorten it"),
@@ -231,37 +439,169 @@ impl IntoResponse for Unsent {
     }
 }
 
+async fn current_leg(
+    state: &Control,
+    scope: &Scope,
+    parent: &Arc<ParentCall>,
+) -> Result<Option<BrokerLeg>, BrokerLegError> {
+    let client = state.children.client()?;
+    let leg = tokio::select! {
+        biased;
+        () = parent.tree.cancelled() => return Ok(None),
+        () = tokio::time::sleep(parent.tree.remaining()) => return Ok(None),
+        result = BrokerLeg::connect(client, parent.claim.clone()) => result?,
+    };
+    Ok(state
+        .calls
+        .parent(scope)
+        .filter(|live| Arc::ptr_eq(live, parent))
+        .map(|_| leg))
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "view", rename_all = "lowercase", deny_unknown_fields)]
+enum Read {
+    List {},
+    Logs {
+        id: String,
+        before: Option<std::num::NonZeroU64>,
+    },
+}
+
+pub(super) async fn logs(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
+    let asked_in = trace_parent(request.headers());
+    let (scope, bytes) = match signed_body(&state, request, LOGS_OPERATION, 1024).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let read = match decode::<Read>(&bytes) {
+        Ok(read) => read,
+        Err(error) => {
+            return text(
+                StatusCode::BAD_REQUEST,
+                format!("invalid log request: {error}. Run `dekopon agent logs --help`"),
+            );
+        }
+    };
+    let outside = || {
+        text(
+            StatusCode::NOT_FOUND,
+            "read subagent logs from a turn or a job".to_owned(),
+        )
+    };
+    let Some(parent) = state.calls.parent(&scope) else {
+        return outside();
+    };
+    let span = tracing::info_span!("gateway.subagent.logs", subagent.parent_invocation = %scope.invocation);
+    join_trace(
+        &span,
+        Some(asked_in.unwrap_or_else(|| parent.origin.identifiers.trace_parent())),
+    );
+    let lookup = current_leg(&state, &scope, &parent)
+        .instrument(span.clone())
+        .await;
+    let _entered = span.enter();
+    let current = match lookup {
+        Ok(Some(leg)) => leg,
+        Ok(None) => return outside(),
+        Err(error) => {
+            dekopon_core::warn_event!(event: "gateway_helper_lookup_failed", class: "broker", error: &error);
+            return text(
+                StatusCode::BAD_GATEWAY,
+                "could not check access to subagent logs. Try again this turn".to_owned(),
+            );
+        }
+    };
+    if !current.is_granted(LOGS_CAPABILITY) {
+        return text(
+            StatusCode::FORBIDDEN,
+            "check jobs for background answers or ask for gateway-control.agent.logs".to_owned(),
+        );
+    }
+    let histories = &state.calls.histories;
+    match read {
+        Read::List {} => text(StatusCode::OK, histories.list(&parent, &current)),
+        Read::Logs { id, before } => {
+            let Some(Target::Subagent(id)) = Target::parse(&id) else {
+                return usage("copy a subagent ID such as s7 from dekopon agent list");
+            };
+            match histories.logs(&parent, &current, id, before) {
+                Ok(page) => text(StatusCode::OK, page),
+                Err(error @ LogError::Missing(_)) => text(StatusCode::NOT_FOUND, error.to_string()),
+                Err(error @ LogError::Lost(_)) => text(StatusCode::CONFLICT, error.to_string()),
+            }
+        }
+    }
+}
+
+pub(super) fn logs_openapi() -> serde_json::Value {
+    serde_json::json!({
+        "post": {
+            "operationId": "readSubagentLogs",
+            "summary": "List subagents here or read your runs' completed steps before an optional step number",
+            "description": format!("Sign as {LOGS_OPERATION}. Each reply fits in 64 KiB."),
+            "security": [{"brokerAssertion": []}],
+            "requestBody": {
+                "required": true,
+                "content": {"application/json": {"schema": super::inline_schema::<Read>()}}
+            },
+            "responses": {
+                "200": plain("Newest subagents first or the newest page of steps in order"),
+                "400": plain("Invalid view, ID or step number"),
+                "401": {"description": "Missing, invalid, or mismatched broker assertion"},
+                "403": plain("Access refused"),
+                "404": plain("No live parent call or no such subagent in this chat"),
+                "409": plain("History unavailable"),
+                "502": plain("Authorization check failed"),
+                "503": {"description": "The verifier clock is unavailable"}
+            }
+        }
+    })
+}
+
 struct Sending {
     scope: Scope,
-    caller: Option<(Caller, CallBudget)>,
+    caller: Option<Caller>,
     target: Option<Target>,
     asked_in: Option<TraceParent>,
     span: tracing::Span,
 }
 
 impl Sending {
+    fn delivery_failed(error: dekopon_concurrency::OffloadError) -> Unsent {
+        dekopon_core::warn_event!(event: "gateway_helper_delivery_failed", class: "worker", error: &error);
+        Unsent::Child(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "message delivery was interrupted. Check the subagent's work before sending again"
+                .to_owned(),
+        )
+    }
+
     fn open(
         state: &Control,
         scope: Scope,
         target: Option<Target>,
         asked_in: Option<TraceParent>,
     ) -> Self {
-        let caller = state
-            .calls
-            .parent(&scope)
-            .map(|call| (call.origin.caller, call.tree.calls().clone()));
+        let parent = state.calls.parent(&scope);
+        let trace = asked_in.or_else(|| {
+            parent
+                .as_ref()
+                .map(|call| call.origin.identifiers.trace_parent())
+        });
+        let caller = parent.map(|call| call.origin.caller);
         let span = tracing::info_span!(
             "agent.message.send",
             agent.message.id = tracing::field::Empty,
             agent.message.route = "live",
-            agent.message.from = caller.as_ref().and_then(|(caller, _)| sender(*caller)),
+            agent.message.from = caller.and_then(sender),
             agent.message.to = target.map(Target::address),
             agent.message.bytes = tracing::field::Empty,
             agent.message.steer = tracing::field::Empty,
             agent.message.receivers = tracing::field::Empty,
             agent.message.outcome = tracing::field::Empty,
         );
-        join_trace(&span, asked_in);
+        join_trace(&span, trace);
         if let Some(context) = dekopon_telemetry::span_trace_context(&span) {
             span.record("agent.message.id", message_id(context));
         }
@@ -274,10 +614,11 @@ impl Sending {
         }
     }
 
-    async fn run(&self, jobs: &Jobs, bytes: &[u8]) -> Result<Taken, Unsent> {
+    async fn run(&self, state: &Control, bytes: &[u8]) -> Result<Taken, Unsent> {
+        let jobs = &state.children.jobs;
         let target = self.target.ok_or(Unsent::Address)?;
         let message = decode::<Message>(bytes).map_err(|error| {
-            tracing::debug!(%error, "gateway.message.invalid");
+            tracing::debug!(name: "gateway.message.invalid", %error, "gateway.message.invalid");
             Unsent::Body
         })?;
         self.span.record("agent.message.bytes", message.text.len());
@@ -293,35 +634,172 @@ impl Sending {
         }
         let sent = dekopon_telemetry::span_trace_context(&self.span)
             .map(|context| Sent::new(context, target.address()));
-        let to = match (target, &self.caller) {
-            (Target::Parent, _) => {
+        match target {
+            Target::Subagent(id) => {
+                self.pickup(state, id, message, sent)
+                    .instrument(self.span.clone())
+                    .await
+            }
+            Target::Parent if !message.assets.is_empty() => Err(Unsent::InvalidAsset),
+            Target::Parent => {
                 let landed = self.ask(jobs, message, sent).await?;
-                return Ok(Taken {
+                Ok(Taken {
                     receivers: 1,
                     report: landed.report().to_owned(),
+                })
+            }
+            Target::Zero => Err(Unsent::Zero),
+            Target::Job(job) => {
+                let call = state.calls.parent(&self.scope).ok_or(Unsent::Address)?;
+                let owner = call
+                    .claim
+                    .as_ref()
+                    .and_then(JobOwner::from_claim)
+                    .ok_or(Unsent::Address)?;
+                Err(Unsent::Job(jobs.job_hint(owner, call.origin.parent, job)))
+            }
+        }
+    }
+
+    async fn pickup(
+        &self,
+        state: &Control,
+        id: HelperId,
+        mut message: Message,
+        sent: Option<Sent>,
+    ) -> Result<Taken, Unsent> {
+        if message.text.trim().is_empty() {
+            return Err(MessageRefusal::MissingText.into());
+        }
+        let parent = state
+            .calls
+            .parent(&self.scope)
+            .ok_or(Unsent::Unavailable(id))?;
+        let current = current_leg(state, &self.scope, &parent)
+            .await
+            .map_err(|error| {
+                dekopon_core::warn_event!(event: "gateway_helper_lookup_failed", class: "broker", error: &error);
+                Unsent::Lookup(id)
+            })?
+            .ok_or(Unsent::TurnEnded)?;
+        let selection = select_files(&parent, &message.assets).await?;
+        if !selection.files.is_empty() {
+            message.text.push_str(&format!(
+                "\n\n[gateway: files shared with you: {}]",
+                selection.note()
+            ));
+        }
+        let histories = &state.calls.histories;
+        let spawn = match histories
+            .lookup(
+                id,
+                &parent,
+                crate::children::required_grant(&current).as_ref(),
+            )
+            .ok_or(Unsent::Unavailable(id))?
+        {
+            Destination::AccessChanged => {
+                return Err(Unsent::Undelivered(Undelivered::AccessChanged));
+            }
+            Destination::Live(spawn, owner) => {
+                let arrival = crate::session::FromParent {
+                    owner,
+                    selection,
+                    who: RunsAs {
+                        person: self.scope.subject.clone(),
+                        agent: self.scope.agent.clone(),
+                        cause: Cause::Asked,
+                    },
+                    text: message.text,
+                    when: message.steer,
+                    answers: AnswerBy::FinalAnswer,
+                };
+                let calls = Arc::clone(&state.calls);
+                let jobs = Arc::clone(&state.children.jobs);
+                let scope = self.scope.clone();
+                dekopon_concurrency::offload(move || {
+                    if !calls
+                        .parent(&scope)
+                        .is_some_and(|call| Arc::ptr_eq(&call, &parent))
+                    {
+                        return Err(Unsent::TurnEnded);
+                    }
+                    calls
+                        .histories
+                        .deliver(&spawn, &current, &jobs, arrival, sent.as_ref())
+                        .map_err(Unsent::Undelivered)
+                })
+                .await
+                .map_err(Self::delivery_failed)??;
+                return Ok(Taken {
+                    receivers: 1,
+                    report: format!("{id} accepted the message for its next step"),
                 });
             }
-            (Target::Subagents(_), Some((Caller::Subagent(Parent::Free(id)), calls))) => {
-                return Err(jobs.only_the_parent(id.job(), calls).into());
+            Destination::Ended(spawn) => spawn,
+            Destination::Changed(name) => {
+                return Err(Unsent::Changed(
+                    name,
+                    model_advice(state, &self.scope).await,
+                ));
             }
-            (Target::Subagents(_), Some((Caller::Subagent(Parent::Blocked(_)), _))) => {
-                return Err(MessageRefusal::NoJobs.into());
+        };
+        if let When::Interrupt = message.steer {
+            return Err(Unsent::SteeredHelper);
+        }
+        let check = async {
+            let question = Question {
+                client: state.children.client()?,
+                claim: parent.claim.as_ref().ok_or(Unlisted::Unnamed)?,
+                trace_parent: self
+                    .asked_in
+                    .unwrap_or_else(|| parent.origin.identifiers.trace_parent()),
+                invocation: self.scope.invocation.clone(),
+                provider: "gateway-control".parse()?,
+            };
+            let request = spawn_request(state, &spawn.model, spawn.body.to_string());
+            question
+                .passes(&SPAWN_CAPABILITY.parse()?, &[request])
+                .await
+                .map_err(Unlisted::Broker)
+        };
+        let passes = tokio::select! {
+            biased;
+            () = parent.tree.cancelled() => return Err(Unsent::TurnEnded),
+            () = tokio::time::sleep(parent.tree.remaining()) => return Err(Unsent::TurnEnded),
+            result = check => result.map_err(Unsent::Check)?,
+        };
+        if passes != [true] {
+            return Err(Unsent::SpawnDenied(model_advice(state, &self.scope).await));
+        }
+        if !state
+            .calls
+            .parent(&self.scope)
+            .is_some_and(|live| Arc::ptr_eq(&live, &parent))
+        {
+            return Err(Unsent::TurnEnded);
+        }
+        let receipt = sent.map(|sent| ReadReceipt::offered(sent, &self.span));
+        let task =
+            Assignment::Continue(Arc::clone(&spawn), message.text, receipt.clone(), selection);
+        let report = run_child(
+            state,
+            parent,
+            &self.scope,
+            &spawn.model,
+            task,
+            self.asked_in,
+        )
+        .await
+        .map_err(|(status, line)| {
+            if receipt.as_ref().is_some_and(ReadReceipt::was_accepted) {
+                Unsent::Admitted(status, line)
+            } else {
+                Unsent::Child(status, line)
             }
-            (Target::Subagents(to), Some((Caller::Turn | Caller::Job(_), _)) | None) => to,
-        };
-        let Reached { accepted, full } =
-            jobs.message(&self.scope, to, &message.text, message.steer, sent.as_ref())?;
-        let report = match to {
-            To::One(id) => format!("subagent {id} accepted the message"),
-            To::All(job) if full > 0 => format!(
-                "job {job}: {accepted} of {} running subagents accepted the message; {full} had no room",
-                accepted + full
-            ),
-            To::All(job) if accepted == 1 => format!("job {job}: 1 subagent accepted the message"),
-            To::All(job) => format!("job {job}: {accepted} subagents accepted the message"),
-        };
+        })?;
         Ok(Taken {
-            receivers: accepted,
+            receivers: 1,
             report,
         })
     }
@@ -332,8 +810,7 @@ impl Sending {
         message: Message,
         sent: Option<Sent>,
     ) -> Result<Landed, MessageRefusal> {
-        let caller = self.caller.as_ref().map(|(caller, _)| *caller);
-        let answer = match (caller, message.steer) {
+        let answer = match (self.caller, message.steer) {
             (Some(Caller::Subagent(Parent::Blocked(_))), When::NextStep | When::Interrupt) => {
                 return Err(MessageRefusal::ParentWaiting);
             }
@@ -368,9 +845,10 @@ pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<
     };
     let sending = Sending::open(&state, scope, target, asked_in);
     // Entering the span here would put a question's new turn in the asker's trace, where call ids repeat.
-    let sent = sending.run(&state.children.jobs, &bytes).await;
+    let sent = sending.run(&state, &bytes).await;
     let (receivers, outcome) = match &sent {
         Ok(taken) => (taken.receivers, "accepted"),
+        Err(unsent @ Unsent::Admitted(..)) => (1, unsent.name()),
         Err(unsent) => (0, unsent.name()),
     };
     sending.span.record("agent.message.receivers", receivers);
@@ -383,17 +861,10 @@ pub(super) async fn message(State(state): State<Arc<Control>>, request: Request<
 
 fn refused(reason: &MessageRefusal) -> Response {
     let status = match reason {
-        MessageRefusal::NotYours(..) | MessageRefusal::NoSubagent(_) | MessageRefusal::NoParent => {
-            StatusCode::NOT_FOUND
-        }
-        MessageRefusal::NoJobs | MessageRefusal::ParentOnly | MessageRefusal::InvitationEnded => {
-            StatusCode::FORBIDDEN
-        }
-        MessageRefusal::JobEnded(_)
-        | MessageRefusal::NotStarted(_)
-        | MessageRefusal::SubagentEnded(_)
-        | MessageRefusal::ParentWaiting => StatusCode::CONFLICT,
-        MessageRefusal::Full(_) | MessageRefusal::ParentBusy => StatusCode::TOO_MANY_REQUESTS,
+        MessageRefusal::NoParent => StatusCode::NOT_FOUND,
+        MessageRefusal::InvitationEnded => StatusCode::FORBIDDEN,
+        MessageRefusal::ParentWaiting => StatusCode::CONFLICT,
+        MessageRefusal::ParentBusy => StatusCode::TOO_MANY_REQUESTS,
         MessageRefusal::MissingText | MessageRefusal::SteeredParent => StatusCode::BAD_REQUEST,
     };
     text(status, reason.to_string())
@@ -416,7 +887,7 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
     let Some(model) = model else {
         return text(
             StatusCode::NOT_FOUND,
-            "unknown model; run `dekopon agent models`".to_owned(),
+            format!("unknown model. {}", model_advice(&state, &scope).await),
         );
     };
     let Ok(task) = decode::<Task>(&bytes) else {
@@ -430,92 +901,161 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
             "spawn a subagent from a turn or a job".to_owned(),
         );
     };
-    let span = tracing::info_span!(
-        "gateway.subagent",
-        subagent.model = %model,
-        subagent.parent_invocation = %scope.invocation,
-        subagent.outcome = tracing::field::Empty,
+    let selection = match select_files(&parent, &task.assets).await {
+        Ok(files) => files,
+        Err(error) => return error.into_response(),
+    };
+    let body = match String::from_utf8(bytes.to_vec()) {
+        Ok(body) => body,
+        Err(error) => {
+            tracing::debug!(name: "gateway.spawn.encoding", %error, "gateway.spawn.encoding");
+            return usage("send the task and input as UTF-8");
+        }
+    };
+    match run_child(
+        &state,
+        parent,
+        &scope,
+        &model,
+        Assignment::Start(task, body, selection),
+        trace_parent,
+    )
+    .await
+    {
+        Ok(answer) => text(StatusCode::OK, answer),
+        Err((status, line)) => text(status, line),
+    }
+}
+
+async fn run_child(
+    state: &Control,
+    parent: Arc<ParentCall>,
+    scope: &Scope,
+    model: &str,
+    task: Assignment,
+    trace_parent: Option<TraceParent>,
+) -> Result<String, (StatusCode, String)> {
+    let span = crate::children::subagent_span(
+        &parent.origin.route.agent,
+        parent.conversation_id(),
+        task.original_task(),
+        model,
+        &scope.invocation,
     );
     join_trace(&span, trace_parent);
+    let continuing = match &task {
+        Assignment::Start(..) => false,
+        Assignment::Continue(..) => true,
+    };
     let outcome = state
         .children
-        .run(Arc::clone(&parent), &model, task)
+        .run(parent, model, task)
         .instrument(span.clone())
         .await;
-    span.record("subagent.outcome", outcome_name(&outcome));
-    let choices = |reason| {
-        with_choices(
-            reason,
-            state.children.available(&parent).map(|model| model.name()),
-        )
-    };
     let (status, line) = match outcome {
-        Ok(answer) => return text(StatusCode::OK, answer),
+        Ok(answer) => return Ok(answer),
+        Err(ChildRefusal::Unavailable) => (
+            StatusCode::NOT_FOUND,
+            "subagent unavailable. Find the ID under the answer or in jobs".to_owned(),
+        ),
+        Err(ChildRefusal::RunningForOther(id)) => (
+            StatusCode::CONFLICT,
+            dekopon_shell::JobRefusal::RunningForOther(id).to_string(),
+        ),
+        Err(ChildRefusal::Finishing) => (StatusCode::CONFLICT, FINISHING.to_owned()),
+        Err(ChildRefusal::AccessChanged) => (StatusCode::FORBIDDEN, ACCESS_CHANGED.to_owned()),
         Err(ChildRefusal::UnknownModel) => (
             StatusCode::NOT_FOUND,
-            choices(format!("unknown model {model}")),
+            format!(
+                "unknown model {model}. {}",
+                model_advice(state, scope).await
+            ),
         ),
         Err(ChildRefusal::UnbudgetedModel) => (
             StatusCode::CONFLICT,
-            choices(format!("unbudgeted model {model}")),
+            format!(
+                "unbudgeted model {model}. {}",
+                model_advice(state, scope).await
+            ),
         ),
-        Err(ChildRefusal::Busy) => (StatusCode::TOO_MANY_REQUESTS, "busy".to_owned()),
-        Err(ChildRefusal::OverBudget(refusal)) => (StatusCode::BAD_GATEWAY, refusal.to_string()),
-        Err(ChildRefusal::FailedAtEffort { effort, words }) => {
-            const ADVICE: &str = "; if that is about the level, try another or leave out --effort";
-            const ROOM: usize = REFUSAL_BYTES - ADVICE.len();
-            let mut line = format!("{model} failed at effort {}: HTTP 400:", effort.label());
-            for word in words.split_whitespace() {
-                line.push(' ');
-                line.push_str(word);
-                if line.len() > ROOM {
-                    line.truncate(line.floor_char_boundary(ROOM - '…'.len_utf8()));
-                    line.push('…');
-                    break;
+        Err(ChildRefusal::Busy) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "the gateway has no room for another subagent right now, so this one didn't start. `jobs` shows your background work".to_owned(),
+        ),
+        Err(ChildRefusal::OverBudget(refusal, Ok(_))) if continuing => (
+            StatusCode::BAD_GATEWAY,
+            format!("message kept; the model request was refused: {refusal}"),
+        ),
+        Err(ChildRefusal::OverBudget(refusal, _)) => (StatusCode::BAD_GATEWAY, refusal.to_string()),
+        Err(ChildRefusal::Model { pickup, failure }) => {
+            let prefix = match pickup {
+                Ok(id) => format!("{id}: "),
+                Err(reason) => {
+                    format!("Cannot continue: {reason}. Check its work before starting again. ")
                 }
-            }
-            line.push_str(ADVICE);
+            };
+            let line = match failure {
+                ModelFailure::Other(reason) => format!("{prefix}{reason}"),
+                ModelFailure::AtEffort { effort, words } => {
+                    const ADVICE: &str =
+                        "; if that is about the level, try another or leave out --effort";
+                    const ROOM: usize = REFUSAL_BYTES - ADVICE.len();
+                    let mut line = format!(
+                        "{prefix}{model} failed at effort {}: HTTP 400:",
+                        effort.label()
+                    );
+                    for word in words.split_whitespace() {
+                        line.push(' ');
+                        line.push_str(word);
+                        if line.len() > ROOM {
+                            line.truncate(line.floor_char_boundary(ROOM - '…'.len_utf8()));
+                            line.push('…');
+                            break;
+                        }
+                    }
+                    line.push_str(ADVICE);
+                    line
+                }
+            };
             (StatusCode::BAD_GATEWAY, line)
         }
         Err(ChildRefusal::Failed(reason)) => (StatusCode::BAD_GATEWAY, reason),
+        Err(ChildRefusal::Steps(maximum)) => (
+            StatusCode::BAD_GATEWAY,
+            dekopon_agent::prompt::PromptError::MaxSteps { maximum }.to_string(),
+        ),
+        Err(ChildRefusal::Stopped(pickup)) => (
+            StatusCode::BAD_GATEWAY,
+            match pickup {
+                Ok(id) => format!("subagent {id} stopped. Check its work before starting again."),
+                Err(reason) => format!(
+                    "subagent stopped. Cannot continue: {reason}. Check its work before starting again."
+                ),
+            },
+        ),
         Err(ChildRefusal::Cancelled) => (StatusCode::BAD_GATEWAY, "cancelled".to_owned()),
         Err(ChildRefusal::Deadline(after)) => (
             StatusCode::GATEWAY_TIMEOUT,
             format!("deadline after {} s", after.as_secs()),
         ),
     };
-    text(status, refusal_line(line))
+    Err((status, refusal_line(line)))
 }
 
-fn with_choices<'a>(mut line: String, names: impl Iterator<Item = &'a str>) -> String {
-    let mut names = names.peekable();
-    if names.peek().is_none() {
-        line.push_str("; no models available, so do the work yourself");
-        return line;
-    }
-    line.push_str("; you can use ");
-    let mut separator = "";
-    while let Some(name) = names.next() {
-        if line.len() + separator.len() + name.len() > REFUSAL_BYTES {
-            let mut omitted = 1 + names.count();
-            loop {
-                let suffix = format!(" and {omitted} more in `dekopon agent models`");
-                if line.len() + suffix.len() <= REFUSAL_BYTES {
-                    line.push_str(&suffix);
-                    return line;
-                }
-                let Some(last) = line.rfind(", ") else {
-                    return line;
-                };
-                line.truncate(last);
-                omitted += 1;
+async fn model_advice(state: &Control, scope: &Scope) -> &'static str {
+    let leg = match state.calls.parent(scope) {
+        Some(parent) => match current_leg(state, scope, &parent).await {
+            Ok(leg) => leg,
+            Err(error) => {
+                dekopon_core::warn_event!(event: "gateway_helper_lookup_failed", class: "broker", error: &error);
+                None
             }
-        }
-        line.push_str(separator);
-        line.push_str(name);
-        separator = ", ";
-    }
-    line
+        },
+        None => None,
+    };
+    dekopon_broker_protocol::gateway_control::model_advice(|id| {
+        leg.is_some_and(|leg| leg.is_granted(id))
+    })
 }
 
 fn refusal_line(mut line: String) -> String {
@@ -524,19 +1064,6 @@ fn refusal_line(mut line: String) -> String {
         line.push('…');
     }
     line.replace(crate::config::LINE_BREAKS, " ")
-}
-
-const fn outcome_name(outcome: &Result<String, ChildRefusal>) -> &'static str {
-    match outcome {
-        Ok(_) => "answer",
-        Err(ChildRefusal::UnknownModel) => "unknown-model",
-        Err(ChildRefusal::UnbudgetedModel) => "unbudgeted-model",
-        Err(ChildRefusal::Busy) => "busy",
-        Err(ChildRefusal::OverBudget(_)) => "over-budget",
-        Err(ChildRefusal::Deadline(_)) => "deadline",
-        Err(ChildRefusal::Cancelled) => "cancelled",
-        Err(ChildRefusal::FailedAtEffort { .. } | ChildRefusal::Failed(_)) => "failed",
-    }
 }
 
 pub(super) fn usage(reason: &'static str) -> Response {
@@ -554,26 +1081,28 @@ pub(super) fn message_openapi() -> serde_json::Value {
     serde_json::json!({
         "post": {
             "operationId": "messageSubagents",
-            "summary": "Message every running subagent of your job, one of them, or the agent that started you as job 0",
-            "description": format!("Sign as {MESSAGE_OPERATION}. Text must be nonblank and at most {} bytes as a JSON string. Set steer to interrupt a subagent's model reply. Scripts finish first. A message to 0 starts a turn when none is running.", Message::MAX_JSON_BYTES),
+            "summary": "Message a running or ended subagent or your parent",
+            "description": format!("Sign as {MESSAGE_OPERATION}. Text must be nonblank and at most {} bytes as a JSON string. Set steer to interrupt a subagent's model reply. Scripts finish first. A message to parent starts a turn when none is running.", Message::MAX_JSON_BYTES),
             "security": [{"brokerAssertion": []}],
             "parameters": [{
                 "name": "job", "in": "path", "required": true,
-                "description": "3 is every running subagent of job 3, 3.482913 is one of them",
-                "schema": {"type": "string", "pattern": r"^(0|[1-9][0-9]*(\.[1-9][0-9]*)?)$"}
+                "description": "Use the subagent ID shown in jobs, its answer or its question, or parent for the agent that started you.",
+                "schema": {"type": "string", "pattern": r"^(parent|s[1-9][0-9]*)$"}
             }],
             "requestBody": {
                 "required": true,
                 "content": {"application/json": {"schema": super::inline_schema::<Message>()}}
             },
             "responses": {
-                "200": plain("Count accepted and any partial refusal, or when the parent agent reads it"),
+                "200": plain("Subagent answer, acceptance for its next step, or when the parent agent reads it"),
                 "400": plain("Invalid address or message"),
                 "401": {"description": "Missing, invalid, or mismatched broker assertion"},
-                "403": plain("Subagents cannot message jobs, or the invitation has ended"),
-                "404": plain("No such job for this person and conversation, no such subagent, or no parent agent"),
-                "409": plain("The job or its subagent is not running, or the parent agent is waiting for it"),
-                "429": plain("All running subagents have full queues, or the parent agent takes no messages"),
+                "403": plain("Subagent access refused or invitation ended"),
+                "404": plain("No such subagent or parent agent for this person and conversation"),
+                "409": plain("The subagent is finishing, its model changed or the parent agent is waiting for it"),
+                "429": plain("No free subagent thread, the queue is full or the parent agent takes no messages"),
+                "502": plain("Subagent or authorization check failed"),
+                "504": plain("Subagent deadline"),
                 "503": {"description": "The verifier clock is unavailable"}
             }
         }
@@ -663,34 +1192,9 @@ async fn the_spawn_command_accepts_the_same_model_segments_as_the_listener() {
 }
 
 #[test]
-fn refusals_keep_whole_choices_and_the_next_step_in_one_provider_line() {
-    let models: Vec<_> = (0..40).map(|i| format!("{i:064}")).collect();
-    for reason in [
-        format!("unknown model {}", "x".repeat(64)),
-        format!("unbudgeted model {}", "x".repeat(64)),
-    ] {
-        let line = with_choices(reason, models.iter().map(String::as_str));
-        assert!(line.len() <= 512);
-        assert_eq!(line.lines().count(), 1);
-        let (visible, suffix) = line.split_once(" and ").unwrap();
-        let names = visible
-            .split_once("; you can use ")
-            .unwrap()
-            .1
-            .split(", ")
-            .collect::<Vec<_>>();
-        assert_eq!(names, models[..names.len()]);
-        assert_eq!(
-            suffix,
-            format!("{} more in `dekopon agent models`", 40 - names.len())
-        );
-    }
+fn refusals_fit_in_one_provider_line() {
     let line = refusal_line("issue\r\n€ ".repeat(512));
     assert!(line.len() <= 512);
     assert_eq!(line.lines().count(), 1);
     assert!(line.ends_with('…'));
-    assert_eq!(
-        with_choices("unknown".into(), std::iter::empty()),
-        "unknown; no models available, so do the work yourself"
-    );
 }

@@ -8,34 +8,38 @@ const WAIT: Duration = Duration::from_secs(30);
 const DAY: u64 = 86_400;
 
 pub(super) fn configure_broker(config: &mut Value, policies: &mut String, api: Option<&str>) {
+    config["rooms"] = json!({
+        "team":{"transport":"acme-chat","id":"cteam","use":{"team":["read"]}},
+        "personal":{"transport":"acme-chat","id":"dalice","use":{"alice":["read","extra"]}}
+    });
     config["principals"]["random-space"] =
         json!({"subjects":["drn:fauxlack:channel:acme:crandom"]});
+    let mut checks = vec![
+        "cli-probe.upper",
+        "gateway-actions.check-watch",
+        "gateway-actions.deliver-wake",
+    ];
+    if let Some(api) = api {
+        configure_gh(config, policies, api, &["gh.issue.list"]);
+        checks.push("gh.issue.list");
+    }
+    config["actionGroups"]["ops:checks"] = json!(checks);
     policies.push_str(&format!(r#"
 @id("digest-space-write")
 permit(principal == Dekopon::Principal::"team", action == Dekopon::Action::"http-probe.purge", resource == Dekopon::Provider::"http-probe") when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
+@id("probe-commands")
+forbid(principal, action, resource)
+when {{ context has startedBy && context.startedBy == "probe" }}
+unless {{
+    action in Dekopon::Action::"ops:checks" ||
+    action == Dekopon::Action::"agent.prompt" ||
+    action == Dekopon::Action::"secret.use"
+}};
 @id("digest-other-space-prompt")
 permit(principal == Dekopon::Principal::"random-space", action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"{AGENT}") when {{ context.via == "{GATEWAY_PRINCIPAL}" }};
 @id("digest-other-space-read")
 permit(principal == Dekopon::Principal::"random-space", action == Dekopon::Action::"cli-probe.upper", resource == Dekopon::Provider::"cli-probe") when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
 "#));
-    if let Some(api) = api {
-        config["providers"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!(provider("gh")));
-        config["providerSettings"]["gh"] = json!({"baseUrl":format!("{api}/api/v3")});
-        let authority = reqwest::Url::parse(api).unwrap().authority().to_owned();
-        config["capabilities"]["gh"] = json!({
-            "constraints":{"timeoutMs":30000,"http":{"allowedHosts":[authority],"allowedMethods":["GET"],"maxRequests":1,"maxRequestBytes":16384,"maxResponseBytes":65536,"allowPlaintextLoopback":true}},
-            "capabilities":{"gh.issue.list":{}}
-        });
-        for principal in ["alice", "team"] {
-            policies.push_str(&format!(r#"
-@id("digest-{principal}-read")
-permit(principal == Dekopon::Principal::"{principal}", action == Dekopon::Action::"gh.issue.list", resource == Dekopon::Provider::"gh") when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
-"#));
-        }
-    }
 }
 
 async fn boot_digests(
@@ -334,6 +338,25 @@ async fn channel_schedule_and_watch_wakes_run_as_space_while_dm_wakes_remain_per
             .text,
             "Fresh."
         );
+        let grant = if container == "cteam" {
+            "dekopon-broker-tools..team..read..room..team"
+        } else {
+            "dekopon-broker-tools..alice..read..room..personal"
+        };
+        assert_eq!(
+            audit
+                .capture
+                .events_where(
+                    "dekopon_broker",
+                    &[
+                        ("turn.started_by", "wake"),
+                        ("decision.point", "invocation"),
+                        ("policy.ids", grant)
+                    ]
+                )
+                .len(),
+            1
+        );
         if container == "cteam" {
             assert_space_read(&audit, "cli-probe.upper", "wake", root.id());
         } else {
@@ -499,7 +522,7 @@ async fn another_mapped_participant_manages_all_channel_wake_actions_but_other_c
     );
     assert_eq!(
         fixture.tool_result("outside-list"),
-        "No pending wakes.\n\nReminders set in other chats aren't listed here.\n[exit code: 0]"
+        "No pending wakes.\n\nReminders set in other chats aren't listed here.\nUse wake subscriptions to see GitHub watches.\n[exit code: 0]"
     );
     assert_eq!(
         fixture.tool_result("outside-cancel"),
@@ -516,7 +539,7 @@ async fn another_mapped_participant_manages_all_channel_wake_actions_but_other_c
     );
     assert_eq!(
         fixture.tool_result("dm-list"),
-        "No pending wakes.\n[exit code: 0]"
+        "No pending wakes.\nUse wake subscriptions to see GitHub watches.\n[exit code: 0]"
     );
     assert_eq!(
         fixture.tool_result("dm-cancel"),
@@ -706,7 +729,7 @@ async fn a_digest_whose_channel_got_another_agent_says_so_once_and_starts_no_mod
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unattended_digest_cannot_cancel_itself_and_renew_its_fixed_horizon() {
+async fn the_probe_fence_prevents_a_digest_renewing_its_own_horizon() {
     let audit = Audit::exclusive().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let call = request("digest", "probe upper --text waiting | jq -r .text");
@@ -892,7 +915,7 @@ forbid(principal, action == Dekopon::Action::"gateway-actions.deliver-wake", res
             }
         }
         write_owner_only(&path, &serde_json::to_vec(&config).unwrap());
-        wait_gateway_fields(&audit, &[("event", "gateway_reload_applied")]).await;
+        wait_gateway_fields(&audit, &[("message", "gateway.reload.applied")]).await;
         let model_requests = Arc::clone(&fixture.model_requests);
         hold.release();
         fixture.shutdown().await;
@@ -906,7 +929,7 @@ forbid(principal, action == Dekopon::Action::"gateway-actions.deliver-wake", res
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fired_digest_cannot_write_and_can_decline_after_reads() {
+async fn a_fired_digest_obeys_the_probe_fence_and_can_decline_after_reads() {
     use dekopon_broker_protocol::{
         Attestation, BrokerClient, ChatScopeClaim, InvocationOutcome, InvocationRequest,
         TraceParent, Trigger,
@@ -1024,7 +1047,7 @@ async fn a_fired_digest_cannot_write_and_can_decline_after_reads() {
         .await
         .unwrap();
     assert_eq!(refused.result.outcome, InvocationOutcome::Denied);
-    assert_eq!(refused.result.error.as_deref(), Some("probe-write"));
+    assert_eq!(refused.result.error.as_deref(), Some("policy-denied"));
     assert_eq!(trigger, Trigger::Probe);
     assert_eq!(root.thread().transcript().authors(), ["ualice", "udekopon"]);
     fixture.shutdown().await;
@@ -1040,9 +1063,9 @@ async fn a_channel_repeat_baselines_as_the_space_and_a_reminder_needs_no_script(
         vec![
             bash_tool_call(
                 "check",
-                "wake every 10m 'check builds' --script 'probe upper --text waiting | jq -r .text'",
+                "wake every 10m 'check builds' --asked --script 'probe upper --text waiting | jq -r .text'",
             ),
-            bash_tool_call("reminder", "wake every 15m stretch"),
+            bash_tool_call("reminder", "wake every 15m stretch --asked"),
             bash_tool_call("pending", "wake list"),
             final_answer("Set."),
         ],

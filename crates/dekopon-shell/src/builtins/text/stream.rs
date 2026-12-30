@@ -439,11 +439,16 @@ mod tests {
                 | Builtin::TestBracket
                 | Builtin::True
                 | Builtin::False
+                | Builtin::Record
                 | Builtin::Ask
                 | Builtin::Wake
                 | Builtin::Progress
                 | Builtin::Sleep
                 | Builtin::Cat
+                | Builtin::Command
+                | Builtin::Type
+                | Builtin::Nl
+                | Builtin::Tr
                 | Builtin::Jobs
                 | Builtin::Wait
                 | Builtin::Kill
@@ -678,11 +683,16 @@ mod tests {
                 | Builtin::TestBracket
                 | Builtin::True
                 | Builtin::False
+                | Builtin::Record
                 | Builtin::Ask
                 | Builtin::Wake
                 | Builtin::Progress
                 | Builtin::Sleep
                 | Builtin::Cat
+                | Builtin::Command
+                | Builtin::Type
+                | Builtin::Nl
+                | Builtin::Tr
                 | Builtin::Jobs
                 | Builtin::Wait
                 | Builtin::Kill

@@ -140,17 +140,6 @@ impl Messages {
     }
 }
 
-fn newest(messages: &[ModelMessage], limit: usize) -> Option<usize> {
-    messages
-        .iter()
-        .take(limit)
-        .rposition(|message| match message {
-            ModelMessage::User { .. } | ModelMessage::ToolResults { .. } => true,
-            ModelMessage::Journal { message } => message.cacheable(),
-            ModelMessage::Assistant { .. } | ModelMessage::System { .. } => false,
-        })
-}
-
 pub(super) async fn encode(
     model: &str,
     request: GenerateRequest<'_>,
@@ -208,13 +197,9 @@ pub(super) async fn encode(
         body.raw(b"]");
     }
     body.raw(br#","messages":["#);
-    let stable = request
-        .options
-        .stable_prefix()
-        .and_then(|end| newest(request.messages, end));
-    let last = newest(request.messages, usize::MAX);
+    let checkpoints = request.cache_messages();
     for (index, message) in remaining {
-        let cache = if Some(index) == stable || Some(index) == last {
+        let cache = if checkpoints.contains(&Some(index)) {
             CACHE
         } else {
             b""

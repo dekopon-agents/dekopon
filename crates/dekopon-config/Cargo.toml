@@ -2,6 +2,7 @@
 name = "dekopon-config"
 description = "Local YAML and JSON configuration discovery, loading, and validation for Dekopon"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

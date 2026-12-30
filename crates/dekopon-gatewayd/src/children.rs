@@ -3,9 +3,7 @@ use std::{sync::Arc, time::Duration};
 use dekopon_agent::{
     BrokerLeg, ShellRuntime,
     arrival::AnswerBy,
-    prompt::{
-        PromptError, PromptLimits, PromptOutcome, SessionInputs, line_under, run_prompt_session,
-    },
+    prompt::{PromptError, PromptLimits, PromptOutcome, SessionInputs, run_prompt_session},
 };
 use dekopon_broker_protocol::{BrokerClient, ClientError, gateway_control::MESSAGE_CAPABILITY};
 use dekopon_core::{Effort, RemoteText};
@@ -18,7 +16,7 @@ use dekopon_process::{Limits as ShellLimits, ShellThreads};
 use dekopon_shell::CapabilityInvoker as _;
 
 use crate::{
-    calls::{Caller, LiveCalls, Origin, Parent, ParentCall, Watch},
+    calls::{Caller, LiveCalls, Origin, Parent, ParentCall, TurnCalls},
     config::{ModelConfig, ResolvedBroker},
     jobs::MayAsk,
     metering::{ChatProviderGovernor, Reports},
@@ -49,6 +47,8 @@ const ANSWER_CUT: &str = "\n[gateway: the answer was cut at the size limit]";
 pub(crate) struct Task {
     task: String,
     input: String,
+    #[serde(default)]
+    pub(crate) assets: Vec<String>,
     #[serde(
         default,
         deserialize_with = "requested_effort",
@@ -72,16 +72,39 @@ fn requested_effort<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Debug)]
 pub(crate) enum ChildRefusal {
+    Unavailable,
+    AccessChanged,
+    Finishing,
+    RunningForOther(HelperId),
     UnknownModel,
     UnbudgetedModel,
     Busy,
-    OverBudget(Refusal),
+    OverBudget(Refusal, Result<HelperId, Unavailable>),
     Deadline(Duration),
+    Steps(u32),
     Cancelled,
-    FailedAtEffort { effort: Effort, words: RemoteText },
+    Stopped(Result<HelperId, Unavailable>),
+    Model {
+        pickup: Result<HelperId, Unavailable>,
+        failure: ModelFailure,
+    },
     Failed(String),
 }
 
+#[derive(Debug)]
+pub(crate) enum ModelFailure {
+    AtEffort { effort: Effort, words: RemoteText },
+    Other(String),
+}
+
+mod pickup;
+pub(crate) use pickup::{
+    Assignment, Destination, HelperId, HelperTurn, Histories, LogError, Unavailable, Undelivered,
+    Viewer, required_grant,
+};
+
+mod report;
+pub(crate) use report::subagent_span;
 mod subagent;
 pub(crate) use subagent::{Refused, Subagent};
 
@@ -130,8 +153,20 @@ impl Children {
         &self,
         parent: Arc<ParentCall>,
         model: &str,
-        task: Task,
+        task: Assignment,
     ) -> Result<String, ChildRefusal> {
+        let outcome = self.execute(parent, model, task).await;
+        let ending = report::Ending::of(&outcome);
+        ending.record(&tracing::Span::current());
+        outcome.map(|result| bounded(result.answer, ANSWER_LIMIT))
+    }
+
+    async fn execute(
+        &self,
+        parent: Arc<ParentCall>,
+        model: &str,
+        task: Assignment,
+    ) -> Result<PromptOutcome, ChildRefusal> {
         let config = parent
             .origin
             .routes
@@ -145,26 +180,51 @@ impl Children {
         {
             return Err(ChildRefusal::UnbudgetedModel);
         }
-        let budget = parent
-            .tree
-            .remaining()
-            .min(self.broker.frame.io_timeout)
-            .saturating_sub(CUTOFF_MARGIN);
+        let window = parent.tree.remaining().min(self.broker.frame.io_timeout);
+        let budget = window.saturating_sub(CUTOFF_MARGIN);
         if budget.is_zero() {
             return Err(ChildRefusal::Deadline(budget));
         }
-        let cutoff = tokio::time::Instant::now() + budget;
+        let start = tokio::time::Instant::now();
+        let cutoff = start + budget;
         let ticket = self
             .owner
             .reserve(&self.threads)
             .map_err(|_full| ChildRefusal::Busy)?;
-        let running = Subagent::start(model, cutoff.into_std(), budget);
-        tokio::select! {
+        let id = task.id()?;
+        let durable = self.calls.histories.for_turn(parent.origin.route.memory);
+        let running = Subagent::launch(
+            id,
+            model,
+            task.original_task(),
+            cutoff.into_std(),
+            budget,
+            durable,
+        );
+        let child = self.child(&parent, config, task, ticket, &running);
+        tokio::pin!(child);
+        let outcome = tokio::select! {
             biased;
             () = parent.tree.cancelled() => Err(ChildRefusal::Cancelled),
-            () = tokio::time::sleep_until(cutoff) => Err(ChildRefusal::Deadline(budget)),
-            answer = self.child(&parent, config, task, ticket, &running) => answer,
+            () = tokio::time::sleep_until(cutoff) => {
+                running.child.cancel(subagent::CancelledBy::Deadline);
+                if running.child.started.get().is_some() {
+                    // The shell returns completed failures on cancellation, so leave half the margin for the reply.
+                    let drain = tokio::time::timeout_at(cutoff + CUTOFF_MARGIN / 2, child);
+                    match dekopon_concurrency::wait("subagent.cutoff", drain).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(reason)) => tracing::debug!(name: "subagent.stopped.at.cutoff", ?reason, "subagent.stopped.at.cutoff"),
+                        Err(error) => tracing::debug!(name: "subagent.still.stopping.at.cutoff", %error, "subagent.still.stopping.at.cutoff"),
+                    }
+                }
+                Err(ChildRefusal::Deadline(budget))
+            },
+            answer = &mut child => answer,
+        };
+        if let Some(run) = running.child.started.get() {
+            run.report(&running.child, &outcome, start.elapsed());
         }
+        outcome
     }
 
     pub(crate) fn client(&self) -> Result<BrokerClient, ClientError> {
@@ -175,59 +235,87 @@ impl Children {
         )
     }
 
-    async fn child(
+    async fn runtime(
         &self,
         parent: &ParentCall,
+        origin: Origin,
         config: Arc<ModelConfig>,
-        task: Task,
-        ticket: Ticket,
         running: &subagent::Running,
-    ) -> Result<String, ChildRefusal> {
-        let helper = parent.origin.tally.helper();
-        let mut client = self.client().map_err(failed)?;
-        if let Some(work) = &parent.work {
-            client.set_work_sink(work.clone());
-        }
-        let calls = parent.tree.calls().clone();
-        let caller = parent
-            .origin
-            .caller
-            .child(|job| self.jobs.number_subagent(job))
-            .ok_or(ChildRefusal::Cancelled)?;
-        let leg = BrokerLeg::connect(client, parent.claim.clone())
+        run: &crate::jobs::ScopedRun,
+    ) -> Result<ShellRuntime<BrokerLeg>, ChildRefusal> {
+        let client = self.client().map_err(failed)?;
+        let mut invoker = BrokerLeg::connect(client, parent.claim.clone())
             .await
             .map_err(failed)?
-            .with_identifiers(parent.origin.identifiers.clone())
-            .with_cancel_signal(running.signal.clone())
-            .with_call_watch(Watch::child(
-                Arc::clone(&self.calls),
-                Arc::new(Origin {
-                    caller,
-                    tally: Arc::clone(&helper.tally),
-                    ..(*parent.origin).clone()
-                }),
-                Arc::clone(&config),
-            ));
-        let may_ask = match caller {
-            Caller::Subagent(Parent::Free(_)) if leg.is_granted(MESSAGE_CAPABILITY) => {
-                MayAsk::Granted(calls.clone())
-            }
-            Caller::Turn | Caller::Job(_) | Caller::Subagent(_) => MayAsk::Ungranted,
-        };
-        let route = &parent.origin.route;
-        let limits = PromptLimits {
-            max_steps: route.limits.max_steps,
-            max_capability_calls: calls.maximum(),
-        };
-        let runtime = ShellRuntime {
-            invoker: leg,
+            .with_identifiers(origin.identifiers.clone())
+            .with_role(dekopon_agent::AgentRole::Subagent)
+            .with_cancel_signal(running.signal.clone());
+        if let Some(assets) = &origin.assets {
+            invoker =
+                invoker.with_chat_asset_inputs(dekopon_agent::attachment::ChatAssetInputs::new(
+                    Arc::<crate::asset::SessionAssets>::clone(assets),
+                ));
+        }
+        let calls = TurnCalls::for_child(Arc::clone(&self.calls), &origin, config);
+        let invoker = invoker.with_call_watch(calls.bound(
+            &origin.identifiers,
+            &origin.route,
+            origin.progress.as_ref(),
+        ));
+        let invoker = crate::jobs::JobContext::for_helper(
+            run,
+            parent,
+            self.broker.clone(),
+            calls,
+            running.signal.clone(),
+        )
+        .ok_or(ChildRefusal::Unavailable)?
+        .bind(invoker);
+        let calls = parent.tree.calls().clone();
+        Ok(ShellRuntime {
+            invoker,
             limits: ShellLimits {
                 max_capability_calls: calls.maximum(),
-                timeout: route.script_timeout,
+                timeout: parent.origin.route.script_timeout,
                 ..ShellLimits::default()
             },
             calls,
             threads: self.threads.clone(),
+        })
+    }
+
+    async fn child(
+        &self,
+        parent: &Arc<ParentCall>,
+        config: Arc<ModelConfig>,
+        task: Assignment,
+        ticket: Ticket,
+        running: &subagent::Running,
+    ) -> Result<PromptOutcome, ChildRefusal> {
+        let helper = parent.origin.tally.helper();
+        let caller = parent.origin.caller.child(running.child.id);
+        let assets = parent
+            .origin
+            .assets
+            .as_ref()
+            .map(|assets| Arc::new(assets.helper(&config, running.signal.clone())));
+        let origin = Origin {
+            assets: assets.clone(),
+            caller,
+            parent: Some(running.child.id),
+            notes: Arc::clone(&running.child.notes),
+            tally: Arc::clone(&helper.tally),
+            ..(*parent.origin).clone()
+        };
+        let run = crate::jobs::ScopedRun::new(Arc::clone(&self.jobs), Some(running.child.id));
+        let runtime = self
+            .runtime(parent, origin, Arc::clone(&config), running, &run)
+            .await?;
+        let may_ask = may_ask(caller, &runtime);
+        let route = &parent.origin.route;
+        let limits = PromptLimits {
+            max_steps: route.limits.max_steps,
+            max_capability_calls: runtime.calls.maximum(),
         };
         let instructions = runtime
             .invoker
@@ -235,16 +323,16 @@ impl Children {
         let skills = Arc::clone(&route.skills);
         let agent = route.agent.clone();
         // The child's model call names the parent's conversation, so the thread's cost includes it.
-        let mut options = CompletionOptions::default()
-            .with_live_text(LiveText::Hidden)
-            .with_effort(task.effort)
-            .with_prompt_cache_key(crate::cache_key::for_subagent().map_err(failed)?);
+        let mut options = CompletionOptions::default().with_live_text(LiveText::Hidden);
         if let Some(chat) = parent.claim.as_ref().and_then(|claim| claim.scope.as_ref()) {
-            options = options.with_session(agent.clone(), session_conversation(&chat.conversation));
+            options = options.with_session(
+                agent.clone(),
+                session_conversation(&chat.conversation, parent.conversation_id()),
+            );
         }
         let models = Arc::clone(&self.models);
         let metering = Arc::clone(&self.metering);
-        let model_runtime = tokio::runtime::Handle::current();
+        let rt = tokio::runtime::Handle::current();
         let span = tracing::Span::current();
         if let Some(progress) = &parent.origin.progress {
             progress.child_started(config.name());
@@ -255,37 +343,82 @@ impl Children {
         };
         let jobs = Arc::clone(&self.jobs);
         let child = Arc::clone(&running.child);
-        let (answer, upstream) = ticket
-            .spawn(Work::Turn, move || {
-                // A stopped helper's last call reports after its caller has given up, so its thread holds this.
-                let _helper = helper;
-                span.in_scope(|| {
-                    let model = models
-                        .client_bound(&config, model_runtime, child.model_watch())
-                        .map_err(failed)?;
-                    let model = ChatProviderGovernor::wrap(
-                        model,
-                        &metering,
-                        &agent,
-                        &config,
-                        Some(reports),
-                    );
-                    let upstream = model.model_key().upstream().to_owned();
-                    let answers = jobs.attach(caller, &child, &may_ask);
-                    let prompt = prompt(task, answers);
-                    let inputs = SessionInputs::new(&prompt, limits)
-                        .with_system(instructions.as_deref())
-                        .with_skills(&skills)
-                        .with_steering(child.as_ref())
-                        .with_cancellation(child.as_ref())
-                        .with_options(&options);
-                    let (outcome, _captured) =
-                        run_prompt_session(model.as_ref(), &runtime, inputs, &[]);
-                    outcome
-                        .map(|outcome| (reported(outcome), upstream))
-                        .map_err(|error| refusal(error, options.effort))
-                })
-            })
+        let live = Arc::clone(&self.calls);
+        let owner = Arc::clone(parent);
+        let result = ticket
+            .spawn_then(
+                Work::Turn,
+                move || {
+                    // A stopped helper's last call reports after its caller has given up, so its thread holds this.
+                    let active = helper;
+                    span.in_scope(|| {
+                        let claim = owner.claim.as_ref();
+                        let model = models
+                            .client_bound(&config, rt, child.model_watch(), claim)
+                            .map_err(failed)?;
+                        let model = ChatProviderGovernor::wrap(
+                            model,
+                            &metering,
+                            &agent,
+                            &config,
+                            Some(reports),
+                        );
+                        let upstream = model.model_key().upstream().to_owned();
+                        let mut attempt = live.histories.open(
+                            task,
+                            &owner,
+                            &runtime.invoker,
+                            &child,
+                            pickup::Launch {
+                                assets: assets.as_ref(),
+                                jobs: &jobs,
+                                caller,
+                                may_ask,
+                                model: model.model_key(),
+                                tally: &active.tally,
+                                default_effort: config.effort(),
+                            },
+                        )?;
+                        let options = options
+                            .with_effort(attempt.spawn.effort)
+                            .with_prompt_cache_key(&attempt.spawn.cache_key);
+                        let save =
+                            |step: dekopon_agent::prompt::HelperStep<'_>| child.checkpoint(step);
+                        let observe = |messages: &[_]| child.log.lock().update(messages);
+                        let inputs = SessionInputs::new(&attempt.prompt, limits)
+                            .observing_checkpoint(&observe)
+                            .with_system(instructions.as_deref())
+                            .with_skills(&skills)
+                            .with_steering(child.as_ref())
+                            .with_observer(jobs.steps(caller))
+                            .with_cancellation(child.as_ref())
+                            .with_options(&options)
+                            .with_script_notes(Some(&child.notes))
+                            .with_checkpoint(&mut attempt.checkpoint)
+                            .with_step_writer(&save)
+                            .with_receipt(attempt.receipt.take());
+                        let inputs = match &assets {
+                            Some(assets) => inputs.with_assets(assets.as_ref()),
+                            None => inputs,
+                        };
+                        let outcome = run_prompt_session(model.as_ref(), &runtime, inputs, &[]).0;
+                        let usage = active.tally.usage();
+                        span.record("usage.total_tokens", usage.tokens);
+                        span.record("usage.cost", usage.dollars);
+                        let pending = live.histories.finish(attempt, child, &outcome);
+                        Ok::<_, ChildRefusal>(move || {
+                            let history = live.histories.publish(pending);
+                            Finished {
+                                outcome,
+                                upstream,
+                                effort: options.effort,
+                                history,
+                            }
+                        })
+                    })
+                },
+                |result| result.map(|publish| publish()),
+            )
             .map_err(|error| {
                 ChildRefusal::Failed(format!(
                     "the child's thread could not start: {}",
@@ -293,24 +426,56 @@ impl Children {
                 ))
             })?
             .await
-            .map_err(|_closed| ChildRefusal::Failed("the child's thread ended".to_owned()))?
-            .map_err(failed)??;
-        if let Some(progress) = &parent.origin.progress {
-            progress.child_answered(&upstream);
+            .map_err(|error| ChildRefusal::Failed(format!("the child's thread ended: {error}")))
+            .and_then(|joined| joined.map_err(failed))
+            .inspect_err(|_| {
+                running.child.note.lock().details.unavailable =
+                    Some(Unavailable::Incomplete.to_string());
+            })??;
+        if running.child.cancelled_by(subagent::CancelledBy::Stop) && !parent.tree.is_cancelled() {
+            return Err(ChildRefusal::Stopped(result.history));
         }
-        Ok(answer)
+        let outcome = result
+            .outcome
+            .map_err(|error| refusal(error, result.effort, result.history))?;
+        if let Some(progress) = &parent.origin.progress {
+            progress.child_answered(&result.upstream);
+        }
+        Ok(outcome)
     }
+}
+
+fn may_ask(caller: Caller, runtime: &ShellRuntime<BrokerLeg>) -> MayAsk {
+    match caller {
+        Caller::Subagent(Parent::Free(_)) if runtime.invoker.is_granted(MESSAGE_CAPABILITY) => {
+            MayAsk::Granted(runtime.calls.clone())
+        }
+        Caller::Turn | Caller::Job(_) | Caller::Subagent(_) => MayAsk::Ungranted,
+    }
+}
+
+struct Finished {
+    outcome: Result<PromptOutcome, PromptError>,
+    upstream: String,
+    effort: Option<Effort>,
+    history: Result<HelperId, Unavailable>,
 }
 
 fn failed(error: impl std::fmt::Display) -> ChildRefusal {
     ChildRefusal::Failed(error.to_string())
 }
 
-fn refusal(error: PromptError, requested: Option<Effort>) -> ChildRefusal {
+fn refusal(
+    error: PromptError,
+    requested: Option<Effort>,
+    pickup: Result<HelperId, Unavailable>,
+) -> ChildRefusal {
     if let PromptError::Model(InferenceError::OverBudget(refusal))
     | PromptError::OutOfTokens(refusal) = error
     {
-        ChildRefusal::OverBudget(refusal)
+        ChildRefusal::OverBudget(refusal, pickup)
+    } else if let PromptError::MaxSteps { maximum } = error {
+        ChildRefusal::Steps(maximum)
     } else if let PromptError::OutOfTime { allowed } = error {
         ChildRefusal::Deadline(allowed)
     } else if matches!(
@@ -326,13 +491,26 @@ fn refusal(error: PromptError, requested: Option<Effort>) -> ChildRefusal {
             ..
         })) = error
     {
-        ChildRefusal::FailedAtEffort { effort, words }
+        ChildRefusal::Model {
+            pickup,
+            failure: ModelFailure::AtEffort { effort, words },
+        }
+    } else if matches!(error, PromptError::Model(_) | PromptError::EmptyAnswer) {
+        ChildRefusal::Model {
+            pickup,
+            failure: ModelFailure::Other(error.to_string()),
+        }
     } else {
         failed(error)
     }
 }
 
-fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
+fn prompt(Task { task, input, .. }: Task, answers: AnswerBy, files: &str) -> String {
+    let access = if files.is_empty() {
+        "You can't see this chat's files, and a".to_owned()
+    } else {
+        format!("Files shared with you: {files}. A")
+    };
     let input = if input.is_empty() {
         String::new()
     } else {
@@ -340,7 +518,7 @@ fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
     };
     let asking = match answers {
         AnswerBy::Message => {
-            ". The agent that started you can answer a question: `dekopon agent message 0 \"...\"`. \
+            ". The agent that started you can answer a question: `dekopon agent message parent \"...\"`. \
              The answer comes at one of your next steps or not at all, and your time keeps running, \
              so carry on with what you can"
         }
@@ -348,21 +526,10 @@ fn prompt(Task { task, input, .. }: Task, answers: AnswerBy) -> String {
     };
     format!(
         "{task}{input}\n\n[gateway: your final answer goes back to the agent that started you; \
-         an answer over {ANSWER_LIMIT} bytes is cut. You can't see this chat's files, and a \
+         an answer over {ANSWER_LIMIT} bytes is cut. {access} \
          picture or file a command makes for the chat is lost, so leave those to the agent that \
          started you{asking}]"
     )
-}
-
-fn reported(outcome: PromptOutcome) -> String {
-    match outcome.limit {
-        Some(limit) => {
-            let line = limit.to_string();
-            let room = ANSWER_LIMIT.saturating_sub(line.len() + "\n\n".len());
-            line_under(&bounded(outcome.answer, room), &line)
-        }
-        None => bounded(outcome.answer, ANSWER_LIMIT),
-    }
 }
 
 fn bounded(mut answer: String, limit: usize) -> String {
@@ -384,12 +551,12 @@ pub(crate) mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use dekopon_agent::{CallStart, CallWatch as _, IdSequence, prompt::Limit};
+    use dekopon_agent::{CallStart, IdSequence, prompt::Limit};
     use dekopon_broker_protocol::{
-        Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
-        Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits, LeftWork,
-        ProtocolVersion, RequestEnvelope, ResponseEnvelope, RunOutcome, Trigger, WorkPhase,
-        WorkSink, gateway_control::Scope,
+        Arg, Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
+        Conversation, ConversationKind, ConversationLevel, DescriptorStream, FrameLimits,
+        ProtocolVersion, RequestEnvelope, ResponseEnvelope, Trigger,
+        gateway_control::{LOGS_CAPABILITY, Scope},
     };
     use dekopon_config::LocalCatalog;
     use dekopon_core::{AttestedSubject, InvocationId};
@@ -413,17 +580,20 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{
-        calls::TurnCalls,
         routes::{BoundRoute, RoutingTable},
         session::{ModelFactory, SessionCancellation, SessionError, SharedModel},
     };
+
+    mod restart;
 
     pub(crate) const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
     const WAIT: Duration = Duration::from_secs(10);
 
     #[derive(Default)]
     pub(crate) struct Script {
+        callers: Mutex<Vec<Attestation>>,
         tools: Mutex<Vec<Vec<String>>>,
+        pub(crate) descriptions: Mutex<Vec<String>>,
         workspace_notices: Mutex<Vec<usize>>,
         options: Mutex<Vec<CompletionOptions>>,
         entered: Notify,
@@ -456,6 +626,17 @@ pub(crate) mod tests {
     }
 
     impl ModelFactory for Arc<Script> {
+        fn build_for(
+            &self,
+            model: &Arc<ModelConfig>,
+            runtime: Handle,
+            cancel: watch::Receiver<bool>,
+            claim: Option<&Attestation>,
+        ) -> Result<SharedModel, SessionError> {
+            self.callers.lock().extend(claim.cloned());
+            self.build_bound(model, runtime, cancel)
+        }
+
         fn build_bound(
             &self,
             _model: &Arc<ModelConfig>,
@@ -484,6 +665,10 @@ pub(crate) mod tests {
         ) -> Result<AssistantTurn, InferenceError> {
             self.script.calls.fetch_add(1, Ordering::SeqCst);
             self.script.options.lock().push(options.clone());
+            self.script
+                .descriptions
+                .lock()
+                .push(tools[0].description.clone());
             self.script.workspace_notices.lock().push(messages.iter().filter(|message| {
                 matches!(message, ModelMessage::System {content} if content.contains("including unpushed changes"))
             }).count());
@@ -505,7 +690,28 @@ pub(crate) mod tests {
                 | ModelMessage::Assistant { .. }
                 | ModelMessage::Journal { .. } => None,
             });
-            if prompt.contains("[fail]") {
+            let steps = messages
+                .iter()
+                .filter(|message| matches!(message, ModelMessage::ToolResults { .. }))
+                .count();
+            if prompt.contains("[two steps]") && steps < 2 {
+                let step = steps + 1;
+                Ok(AssistantTurn::new(
+                    Some(format!("checking part {step}")),
+                    vec![ModelToolCall {
+                        id: format!("check-{step}").into(),
+                        kind: "function".to_owned(),
+                        function: ModelFunctionCall {
+                            name: "bash".to_owned(),
+                            arguments: json!({"command": format!("echo part-$(({step} + 40))")})
+                                .to_string(),
+                        },
+                    }],
+                    usage,
+                ))
+            } else if prompt.contains("[fail again]")
+                || prompt.contains("[fail]") && !prompt.contains("[message from your parent agent")
+            {
                 Err(InferenceError::DeadlineExceeded)
             } else if prompt.contains("[big]") {
                 Ok(AssistantTurn::new(
@@ -513,14 +719,21 @@ pub(crate) mod tests {
                     Vec::new(),
                     usage,
                 ))
-            } else if prompt.contains("[jobs]")
+            } else if (prompt.contains("[jobs]") || prompt.contains("[repeat]"))
                 && let Some(output) = output
             {
                 Ok(AssistantTurn::new(Some(output.clone()), Vec::new(), usage))
-            } else if (prompt.contains("[probe]") || prompt.contains("[jobs]")) && output.is_none()
+            } else if (prompt.contains("[probe]")
+                || prompt.contains("[jobs]")
+                || prompt.contains("[repeat]"))
+                && output.is_none()
             {
-                let command = if prompt.contains("[jobs]") {
-                    "echo first & echo second & wait"
+                let command = if prompt.contains("[repeat]") {
+                    "wake every 1d review; wake on https://github.com/acme/widget/pull/42 check"
+                } else if prompt.contains("[jobs]") {
+                    "wait 1; jobs --result 1; kill 1; echo first & echo second & wait"
+                } else if prompt.contains("[background]") {
+                    "probe hold &"
                 } else {
                     "probe"
                 };
@@ -537,7 +750,7 @@ pub(crate) mod tests {
                     usage,
                 ))
             } else if prompt.contains("[pause]")
-                && !prompt.contains("[message from your parent agent]")
+                && !prompt.contains("[message from your parent agent")
             {
                 self.script.entered.notify_one();
                 self.runtime.block_on(async {
@@ -550,8 +763,8 @@ pub(crate) mod tests {
                     Vec::new(),
                     usage,
                 ))
-            } else if prompt.contains("[wait]")
-                && !prompt.contains("[message from your parent agent]")
+            } else if prompt.contains("[wait on pickup]") && !prompt.contains("correction")
+                || prompt.contains("[wait]") && !prompt.contains("[message from your parent agent")
             {
                 self.script.entered.notify_one();
                 let mut cancel = self.cancel.clone();
@@ -581,9 +794,13 @@ pub(crate) mod tests {
 
     pub(crate) struct Broker {
         pub(crate) socket: PathBuf,
-        requests: Arc<Mutex<Vec<RequestEnvelope>>>,
-        workspace: Arc<AtomicBool>,
+        pub(crate) requests: Arc<Mutex<Vec<RequestEnvelope>>>,
+        pub(crate) workspace: Arc<AtomicBool>,
+        pub(crate) relaxed: Arc<AtomicBool>,
+        pub(crate) deny_spawn: Arc<AtomicBool>,
+        pub(crate) comments: Arc<Mutex<Vec<String>>>,
         pub(crate) messaging: Arc<AtomicBool>,
+        pub(crate) logs: Arc<AtomicBool>,
         held: Arc<Notify>,
         pub(crate) closed: Arc<AtomicBool>,
         server: tokio::task::JoinHandle<()>,
@@ -596,6 +813,38 @@ pub(crate) mod tests {
     }
 
     impl Broker {
+        async fn callback(stream: &mut DescriptorStream) -> ResponseEnvelope {
+            use std::os::fd::AsFd;
+            use tokio::io::AsyncReadExt;
+            let (mut output, writer) = tokio::net::UnixStream::pair().unwrap();
+            let frame = FrameLimits::default();
+            stream
+                .write_frame(
+                    &ResponseEnvelope {
+                        api_version: ProtocolVersion::V1Alpha2,
+                        response: BrokerResponse::Upcall {
+                            parent: "invoke-parent".parse().unwrap(),
+                            script: PAIR.to_owned(),
+                            trace_parent: None,
+                            stdin: dekopon_broker_protocol::UpcallStdin::None,
+                        },
+                    },
+                    &[writer.as_fd()],
+                    frame,
+                )
+                .await
+                .unwrap();
+            drop(writer);
+            let (reply, _) = stream.read_frame::<RequestEnvelope>(frame).await.unwrap();
+            assert!(
+                matches!(reply.request, BrokerRequest::UpcallResult { status: 0, .. }),
+                "{reply:?}"
+            );
+            let mut stdout = String::new();
+            output.read_to_string(&mut stdout).await.unwrap();
+            crate::tests::rendered(&stdout, "", 0)
+        }
+
         pub(crate) fn serve(directory: &Path, hold: bool) -> Self {
             let socket = directory.join("broker.sock");
             let listener = UnixListener::bind(&socket).unwrap();
@@ -603,21 +852,35 @@ pub(crate) mod tests {
             let requests = Arc::new(Mutex::new(Vec::new()));
             let held = Arc::new(Notify::new());
             let closed = Arc::new(AtomicBool::new(false));
+            let comments = Arc::new(Mutex::new(Vec::new()));
+            let deny_spawn = Arc::new(AtomicBool::new(false));
             let workspace = Arc::new(AtomicBool::new(false));
+            let relaxed = Arc::new(AtomicBool::new(false));
             let messaging = Arc::new(AtomicBool::new(false));
+            let logs = Arc::new(AtomicBool::new(false));
             let server = tokio::spawn({
+                let comments = Arc::clone(&comments);
+                let deny_spawn = Arc::clone(&deny_spawn);
                 let workspace = Arc::clone(&workspace);
+                let relaxed = Arc::clone(&relaxed);
                 let messaging = Arc::clone(&messaging);
+                let logs = Arc::clone(&logs);
                 let requests = Arc::clone(&requests);
                 let held = Arc::clone(&held);
                 let closed = Arc::clone(&closed);
                 async move {
+                    let barrier = Arc::new(tokio::sync::Barrier::new(2));
                     while let Ok((stream, _)) = listener.accept().await {
+                        let barrier = Arc::clone(&barrier);
                         let requests = Arc::clone(&requests);
                         let held = Arc::clone(&held);
                         let closed = Arc::clone(&closed);
+                        let comments = Arc::clone(&comments);
+                        let passes = !deny_spawn.load(Ordering::Acquire);
                         let workspace = workspace.load(Ordering::Acquire);
+                        let relaxed = relaxed.load(Ordering::Acquire);
                         let messaging = messaging.load(Ordering::Acquire);
+                        let logs = logs.load(Ordering::Acquire);
                         tokio::spawn(async move {
                             let mut stream = DescriptorStream::new(stream);
                             let Ok((request, _descriptors)) = stream
@@ -626,24 +889,71 @@ pub(crate) mod tests {
                             else {
                                 return;
                             };
-                            let run = matches!(request.request, BrokerRequest::Run { .. });
+                            let asked = if let BrokerRequest::WouldPass { question, .. } =
+                                &request.request
+                            {
+                                Some(question.requests.len())
+                            } else {
+                                None
+                            };
+                            let command = if let BrokerRequest::Run { argv, .. } = &request.request
+                            {
+                                Some(argv.clone())
+                            } else {
+                                None
+                            };
                             requests.lock().push(request);
-                            let response = if !run {
-                                ResponseEnvelope::chat_capabilities(
-                                    [(workspace, "fs.read"), (messaging, MESSAGE_CAPABILITY)]
-                                        .into_iter()
-                                        .filter(|(granted, _)| *granted)
-                                        .map(|(_, id)| crate::tests::capability(id))
-                                        .collect(),
-                                    if workspace {
-                                        vec!["fs".to_owned()]
-                                    } else {
-                                        vec!["probe".to_owned()]
+                            let response = if let Some(asked) = asked {
+                                ResponseEnvelope {
+                                    api_version: ProtocolVersion::V1Alpha2,
+                                    response: BrokerResponse::WouldPass {
+                                        passes: vec![passes; asked],
                                     },
-                                    BTreeMap::new(),
+                                }
+                            } else if command.is_none() {
+                                let (word, help) = if workspace {
+                                    ("fs", "inspect directories")
+                                } else {
+                                    ("probe", "check a result")
+                                };
+                                ResponseEnvelope::chat_capabilities(
+                                    [
+                                        (workspace, "fs.read"),
+                                        (messaging, MESSAGE_CAPABILITY),
+                                        (logs, LOGS_CAPABILITY),
+                                    ]
+                                    .into_iter()
+                                    .filter(|(granted, _)| *granted)
+                                    .map(|(_, id)| crate::tests::capability(id))
+                                    .collect(),
+                                    vec![word.to_owned()],
+                                    BTreeMap::from([(word.into(), help.into())]),
                                     Some("alice".parse().unwrap()),
                                 )
-                            } else if hold {
+                                .with_continuity_policy(
+                                    if relaxed {
+                                        dekopon_broker_protocol::ContinuityPolicy::Relaxed
+                                    } else {
+                                        dekopon_broker_protocol::ContinuityPolicy::Paranoid
+                                    },
+                                )
+                            } else if matches!(command.as_deref(), Some([Arg::Text(word)]) if word == "callback")
+                            {
+                                tokio::time::timeout(WAIT, Self::callback(&mut stream))
+                                    .await
+                                    .unwrap()
+                            } else if matches!(command.as_deref(), Some([Arg::Text(word)]) if word == "meet")
+                            {
+                                tokio::time::timeout(WAIT, barrier.wait()).await.unwrap();
+                                crate::tests::upper_proposal("meet")
+                            } else if hold
+                                || matches!(command.as_deref(), Some([Arg::Text(word)]) if word == "hold")
+                            {
+                                if let Some([Arg::Text(word), Arg::Text(text)]) = command.as_deref()
+                                    && word == "create"
+                                {
+                                    comments.lock().push(text.clone());
+                                }
                                 held.notify_one();
                                 let _ended = stream
                                     .read_frame::<RequestEnvelope>(FrameLimits::default())
@@ -651,31 +961,18 @@ pub(crate) mod tests {
                                 closed.store(true, Ordering::SeqCst);
                                 return;
                             } else {
-                                let left_work = ResponseEnvelope {
-                                    api_version: ProtocolVersion::V1Alpha2,
-                                    response: BrokerResponse::LeftWork {
-                                        login: None,
-                                        work: LeftWork {
-                                            phase: WorkPhase::Started,
-                                            capability: "farm.cancel".parse().unwrap(),
-                                            input: json!({}),
-                                        },
-                                    },
+                                let stdout = match command.as_deref() {
+                                    Some([Arg::Text(word)]) if word == "read" => "value-9572\n",
+                                    Some([Arg::Text(word), Arg::Text(text)])
+                                        if word == "create" =>
+                                    {
+                                        comments.lock().push(text.clone());
+                                        "comment 81\n"
+                                    }
+                                    Some([Arg::Text(word)]) if word == "disconnect" => return,
+                                    _ => "probed\n",
                                 };
-                                stream
-                                    .write_frame(&left_work, &[], FrameLimits::default())
-                                    .await
-                                    .unwrap();
-                                ResponseEnvelope {
-                                    api_version: ProtocolVersion::V1Alpha2,
-                                    response: BrokerResponse::Ran {
-                                        outcome: RunOutcome::Rendered {
-                                            stdout: "probed\n".to_owned(),
-                                            stderr: String::new(),
-                                            status: 0,
-                                        },
-                                    },
-                                }
+                                crate::tests::rendered(stdout, "", 0)
                             };
                             let _written = stream
                                 .write_frame(&response, &[], FrameLimits::default())
@@ -686,8 +983,12 @@ pub(crate) mod tests {
             });
             Self {
                 socket,
+                deny_spawn,
+                comments,
+                relaxed,
                 workspace,
                 messaging,
+                logs,
                 requests,
                 held,
                 closed,
@@ -724,6 +1025,8 @@ pub(crate) mod tests {
                     | BrokerRequest::ObserveGeneration
                     | BrokerRequest::CarryWorkspace { .. }
                     | BrokerRequest::ManageSpools { .. }
+                    | BrokerRequest::ResolveWriter { .. }
+                    | BrokerRequest::SignAwsPost { .. }
                     | BrokerRequest::WouldPass { .. }
                     | BrokerRequest::SpoolOutput { .. } => None,
                 })
@@ -734,15 +1037,10 @@ pub(crate) mod tests {
     pub(crate) async fn routes() -> Arc<RoutingTable> {
         let directory = crate::tests::temporary();
         let mut document = crate::tests::document(directory.path());
-        let mut model = document["models"][0].clone();
-        model["name"] = json!("vendor/model");
-        document["models"]
-            .as_array_mut()
-            .unwrap()
-            .push(model.clone());
-        model["name"] = json!("second-model");
-        model["description"] = json!("quick lookups");
-        document["models"].as_array_mut().unwrap().push(model);
+        document["models"]["vendor/model"] = document["models"]["local-qwen"].clone();
+        document["models"]["second-model"] = document["models"]["local-qwen"].clone();
+        document["models"]["second-model"]["description"] = json!("quick lookups");
+        document["routes"][0]["model"] = json!("local-qwen");
         document["routes"][0]["conversation"]["ids"] = json!(["first"]);
         document["routes"].as_array_mut().unwrap().push(json!({
             "transport": "dev",
@@ -831,12 +1129,17 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn task(task: &str) -> Task {
-        Task {
-            task: task.to_owned(),
-            input: String::new(),
-            effort: None,
-        }
+    pub(crate) fn task(task: &str) -> Assignment {
+        Assignment::Start(
+            Task {
+                task: task.to_owned(),
+                input: String::new(),
+                assets: vec![],
+                effort: None,
+            },
+            json!({"task":task,"input":""}).to_string(),
+            Default::default(),
+        )
     }
 
     pub(crate) struct Parent {
@@ -852,9 +1155,10 @@ pub(crate) mod tests {
         pub(crate) script: Arc<Script>,
         pub(crate) owner: Arc<Owner>,
         pub(crate) broker: Broker,
-        routes: Arc<RoutingTable>,
+        pub(crate) routes: Arc<RoutingTable>,
+        pub(crate) memory: crate::config::MemoryPolicy,
+        pub(crate) assets: Option<Arc<crate::asset::SessionAssets>>,
         threads: ShellThreads,
-        declared: Arc<Mutex<Vec<Attestation>>>,
         _directory: tempfile::TempDir,
     }
 
@@ -888,8 +1192,9 @@ pub(crate) mod tests {
                 owner,
                 broker,
                 routes: routes().await,
+                memory: crate::config::MemoryPolicy::OneShot,
+                assets: None,
                 threads,
-                declared: Arc::default(),
                 _directory: directory,
             }
         }
@@ -917,6 +1222,10 @@ pub(crate) mod tests {
             fixture
         }
 
+        pub(crate) fn metering(&self) -> &Arc<Metering> {
+            &self.children.metering
+        }
+
         pub(crate) fn tree(&self, timeout: Duration) -> TreeContext {
             TreeContext::new(
                 ShellLimits {
@@ -940,19 +1249,26 @@ pub(crate) mod tests {
         ) -> Parent {
             let identifiers = IdSequence::for_session();
             let invocation = identifiers.next_invocation();
-            let watch = TurnCalls::new(Arc::clone(&self.live), Arc::clone(&self.routes)).bound(
+            let mut calls = TurnCalls::new(Arc::clone(&self.live), Arc::clone(&self.routes));
+            calls.assets = self.assets.clone();
+            if claim.scope.as_ref().is_some_and(|scope| {
+                scope.conversation.kind == ConversationKind::GroupDirectMessage
+            }) {
+                Arc::get_mut(&mut calls.turn).unwrap().shared = true;
+            }
+            let watch = calls.bound(
                 &identifiers,
-                &route(&self.routes, claim.agent.as_str()),
+                &BoundRoute {
+                    memory: self.memory,
+                    ..route(&self.routes, claim.agent.as_str())
+                },
                 progress.as_ref(),
             );
-            let declared = Arc::clone(&self.declared);
-            let work = WorkSink::new(move |claim, _, _| declared.lock().push(claim.clone()));
             let registered = watch.begin(CallStart {
                 invocation: &invocation,
                 tree,
                 claim: Some(claim),
                 principal: Some(&"alice".parse().unwrap()),
-                work: Some(&work),
             });
             Parent {
                 scope: scope_of(claim, "alice", &invocation),
@@ -966,26 +1282,54 @@ pub(crate) mod tests {
             self.live.parent(&parent.scope).unwrap()
         }
 
+        pub(crate) fn call_id(&self, parent: &Scope) -> String {
+            self.live
+                .parent(parent)
+                .unwrap()
+                .origin
+                .notes
+                .lock()
+                .runs
+                .snapshot()
+                .last()
+                .unwrap()
+                .details
+                .id
+                .clone()
+        }
+
         pub(crate) fn subagent_of(&self, parent: &Scope) -> Parent {
+            self.subagent_with_id(parent, HelperId(getrandom::u64().unwrap()))
+        }
+
+        fn subagent_with_id(&self, parent: &Scope, id: HelperId) -> Parent {
             let call = self.live.parent(parent).unwrap();
-            let (caller, running) = attached(&self.children.jobs, call.origin.caller);
+            let child = named_child(
+                &self.children.jobs,
+                &call.origin.turn,
+                call.origin.caller,
+                id,
+                "check",
+            );
             let origin = Origin {
-                caller,
+                caller: child.caller,
+                parent: Some(id),
+                notes: Arc::new(dekopon_concurrency::Mutex::new(
+                    "test.notes",
+                    Default::default(),
+                )),
                 ..(*call.origin).clone()
             };
             let identifiers = origin.identifiers.clone();
             let invocation = identifiers.next_invocation();
-            let watch = Watch::child(
-                Arc::clone(&self.live),
-                Arc::new(origin),
-                Arc::clone(&call.model),
-            );
+            let watch =
+                TurnCalls::for_child(Arc::clone(&self.live), &origin, Arc::clone(&call.model))
+                    .bound(&identifiers, &origin.route, origin.progress.as_ref());
             let registered = watch.begin(CallStart {
                 invocation: &invocation,
                 tree: &call.tree,
                 claim: call.claim.as_ref(),
                 principal: call.principal.as_ref(),
-                work: None,
             });
             Parent {
                 scope: Scope {
@@ -994,11 +1338,15 @@ pub(crate) mod tests {
                 },
                 invocation,
                 identifiers,
-                _registered: Box::new((registered, running)),
+                _registered: Box::new((registered, child)),
             }
         }
 
-        async fn writer(&self, timeout: Duration, task: Task) -> Result<String, ChildRefusal> {
+        async fn writer(
+            &self,
+            timeout: Duration,
+            task: Assignment,
+        ) -> Result<String, ChildRefusal> {
             let tree = self.tree(timeout);
             let parent = self.register(
                 &claim("writer", ChatTransportKind::Local, direct("second"), None),
@@ -1010,14 +1358,43 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) struct HeldChild {
+        pub(crate) caller: Caller,
+        running: subagent::Running,
+    }
+
+    impl HeldChild {
+        pub(crate) fn child(&self) -> &Subagent {
+            &self.running.child
+        }
+    }
+
+    pub(crate) fn named_child(
+        jobs: &crate::jobs::Jobs,
+        turn: &HelperTurn,
+        parent: Caller,
+        id: HelperId,
+        task: &str,
+    ) -> HeldChild {
+        let caller = parent.child(id);
+        let running = Subagent::launch(
+            id,
+            "local-qwen",
+            task,
+            std::time::Instant::now() + WAIT,
+            WAIT,
+            None,
+        );
+        jobs.attach(caller, turn, &running.child, &MayAsk::Ungranted);
+        HeldChild { caller, running }
+    }
+
     pub(crate) fn attached(
         jobs: &crate::jobs::Jobs,
         parent: Caller,
     ) -> (Caller, impl Send + use<>) {
-        let caller = parent.child(|job| jobs.number_subagent(job)).unwrap();
-        let running = Subagent::start("local-qwen", std::time::Instant::now() + WAIT, WAIT);
-        jobs.attach(caller, &running.child, &MayAsk::Ungranted);
-        (caller, running)
+        let child = named_child(jobs, &HelperTurn::default(), parent, HelperId(7), "check");
+        (child.caller, child)
     }
 
     pub(crate) fn idle() -> (Arc<LiveCalls>, Arc<Children>) {
@@ -1049,6 +1426,387 @@ pub(crate) mod tests {
         .is_ok()
     }
 
+    fn first_id(parent: &ParentCall) -> HelperId {
+        HelperId(
+            parent.origin.notes.lock().runs.snapshot()[0].details.id[1..]
+                .parse()
+                .unwrap(),
+        )
+    }
+
+    pub(crate) fn follow_up(fixture: &Fixture, parent: &ParentCall, id: HelperId) -> Assignment {
+        let Some(Destination::Ended(spawn)) = fixture.live.histories.lookup(id, parent, None)
+        else {
+            panic!("missing {id}")
+        };
+        Assignment::Continue(spawn, "continue".into(), None, Default::default())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_cut_by_stop_or_deadline_is_reported_once_and_never_repeated() {
+        for stop in [Stop::ParentCancel, Stop::Cutoff] {
+            let mut fixture = Fixture::new(true, Vec::new(), 1).await;
+            fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
+            fixture.broker.messaging.store(true, Ordering::Release);
+            fixture.broker.logs.store(true, Ordering::Release);
+            let model = crate::tests::ModelScript::new([
+                crate::tests::script_call("probe create unique-write"),
+                crate::tests::answer("continued"),
+            ]);
+            Arc::get_mut(&mut fixture.children).unwrap().models =
+                Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+            let timeout = match stop {
+                Stop::Cutoff => CUTOFF_MARGIN + Duration::from_secs(1),
+                Stop::ParentCancel | Stop::Dropped => Duration::from_secs(60),
+            };
+            let (cancel, signal) = CancelSignal::pair();
+            let tree = fixture.tree(timeout).with_cancel(vec![signal]);
+            let claim = claim("writer", ChatTransportKind::Local, direct("second"), None);
+            let turn = fixture.register(&claim, &tree);
+            let parent = fixture.call(&turn);
+            let (outcome, id) = tokio::join!(
+                fixture
+                    .children
+                    .run(Arc::clone(&parent), "local-qwen", task("write")),
+                async {
+                    fixture.broker.held().await;
+                    let id = first_id(&parent);
+                    if matches!(stop, Stop::ParentCancel) {
+                        cancel.cancel();
+                    }
+                    id
+                }
+            );
+            assert!(matches!(
+                (stop, outcome),
+                (Stop::ParentCancel, Err(ChildRefusal::Cancelled))
+                    | (Stop::Cutoff, Err(ChildRefusal::Deadline(_)))
+            ));
+            if let Stop::Cutoff = stop {
+                let runs = parent.origin.notes.lock().runs.snapshot();
+                assert!(runs[0].to_string().ends_with(&format!(
+                    r#"dekopon agent message {id} "..." goes on from here]"#
+                )));
+            }
+            drop((parent, turn));
+            fixture.drain().await;
+            let turn = fixture.register(&claim, &fixture.tree(Duration::from_secs(60)));
+            let parent = fixture.call(&turn);
+            let leg = BrokerLeg::connect(fixture.children.client().unwrap(), parent.claim.clone())
+                .await
+                .unwrap();
+            let log = fixture
+                .live
+                .histories
+                .logs(&parent, &leg, id, None)
+                .unwrap();
+            let ending = match stop {
+                Stop::ParentCancel | Stop::Dropped => "stopped after",
+                Stop::Cutoff => "timed out after",
+            };
+            assert!(log.contains(ending), "{log}");
+            let next = follow_up(&fixture, &parent, id);
+            assert_eq!(
+                fixture
+                    .children
+                    .run(parent, "local-qwen", next)
+                    .await
+                    .unwrap(),
+                "continued"
+            );
+            assert_eq!(fixture.broker.comments.lock().as_slice(), ["unique-write"]);
+            assert_eq!(fixture.broker.runs().len(), 1);
+            let prompts = model.prompts.lock();
+            assert_eq!(prompts[1][..prompts[0].len()], prompts[0]);
+            let [
+                ModelMessage::Assistant { turn },
+                ModelMessage::ToolResults {
+                    content,
+                    tool_call_id,
+                },
+                message @ ModelMessage::User { .. },
+            ] = &prompts[1][prompts[0].len()..]
+            else {
+                panic!("{:?}", prompts[1])
+            };
+            assert_eq!(turn.tool_calls.len(), 1);
+            assert_eq!(turn.tool_calls[0].id, *tool_call_id);
+            assert!(
+                turn.tool_calls[0]
+                    .function
+                    .arguments
+                    .contains("probe create unique-write")
+            );
+            assert!(content.contains("may have taken effect"), "{content}");
+            assert!(message.content().unwrap().ends_with("continue"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_one_attempt_can_reopen_the_same_ended_run() {
+        let fixture = Fixture::new(false, Vec::new(), 2).await;
+        fixture.broker.messaging.store(true, Ordering::Release);
+        let turn = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &fixture.tree(Duration::from_secs(60)),
+        );
+        let parent = fixture.call(&turn);
+        let run = |task| {
+            fixture
+                .children
+                .run(Arc::clone(&parent), "local-qwen", task)
+        };
+        run(task("review")).await.unwrap();
+        fixture.drain().await;
+        let next = || follow_up(&fixture, &parent, first_id(&parent));
+        let (one, two) = tokio::join!(run(next()), run(next()));
+        assert!(
+            matches!(
+                (&one, &two),
+                (Ok(_), Err(ChildRefusal::Finishing)) | (Err(ChildRefusal::Finishing), Ok(_))
+            ),
+            "{one:?} {two:?}"
+        );
+        assert_eq!(fixture.script.calls(), 2);
+    }
+
+    pub(crate) fn group_claim(subject: &str) -> Attestation {
+        let mut speaker = claim(
+            "writer",
+            ChatTransportKind::Slack,
+            Conversation {
+                kind: ConversationKind::GroupDirectMessage,
+                ..direct("group")
+            },
+            None,
+        );
+        speaker.subjects = AttestedSubject::one(subject.parse().unwrap()).unwrap();
+        speaker
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_speakers_who_saw_the_same_ended_run_cannot_both_resume_it() {
+        let mut fixture = Fixture::new(false, Vec::new(), 3).await;
+        fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
+        fixture.broker.messaging.store(true, Ordering::Release);
+        let tree = fixture.tree(Duration::from_secs(60));
+        let first = fixture.register(&group_claim(SUBJECT), &tree);
+        let second = fixture.register(&group_claim("drn:slack:user:t0123abc:u8xyz"), &tree);
+        let parent = fixture.call(&first);
+        fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("review"))
+            .await
+            .unwrap();
+        fixture.drain().await;
+        let id = first_id(&parent);
+        let resume = |speaker: &Parent| {
+            let parent = fixture.call(speaker);
+            let Some(Destination::Ended(spawn)) = fixture.live.histories.lookup(id, &parent, None)
+            else {
+                panic!("missing {id}")
+            };
+            fixture.children.run(
+                parent,
+                "local-qwen",
+                Assignment::Continue(spawn, "[wait on pickup]".into(), None, Default::default()),
+            )
+        };
+        let (one, two) = (resume(&first), resume(&second));
+        tokio::pin!(one, two);
+        let (lost, winner) = tokio::select! {
+            result = &mut one => (result, two),
+            result = &mut two => (result, one),
+        };
+        assert!(
+            matches!(lost, Err(ChildRefusal::RunningForOther(other)) if other == id),
+            "{lost:?}"
+        );
+        let (stopped, ()) = tokio::join!(winner, async {
+            fixture.script.entered().await;
+            assert!(fixture.live.histories.only_live_child().stop());
+        });
+        assert!(
+            matches!(stopped, Err(ChildRefusal::Stopped(Ok(other))) if other == id),
+            "{stopped:?}"
+        );
+        assert_eq!(fixture.script.calls(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn terminal_tool_rejection_keeps_the_last_result_for_pickup() {
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        fixture.broker.messaging.store(true, Ordering::Release);
+        let invalid = || crate::tests::tool_call("bad", "missing", json!({}));
+        let model = crate::tests::ModelScript::new([
+            crate::tests::script_call("echo settled"),
+            invalid(),
+            invalid(),
+            invalid(),
+            crate::tests::answer("finished"),
+        ]);
+        Arc::get_mut(&mut fixture.children).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+        let tree = fixture.tree(Duration::from_secs(60));
+        let turn = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&turn);
+        let result = fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("review"))
+            .await;
+        assert!(matches!(result, Err(ChildRefusal::Failed(_))), "{result:?}");
+        fixture.drain().await;
+        let next = follow_up(&fixture, &parent, first_id(&parent));
+        assert_eq!(
+            fixture
+                .children
+                .run(parent, "local-qwen", next)
+                .await
+                .unwrap(),
+            "finished"
+        );
+        let prompts = model.prompts.lock();
+        let results: Vec<_> = prompts[4]
+            .iter()
+            .filter_map(|m| match m {
+                ModelMessage::ToolResults { content, .. } => Some(content),
+                ModelMessage::System { .. }
+                | ModelMessage::User { .. }
+                | ModelMessage::Assistant { .. }
+                | ModelMessage::Journal { .. } => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0], "settled\n[exit code: 0]");
+        assert_eq!(results[1], results[3]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn logs_omit_private_reasoning_replayed_to_the_model() {
+        use crate::tests::memory::{Router, router_answer, router_reasoned_call, vendor};
+
+        let vendor = vendor(vec![
+            router_reasoned_call("one", "echo visible", "reasoning-only"),
+            router_answer("done"),
+        ])
+        .await;
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        fixture.broker.logs.store(true, Ordering::Release);
+        Arc::get_mut(&mut fixture.children).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Router::new(&vendor))));
+        let tree = fixture.tree(Duration::from_secs(60));
+        let turn = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&turn);
+        fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("review"))
+            .await
+            .unwrap();
+        let leg = BrokerLeg::connect(fixture.children.client().unwrap(), parent.claim.clone())
+            .await
+            .unwrap();
+        let log = fixture
+            .live
+            .histories
+            .logs(&parent, &leg, first_id(&parent), None)
+            .unwrap();
+        assert!(
+            vendor.bodies.lock()[1]
+                .to_string()
+                .contains("cipher-reasoning-only")
+        );
+        assert!(
+            log.contains("$ echo visible\n   visible")
+                && log.contains("done")
+                && !log.contains("reasoning-only"),
+            "{log}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pickup_refuses_a_history_that_only_fits_if_the_assistant_is_truncated() {
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        let mut call = crate::tests::script_call("echo settled");
+        call.content = Some("x".repeat(4 * 1024 * 1024));
+        let model =
+            crate::tests::ModelScript::results([Ok(call), Err(InferenceError::DeadlineExceeded)]);
+        let directory = crate::tests::temporary();
+        let store = crate::store::DurableStore::acquire(&restart::settings(directory.path()))
+            .unwrap()
+            .store;
+        fixture.install(Arc::clone(&store), &model);
+        let result = fixture
+            .writer(Duration::from_secs(60), task("review"))
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(ChildRefusal::Model {
+                    pickup: Err(Unavailable::TooLarge),
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        fixture.live.histories.assert_only_lost_metadata();
+        let restored = Histories::restore(store, std::time::SystemTime::now()).unwrap();
+        assert_eq!(restored.retained.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_broker_reply_marks_a_successful_script_without_rerunning_it() {
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        fixture.broker.messaging.store(true, Ordering::Release);
+        let model = crate::tests::ModelScript::results([
+            Ok(crate::tests::script_call("probe disconnect; echo done")),
+            Err(InferenceError::DeadlineExceeded),
+            Ok(crate::tests::answer("continued")),
+        ]);
+        Arc::get_mut(&mut fixture.children).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+        let tree = fixture.tree(Duration::from_secs(60));
+        let turn = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&turn);
+        let result = fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("review"))
+            .await;
+        let Err(ChildRefusal::Model { pickup: Ok(id), .. }) = result else {
+            panic!("{result:?}")
+        };
+        fixture.drain().await;
+        let Some(Destination::Ended(spawn)) = fixture.live.histories.lookup(id, &parent, None)
+        else {
+            panic!()
+        };
+        fixture
+            .children
+            .run(
+                parent,
+                "local-qwen",
+                Assignment::Continue(spawn, "continue".into(), None, Default::default()),
+            )
+            .await
+            .unwrap();
+        for index in [1, 2] {
+            let text = crate::tests::tool_message(&model, index);
+            assert!(
+                text.contains("done") && text.contains("may have taken effect"),
+                "{text}"
+            );
+        }
+        assert_eq!(fixture.broker.runs().len(), 1);
+    }
+
     #[test]
     fn login_and_rate_limit_failures_keep_their_own_diagnostic_at_explicit_effort() {
         use dekopon_model::error::{AuthError, RateLimitError};
@@ -1062,13 +1820,42 @@ pub(crate) mod tests {
             InferenceError::Provider(ProviderFailure::new(503, "unavailable")),
         ] {
             let expected = error.to_string();
-            assert!(matches!(refusal(error.into(), Some(Effort::Max)),
-                ChildRefusal::Failed(line) if line == expected));
+            assert!(
+                matches!(refusal(error.into(), Some(Effort::Max), Ok(HelperId(7))),
+                ChildRefusal::Model { failure: ModelFailure::Other(line), .. } if line == expected)
+            );
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_child_that_runs_out_of_tokens_hands_its_parent_the_findings() {
+        use dekopon_model_token_governor::{MeterSpec, Tokens, UnixMillis};
+        let agent = Budget::new(
+            "writer".parse().unwrap(),
+            None,
+            &[MeterSpec::Session {
+                limit: Tokens(1_000_000),
+                length: Duration::from_secs(3600),
+            }],
+            UnixMillis::now(),
+        );
+        let shared = Budget::for_model(
+            "local-qwen".into(),
+            &[MeterSpec::Rolling {
+                limit: Tokens(1_000_000),
+                period: Duration::from_secs(3600),
+            }],
+            UnixMillis::now(),
+        );
+        for (budget, reason) in [
+            (agent, "cannot continue: your token budget ran out]"),
+            (shared, "cannot continue: The model local-qwen is at"),
+        ] {
+            child_runs_out(budget, reason).await;
+        }
+    }
+
+    async fn child_runs_out(budget: Budget, reason: &str) {
         let spends = |turn: AssistantTurn| {
             let usage = Some(ModelUsage {
                 input_tokens: Some(1_000),
@@ -1077,15 +1864,6 @@ pub(crate) mod tests {
             });
             AssistantTurn::new(turn.content.clone(), turn.tool_calls.clone(), usage)
         };
-        let budget = Budget::new(
-            "writer".parse().unwrap(),
-            None,
-            &[dekopon_model_token_governor::MeterSpec::Session {
-                limit: dekopon_model_token_governor::Tokens(1_000_000),
-                length: Duration::from_secs(3600),
-            }],
-            (Metering::system_clock())(),
-        );
         let mut fixture = Fixture::new(false, vec![budget], 1).await;
         let model = crate::tests::ModelScript::new([
             spends(crate::tests::script_call("true")),
@@ -1094,21 +1872,159 @@ pub(crate) mod tests {
         Arc::get_mut(&mut fixture.children).unwrap().models =
             Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
 
+        let tree = fixture.tree(Duration::from_secs(60));
+        let turn = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&turn);
         let answer = fixture
-            .writer(Duration::from_secs(60), task("count the files"))
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("count the files"))
             .await
             .unwrap();
-
+        assert_eq!(answer, "two files read");
+        fixture.drain().await;
+        let refused = fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("check again"))
+            .await;
         assert!(
-            answer.starts_with("two files read\n\nI'm at 99% of my token budget"),
-            "{answer}"
+            matches!(refused, Err(ChildRefusal::OverBudget(..))),
+            "{refused:?}"
         );
+        let runs = parent.origin.notes.lock().runs.snapshot();
+        assert_eq!(runs.len(), 2);
+        for run in runs {
+            let line = run.to_string();
+            assert!(line.contains(reason), "{line}");
+        }
         assert_eq!(model.requests(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_reports_refused_searches_once_across_scripts_and_jobs() {
+        use crate::tests::{answer, rendered, script_call, stub_broker, tool_message};
+        for ending in [
+            Ok(answer("No findings.")),
+            Err(InferenceError::DeadlineExceeded),
+        ] {
+            let directory = crate::tests::temporary();
+            let listing = || {
+                ResponseEnvelope::capabilities(
+                    vec![crate::tests::capability(MESSAGE_CAPABILITY)],
+                    vec!["gh".into()],
+                    BTreeMap::new(),
+                )
+            };
+            let mut replies = vec![listing()];
+            replies.extend((0..6).map(|_| rendered("", "refused", 3)));
+            for _ in 0..2 {
+                replies.extend([listing(), rendered("", "refused", 3)]);
+            }
+            let (broker, _requests) = stub_broker(directory.path(), replies).await;
+            let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+            let model = crate::tests::ModelScript::results([
+                Ok(script_call(
+                    "for i in 1 2 3 4 5 6; do gh search; done; true",
+                )),
+                Ok(script_call(
+                    "gh search | jq . & wait; jobs --result 1 | cat; gh search | jq . & wait",
+                )),
+                ending,
+            ]);
+            let children = Arc::get_mut(&mut fixture.children).unwrap();
+            children.broker = broker;
+            children.models = Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+            let tree = fixture.tree(Duration::from_secs(60));
+            let registered = fixture.register(
+                &claim("writer", ChatTransportKind::Local, direct("second"), None),
+                &tree,
+            );
+            let parent = fixture.call(&registered);
+            let result = fixture
+                .children
+                .run(Arc::clone(&parent), "local-qwen", task("review"))
+                .await;
+            let runs = parent.origin.notes.lock().runs.snapshot();
+            let [run] = runs.as_slice() else {
+                panic!("{result:?} {runs:?}")
+            };
+            let report = run.to_string();
+            assert!(
+                report.contains(" · failed in its scripts: gh exit 3 ×8"),
+                "{report}"
+            );
+            match result {
+                Ok(answer) => {
+                    assert_eq!(answer, "No findings.");
+                    assert!(
+                        report.contains(" completed · ") && report.ends_with("×8]"),
+                        "{report}"
+                    );
+                }
+                Err(error) => {
+                    assert!(matches!(error, ChildRefusal::Model { .. }));
+                    assert!(
+                        report.contains(" failed: ") && report.contains("goes on from here"),
+                        "{report}"
+                    );
+                }
+            }
+            assert!(tool_message(&model, 1).contains("[failed, script continued: gh exit 3 ×6]"));
+            assert!(
+                tool_message(&model, 2)
+                    .contains("[failed, script continued: job 1: gh exit 3, job 2: gh exit 3]"),
+                "{}",
+                tool_message(&model, 2)
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_cut_off_mid_script_reports_the_search_that_already_failed() {
+        use crate::tests::{rendered, script_call, stub_broker};
+        let directory = crate::tests::temporary();
+        let listing = ResponseEnvelope::capabilities(
+            vec![crate::tests::capability(MESSAGE_CAPABILITY)],
+            vec!["gh".into()],
+            BTreeMap::new(),
+        );
+        let (broker, _requests) =
+            stub_broker(directory.path(), vec![listing, rendered("", "refused", 3)]).await;
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        let model = crate::tests::ModelScript::new([script_call("gh search | jq .; sleep 60")]);
+        let children = Arc::get_mut(&mut fixture.children).unwrap();
+        children.broker = broker;
+        children.models = Arc::new(ModelCache::new(Arc::new(model)));
+        let tree = fixture.tree(CUTOFF_MARGIN + Duration::from_secs(3));
+        let registered = fixture.register(
+            &claim("writer", ChatTransportKind::Local, direct("second"), None),
+            &tree,
+        );
+        let parent = fixture.call(&registered);
+        let result = fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task("review"))
+            .await;
+        assert!(
+            matches!(result, Err(ChildRefusal::Deadline(_))),
+            "{result:?}"
+        );
+        let runs = parent.origin.notes.lock().runs.snapshot();
+        fixture.drain().await;
+        let report = runs[0].to_string();
+        assert!(report.contains(" timed out after "), "{report}");
+        assert!(
+            report.contains(" · failed in its scripts: gh exit 3 · "),
+            "{report}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_child_with_little_time_left_hands_its_parent_the_findings() {
         let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        fixture.broker.messaging.store(true, Ordering::Release);
         let model = crate::tests::ModelScript::new([
             crate::tests::script_call("echo the first file"),
             crate::tests::answer("one file read"),
@@ -1129,15 +2045,29 @@ pub(crate) mod tests {
             Duration::from_secs(265),
         );
 
-        let answer = fixture
+        let outcome = fixture
             .children
             .child(&parent, config, task("read the files"), ticket, &running)
-            .await
-            .unwrap();
-
+            .await;
+        running.child.started.get().unwrap().report(
+            &running.child,
+            &outcome,
+            Duration::from_secs(240),
+        );
         assert_eq!(
-            answer,
-            "one file read\n\nStopped at its limit of 265 seconds before finishing."
+            running.child.note.lock().to_string(),
+            format!(
+                r#"[{id} timed out after 240 s, findings above · local-qwen default · tokens unknown · dekopon agent message {id} "..." goes on from here]"#,
+                id = running.child.id
+            ),
+        );
+        let answer = outcome.unwrap();
+        assert_eq!(answer.answer, "one file read");
+        assert_eq!(
+            answer.limit,
+            Some(Limit::Time {
+                allowed: Duration::from_secs(265)
+            })
         );
         assert_eq!(model.requests(), 2);
         let prompts = model.prompts.lock();
@@ -1189,9 +2119,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
+        assert_eq!(answer.answer, "one file read");
         assert_eq!(
-            answer,
-            "one file read\n\nStopped at its limit of 265 seconds before finishing."
+            answer.limit,
+            Some(Limit::Time {
+                allowed: Duration::from_secs(265)
+            })
         );
         let asked: Vec<_> = (0..4)
             .map(|_| {
@@ -1202,7 +2135,7 @@ pub(crate) mod tests {
         assert_eq!((&asked[0], &asked[2]), (&asked[1], &asked[3]));
         assert!(asked[2].contains("You have reached your time limit"));
         assert!(!asked[2].contains("I will look"));
-        let charges = capture.events_where("meter", &[("message", "model call charged")]);
+        let charges = capture.events_where("meter", &[("message", "model.call.charged")]);
         let outcomes: Vec<_> = charges
             .iter()
             .map(|charge| charge.field("outcome"))
@@ -1230,7 +2163,7 @@ pub(crate) mod tests {
     fn a_child_whose_last_call_failed_ends_at_its_deadline() {
         let allowed = Duration::from_secs(265);
         assert!(matches!(
-            refusal(PromptError::OutOfTime { allowed }, Some(Effort::Max)),
+            refusal(PromptError::OutOfTime { allowed }, Some(Effort::Max), Ok(HelperId(7))),
             ChildRefusal::Deadline(after) if after == allowed
         ));
     }
@@ -1267,23 +2200,6 @@ pub(crate) mod tests {
         assert!(prompts.iter().all(|prompt| !prompt.contains("last reply")));
     }
 
-    #[test]
-    fn an_oversized_answer_is_cut_above_its_limit_line() {
-        let answer = reported(PromptOutcome {
-            answer: "€".repeat(30_000),
-            limit: Some(Limit::Steps { maximum: 8 }),
-            disposition: dekopon_agent::prompt::ReplyDisposition::Send,
-            model_turns: 9,
-            script_calls: 8,
-            capability_invocations: 8,
-            suggestions: Vec::new(),
-        });
-        assert!(answer.len() <= ANSWER_LIMIT);
-        assert!(answer.ends_with(&format!(
-            "{ANSWER_CUT}\n\nStopped at the limit of 8 steps before finishing."
-        )));
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_childs_model_call_names_the_parents_thread() {
         let fixture = Fixture::new(false, Vec::new(), 2).await;
@@ -1316,6 +2232,7 @@ pub(crate) mod tests {
                 .with_session(
                     "writer".parse().unwrap(),
                     SessionConversation {
+                        history_id: None,
                         kind: "channel",
                         container: Some("T0123ABCD".to_owned()),
                         id: "C0123ABCD".to_owned(),
@@ -1445,56 +2362,98 @@ pub(crate) mod tests {
         assert!(fixture.broker.requests.lock().is_empty());
     }
 
+    const PAIR: &str = "{ probe meet && echo met; } & { probe meet && echo met; } & wait";
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_child_runs_with_every_job_permit_held() {
-        let fixture = Fixture::new(false, Vec::new(), 2).await;
-        let jobs = Arc::new(crate::jobs::Jobs::new(1, Arc::clone(&fixture.owner)));
-        let anchor = crate::wake::Anchor::restored(crate::store::AnchorRow {
-            transport: "dev".parse().unwrap(),
-            kind: ChatTransportKind::Slack,
-            subject: SUBJECT.parse().unwrap(),
-            subject_id: None,
-            conversation: direct("second"),
-            reply: crate::transport::ReplyTarget::Slack {
-                channel: "d0123".to_owned(),
-                thread_ts: None,
-            },
-            agent: "writer".parse().unwrap(),
-            scheduled_in: None,
-            level: None,
-            private_channel: false,
-        })
-        .unwrap();
-        let message = anchor.job_inbound(dekopon_process::JobId::new(1), "sleep".to_owned(), None);
-        let job = jobs
-            .admit(
-                (
-                    crate::jobs::JobOwner::of(&message),
-                    std::time::Instant::now(),
-                ),
-                anchor,
-                None,
-                Arc::from("sleep"),
-                &fixture.threads,
-            )
-            .unwrap();
-        assert_eq!(jobs.free_permits(), 0);
-
-        let answer = fixture
-            .writer(Duration::from_secs(60), task("[jobs]"))
-            .await;
-
-        let output = answer.unwrap();
-        assert!(
-            output.contains("[2]\nfirst\nsecond\n[exit code: 0]"),
-            "{output}"
-        );
-        assert_eq!(output.matches("runs in the foreground").count(), 2);
-        drop(job);
+    async fn a_child_runs_jobs_together_directly_and_through_a_provider_on_the_same_budget() {
+        use crate::tests::{ModelScript, answer, script_call, tool_message};
+        for (command, trigger, expected) in [
+            (PAIR, Trigger::Message, Trigger::Job),
+            ("probe callback", Trigger::Probe, Trigger::Probe),
+        ] {
+            let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+            let model = ModelScript::new([script_call(command), answer("done")]);
+            Arc::get_mut(&mut fixture.children).unwrap().models =
+                Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+            let tree = fixture.tree(Duration::from_secs(60));
+            let mut parent = claim("writer", ChatTransportKind::Local, direct("second"), None);
+            parent.scope.as_mut().unwrap().trigger = trigger;
+            let registered = fixture.register(&parent, &tree);
+            let mut notices = fixture.children.jobs.take_notices();
+            fixture
+                .children
+                .run(fixture.call(&registered), "local-qwen", task("check"))
+                .await
+                .unwrap();
+            let output = tool_message(&model, 1);
+            assert_eq!(output.matches("met\n").count(), 2, "{command}: {output}");
+            assert_eq!(tree.calls().used(), 2);
+            parent.scope.as_mut().unwrap().trigger = expected;
+            for (attestation, invocation, _) in fixture.broker.runs() {
+                assert!(attestation == Some(parent.bound_to(invocation)));
+            }
+            assert!(notices.try_recv().is_err());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_childs_broker_calls_carry_the_parent_legs_claim_work_sink_and_trace() {
+    async fn a_child_cannot_control_its_starter_and_falls_back_when_it_holds_the_only_slot() {
+        let (job, scope) = crate::jobs::tests::Job::with_slots(1).await;
+        let parent = job.fixture.live.parent(&scope).unwrap();
+        assert_eq!(job.fixture.children.jobs.free_permits(), 0);
+        let output = tokio::time::timeout(
+            WAIT,
+            job.fixture
+                .children
+                .run(parent, "local-qwen", task("[jobs]")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(output.matches("no job 1 of yours").count(), 3, "{output}");
+        assert_eq!(
+            output
+                .matches("the only background slot is busy, so this job runs in the foreground")
+                .count(),
+            2,
+            "{output}"
+        );
+        assert!(output.contains("first\nsecond\n"), "{output}");
+        job.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn answering_or_reaching_the_cutoff_stops_a_childs_job_without_a_chat_turn() {
+        for (timeout, request) in [
+            (Duration::from_secs(60), "[probe] [background] [pause]"),
+            (
+                CUTOFF_MARGIN + Duration::from_secs(1),
+                "[probe] [background] [wait]",
+            ),
+        ] {
+            let fixture = Fixture::new(false, Vec::new(), 1).await;
+            let jobs = &fixture.children.jobs;
+            let mut notices = jobs.take_notices();
+            let run = fixture.writer(timeout, task(request));
+            tokio::pin!(run);
+            tokio::select! {
+                outcome = &mut run => panic!("ended early: {outcome:?}"),
+                () = fixture.broker.held() => {}
+            }
+            assert_eq!(jobs.free_permits(), 7);
+            if request.contains("[pause]") {
+                fixture.script.release.notify_one();
+                assert_eq!(run.await.unwrap(), "first");
+            } else {
+                assert!(matches!(run.await, Err(ChildRefusal::Deadline(_))));
+            }
+            assert!(settled(|| fixture.broker.closed.load(Ordering::SeqCst) && jobs.free_permits() == 8).await);
+            assert!(notices.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_childs_broker_calls_carry_the_parent_legs_claim_and_trace() {
         let fixture = Fixture::new(false, Vec::new(), 1).await;
         let thread = Conversation {
             kind: ConversationKind::Channel,
@@ -1520,6 +2479,10 @@ pub(crate) mod tests {
             .await;
 
         assert_eq!(answer.unwrap(), "child answer");
+        assert_eq!(
+            fixture.script.callers.lock().as_slice(),
+            std::slice::from_ref(&parent_claim)
+        );
         let runs = fixture.broker.runs();
         assert_eq!(runs.len(), 1);
         let (attestation, invocation, trace_parent) = &runs[0];
@@ -1536,7 +2499,6 @@ pub(crate) mod tests {
             format!("{}-2", parent.identifiers.trace())
         );
         assert_eq!(trace_parent.trace(), parent.identifiers.trace());
-        assert!(*fixture.declared.lock() == [parent_claim.bound_to(invocation.clone())]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1613,14 +2575,20 @@ pub(crate) mod tests {
 
         assert!(answer.is_ok());
         let spans = exported.0.lock();
-        let trace = |name: &str| {
-            spans
-                .iter()
-                .find(|span| span.name == name)
-                .map(|span| span.span_context.trace_id())
-                .unwrap()
-        };
-        assert_eq!(trace("prompt.session"), trace("gateway.subagent"));
+        let handler = spans
+            .iter()
+            .find(|span| span.name == "gateway.subagent")
+            .unwrap();
+        let turn = spans
+            .iter()
+            .find(|span| span.name == "prompt.model_turn")
+            .unwrap();
+        assert_eq!(
+            turn.span_context.trace_id(),
+            handler.span_context.trace_id()
+        );
+        assert_eq!(turn.parent_span_id, handler.span_context.span_id());
+        assert!(spans.iter().all(|span| span.name != "prompt.session"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1638,6 +2606,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_cannot_repeat_or_follow_and_tells_the_parent_how_to_ask() {
+        let fixture = Fixture::new(false, Vec::new(), 1).await;
+        let result = fixture
+            .writer(Duration::from_secs(60), task("[repeat]"))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.matches("Ask in your reply and use --asked").count(),
+            2,
+            "{result}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_child_is_offered_no_chat_acting_tool() {
         let fixture = Fixture::new(false, Vec::new(), 1).await;
 
@@ -1646,6 +2628,9 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
+        let descriptions = fixture.script.descriptions.lock();
+        assert!(descriptions[0].contains("Use `wait` before answering."));
+        assert!(!descriptions[0].contains("Background jobs report later"));
         assert_eq!(
             *fixture.script.tools.lock(),
             vec![vec![

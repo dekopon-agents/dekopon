@@ -5,9 +5,9 @@ use super::*;
 use crate::{
     message_status::Tracking,
     progress::ProgressText,
-    transport::{ChatTransport, LivenessTarget, OutboundReply, local::Place},
+    transport::{ChatTransport, LivenessTarget, OutboundReply},
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 const TEAM: &str = include_str!("../../tests/gateway/team.yaml");
 
@@ -95,8 +95,15 @@ fn manifest_rejects_unknown_fields_at_each_authored_level() {
     Fauxlack::from_manifest("servers: [{id: acme, users: [{id: ua, name: A}, {id: ub, name: B}], directMessages: [{id: da, members: [ua, ub]}, {id: db, members: [ua, ub]}]}]").expect("distinct DMs may share members");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_missing_bot_returns_the_attachment_timeout() {
+    let chat = Fauxlack::from_manifest(TEAM).unwrap();
+    let _: tokio::time::error::Elapsed =
+        chat.server("acme").attached("udekopon").await.unwrap_err();
+}
+
 #[tokio::test]
-async fn completed_answers_follow_completion_order_and_progress_is_not_a_transcript_entry() {
+async fn progress_is_not_a_transcript_entry() {
     let chat = Fauxlack::from_manifest(TEAM).unwrap();
     let server = chat.server("acme");
     assert_eq!(server.channel_name("cteam"), Some("team"));
@@ -137,29 +144,6 @@ async fn completed_answers_follow_completion_order_and_progress_is_not_a_transcr
             .id,
         second.id()
     );
-    assert!(server.progress(
-        progress.id(),
-        "second completed",
-        Progress::Finalize {
-            files: Vec::new(),
-            context: None
-        }
-    ));
-    assert_eq!(
-        thread
-            .next_from("udekopon", Duration::from_secs(1))
-            .await
-            .id,
-        progress.id()
-    );
-    assert!(!server.progress(
-        progress.id(),
-        "duplicate",
-        Progress::Finalize {
-            files: Vec::new(),
-            context: None
-        }
-    ));
     let deleted = server
         .publish(Draft {
             author: "udekopon",
@@ -181,7 +165,7 @@ async fn completed_answers_follow_completion_order_and_progress_is_not_a_transcr
             .iter()
             .map(|m| m.text.as_str())
             .collect::<Vec<_>>(),
-        ["start", "second completed", "first completed"]
+        ["start", "first completed"]
     );
     assert!(matches!(
         server.user("ucarol").post("dalice", "no").await,
@@ -242,22 +226,16 @@ async fn progress_driver_and_reply_observe_completed_answers_and_generated_files
         asked: root.id().into(),
     };
     let message = progress
-        .post(&target, &ProgressText::for_test("working"), false)
+        .post(&target, &ProgressText::for_test("working"))
         .await
         .unwrap();
     assert_eq!(thread.transcript().authors(), ["ualice"]);
     let bytes = b"\x89PNG\r\n\x1a\nkitty pixels";
     progress
-        .finalize(&message, &OutboundReply::text("progress done"))
+        .edit(&message, &ProgressText::for_test("checked"))
         .await
         .unwrap();
-    assert_eq!(
-        thread
-            .next_from("udekopon", Duration::from_secs(1))
-            .await
-            .text,
-        "progress done"
-    );
+    progress.delete(&message).await.unwrap();
     driver
         .reply(
             &crate::transport::ReplyTarget::Fauxlack {
@@ -279,9 +257,11 @@ async fn progress_driver_and_reply_observe_completed_answers_and_generated_files
     assert!(
         progress
             .post(
-                &LivenessTarget::Local { connection: 1 },
-                &ProgressText::for_test("no"),
-                false
+                &LivenessTarget::WhatsApp {
+                    recipient: "1".into(),
+                    inbound_message_id: "2".into()
+                },
+                &ProgressText::for_test("checked")
             )
             .await
             .is_err()
@@ -394,9 +374,22 @@ async fn a_running_turn_keeps_its_steps_its_answer_and_the_files_that_joined_it(
         (posted.id().to_owned(), file)
     };
     let (sender, mut steps) = dekopon_concurrency::Queue::refusing("test.steps", 1);
-    let (first, second) = (Place::default(), Place::default());
-    let running = Tracking::owing(Some(first.owe()));
-    let joining = Tracking::owing(Some(second.owe()));
+    let turns = std::sync::Arc::new(dekopon_concurrency::Semaphore::refusing("test.turns", 2));
+    let track = || {
+        let post = Arc::new(());
+        let asked = Arc::downgrade(&post);
+        let (answer, _ended) = tokio::sync::oneshot::channel();
+        let held = turns.try_acquire().unwrap();
+        (
+            Tracking::watched(
+                crate::message_status::TurnWatch { answer, held },
+                Some(post),
+            ),
+            asked,
+        )
+    };
+    let (running, first) = track();
+    let (joining, second) = track();
     let (asked, kept) = post(Some(sender), &running, first).await;
     let (_, joined) = post(None, &joining, second).await;
     running.absorb(joining);
@@ -426,12 +419,8 @@ async fn a_running_turn_keeps_its_steps_its_answer_and_the_files_that_joined_it(
         },
     );
     assert!(matches!(steps.try_recv(), Ok(Step { agent, .. }) if agent == "udekopon"));
-    let finalize = Progress::Finalize {
-        files: Vec::new(),
-        context: None,
-    };
-    assert!(server.progress(progress.id(), "done", finalize));
-    assert_eq!(server.answers(&asked, 0)[0].1.text, "done");
+    assert!(server.progress(progress.id(), "done", Progress::Edit));
+    assert!(server.answers(&asked, 0).is_empty());
 
     running.finished(crate::session::MessageOutcome::Answered);
     server
@@ -440,29 +429,6 @@ async fn a_running_turn_keeps_its_steps_its_answer_and_the_files_that_joined_it(
         .unwrap();
     assert!(server.read_file(&kept).is_none());
     assert!(server.read_file(&joined).is_none());
-}
-
-#[tokio::test]
-async fn an_answer_finished_after_its_turn_was_let_go_is_not_evicted_by_its_own_arrival() {
-    let chat = Fauxlack::from_manifest(TEAM).unwrap();
-    let server = chat.server("acme");
-    let progress = server
-        .publish(Draft {
-            author: "udekopon",
-            ..draft(Vec::new(), Publication::Progress)
-        })
-        .await
-        .unwrap();
-    for _ in 0..KEPT_MESSAGES {
-        server.user("ualice").post("crandom", "hi").await.unwrap();
-    }
-    let finalize = Progress::Finalize {
-        files: Vec::new(),
-        context: None,
-    };
-    assert!(server.progress(progress.id(), "done", finalize));
-    let messages = server.transcript().messages;
-    assert!(messages.iter().any(|message| message.text == "done"));
 }
 
 #[test]

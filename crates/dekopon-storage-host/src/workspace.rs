@@ -34,6 +34,7 @@ pub use reclaim::RetiredWorkspace;
 
 pub const MAX_LIST_ENTRIES: u32 = 1_024;
 const BLOCK: u64 = 4_096;
+const COUNTS: &str = "counts";
 const SPOOL_DIR: &str = "spool";
 const SPOOL_RECORDS: &str = "spools";
 const SPOOL_COPY_CHUNK: usize = 64 * 1024;
@@ -255,18 +256,24 @@ impl Workspace {
         let records = root.join("retired");
         reclaim::recover(&trash, &records)?;
         let mut found = Vec::new();
-        if pools_root.is_dir() {
+        if pools_root.try_exists().map_err(io_error(&pools_root))? {
             discover(&pools_root, &mut Vec::new(), &mut found).map_err(io_error(&pools_root))?;
         }
-        let mut counted = Vec::with_capacity(found.len());
-        let mut total = 0_u64;
+        let first = found.iter().map(|(_, dir)| dir).min();
+        let mut file = Err(io::Error::from(io::ErrorKind::NotFound));
+        let mut trees = Vec::with_capacity(found.len());
         let mut stale = 0_u64;
-        let mut entries = 0_u64;
-        for (identity, dir) in found {
+        let prepared = found.iter().try_for_each(|(_, dir)| {
             let stage = dir.join("stage");
             private_dir(&stage).map_err(io_error(&stage))?;
-            for file in fs::read_dir(&stage).map_err(io_error(&stage))? {
-                let path = file.map_err(io_error(&stage))?.path();
+            for entry in fs::read_dir(&stage).map_err(io_error(&stage))? {
+                let path = entry.map_err(io_error(&stage))?.path();
+                if path.ends_with(COUNTS) && Some(dir) == first {
+                    file = File::options()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(&path);
+                }
                 if fs::symlink_metadata(&path)
                     .map_err(io_error(&path))?
                     .is_dir()
@@ -276,15 +283,32 @@ impl Workspace {
                     fs::remove_file(&path)
                 }
                 .map_err(io_error(&path))?;
-                stale += 1;
+                if path.ends_with(COUNTS) {
+                    dekopon_core::private_file::sync_directory(&stage).map_err(io_error(&stage))?;
+                } else {
+                    stale += 1;
+                }
             }
             let tree = dir.join("tree");
             private_dir(&tree).map_err(io_error(&tree))?;
-            let (bytes, files) = recount(&tree, fs::Metadata::len).map_err(io_error(&tree))?;
+            trees.push((tree, Ok((0, 0))));
+            Ok::<_, StorageHostError>(())
+        });
+        let saved = file.and_then(|file| restore_counts(file, &found, &mut trees));
+        if saved.is_err() {
+            Self::recount_trees(&mut trees).map_err(io_error(&pools_root))?;
+        }
+        let mut counted = Vec::with_capacity(trees.len());
+        let mut total = 0_u64;
+        let mut entries = 0_u64;
+        for ((identity, dir), (tree, count)) in found.into_iter().zip(trees) {
+            let (bytes, files) =
+                count.map_err(|source| StorageHostError::RootIo { path: tree, source })?;
             total = total.saturating_add(bytes);
             entries = entries.saturating_add(files);
             counted.push((identity, dir, bytes, files));
         }
+        prepared?;
         let shared = Arc::new(Shared {
             _writer_lock: writer_lock,
             ledger: BrokerLedger::new(&config, root.to_owned(), total),
@@ -299,14 +323,16 @@ impl Workspace {
             })
             .collect::<Result<HashMap<_, _>, StorageHostError>>()?;
         tracing::info!(
-            event = "storage_fs_boot",
+            name: "storage.fs.boot",
+            { storage.fs.count_source = if saved.is_ok() { "saved" } else { "counted" },
+            storage.fs.recount_reason = saved.as_ref().err().map(tracing::field::display),
             storage.fs.pools = pools.len(),
             storage.fs.used_bytes = total,
             storage.fs.entries = entries,
             storage.fs.max_total_bytes = config.max_total_bytes,
             storage.fs.reclaim_budget_bytes = config.reclaim_budget(),
             storage.fs.headroom_bytes = shared.ledger.headroom(),
-            storage.fs.stale_stage_files = stale,
+            storage.fs.stale_stage_files = stale },
             "storage.fs.boot"
         );
         // A notice is worth less than a serving broker, so unreadable records cost only the notices.
@@ -334,6 +360,39 @@ impl Workspace {
             activity: Mutex::new("workspace.activity", activity),
             carrying: Mutex::new("workspace.carry", ()),
         }))
+    }
+
+    fn recount_trees(trees: &mut [TreeCount]) -> io::Result<()> {
+        let workers = trees.len().min(8);
+        let pending = Mutex::new("workspace.recount", trees.iter_mut());
+        let next = || pending.lock().next();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owner: workspace boot; bound: at most eight workers joined by the scope"
+        )]
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            let started = (0..workers).try_for_each(|_| {
+                std::thread::Builder::new()
+                    .name("workspace-count".into())
+                    .spawn_scoped(scope, || {
+                        while let Some((tree, count)) = next() {
+                            *count = recount(tree, fs::Metadata::len);
+                            if count.is_err() {
+                                *pending.lock() = Default::default();
+                                break;
+                            }
+                        }
+                    })
+                    .map(|handle| handles.push(handle))
+            });
+            for handle in handles {
+                if let Err(panic) = handle.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+            started
+        })
     }
 
     pub(crate) fn pool(
@@ -406,11 +465,11 @@ impl Workspace {
         });
         match &result {
             Ok(()) => tracing::info!(
-                event = "storage_fs_carried",
-                storage.fs.pools = carried.pools,
+                name: "storage.fs.carried",
+                { storage.fs.pools = carried.pools,
                 storage.fs.files.copied = carried.files,
                 storage.fs.files.skipped.newer = carried.newer,
-                storage.fs.files.skipped.present = carried.present,
+                storage.fs.files.skipped.present = carried.present },
                 "storage.fs.carried"
             ),
             Err(error) => dekopon_core::warn_event!(
@@ -532,10 +591,32 @@ impl Workspace {
         self.shared.ledger.used()
     }
 
+    pub(crate) fn save_counts(&mut self) -> io::Result<()> {
+        self.flush()?;
+        let pools = self.pools.get_mut();
+        // A rollback must invalidate the save too, and older brokers empty every stage at boot.
+        let Some(first) = pools.values().map(|pool| &pool.dir).min() else {
+            return Ok(());
+        };
+        let counts = pools
+            .iter()
+            .map(|(id, pool)| (id.token(), (pool.ledger.used(), pool.ledger.files())))
+            .collect();
+        dekopon_core::private_file::replace_private_file_with(
+            &first.join("stage").join(COUNTS),
+            |file| {
+                let mut writer = io::BufWriter::new(file);
+                serde_json::to_writer(&mut writer, &SavedCounts::V1(counts))?;
+                writer.flush()
+            },
+        )
+        .map_err(|error| error.source)
+    }
+
     // Publishes never sync, so this flushes workspace file data as well as the renames.
-    pub(crate) fn flush(&self) {
-        if !self.pools_root.is_dir() {
-            return;
+    pub(crate) fn flush(&self) -> io::Result<()> {
+        if !self.pools_root.try_exists()? {
+            return Ok(());
         }
         #[cfg(target_os = "linux")]
         let flushed = File::open(&self.pools_root)
@@ -545,22 +626,43 @@ impl Workspace {
             rustix::fs::sync();
             Ok(())
         };
-        let used = self.used_bytes();
-        match flushed {
-            Ok(()) => tracing::info!(
-                event = "storage_fs_flushed",
-                storage.fs.used_bytes = used,
-                storage.fs.max_total_bytes = self.config.max_total_bytes,
-                "storage.fs.flushed"
-            ),
-            Err(error) => dekopon_core::warn_event!(
-                event: "storage_fs_flush_failed",
-                class: "flush",
-                error: &error,
-                storage.fs.used_bytes = used
-            ),
-        }
+        flushed?;
+        tracing::info!(
+            name: "storage.fs.flushed",
+            { storage.fs.used_bytes = self.used_bytes(),
+            storage.fs.max_total_bytes = self.config.max_total_bytes },
+            "storage.fs.flushed"
+        );
+        Ok(())
     }
+}
+
+type TreeCount = (PathBuf, io::Result<(u64, u64)>);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum SavedCounts {
+    V1(Vec<(String, (u64, u64))>),
+}
+
+fn restore_counts(
+    file: File,
+    found: &[(PoolIdentity, PathBuf)],
+    trees: &mut [TreeCount],
+) -> io::Result<()> {
+    // Each row has a 64-byte pool token and two decimal u64s.
+    if file.metadata()?.len() > 128 * (found.len() as u64 + 1) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let SavedCounts::V1(rows) = serde_json::from_reader(io::BufReader::new(file))?;
+    let mismatch = || io::Error::new(io::ErrorKind::InvalidData, "workspace set changed");
+    if rows.len() != found.len() {
+        return Err(mismatch());
+    }
+    let mut usage: HashMap<_, _> = rows.into_iter().collect();
+    for ((id, _), (_, count)) in found.iter().zip(trees) {
+        *count = Ok(usage.remove(&id.token()).ok_or_else(mismatch)?);
+    }
+    Ok(())
 }
 
 fn discover(
@@ -596,7 +698,7 @@ fn recount(dir: &Path, size: fn(&fs::Metadata) -> u64) -> io::Result<(u64, u64)>
     let mut entries = 0_u64;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let meta = fs::symlink_metadata(entry.path())?;
+        let meta = entry.metadata()?;
         entries += 1;
         if meta.is_dir() {
             let (sub_bytes, sub_entries) = recount(&entry.path(), size)?;
@@ -986,8 +1088,8 @@ impl PoolState {
                 removed = true;
                 if id.is_none() {
                     tracing::info!(
-                        event = "storage_fs_spool_evicted",
-                        storage.fs.bytes = meta.len(),
+                        name: "storage.fs.spool.evicted",
+                        { storage.fs.bytes = meta.len() },
                         "storage.fs.spool.evicted"
                     );
                 }
@@ -2185,6 +2287,91 @@ mod tests {
         )
     }
 
+    #[test]
+    fn boot_matches_serial_counts_for_uneven_workspaces() {
+        use dekopon_test_support::CaptureLayer;
+        use tracing_subscriber::prelude::*;
+
+        let root = tempfile::tempdir().unwrap();
+        let pools = root.path().join("pools");
+        let mut expected = HashMap::new();
+        for i in 0..24 {
+            let identity = channel_identity(&i.to_string());
+            let tree = pools.join(identity.key_path()).join("tree");
+            let nested = tree.join("nested");
+            private_dir(&nested).unwrap();
+            let files = if i == 7 { 1024 } else { i };
+            let contents = vec![0; i + 1];
+            for file in 0..files {
+                fs::write(nested.join(file.to_string()), &contents).unwrap();
+            }
+            expected.insert(identity, recount(&tree, fs::Metadata::len).unwrap());
+        }
+        let capture = CaptureLayer::new();
+        let _subscriber = tracing_subscriber::registry()
+            .with(capture.clone())
+            .set_default();
+        let bytes = expected.values().map(|(bytes, _)| bytes).sum::<u64>();
+        let entries = expected.values().map(|(_, files)| files).sum::<u64>();
+        for source in ["counted", "saved"] {
+            let mut workspace =
+                Workspace::boot(root.path(), &StorageLimits::default(), writer_lock()).unwrap();
+            assert_eq!(workspace.used_bytes(), bytes);
+            let boot = capture.events_where(
+                "dekopon_storage_host",
+                &[("storage.fs.count_source", source)],
+            );
+            assert_eq!(
+                boot[0].field("storage.fs.entries").unwrap(),
+                entries.to_string()
+            );
+            assert_eq!(
+                boot[0].field("storage.fs.recount_reason").is_some(),
+                source == "counted"
+            );
+            let pools = workspace.pools.lock();
+            assert_eq!(pools.len(), expected.len());
+            for (identity, count) in &expected {
+                let ledger = &pools[identity].ledger;
+                assert_eq!((ledger.used(), ledger.files()), *count);
+            }
+            drop(pools);
+            Arc::get_mut(&mut workspace).unwrap().save_counts().unwrap();
+        }
+    }
+
+    #[test]
+    fn boot_reports_the_first_unreadable_tree_in_discovery_order() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let pools = root.path().join("pools");
+        for i in 0..12 {
+            let dir = pools.join(channel_identity(&i.to_string()).key_path());
+            private_dir(&dir.join("tree")).unwrap();
+        }
+        let mut found = Vec::new();
+        discover(&pools, &mut Vec::new(), &mut found).unwrap();
+        let first = found[2].1.join("tree");
+        let blocked = [first.join("nested"), found[5].1.join("tree")];
+        private_dir(&blocked[0]).unwrap();
+        for path in &blocked {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let stage = found[9].1.join("stage");
+        fs::write(&stage, []).unwrap();
+        let boot = || Workspace::boot(root.path(), &StorageLimits::default(), writer_lock());
+        assert!(
+            matches!(boot(), Err(StorageHostError::RootIo { path, source })
+            if path == first && source.kind() == io::ErrorKind::PermissionDenied)
+        );
+        for path in blocked {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::remove_file(stage).unwrap();
+        assert_eq!(boot().unwrap().pools.lock().len(), found.len());
+    }
+
     fn writer() -> (tempfile::TempDir, WorkspaceSession) {
         let root = tempfile::tempdir().unwrap();
         let workspace =
@@ -2365,12 +2552,19 @@ mod tests {
             panic!("missing interruption");
         }
         let root = tempfile::tempdir().unwrap();
+        let mut workspace =
+            Workspace::boot(root.path(), &StorageLimits::default(), writer_lock()).unwrap();
+        let counts = pool(&workspace).stage.join(COUNTS);
+        Arc::get_mut(&mut workspace).unwrap().save_counts().unwrap();
+        drop(workspace);
+        assert!(counts.is_file());
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "workspace::tests::a_process_exit_between_steps_leaves_whole_trees_and_boot_discards_staging"])
             .env(ROOT, root.path())
             .output()
             .unwrap();
         assert_eq!(child.status.code(), Some(86), "{child:?}");
+        assert!(!counts.exists());
         for _ in 0..2 {
             let workspace =
                 Workspace::boot(root.path(), &StorageLimits::default(), writer_lock()).unwrap();
@@ -3219,7 +3413,7 @@ mod tests {
                 check_record(&workspace, since);
             }
             let events =
-                capture.events_where("dekopon_storage_host", &[("event", "storage_fs_retired")]);
+                capture.events_where("dekopon_storage_host", &[("message", "storage.fs.retired")]);
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].field("storage.fs.retired_bytes"), Some("6"));
             assert_eq!(events[0].field("storage.fs.freed_bytes"), Some("6"));
@@ -3247,7 +3441,7 @@ mod tests {
             })));
             reclaim(&workspace, trigger);
             let events =
-                capture.events_where("dekopon_storage_host", &[("event", "storage_fs_retired")]);
+                capture.events_where("dekopon_storage_host", &[("message", "storage.fs.retired")]);
             assert_eq!(events.len(), 1);
             for (name, value) in [
                 ("storage.fs.retired_bytes", "6"),

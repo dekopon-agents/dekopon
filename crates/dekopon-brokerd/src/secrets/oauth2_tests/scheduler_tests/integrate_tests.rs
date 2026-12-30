@@ -225,7 +225,7 @@ async fn a_malformed_scheduled_record_is_not_reported_on_each_tick() {
         capture
             .events_where(
                 "dekopon_brokerd",
-                &[("event", "broker_credential_record_invalid")]
+                &[("message", "broker.credential.record.invalid")]
             )
             .is_empty()
     );
@@ -288,13 +288,99 @@ async fn inspecting_a_loaded_map_reports_all_sealed_and_malformed_records_withou
         capture
             .events_where(
                 "dekopon_brokerd::secrets::oauth2",
-                &[("event", "broker_credential_record_invalid")]
+                &[("message", "broker.credential.record.invalid")]
             )
             .len(),
         1
     );
     assert!(!capture.text().contains(sentinel));
     assert!(api.requests().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_during_refresh_skips_the_next_due_login() {
+    check_mid_pass_reload(None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_during_refresh_skips_an_eligible_seed_retry() {
+    check_mid_pass_reload(Some("seed-one")).await;
+}
+
+async fn check_mid_pass_reload(seed: Option<&str>) {
+    let initial = usize::from(seed.is_some());
+    for (reload, old_count, new_count) in [(false, initial + 1, 0), (true, initial, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.json");
+        let second = dir.path().join("second.json");
+        let seed_path = dir.path().join("seed");
+        write_record(&first, 800);
+        let replacement = TokenApi::serving(|_| success());
+        let next_seed = dir.path().join("next-seed");
+        write_seed(&next_seed, "seed-two");
+        let next_record = dir.path().join("next.json");
+        let next = scheduled_seed(&next_record, &next_seed, &replacement);
+        let active = Arc::new(Mutex::new(ScheduledCatalog::default()));
+        let current = Arc::clone(&active);
+        let first_api = TokenApi::serving(move |_| {
+            if reload {
+                *current.lock() = next.clone();
+            }
+            success()
+        });
+        let old = TokenApi::serving(move |count| {
+            if count <= initial {
+                ("503 Service Unavailable", "{}".to_owned())
+            } else {
+                success()
+            }
+        });
+        let mut logins = if let Some(seed) = seed {
+            write_seed(&seed_path, seed);
+            scheduled_seed_entry(&second, &seed_path, &old)
+        } else {
+            write_record(&second, 800);
+            scheduled_entries(&second, &old.endpoint, &["one"])
+        };
+        logins
+            .entries
+            .extend(scheduled_entries(&first, &first_api.endpoint, &["first"]).entries);
+        *active.lock() = ScheduledCatalog {
+            resolver: Some(Arc::new(logins)),
+        };
+        let ticks = [
+            (100, 0, initial, 0),
+            (400, 1, old_count, 0),
+            (700, 1, old_count, new_count),
+        ];
+        drive_ticks(
+            ticks.iter().map(|tick| tick.0),
+            |_| active.lock().clone(),
+            |index| {
+                let (time, started, old_expected, new_expected) = ticks[index];
+                assert_eq!(first_api.requests().len(), started);
+                assert_eq!(
+                    old.requests().len(),
+                    old_expected,
+                    "old endpoint at {time}, reload={reload}"
+                );
+                assert_eq!(replacement.requests().len(), new_expected);
+                if time == 400 {
+                    let saved: Value = serde_json::from_slice(&fs::read(&first).unwrap()).unwrap();
+                    assert_eq!(saved["lastRefresh"], 400);
+                    assert_eq!(saved["refresh"], NEW_REFRESH);
+                }
+            },
+        )
+        .await;
+        let (record, at) = if reload {
+            (next_record, 700)
+        } else {
+            (second, 400)
+        };
+        let saved: Value = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+        assert_eq!(saved["lastRefresh"], at);
+    }
 }
 
 #[tokio::test(start_paused = true)]

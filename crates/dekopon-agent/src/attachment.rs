@@ -1,6 +1,6 @@
 use crate::arrival::UndeliveredFiles;
 use dekopon_broker_protocol::{
-    AssetEncoding, AssetRow, InvokeAssets, MAX_ASSET_DESCRIPTORS, NewAsset, Reuse,
+    AssetEncoding, AssetRow, AssetSend, InvokeAssets, MAX_ASSET_DESCRIPTORS, NewAsset, Reuse,
 };
 use dekopon_concurrency::{AsyncMutex, Deadline, Mutex};
 use dekopon_core::base64::{DecoderReader, STANDARD};
@@ -16,7 +16,7 @@ pub struct GeneratedImage {
     data: DiskBlob,
     content_type: String,
     encoding: AssetEncoding,
-    chat_asset: Option<u64>,
+    chat_asset: Option<AssetSend>,
 }
 impl GeneratedImage {
     pub fn new(data: DiskBlob, content_type: String, encoding: AssetEncoding) -> Self {
@@ -38,12 +38,17 @@ impl GeneratedImage {
         &self.content_type
     }
     pub fn attachment_reference(&self, index: usize) -> AttachmentReference {
-        match self.chat_asset {
-            Some(id) => AttachmentReference::ChatAsset(id),
+        match &self.chat_asset {
+            Some(send) => AttachmentReference::ChatAsset(send.id()),
             None => AttachmentReference::ReplyAttachment(index + 1),
         }
     }
     pub fn filename(&self, index: usize) -> String {
+        let number = match &self.chat_asset {
+            Some(AssetSend::Named { name, .. }) => return name.as_str().to_owned(),
+            Some(AssetSend::Unnamed(id)) => *id,
+            None => index as u64 + 1,
+        };
         let content_type = self
             .content_type
             .split(';')
@@ -63,6 +68,8 @@ impl GeneratedImage {
             "audio/mp4" => "m4a",
             "audio/aac" => "aac",
             "audio/amr" => "amr",
+            "audio/wav" | "audio/x-wav" => "wav",
+            "audio/flac" => "flac",
             "text/plain" => "txt",
             "application/pdf" => "pdf",
             "text/markdown" => "md",
@@ -78,7 +85,6 @@ impl GeneratedImage {
             other if other.starts_with("text/") => "txt",
             _ => "bin",
         };
-        let number = self.chat_asset.unwrap_or(index as u64 + 1);
         format!("asset-{number}.{extension}")
     }
     pub fn bytes(&self) -> Result<Vec<u8>, BlobError> {
@@ -212,15 +218,6 @@ pub trait GeneratedAssetStore: Send + Sync {
     fn delivery_failed(&self, files: UndeliveredFiles);
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum AssetDeliveryDisposition {
-    Abandoned,
-    Failed,
-    Unconfirmed,
-    Delivered,
-    Partial { failed: Vec<usize> },
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Holding {
     OneAtATime,
@@ -312,6 +309,62 @@ pub enum PostFate {
     Unconfirmed,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Attempt {
+    #[default]
+    Held,
+    Refused,
+    Unconfirmed,
+    Confirmed,
+}
+
+impl From<PostFate> for Attempt {
+    fn from(fate: PostFate) -> Self {
+        match fate {
+            PostFate::Refused => Self::Refused,
+            PostFate::Unconfirmed => Self::Unconfirmed,
+        }
+    }
+}
+
+impl Attempt {
+    pub fn may_have_landed(self) -> bool {
+        match self {
+            Self::Confirmed | Self::Unconfirmed => true,
+            Self::Held | Self::Refused => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FilesOutcome {
+    Abandoned,
+    Tried(Vec<Attempt>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PostService {
+    Slack,
+    Discord,
+    WhatsApp,
+}
+
+impl PostService {
+    pub fn capability(self) -> &'static str {
+        match self {
+            Self::Slack => "chat.slack.message.post",
+            Self::Discord => "chat.discord.message.post",
+            Self::WhatsApp => "chat.whatsapp.message.post",
+        }
+    }
+
+    pub(crate) fn of(capability: &str) -> Option<Self> {
+        [Self::Slack, Self::Discord, Self::WhatsApp]
+            .into_iter()
+            .find(|service| service.capability() == capability)
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum PostError {
     #[error("posting is unavailable in this conversation")]
@@ -322,13 +375,18 @@ pub enum PostError {
     TooLong,
     #[error("posting stopped before delivery")]
     Stopped,
+    #[error("Post refused ({cause}). Report the refusal.")]
+    Rejected { cause: String },
+    #[error("Delivery unclear ({cause}). Do not retry this post.")]
+    Unconfirmed { cause: String },
+    #[error("Stopped while sending. Delivery unclear. Do not retry.")]
+    Interrupted,
+    #[error("WhatsApp accepted part of the post ({cause}). Do not repeat the post or its files.")]
+    PartlyAccepted { cause: String },
     #[error("Slack refused the post ({code})")]
     Refused { code: String },
     #[error("Slack delivery unclear ({cause}). Do not retry this post.")]
-    Unclear {
-        cause: &'static str,
-        files: PostFate,
-    },
+    Unclear { cause: &'static str },
     #[error(
         "Slack confirmed the post except for file indices {failed:?} (zero-based). Do not repeat the post."
     )]
@@ -347,12 +405,16 @@ pub struct PostedMessage {
 
 pub struct PostReport {
     pub messages: Vec<PostedMessage>,
+    pub rate_limit_wait: std::time::Duration,
+    pub files: Vec<Attempt>,
     pub outcome: Result<(), PostError>,
 }
 impl From<PostError> for PostReport {
     fn from(error: PostError) -> Self {
         Self {
             messages: Vec::new(),
+            rate_limit_wait: std::time::Duration::ZERO,
+            files: Vec::new(),
             outcome: Err(error),
         }
     }
@@ -396,7 +458,8 @@ type Messages = dyn Fn(MessageAction<'_>, &dekopon_process::TreeContext) -> Resu
     + Sync;
 
 struct Posting {
-    max_text_bytes: usize,
+    service: PostService,
+    fits: Box<dyn Fn(&str) -> bool + Send + Sync>,
     send: Box<Post>,
 }
 
@@ -413,6 +476,12 @@ struct Queued {
     bytes: usize,
     finished: bool,
 }
+
+pub enum AssetHint<'a> {
+    JobResult(&'a dekopon_process::JobArtifacts),
+    Send,
+}
+
 pub struct ReplyAttachments {
     limit: AttachmentLimit,
     queued: Mutex<Queued>,
@@ -439,15 +508,31 @@ impl ReplyAttachments {
         }
     }
     pub fn with_post(
-        mut self,
+        self,
         max_text_bytes: usize,
         send: impl Fn(&str, Vec<GeneratedImage>, &dekopon_process::TreeContext) -> PostReport
         + Send
         + Sync
         + 'static,
     ) -> Self {
+        self.with_service_post(
+            PostService::Slack,
+            move |text| text.len() <= max_text_bytes,
+            send,
+        )
+    }
+    pub fn with_service_post(
+        mut self,
+        service: PostService,
+        fits: impl Fn(&str) -> bool + Send + Sync + 'static,
+        send: impl Fn(&str, Vec<GeneratedImage>, &dekopon_process::TreeContext) -> PostReport
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         self.post = Some(Posting {
-            max_text_bytes,
+            service,
+            fits: Box::new(fits),
             send: Box::new(send),
         });
         self
@@ -464,47 +549,34 @@ impl ReplyAttachments {
         let messages = self.messages.as_ref().ok_or(MessageError::Unavailable)?;
         messages(action, tree)
     }
-    pub(crate) fn post(&self, text: &str, tree: &dekopon_process::TreeContext) -> PostReport {
-        let Some(post) = &self.post else {
+    pub(crate) fn post(
+        &self,
+        service: PostService,
+        text: &str,
+        tree: &dekopon_process::TreeContext,
+    ) -> PostReport {
+        let Some(post) = self.post.as_ref().filter(|post| post.service == service) else {
             return PostError::Unavailable.into();
         };
-        if text.len() > post.max_text_bytes {
+        if !(post.fits)(text) {
             return PostError::TooLong.into();
         }
-        let batch = std::mem::take(&mut *self.queued.lock());
+        let batch = {
+            let mut queue = self.queued.lock();
+            if queue.finished {
+                return PostError::Stopped.into();
+            }
+            std::mem::take(&mut *queue)
+        };
         if batch.images.is_empty() && text.trim().is_empty() {
             return PostError::Empty.into();
         }
         if let Err(error) = self.prepare_upload(&batch.images) {
-            self.record(&batch.files, AssetDeliveryDisposition::Failed);
+            self.record(&batch.files, Some(&[]));
             return error.into();
         }
         let report = (post.send)(text, batch.images, tree);
-        let disposition = match &report.outcome {
-            Ok(()) => AssetDeliveryDisposition::Delivered,
-            Err(PostError::Partial { failed }) => AssetDeliveryDisposition::Partial {
-                failed: failed.clone(),
-            },
-            Err(
-                PostError::Unclear {
-                    files: PostFate::Unconfirmed,
-                    ..
-                }
-                | PostError::FilesUnclear,
-            ) => AssetDeliveryDisposition::Unconfirmed,
-            Err(
-                PostError::Unclear {
-                    files: PostFate::Refused,
-                    ..
-                }
-                | PostError::Refused { .. }
-                | PostError::Stopped
-                | PostError::TooLong
-                | PostError::Empty
-                | PostError::Unavailable,
-            ) => AssetDeliveryDisposition::Failed,
-        };
-        self.record(&batch.files, disposition);
+        self.record(&batch.files, Some(&report.files));
         report
     }
     pub fn with_preflight(mut self, preflight: Option<AttachmentPreflight>) -> Self {
@@ -520,7 +592,7 @@ impl ReplyAttachments {
     pub fn take(&self) -> Vec<GeneratedImage> {
         let images = std::mem::take(&mut self.queued.lock().images);
         if self.prepare_upload(&images).is_err() {
-            self.finish(AssetDeliveryDisposition::Failed);
+            self.finish(FilesOutcome::Tried(Vec::new()));
             return Vec::new();
         }
         images
@@ -529,13 +601,17 @@ impl ReplyAttachments {
         if images.is_empty() {
             return Ok(());
         }
-        let ids: Vec<_> = images.iter().filter_map(|image| image.chat_asset).collect();
+        let ids: Vec<_> = images
+            .iter()
+            .filter_map(|image| image.chat_asset.as_ref().map(AssetSend::id))
+            .collect();
         self.registrar.leaving_queue(&ids).map_err(|error| {
             dekopon_core::warn_event!(target: "dekopon_agent::audit", { audit.event = "agent.asset.upload_stopped", transport = self.transport, error = %error }, "agent.asset.upload_stopped");
             PostError::Stopped
         })
     }
-    fn admit(&self, id: u64) -> Result<SendOutcome, SendRefusal> {
+    fn admit(&self, send: AssetSend) -> Result<SendOutcome, SendRefusal> {
+        let id = send.id();
         // Concurrent commands must not see the store's sent flag before this reply records the ID.
         let mut queued = self.queued.lock();
         if queued.files.iter().any(|file| file.id == id) {
@@ -570,7 +646,7 @@ impl ReplyAttachments {
                 queued.bytes = size;
             }
         }
-        image.chat_asset = Some(id);
+        image.chat_asset = Some(send);
         let name = image.filename(queued.files.len());
         queued.files.push(QueuedFile { id, name });
         queued.images.push(image);
@@ -580,15 +656,15 @@ impl ReplyAttachments {
         &self,
         attached: impl IntoIterator<Item = (NewAsset, OwnedFd)>,
         removed: Vec<u64>,
-        sent: Vec<u64>,
+        sent: Vec<AssetSend>,
         (capability, invocation): (&str, &str),
-        job_assets: Option<&dekopon_process::JobAssets>,
+        hint: Option<AssetHint<'_>>,
     ) -> String {
         let mut note = String::new();
         for id in removed {
             match self.registrar.remove(id) {
                 Ok(()) => {
-                    if let Some(ids) = job_assets {
+                    if let Some(AssetHint::JobResult(ids)) = hint {
                         ids.remove(id);
                     }
                 }
@@ -597,14 +673,15 @@ impl ReplyAttachments {
                 }
             }
         }
-        for id in sent {
-            match self.admit(id) {
-                Ok(SendOutcome::Queued(position)) if self.post.is_some() => note.push_str(&format!(
-                    "[gateway: chat-asset:{id} queued ({position} of {}), pending the next `chat slack message post` or final answer]\n",
-                    self.limit.count
+        for send in sent {
+            let id = send.id();
+            match self.admit(send) {
+                Ok(SendOutcome::Queued(position)) if let Some(post) = &self.post => note.push_str(&format!(
+                    "[gateway: chat-asset:{id} will be attached to your next `{}` or final answer ({position} of {}); not sent yet]\n",
+                    post.service.capability().replace('.', " "), self.limit.count
                 )),
                 Ok(SendOutcome::Queued(position)) => note.push_str(&format!(
-                    "[gateway: chat-asset:{id} queued ({position} of {} for this reply); it is delivered after your final answer, so say it will be attached, not that it was sent]\n",
+                    "[gateway: chat-asset:{id} will be attached to your final answer ({position} of {}); not sent yet]\n",
                     self.limit.count
                 )),
                 Ok(SendOutcome::AlreadyQueued) => {}
@@ -614,7 +691,7 @@ impl ReplyAttachments {
                 Err(refusal) => {
                     dekopon_core::warn_event!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = false, error = %refusal }, "agent.asset.send");
                     note.push_str(&format!(
-                        "[gateway: chat-asset:{id} was not queued: {refusal}]\n"
+                        "[gateway: chat-asset:{id} was not added to the reply: {refusal}]\n"
                     ));
                     self.registrar.delivery_failed(UndeliveredFiles {
                         failed: vec![format!("chat-asset:{id}")],
@@ -627,49 +704,61 @@ impl ReplyAttachments {
             match self.registrar.register(descriptor, &metadata, capability, invocation) {
                 Ok(id) => {
                     let label: String = metadata.content_type.chars().filter(|c| !c.is_control()).take(128).collect();
-                    if let Some(ids) = job_assets {
-                        ids.record(id);
-                        note.push_str(&format!("[gateway: job asset {id} ({label}, {} bytes) produced. Use jobs --result for available references.]\n", metadata.bytes));
-                    } else {
-                        note.push_str(&format!("[gateway: chat-asset:{id} ({label}, {} stored bytes) attached, not sent]\n", metadata.bytes));
-                    }
+                    let add = match hint {
+                        Some(AssetHint::JobResult(ids)) => {
+                            ids.record(id);
+                            note.push_str(&format!("[gateway: job asset {id} ({label}, {} bytes) produced. Use jobs --result for available references.]\n", metadata.bytes));
+                            continue;
+                        }
+                        Some(AssetHint::Send) if self.remaining() > 0 => format!("; `asset send chat-asset:{id}` adds it"),
+                        Some(AssetHint::Send) | None => String::new(),
+                    };
+                    note.push_str(&format!("[gateway: chat-asset:{id} ({label}, {} stored bytes) is ready, not in your reply yet{add}]\n", metadata.bytes));
                 }
                 Err(error) => note.push_str(&format!("[gateway: capability executed but its asset was not retained: {error}; do not repeat the paid call]\n")),
             }
         }
         note
     }
-    pub fn finish(&self, disposition: AssetDeliveryDisposition) {
+    pub fn finish(&self, disposition: FilesOutcome) {
         let mut queued = self.queued.lock();
         if queued.finished {
             return;
         }
         queued.finished = true;
-        self.record(&queued.files, disposition);
+        self.record(
+            &queued.files,
+            match &disposition {
+                FilesOutcome::Abandoned => None,
+                FilesOutcome::Tried(attempts) => Some(attempts),
+            },
+        );
     }
-    fn record(&self, files: &[QueuedFile], disposition: AssetDeliveryDisposition) {
+    fn record(&self, files: &[QueuedFile], attempts: Option<&[Attempt]>) {
         let mut undelivered = UndeliveredFiles::default();
+        let failure = match attempts {
+            Some(parts) if parts.iter().copied().any(Attempt::may_have_landed) => "upload failed",
+            Some(_) => "delivery failed",
+            None => "turn ended before reply",
+        };
         for (index, QueuedFile { id, name }) in files.iter().enumerate() {
-            let error = match &disposition {
-                AssetDeliveryDisposition::Abandoned => {
-                    Some((&mut undelivered.failed, "turn ended before reply"))
-                }
-                AssetDeliveryDisposition::Failed => {
-                    Some((&mut undelivered.failed, "delivery failed"))
-                }
-                AssetDeliveryDisposition::Unconfirmed => {
+            let attempt = attempts
+                .unwrap_or_default()
+                .get(index)
+                .copied()
+                .unwrap_or(Attempt::Held);
+            let error = match attempt {
+                Attempt::Held | Attempt::Refused => Some((&mut undelivered.failed, failure)),
+                Attempt::Unconfirmed => {
                     Some((&mut undelivered.unconfirmed, "delivery unconfirmed"))
                 }
-                AssetDeliveryDisposition::Delivered => None,
-                AssetDeliveryDisposition::Partial { failed } => failed
-                    .contains(&index)
-                    .then_some((&mut undelivered.failed, "upload failed")),
+                Attempt::Confirmed => None,
             }
             .map(|(files, error)| {
                 files.push(format!("{name} (chat-asset:{id})"));
                 error
             });
-            tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = error.is_none(), error }, "agent.asset.send");
+            tracing::info!(name: "agent.asset.send", target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = error.is_none(), error }, "agent.asset.send");
         }
         if !undelivered.is_empty() {
             self.registrar.delivery_failed(undelivered);
@@ -678,7 +767,7 @@ impl ReplyAttachments {
 }
 impl Drop for ReplyAttachments {
     fn drop(&mut self) {
-        self.finish(AssetDeliveryDisposition::Abandoned);
+        self.finish(FilesOutcome::Abandoned);
     }
 }
 
@@ -790,6 +879,22 @@ pub trait ThreadAssetImport: Send + Sync {
     ) -> dekopon_shell::CapabilityCallResult;
 }
 
+#[derive(Debug, Error)]
+pub enum RunRefusal {
+    #[error("chat-asset:{id}: {reason}")]
+    File { id: u64, reason: ChatAssetRefusal },
+    #[error(transparent)]
+    Call(#[from] ChatAssetRefusal),
+}
+
+impl RunRefusal {
+    pub fn cause(&self) -> ChatAssetRefusal {
+        match *self {
+            Self::File { reason, .. } | Self::Call(reason) => reason,
+        }
+    }
+}
+
 pub struct PreparedRun {
     pub argv: Vec<dekopon_broker_protocol::Arg>,
     pub assets: InvokeAssets,
@@ -812,6 +917,7 @@ impl ChatAssetInputs {
     ) -> Result<PreparedRun, ChatAssetRefusal> {
         self.prepare_run_offering(argv, sends_remaining, Reuse::Never)
             .await
+            .map_err(|error| error.cause())
     }
 
     pub async fn prepare_run_offering(
@@ -819,7 +925,7 @@ impl ChatAssetInputs {
         argv: &[dekopon_shell::Arg],
         sends_remaining: u8,
         reuse: Reuse,
-    ) -> Result<PreparedRun, ChatAssetRefusal> {
+    ) -> Result<PreparedRun, RunRefusal> {
         let (argv, ids) = run_arguments(argv)?;
         let mut assets = InvokeAssets {
             sends_remaining,
@@ -833,7 +939,11 @@ impl ChatAssetInputs {
         };
         let mut derivation_guard = None;
         for id in ids {
-            let ResolvedInput { mut row, blob } = self.source.resolve_input(id).await?;
+            let ResolvedInput { mut row, blob } = self
+                .source
+                .resolve_input(id)
+                .await
+                .map_err(|reason| RunRefusal::File { id, reason })?;
             let decoded = GeneratedImage::new(blob.clone(), row.content_type.clone(), row.encoding)
                 .decoded_len()
                 .map_err(ChatAssetRefusal::Storage)?;
@@ -1220,25 +1330,27 @@ mod tests {
                         vec![],
                         vec![],
                         ("", ""),
-                        None
+                        Some(AssetHint::Send)
                     )
-                    .contains("attached, not sent")
+                    .contains(
+                        "is ready, not in your reply yet; `asset send chat-asset:7` adds it]"
+                    )
             );
             assert!(queue.take().is_empty(), "attachment alone is not a send");
             assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-            queue.receive([], vec![], vec![7], ("", ""), None);
+            queue.receive([], vec![], vec![AssetSend::Unnamed(7)], ("", ""), None);
             let images = queue.take();
             assert_eq!(images[0].filename(0), "asset-7.mp4");
             assert_eq!(images[0].media_type(), "video/mp4");
             assert_eq!(images[0].bytes().unwrap(), b"mp4\0frames");
-            queue.finish(AssetDeliveryDisposition::Delivered);
+            queue.finish(FilesOutcome::Tried(vec![Attempt::Confirmed]));
             let cancelled = ReplyAttachments::new(
                 AttachmentLimit::new(1, Holding::OneAtATime),
                 store,
                 "local".into(),
             );
-            cancelled.receive([], vec![], vec![7], ("", ""), None);
-            cancelled.finish(AssetDeliveryDisposition::Abandoned);
+            cancelled.receive([], vec![], vec![AssetSend::Unnamed(7)], ("", ""), None);
+            cancelled.finish(FilesOutcome::Abandoned);
         }
         assert_eq!(
             capture
@@ -1264,37 +1376,57 @@ mod tests {
         );
     }
 
+    struct Store;
+    impl GeneratedAssetStore for Store {
+        fn register(&self, _: OwnedFd, _: &NewAsset, _: &str, _: &str) -> Result<u64, BlobError> {
+            unreachable!()
+        }
+        fn remove(&self, _: u64) -> Result<(), BlobError> {
+            unreachable!()
+        }
+        fn send(&self, _: u64) -> Result<Option<GeneratedImage>, BlobError> {
+            GeneratedImage::from_png(b"sixsix".to_vec()).map(Some)
+        }
+        fn delivery_failed(&self, _: UndeliveredFiles) {}
+    }
+    #[test]
+    fn finishing_the_reply_closes_its_post_slot() {
+        let queue = ReplyAttachments::new(AttachmentLimit::NONE, Arc::new(Store), "discord".into())
+            .with_service_post(
+                PostService::Discord,
+                |_| true,
+                |_, _, _| panic!("the turn ended"),
+            );
+        queue.finish(FilesOutcome::Abandoned);
+        let tree = dekopon_process::TreeContext::new(
+            dekopon_process::Limits::default(),
+            dekopon_process::CallBudget::new(1),
+            dekopon_test_support::shell_threads(),
+        );
+        assert!(matches!(
+            queue.post(PostService::Discord, "late", &tree).outcome,
+            Err(PostError::Stopped)
+        ));
+    }
+
     #[test]
     fn an_all_at_once_reply_refuses_the_send_that_crosses_its_byte_budget() {
-        struct Store;
-        impl GeneratedAssetStore for Store {
-            fn register(
-                &self,
-                _: OwnedFd,
-                _: &NewAsset,
-                _: &str,
-                _: &str,
-            ) -> Result<u64, BlobError> {
-                unreachable!()
-            }
-            fn remove(&self, _: u64) -> Result<(), BlobError> {
-                unreachable!()
-            }
-            fn send(&self, _: u64) -> Result<Option<GeneratedImage>, BlobError> {
-                GeneratedImage::from_png(b"sixsix".to_vec()).map(Some)
-            }
-            fn delivery_failed(&self, _: UndeliveredFiles) {}
-        }
         let queue = ReplyAttachments::new(
             AttachmentLimit::new(10, Holding::AllAtOnce { bytes: 10 }),
             Arc::new(Store),
             "discord".into(),
         );
-        assert_eq!(queue.admit(1), Ok(SendOutcome::Queued(1)));
-        assert_eq!(queue.admit(1), Ok(SendOutcome::AlreadyQueued));
+        assert_eq!(
+            queue.admit(AssetSend::Unnamed(1)),
+            Ok(SendOutcome::Queued(1))
+        );
+        assert_eq!(
+            queue.admit(AssetSend::Unnamed(1)),
+            Ok(SendOutcome::AlreadyQueued)
+        );
         assert_eq!(queue.remaining(), 9);
         assert_eq!(
-            queue.admit(2),
+            queue.admit(AssetSend::Unnamed(2)),
             Err(SendRefusal::ByteBudget {
                 size: 12,
                 limit: 10
@@ -1311,6 +1443,9 @@ mod tests {
     #[test]
     fn outbound_names_follow_the_content_type() {
         for (content_type, extension) in [
+            ("audio/wav", "wav"),
+            ("audio/x-wav", "wav"),
+            ("audio/flac", "flac"),
             ("text/markdown", "md"),
             ("text/x-unknown", "txt"),
             ("application/octet-stream", "bin"),

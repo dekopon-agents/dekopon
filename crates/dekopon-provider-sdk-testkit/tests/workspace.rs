@@ -2,7 +2,6 @@
 use std::{fmt, io::Write};
 
 use dekopon_provider_sdk::{
-    EffectKind, RiskLevel,
     clap::Parser,
     provider::{
         Capability, Code, Failure, Proposal, Provider, Stdout, Storage, Usage, Workspace,
@@ -86,8 +85,6 @@ impl Capability for Step {
     type Provider = Files;
     const NAME: &'static str = "step";
     const DESCRIPTION: &'static str = "Runs one workspace step";
-    const EFFECT: EffectKind = EffectKind::LocalWrite;
-    const RISK: RiskLevel = RiskLevel::Medium;
     type Input = StepInput;
     type Needs = Storage<Workspace>;
     type Error = Broke;

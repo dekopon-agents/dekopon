@@ -192,6 +192,7 @@ impl ScriptRuntime for RecordingRuntime {
             capability_calls,
             steps: 1,
             whole: None,
+            failed_commands: Default::default(),
         }
     }
 
@@ -323,7 +324,7 @@ fn progress_label(event: &ProgressEvent) -> String {
         ProgressEvent::ToolFinished { word, outcome, .. } => {
             format!("tool-finished {} {outcome:?}", word.as_str())
         }
-        ProgressEvent::StepStarted { doing, command } => {
+        ProgressEvent::StepStarted { doing, command, .. } => {
             format!(
                 "step-started {:?} {:?}",
                 doing.as_ref().map(crate::ProgressNote::as_str),
@@ -414,8 +415,6 @@ pub(super) fn agent_config() -> AgentConfigView {
             id: "gh.pull-request.read".to_owned(),
             provider: "gh".to_owned(),
             description: "Reads one pull request".to_owned(),
-            effect: dekopon_broker_protocol::EffectKind::ReadOnly,
-            risk: "Low".to_owned(),
         }],
     )
 }
@@ -446,6 +445,7 @@ pub(super) fn exchanges(captured: &CapturedTurn) -> Vec<&Exchange> {
         .filter_map(|item| match item {
             Item::Exchange(exchange) => Some(exchange),
             Item::Instruction(_)
+            | Item::Quote(_)
             | Item::User(_)
             | Item::Steer(_)
             | Item::Assistant(_)
@@ -472,6 +472,7 @@ pub(super) fn assert_unanswered(captured: &CapturedTurn, user: &str) {
             .iter()
             .filter(|item| match item {
                 Item::User(_) => true,
+                Item::Quote(_) => false,
                 Item::Instruction(_)
                 | Item::Steer(_)
                 | Item::Assistant(_)
@@ -486,6 +487,7 @@ pub(super) fn assert_unanswered(captured: &CapturedTurn, user: &str) {
     assert!(captured.original.iter().all(|item| match item {
         Item::Assistant(_) => false,
         Item::Instruction(_)
+        | Item::Quote(_)
         | Item::User(_)
         | Item::Steer(_)
         | Item::Reasoning(_)

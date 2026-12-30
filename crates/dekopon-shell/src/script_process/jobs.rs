@@ -7,7 +7,7 @@ use std::{
 
 use dekopon_concurrency::Mutex;
 use dekopon_core::error_chain;
-use dekopon_process::{JobId, JobSummary, LimitExceeded, TreeContext};
+use dekopon_process::{JobId, JobSummary, LimitExceeded, SubagentHandle, TreeContext};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{Host, worker::Control};
@@ -40,6 +40,7 @@ enum Ask {
     Refresh(Vec<JobId>),
     Result(JobId),
     Kill(JobId),
+    KillSubagent(SubagentHandle),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -175,6 +176,7 @@ impl Desk {
                 Stored::of(&finished.collect::<Vec<_>>())
             }
             Ask::Result(id) => Stored::of(&control.result(id)),
+            Ask::KillSubagent(id) => Stored::of(&control.kill_subagent(id)),
             Ask::Kill(id) => Stored::of(&control.kill(id)),
         }
     }
@@ -336,7 +338,9 @@ impl JobControl for RemoteJobs {
                     let _exited = self.settle(settled);
                 }
             }
-            Err(error) => tracing::debug!(cause = %error, "shell.jobs.unrefreshed"),
+            Err(error) => {
+                tracing::debug!(name: "shell.jobs.unrefreshed", cause = %error, "shell.jobs.unrefreshed")
+            }
         }
     }
 
@@ -389,6 +393,10 @@ impl JobControl for RemoteJobs {
         self.ask::<Result<JobRead, JobRefusal>>(&Ask::Result(id), None)?
     }
 
+    fn kill_subagent(&self, id: SubagentHandle) -> Result<(), JobRefusal> {
+        self.ask::<Result<(), JobRefusal>>(&Ask::KillSubagent(id), None)?
+    }
+
     fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
         self.ask::<Result<(), JobRefusal>>(&Ask::Kill(id), None)?
     }
@@ -409,6 +417,7 @@ mod tests {
         let stopped_calls = Mutex::new("shell.stopped_calls", Vec::new());
         let desk = Desk::new();
         let host = Host {
+            job: None,
             invoker: &NoCapabilities,
             limits,
             tree: &tree,

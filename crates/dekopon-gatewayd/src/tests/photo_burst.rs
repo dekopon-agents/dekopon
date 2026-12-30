@@ -27,7 +27,7 @@ async fn whatsapp_routes(directory: &Path) -> Arc<RoutingTable> {
         "callbackPath": "/wa", "wabaId": "123", "phoneNumberId": "456", "graphApiVersion": "v25.0"
     });
     doc["routes"][0]["transport"] = json!("wa");
-    doc["models"][0]["modalities"] = json!(["image"]);
+    doc["models"]["local-qwen"]["modalities"] = json!(["image"]);
     let config = resolved(directory, &doc).await;
     Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap())
 }
@@ -228,7 +228,7 @@ async fn dispatched(
     let dispositions = || {
         capture.events_where(
             "dekopon_gatewayd",
-            &[("event", "gateway_input_disposition")],
+            &[("message", "gateway.input.disposition")],
         )
     };
     let (received_before, disposed_before) = (received(), dispositions().len());
@@ -353,7 +353,6 @@ async fn photo_burst_native_slack_and_discord_arrays_are_atomic_or_wholly_refuse
             http.base.clone(),
             "test-token".into(),
             MessageContent::Withheld,
-            liveness_settings(LivenessMode::Off),
         )
         .unwrap();
         discord.connect().await.unwrap();

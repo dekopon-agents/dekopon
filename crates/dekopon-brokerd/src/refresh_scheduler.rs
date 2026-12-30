@@ -1,8 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    future::Future,
+    future::{Future, poll_fn},
     path::PathBuf,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -16,6 +17,11 @@ use crate::{
 };
 
 const TICK: Duration = Duration::from_secs(5 * 60);
+
+enum Retry {
+    Seed,
+    WhenDue,
+}
 
 pub(crate) async fn serve<F, C>(
     server: F,
@@ -39,18 +45,32 @@ where
     F: Future<Output = Result<(), BrokerdError>>,
     C: Fn() -> secrets::ScheduledCatalog,
 {
-    tokio::pin!(server);
     let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut retry = BTreeMap::<PathBuf, u64>::new();
+    serve_with_ticks(server, catalog, deadline, now_seconds, |cx| {
+        interval.poll_tick(cx).map(drop)
+    })
+    .await
+}
+
+pub(crate) async fn serve_with_ticks(
+    server: impl Future<Output = Result<(), BrokerdError>>,
+    catalog: impl Fn() -> secrets::ScheduledCatalog,
+    deadline: ShutdownDeadline,
+    now_seconds: Arc<dyn Fn() -> u64 + Send + Sync>,
+    mut poll_tick: impl FnMut(&mut Context<'_>) -> Poll<()>,
+) -> Result<(), BrokerdError> {
+    tokio::pin!(server);
+    let mut retry = BTreeMap::<PathBuf, (u64, Retry)>::new();
     let mut unreadable = BTreeSet::<PathBuf>::new();
     let mut attempts = JoinSet::<Result<(), SourceError>>::new();
+    let mut expiries = secrets::LoginExpiries::default();
     let mut generation: Option<secrets::ScheduledCatalog> = None;
     loop {
         tokio::select! {
             biased;
             result = &mut server => return result,
-            _ = interval.tick() => {}
+            _ = poll_fn(&mut poll_tick) => {}
         }
         let current = catalog();
         let new_generation = generation
@@ -59,24 +79,29 @@ where
         if new_generation {
             retry.clear();
             unreadable.clear();
+            expiries.reload();
         }
+        expiries
+            .check(&current, &catalog, now_seconds.as_ref())
+            .await;
         generation = Some(current.clone());
         let entries = current.entries();
         retry.retain(|record, _| entries.iter().any(|(_, path, _)| path == record));
         unreadable.retain(|record| entries.iter().any(|(_, path, _)| path == record));
         for (drn, path, has_seed) in entries {
-            let seed_on_boot = new_generation && has_seed;
             let now = now_seconds();
-            if retry.get(&path).is_some_and(|until| now < *until) {
-                continue;
-            }
+            let check_seed = match retry.get(&path) {
+                Some((until, _)) if now < *until => continue,
+                Some((_, Retry::Seed)) => has_seed,
+                Some((_, Retry::WhenDue)) | None => new_generation && has_seed,
+            };
             let uid = crate::socket::current_uid();
             let record = path.clone();
             let inspected = offload(move || oauth2::due_at(&record, uid)).await;
             let due = match inspected {
                 Ok(Ok(due)) => {
                     unreadable.remove(&path);
-                    due.is_some_and(|due| due <= now) || seed_on_boot
+                    due.is_some_and(|due| due <= now) || check_seed
                 }
                 Ok(Err(error)) => {
                     if unreadable.insert(path.clone()) && !new_generation {
@@ -103,6 +128,9 @@ where
             };
             if !due {
                 continue;
+            }
+            if !current.same_generation(&catalog()) {
+                break;
             }
             attempts.spawn(
                 current
@@ -134,7 +162,12 @@ where
                                 error: &error,
                                 credential = %drn
                             );
-                            retry.insert(path, now.saturating_add(oauth2::retry_seconds()));
+                            let next = if check_seed && error.retry_seed() {
+                                Retry::Seed
+                            } else {
+                                Retry::WhenDue
+                            };
+                            retry.insert(path, (now.saturating_add(oauth2::retry_seconds()), next));
                         }
                     }
                 }

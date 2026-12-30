@@ -3,6 +3,7 @@ use std::{
     fmt,
     num::{NonZeroU32, NonZeroUsize},
     ops::ControlFlow,
+    sync::Arc,
 };
 
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
@@ -44,7 +45,7 @@ pub enum ContentPart {
     },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(serde::Serialize, Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioFormat {
     Wav,
@@ -486,13 +487,17 @@ pub struct AssistantTurn {
     continuation: Continuation,
 }
 
-#[derive(Clone, PartialEq)]
+pub mod history;
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Continuation {
     Portable {
         model: Option<Box<ModelKey>>,
     },
     OpenRouter {
         client: Box<ModelKey>,
+        #[serde(with = "history::router")]
         state: crate::openrouter::Replay,
     },
     Codex {
@@ -509,6 +514,18 @@ pub enum Backend {
     Codex,
     OpenRouter,
     OpenAiCompatible,
+}
+
+impl Backend {
+    pub(crate) fn trace_names(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Anthropic => ("anthropic", "anthropic"),
+            Self::Bedrock => ("bedrock", "aws.bedrock"),
+            Self::Codex => ("chatgpt-subscription", "openai"),
+            Self::OpenRouter => ("openrouter", "openrouter"),
+            Self::OpenAiCompatible => ("openai-compatible", "openai-compatible"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -546,6 +563,10 @@ impl ModelKey {
 
     pub fn reported(&self) -> Option<&str> {
         self.reported.as_ref().map(|model| model.0.as_str())
+    }
+
+    pub fn same_upstream(&self, other: &Self) -> bool {
+        self.backend == other.backend && self.upstream == other.upstream
     }
 
     pub fn is_for(&self, backend: Backend, upstream: &str) -> bool {
@@ -738,6 +759,7 @@ impl Default for LiveText {
 pub struct CompletionOptions {
     pub effort: Option<dekopon_core::Effort>,
     live_text: LiveText,
+    helper_model: Option<ModelKey>,
     prompt_cache_key: Option<String>,
     stable_prefix: Option<usize>,
     stable_system: Option<usize>,
@@ -754,6 +776,7 @@ pub(crate) struct CompletionSession {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionConversation {
+    pub history_id: Option<Arc<str>>,
     pub kind: &'static str,
     pub container: Option<String>,
     pub id: String,
@@ -761,6 +784,26 @@ pub struct SessionConversation {
 }
 
 impl CompletionOptions {
+    #[must_use]
+    pub fn with_helper_history(mut self, messages: &[ModelMessage]) -> Self {
+        self.helper_model = messages.iter().rev().find_map(|message| match message {
+            ModelMessage::Assistant { turn } => turn.model_key().cloned(),
+            ModelMessage::User { .. }
+            | ModelMessage::System { .. }
+            | ModelMessage::ToolResults { .. }
+            | ModelMessage::Journal { .. } => None,
+        });
+        self
+    }
+
+    pub(crate) fn initial_key(&self, configured: ModelKey) -> ModelKey {
+        self.helper_model
+            .as_ref()
+            .filter(|saved| saved.same_upstream(&configured))
+            .cloned()
+            .unwrap_or(configured)
+    }
+
     #[must_use]
     pub const fn with_effort(mut self, effort: Option<dekopon_core::Effort>) -> Self {
         self.effort = effort;
@@ -850,7 +893,7 @@ pub trait ChatModel: Send + Sync {
         &self,
         request: GenerateRequest<'_>,
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
-        budget: CallBudget<'_>,
+        mut budget: CallBudget<'_>,
     ) -> Result<AssistantTurn, InferenceError> {
         let admission = budget.admit(request.options)?;
         let started = tokio::time::Instant::now();
@@ -877,6 +920,16 @@ pub trait ChatModel: Send + Sync {
         };
         settle(&budget, admission, None, timing, &result, None);
         result
+    }
+
+    fn complete_turn(
+        &self,
+        messages: &mut Vec<ModelMessage>,
+        tools: &[ModelTool],
+        options: &CompletionOptions,
+        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+    ) -> Result<AssistantTurn, InferenceError> {
+        self.complete(messages, tools, options, on_event)
     }
 
     fn complete(

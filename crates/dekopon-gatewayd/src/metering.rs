@@ -12,7 +12,7 @@ use dekopon_core::AgentId;
 use dekopon_model::{
     TurnEvent,
     error::InferenceError,
-    inference::{CallBudget, GenerateRequest},
+    inference::{AttemptOutcome, CallBudget, GenerateRequest},
     model::{AssistantTurn, ChatModel, CompletionOptions, ContentPart, ModelMessage, ModelTool},
 };
 use dekopon_model_token_governor::{
@@ -24,6 +24,7 @@ use thiserror::Error;
 
 use crate::{
     config::ModelConfig,
+    jobs::ScriptDelivery,
     session::SharedModel,
     store::{DurableStore, StoreError, StoreFailed},
 };
@@ -36,12 +37,20 @@ const MAX_PERIOD: Duration = Duration::from_secs(366 * 86_400);
 pub struct MeteringConfig {
     #[serde(default)]
     pub budgets: BTreeMap<String, BudgetConfig>,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelBudgetConfig>,
     #[serde(
         default,
         rename = "restore",
         deserialize_with = "crate::config::retired_key"
     )]
     retired_restore: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelBudgetConfig {
+    meters: Vec<MeterConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -124,20 +133,24 @@ pub enum MeteringProblem {
         agent: Option<AgentId>,
         model: usize,
     },
-    #[error("metering budget for {agent:?} lists no meters")]
-    EmptyMeters { agent: String },
+    #[error("metering.models names unknown model {model:?}")]
+    UnknownBudgetModel { model: String },
+    #[error("metering.models.{model}: meter {meter} must be rolling or fixed")]
+    UnsupportedModelMeter { model: String, meter: usize },
+    #[error("metering budget for {budget:?} lists no meters")]
+    EmptyMeters { budget: String },
     #[error("metering budget for {agent:?} lists no models; omit models to cover every model")]
     EmptyModels { agent: String },
-    #[error("metering budget for {agent:?}: meter {meter} must have a limit above zero")]
-    ZeroLimit { agent: String, meter: usize },
+    #[error("metering budget for {budget:?}: meter {meter} must have a limit above zero")]
+    ZeroLimit { budget: String, meter: usize },
     #[error(
-        "metering budget for {agent:?}: meter {meter} starts with more credit than its capacity"
+        "metering budget for {budget:?}: meter {meter} starts with more credit than its capacity"
     )]
-    InitialAboveCapacity { agent: String, meter: usize },
-    #[error("metering budget for {agent:?}: meter {meter} has a period shorter than one minute")]
-    PeriodTooShort { agent: String, meter: usize },
-    #[error("metering budget for {agent:?}: meter {meter} has a period longer than 366 days")]
-    PeriodTooLong { agent: String, meter: usize },
+    InitialAboveCapacity { budget: String, meter: usize },
+    #[error("metering budget for {budget:?}: meter {meter} has a period shorter than one minute")]
+    PeriodTooShort { budget: String, meter: usize },
+    #[error("metering budget for {budget:?}: meter {meter} has a period longer than 366 days")]
+    PeriodTooLong { budget: String, meter: usize },
     #[error(
         "metering.restore was removed. Delete it and set sessions.durable.path: the durable store keeps what each budget has spent"
     )]
@@ -147,6 +160,7 @@ pub enum MeteringProblem {
 #[derive(Clone, Debug, Default)]
 pub struct ResolvedMetering {
     pub budgets: Vec<ResolvedBudget>,
+    pub models: BTreeMap<String, Vec<MeterSpec>>,
 }
 
 #[derive(Clone, Debug)]
@@ -180,7 +194,7 @@ pub(crate) fn resolve(
             .map_or_else(|| format!("entry #{}", index + 1), |_| agent.clone());
         if budget.meters.is_empty() {
             problems.push(MeteringProblem::EmptyMeters {
-                agent: label.clone(),
+                budget: label.clone(),
             });
         }
         if budget.models.as_ref().is_some_and(Vec::is_empty) {
@@ -197,12 +211,7 @@ pub(crate) fn resolve(
                 });
             }
         }
-        let meters = budget
-            .meters
-            .iter()
-            .enumerate()
-            .map(|(meter, config)| spec(&label, meter, *config, problems))
-            .collect();
+        let meters = specs(&label, budget.meters, problems);
         if let Some(agent) = id {
             budgets.push(ResolvedBudget {
                 agent,
@@ -211,14 +220,56 @@ pub(crate) fn resolve(
             });
         }
     }
+    let mut limits = BTreeMap::new();
+    for (model, budget) in config.models {
+        if !models.contains(&model) {
+            problems.push(MeteringProblem::UnknownBudgetModel {
+                model: model.clone(),
+            });
+        }
+        let label = format!("metering.models.{model}");
+        if budget.meters.is_empty() {
+            problems.push(MeteringProblem::EmptyMeters {
+                budget: label.clone(),
+            });
+        }
+        let meters = specs(&label, budget.meters, problems);
+        for (meter, spec) in meters.iter().enumerate() {
+            match spec {
+                MeterSpec::Fixed { .. } | MeterSpec::Rolling { .. } => {}
+                MeterSpec::Session { .. } | MeterSpec::Credit { .. } => {
+                    problems.push(MeteringProblem::UnsupportedModelMeter {
+                        model: model.clone(),
+                        meter,
+                    });
+                }
+            }
+        }
+        limits.insert(model, meters);
+    }
     if config.retired_restore.is_some() {
         problems.push(MeteringProblem::RetiredRestore);
     }
-    ResolvedMetering { budgets }
+    ResolvedMetering {
+        budgets,
+        models: limits,
+    }
+}
+
+fn specs(
+    label: &str,
+    meters: Vec<MeterConfig>,
+    problems: &mut Vec<MeteringProblem>,
+) -> Vec<MeterSpec> {
+    meters
+        .into_iter()
+        .enumerate()
+        .map(|(meter, config)| spec(label, meter, config, problems))
+        .collect()
 }
 
 fn spec(
-    agent: &str,
+    budget: &str,
     meter: usize,
     config: MeterConfig,
     problems: &mut Vec<MeteringProblem>,
@@ -260,7 +311,7 @@ fn spec(
             };
             if initial > capacity {
                 problems.push(MeteringProblem::InitialAboveCapacity {
-                    agent: agent.to_owned(),
+                    budget: budget.to_owned(),
                     meter,
                 });
             }
@@ -278,19 +329,19 @@ fn spec(
     };
     if limit == 0 {
         problems.push(MeteringProblem::ZeroLimit {
-            agent: agent.to_owned(),
+            budget: budget.to_owned(),
             meter,
         });
     }
     if period < MIN_PERIOD {
         problems.push(MeteringProblem::PeriodTooShort {
-            agent: agent.to_owned(),
+            budget: budget.to_owned(),
             meter,
         });
     }
     if period > MAX_PERIOD {
         problems.push(MeteringProblem::PeriodTooLong {
-            agent: agent.to_owned(),
+            budget: budget.to_owned(),
             meter,
         });
     }
@@ -310,6 +361,12 @@ pub(crate) fn build(resolved: &ResolvedMetering, now: Clock) -> Metering {
                 since,
             )
         })
+        .chain(
+            resolved
+                .models
+                .iter()
+                .map(|(name, meters)| Budget::for_model(name.clone(), meters, since)),
+        )
         .collect();
     Metering::new(budgets, now)
 }
@@ -368,7 +425,11 @@ impl ModelConfig {
 }
 
 pub(crate) enum Reports {
-    Answering(Arc<crate::progress::ProgressAdapter>),
+    Answering {
+        steers: Arc<crate::session::SessionSteers>,
+        progress: Arc<crate::progress::ProgressAdapter>,
+        news: Option<Arc<crate::wake::store::NewsAdmission>>,
+    },
     Listening(Arc<crate::progress::ProgressAdapter>),
     Helping {
         progress: Option<Arc<dyn dekopon_agent::ProgressSink>>,
@@ -424,26 +485,128 @@ impl ChatModel for ChatProviderGovernor {
         options: &CompletionOptions,
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
+        self.complete_turn(&mut messages.to_vec(), tools, options, on_event)
+    }
+
+    fn complete_turn(
+        &self,
+        messages: &mut Vec<ModelMessage>,
+        tools: &[ModelTool],
+        options: &CompletionOptions,
+        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+    ) -> Result<AssistantTurn, InferenceError> {
         let seen = self.seen.load(Ordering::Relaxed);
         let fresh = messages.get(seen..).unwrap_or(messages);
-        let estimate = Estimate::from_sizes(
-            Sizes {
-                bytes: json_bytes(messages).saturating_add(serialized_bytes(tools)),
-                images: images(messages),
-            },
-            Some((
-                &self.hint,
-                Sizes {
-                    bytes: json_bytes(fresh),
-                    images: images(fresh),
-                },
-            )),
-            self.reserve,
-        );
+        let original_len = messages.len();
+        let mut whole = Sizes {
+            bytes: json_bytes(messages).saturating_add(serialized_bytes(tools)),
+            images: images(messages),
+        };
+        let mut fresh = Sizes {
+            bytes: json_bytes(fresh),
+            images: images(fresh),
+        };
+        let mut estimate = Estimate::from_sizes(whole, Some((&self.hint, fresh)), self.reserve);
+        let news = match &self.reports {
+            Some(Reports::Answering { news, .. }) => news.as_deref(),
+            _ => None,
+        };
+        let mut selected = Vec::new();
+        let quotes = news.filter(|news| !news.offer.keys.is_empty());
+        if let Some(news) = quotes {
+            let keys = if let Some(consumed) = news.consumed() {
+                consumed
+            } else {
+                // A temporary shortage must still take the ordinary budget refusal path.
+                let limit = self
+                    .metering
+                    .limit(&self.call)
+                    .map_or(u64::MAX, |limit| limit.0);
+                let free = limit
+                    .saturating_sub(estimate.input.0)
+                    .saturating_sub(self.reserve.0);
+                selected = news.offer.fit(Tokens(free));
+                &selected
+            };
+            let extra = json_bytes(&news.offer.project(keys)).saturating_sub(1);
+            whole.bytes = whole.bytes.saturating_add(extra);
+            if seen == 0 {
+                fresh.bytes = fresh.bytes.saturating_add(extra);
+            }
+            estimate = Estimate::from_sizes(whole, Some((&self.hint, fresh)), self.reserve);
+        }
         let resolved;
         let options = if options.effort.is_none() && self.call.effort.is_some() {
             resolved = options.clone().with_effort(self.call.effort);
             &resolved
+        } else {
+            options
+        };
+        let mut budget = CallBudget {
+            first: None,
+            metering: &self.metering,
+            call: &self.call,
+            estimate,
+            admitted: &|| {
+                if let Some(reports) = &self.reports {
+                    let tally = match reports {
+                        Reports::Helping { tally, .. } => tally,
+                        Reports::Listening(progress) | Reports::Answering { progress, .. } => {
+                            &progress.tally
+                        }
+                    };
+                    tally.admitted();
+                    tally.update(|activity| activity.model(self.inner.model_key().upstream()));
+                }
+                if let Some(news) = news {
+                    news.admit(&selected)
+                        .map_err(|StoreFailed| InferenceError::Unsaved(Unsaved))?;
+                }
+                if let Some(Reports::Answering {
+                    steers, progress, ..
+                }) = &self.reports
+                {
+                    steers.script_delivery(ScriptDelivery::Admitted);
+                    progress.admitted();
+                }
+                Ok(())
+            },
+            report: &|outcome, timing, wait| match &self.reports {
+                Some(Reports::Answering {
+                    steers, progress, ..
+                }) => {
+                    let delivery = match outcome {
+                        AttemptOutcome::Failed(None) if timing.first_content.is_none() => {
+                            ScriptDelivery::Refused
+                        }
+                        AttemptOutcome::Succeeded(_)
+                        | AttemptOutcome::Cancelled(_)
+                        | AttemptOutcome::Failed(_) => ScriptDelivery::Done,
+                    };
+                    steers.script_delivery(delivery);
+                    progress.attempt(outcome, timing, wait, options.effort);
+                }
+                Some(Reports::Listening(progress)) => progress.listened(outcome, timing),
+                Some(Reports::Helping { progress, tally }) => {
+                    tally.call(outcome, timing);
+                    if let Some(progress) = progress {
+                        progress.helper_model(timing.duration);
+                    }
+                }
+                None => {}
+            },
+        };
+        let adjusted;
+        let options = if let Some(news) = quotes {
+            budget.first = Some(budget.admit(options)?);
+            let extra = news.offer.project(news.consumed().unwrap_or_default());
+            let at = options
+                .stable_prefix()
+                .unwrap_or(messages.len())
+                .min(messages.len());
+            adjusted = options.clone().with_stable_prefix(at + extra.len());
+            messages.splice(at..at, extra);
+            &adjusted
         } else {
             options
         };
@@ -454,24 +617,7 @@ impl ChatModel for ChatProviderGovernor {
                 options,
             },
             on_event,
-            CallBudget {
-                metering: &self.metering,
-                call: &self.call,
-                estimate,
-                report: &|outcome, timing, wait| match &self.reports {
-                    Some(Reports::Answering(progress)) => {
-                        progress.attempt(outcome, timing, wait, options.effort);
-                    }
-                    Some(Reports::Listening(progress)) => progress.listened(outcome, timing),
-                    Some(Reports::Helping { progress, tally }) => {
-                        tally.call(outcome, timing);
-                        if let Some(progress) = progress {
-                            progress.helper_model(timing.duration);
-                        }
-                    }
-                    None => {}
-                },
-            },
+            budget,
         );
         if let Ok(AssistantTurn {
             usage: Some(usage), ..
@@ -479,7 +625,7 @@ impl ChatModel for ChatProviderGovernor {
             && usage.input_tokens.is_some()
         {
             self.hint.observe(usage);
-            self.seen.store(messages.len(), Ordering::Relaxed);
+            self.seen.store(original_len, Ordering::Relaxed);
         }
         result
     }
@@ -508,14 +654,19 @@ fn json_bytes(messages: &[ModelMessage]) -> usize {
 }
 
 fn serialized_bytes<T: serde::Serialize + ?Sized>(value: &T) -> usize {
-    let mut count = ByteCount(0);
-    match serde_json::to_writer(&mut count, value) {
-        Ok(()) => count.0,
+    match measure(value) {
+        Ok(bytes) => bytes,
         Err(error) => {
-            tracing::debug!(target: "meter", error = %error, "meter.estimate.fallback");
+            tracing::debug!(name: "meter.estimate.fallback", target: "meter", error = %error, "meter.estimate.fallback");
             0
         }
     }
+}
+
+pub(crate) fn measure<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize, serde_json::Error> {
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
 }
 
 fn images(messages: &[ModelMessage]) -> usize {
@@ -626,11 +777,14 @@ mod tests {
                 )
             })
             .unwrap();
-        let charges = capture.events_where("meter", &[("message", "model call charged")]);
+        let charges = capture.events_where("meter", &[("message", "model.call.charged")]);
         assert_eq!(charges.len(), 1);
-        for record in [span, &charges[0]] {
+        for (record, effort) in [
+            (span, "gen_ai.request.reasoning.level"),
+            (&charges[0], "model.effort"),
+        ] {
             assert_eq!(record.field("model.name"), Some("local"), "{kind}");
-            assert_eq!(record.field("model.effort"), expected, "{kind}");
+            assert_eq!(record.field(effort), expected, "{kind}");
         }
         assert!(
             records
@@ -1100,7 +1254,7 @@ mod tests {
             let metering = metering(LIMIT);
             let error = ask(&governed(Arc::new(Failing(failure)), &metering)).unwrap_err();
             assert_eq!(error.kind().as_str(), kind);
-            let records = capture.events_where("meter", &[("message", "model call charged")]);
+            let records = capture.events_where("meter", &[("message", "model.call.charged")]);
             assert_eq!(records.len(), 1);
             let charge = &records[0];
             assert_eq!(charge.field("error.kind"), Some(kind));
@@ -1132,7 +1286,7 @@ mod tests {
         let refused = metering(10);
         let error = ask(&governed(streaming(None), &refused)).unwrap_err();
         assert!(matches!(error, InferenceError::OverBudget(_)));
-        let records = capture.events_where("meter", &[("message", "model call charged")]);
+        let records = capture.events_where("meter", &[("message", "model.call.charged")]);
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].field("error.kind"), None);
         assert_eq!(records[0].field("outcome"), Some("succeeded"));
@@ -1204,18 +1358,18 @@ mod tests {
             [
                 MeteringProblem::UnknownAgent { entry: 1 },
                 MeteringProblem::ZeroLimit {
-                    agent: "entry #1".to_owned(),
+                    budget: "entry #1".to_owned(),
                     meter: 0
                 },
                 MeteringProblem::EmptyMeters {
-                    agent: "idle".to_owned()
+                    budget: "idle".to_owned()
                 },
                 MeteringProblem::EmptyModels {
                     agent: "idle".to_owned()
                 },
                 MeteringProblem::UnknownAgent { entry: 3 },
                 MeteringProblem::EmptyMeters {
-                    agent: "entry #3".to_owned()
+                    budget: "entry #3".to_owned()
                 },
                 MeteringProblem::UnknownModel {
                     entry: 3,
@@ -1228,19 +1382,19 @@ mod tests {
                     model: 0
                 },
                 MeteringProblem::ZeroLimit {
-                    agent: "reviewer".to_owned(),
+                    budget: "reviewer".to_owned(),
                     meter: 0
                 },
                 MeteringProblem::PeriodTooShort {
-                    agent: "reviewer".to_owned(),
+                    budget: "reviewer".to_owned(),
                     meter: 1
                 },
                 MeteringProblem::InitialAboveCapacity {
-                    agent: "reviewer".to_owned(),
+                    budget: "reviewer".to_owned(),
                     meter: 2
                 },
                 MeteringProblem::PeriodTooLong {
-                    agent: "reviewer".to_owned(),
+                    budget: "reviewer".to_owned(),
                     meter: 3
                 },
                 MeteringProblem::RetiredRestore,

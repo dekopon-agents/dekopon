@@ -16,7 +16,8 @@ use aws_sigv4::{
     sign::v4,
 };
 use aws_smithy_http_client::tls;
-use dekopon_core::Redacted;
+use dekopon_broker_protocol::aws::{AwsRefusal, AwsTarget};
+use dekopon_core::{Redacted, SecretDrn};
 use http_body::Body;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use sha2::{Digest, Sha256};
@@ -35,6 +36,7 @@ use crate::{
 };
 
 enum Authentication {
+    Broker(SecretDrn),
     Bearer(Redacted<String>),
     Aws(OnceCell<DefaultCredentialsChain>),
 }
@@ -55,7 +57,43 @@ pub fn valid_region(region: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+fn host(region: &str) -> String {
+    let suffix = if region.starts_with("cn-") {
+        "amazonaws.com.cn"
+    } else {
+        "amazonaws.com"
+    };
+    format!("bedrock-runtime.{region}.{suffix}")
+}
+
+fn path(model: &str) -> String {
+    const ENCODE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    let id = utf8_percent_encode(model, ENCODE);
+    format!("/model/{id}/converse-stream")
+}
+
+pub fn target(login: SecretDrn, region: &str, model: &str) -> AwsTarget {
+    let region = region.to_ascii_lowercase();
+    AwsTarget {
+        login,
+        service: "bedrock".into(),
+        host: host(&region),
+        region,
+        path: path(model),
+    }
+}
+
 impl BedrockClient {
+    #[must_use]
+    pub fn with_login(mut self, login: SecretDrn) -> Self {
+        self.auth = Authentication::Broker(login);
+        self
+    }
+
     pub fn new(
         name: &str,
         model: &str,
@@ -71,16 +109,11 @@ impl BedrockClient {
             return Err(RequestError::EmptyModel.into());
         }
         let region = region.to_ascii_lowercase();
-        let suffix = if region.starts_with("cn-") {
-            "amazonaws.com.cn"
-        } else {
-            "amazonaws.com"
-        };
         Ok(Self {
             http: InferenceHttp::new(timeout, ca_bundles)?,
             name: name.into(),
             model: model.into(),
-            origin: format!("https://bedrock-runtime.{region}.{suffix}"),
+            origin: format!("https://{}", host(&region)),
             region,
             auth: match token {
                 Some(token) => Authentication::Bearer(Redacted::new(token)),
@@ -100,16 +133,7 @@ impl BedrockClient {
     }
 
     fn endpoint(&self) -> String {
-        const ENCODE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
-            .remove(b'-')
-            .remove(b'_')
-            .remove(b'.')
-            .remove(b'~');
-        let id = utf8_percent_encode(&self.model, ENCODE);
-        format!(
-            "{}/model/{id}/converse-stream",
-            self.origin.trim_end_matches('/')
-        )
+        format!("{}{}", self.origin.trim_end_matches('/'), path(&self.model))
     }
 
     async fn exchange(
@@ -121,7 +145,7 @@ impl BedrockClient {
     ) -> Result<AssistantTurn, InferenceError> {
         control.check()?;
         tracing::Span::current().record("model.stream", true);
-        let chunks = request::encode(request).map_err(TransportFailure::Encoding)?;
+        let chunks = request::encode(&self.model, request).map_err(TransportFailure::Encoding)?;
         let url = self.endpoint();
         let mut post = self
             .http
@@ -134,7 +158,34 @@ impl BedrockClient {
             ));
         let access;
         let session;
+        let headers;
         let secrets = match &self.auth {
+            Authentication::Broker(login) => {
+                let caller = control
+                    .caller
+                    .as_ref()
+                    .ok_or(AuthError::Aws(AwsAuthError::Refused(AwsRefusal::Caller)))?;
+                let hash = control.run(payload_hash(&chunks)).await??;
+                let target = target(login.clone(), &self.region, &self.model);
+                post = post.header("host", &target.host);
+                headers = control
+                    .run(
+                        caller
+                            .broker
+                            .sign_aws_post(&caller.claim, caller.trace, target, hash),
+                    )
+                    .await?
+                    .map_err(|error| AuthError::Aws(AwsAuthError::Broker(Box::new(error))))?
+                    .map_err(|reason| AuthError::Aws(AwsAuthError::Refused(reason)))?;
+                for (name, value) in [
+                    ("authorization", headers.authorization.expose()),
+                    ("x-amz-security-token", headers.session.expose()),
+                    ("x-amz-date", &headers.date),
+                ] {
+                    post = post.header(name, sensitive(value)?);
+                }
+                DiagnosticSecrets::new(Some(&headers.session)).with_previous(&headers.authorization)
+            }
             Authentication::Bearer(token) => {
                 post = post.bearer_auth(token.expose());
                 DiagnosticSecrets::new(Some(token))
@@ -152,7 +203,13 @@ impl BedrockClient {
                 let hash = control.run(payload_hash(&chunks)).await??;
                 // SigV4 trace logs can contain the canonical request including the session token.
                 post = tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
-                    signed(post, &url, &self.region, credentials, hash)
+                    signed(
+                        post,
+                        &url,
+                        &self.region,
+                        credentials,
+                        dekopon_core::hex(&hash),
+                    )
                 })?;
                 DiagnosticSecrets::new(session.as_ref()).with_previous(&access)
             }
@@ -192,7 +249,7 @@ async fn credentials(
         .map_err(|error| AuthError::Aws(AwsAuthError::Credentials(error.to_string())))
 }
 
-async fn payload_hash(chunks: &[Chunk]) -> Result<String, TransportFailure> {
+async fn payload_hash(chunks: &[Chunk]) -> Result<[u8; 32], TransportFailure> {
     let mut body = SliceBody::untracked(chunks).map_err(TransportFailure::Body)?;
     let mut hash = Sha256::new();
     while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
@@ -200,10 +257,13 @@ async fn payload_hash(chunks: &[Chunk]) -> Result<String, TransportFailure> {
             hash.update(data);
         }
     }
-    Ok(format!(
-        "{:x}",
-        bytes::Bytes::copy_from_slice(&hash.finalize())
-    ))
+    Ok(hash.finalize().into())
+}
+
+fn sensitive(value: &str) -> Result<http::HeaderValue, AuthError> {
+    let mut value = http::HeaderValue::from_str(value).map_err(AwsAuthError::Header)?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 fn signed(
@@ -234,10 +294,7 @@ fn signed(
         .map_err(AwsAuthError::Signing)?
         .into_parts();
     for header in instructions.into_parts().0 {
-        let mut value =
-            http::HeaderValue::from_str(header.value()).map_err(AwsAuthError::Header)?;
-        value.set_sensitive(true);
-        post = post.header(header.name(), value);
+        post = post.header(header.name(), sensitive(header.value())?);
     }
     Ok(post)
 }
@@ -252,7 +309,7 @@ impl Provider for BedrockClient {
         self.http
             .generation(
                 (&self.name, &self.model),
-                "bedrock",
+                Backend::Bedrock,
                 "converse-stream",
                 request.options,
                 async {

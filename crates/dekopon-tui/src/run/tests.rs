@@ -720,7 +720,7 @@ async fn a_refused_hop_opens_the_broker_refusal_in_full() {
              unauthenticated: attestation refused: no attestor authority for this subject",
             "broker refusal code: unauthenticated",
             "broker refusal message: attestation refused: no attestor authority for this subject",
-            "event=broker_capabilities_refused, subject=drn:slack:user:t0123abc:u9xyz, agent=ville-github",
+            "message=broker.capabilities.refused, subject=drn:slack:user:t0123abc:u9xyz, agent=ville-github",
         ],
     );
     assert_contains_all(
@@ -728,7 +728,7 @@ async fn a_refused_hop_opens_the_broker_refusal_in_full() {
         &[
             "broker refusal code: unauthenticated",
             "broker refusal message: attestation refused: no attestor authority for this subject",
-            "event=broker_capabilities_refused,",
+            "message=broker.capabilities.refused,",
         ],
     );
 
@@ -813,8 +813,6 @@ fn surface_frame() -> Value {
         "capability": {
             "id": "probe.read",
             "description": "read bytes",
-            "effect": "read-only",
-            "risk": "Low",
             "inputSchema": {"type": "object"},
         },
     });
@@ -954,7 +952,7 @@ async fn a_logged_console_error_carries_its_class_and_safe_cause_and_not_the_rep
         .to_string();
     assert!(screen.contains("the payload says noon"), "{screen}");
 
-    let logged = capture.events_where("dekopon_tui::error", &[("event", "console_error")]);
+    let logged = capture.events_where("dekopon_tui::error", &[("message", "console.error")]);
     let causes = logged
         .iter()
         .map(|record| (record.field("error.type"), record.field("error")))

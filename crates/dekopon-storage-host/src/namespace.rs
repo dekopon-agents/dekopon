@@ -304,7 +304,7 @@ pub(crate) struct NamespacePlan {
     base_token: String,
     scope_commitment: String,
     generation_token: String,
-    set_aside: Option<String>,
+    selection: Selection,
     reset: Option<Reset>,
     existing_base: Option<Directory>,
     existing_base_lease: Option<FileLockGuard>,
@@ -315,9 +315,15 @@ pub(crate) struct NamespacePlan {
     generation_bytes: u64,
 }
 
-struct Selection {
-    retained_bytes: Option<u64>,
-    set_aside: Option<String>,
+enum Selection {
+    Retained {
+        directory: Directory,
+        data: Directory,
+        bytes: u64,
+    },
+    Create {
+        set_aside: Option<String>,
+    },
 }
 
 impl NamespacePlan {
@@ -404,9 +410,9 @@ impl NamespacePlan {
             create_entry(0)?;
             create_entry(0)?;
         }
-        let generation_bytes = match selection.retained_bytes {
-            Some(retained) => retained,
-            None => {
+        let generation_bytes = match &selection {
+            Selection::Retained { bytes, .. } => *bytes,
+            Selection::Create { .. } => {
                 create_entry(0)?;
                 create_entry(0)?;
                 create_entry(0)?;
@@ -425,7 +431,7 @@ impl NamespacePlan {
             base_token,
             scope_commitment,
             generation_token,
-            set_aside: selection.set_aside,
+            selection,
             reset,
             existing_base,
             existing_base_lease,
@@ -470,11 +476,18 @@ impl NamespacePlan {
             _ => return Err(StorageHostError::corrupt("namespace-plan")),
         };
 
-        if let Some(aside) = &self.set_aside {
-            base.rename_to(&self.generation_token, &base, aside)?;
-            base.sync()?;
-        }
-        let (directory, data_directory) = ensure_generation(&base, &self.generation_token)?;
+        let (directory, data_directory) = match self.selection {
+            Selection::Retained {
+                directory, data, ..
+            } => (directory, data),
+            Selection::Create { set_aside } => {
+                if let Some(aside) = set_aside {
+                    base.rename_to(&self.generation_token, &base, &aside)?;
+                    base.sync()?;
+                }
+                ensure_generation(&base, &self.generation_token)?
+            }
+        };
         match self.metadata {
             ResourceMetadata::Missing => {
                 base.replace_private("identity", &self.resource_identity)?;
@@ -501,33 +514,18 @@ fn select_generation(
     maximum_entries: u64,
     reset: bool,
 ) -> Result<Selection, StorageHostError> {
+    let create = Selection::Create { set_aside: None };
     let Some(base) = base else {
-        return Ok(Selection {
-            retained_bytes: None,
-            set_aside: None,
-        });
+        return Ok(create);
     };
     if reset && base.exists(generation_token)? {
-        return Ok(Selection {
-            retained_bytes: None,
+        return Ok(Selection::Create {
             set_aside: Some(crate::key::hex(&random_bytes(32)?)),
         });
     }
-    Ok(Selection {
-        retained_bytes: retained_generation(base, base_token, generation_token, maximum_entries)?,
-        set_aside: None,
-    })
-}
-
-fn retained_generation(
-    base: &Directory,
-    base_token: &str,
-    generation_token: &str,
-    maximum_entries: u64,
-) -> Result<Option<u64>, StorageHostError> {
     let located = |error: StorageHostError| error.in_namespace(base_token, Some(generation_token));
     let generation = match base.metadata(generation_token).map_err(located)? {
-        None => return Ok(None),
+        None => return Ok(create),
         Some(metadata) if metadata.kind == EntryKind::Directory => {
             base.open_directory(generation_token).map_err(located)?
         }
@@ -539,13 +537,13 @@ fn retained_generation(
             Some(metadata) if metadata.kind == EntryKind::Directory => {
                 generation.open_directory("data")?
             }
-            None if !leased => return Ok(None),
+            None if !leased => return Ok(create),
             _ => return Err(generation.corrupt("data", "generation-layout")),
         };
         if !leased {
             // The lease is made last, so an empty generation without one was never granted.
             if data.entries_prefix(1)?.is_empty() {
-                return Ok(None);
+                return Ok(create);
             }
             return Err(generation.corrupt("lease.lock", "generation-layout"));
         }
@@ -553,9 +551,11 @@ fn retained_generation(
         for token in data.entries_bounded(maximum_entries)? {
             logical_file(&data, &token)?;
         }
-        Ok(Some(
-            usage_with_directory_entry(scan_usage(&generation, maximum_entries)?)?.bytes,
-        ))
+        Ok(Selection::Retained {
+            bytes: usage_with_directory_entry(scan_usage(&generation, maximum_entries)?)?.bytes,
+            directory: generation,
+            data,
+        })
     })()
     .map_err(located)
 }
@@ -584,9 +584,7 @@ fn ensure_generation(
     let directory = base_directory.ensure_directory(generation)?;
     let data = directory.ensure_directory("data")?;
     let lease = directory.open_private("lease.lock", true)?;
-    lease
-        .sync_all()
-        .map_err(|source| directory.io_error(source))?;
+    directory.sync_file(&lease)?;
     directory.sync()?;
     Ok((directory, data))
 }
@@ -601,7 +599,15 @@ pub(crate) fn deadline_after(timeout: Duration) -> Result<Instant, StorageHostEr
         .ok_or(StorageHostError::Arithmetic)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GRANT_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    pub(crate) static LEASE_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
 fn base_lease(file: File, deadline: Instant) -> Result<FileLockGuard, StorageHostError> {
+    #[cfg(test)]
+    LEASE_DEADLINE.set(Some(deadline));
     FileLock::new(
         "storage.base_lease",
         deadline.saturating_duration_since(Instant::now()),

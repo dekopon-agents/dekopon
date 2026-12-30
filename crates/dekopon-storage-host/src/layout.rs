@@ -561,12 +561,7 @@ impl Directory {
     pub(crate) fn unique_temporary_name(&self) -> Result<String, StorageHostError> {
         for _ in 0..16 {
             let bytes = random_bytes(16)?;
-            let mut name = String::from("tmp-");
-            for byte in bytes {
-                use std::fmt::Write as _;
-                write!(&mut name, "{byte:02x}")
-                    .expect("writing a hexadecimal byte to String cannot fail");
-            }
+            let name = format!("tmp-{}", crate::key::hex(&bytes));
             if !self.exists(&name)? {
                 return Ok(name);
             }
@@ -611,7 +606,14 @@ impl Directory {
     }
 
     pub(crate) fn sync(&self) -> Result<(), StorageHostError> {
-        self.file.sync_all().map_err(|source| self.io_error(source))
+        self.sync_file(&self.file)
+    }
+
+    pub(crate) fn sync_file(&self, file: &File) -> Result<(), StorageHostError> {
+        file.sync_all().map_err(|source| self.io_error(source))?;
+        #[cfg(test)]
+        SYNCED_INODES.with_borrow_mut(|calls| calls.push(file.metadata().unwrap().ino()));
+        Ok(())
     }
 }
 
@@ -681,6 +683,7 @@ fn validate_ancestors(path: &Path) -> Result<(), StorageHostError> {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static SYNCED_INODES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     static DIRECTORY_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 

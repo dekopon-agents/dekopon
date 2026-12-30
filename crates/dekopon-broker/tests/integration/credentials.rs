@@ -17,12 +17,11 @@ use dekopon_broker_host::{
 };
 use dekopon_broker_protocol::{AskedRequest, SendQuestion};
 use dekopon_capability::{
-    EffectKind, HttpPathRule,
+    HttpPathRule,
     InvocationOutcome::{Denied, Succeeded},
 };
 use dekopon_core::{
-    AttestedSubject, CapabilityId, InvocationId, RiskLevel, SecretDrn, SecretSinkKind,
-    SecretUseProposal,
+    AttestedSubject, CapabilityId, InvocationId, SecretDrn, SecretSinkKind, SecretUseProposal,
 };
 use dekopon_test_support::{LoopbackServer, provider_fixture};
 use serde_json::{Value, json};
@@ -32,7 +31,6 @@ use super::{
     broker::{
         caller_subject, callers, catalog, credentials, direct_peer, invoke_printing,
         loopback_constraints, principal, request, secret_binding, service_context, session, set,
-        set_with_metadata,
     },
 };
 
@@ -182,18 +180,7 @@ impl Setup {
         };
         self.over(
             registry,
-            [
-                (FETCH, fetch),
-                (
-                    PURGE,
-                    set_with_metadata(
-                        "http-probe",
-                        EffectKind::ExternalWrite,
-                        RiskLevel::High,
-                        purge,
-                    ),
-                ),
-            ],
+            [(FETCH, fetch), (PURGE, set("http-probe", purge))],
         )
     }
 
@@ -370,11 +357,6 @@ async fn only_the_agent_listing_the_credential_reads_through_the_released_gh_com
     )
     .await
     .expect("the released gh component loads");
-    let (effect, risk) = registry
-        .capabilities()
-        .find(|(_, capability)| capability.id.as_str() == READ)
-        .map(|(_, capability)| (capability.effect, capability.risk))
-        .expect("the released component declares the read");
     let mut setup = Setup::new(&authority, json!({ "archivist": { "gh": [APP_A] } }));
     setup.bindings = vec![SecretUseBinding {
         capabilities: [READ.parse().expect("capability")].into(),
@@ -383,10 +365,7 @@ async fn only_the_agent_listing_the_credential_reads_through_the_released_gh_com
     let broker = setup
         .over(
             registry,
-            [(
-                READ,
-                set_with_metadata("gh", effect, risk, loopback_constraints(&authority)),
-            )],
+            [(READ, set("gh", loopback_constraints(&authority)))],
         )
         .expect("broker");
 
@@ -1176,6 +1155,132 @@ fn held(page: &str) -> Option<&str> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn aws_defaults_and_picks_are_named_only_for_people_who_can_use_them() {
+    let authority = "127.0.0.1:9";
+    let aws = |id, secret| SecretUseBinding {
+        sink: SecretSinkKind::AwsSigV4,
+        ..secret_binding(id, secret, authority, "/reports")
+    };
+    for (selection, only, mixed) in [
+        (
+            "default",
+            json!([AUDIT]),
+            json!({"default":[AUDIT], "pick":[APP_A]}),
+        ),
+        (
+            "proposed",
+            json!({"pick":[AUDIT]}),
+            json!({"default":[APP_A], "pick":[AUDIT]}),
+        ),
+    ] {
+        let mut setup = Setup::new(
+            authority,
+            json!({"reader":{"http-probe":only}, "archivist":{"http-probe":mixed}}),
+        )
+        .with_bindings([aws("reports", AUDIT), aws("unlisted", SUPPORT)])
+        .with_policy(&format!(r#"{ANY_SECRET} {}
+            @id("selection") forbid(principal, action == Dekopon::Action::"secret.use",
+                resource == Dekopon::Secret::"{AUDIT}") unless {{ context.selection == "{selection}" }};"#,
+            forbid_login("bob", AUDIT)
+        ));
+        setup.people = vec!["alice", "bob"];
+        let broker = setup.build(authority).await.expect("broker");
+        for (person, page, told) in [
+            (
+                "alice",
+                Some(format!(
+                    "{YOU_HOLD}  {AUDIT}  {:<25}  GET {authority}/reports\n",
+                    "--secret to use it"
+                )),
+                format!("name a login with --secret: {AUDIT}"),
+            ),
+            ("bob", None, "name a login with --secret".to_owned()),
+        ] {
+            assert_eq!(
+                held(&help(&broker, person, "reader").await),
+                page.as_deref()
+            );
+            let (refused, _) = call_as(
+                &broker,
+                person,
+                "reader",
+                FETCH,
+                (authority, "/reports"),
+                None,
+            )
+            .await;
+            assert_unbound(&refused, &told);
+        }
+        for (person, path, hint) in [
+            ("alice", "/reports", format!("{AUDIT} covers it.")),
+            (
+                "alice",
+                "/reports-old",
+                "No login you hold for this command covers it.".to_owned(),
+            ),
+            (
+                "bob",
+                "/reports",
+                "No login you hold for this command covers it.".to_owned(),
+            ),
+        ] {
+            let (refused, _) = call_as(
+                &broker,
+                person,
+                "archivist",
+                FETCH,
+                (authority, path),
+                Some(bearer(APP_A)),
+            )
+            .await;
+            assert_eq!(refused.result.outcome, Denied);
+            assert_eq!(
+                message(refused),
+                Some(format!("GET {path} is outside {APP_A}. {hint}"))
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aws_pick_is_visible_beside_implicit_and_ambiguous_bearer_picks() {
+    let upstream = private_upstream(1, "{}");
+    let authority = upstream.authority();
+    let broker = Setup::new(
+        authority,
+        json!({
+            "reader": {"http-probe": {"pick":[AUDIT, APP_A]}},
+            "archivist": {"http-probe": {"pick":[AUDIT, APP_A, APP_B]}},
+        }),
+    )
+    .with_bindings([
+        SecretUseBinding {
+            sink: SecretSinkKind::AwsSigV4,
+            ..secret_binding("reports", AUDIT, authority, "/reports")
+        },
+        secret_binding("app-b", APP_B, authority, PATH),
+    ])
+    .with_policy(ANY_SECRET)
+    .build(authority)
+    .await
+    .expect("broker");
+    let page = help(&broker, "caller", "reader").await;
+    assert!(
+        page.lines()
+            .any(|line| line.contains(AUDIT) && line.contains("--secret to use it"))
+    );
+    let (sent, stdout) = call(&broker, "reader", FETCH, authority, None).await;
+    assert_eq!(sent.result.outcome, Succeeded);
+    assert_eq!(status(&stdout), 200);
+    let (refused, _) = call(&broker, "archivist", FETCH, authority, None).await;
+    assert_unbound(
+        &refused,
+        &format!("name a login with --secret: {APP_A}, {APP_B}, {AUDIT}"),
+    );
+    upstream.join();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn each_person_reads_their_own_logins_and_the_tool_page_is_the_same_for_all() {
     let authority = "127.0.0.1:9";
     let mut setup = Setup::new(
@@ -1262,6 +1367,25 @@ async fn a_login_is_one_entry_that_merges_methods_and_stops_after_three_paths() 
         ),
     ];
     let broker = setup.build(authority).await.expect("broker");
+    let access = broker.credential_access();
+    let row = access
+        .credentials
+        .iter()
+        .find(|row| row.secret == drn(SUPPORT))
+        .expect("support login");
+    let methods = |id| {
+        &row.capabilities
+            .iter()
+            .find(|bound| bound.capability.as_str() == id)
+            .expect("binding for this capability")
+            .methods
+    };
+    assert_eq!(methods(FETCH), &["GET"]);
+    assert_eq!(methods(PURGE), &["DELETE"]);
+    assert!(
+        row.to_string()
+            .contains(&format!("capability\t{PURGE}\tDELETE\t"))
+    );
 
     let page = help(&broker, "caller", "reader").await;
 
@@ -1618,35 +1742,6 @@ async fn a_vm_command_naming_a_runner_it_cannot_use_hears_when_to_leave_it_out()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stop_names_the_starting_login_in_the_form_its_cancel_command_binds() {
-    let authority = "127.0.0.1:9";
-    let broker = Setup::new(
-        authority,
-        json!({ "reader": { "http-probe": { "default": [APP_A], "pick": [AUDIT] } } }),
-    )
-    .with_bindings([SecretUseBinding {
-        sink: SecretSinkKind::HttpBasic,
-        basic_username: Some("user-a".to_owned()),
-        ..secret_binding("audit", AUDIT, authority, PATH)
-    }])
-    .build(authority)
-    .await
-    .expect("broker");
-    let fetch = FETCH.parse().expect("capability");
-
-    assert_eq!(
-        broker.stop_login(&fetch, drn(AUDIT)),
-        SecretUseProposal::HttpBasic {
-            secret: drn(AUDIT),
-            username: "user-a".to_owned(),
-        }
-    );
-    for secret in [APP_A, NOWHERE] {
-        assert_eq!(broker.stop_login(&fetch, drn(secret)), bearer(secret));
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_request_outside_a_sink_none_default_is_told_of_the_open_login_that_covers_it() {
     let upstream = LoopbackServer::stalled();
     let authority = upstream.authority().to_owned();
@@ -1698,6 +1793,54 @@ async fn a_request_outside_a_sink_none_default_is_told_of_the_open_login_that_co
                 ))
             );
         }
+    }
+    assert!(upstream.recorded().is_empty(), "nothing left the broker");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_covered_by_a_login_family_shows_where_to_name_the_role() {
+    const FAMILY: &str = "drn:secret:shop/login/*";
+    let upstream = LoopbackServer::stalled();
+    let authority = upstream.authority();
+    let broker = Setup::new(
+        authority,
+        json!({
+            "reader": {"http-probe": {"default": [NOWHERE], "pick": [FAMILY]}},
+            "archivist": {"http-probe": {"default": [NOWHERE], "pick": [FAMILY, AUDIT]}},
+        }),
+    )
+    .with_policy(ANY_SECRET)
+    .with_bindings([
+        SecretUseBinding {
+            sink: SecretSinkKind::Nothing,
+            ..secret_binding("public", NOWHERE, authority, "/public")
+        },
+        SecretUseBinding {
+            secret: SecretDrn::parse_entry(FAMILY.to_owned()).expect("login family"),
+            ..secret_binding("shop", LOGIN, authority, "/items")
+        },
+        secret_binding("audit", AUDIT, authority, "/items"),
+    ])
+    .build(authority)
+    .await
+    .expect("broker");
+
+    for (agent, hint) in [
+        ("reader", "drn:secret:shop/login/ROLE covers it.".to_owned()),
+        (
+            "archivist",
+            format!("drn:secret:shop/login/ROLE, {AUDIT} cover it."),
+        ),
+    ] {
+        let (refused, _) =
+            call_as(&broker, "caller", agent, FETCH, (authority, "/items"), None).await;
+        assert_eq!(refused.result.outcome, Denied);
+        assert_eq!(
+            message(refused),
+            Some(format!(
+                "GET /items is outside what this command may send without a login. {hint}"
+            ))
+        );
     }
     assert!(upstream.recorded().is_empty(), "nothing left the broker");
 }
@@ -1808,23 +1951,17 @@ async fn a_help_request_a_provider_reads_as_work_starts_none() {
     )
     .await
     .expect("HTTP fixture loads");
-    let (provider, effect, risk) = registry
+    let provider = registry
         .capabilities()
         .find(|(_, capability)| capability.id.as_str() == FETCH)
-        .map(|(provider, capability)| (provider.to_string(), capability.effect, capability.risk))
+        .map(|(provider, _)| provider.to_string())
         .expect("the component declares the fetch");
     let word = registry.command_words()[0].clone();
     let mut setup = Setup::new("127.0.0.1:9", json!({}));
     setup.bindings = Vec::new();
     let constraints = dekopon_capability::ExecutionConstraints::default();
     let broker = setup
-        .over(
-            registry,
-            [(
-                FETCH,
-                set_with_metadata(&provider, effect, risk, constraints),
-            )],
-        )
+        .over(registry, [(FETCH, set(&provider, constraints))])
         .expect("broker");
     let run = async |argv: &[&str]| {
         let argv = argv.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();

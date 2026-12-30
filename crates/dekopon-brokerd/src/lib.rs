@@ -30,6 +30,7 @@ mod self_reload;
 mod server;
 mod socket;
 mod token_issuer;
+mod tools;
 mod workflows;
 pub use workflows::sample_conversation;
 
@@ -51,7 +52,6 @@ use dekopon_broker::{
 pub use dekopon_broker_host::enable_test_component_memoization;
 use dekopon_broker_host::{BrokerProviderRegistry, CompiledCacheCounts};
 use dekopon_broker_protocol::{Generation, GenerationOutcome, gateway_control::ConfigFile};
-use dekopon_capability::EffectKind;
 use dekopon_concurrency::offload;
 use dekopon_core::{AgentId, PrincipalId, PrincipalKind, SecretDrn, bounded_problems, error_chain};
 use thiserror::Error;
@@ -64,7 +64,7 @@ pub use config::{
 };
 pub use dekopon_broker::MAX_SECRET_BINDINGS as HARD_MAX_SECRET_BINDINGS;
 pub use provider_manager::{
-    AccessComparison, HARD_MAX_PROVIDER_COMPONENT_BYTES, HARD_MAX_PROVIDER_MANIFEST_BYTES,
+    HARD_MAX_PROVIDER_COMPONENT_BYTES, HARD_MAX_PROVIDER_MANIFEST_BYTES,
     HARD_MAX_PROVIDER_STATE_BYTES, HARD_MAX_PROVIDER_STORE_BLOBS, HARD_MAX_PROVIDER_STORE_BYTES,
     PROVIDER_ARTIFACT_TYPE, PROVIDER_LAYER_MEDIA_TYPE, ProviderLock, ProviderLockApiVersion,
     ProviderManager, ProviderManagerError, ProviderManagerOptions, ProviderManagerPaths,
@@ -72,8 +72,8 @@ pub use provider_manager::{
 };
 pub use secrets::{
     HARD_MAX_SECRET_BYTES, HARD_MAX_SECRET_MAP_BYTES, HARD_MAX_SECRETS,
-    HARD_MAX_SOURCE_RESPONSE_BYTES, SECRET_MAP_API_VERSION, SecretMapError, SecretSlot,
-    SecretSlotError, SourceError,
+    HARD_MAX_SOURCE_RESPONSE_BYTES, LoginNotice, SECRET_MAP_API_VERSION, SecretMapError,
+    SecretSlot, SecretSlotError, SourceError, check_gateway_logins,
 };
 pub use server::{BrokerServer, MappedPeer, ServerError, ServerLimits, ShutdownDeadline};
 pub use socket::{SocketError, SocketGuard, current_uid};
@@ -154,7 +154,7 @@ where
     let allowance = server.call_allowance();
     let (listener, mut socket_guard) = socket::bind(&socket_path, uid).await?;
     coordination.active().ready.policy_loaded();
-    tracing::info!(event = "broker_started", "broker.started");
+    tracing::info!(name: "broker.started", "broker.started");
     let mut reload = tokio::task::JoinSet::new();
     reload.spawn(self_reload::poll(Arc::clone(&coordination), poll));
     let mut reload_stop = Ok(());
@@ -203,15 +203,13 @@ where
         deadline.clone(),
     )
     .await;
-    if let Some(workspace) = workspace {
-        drop(dekopon_concurrency::offload(move || workspace.flush_workspace()).await);
-    }
     let drained = self_reload::drain_bounded(&deadline, limits.shutdown_grace, &mut reload).await;
 
     coordination.drain_credentials().await;
+    drop(coordination);
 
     // Checking result before cleanup here is deliberate: propagating cleanup's error first would
-    // mask the real failure and skip logging broker_stopped.
+    // mask the real failure and skip logging broker.stopped.
     let cleanup = socket_guard.cleanup();
     if let Err(error) = &cleanup {
         dekopon_core::warn_event!(
@@ -221,8 +219,31 @@ where
         );
     }
 
+    if let Some(workspace) = workspace {
+        let clean = match drained {
+            self_reload::Drained::Clean => result.is_ok() && cleanup.is_ok() && reload_stop.is_ok(),
+            self_reload::Drained::Failed(_) | self_reload::Drained::Elapsed => false,
+        };
+        let used = workspace.workspace_used_bytes();
+        let stopped = dekopon_concurrency::offload(move || {
+            if clean {
+                workspace.save_workspace_counts()
+            } else {
+                workspace.flush_workspace()
+            }
+        })
+        .await;
+        if let Err(error) = stopped.map_err(std::io::Error::other).flatten() {
+            dekopon_core::warn_event!(
+                event: "storage_fs_shutdown_failed",
+                class: error.kind(),
+                error: &error,
+                storage.fs.used_bytes = used
+            );
+        }
+    }
     if result.is_ok() {
-        tracing::info!(event = "broker_stopped", "broker.stopped");
+        tracing::info!(name: "broker.stopped", "broker.stopped");
     }
     reload_stop?;
     let drained = match drained {
@@ -270,7 +291,6 @@ pub struct CheckReport {
     pub warnings: Vec<StartupWarning>,
     pub policy_digest: Option<String>,
     pub identity_digest: Option<String>,
-    pub access: Option<AccessComparison>,
     pub credential_access: Option<CredentialAccess>,
     private_sources: Vec<PathBuf>,
     materialized: bool,
@@ -324,7 +344,7 @@ impl CheckPhase {
             compiled_cache_hits,
             compiled_cache_misses,
             download_concurrency,
-            "broker check phase finished"
+            "broker.check.phase"
         );
         Self {
             elapsed_us,
@@ -338,6 +358,7 @@ impl CheckPhase {
 
 pub enum CheckConfig<P> {
     Shapes(P),
+    MountedFiles { config: P, list: P },
     Materialized(P),
 }
 
@@ -353,8 +374,14 @@ pub async fn check<P: AsRef<Path>>(
     workflows: Option<&Path>,
 ) -> CheckReport {
     let started = Instant::now();
-    let (config_path, materialized) = match config.into() {
+    let config = config.into();
+    let mut mounted_files = None;
+    let (config_path, materialized) = match &config {
         CheckConfig::Shapes(path) => (path, false),
+        CheckConfig::MountedFiles { config, list } => {
+            mounted_files = Some(list.as_ref());
+            (config, false)
+        }
         CheckConfig::Materialized(path) => (path, true),
     };
     let mut report = load_candidate(
@@ -362,6 +389,7 @@ pub async fn check<P: AsRef<Path>>(
         Mode::Check {
             providers,
             workflows,
+            mounted_files,
             materialized,
         },
     )
@@ -377,7 +405,7 @@ pub async fn check<P: AsRef<Path>>(
         elapsed_us,
         succeeded = report.problems.is_empty(),
         peak_rss_bytes = report.peak_rss_bytes,
-        "broker check finished"
+        "broker.check.total"
     );
     report
 }
@@ -472,6 +500,7 @@ enum Mode<'a> {
     Check {
         providers: Option<CheckProviders>,
         workflows: Option<&'a Path>,
+        mounted_files: Option<&'a Path>,
         materialized: bool,
     },
     Diff,
@@ -534,9 +563,9 @@ impl GenerationState {
     fn record_recovery(&mut self) {
         if let Some(rejected) = self.rejected.take() {
             tracing::info!(
-                event = "broker_reload_recovered",
-                generation.digest = %self.active.digest,
-                rejected_generation.digest = %rejected.digest(),
+                name: "broker.reload.recovered",
+                { generation.digest = %self.active.digest,
+                rejected_generation.digest = %rejected.digest() },
                 "broker.reload.recovered"
             );
         }
@@ -672,9 +701,7 @@ impl Coordination {
             Loaded::Candidate(next) => Arc::<Candidate>::from(next),
         };
         for warning in &report.warnings {
-            if let StartupWarning::SecretLint(_) = warning {
-                warning.log();
-            }
+            warning.log_on_reload();
         }
         next.ready
             .scheduled
@@ -707,10 +734,10 @@ impl Coordination {
             .log_chatgpt_loads(Some(&active.ready.scheduled));
         state.active.ready.policy_loaded();
         tracing::info!(
-            event = "broker_reload_applied",
-            generation.digest = %state.active.digest,
+            name: "broker.reload.applied",
+            { generation.digest = %state.active.digest,
             category.count = categories.len(),
-            categories = %categories.join(","),
+            categories = %categories.join(",") },
             "broker.reload.applied"
         );
         state.record_recovery();
@@ -775,6 +802,17 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         Mode::Boot | Mode::Reload(_) | Mode::Check { .. } | Mode::Diff | Mode::Access { .. } => {
             None
         }
+    };
+    let mounts = if let Mode::Check {
+        mounted_files: Some(path),
+        ..
+    } = mode
+    {
+        Some(MountList {
+            paths: keep(&mut report.problems, mounted_files(path, uid).await),
+        })
+    } else {
+        None
     };
     let mut provider_lock_file = None;
     let Some(mut config) = (match config::load_in(config_path, uid, load_mode).await {
@@ -921,7 +959,8 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             .await
         }
         Residents::Check(storage) => {
-            let secrets = check_secrets(&mut config, uid, &mut report, storage).await;
+            let secrets =
+                check_secrets(&mut config, uid, &mut report, storage, mounts.as_ref()).await;
             let storage = match (storage, &config.storage) {
                 (CheckStorage::Scratch, _) => scratch_host(&config, &mut scratch),
                 (CheckStorage::ReadOnly, Some(storage)) => {
@@ -966,7 +1005,18 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             None,
         )
         .and_then(|world| {
-            let world = world.with_memories(config.memories.keys().cloned(), []);
+            let world = world
+                .with_action_groups(config.action_groups)
+                .with_memories(config.memories.keys().cloned(), []);
+            if let Err(error) = tools::check(
+                &config.principals,
+                &config.tool_sets,
+                &config.rooms,
+                &world,
+                tools::Check::Local,
+            ) {
+                report.problems.push(error.into());
+            }
             PolicyEngine::new_lenient(&config.policies, &world)
         });
         if let Err(source) = policy {
@@ -1021,7 +1071,6 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     let storage = runtime.storage.clone();
     let assets = runtime.assets.clone();
     let fingerprint = runtime.fingerprint.take();
-    let snapshot = config.snapshot.clone();
     let files = std::mem::take(&mut config.files);
     let provider_count = config.providers.len();
     let resident_registry = match residents {
@@ -1040,13 +1089,13 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
     )
     .await;
     drop(scratch);
-    if let (Ok(ready), Residents::Check(CheckStorage::Scratch)) = (&prepared, residents) {
+    if let (Ok((ready, _)), Residents::Check(CheckStorage::Scratch)) = (&prepared, residents) {
         report
             .credential_access
             .clone_from(&ready.credential_access);
     }
     match (&prepared, &essential) {
-        (Ok(ready), Some(files)) => {
+        (Ok((ready, _)), Some(files)) => {
             let started = Instant::now();
             let versions = workflows::versions(provider_lock_file.as_deref(), uid).await;
             let problems = workflows::run(ready, files, &versions).await;
@@ -1089,7 +1138,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         }
     }
     match prepared {
-        Ok(ready) if report.problems.is_empty() => {
+        Ok((ready, snapshot)) if report.problems.is_empty() => {
             let digest = match digest {
                 Ok(digest) => digest,
                 Err(source) => {
@@ -1143,24 +1192,46 @@ impl CheckReport {
     }
 }
 
+struct MountList {
+    paths: Option<BTreeSet<PathBuf>>,
+}
+
+async fn mounted_files(path: &Path, uid: u32) -> Result<BTreeSet<PathBuf>, BrokerdError> {
+    let bytes = config::read_not_world_writable(path, uid, config::HARD_MAX_CONFIG_BYTES)
+        .await
+        .map_err(BrokerdError::MountList)?;
+    let list = std::str::from_utf8(&bytes).map_err(|source| BrokerdError::MountListEncoding {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(list.lines().map(PathBuf::from).collect())
+}
+
 async fn check_secrets(
     config: &mut ResolvedConfig,
     uid: u32,
     report: &mut CheckReport,
     storage: CheckStorage,
+    mounted_files: Option<&MountList>,
 ) -> Option<Secrets> {
     let Some(path) = config.secret_map_path.as_deref() else {
         return Some(Secrets::Shapes(dekopon_broker::SecretCatalog::empty()));
     };
     let mut material_problems = Vec::new();
     let mut lints = Vec::new();
-    let shapes = secrets::load_shapes(
-        path,
-        uid,
-        report.materialized.then_some(&mut material_problems),
-        &mut lints,
-    )
-    .await;
+    let mode = match storage {
+        CheckStorage::Scratch if let Some(list) = mounted_files => {
+            secrets::ShapeMode::MountedFiles {
+                paths: list.paths.as_ref(),
+                problems: &mut report.problems,
+            }
+        }
+        CheckStorage::Scratch => {
+            secrets::ShapeMode::Check(report.materialized.then_some(&mut material_problems))
+        }
+        CheckStorage::ReadOnly => secrets::ShapeMode::References,
+    };
+    let shapes = secrets::read_shapes(path, uid, mode, &mut lints).await;
     report
         .warnings
         .extend(lints.into_iter().map(StartupWarning::SecretLint));
@@ -1168,7 +1239,7 @@ async fn check_secrets(
         .problems
         .extend(material_problems.into_iter().map(BrokerdError::from));
     let (record_references, allow_unreadable) = match storage {
-        CheckStorage::Scratch => (false, !report.materialized),
+        CheckStorage::Scratch => (false, !report.materialized && mounted_files.is_none()),
         CheckStorage::ReadOnly => (true, false),
     };
     match shapes {
@@ -1214,6 +1285,7 @@ async fn boot_runtime(
             .map_err(BrokerdError::Storage),
     );
     tracing::info!(
+        name: "broker.memory.budget",
         max_connections = config.server_limits.max_connections,
         max_memory_bytes = config.host_limits.max_memory_bytes,
         aggregate_ceiling_bytes = config.host_options.max_total_memory_bytes,
@@ -1227,8 +1299,9 @@ async fn boot_runtime(
     if !config.plaintext_hosts.is_empty() {
         let hosts = config.plaintext_hosts.iter().collect::<Vec<_>>().join(", ");
         tracing::info!(
-            event = "broker_plaintext_hosts",
-            "http plaintext hosts allowed: [{hosts}]"
+            name: "broker.plaintext.hosts",
+            detail = %format_args!("http plaintext hosts allowed: [{hosts}]"),
+            "broker.plaintext.hosts"
         );
     }
     let assets = match &config.assets {
@@ -1480,26 +1553,10 @@ async fn resolve_provider_set(
     })
     .await
     .map_err(BrokerdError::ProviderSet)?;
-    let synced = manager
+    manager
         .sync_for_check(providers.download_concurrency, report.timings.as_mut())
         .await
         .map_err(BrokerdError::ProviderSet)?;
-    match &synced.access {
-        AccessComparison::NoPreviousLock => {
-            report
-                .warnings
-                .push(StartupWarning::AccessWithoutPreviousLock);
-        }
-        AccessComparison::Failed { cause } => {
-            report
-                .warnings
-                .push(StartupWarning::AccessComparisonFailed {
-                    cause: cause.clone(),
-                });
-        }
-        AccessComparison::Unchanged | AccessComparison::Changed { .. } => {}
-    }
-    report.access = Some(synced.access);
     let started = Instant::now();
     let precompiled = manager.precompile().await;
     if let Some(timings) = &mut report.timings {
@@ -1586,6 +1643,7 @@ struct Ready {
 impl Ready {
     fn policy_loaded(&self) {
         tracing::info!(
+            name: "broker.policy.loaded",
             target: "dekopon_broker::audit",
             { audit.event = "broker.policy.loaded", policy.digest = self.broker.policy_digest(), identity.digest = self.identity_digest.as_str() },
             "broker.policy.loaded"
@@ -1594,24 +1652,25 @@ impl Ready {
             return;
         };
         tracing::info!(
+            name: "broker.credential.access",
             target: "dekopon_broker::audit",
-            { audit.event = "broker.credential.access", credential.count = access.credentials.len() },
-            "{}",
-            CredentialAccess::HEADING
+            { audit.event = "broker.credential.access", credential.count = access.credentials.len(), detail = CredentialAccess::HEADING },
+            "broker.credential.access"
         );
         let rows = access.credentials.iter().map(ToString::to_string);
         for row in rows.chain(access.uncredentialed.iter().map(ToString::to_string)) {
             tracing::info!(
+                name: "broker.credential.access.row",
                 target: "dekopon_broker::audit",
-                { audit.event = "broker.credential.access.row" },
-                "{row}"
+                { audit.event = "broker.credential.access.row", detail = %row },
+                "broker.credential.access.row"
             );
         }
         for warning in &access.warnings {
             dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
-                { audit.event = "config.startup.warning", reason = warning.reason() },
-                "{warning}"
+                { audit.event = "config.startup.warning", reason = warning.reason(), detail = %warning },
+                "config.startup.warning"
             );
         }
     }
@@ -1644,7 +1703,7 @@ async fn prepare(
     report: &mut CheckReport,
     resident_registry: Option<BrokerProviderRegistry>,
     storage_unopened: bool,
-) -> Result<Ready, Vec<BrokerdError>> {
+) -> Result<(Ready, config::ConfigSnapshot), Vec<BrokerdError>> {
     #[cfg(test)]
     let _hook_ran = BEFORE_BROKER_PREPARE.try_with(|hook| hook()).is_ok();
     #[cfg(test)]
@@ -1735,18 +1794,7 @@ async fn prepare(
         .map_err(BrokerdError::Broker),
     );
     let (constraint_sets, capability_problems) =
-        capabilities::constraint_sets(&config.capabilities, |provider| {
-            let declared = registry
-                .capabilities()
-                .filter(|(owner, _)| *owner == provider)
-                .map(|(_, capability)| capabilities::ManifestCapability {
-                    id: &capability.id,
-                    effect: capability.effect,
-                    risk: capability.risk,
-                })
-                .collect::<Vec<_>>();
-            (!declared.is_empty()).then_some(declared)
-        });
+        capabilities::constraint_sets(&config.capabilities, registry.manifests());
     let world = keep(
         &mut problems,
         policy_world(
@@ -1757,13 +1805,15 @@ async fn prepare(
             Some(&registry),
         )
         .map(|world| {
-            world.with_memories(
-                config.memories.keys().cloned(),
-                constraint_sets
-                    .iter()
-                    .filter(|(_, set)| set.takes_memory())
-                    .map(|(capability, _)| capability.clone()),
-            )
+            world
+                .with_action_groups(config.action_groups)
+                .with_memories(
+                    config.memories.keys().cloned(),
+                    constraint_sets
+                        .iter()
+                        .filter(|(_, set)| set.takes_memory())
+                        .map(|(capability, _)| capability.clone()),
+                )
         })
         .map_err(|source| BrokerdError::Policy { path: None, source }),
     );
@@ -1777,11 +1827,28 @@ async fn prepare(
         Secrets::Unchecked => (None, None),
     };
     let identity_digest = world.as_ref().map(PolicyWorld::identity_digest);
+    let mut snapshot = config.snapshot;
     let policy = world.and_then(|world| {
-        keep(
+        let generated = keep(
+            &mut problems,
+            tools::check(
+                &config.principals,
+                &config.tool_sets,
+                &config.rooms,
+                &world,
+                tools::Check::GeneratePermits,
+            )
+            .map_err(BrokerdError::from),
+        );
+        let permits = generated.as_deref().unwrap_or_default();
+        if !permits.is_empty() {
+            snapshot.record_policies(&config.policies, permits);
+        }
+        let policy = keep(
             &mut problems,
             build_policy(
                 &config.policies,
+                permits,
                 world,
                 config.strict,
                 secrets_unchecked,
@@ -1791,7 +1858,8 @@ async fn prepare(
                 path: config.policies_path.map(PathBuf::into_boxed_path),
                 source,
             }),
-        )
+        );
+        generated.and(policy)
     });
     report.identity_digest = identity_digest.clone();
     report.policy_digest = policy
@@ -1835,9 +1903,13 @@ async fn prepare(
             None,
         ));
     }
-    let (Some(identity_directory), Some(policy), Some(constraints), true) =
-        (identity_directory, policy, constraints, problems.is_empty())
-    else {
+    let (Some(identity_directory), Some(policy), Some(constraints), Some(identity_digest), true) = (
+        identity_directory,
+        policy,
+        constraints,
+        identity_digest,
+        problems.is_empty(),
+    ) else {
         return Err(problems);
     };
     if secrets_unchecked {
@@ -1849,6 +1921,10 @@ async fn prepare(
         Leniency::Tolerant
     };
     let shared_registry = registry.clone();
+    #[expect(
+        clippy::expect_used,
+        reason = "the fixed broker ID is two short ASCII words joined by one hyphen"
+    )]
     let (broker, broker_warnings) = Broker::start(
         registry,
         BROKER_PRINCIPAL
@@ -1926,10 +2002,10 @@ async fn prepare(
     } else {
         Some(broker.credential_access())
     };
-    Ok(Ready {
+    let ready = Ready {
         people,
         github_logins,
-        identity_digest: identity_digest.expect("a ready policy has an identity world"),
+        identity_digest,
         broker: Arc::new(broker),
         scheduled: scheduled.unwrap_or_default(),
         chatgpt: runtime.chatgpt,
@@ -1937,7 +2013,8 @@ async fn prepare(
         registry: shared_registry,
         credential_access,
         secrets_unchecked,
-    })
+    };
+    Ok((ready, snapshot))
 }
 
 fn keep<T>(problems: &mut Vec<BrokerdError>, result: Result<T, BrokerdError>) -> Option<T> {
@@ -1975,12 +2052,7 @@ fn policy_world(
             .iter()
             .map(|group| (principal.clone(), group.clone()))
     }))
-    .with_read_only(
-        capabilities()
-            .filter(|(_, capability)| capability.effect == EffectKind::ReadOnly)
-            .map(|(_, capability)| capability.id.clone()),
-    )
-    .with_secrets(listed_secrets(agents).cloned());
+    .with_listed_secrets(listed_secrets(agents).cloned());
     Ok(match secrets {
         Secrets::Loaded(catalog, _) | Secrets::Shapes(catalog) => {
             world.with_secrets(catalog.drns().cloned())
@@ -2001,18 +2073,20 @@ fn listed_secrets(
 
 fn build_policy(
     policies: &str,
+    generated: &str,
     mut world: PolicyWorld,
     strict: bool,
     secrets_unchecked: bool,
     warnings: &mut Vec<StartupWarning>,
 ) -> Result<PolicyEngine, PolicyBuildError> {
     let mut admitted = BTreeSet::new();
+    let handling = if strict {
+        dekopon_broker::Handling::Refuse
+    } else {
+        dekopon_broker::Handling::Tolerate
+    };
     loop {
-        let built = if strict {
-            PolicyEngine::new(policies, &world).map(|policy| (policy, Vec::new()))
-        } else {
-            PolicyEngine::new_lenient(policies, &world)
-        };
+        let built = PolicyEngine::build(policies, generated, &world, handling);
         let source = match built {
             Ok((policy, unresolved)) => {
                 warnings.extend(unresolved.into_iter().map(|entry| {
@@ -2073,13 +2147,24 @@ pub enum StartupWarning {
     RelaxedVerification { stage: Stage },
     #[error("attestor scope {scope} covers the kinds {}", kinds.join(", "))]
     ScopeKinds { scope: String, kinds: Vec<String> },
-    #[error("provider access not compared: the store held no previous provider lock")]
-    AccessWithoutPreviousLock,
-    #[error("provider access not compared: {cause}")]
-    AccessComparisonFailed { cause: String },
 }
 
 impl StartupWarning {
+    fn log_on_reload(&self) {
+        match self {
+            Self::SecretLint(_) | Self::UnresolvedPolicyName { .. } => self.log(),
+            Self::UnloadedCapability(_)
+            | Self::Broker(_)
+            | Self::CredentialsUnchecked
+            | Self::SecretRequired { .. }
+            | Self::RefusedCommand(_)
+            | Self::IdentitiesRequired
+            | Self::Skipped { .. }
+            | Self::RelaxedVerification { .. }
+            | Self::ScopeKinds { .. } => {}
+        }
+    }
+
     fn log(&self) {
         match self {
             Self::UnresolvedPolicyName { policy, kind, name } => dekopon_core::warn_event!(
@@ -2089,13 +2174,14 @@ impl StartupWarning {
                     policy.id = %policy,
                     name.kind = kind,
                     name = %name,
+                    detail = %self,
                 },
-                "{self}"
+                "policy.name.unresolved"
             ),
             Self::UnloadedCapability(problem) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
-                { audit.event = "config.startup.warning", reason = "unloaded-capability" },
-                "{problem}"
+                { audit.event = "config.startup.warning", reason = "unloaded-capability", detail = %problem },
+                "config.startup.warning"
             ),
             Self::Broker(warning) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
@@ -2103,41 +2189,35 @@ impl StartupWarning {
                     audit.event = "config.startup.warning",
                     reason = warning.reason(),
                     capability.id = %warning.capability(),
+                    detail = %warning,
                 },
-                "{warning}"
+                "config.startup.warning"
             ),
             Self::Skipped { .. } | Self::RelaxedVerification { .. } => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
-                { audit.event = "config.startup.warning", reason = "skipped-stage" },
-                "{self}"
+                { audit.event = "config.startup.warning", reason = "skipped-stage", detail = %self },
+                "config.startup.warning"
             ),
             Self::SecretLint(warning) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
-                { audit.event = "config.startup.warning", reason = "secret-lint" },
-                "{warning}"
+                { audit.event = "config.startup.warning", reason = "secret-lint", detail = %warning },
+                "config.startup.warning"
             ),
             Self::RefusedCommand(warning) => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
-                { audit.event = "config.startup.warning", reason = warning.reason() },
-                "{warning}"
+                { audit.event = "config.startup.warning", reason = warning.reason(), detail = %warning },
+                "config.startup.warning"
             ),
             Self::ScopeKinds { .. } => dekopon_core::warn_event!(
                 target: "dekopon_brokerd::audit",
-                { audit.event = "config.startup.warning", reason = "wildcard-kind-scope" },
-                "{self}"
+                { audit.event = "config.startup.warning", reason = "wildcard-kind-scope", detail = %self },
+                "config.startup.warning"
             ),
-            Self::AccessWithoutPreviousLock | Self::AccessComparisonFailed { .. } => {
-                dekopon_core::warn_event!(
-                    target: "dekopon_brokerd::audit",
-                    { audit.event = "config.startup.warning", reason = "access-not-compared" },
-                    "{self}"
-                )
-            }
             Self::CredentialsUnchecked | Self::SecretRequired { .. } | Self::IdentitiesRequired => {
                 dekopon_core::warn_event!(
                     target: "dekopon_brokerd::audit",
-                    { audit.event = "config.startup.warning", reason = "unchecked-reference" },
-                    "{self}"
+                    { audit.event = "config.startup.warning", reason = "unchecked-reference", detail = %self },
+                    "config.startup.warning"
                 )
             }
         }
@@ -2183,6 +2263,26 @@ pub enum BrokerdError {
     Capabilities {
         problems: Vec<capabilities::CapabilityProblem>,
     },
+    #[error("invalid --mounted-files list")]
+    MountList(#[source] dekopon_core::FileHygieneError),
+    #[error("--mounted-files {path} is not UTF-8")]
+    MountListEncoding {
+        path: PathBuf,
+        #[source]
+        source: std::str::Utf8Error,
+    },
+    #[error("{drn} {field} must be a single-line absolute path")]
+    InvalidLoginPath { drn: SecretDrn, field: &'static str },
+    #[error("{drn} jwksUri must name a local file, HTTPS URL or loopback HTTP URL on one line")]
+    InvalidJwksUri { drn: SecretDrn },
+    #[error("{drn} reads {path} and {keys}, which are not mounted")]
+    UnmountedPair {
+        drn: SecretDrn,
+        path: PathBuf,
+        keys: PathBuf,
+    },
+    #[error("{drn} reads {path}, which is not mounted")]
+    Unmounted { drn: SecretDrn, path: PathBuf },
     #[error("broker private secret map is unavailable or invalid")]
     Secrets(#[from] SecretMapError),
     #[error("broker provider storage could not start")]

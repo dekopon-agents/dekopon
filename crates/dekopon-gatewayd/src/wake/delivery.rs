@@ -9,7 +9,7 @@ use super::{Anchor, Fired, WakeStore};
 use crate::{
     collection::Dispositions,
     jobs::{FinishedJob, Withdrawal},
-    pr_subscription::Words,
+    pr_subscription::CommentKey,
     store::{CameDue, ConversationKey, JobRow, Owed, StoreFailed, WaitLine},
     transport::CancelRequest,
 };
@@ -27,23 +27,20 @@ pub(super) enum TurnState {
     Cancelled,
 }
 
-struct Place {
-    state: TurnState,
-    retold: Option<Words>,
-}
-
 #[derive(Clone)]
-pub(crate) struct WakeTurn(Arc<Mutex<Place>>);
+pub(crate) struct WakeTurn(Arc<Turn>);
+
+struct Turn {
+    place: Mutex<TurnState>,
+    admission: std::sync::OnceLock<Result<Vec<CommentKey>, StoreFailed>>,
+}
 
 impl Default for WakeTurn {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(
-            "wake.turn",
-            Place {
-                state: TurnState::Waiting,
-                retold: None,
-            },
-        )))
+        Self(Arc::new(Turn {
+            place: Mutex::new("wake.turn", TurnState::Waiting),
+            admission: Default::default(),
+        }))
     }
 }
 
@@ -65,34 +62,41 @@ impl PartialEq for WakeTurn {
 impl Eq for WakeTurn {}
 
 impl WakeTurn {
+    pub(super) fn admit(
+        &self,
+        save: impl FnOnce() -> Result<Vec<CommentKey>, StoreFailed>,
+    ) -> Result<(), StoreFailed> {
+        self.0
+            .admission
+            .get_or_init(save)
+            .as_ref()
+            .map(|_| ())
+            .map_err(|error| *error)
+    }
+
+    pub(super) fn consumed(&self) -> Option<&[CommentKey]> {
+        match self.0.admission.get()? {
+            Ok(keys) => Some(keys),
+            Err(StoreFailed) => None,
+        }
+    }
+
+    pub(crate) fn admitted(&self) -> bool {
+        self.consumed().is_some()
+    }
+
     pub(super) fn state(&self) -> TurnState {
-        self.0.lock().state
+        *self.0.place.lock()
     }
 
     // A start and a cancel can race; the first one stands and the other reads it.
     fn leave_the_line(&self, by: TurnState) -> TurnState {
-        let mut place = self.0.lock();
-        match place.state {
-            TurnState::Waiting => place.state = by,
+        let mut place = self.0.place.lock();
+        match *place {
+            TurnState::Waiting => *place = by,
             TurnState::Started | TurnState::Cancelled => {}
         }
-        place.state
-    }
-
-    pub(super) fn retell(&self, words: &Words) -> bool {
-        let mut place = self.0.lock();
-        match place.state {
-            TurnState::Waiting => {
-                place.retold = Some(words.clone());
-                true
-            }
-            TurnState::Started | TurnState::Cancelled => false,
-        }
-    }
-
-    // Taken with the start, so news either reaches this turn's text or stays for the next one.
-    pub(crate) fn start_retold(&self) -> Option<Words> {
-        self.starts().then(|| self.0.lock().retold.take()).flatten()
+        *place
     }
 
     pub(super) fn cancel(&self) -> TurnState {
@@ -119,6 +123,7 @@ pub(crate) struct DeliveryTicket {
     conversation: ConversationKey,
     delivered: Delivered,
     store: Option<Arc<WakeStore>>,
+    pub(super) files: Vec<Arc<crate::jobs::JobFile>>,
 }
 
 impl std::fmt::Debug for DeliveryTicket {
@@ -143,6 +148,16 @@ pub(crate) struct JobNotice {
     pub(crate) due: CameDue,
     pub(crate) owed: Owed,
     pub(crate) ticket: DeliveryTicket,
+}
+
+impl JobNotice {
+    pub(crate) fn into_note(self) -> Option<(String, DeliveryTicket)> {
+        let late = super::late_note(Some(self.due), SystemTime::now());
+        match self.report {
+            JobReport::Finished(job) => Some((job.message(&late).text, self.ticket)),
+            JobReport::Restored(_) => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -192,17 +207,10 @@ impl JobReport {
         }
     }
 
-    pub(super) fn row(&self) -> JobRow {
+    pub(super) fn files(&self) -> &[Arc<crate::jobs::JobFile>] {
         match self {
-            Self::Restored(job) => job.row.clone(),
-            Self::Finished(job) => job.row(),
-        }
-    }
-
-    pub(super) fn durable(&self) -> bool {
-        match self {
-            Self::Restored(_) => true,
-            Self::Finished(job) => job.durable(),
+            Self::Restored(_) => &[],
+            Self::Finished(job) => job.files(),
         }
     }
 
@@ -215,6 +223,7 @@ impl JobReport {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DeliveryDisposition {
     Handled,
+    Unread,
     Orphaned,
     Refused,
     Rejected,
@@ -294,7 +303,20 @@ impl DeliveryTicket {
             conversation,
             delivered,
             store,
+            files: Vec::new(),
         }
+    }
+
+    pub(crate) fn reports_jobs(&self) -> bool {
+        !self.files.is_empty()
+    }
+
+    pub(crate) fn files(&self) -> &[Arc<crate::jobs::JobFile>] {
+        &self.files
+    }
+
+    pub(crate) fn park(mut self) {
+        self.store = None;
     }
 
     pub(super) fn settled(mut self) -> (ConversationKey, Delivered) {

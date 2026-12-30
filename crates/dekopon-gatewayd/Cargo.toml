@@ -2,6 +2,7 @@
 name = "dekopon-gatewayd"
 description = "Unprivileged Dekopon chat gateway daemon: transports, routing, and bounded agent sessions"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,6 +15,7 @@ categories = ["command-line-utilities", "network-programming"]
 include = ["src/**", "tests/**", "README.md", "Cargo.toml", "store-schema"]
 
 [dependencies]
+opentelemetry.workspace = true
 regex = "1"
 parking_lot.workspace = true
 arc-swap.workspace = true
@@ -52,6 +54,7 @@ rustix = { workspace = true, features = ["event"] }
 rustls.workspace = true
 schemars.workspace = true
 serde.workspace = true
+serde-value = "0.7.0"
 serde_json.workspace = true
 serde_yaml.workspace = true
 sha2.workspace = true
@@ -82,7 +85,6 @@ dekopon-http-host = { workspace = true, features = ["native-test"] }
 ring.workspace = true
 rcgen.workspace = true
 tokio-rustls.workspace = true
-opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 tracing-opentelemetry.workspace = true
 dekopon-test-support = { path = "../dekopon-test-support" }

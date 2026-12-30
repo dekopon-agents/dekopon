@@ -39,7 +39,7 @@ use logins::LoginNaming;
 pub use memories::{MemoryConfig, MemoryOwner, MemoryProblem};
 mod question;
 mod signed_login;
-pub use signed_login::SignedLogin;
+pub use signed_login::{GatewayAws, GatewayLogins, SignedLogin};
 mod vm_preconditions;
 pub use vm_preconditions::{IssuedToken, VmLoginError, is_exact_https_origin};
 use vm_preconditions::{LoginAccess, NamedSite};
@@ -51,8 +51,8 @@ pub use credentials::{
 };
 use credentials::{CommandKind, CommandLogin};
 pub use egress::{
-    CookieEntry, CookieSet, EgressError, EgressHeaderValue, EgressProfile, EgressProfileMaterial,
-    EgressPush, EgressReturn, PushedToken, TokenTarget,
+    EgressError, EgressHeaderValue, EgressProfile, EgressProfileMaterial, EgressPush, PushedToken,
+    TokenTarget,
 };
 use logins::{LoginDesk, LoginUse, credential_failure, drns};
 
@@ -66,38 +66,45 @@ pub fn check_secret(
         }
         SecretSinkKind::HttpBasic => dekopon_broker_host::check_basic_secret(secret),
         SecretSinkKind::VmEgressProfile => egress::check_egress_token(secret).map(drop),
-        // Only a signed JWT source binds to the first, and it issues its own token; the second has
-        // no source.
-        SecretSinkKind::VmPrecondition | SecretSinkKind::Nothing => Ok(()),
+        SecretSinkKind::AwsSigV4 | SecretSinkKind::VmPrecondition | SecretSinkKind::Nothing => {
+            Ok(())
+        }
     }
 }
 
 use async_trait::async_trait;
 use dekopon_broker_host::{
     BoundCredential, BrokerHostError, BrokerProviderRegistry, CommandRunOutcome, HostLogins,
-    HttpCallEvidence, LoginsByHost, ProviderCapability, ProviderManifest, StorageRejection,
-    UnusableLogin, WorkByHost,
+    HttpCallEvidence, ProviderCapability, ProviderManifest, StorageRejection, UnusableLogin,
 };
-use dekopon_broker_protocol::gateway_control::{ConfirmedKey, MAIL_WHO_OPERATION, Scope};
+use dekopon_broker_protocol::gateway_control::{
+    ConfirmedKey, MAIL_WHO_OPERATION, MODELS_OPERATION, Scope,
+};
 pub use dekopon_broker_protocol::{
     Attestation, AvailableCapability, ChatScopeClaim, ChatTransportKind, Conversation,
     ConversationKind, ConversationKindMatch, ConversationMatch, ConversationMatchProblem,
     DeliveryIdentity, InvocationRequest, RouteKind, Trigger,
 };
 use dekopon_capability::{
-    AuthorizationError, ChatSlot, ChatSlotValues, ContinuityPolicy, EffectKind,
-    ExecutionConstraints, HttpConstraints, HttpConstraintsError, InvocationOutcome,
-    InvocationResult, ProposedInvocation, SecretUseGrant, StorageAccess, StorageConstraints,
-    StorageInterface, StorageIsolation, StorageRetention, StorageScope, broker::AuthorizationGate,
+    AuthorizationError, ChatSlot, ChatSlotValues, ContinuityPolicy, ExecutionConstraints,
+    HttpConstraints, HttpConstraintsError, InvocationOutcome, InvocationResult, ProposedInvocation,
+    SecretUseGrant, StorageConstraints, StorageInterface, StorageIsolation, StorageRetention,
+    StorageScope, broker::AuthorizationGate,
 };
 use dekopon_concurrency::{Mutex, offload};
+use dekopon_core::github::{
+    DELIVER_WAKE_CAPABILITY, FOLLOW_CAPABILITY, FOLLOW_COMMENTS_CAPABILITY, SUBSCRIBE_CAPABILITY,
+    WakeEvent,
+};
 use dekopon_core::{
     Actor, AgentId, AttestedSubject, CapabilityId, InvocationId, MemoryName, PrincipalId,
-    PrincipalKind, ProviderFailureDetail, ProviderId, Redacted, RiskLevel, SecretBytes, SecretDrn,
-    SecretSinkKind, SecretUse, SecretUseForm, SecretUseProposal, Subject, SubjectKind,
-    SubjectScope,
+    PrincipalKind, ProviderFailureDetail, ProviderId, Redacted, SecretBytes, SecretDrn,
+    SecretSinkKind, SecretUse, SecretUseForm, SpanOutcome, Subject, SubjectKind, SubjectScope,
 };
-pub use dekopon_policy::{AGENT_PROMPT_ACTION, PolicyBuildError, PolicyEngine, PolicyWorld};
+pub use dekopon_policy::{
+    AGENT_PROMPT_ACTION, Handling, PolicyBuildError, PolicyEngine, PolicyWorld,
+    RESERVED_POLICY_ID_PREFIX,
+};
 use dekopon_policy::{
     PolicyContext, PolicyConversation, PolicyDecision, PolicyRequest, PolicyTarget, SecretSelection,
 };
@@ -105,7 +112,7 @@ pub use dekopon_storage_host::Carried;
 use dekopon_storage_host::{
     AttestedConversation, Failure, PoolCarry, PoolIdentity, PoolIsolation, QuotaLimit,
     QuotaRefusal, RetentionPolicies, StorageEvidence, StorageFailureClass, StorageGrantPreparation,
-    StorageGrantRequest, StorageScopeCommitment, WorkspaceError,
+    StorageGrantRequest, StorageLimit, StorageScopeCommitment, WorkspaceError,
 };
 pub use question::ForeignCapability;
 use serde::{Deserialize, Serialize};
@@ -138,6 +145,8 @@ pub struct AuthenticatedContext {
     chat_scope: Option<ChatScopeClaim>,
     #[serde(skip_serializing_if = "Option::is_none")]
     space: Option<PrincipalId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment: Option<dekopon_core::github::PullRequestRef>,
 }
 
 impl AuthenticatedContext {
@@ -202,6 +211,7 @@ impl AuthenticatedContext {
             via,
             attested_subject,
             chat_scope,
+            comment: None,
             space: None,
         })
     }
@@ -214,6 +224,7 @@ impl AuthenticatedContext {
             via: None,
             attested_subject: Some(subject),
             chat_scope: None,
+            comment: None,
             space: None,
         }
     }
@@ -252,6 +263,7 @@ pub enum ContextError {
 
 #[derive(Debug)]
 pub struct AssetInvocationResult {
+    pub span_outcome: SpanOutcome,
     pub result: InvocationResult,
     pub assets: dekopon_broker_host::asset::AssetOutputs,
 }
@@ -262,8 +274,6 @@ pub struct ConstraintSet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_profile: Option<EgressProfile>,
     pub provider: ProviderId,
-    pub effect: EffectKind,
-    pub risk: RiskLevel,
     pub constraints: ExecutionConstraints,
 }
 
@@ -390,7 +400,7 @@ impl ConstraintCatalog {
         &self,
         registry: &BrokerProviderRegistry,
         maximum: usize,
-    ) -> Result<(), BrokerBuildError> {
+    ) -> Result<RetentionPolicies, BrokerBuildError> {
         if self.sets.len() > maximum {
             return Err(BrokerBuildError::TooManyConstraintSets {
                 count: self.sets.len(),
@@ -398,21 +408,27 @@ impl ConstraintCatalog {
             });
         }
         self.validate_storage_namespaces()?;
-        self.retention_policies()?;
+        let retention = self.retention_policies()?;
         for (capability_id, set) in &self.sets {
-            validate_set_constraints(set)?;
+            validate_set_constraints(capability_id, set)?;
             registry
                 .validate_constraints(&set.constraints)
                 .map_err(|source| BrokerBuildError::HostConstraint { source })?;
-            let (provider, capability) = registry
+            let (provider, _) = registry
                 .capabilities()
                 .find(|(_, capability)| &capability.id == capability_id)
                 .ok_or_else(|| BrokerBuildError::UnknownCapability {
                     capability: capability_id.clone(),
                 })?;
-            validate_trusted_metadata(capability_id, set, provider, capability)?;
+            if &set.provider != provider {
+                return Err(BrokerBuildError::ProviderMismatch {
+                    capability: capability_id.clone(),
+                    expected: set.provider.clone(),
+                    actual: provider.clone(),
+                });
+            }
         }
-        Ok(())
+        Ok(retention)
     }
 
     fn retention_policies(&self) -> Result<RetentionPolicies, BrokerBuildError> {
@@ -559,7 +575,8 @@ impl SecretUseBinding {
             },
             SecretSinkKind::HttpBot => SecretUseForm::HttpBot,
             SecretSinkKind::HttpHeader => SecretUseForm::HttpHeader,
-            SecretSinkKind::VmPrecondition
+            SecretSinkKind::AwsSigV4
+            | SecretSinkKind::VmPrecondition
             | SecretSinkKind::VmEgressProfile
             | SecretSinkKind::Nothing => return None,
         };
@@ -569,19 +586,6 @@ impl SecretUseBinding {
         })
     }
 
-    fn proposal(&self) -> Option<SecretUseProposal> {
-        let SecretUse { secret, form } = self.secret_use()?;
-        match form {
-            SecretUseForm::HttpBearer => Some(SecretUseProposal::HttpBearer { secret }),
-            SecretUseForm::HttpBasic { username } => {
-                Some(SecretUseProposal::HttpBasic { secret, username })
-            }
-            SecretUseForm::HttpBot => Some(SecretUseProposal::HttpBot { secret }),
-            SecretUseForm::HttpHeader => Some(SecretUseProposal::HttpHeader { secret }),
-            SecretUseForm::VmPreconditions { .. } => None,
-        }
-    }
-
     const fn sends_nothing(&self) -> bool {
         match self.sink {
             SecretSinkKind::Nothing => true,
@@ -589,16 +593,10 @@ impl SecretUseBinding {
             | SecretSinkKind::HttpBasic
             | SecretSinkKind::HttpBot
             | SecretSinkKind::HttpHeader
+            | SecretSinkKind::AwsSigV4
             | SecretSinkKind::VmPrecondition
             | SecretSinkKind::VmEgressProfile => false,
         }
-    }
-
-    fn matches(&self, capability: &CapabilityId, secret_use: &SecretUse) -> bool {
-        self.capabilities.contains(capability)
-            && self.secret == secret_use.secret
-            && self.sink == secret_use.sink()
-            && self.basic_username.as_deref() == secret_use.username()
     }
 }
 
@@ -649,15 +647,29 @@ pub trait SecretResolver: Send + Sync + fmt::Debug {
         None
     }
 
+    fn site_issuer(
+        &self,
+        _entry: &SecretDrn,
+        _secret: &SecretDrn,
+        _context: &AuthenticatedContext,
+    ) -> Option<dekopon_broker_host::SiteIssuer> {
+        None
+    }
+
     // Every slot of a command passes this before any of them is signed.
-    fn check_vm_site(&self, _secret: &SecretDrn, _site: Option<&str>) -> Result<(), VmLoginError> {
+    fn check_vm_site(
+        &self,
+        _entry: &SecretDrn,
+        _slot: &dekopon_core::VmPrecondition,
+    ) -> Result<(), VmLoginError> {
         Err(VmLoginError::Unavailable)
     }
 
     async fn vm_login(
         &self,
-        _secret: &SecretDrn,
-        _site: Option<&str>,
+        _entry: &SecretDrn,
+        _slot: &dekopon_core::VmPrecondition,
+        _context: &AuthenticatedContext,
     ) -> Result<IssuedToken, VmLoginError> {
         Err(VmLoginError::Unavailable)
     }
@@ -703,6 +715,15 @@ pub enum LoginFailure {
     Permanent,
 }
 
+impl From<LoginFailure> for UnusableLogin {
+    fn from(failure: LoginFailure) -> Self {
+        Self {
+            code: "secret-resolution",
+            detail: Some(failure.detail()),
+        }
+    }
+}
+
 impl LoginFailure {
     fn detail(self) -> ProviderFailureDetail {
         ProviderFailureDetail::new("login", &self.to_string())
@@ -720,6 +741,7 @@ impl SecretResolver for EmptySecretResolver {
 }
 
 pub struct SecretCatalog {
+    gateway_logins: GatewayLogins,
     bindings: Vec<SecretUseBinding>,
     resolver: Arc<dyn SecretResolver>,
     authority_revision: Option<String>,
@@ -741,6 +763,7 @@ impl Default for SecretCatalog {
     fn default() -> Self {
         Self {
             bindings: Vec::new(),
+            gateway_logins: GatewayLogins::default(),
             resolver: Arc::new(EmptySecretResolver),
             authority_revision: None,
             subscription_profiles: BTreeSet::new(),
@@ -772,12 +795,12 @@ impl SecretCatalog {
                     binding: binding.binding_id.clone(),
                 });
             }
-            binding.grant().validate().map_err(|source| {
-                BrokerBuildError::InvalidSecretBinding {
+            binding
+                .validate()
+                .map_err(|source| BrokerBuildError::InvalidSecretBinding {
                     binding: binding.binding_id.clone(),
                     source,
-                }
-            })?;
+                })?;
             if !ids.insert(binding.binding_id.clone()) {
                 return Err(BrokerBuildError::DuplicateSecretBinding {
                     binding: binding.binding_id.clone(),
@@ -856,6 +879,7 @@ impl SecretCatalog {
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot
                     | SecretSinkKind::HttpHeader
+                    | SecretSinkKind::AwsSigV4
                     | SecretSinkKind::VmPrecondition
                     | SecretSinkKind::Nothing => true,
                     // The runner sends these requests; the capability itself never reaches the host.
@@ -879,6 +903,24 @@ impl SecretCatalog {
             }
         }
         Ok(())
+    }
+
+    fn vm_binding(
+        &self,
+        capability: &CapabilityId,
+        requested: &SecretDrn,
+    ) -> Option<&SecretUseBinding> {
+        self.binding_for_sink(
+            capability,
+            self.entry(requested)?,
+            SecretSinkKind::VmPrecondition,
+        )
+    }
+
+    fn entry(&self, requested: &SecretDrn) -> Option<&SecretDrn> {
+        self.drns()
+            .find(|name| *name == requested)
+            .or_else(|| self.drns().find(|name| name.role(requested).is_some()))
     }
 
     fn binding_for_sink(
@@ -1029,14 +1071,10 @@ impl ConstraintSet {
             None => PolicyTarget::Capability {
                 capability: capability.clone(),
                 provider: self.provider.clone(),
-                effect: self.effect,
-                risk: self.risk,
             },
             Some(memory) => PolicyTarget::Memory {
                 memory: memory.clone(),
                 capability: capability.clone(),
-                effect: self.effect,
-                risk: self.risk,
             },
         }
     }
@@ -1045,7 +1083,6 @@ impl ConstraintSet {
         storage_scope_permits(context, self)
             && (self.constraints.storage.is_none() || context.chat_scope().is_some())
             && render_chat_slots(self.constraints.http.as_ref(), context.chat_scope()).is_ok()
-            && probe_permits(context, self.effect)
     }
 }
 
@@ -1114,6 +1151,41 @@ fn policy_contexts(
     Ok(contexts)
 }
 
+fn take_wake_event(
+    capability: &CapabilityId,
+    input: &mut serde_json::Value,
+) -> Result<Option<WakeEvent>, Refusal> {
+    if !matches!(
+        capability.as_str(),
+        SUBSCRIBE_CAPABILITY
+            | FOLLOW_COMMENTS_CAPABILITY
+            | FOLLOW_CAPABILITY
+            | DELIVER_WAKE_CAPABILITY
+    ) {
+        return Ok(None);
+    }
+    let Some(fields) = input.as_object() else {
+        return Err(unevaluated_refusal("invalid-wake-target"));
+    };
+    if fields.is_empty() && capability.as_str() != FOLLOW_COMMENTS_CAPABILITY {
+        return Ok(None);
+    }
+    // The target belongs to the broker's decision. The gateway-actions component takes no input.
+    let target = std::mem::replace(input, serde_json::json!({}));
+    let event = if matches!(
+        capability.as_str(),
+        SUBSCRIBE_CAPABILITY | FOLLOW_COMMENTS_CAPABILITY
+    ) {
+        serde_json::from_value(target).map(WakeEvent::Numbered)
+    } else {
+        serde_json::from_value(target)
+    };
+    event.map(Some).map_err(|error| {
+        dekopon_core::warn_event!(event: "broker_policy_context_failed", class: "wake-target", error: &error);
+        unevaluated_refusal("invalid-wake-target")
+    })
+}
+
 fn policy_context(context: &AuthenticatedContext) -> PolicyContext {
     PolicyContext {
         via: context.via().map(|via| via.as_str().to_owned()),
@@ -1131,6 +1203,8 @@ fn policy_context(context: &AuthenticatedContext) -> PolicyContext {
             .chat_scope()
             .map(|scope| scope.trigger.as_str().to_owned()),
         github: None,
+        comment: context.comment.clone(),
+        event: None,
         conversation: context.chat_scope().map(|scope| PolicyConversation {
             kind: scope.conversation.kind.as_str().to_owned(),
             container: scope.conversation.container.clone(),
@@ -1178,67 +1252,43 @@ fn turn_started_by(context: &AuthenticatedContext) -> Option<TurnStartedBy> {
     })
 }
 
-fn probe_permits(context: &AuthenticatedContext, effect: EffectKind) -> bool {
-    context
-        .chat_scope()
-        .is_none_or(|scope| scope.trigger != Trigger::Probe)
-        || probe_admits(effect)
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum PolicyConstraintProblem {
+    #[error("timeoutMs must be greater than zero")]
+    ZeroTimeout,
+    #[error("remove secretUse from the constraint set")]
+    SecretUse,
 }
 
-const fn probe_admits(effect: EffectKind) -> bool {
-    match effect {
-        EffectKind::ReadOnly => true,
-        EffectKind::LocalWrite | EffectKind::ExternalWrite => false,
+impl PolicyConstraintProblem {
+    pub fn check(
+        timeout_ms: Option<u64>,
+        secret_use: Option<&SecretUseGrant>,
+    ) -> impl Iterator<Item = Self> {
+        [
+            (timeout_ms == Some(0)).then_some(Self::ZeroTimeout),
+            secret_use.map(|_| Self::SecretUse),
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
-fn validate_trusted_metadata(
-    capability_id: &CapabilityId,
+fn validate_set_constraints(
+    capability: &CapabilityId,
     set: &ConstraintSet,
-    provider: &ProviderId,
-    capability: &ProviderCapability,
 ) -> Result<(), BrokerBuildError> {
-    if &set.provider != provider {
-        return Err(BrokerBuildError::ProviderMismatch {
-            capability: capability_id.clone(),
-            expected: set.provider.clone(),
-            actual: provider.clone(),
-        });
-    }
-    for (field, matches) in [
-        ("effect", set.effect == capability.effect),
-        ("risk", set.risk == capability.risk),
-    ] {
-        if !matches {
-            return Err(BrokerBuildError::CapabilityMetadataMismatch {
-                capability: capability_id.clone(),
-                field,
-            });
-        }
-    }
-    Ok(())
-}
-
-fn validate_set_constraints(set: &ConstraintSet) -> Result<(), BrokerBuildError> {
     let constraints = &set.constraints;
-    if constraints.timeout_ms == 0 || constraints.secret_use.is_some() {
-        return Err(BrokerBuildError::InvalidPolicyConstraints);
-    }
-    if let Some(storage) = &constraints.storage {
-        let valid_effect = matches!(
-            (storage.access, set.effect),
-            (StorageAccess::ReadOnly, EffectKind::ReadOnly)
-                | (StorageAccess::ReadWrite, EffectKind::LocalWrite)
-        );
-        if !valid_effect || set.effect == EffectKind::ExternalWrite {
-            return Err(BrokerBuildError::InvalidPolicyConstraints);
-        }
-    }
-    if let Some(asset) = &constraints.asset
-        && ((asset.send && set.effect != EffectKind::ExternalWrite)
-            || ((asset.attach || asset.remove) && set.effect == EffectKind::ReadOnly))
+    if let Some(problem) = PolicyConstraintProblem::check(
+        Some(constraints.timeout_ms),
+        constraints.secret_use.as_ref(),
+    )
+    .next()
     {
-        return Err(BrokerBuildError::InvalidPolicyConstraints);
+        return Err(BrokerBuildError::InvalidPolicyConstraints {
+            capability: capability.clone(),
+            problem,
+        });
     }
     let Some(http) = &constraints.http else {
         return Ok(());
@@ -1323,13 +1373,11 @@ pub enum BrokerBuildError {
         expected: ProviderId,
         actual: ProviderId,
     },
-    #[error("constraint set metadata {field} does not match loaded capability {capability}")]
-    CapabilityMetadataMismatch {
+    #[error("capability {capability}: {problem}")]
+    InvalidPolicyConstraints {
         capability: CapabilityId,
-        field: &'static str,
+        problem: PolicyConstraintProblem,
     },
-    #[error("execution constraints are incomplete or overbroad")]
-    InvalidPolicyConstraints,
     #[error("storage idle TTL must be a positive whole number of milliseconds fitting in u64")]
     InvalidStorageRetention,
     #[error("workspace storage retention conflicts for {isolation:?} pools")]
@@ -1432,8 +1480,6 @@ pub(crate) enum AuditEvent {
         policy_ids: Vec<String>,
         policy_digest: Option<String>,
         provider_artifact_sha256: Option<String>,
-        effect: EffectKind,
-        risk: RiskLevel,
         outcome: InvocationOutcome,
         exit_status: Option<std::num::NonZeroU8>,
         duration_ms: u64,
@@ -1446,8 +1492,15 @@ pub(crate) enum AuditEvent {
     },
 }
 
+pub struct CommandLine<'a> {
+    pub word: &'a str,
+    pub argv: &'a [String],
+    pub stdin_piped: bool,
+}
+
 #[derive(Debug)]
 pub struct Broker {
+    retention: RetentionPolicies,
     registry: BrokerProviderRegistry,
     policy: Arc<PolicyEngine>,
     policy_digest: String,
@@ -1467,6 +1520,18 @@ fn ungranted_word(word: &str) -> String {
     )
 }
 
+fn listed_names(names: &mut [&str]) -> Option<String> {
+    const LISTED_NAMES_BYTES: usize = 1_536;
+    const SEPARATOR: &str = ", ";
+
+    let separators = names.len().saturating_sub(1) * SEPARATOR.len();
+    if separators + names.iter().map(|name| name.len()).sum::<usize>() > LISTED_NAMES_BYTES {
+        return None;
+    }
+    names.sort_unstable();
+    Some(names.join(SEPARATOR))
+}
+
 fn missing_grant_line(
     manifest: &ProviderManifest,
     granted: &BTreeSet<&CapabilityId>,
@@ -1480,15 +1545,49 @@ fn missing_grant_line(
     if missing.is_empty() {
         return None;
     }
-    missing.sort_unstable();
-    Some(format!(
-        "In this plugin but not granted in this chat: {}.\n",
-        missing.join(", ")
-    ))
+    Some(match listed_names(&mut missing) {
+        Some(names) => format!("In this plugin but not granted in this chat: {names}.\n"),
+        None => format!(
+            "{} of this plugin's {} actions aren't granted in this chat. `cap --list` shows what is.\n",
+            missing.len(),
+            manifest.capabilities.len()
+        ),
+    })
+}
+
+fn granted_help(page: &mut String, owner: &ProviderManifest, granted: &BTreeSet<&CapabilityId>) {
+    if !page.contains("[if ") {
+        return;
+    }
+    let mut visible = String::with_capacity(page.len());
+    for line in page.split_inclusive('\n') {
+        if let Some((prefix, rest)) = line.split_once("[if ")
+            && (prefix.is_empty() || prefix.starts_with(' '))
+            && let Some((name, text)) = rest.split_once("] ")
+            && let Some(cap) = owner.capabilities.iter().find(|cap| {
+                cap.id
+                    .as_str()
+                    .strip_prefix(owner.id.as_str())
+                    .and_then(|id| id.strip_prefix('.'))
+                    == Some(name)
+            })
+        {
+            if granted.contains(&cap.id) {
+                visible.push_str(prefix);
+                visible.push_str(text);
+            } else if prefix.is_empty() {
+                // A title covers the rest of the page even when the SDK prepends a usage error.
+                break;
+            }
+        } else {
+            visible.push_str(line);
+        }
+    }
+    *page = visible;
 }
 
 fn append_help_line(page: &mut String, line: &str) {
-    if !page.ends_with('\n') {
+    if !page.is_empty() && !page.ends_with('\n') {
         page.push('\n');
     }
     page.push_str(line);
@@ -1544,7 +1643,7 @@ impl Broker {
                 warnings.push(StartupWarning::UnroutedConstraintSet { capability });
             }
         }
-        constraints.validate(&registry, limits.max_constraint_sets)?;
+        let retention = constraints.validate(&registry, limits.max_constraint_sets)?;
         for capability in constraints.sets.keys() {
             if !policy.names_in_a_permit(capability) {
                 warnings.push(StartupWarning::UnreachableCapability {
@@ -1577,6 +1676,7 @@ impl Broker {
         Ok((
             Self {
                 registry,
+                retention,
                 policy_digest: policy.digest().to_owned(),
                 policy: Arc::new(policy),
                 constraints,
@@ -1614,9 +1714,7 @@ impl Broker {
 
     #[must_use]
     pub fn storage_retention_policies(&self) -> RetentionPolicies {
-        self.constraints
-            .retention_policies()
-            .expect("validated storage retention policy")
+        self.retention.clone()
     }
 
     #[must_use]
@@ -1636,15 +1734,31 @@ impl Broker {
         capability: &CapabilityId,
         memory: Option<&MemoryName>,
     ) -> Result<CapabilityDecision, Refusal> {
+        self.authorize_with_event(context, capability, memory, None)
+    }
+
+    fn authorize_request(
+        &self,
+        context: &AuthenticatedContext,
+        request: &mut InvocationRequest,
+    ) -> Result<CapabilityDecision, Refusal> {
+        let event = take_wake_event(&request.capability, &mut request.input)?;
+        self.authorize_with_event(context, &request.capability, request.memory.as_ref(), event)
+    }
+
+    fn authorize_with_event(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        memory: Option<&MemoryName>,
+        event: Option<WakeEvent>,
+    ) -> Result<CapabilityDecision, Refusal> {
         // This check is the actual enforcement under Leniency::Tolerant, not just defense in
         // depth; never weaken it into an assertion or fold it into the policy decision, or an
         // unrouted but policy-anticipated capability would stop being denied.
         let Some(mut set) = self.constraints.get(capability).cloned() else {
             return Err(unevaluated_refusal("unconstrained-capability"));
         };
-        if !probe_permits(context, set.effect) {
-            return Err(unevaluated_refusal("probe-write"));
-        }
         if set.constraints.storage.is_some() && context.chat_scope().is_none() {
             return Err(unevaluated_refusal("chat-scope-required"));
         }
@@ -1654,18 +1768,10 @@ impl Broker {
         let slots = render_chat_slots(set.constraints.http.as_ref(), context.chat_scope())
             .map_err(unevaluated_refusal)?;
         let opened = self.named_memory(context, capability, &set, memory)?;
-        let decision = self.authorize_capability(context, set.policy_target(capability, memory));
+        let decision =
+            self.authorize_capability(context, set.policy_target(capability, memory), event);
         if !decision.allowed {
-            let reason = denial_reason(&decision, "policy-denied");
-            let refusal = Refusal {
-                evaluation: Some(Box::new(PolicyEvaluation {
-                    errors_present: decision.policy.errors_present,
-                    cause: decision.policy.refusal,
-                    space: decision.space,
-                    github_denial: decision.github_denial,
-                })),
-                ..determined_refusal(reason, decision.policy.determining_policy_ids)
-            };
+            let refusal = decided_refusal(decision, "policy-denied");
             return Err(match opened {
                 Some(_) => self.memory_closed(context, capability, memory, refusal),
                 None => refusal,
@@ -1702,8 +1808,9 @@ impl Broker {
             span.record("secret.selection", selected.selection.as_str());
         }
         let mut denied = None;
+        let mut denial = None;
         let mut closed = BTreeSet::new();
-        let mut check = |selected: Option<&credentials::SelectedSecret<'_>>| {
+        let mut check = |secret: &SecretDrn, selected: Option<&credentials::SelectedSecret<'_>>| {
             let Some(selected) = selected else {
                 return LoginAccess::Refused;
             };
@@ -1712,7 +1819,7 @@ impl Broker {
                 context,
                 capability,
                 &decision.set,
-                (&binding.secret, binding.sink),
+                (secret, binding.sink),
                 selected.selection,
             );
             decision.errors_present |= evaluated.errors_present;
@@ -1724,33 +1831,31 @@ impl Broker {
                 return LoginAccess::Open;
             }
             denied = Some(evaluated.github_denial);
-            closed.insert(binding.secret.clone());
-            LoginAccess::Refused
+            PolicyDenial::merge(&mut denial, evaluated.denial);
+            closed.insert(secret.clone());
+            if binding.secret.family_prefix().is_some() {
+                LoginAccess::RoleRefused
+            } else {
+                LoginAccess::Refused
+            }
         };
-        let access = check(selected.as_ref());
+        let access = check(&secret_use.secret, selected.as_ref());
         let refused = match (access, naming) {
             (LoginAccess::Open, _) => None,
-            (LoginAccess::Refused, LoginNaming::Named) => {
+            (LoginAccess::Refused | LoginAccess::RoleRefused, LoginNaming::Named) => {
                 Some(self.unusable_login(context, capability, secret_use))
             }
-            (LoginAccess::Refused, LoginNaming::Unnamed) => {
+            (LoginAccess::Refused | LoginAccess::RoleRefused, LoginNaming::Unnamed) => {
                 Some(dekopon_broker_host::LOGIN_CLOSED.to_owned())
             }
         };
         let detail = if let SecretUseForm::VmPreconditions { preconditions } = &secret_use.form {
             vm_preconditions::Failures::check(refused, preconditions, |login| {
-                let binding = self.secrets.binding_for_sink(
-                    capability,
-                    &login.secret,
-                    SecretSinkKind::VmPrecondition,
-                );
-                check(
-                    binding
-                        .and_then(|binding| {
-                            self.select_binding(context.actor(), capability, binding)
-                        })
-                        .as_ref(),
-                )
+                let selected = self
+                    .secrets
+                    .vm_binding(capability, &login.secret)
+                    .and_then(|binding| self.select_binding(context.actor(), capability, binding));
+                check(&login.secret, selected.as_ref())
             })
             .detail(preconditions)
         } else {
@@ -1770,7 +1875,9 @@ impl Broker {
         decision.policy_ids.dedup();
         if let Some(selected) = selected.filter(|_| access == LoginAccess::Open && detail.is_none())
         {
-            decision.set.constraints.secret_use = Some(self.secrets.grant(selected.binding));
+            let mut grant = self.secrets.grant(selected.binding);
+            grant.secret = secret_use.secret.clone();
+            decision.set.constraints.secret_use = Some(grant);
             return Ok(());
         }
         Err(Refusal {
@@ -1778,6 +1885,7 @@ impl Broker {
             secrets: closed.into_iter().collect(),
             evaluation: denied.map(|github_denial| {
                 Box::new(PolicyEvaluation {
+                    denial,
                     errors_present: decision.errors_present,
                     cause: None,
                     space: decision.space.clone(),
@@ -1795,13 +1903,17 @@ impl Broker {
         &self,
         context: &AuthenticatedContext,
         target: PolicyTarget,
+        event: Option<WakeEvent>,
     ) -> EvaluatedDecision {
         #[cfg(test)]
         tests::CAPABILITY_CHECKS.with(|checks| checks.set(checks.get() + 1));
         let request = PolicyRequest {
             principal: context.principal().clone(),
             target,
-            context: policy_context(context),
+            context: PolicyContext {
+                event,
+                ..policy_context(context)
+            },
         };
         Self::evaluate(
             &self.policy,
@@ -1844,6 +1956,7 @@ impl Broker {
             Ok(contexts) => contexts,
             Err(denial) => {
                 return EvaluatedDecision {
+                    denial: None,
                     policy: PolicyDecision {
                         errors_present: true,
                         refusal: Some("github-context".to_owned()),
@@ -1855,6 +1968,7 @@ impl Broker {
             }
         };
         let mut result = EvaluatedDecision {
+            denial: None,
             policy: PolicyDecision {
                 allowed: true,
                 ..PolicyDecision::default()
@@ -1869,6 +1983,7 @@ impl Broker {
             };
             let asker = evaluate(request.clone(), facts.clone());
             let mut pass = EvaluatedDecision {
+                denial: PolicyDenial::of(&asker),
                 policy: asker,
                 space: None,
                 github_denial: None,
@@ -1889,6 +2004,7 @@ impl Broker {
                     },
                     facts.clone(),
                 );
+                PolicyDenial::merge(&mut pass.denial, PolicyDenial::of(&verdict));
                 pass.space = Some(SpaceDecision {
                     id: id.clone(),
                     asker_allowed: Some(pass.policy.allowed),
@@ -1901,6 +2017,7 @@ impl Broker {
             if !pass.policy.allowed && result.github_denial.is_none() {
                 result.github_denial = coordinate;
             }
+            PolicyDenial::merge(&mut result.denial, pass.denial);
             merge_policy_decision(&mut result.policy, pass.policy);
             merge_space_decision(&mut result.space, pass.space);
         }
@@ -1964,7 +2081,39 @@ impl Broker {
             && self
                 .targets(context, capability, set)
                 .into_iter()
-                .any(|target| self.authorize_capability(context, target).allowed)
+                .any(|target| match capability.as_str() {
+                    SUBSCRIBE_CAPABILITY | FOLLOW_COMMENTS_CAPABILITY | FOLLOW_CAPABILITY => {
+                        self.could_follow(context, &target)
+                    }
+                    DELIVER_WAKE_CAPABILITY if self.could_follow(context, &target) => true,
+                    _ => self.authorize_capability(context, target, None).allowed,
+                })
+    }
+
+    fn could_follow(&self, context: &AuthenticatedContext, target: &PolicyTarget) -> bool {
+        let facts = policy_context(context);
+        if facts.via.is_none() || facts.agent.is_none() {
+            return false;
+        }
+        let github = context.chat_scope().and_then(|scope| scope.github.as_ref());
+        let Ok(contexts) = policy_contexts(&facts, github) else {
+            return false;
+        };
+        contexts.into_iter().all(|(facts, _)| {
+            std::iter::once(context.principal()).chain(context.space.as_ref()).all(|principal| {
+                match self.policy.could_follow(PolicyRequest {
+                    principal: principal.clone(),
+                    target: target.clone(),
+                    context: facts.clone(),
+                }) {
+                    Ok(possible) => possible,
+                    Err(error) => {
+                        dekopon_core::warn_event!(event: "broker_policy_context_failed", class: "event-preview", error: &error);
+                        false
+                    }
+                }
+            })
+        })
     }
 
     fn authorized_sets(
@@ -2013,9 +2162,10 @@ impl Broker {
             let logins = self
                 .lists_picks(actor, &manifest.id)
                 .then_some(login_help::LISTS_LOGINS);
-            for line in missing.as_deref().into_iter().chain(logins) {
-                for word in manifest.command_names() {
-                    if let Some(page) = pages.get_mut(word) {
+            for word in manifest.command_names() {
+                if let Some(page) = pages.get_mut(word) {
+                    granted_help(page, manifest, &granted);
+                    for line in missing.as_deref().into_iter().chain(logins) {
                         append_help_line(page, line);
                     }
                 }
@@ -2078,6 +2228,32 @@ impl Broker {
         argv: &[String],
         stdin_piped: bool,
     ) -> Result<CommandRunOutcome, BrokerHostError> {
+        self.resolve_command(
+            peer,
+            grant,
+            attestation,
+            CommandLine {
+                word,
+                argv,
+                stdin_piped,
+            },
+        )
+        .await
+        .0
+    }
+
+    pub async fn resolve_command(
+        &self,
+        peer: &AuthenticatedContext,
+        grant: Option<&AttestorGrant>,
+        attestation: Option<&Attestation>,
+        line: CommandLine<'_>,
+    ) -> (Result<CommandRunOutcome, BrokerHostError>, SpanOutcome) {
+        let CommandLine {
+            word,
+            argv,
+            stdin_piped,
+        } = line;
         let attested = match attestation {
             Some(claim) => {
                 let (context, refusal) = self.resolve_context(peer, grant, claim);
@@ -2089,31 +2265,38 @@ impl Broker {
                         &claim.agent,
                     );
                     if refusal.reason == CONSOLE_REAL_SCOPE_REASON {
-                        return Ok(CommandRunOutcome::Rendered {
-                            stdout: String::new(),
-                            stderr: format!("{CONSOLE_REAL_SCOPE_REFUSAL}\n"),
-                            status: 2,
-                        });
+                        return (
+                            Ok(CommandRunOutcome::Rendered {
+                                stdout: String::new(),
+                                stderr: format!("{CONSOLE_REAL_SCOPE_REFUSAL}\n"),
+                                status: 2,
+                            }),
+                            SpanOutcome::RefusedByPolicy,
+                        );
                     }
-                    return Err(BrokerHostError::UnknownCommandWord {
-                        word: word.to_owned(),
-                    });
+                    return (
+                        Err(BrokerHostError::UnknownCommandWord {
+                            word: word.to_owned(),
+                        }),
+                        SpanOutcome::RefusedByPolicy,
+                    );
                 }
                 Some((context, claim))
             }
             None => None,
         };
-        let (owner, target) = self
-            .registry
-            .manifests()
-            .find_map(|manifest| {
-                manifest
-                    .command_target(word)
-                    .map(|target| (manifest, target))
-            })
-            .ok_or_else(|| BrokerHostError::UnknownCommandWord {
-                word: word.to_owned(),
-            })?;
+        let Some((owner, target)) = self.registry.manifests().find_map(|manifest| {
+            manifest
+                .command_target(word)
+                .map(|target| (manifest, target))
+        }) else {
+            return (
+                Err(BrokerHostError::UnknownCommandWord {
+                    word: word.to_owned(),
+                }),
+                SpanOutcome::ExitedNonzero,
+            );
+        };
         let only_help = matches!(argv, [only] if only == "--help");
         let argv = target.argv(argv);
         let typed = word;
@@ -2138,45 +2321,66 @@ impl Broker {
             first_grant.is_some()
         };
         if !reachable {
-            return Ok(CommandRunOutcome::Rendered {
-                stdout: String::new(),
-                stderr: ungranted_word(word),
-                status: 127,
+            return (
+                Ok(CommandRunOutcome::Rendered {
+                    stdout: String::new(),
+                    stderr: ungranted_word(word),
+                    status: 127,
+                }),
+                SpanOutcome::RefusedByPolicy,
+            );
+        }
+        let result = self
+            .registry
+            .run_command(word, argv, stdin_piped)
+            .await
+            .map(|mut outcome| {
+                // A provider with no help page may read `--help` as work to do.
+                if only_help && matches!(&outcome, CommandRunOutcome::Proposed { .. }) {
+                    return CommandRunOutcome::Rendered {
+                        stdout: String::new(),
+                        stderr: format!("{typed}: help is unavailable\n"),
+                        status: 2,
+                    };
+                }
+                if let Some(first) = first_grant
+                    && let CommandRunOutcome::Rendered {
+                        stdout,
+                        stderr,
+                        status,
+                    } = &mut outcome
+                {
+                    let help = *status == 0
+                        && !stdout.is_empty()
+                        && argv
+                            .iter()
+                            .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"));
+                    if !help && !stderr.contains("[if ") {
+                        return outcome;
+                    }
+                    let authorized = std::iter::once(first)
+                        .chain(remaining.filter(granted))
+                        .map(|capability| &capability.id)
+                        .collect();
+                    granted_help(stderr, owner, &authorized);
+                    if !help {
+                        return outcome;
+                    }
+                    granted_help(stdout, owner, &authorized);
+                    for line in [
+                        missing_grant_line(owner, &authorized),
+                        self.held_logins(context, typed, &authorized),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        append_help_line(stdout, &line);
+                    }
+                }
+                outcome
             });
-        }
-        let mut outcome = self.registry.run_command(word, argv, stdin_piped).await?;
-        // A provider with no help page may read `--help` as work to do.
-        if only_help && matches!(&outcome, CommandRunOutcome::Proposed { .. }) {
-            return Ok(CommandRunOutcome::Rendered {
-                stdout: String::new(),
-                stderr: format!("{typed}: help is unavailable\n"),
-                status: 2,
-            });
-        }
-        if let Some(first) = first_grant
-            && let CommandRunOutcome::Rendered {
-                stdout, status: 0, ..
-            } = &mut outcome
-            && !stdout.is_empty()
-            && argv
-                .iter()
-                .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"))
-        {
-            let authorized = std::iter::once(first)
-                .chain(remaining.filter(granted))
-                .map(|capability| &capability.id)
-                .collect();
-            for line in [
-                missing_grant_line(owner, &authorized),
-                self.held_logins(context, typed, &authorized),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                append_help_line(stdout, &line);
-            }
-        }
-        Ok(outcome)
+        let outcome = dekopon_broker_host::command_outcome(&result);
+        (result, outcome)
     }
 
     /// The command word `name` runs: `name` itself, or the word it is an alias for.
@@ -2220,22 +2424,52 @@ impl Broker {
     ) -> Vec<AvailableCapability> {
         let mut capabilities = authorized
             .iter()
-            .map(|(capability_id, set)| {
-                let (_, manifest_capability) = self
-                    .registry
-                    .capability(capability_id)
-                    .expect("constraint validation proves every capability route");
-                let mut capability = manifest_capability.clone();
-                capability.effect = set.effect;
-                capability.risk = set.risk;
-                AvailableCapability {
+            .filter_map(|(capability_id, set)| {
+                let (_, manifest_capability) = self.registry.capability(capability_id)?;
+                Some(AvailableCapability {
                     provider: set.provider.clone(),
-                    capability,
-                }
+                    capability: manifest_capability.clone(),
+                })
             })
             .collect::<Vec<_>>();
         capabilities.sort_by(|left, right| left.capability.id.cmp(&right.capability.id));
         capabilities
+    }
+
+    #[must_use]
+    pub fn resolve_writer(
+        &self,
+        grant: Option<&AttestorGrant>,
+        writer: &AttestedSubject,
+    ) -> dekopon_broker_protocol::WriterResolution {
+        use dekopon_broker_protocol::WriterResolution;
+        if writer.name().kind() != SubjectKind::GithubUser
+            || writer.name().id() == "ghost"
+            || !grant.is_some_and(|grant| grant.permits(writer))
+        {
+            return WriterResolution::Refused;
+        }
+        match self.identities.resolve_attested(writer) {
+            Err(split) => {
+                dekopon_core::warn_event!(
+                    event: "broker_subject_split", class: "split-identity",
+                    subject = %writer, principal = %split.name_principal,
+                    id_principal = %split.id_principal
+                );
+                WriterResolution::Refused
+            }
+            Ok(Some(principal))
+                if writer.id_form().and_then(|id| self.identities.resolve(id))
+                    == Some(principal)
+                    && self.identities.principal_kind(principal) == PrincipalKind::Person =>
+            {
+                WriterResolution::Mapped {
+                    principal: principal.clone(),
+                }
+            }
+            Ok(Some(_)) => WriterResolution::Refused,
+            Ok(None) => WriterResolution::Unmapped,
+        }
     }
 
     #[must_use]
@@ -2245,21 +2479,6 @@ impl Broker {
             .ok()
             .flatten()
             .cloned()
-    }
-
-    #[must_use]
-    #[allow(clippy::type_complexity, reason = "see capability_view")]
-    pub fn capability_surface(
-        &self,
-        peer: &AuthenticatedContext,
-        grant: Option<&AttestorGrant>,
-        attestation: Option<&Attestation>,
-    ) -> Option<(
-        Vec<AvailableCapability>,
-        Vec<String>,
-        BTreeMap<String, String>,
-    )> {
-        self.session_surface(peer, grant, attestation).ok()
     }
 
     #[allow(clippy::type_complexity, reason = "see capability_view")]
@@ -2332,12 +2551,21 @@ impl Broker {
         {
             return None;
         }
-        alternatives.sort_unstable();
+        let others = match listed_names(&mut alternatives) {
+            Some(names) => format!("Granted here: {names}."),
+            None => format!(
+                "{} other actions are: `cap --list` shows them.",
+                alternatives.len()
+            ),
+        };
         let reason = format!(
-            "dekopon-shell: {word}: {capability} isn't granted in this chat. Granted here: {}. `{word} --help` shows command syntax.",
-            alternatives.join(", ")
+            "dekopon-shell: {word}: {capability} isn't granted in this chat. {others} `{word} --help` shows command syntax."
         );
-        Some(dekopon_broker_protocol::pre_execution_denial(capability.as_str(), reason) + "\n")
+        Some(
+            dekopon_broker_protocol::pre_execution_denial(capability.as_str(), reason, |id| {
+                alternatives.contains(&id)
+            }) + "\n",
+        )
     }
 
     fn capability_granted(
@@ -2378,35 +2606,32 @@ impl Broker {
         request: InvocationRequest,
         assets: dekopon_broker_host::asset::AssetInputs,
     ) -> Result<AssetInvocationResult, BrokerError> {
-        let (context, refusal) = tracing::info_span!("broker.admit", invocation = %request.id)
-            .in_scope(|| {
-                let (context, mut refusal) = match attestation {
-                    Some(claim) => self.resolve_context(peer, grant, claim),
-                    None => (peer.clone(), None),
-                };
-                let chat = attestation.filter(|claim| claim.scope.is_some());
-                if chat.is_some() {
-                    refusal = refusal.map(|refusal| {
-                        if refusal.reason == CONSOLE_REAL_SCOPE_REASON {
-                            refusal
-                        } else {
-                            refusal.opaque()
-                        }
-                    });
+        let (context, mut refusal) = match attestation {
+            Some(claim) => self.resolve_context(peer, grant, claim),
+            None => (peer.clone(), None),
+        };
+        let chat = attestation.filter(|claim| claim.scope.is_some());
+        if chat.is_some() {
+            refusal = refusal.map(|refusal| {
+                if refusal.reason == CONSOLE_REAL_SCOPE_REASON {
+                    refusal
+                } else {
+                    refusal.opaque()
                 }
-                if let Some(claim) = chat
-                    && refusal.is_none()
-                    && !claim.binds(&request.id)
-                {
-                    refusal = Some(unevaluated_refusal(CHAT_REFUSAL));
-                }
-                (context, refusal)
             });
+        }
+        if let Some(claim) = chat
+            && refusal.is_none()
+            && !claim.binds(&request.id)
+        {
+            refusal = Some(unevaluated_refusal(CHAT_REFUSAL));
+        }
         let mut outputs = dekopon_broker_host::asset::AssetOutputs::default();
-        let result = self
+        let (result, span_outcome) = self
             .invoke_inner(&context, request, refusal, assets, &mut outputs)
             .await?;
         Ok(AssetInvocationResult {
+            span_outcome,
             result,
             assets: outputs,
         })
@@ -2639,6 +2864,26 @@ impl Broker {
         if self.console_real_scope_refused(peer, claim) {
             return (refused(), Some(console_real_scope_refusal()));
         }
+        let destination = if let Some(comment) = &claim.comment {
+            if !claim.scope.as_ref().is_some_and(|scope| {
+                matches!(scope.trigger, Trigger::Wake | Trigger::Job)
+                    && scope.kind != ChatTransportKind::Github
+                    && (comment.destination.name().principal_kind() != PrincipalKind::Space
+                        || space_subject(scope).as_ref() == Some(comment.destination.name()))
+                    && scope.github.is_none()
+                    && scope.delivery.is_none()
+                    && scope.participant.is_none()
+                    && scope.transport.as_str() != CONSOLE_SMOKE_TRANSPORT
+            }) || !grant.permits(&comment.destination)
+                || !matches!(self.resolve_writer(Some(grant), &claim.subjects),
+                    dekopon_broker_protocol::WriterResolution::Mapped { principal } if principal == comment.principal)
+            {
+                return (refused(), Some(unevaluated_refusal("attestation-denied")));
+            }
+            comment.destination.name()
+        } else {
+            claim.subjects.name()
+        };
         let resolved = match self.identities.resolve_attested(&claim.subjects) {
             Ok(resolved) => resolved,
             Err(split) => {
@@ -2706,10 +2951,7 @@ impl Broker {
         };
         let derived = match scope {
             Some(scope) => {
-                if !scope
-                    .conversation
-                    .is_canonical_for(scope.kind, claim.subjects.name())
-                {
+                if !scope.conversation.is_canonical_for(scope.kind, destination) {
                     return (refused(), Some(unevaluated_refusal("attestation-denied")));
                 }
                 if let Some(batch) = &scope.github {
@@ -2749,6 +2991,7 @@ impl Broker {
         let Ok(mut context) = derived else {
             return (refused(), Some(unevaluated_refusal("attestation-denied")));
         };
+        context.comment = claim.comment.as_ref().map(|origin| origin.target.clone());
         context.space = context
             .chat_scope()
             .and_then(space_subject)
@@ -2815,6 +3058,8 @@ impl Broker {
                     event: "broker_capabilities_refused",
                     class: refusal.reason,
                     policy_ids = ?refusal.policy_ids,
+                    policy.denial = refusal.policy_denial().map(PolicyDenial::label),
+                    policy.forbid_ids = refusal.policy_denial().and_then(PolicyDenial::forbids),
                     subject = %subject,
                     agent = %agent,
                     via = %peer.principal()
@@ -2932,7 +3177,7 @@ impl Broker {
         refusal: Option<Refusal>,
         assets: dekopon_broker_host::asset::AssetInputs,
         outputs: &mut dekopon_broker_host::asset::AssetOutputs,
-    ) -> Result<InvocationResult, BrokerError> {
+    ) -> Result<(InvocationResult, SpanOutcome), BrokerError> {
         let name = request.memory.as_ref();
         let authorize = tracing::info_span!(
             "broker.authorize",
@@ -2978,7 +3223,7 @@ impl Broker {
             }
             // Before the decision: a denial still records the defaulted secret it refused.
             let (login, secret_use) = self.command_login(context, &request.capability, proposal);
-            let mut decision = match self.authorize_invocation(context, &request.capability, name) {
+            let mut decision = match self.authorize_request(context, &mut request) {
                 Ok(authorized) => authorized,
                 Err(refusal) => {
                     // A policy error denies exactly like a non-match; this is recorded as a flag
@@ -3053,7 +3298,7 @@ impl Broker {
             ControlFlow::Continue((decision, login, secret_use))
         });
         let (decision, login, secret_use) = match authorized {
-            ControlFlow::Break(denied) => return Ok(denied),
+            ControlFlow::Break(denied) => return Ok((denied, SpanOutcome::RefusedByPolicy)),
             ControlFlow::Continue(allowed) => allowed,
         };
         let CapabilityDecision {
@@ -3063,28 +3308,16 @@ impl Broker {
             space,
             ..
         } = decision;
-        let execute = tracing::info_span!(
-            "broker.execute",
-            provider = %set.provider,
-            storage = tracing::field::Empty,
-            storage.namespace = tracing::field::Empty,
-            storage.reset = tracing::field::Empty,
-            outcome = tracing::field::Empty,
-            otel.status_code = tracing::field::Empty,
-            otel.status_description = tracing::field::Empty,
-            error = tracing::field::Empty,
-            error.code = tracing::field::Empty,
-            error.message = tracing::field::Empty,
-        );
-        if set.constraints.storage.is_some() {
-            execute.record("storage", true);
-        }
-        self.execute(
-            context, request, secret_use, &sites, set, login, policy_ids, slots, space, assets,
-            outputs,
-        )
-        .instrument(execute)
-        .await
+        let execute = execution_span(&set);
+        let result = self
+            .execute(
+                context, request, secret_use, &sites, set, login, policy_ids, slots, space, assets,
+                outputs,
+            )
+            .instrument(execute.clone())
+            .await;
+        record_execution(&execute, &result);
+        result
     }
 
     fn deny(
@@ -3115,6 +3348,9 @@ impl Broker {
                 .as_ref()
                 .and_then(|evaluation| evaluation.space.clone()),
         );
+        authority.denial = evaluation
+            .as_ref()
+            .and_then(|evaluation| evaluation.denial.clone());
         authority.github_denial = evaluation
             .as_ref()
             .and_then(|evaluation| evaluation.github_denial.clone());
@@ -3164,21 +3400,12 @@ impl Broker {
         operations: &BTreeMap<String, Arc<str>>,
     ) -> Option<(Arc<str>, Scope)> {
         let operation = Arc::clone(operations.get(&grant.binding_id)?);
-        let (chat, agent) = signed_login::chat_agent(context)?;
-        let provider = (*operation == *MAIL_WHO_OPERATION)
+        let mut scope = signed_login::scope(context, invocation)?;
+        scope.provider = [MAIL_WHO_OPERATION, MODELS_OPERATION]
+            .contains(&&*operation)
             .then(|| self.constraints.get(capability))
             .flatten()
             .map(|set| set.provider.clone());
-        let scope = Scope {
-            principal: context.principal().clone(),
-            subject: context.attested_subject()?.clone(),
-            agent: agent.clone(),
-            transport: chat.transport.clone(),
-            transport_kind: chat.kind,
-            conversation: chat.conversation.clone(),
-            invocation: invocation.clone(),
-            provider,
-        };
         Some((operation, scope))
     }
 
@@ -3196,11 +3423,21 @@ impl Broker {
         let grant = grant.ok_or(CredentialFailure::Binding)?;
         if let SecretUseForm::VmPreconditions { preconditions } = &secret_use.form {
             return self
-                .resolve_preconditions(invocation, capability, grant, preconditions)
+                .resolve_preconditions(context, invocation, capability, grant, preconditions)
                 .await
                 .map(Some);
         }
         let secret = &secret_use.secret;
+        let unusable = |source| CredentialFailure::material(secret, source);
+        let entry = self
+            .secrets
+            .entry(secret)
+            .ok_or(CredentialFailure::Binding)?;
+        if let Some(issue) = self.secrets.resolver.site_issuer(entry, secret, context) {
+            return BoundCredential::site_bearer(grant, issue)
+                .map(Some)
+                .map_err(unusable);
+        }
         let SecretMaterial {
             bytes,
             chatgpt_account,
@@ -3211,9 +3448,14 @@ impl Broker {
             .resolve(secret)
             .await
             .map_err(|source| CredentialFailure::resolution(secret, source))?;
-        let unusable = |source| CredentialFailure::material(secret, source);
         if let Some((key, login)) = signing {
-            let caller = self.attested_caller(context, invocation, capability, grant, &login)?;
+            let caller = self.attested_caller(
+                context,
+                invocation,
+                capability,
+                (grant, &secret_use.form),
+                &login,
+            )?;
             return Ok(Some(caller.credential(key, grant)));
         }
         let credential = match secret_use.sink() {
@@ -3222,6 +3464,7 @@ impl Broker {
             SecretSinkKind::HttpBot => BoundCredential::secret_bot(bytes, grant),
             SecretSinkKind::HttpHeader => BoundCredential::secret_header(bytes, grant),
             SecretSinkKind::Nothing
+            | SecretSinkKind::AwsSigV4
             | SecretSinkKind::VmPrecondition
             | SecretSinkKind::VmEgressProfile => {
                 return Err(CredentialFailure::Binding);
@@ -3253,11 +3496,6 @@ impl Broker {
         reason: &'static str,
         detail: Option<ProviderFailureDetail>,
     ) -> InvocationResult {
-        let artifact = self
-            .registry
-            .loaded_provider_metadata()
-            .find(|metadata| metadata.manifest.id == set.provider)
-            .map(|metadata| metadata.artifact_sha256);
         let event = execution_event(
             context,
             invocation,
@@ -3265,7 +3503,7 @@ impl Broker {
             decision_id,
             policy_ids,
             &self.policy_digest,
-            artifact.as_deref(),
+            self.registry.artifact_sha256(&set.provider),
             &self.broker_principal,
             set,
             InvocationOutcome::Failed,
@@ -3278,7 +3516,6 @@ impl Broker {
             None,
         );
         let execution = tracing::Span::current();
-        execution.record("outcome", "failed");
         execution.record("error", reason);
         emit_audit_event(&event);
         InvocationResult {
@@ -3309,7 +3546,7 @@ impl Broker {
         space: Option<SpaceDecision>,
         assets: dekopon_broker_host::asset::AssetInputs,
         outputs: &mut dekopon_broker_host::asset::AssetOutputs,
-    ) -> Result<InvocationResult, BrokerError> {
+    ) -> Result<(InvocationResult, SpanOutcome), BrokerError> {
         // Deliberately non-mutating here: the authorization decision must be recorded before
         // materialize can create a namespace or update lifecycle state.
         let authority = decision_authority(
@@ -3317,8 +3554,13 @@ impl Broker {
             self.identities.principal_kind(context.principal()),
             space,
         );
-        let mut storage_preparation = tracing::info_span!("broker.storage_grant")
-            .in_scope(|| self.prepare_storage_grant(context, &request, &set))?;
+        let mut storage_preparation = self
+            .prepare_storage_grant(context, &request, &set)
+            .inspect_err(|error| {
+                let cause = dekopon_core::error_chain(error);
+                tracing::Span::current()
+                    .record("error", dekopon_core::bounded_attribute(&cause).as_ref());
+            })?;
         if let Some(preparation) = &storage_preparation {
             tracing::Span::current().record("storage.namespace", preparation.namespace());
         }
@@ -3360,6 +3602,7 @@ impl Broker {
                 let result = policy.decide(policy_facts(facts));
                 let mut authority = authority.clone();
                 authority.space = result.space.clone();
+                authority.denial = result.denial.clone();
                 authority.github_denial = result.github_denial.clone();
                 if result.errors_present
                     && let Some(opaque) = result.opaque_body
@@ -3450,21 +3693,24 @@ impl Broker {
         if let Some(egress) = &egress {
             self.record_egress_decision(context, &invocation_id, &capability, egress);
             if !egress.decision.allowed {
-                return Ok(self.fail_authorized_before_provider(
-                    context,
-                    &invocation_id,
-                    &capability,
-                    &decision_id,
-                    &set,
-                    &egress.decision.determining_policy_ids,
-                    egress.denial(),
-                    Some(ProviderFailureDetail::new(
+                return Ok((
+                    self.fail_authorized_before_provider(
+                        context,
+                        &invocation_id,
+                        &capability,
+                        &decision_id,
+                        &set,
+                        &egress.decision.determining_policy_ids,
                         egress.denial(),
-                        &format!(
-                            "policy does not permit pushing egress profile {}",
-                            egress.profile
-                        ),
-                    )),
+                        Some(ProviderFailureDetail::new(
+                            egress.denial(),
+                            &format!(
+                                "policy does not permit pushing egress profile {}",
+                                egress.profile
+                            ),
+                        )),
+                    ),
+                    SpanOutcome::RefusedByPolicy,
                 ));
             }
         }
@@ -3524,15 +3770,19 @@ impl Broker {
         let credential = match credential {
             Ok(credential) => credential,
             Err(error) => {
-                let refused = matches!(
-                    error,
-                    CredentialFailure::Binding | CredentialFailure::Stopping
-                );
+                let (outcome, exit_status) = match &error {
+                    CredentialFailure::Stopping => (
+                        SpanOutcome::OutcomeUnknown,
+                        provider_exit_status(&BrokerHostError::BrokerStopping, &[]),
+                    ),
+                    CredentialFailure::Binding => (SpanOutcome::RefusedByPolicy, None),
+                    CredentialFailure::Preconditions(_)
+                    | CredentialFailure::Resolution { .. }
+                    | CredentialFailure::Material { .. }
+                    | CredentialFailure::Egress(_) => (SpanOutcome::Failed, None),
+                };
                 let UnusableLogin { code, detail } = credential_failure(error, &invocation_id);
-                if !refused {
-                    mark_fault(&tracing::Span::current(), code);
-                }
-                return Ok(self.fail_authorized_before_provider(
+                let mut result = self.fail_authorized_before_provider(
                     context,
                     &invocation_id,
                     &capability,
@@ -3541,14 +3791,12 @@ impl Broker {
                     &policy_ids,
                     code,
                     detail,
-                ));
+                );
+                result.exit_status = exit_status;
+                return Ok((result, outcome));
             }
         };
-        let provider_artifact_sha256 = self
-            .registry
-            .loaded_provider_metadata()
-            .find(|metadata| metadata.manifest.id == set.provider)
-            .map(|metadata| metadata.artifact_sha256);
+        let provider_artifact_sha256 = self.registry.artifact_sha256(&set.provider);
         let (logins, desk) = match &login {
             CommandLogin::ByHost { bindings, listed } => {
                 let (logins, requests) = HostLogins::queue(
@@ -3557,7 +3805,6 @@ impl Broker {
                         .map(|binding| self.secrets.grant(binding))
                         .collect(),
                 );
-                let work = WorkByHost::default();
                 let desk = LoginDesk {
                     broker: self,
                     context,
@@ -3567,9 +3814,8 @@ impl Broker {
                     defaults: bindings,
                     listed,
                     egress_profile: egress.as_ref().map(|egress| egress.profile),
-                    work: work.clone(),
                 };
-                (Some(LoginsByHost { logins, work }), Some((desk, requests)))
+                (Some(logins), Some((desk, requests)))
             }
             CommandLogin::Named
             | CommandLogin::Anonymous
@@ -3600,6 +3846,7 @@ impl Broker {
         };
         let duration_ms = duration_millis(started.elapsed());
         let execution = tracing::Span::current();
+        let span_outcome = dekopon_broker_host::invocation_outcome(&invocation);
         let (result, audit_event) = match invocation {
             Ok(output) => {
                 *outputs = output.assets;
@@ -3610,7 +3857,7 @@ impl Broker {
                     &decision_id,
                     &policy_ids,
                     &self.policy_digest,
-                    provider_artifact_sha256.as_deref(),
+                    provider_artifact_sha256,
                     &self.broker_principal,
                     &set,
                     InvocationOutcome::Succeeded,
@@ -3641,9 +3888,6 @@ impl Broker {
                 }
                 let error = public_host_error(&failure.error);
                 execution.record("error", error);
-                if host_error_is_fault(&failure.error) {
-                    mark_fault(&execution, error);
-                }
                 let (outcome, detail) = if let BrokerHostError::HostCallRejected {
                     reason:
                         dekopon_broker_host::HostCallRejection::Http(
@@ -3679,9 +3923,14 @@ impl Broker {
                 } else {
                     (
                         InvocationOutcome::Failed,
-                        provider_failure_detail(&failure.error, &failure.http_calls),
+                        provider_failure_detail(
+                            &failure.error,
+                            &failure.http_calls,
+                            &failure.interrupted_stderr,
+                        ),
                     )
                 };
+                let exit_status = provider_exit_status(&failure.error, &failure.http_calls);
                 let event = execution_event(
                     context,
                     &invocation_id,
@@ -3689,7 +3938,7 @@ impl Broker {
                     &decision_id,
                     &policy_ids,
                     &self.policy_digest,
-                    provider_artifact_sha256.as_deref(),
+                    provider_artifact_sha256,
                     &self.broker_principal,
                     &set,
                     outcome,
@@ -3705,7 +3954,7 @@ impl Broker {
                     InvocationResult {
                         invocation: invocation_id.clone(),
                         outcome,
-                        exit_status: provider_exit_status(&failure.error),
+                        exit_status,
                         error: Some(invocation_error(&failure.error)),
                         detail,
                         usage: failure.usage,
@@ -3715,21 +3964,8 @@ impl Broker {
             }
         };
 
-        match result.outcome {
-            InvocationOutcome::Succeeded => {
-                execution.record("outcome", "succeeded");
-            }
-            InvocationOutcome::Denied | InvocationOutcome::Failed => {
-                execution.record("outcome", "failed");
-            }
-        }
-        if let Some(detail) = result.detail.as_ref() {
-            execution.record("error.code", detail.code.as_str());
-            execution.record("error.message", detail.message.as_str());
-        }
-
         emit_audit_event(&audit_event);
-        Ok(result)
+        Ok((result, span_outcome))
     }
 }
 
@@ -3882,7 +4118,62 @@ fn merge_policy_decision(previous: &mut PolicyDecision, next: PolicyDecision) {
     previous.opaque_body = previous.opaque_body.take().or(next.opaque_body);
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PolicyDenial {
+    NoPermit,
+    Forbid(Vec<String>),
+}
+
+impl PolicyDenial {
+    fn of(decision: &PolicyDecision) -> Option<Self> {
+        if decision.allowed || decision.errors_present {
+            None
+        } else if decision.determining_policy_ids.is_empty() {
+            Some(Self::NoPermit)
+        } else {
+            Some(Self::Forbid(decision.determining_policy_ids.clone()))
+        }
+    }
+
+    fn merge(previous: &mut Option<Self>, next: Option<Self>) {
+        match (&mut *previous, next) {
+            (_, None) | (Some(_), Some(Self::NoPermit)) => {}
+            (Some(Self::Forbid(ids)), Some(Self::Forbid(more))) => {
+                ids.extend(more);
+                ids.sort();
+                ids.dedup();
+            }
+            (None | Some(Self::NoPermit), next) => *previous = next,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::NoPermit => "no permit matched",
+            Self::Forbid(_) => "forbid",
+        }
+    }
+
+    fn forbids(&self) -> Option<String> {
+        match self {
+            Self::NoPermit => None,
+            Self::Forbid(ids) => joined(ids),
+        }
+    }
+}
+
+impl fmt::Display for PolicyDenial {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.label())?;
+        if let Self::Forbid(ids) = self {
+            write!(formatter, " {}", ids.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
 struct EvaluatedDecision {
+    denial: Option<PolicyDenial>,
     github_denial: Option<GithubDenial>,
     policy: PolicyDecision,
     space: Option<SpaceDecision>,
@@ -3967,6 +4258,7 @@ fn merge_space_decision(previous: &mut Option<SpaceDecision>, next: Option<Space
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DecisionAuthority {
+    denial: Option<PolicyDenial>,
     github_denial: Option<GithubDenial>,
     principal_kind: PrincipalKind,
     started_by: Option<TurnStartedBy>,
@@ -3980,6 +4272,7 @@ fn decision_authority(
     space: Option<SpaceDecision>,
 ) -> Box<DecisionAuthority> {
     Box::new(DecisionAuthority {
+        denial: None,
         github_denial: None,
         principal_kind: kind,
         started_by: turn_started_by(context),
@@ -4006,7 +4299,9 @@ pub struct Refusal {
     evaluation: Option<Box<PolicyEvaluation>>,
 }
 
+#[derive(Default)]
 struct PolicyEvaluation {
+    denial: Option<PolicyDenial>,
     github_denial: Option<GithubDenial>,
     errors_present: bool,
     cause: Option<String>,
@@ -4076,6 +4371,11 @@ pub struct CapabilityDecision {
 }
 
 impl Refusal {
+    #[must_use]
+    pub fn policy_denial(&self) -> Option<&PolicyDenial> {
+        self.evaluation.as_ref()?.denial.as_ref()
+    }
+
     fn opaque(mut self) -> Self {
         self.wire = CHAT_REFUSAL;
         self
@@ -4122,7 +4422,8 @@ fn decided_refusal(decision: EvaluatedDecision, denied: &'static str) -> Refusal
     let reason = denial_reason(&decision, denied);
     Refusal {
         evaluation: Some(Box::new(PolicyEvaluation {
-            errors_present: decision.errors_present,
+            denial: decision.denial,
+            errors_present: decision.policy.errors_present,
             cause: decision.policy.refusal,
             space: decision.space,
             github_denial: decision.github_denial,
@@ -4217,6 +4518,7 @@ fn emit_audit_event_record(event: &AuditEvent) {
             storage_scope_commitment,
             storage,
         } => tracing::info!(
+            name: "broker.decision",
             target: "dekopon_broker::audit",
             {
                 audit.event = "broker.decision",
@@ -4251,6 +4553,8 @@ fn emit_audit_event_record(event: &AuditEvent) {
                 provider = provider.as_ref().map(ToString::to_string),
                 authorized.by = authorized_by.as_ref().map(ToString::to_string),
                 policy.ids = joined(policy_ids),
+                policy.denial = authority.denial.as_ref().map(PolicyDenial::label),
+                policy.forbid_ids = authority.denial.as_ref().and_then(PolicyDenial::forbids),
                 policy.error_ids = joined(policy_error_ids),
                 policy.errors_present = policy_errors_present,
                 decision.point = decision_point.as_str(),
@@ -4278,8 +4582,6 @@ fn emit_audit_event_record(event: &AuditEvent) {
             policy_ids,
             policy_digest,
             provider_artifact_sha256,
-            effect,
-            risk,
             outcome,
             exit_status,
             duration_ms,
@@ -4296,6 +4598,7 @@ fn emit_audit_event_record(event: &AuditEvent) {
                 .reduce(|a, b| a + b)
                 .filter(|sum| sum.is_finite());
             tracing::info!(
+                name: "broker.execution",
                 target: "dekopon_broker::audit",
                 {
                     audit.event = "broker.execution",
@@ -4314,8 +4617,6 @@ fn emit_audit_event_record(event: &AuditEvent) {
                     provider.artifact_sha256 = provider_artifact_sha256.as_deref(),
                     secret = secret.as_ref().map(ToString::to_string),
                     secret.sink = secret_sink.as_ref().map(ToString::to_string),
-                    effect = ?effect,
-                    risk = ?risk,
                     outcome = ?outcome,
                     process.exit.code = exit_status.map(std::num::NonZeroU8::get),
                     duration_ms = duration_ms,
@@ -4333,9 +4634,7 @@ fn emit_audit_event_record(event: &AuditEvent) {
                         .iter()
                         .find_map(|call| call.vm_session.as_ref())
                         .map(dekopon_core::VmSession::as_str),
-                    storage.scope_commitment = storage_scope_commitment
-                        .as_ref()
-                        .map(StorageScopeCommitment::as_str),
+                    storage.scope_commitment = storage_scope_commitment.as_ref().map(StorageScopeCommitment::as_str),
                     storage.evidence = storage.as_ref().and_then(rendered),
                 },
                 "broker.execution"
@@ -4414,8 +4713,6 @@ fn execution_event(
         policy_ids: policy_ids.to_vec(),
         policy_digest: Some(policy_digest.to_owned()),
         provider_artifact_sha256: provider_artifact_sha256.map(str::to_owned),
-        effect: set.effect,
-        risk: set.risk,
         outcome,
         exit_status: provider_failure.and_then(provider_execution_exit_status),
         duration_ms,
@@ -4436,10 +4733,9 @@ fn execution_event(
     }
 }
 
-#[must_use]
-pub fn broker_stopping() -> ProviderFailureDetail {
+fn broker_stopping() -> ProviderFailureDetail {
     ProviderFailureDetail::new(
-        "broker-stopping",
+        dekopon_broker_protocol::ERROR_BROKER_STOPPING,
         "The broker is restarting and ended this command. Part of it may have happened, so check before you run it again.",
     )
 }
@@ -4451,8 +4747,19 @@ pub fn broker_stopping() -> ProviderFailureDetail {
 fn provider_failure_detail(
     error: &BrokerHostError,
     http_calls: &[HttpCallEvidence],
+    stderr: &str,
 ) -> Option<ProviderFailureDetail> {
+    let interrupted = |mut message: String| {
+        if !stderr.is_empty() {
+            message.push('\n');
+            message.push_str(stderr);
+        }
+        (!message.is_empty())
+            .then(|| ProviderFailureDetail::new(public_host_error(error), &message))
+    };
     match error {
+        BrokerHostError::Invoke { .. } => interrupted(String::new()),
+        error if error.is_fuel_exhausted() => interrupted(String::new()),
         BrokerHostError::MemoryBudgetExhausted { .. } => {
             let mut message = "The broker ran out of memory for this call.".to_owned();
             if http_calls.is_empty() {
@@ -4461,13 +4768,63 @@ fn provider_failure_detail(
                 message.push(' ');
                 message.push_str(&writes);
             }
+            interrupted(message)
+        }
+        BrokerHostError::Timeout { .. } => {
+            let pending = http_calls
+                .iter()
+                .rev()
+                .filter(|call| call.status.is_none())
+                .find_map(HttpCallEvidence::write_target)
+                .map(|write| format!(
+                    "The {write} got no answer in time, so it may have gone through. Check before trying again."
+                ));
+            let message = match (pending, answered_writes(http_calls)) {
+                (Some(pending), Some(answered)) => format!("{pending} {answered}"),
+                (Some(message), None) | (None, Some(message)) => message,
+                (None, None) => {
+                    "The command ran out of time. Its own web requests only read.".to_owned()
+                }
+            };
+            interrupted(message)
+        }
+        BrokerHostError::Storage {
+            source: dekopon_storage_host::StorageHostError::Limit(limit),
+        }
+        | BrokerHostError::StorageCallRejected {
+            reason: StorageRejection::Limit { limit, .. },
+            ..
+        } => {
+            let mut message = match limit {
+                StorageLimit::FileBytes(bytes) | StorageLimit::NamespaceBytes(bytes) => format!(
+                    "This command's storage is full: its limit is {bytes} bytes. Remove what isn't needed, or ask the operator to raise the limit."
+                ),
+                StorageLimit::RootBytes => {
+                    "The storage all commands share is full. An operator has to make room."
+                        .to_owned()
+                }
+                StorageLimit::ReadBytes(bytes) => format!(
+                    "This call tried to read more than {bytes} bytes in one storage operation. Smaller parts fit."
+                ),
+                StorageLimit::WriteBytes(bytes) => format!(
+                    "This call tried to write more than {bytes} bytes in one storage operation. Smaller parts fit."
+                ),
+                StorageLimit::OpenFiles => {
+                    "Too many stored files are open right now. It may work in a moment.".to_owned()
+                }
+            };
+            if let BrokerHostError::StorageCallRejected {
+                reason: StorageRejection::Limit { saved: true, .. },
+                ..
+            } = error
+            {
+                message.push_str(" What it saved before this stays saved.");
+            }
             Some(ProviderFailureDetail::new(
                 public_host_error(error),
                 &message,
             ))
         }
-        BrokerHostError::Timeout { .. } => answered_writes(http_calls)
-            .map(|writes| ProviderFailureDetail::new(public_host_error(error), &writes)),
         BrokerHostError::Storage { .. } => error.workspace_failure_detail(),
         BrokerHostError::ProviderFailure { stderr, .. } => {
             Some(ProviderFailureDetail::new("provider-exit", stderr))
@@ -4508,6 +4865,21 @@ fn provider_failure_detail(
         BrokerHostError::HostCallRejected {
             reason:
                 dekopon_broker_host::HostCallRejection::Http(
+                    dekopon_broker_host::PolicyViolation::WriteResponseTooLarge {
+                        exceeded,
+                        target,
+                    },
+                ),
+            ..
+        } => Some(ProviderFailureDetail::new(
+            exceeded.key.as_str(),
+            &format!(
+                "{exceeded}. The {target} may have gone through. Sending it again could do it twice."
+            ),
+        )),
+        BrokerHostError::HostCallRejected {
+            reason:
+                dekopon_broker_host::HostCallRejection::Http(
                     dekopon_broker_host::PolicyViolation::ByteLimit(Some(exceeded)),
                 ),
             ..
@@ -4522,21 +4894,15 @@ fn provider_failure_detail(
 fn answered_writes(http_calls: &[HttpCallEvidence]) -> Option<String> {
     let writes = http_calls
         .iter()
-        .filter(|call| call.status.is_some() && !matches!(call.method.as_str(), "GET" | "HEAD"))
-        .map(|call| {
-            let host = call
-                .authority
-                .strip_suffix(":443")
-                .unwrap_or(&call.authority);
-            format!("{} to {host}", call.method)
-        })
+        .filter(|call| call.status.is_some())
+        .filter_map(HttpCallEvidence::write_target)
         .collect::<Vec<_>>();
     match writes.as_slice() {
         [] => None,
         [write] => Some(format!(
             "The {write} was sent and answered, so it may have gone through. Check before trying again."
         )),
-        // The advice comes before the list, because a long detail is cut at its end.
+        // Keep the advice ahead of a list whose middle may be cut.
         writes => Some(format!(
             "These were sent and answered, so they may have gone through. Check before trying again: {}.",
             writes.join(", ")
@@ -4545,173 +4911,152 @@ fn answered_writes(http_calls: &[HttpCallEvidence]) -> Option<String> {
 }
 
 fn provider_execution_exit_status(error: &BrokerHostError) -> Option<std::num::NonZeroU8> {
-    match error {
-        BrokerHostError::ProviderFailure { .. } => provider_exit_status(error),
-        BrokerHostError::PeerDisconnected
-        | BrokerHostError::BrokerStopping
-        | BrokerHostError::AssetOverBudget
-        | BrokerHostError::AssetInput { .. }
-        | BrokerHostError::NoProviders
-        | BrokerHostError::InvalidLimit { .. }
-        | BrokerHostError::AuthorizationExceedsHostLimit { .. }
-        | BrokerHostError::InvalidHttpAuthorization
-        | BrokerHostError::InvalidSecretAuthorization { .. }
-        | BrokerHostError::SecretAuthorizationExceedsHttp
-        | BrokerHostError::SecretCredentialMismatch
-        | BrokerHostError::StorageDisabled
-        | BrokerHostError::MissingStorageGrant
-        | BrokerHostError::UnexpectedStorageGrant
-        | BrokerHostError::StorageGrantMismatch
-        | BrokerHostError::Storage { .. }
-        | BrokerHostError::HttpConfiguration { .. }
-        | BrokerHostError::Engine { .. }
-        | BrokerHostError::Store { .. }
-        | BrokerHostError::Linker { .. }
-        | BrokerHostError::InvalidArtifactSize { .. }
-        | BrokerHostError::InvalidArtifactDigest
-        | BrokerHostError::ArtifactTooLarge { .. }
-        | BrokerHostError::ArtifactSizeMismatch { .. }
-        | BrokerHostError::ArtifactDigestMismatch { .. }
-        | BrokerHostError::ProviderIdentityMismatch { .. }
-        | BrokerHostError::ArtifactMetadata { .. }
-        | BrokerHostError::CompiledArtifactMissing { .. }
-        | BrokerHostError::CompiledArtifact { .. }
-        | BrokerHostError::CacheMaintenance { .. }
-        | BrokerHostError::PrecompileWorker { .. }
-        | BrokerHostError::MemoryBudgetExhausted { .. }
-        | BrokerHostError::Compile { .. }
-        | BrokerHostError::Instantiate { .. }
-        | BrokerHostError::DescribeUsedHostImport { .. }
-        | BrokerHostError::ConflictingProviders { .. }
-        | BrokerHostError::InvalidCommandRun { .. }
-        | BrokerHostError::UnknownCommandWord { .. }
-        | BrokerHostError::MissingCommandExport { .. }
-        | BrokerHostError::CommandExportSignature { .. }
-        | BrokerHostError::CommandInputTooLarge { .. }
-        | BrokerHostError::RunCommand { .. }
-        | BrokerHostError::RunCommandUsedHostImport { .. }
-        | BrokerHostError::Describe { .. }
-        | BrokerHostError::InvalidManifest { .. }
-        | BrokerHostError::Manifest { .. }
-        | BrokerHostError::UnknownCapability { .. }
-        | BrokerHostError::AuthorizedProviderMismatch { .. }
-        | BrokerHostError::ProviderDoesNotImplement { .. }
-        | BrokerHostError::InputNotObject { .. }
-        | BrokerHostError::SerializeInput { .. }
-        | BrokerHostError::InputTooLarge { .. }
-        | BrokerHostError::OutputTooLarge { .. }
-        | BrokerHostError::Timeout { .. }
-        | BrokerHostError::HostCallRejected { .. }
-        | BrokerHostError::StorageCallRejected { .. }
-        | BrokerHostError::Invoke { .. }
-        | BrokerHostError::StdioAdmission { .. } => None,
-    }
-}
-
-/// Marks a span red with its reason. `otel.status_description` alone turns an exported span
-/// red, so it is written only here, for a fault, never for a refusal, a limit or an exit code.
-fn mark_fault(span: &tracing::Span, reason: &str) {
-    span.record("otel.status_code", "error");
-    span.record("otel.status_description", reason);
-}
-
-fn host_error_is_fault(error: &BrokerHostError) -> bool {
-    use dekopon_storage_host::StorageHostError;
-    match error {
-        BrokerHostError::ProviderFailure { .. }
-        | BrokerHostError::BrokerStopping
-        | BrokerHostError::AuthorizationExceedsHostLimit { .. }
-        | BrokerHostError::InvalidHttpAuthorization
-        | BrokerHostError::InvalidSecretAuthorization { .. }
-        | BrokerHostError::SecretAuthorizationExceedsHttp
-        | BrokerHostError::SecretCredentialMismatch
-        | BrokerHostError::StorageDisabled
-        | BrokerHostError::MissingStorageGrant
-        | BrokerHostError::UnexpectedStorageGrant
-        | BrokerHostError::StorageGrantMismatch
-        | BrokerHostError::HttpConfiguration { .. }
-        | BrokerHostError::AssetOverBudget
-        | BrokerHostError::MemoryBudgetExhausted { .. }
-        | BrokerHostError::CommandInputTooLarge { .. }
-        | BrokerHostError::InputTooLarge { .. }
-        | BrokerHostError::OutputTooLarge { .. }
-        | BrokerHostError::Storage {
-            source: StorageHostError::QuotaExceeded,
-        }
-        | BrokerHostError::StorageCallRejected {
-            reason: StorageRejection::Class(StorageFailureClass::Quota) | StorageRejection::Disabled,
-            ..
-        } => false,
-        BrokerHostError::HostCallRejected { reason, .. } => reason.is_fault(),
-        BrokerHostError::StorageCallRejected {
-            reason:
-                StorageRejection::Class(
-                    StorageFailureClass::Timeout
-                    | StorageFailureClass::Corrupt
-                    | StorageFailureClass::Denied
-                    | StorageFailureClass::Io,
-                )
-                | StorageRejection::Interface,
-            ..
-        }
-        | BrokerHostError::Storage { .. }
-        | BrokerHostError::PeerDisconnected
-        | BrokerHostError::AssetInput { .. }
-        | BrokerHostError::NoProviders
-        | BrokerHostError::InvalidLimit { .. }
-        | BrokerHostError::Engine { .. }
-        | BrokerHostError::Store { .. }
-        | BrokerHostError::Linker { .. }
-        | BrokerHostError::InvalidArtifactSize { .. }
-        | BrokerHostError::InvalidArtifactDigest
-        | BrokerHostError::ArtifactTooLarge { .. }
-        | BrokerHostError::ArtifactSizeMismatch { .. }
-        | BrokerHostError::ArtifactDigestMismatch { .. }
-        | BrokerHostError::ProviderIdentityMismatch { .. }
-        | BrokerHostError::ArtifactMetadata { .. }
-        | BrokerHostError::CompiledArtifactMissing { .. }
-        | BrokerHostError::CompiledArtifact { .. }
-        | BrokerHostError::CacheMaintenance { .. }
-        | BrokerHostError::PrecompileWorker { .. }
-        | BrokerHostError::Compile { .. }
-        | BrokerHostError::Instantiate { .. }
-        | BrokerHostError::DescribeUsedHostImport { .. }
-        | BrokerHostError::ConflictingProviders { .. }
-        | BrokerHostError::InvalidCommandRun { .. }
-        | BrokerHostError::UnknownCommandWord { .. }
-        | BrokerHostError::MissingCommandExport { .. }
-        | BrokerHostError::CommandExportSignature { .. }
-        | BrokerHostError::RunCommand { .. }
-        | BrokerHostError::RunCommandUsedHostImport { .. }
-        | BrokerHostError::Describe { .. }
-        | BrokerHostError::InvalidManifest { .. }
-        | BrokerHostError::Manifest { .. }
-        | BrokerHostError::UnknownCapability { .. }
-        | BrokerHostError::AuthorizedProviderMismatch { .. }
-        | BrokerHostError::ProviderDoesNotImplement { .. }
-        | BrokerHostError::InputNotObject { .. }
-        | BrokerHostError::SerializeInput { .. }
-        | BrokerHostError::Timeout { .. }
-        | BrokerHostError::Invoke { .. }
-        | BrokerHostError::StdioAdmission { .. } => true,
-    }
-}
-
-fn provider_exit_status(error: &BrokerHostError) -> Option<std::num::NonZeroU8> {
     if let BrokerHostError::ProviderFailure { status, .. } = error {
         std::num::NonZeroU8::new(*status)
-    } else if let BrokerHostError::HostCallRejected {
-        reason:
-            dekopon_broker_host::HostCallRejection::Http(
-                dekopon_broker_host::PolicyViolation::RedirectRefused,
-            ),
-        ..
-    } = error
-    {
-        std::num::NonZeroU8::new(3)
     } else {
         None
     }
+}
+
+fn provider_exit_status(
+    error: &BrokerHostError,
+    calls: &[HttpCallEvidence],
+) -> Option<std::num::NonZeroU8> {
+    use dekopon_broker_host::{HostCallRejection::Http, PolicyViolation};
+    use dekopon_storage_host::StorageHostError;
+    let status = match error {
+        BrokerHostError::Timeout { .. } | BrokerHostError::MemoryBudgetExhausted { .. }
+            if calls.iter().any(HttpCallEvidence::is_write) =>
+        {
+            5
+        }
+        BrokerHostError::Timeout { .. } => 124,
+        BrokerHostError::MemoryBudgetExhausted { .. } => 75,
+        BrokerHostError::BrokerStopping
+        | BrokerHostError::HostCallRejected {
+            reason: Http(PolicyViolation::WriteResponseTooLarge { .. }),
+            ..
+        } => 5,
+        BrokerHostError::HostCallRejected {
+            reason: Http(PolicyViolation::RedirectRefused),
+            ..
+        } => 3,
+        BrokerHostError::Storage {
+            source: StorageHostError::Limit(StorageLimit::OpenFiles),
+        }
+        | BrokerHostError::StorageCallRejected {
+            reason:
+                StorageRejection::Limit {
+                    limit: StorageLimit::OpenFiles,
+                    ..
+                },
+            ..
+        } => 75,
+        BrokerHostError::ProviderFailure { .. }
+        | BrokerHostError::PeerDisconnected
+        | BrokerHostError::AssetOverBudget
+        | BrokerHostError::AssetInput { .. }
+        | BrokerHostError::NoProviders
+        | BrokerHostError::InvalidLimit { .. }
+        | BrokerHostError::AuthorizationExceedsHostLimit { .. }
+        | BrokerHostError::InvalidHttpAuthorization
+        | BrokerHostError::InvalidSecretAuthorization { .. }
+        | BrokerHostError::SecretAuthorizationExceedsHttp
+        | BrokerHostError::SecretCredentialMismatch
+        | BrokerHostError::StorageDisabled
+        | BrokerHostError::MissingStorageGrant
+        | BrokerHostError::UnexpectedStorageGrant
+        | BrokerHostError::StorageGrantMismatch
+        | BrokerHostError::Storage { .. }
+        | BrokerHostError::HttpConfiguration { .. }
+        | BrokerHostError::Engine { .. }
+        | BrokerHostError::Store { .. }
+        | BrokerHostError::Linker { .. }
+        | BrokerHostError::InvalidArtifactSize { .. }
+        | BrokerHostError::InvalidArtifactDigest
+        | BrokerHostError::ArtifactTooLarge { .. }
+        | BrokerHostError::ArtifactSizeMismatch { .. }
+        | BrokerHostError::ArtifactDigestMismatch { .. }
+        | BrokerHostError::ProviderIdentityMismatch { .. }
+        | BrokerHostError::ArtifactMetadata { .. }
+        | BrokerHostError::CompiledArtifactMissing { .. }
+        | BrokerHostError::CompiledArtifact { .. }
+        | BrokerHostError::CacheMaintenance { .. }
+        | BrokerHostError::PrecompileWorker { .. }
+        | BrokerHostError::Compile { .. }
+        | BrokerHostError::Instantiate { .. }
+        | BrokerHostError::DescribeUsedHostImport { .. }
+        | BrokerHostError::ConflictingProviders { .. }
+        | BrokerHostError::InvalidCommandRun { .. }
+        | BrokerHostError::UnknownCommandWord { .. }
+        | BrokerHostError::MissingCommandExport { .. }
+        | BrokerHostError::CommandExportSignature { .. }
+        | BrokerHostError::CommandInputTooLarge { .. }
+        | BrokerHostError::RunCommand { .. }
+        | BrokerHostError::RunCommandUsedHostImport { .. }
+        | BrokerHostError::Describe { .. }
+        | BrokerHostError::InvalidManifest { .. }
+        | BrokerHostError::Manifest { .. }
+        | BrokerHostError::UnknownCapability { .. }
+        | BrokerHostError::AuthorizedProviderMismatch { .. }
+        | BrokerHostError::ProviderDoesNotImplement { .. }
+        | BrokerHostError::InputNotObject { .. }
+        | BrokerHostError::SerializeInput { .. }
+        | BrokerHostError::InputTooLarge { .. }
+        | BrokerHostError::OutputTooLarge { .. }
+        | BrokerHostError::HostCallRejected { .. }
+        | BrokerHostError::StorageCallRejected { .. }
+        | BrokerHostError::Invoke { .. }
+        | BrokerHostError::StdioAdmission { .. } => return provider_execution_exit_status(error),
+    };
+    std::num::NonZeroU8::new(status)
+}
+
+fn execution_span(set: &ConstraintSet) -> tracing::Span {
+    let execute = tracing::info_span!(
+        "broker.execute",
+        provider = %set.provider,
+        storage = tracing::field::Empty,
+        storage.namespace = tracing::field::Empty,
+        storage.reset = tracing::field::Empty,
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        otel.status_description = tracing::field::Empty,
+        error = tracing::field::Empty,
+        error.code = tracing::field::Empty,
+        error.message = tracing::field::Empty,
+    );
+    if set.constraints.storage.is_some() {
+        execute.record("storage", true);
+    }
+    execute
+}
+
+fn record_execution(
+    execute: &tracing::Span,
+    result: &Result<(InvocationResult, SpanOutcome), BrokerError>,
+) {
+    let outcome = match result {
+        Ok((result, outcome)) => {
+            if let Some(detail) = &result.detail {
+                execute.record("error.code", detail.code.as_str());
+                execute.record("error.message", detail.message.as_str());
+            }
+            if outcome.is_fault()
+                && let Some(reason) = result.error.as_deref()
+            {
+                execute.record("otel.status_description", reason);
+            }
+            *outcome
+        }
+        Err(error) => error.span_outcome(),
+    };
+    outcome.record(execute);
+}
+
+fn mark_fault(span: &tracing::Span, reason: &str) {
+    span.record("otel.status_code", "error");
+    span.record("otel.status_description", reason);
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -4778,7 +5123,7 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
         | BrokerHostError::ArtifactSizeMismatch { .. }
         | BrokerHostError::ArtifactDigestMismatch { .. }
         | BrokerHostError::ProviderIdentityMismatch { .. } => "provider-configuration",
-        BrokerHostError::MemoryBudgetExhausted { .. } => "host-memory-budget",
+        BrokerHostError::MemoryBudgetExhausted { .. } => dekopon_broker_protocol::ERROR_HOST_MEMORY,
         BrokerHostError::AssetOverBudget => "over-budget",
         BrokerHostError::AuthorizedProviderMismatch { .. } => "authorized-provider-mismatch",
         BrokerHostError::AssetInput { .. }
@@ -4792,10 +5137,11 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
         | BrokerHostError::InvalidCommandRun { .. } => "command-rewrite-failed",
         BrokerHostError::Timeout { .. } => "provider-timeout",
         BrokerHostError::PeerDisconnected => "peer-disconnected",
-        BrokerHostError::BrokerStopping => "broker-stopping",
+        BrokerHostError::BrokerStopping => dekopon_broker_protocol::ERROR_BROKER_STOPPING,
         BrokerHostError::HostCallRejected { reason, .. } => reason.label(),
         BrokerHostError::StorageCallRejected { reason, .. } => match reason {
-            StorageRejection::Class(StorageFailureClass::Quota) => "storage-quota",
+            StorageRejection::Limit { .. }
+            | StorageRejection::Class(StorageFailureClass::Quota) => "storage-quota",
             StorageRejection::Class(StorageFailureClass::Timeout) => "storage-timeout",
             StorageRejection::Class(StorageFailureClass::Corrupt) => "storage-corrupt",
             StorageRejection::Class(StorageFailureClass::Denied | StorageFailureClass::Io)
@@ -4803,7 +5149,8 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
             | StorageRejection::Interface => "storage-io",
         },
         BrokerHostError::Storage { source } => match source {
-            dekopon_storage_host::StorageHostError::QuotaExceeded => "storage-quota",
+            dekopon_storage_host::StorageHostError::Limit(_)
+            | dekopon_storage_host::StorageHostError::QuotaExceeded => "storage-quota",
             dekopon_storage_host::StorageHostError::Busy => "storage-busy",
             dekopon_storage_host::StorageHostError::Timeout => "storage-timeout",
             dekopon_storage_host::StorageHostError::Corrupt { .. }
@@ -4945,6 +5292,25 @@ pub enum BrokerError {
 
 impl BrokerError {
     #[must_use]
+    pub fn span_outcome(&self) -> SpanOutcome {
+        use dekopon_storage_host::StorageHostError;
+        match self {
+            Self::StorageUnavailable | Self::Authorization { .. } => SpanOutcome::RefusedByPolicy,
+            Self::Storage {
+                source: StorageHostError::Timeout,
+            } => SpanOutcome::TimedOut,
+            Self::Storage {
+                source:
+                    StorageHostError::Limit(_)
+                    | StorageHostError::QuotaExceeded
+                    | StorageHostError::Arithmetic
+                    | StorageHostError::Busy,
+            } => SpanOutcome::OverLimit,
+            Self::StorageTask { .. } | Self::Storage { .. } => SpanOutcome::Failed,
+        }
+    }
+
+    #[must_use]
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "reshaped by the unit that next rewrites this"
@@ -4957,6 +5323,7 @@ impl BrokerError {
         };
         Some(match source {
             dekopon_storage_host::StorageHostError::QuotaExceeded
+            | dekopon_storage_host::StorageHostError::Limit(_)
             | dekopon_storage_host::StorageHostError::Arithmetic => "storage-quota",
             dekopon_storage_host::StorageHostError::Busy => "storage-busy",
             dekopon_storage_host::StorageHostError::Timeout => "storage-timeout",

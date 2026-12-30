@@ -2,8 +2,8 @@ use std::{collections::VecDeque, fmt, iter::Peekable};
 
 use crate::{
     ast::{
-        ArithExpr, Assigned, Assignment, HereDocument, Index, ListItem, Modifier, Parameter,
-        Program, Stream, Word, WordPart,
+        ArithExpr, Assigned, Assignment, HereDocument, Index, ListItem, MatchLength, Modifier,
+        Parameter, Program, ReplaceMode, Side, Stream, Word, WordPart,
     },
     parser::{self, ParseError, Refusal},
 };
@@ -83,7 +83,7 @@ impl Position {
         }
     }
 
-    fn reserved(self, text: &str) -> Option<TokenKind> {
+    pub(crate) fn reserved(self, text: &str) -> Option<TokenKind> {
         let reserved = || {
             parser::RESERVED_WORDS
                 .iter()
@@ -129,6 +129,7 @@ pub enum TokenKind {
     KeyedItem(ListItem),
     Arithmetic(ArithExpr),
     Pipe,
+    PipeBoth,
     Semicolon,
     DoubleSemicolon,
     Newline,
@@ -162,6 +163,7 @@ impl fmt::Display for TokenKind {
             Self::Arithmetic(_) => "arithmetic command `(( ... ))`",
             Self::HereDoc(_) => "here-document",
             Self::Pipe => "|",
+            Self::PipeBoth => "|&",
             Self::Semicolon => ";",
             Self::DoubleSemicolon => ";;",
             Self::Newline => "newline",
@@ -256,6 +258,7 @@ pub(crate) enum LexError {
     DuplicationTarget,
     UnknownDescriptor,
     InputDuplication,
+    ReadWriteRedirect,
     BothDuplication,
     CaseFallthrough,
     UnterminatedDoubleQuoted,
@@ -301,6 +304,7 @@ impl std::fmt::Display for LexError {
             Self::ArithmeticClosingText => formatter.write_str("unexpected text between the closing parentheses of `(( ... ))`"),
             Self::DuplicationTarget => formatter.write_str("a duplication must name a stream: write `>&1` or `>&2`; to write a buffer use `> name`, `2> name`, or `&> name`"),
             Self::UnknownDescriptor => formatter.write_str("only descriptors 1 (the value stream) and 2 (the diagnostic stream) exist in this shell; there is nothing else to redirect"),
+            Self::ReadWriteRedirect => formatter.write_str("read-write redirection `<>` is not supported; use `< NAME` for input or `> NAME` for output"),
             Self::InputDuplication => formatter.write_str("input duplication (`<&`) is not supported: there is no input descriptor to duplicate; pipe a value or `cat` a named buffer instead"),
             Self::BothDuplication => formatter.write_str("`&>&` is not a redirection: `&>` already sends both streams to one buffer, so there is no second stream left to duplicate"),
             Self::CaseFallthrough => formatter.write_str("`;&` and `;;&` are not supported: a `case` clause here runs alone and never falls through to the next; end every clause with `;;`"),
@@ -1578,22 +1582,32 @@ impl<'a> Lexer<'a> {
             }
             '#' | '%' => {
                 self.chars.next();
-                let doubled = self.chars.peek().map(|(_, character)| *character) == Some(operator);
-                if doubled {
+                let length = if self.chars.peek().map(|(_, character)| *character) == Some(operator)
+                {
                     self.chars.next();
-                }
+                    MatchLength::Longest
+                } else {
+                    MatchLength::Shortest
+                };
                 let pattern = self.read_modifier_word(line, &['}'], Enclosure::Bare)?.0;
-                match parser::parameter_pattern(pattern, line) {
-                    Ok(pattern) if operator == '#' => Modifier::StripPrefix(pattern),
-                    Ok(pattern) => Modifier::StripSuffix(pattern),
+                match parser::shell_pattern(pattern, line) {
+                    Ok(pattern) => Modifier::Strip {
+                        side: if operator == '#' {
+                            Side::Prefix
+                        } else {
+                            Side::Suffix
+                        },
+                        length,
+                        pattern,
+                    },
                     Err(error) => return self.refused(error, Modifier::None),
                 }
             }
             '/' => {
                 self.chars.next();
-                let all = self.chars.peek().map(|(_, character)| *character) == Some('/');
-                if all {
+                let mode = if self.chars.peek().map(|(_, character)| *character) == Some('/') {
                     self.chars.next();
+                    ReplaceMode::All
                 } else if let Some((_, anchor @ ('#' | '%'))) = self.chars.peek().copied() {
                     return self.refused_rest(
                         ParseError::lexical(
@@ -1607,7 +1621,9 @@ impl<'a> Lexer<'a> {
                         enclosure,
                         Modifier::None,
                     );
-                }
+                } else {
+                    ReplaceMode::First
+                };
                 let (pattern, terminator) =
                     self.read_modifier_word(line, &['/', '}'], Enclosure::Bare)?;
                 let replacement = if terminator == '/' {
@@ -1615,9 +1631,9 @@ impl<'a> Lexer<'a> {
                 } else {
                     Word { parts: Vec::new() }
                 };
-                match parser::parameter_pattern(pattern, line) {
+                match parser::shell_pattern(pattern, line) {
                     Ok(pattern) => Modifier::Replace {
-                        all,
+                        mode,
                         pattern,
                         replacement,
                     },
@@ -1649,13 +1665,14 @@ impl<'a> Lexer<'a> {
         terminators: &[char],
         enclosure: Enclosure,
     ) -> Result<(Word, char), ParseError> {
-        if let Some((_, character)) = self.chars.peek().copied()
-            && terminators.contains(&character)
-        {
-            self.chars.next();
-            return Ok((Word::default(), character));
+        if self.chars.next_if(|(_, ch)| *ch == '}').is_some() {
+            return Ok((Word::default(), '}'));
         }
         self.in_parameter_lexer(line, |lexer| {
+            // In `${x////-}` Bash takes the first slash after `//` as pattern text.
+            if terminators.contains(&'/') && lexer.chars.next_if(|(_, ch)| *ch == '/').is_some() {
+                lexer.push_literal('/');
+            }
             lexer.read_parameter_word(line, terminators, enclosure)
         })
     }
@@ -2027,6 +2044,10 @@ impl<'a> Lexer<'a> {
                 self.chars.next();
                 TokenKind::OrOr
             }
+            ('|', Some('&')) => {
+                self.chars.next();
+                TokenKind::PipeBoth
+            }
             ('|', _) => TokenKind::Pipe,
             ('&', Some('&')) => {
                 self.chars.next();
@@ -2078,6 +2099,9 @@ impl<'a> Lexer<'a> {
                 source,
                 append: false,
             },
+            ('<', Some('>')) if matches!(grammar, Grammar::Command) => {
+                return Err(ParseError::lexical(self.line, LexError::ReadWriteRedirect));
+            }
             ('<', Some('<')) => match grammar {
                 Grammar::Command => {
                     self.chars.next();
@@ -2666,10 +2690,10 @@ mod tests {
         assert_eq!(
             *modifier,
             Modifier::Replace {
-                all: true,
-                pattern: crate::ast::Pattern::Literal(Word {
+                mode: super::ReplaceMode::All,
+                pattern: Word {
                     parts: vec![WordPart::Literal("#ab".to_owned())],
-                }),
+                },
                 replacement: Word {
                     parts: vec![WordPart::Literal("X".to_owned())],
                 },
@@ -2768,6 +2792,7 @@ mod tests {
             ("cmd >&12", LexError::UnknownDescriptor),
             ("cmd 0< buf", LexError::InputDuplication),
             ("cmd <& 1", LexError::InputDuplication),
+            ("cmd <> buf", LexError::ReadWriteRedirect),
             ("cmd &>& buf", LexError::BothDuplication),
             ("cmd >& buf", LexError::DuplicationTarget),
         ] {

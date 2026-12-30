@@ -2,7 +2,9 @@ use super::GithubEvent as E;
 use dekopon_core::github::{self, *};
 use serde_json::Value;
 
-use crate::pr_subscription::{FinishedRun, News, PullRequestReport, RunAttempt};
+use crate::pr_subscription::{FinishedRun, LocalRun, News, PullRequestReport, RunAttempt};
+
+const WORKFLOWS: &str = ".github/workflows/";
 
 fn text<T>(
     root: &Value,
@@ -66,8 +68,112 @@ fn pull_requests(root: &Value, repository: GithubId) -> Option<BoundedVec<Github
     }
     BoundedVec::new(numbers).ok()
 }
+
+pub(crate) enum Author {
+    Person,
+    Bot,
+}
+
+pub(crate) struct VerifiedComment {
+    pub(crate) author: Author,
+    pub(crate) subject: dekopon_core::AttestedSubject,
+    pub(crate) target: PullRequestRef,
+    pub(crate) key: crate::pr_subscription::CommentKey,
+    pub(crate) body: String,
+}
+
+impl VerifiedComment {
+    pub(crate) fn target(&self) -> (CommentKind, &PullRequestRef) {
+        (self.key.kind, &self.target)
+    }
+
+    pub(crate) fn report(self, principal: dekopon_core::PrincipalId) -> PullRequestReport {
+        use crate::pr_subscription::{Comment, Writer};
+        PullRequestReport {
+            local: None,
+            repository: self.target.repository.clone(),
+            numbers: vec![self.target.number],
+            news: News::Comment(Box::new(Comment {
+                key: self.key,
+                body: self.body,
+                writer: Writer {
+                    subject: self.subject,
+                    principal,
+                    target: self.target,
+                },
+            })),
+        }
+    }
+}
+
+pub(super) fn verified_comment(
+    root: &Value,
+    event: &github::GithubEvent,
+) -> Option<Box<VerifiedComment>> {
+    let (kind, comment) = match (event.event, event.action.as_ref()?.as_str(), &event.target) {
+        (E::IssueComment, "created", Target::IssueComment { comment, .. }) => {
+            (CommentKind::Issue, comment)
+        }
+        (E::DiscussionComment, "created", Target::DiscussionComment { comment, .. }) => {
+            (CommentKind::Discussion, comment)
+        }
+        _ => return None,
+    };
+    let user = root.pointer("/comment/user")?;
+    let login = user.get("login")?.as_str()?;
+    let (author, login) = match user.get("type")?.as_str()? {
+        "User" => (Author::Person, login),
+        "Bot" => (Author::Bot, login.strip_suffix("[bot]").unwrap_or(login)),
+        _ => return None,
+    };
+    if login.eq_ignore_ascii_case("ghost")
+        || login.starts_with('-')
+        || login.ends_with('-')
+        || login.contains("--")
+    {
+        return None;
+    }
+    let subject = match dekopon_core::AttestedSubject::github_user(login, id(user, "/id")?.into()) {
+        Ok(subject) => subject,
+        Err(dekopon_core::SubjectError::InvalidField { field, .. }) => {
+            tracing::info!(
+                name: "gateway.github.invalid_author",
+                ?field,
+                "gateway.github.invalid_author"
+            );
+            return None;
+        }
+        Err(error) => {
+            dekopon_core::warn_event!(event: "gateway_github_invalid_author", class: "invalid-subject", error: &error);
+            return None;
+        }
+    };
+    Some(Box::new(VerifiedComment {
+        author,
+        subject,
+        target: PullRequestRef {
+            repository: event.repository.full_name.clone(),
+            number: event.number?,
+        },
+        key: crate::pr_subscription::CommentKey {
+            kind,
+            repository_id: event.repository.id,
+            comment_id: comment.id,
+        },
+        body: crate::transport::bound_inbound(root.pointer("/comment/body")?.as_str()?),
+    }))
+}
+
 pub(super) fn report(root: &Value, event: &github::GithubEvent) -> Option<PullRequestReport> {
+    let mut local = None;
     let (numbers, news) = match (event.event, event.action.as_ref()?.as_str(), &event.target) {
+        (E::Discussion, "answered", Target::Discussion { .. }) => {
+            (vec![event.number?], News::DiscussionAnswered)
+        }
+        (E::Discussion, "closed", Target::Discussion { .. }) => {
+            (vec![event.number?], News::DiscussionClosed)
+        }
+        (E::Issues, "closed", Target::Issue { .. }) => (vec![event.number?], News::IssueClosed),
         (E::PullRequest, "closed", Target::PullRequest { pull_request }) => (
             vec![event.number?],
             News::Closed {
@@ -78,15 +184,27 @@ pub(super) fn report(root: &Value, event: &github::GithubEvent) -> Option<PullRe
             let body = root.get("workflow_run")?;
             let commit = event.author_set.head_sha.clone()?;
             let numbers = body
-                .get("pull_requests")?
-                .as_array()?
-                .iter()
+                .get("pull_requests")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
                 .filter(|pr| {
                     id(pr, "/base/repo/id") == Some(event.repository.id)
                         && sha(pr, "/head/sha").as_ref() == Some(&commit)
                 })
                 .filter_map(|pr| number(pr, "/number"))
                 .collect();
+            if id(body, "/head_repository/id") == Some(event.repository.id)
+                && let Some(branch) = &event.author_set.head_ref
+            {
+                local = Some(LocalRun {
+                    branch: branch.clone(),
+                    default_branch: reference(root, "/repository/default_branch"),
+                    workflow: text(body, "/path", |path| {
+                        WorkflowFile::new(path.strip_prefix(WORKFLOWS).ok_or(GithubFactError)?)
+                    }),
+                });
+            }
             let path = reference(body, "/path");
             let finished = FinishedRun {
                 run: RunAttempt {
@@ -106,7 +224,8 @@ pub(super) fn report(root: &Value, event: &github::GithubEvent) -> Option<PullRe
         }
         _ => return None,
     };
-    (!numbers.is_empty()).then(|| PullRequestReport {
+    Some(PullRequestReport {
+        local,
         repository: event.repository.full_name.clone(),
         numbers,
         news,
@@ -224,7 +343,7 @@ pub(super) fn parse(root: &Value, event: E, delivery: &str) -> Option<github::Gi
         Some("Organization") => Some(ActorKind::Organization),
         Some(_) => {
             tracing::debug!(
-                event = "gateway_github_actor_kind_ignored",
+                name: "gateway.github.actor.kind.ignored",
                 reason = "unknown-actor-kind",
                 "gateway.github.actor.kind.ignored"
             );
@@ -410,8 +529,7 @@ pub(super) fn parse(root: &Value, event: E, delivery: &str) -> Option<github::Gi
         E::WorkflowRun => {
             let r = root.get("workflow_run")?;
             run_author(r, &mut author)?;
-            author.run_path =
-                reference(r, "/path").filter(|p| p.as_str().starts_with(".github/workflows/"));
+            author.run_path = reference(r, "/path").filter(|p| p.as_str().starts_with(WORKFLOWS));
             at = r.get("updated_at").and_then(timestamp);
             Target::Run {
                 run: RunFacts {

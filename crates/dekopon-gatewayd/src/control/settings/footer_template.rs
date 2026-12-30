@@ -58,6 +58,7 @@ fn step(before_ms: u64, turn: AssistantTurn) -> Step {
 struct Paced {
     steps: parking_lot::Mutex<VecDeque<Step>>,
     prompts: parking_lot::Mutex<Vec<String>>,
+    calls: parking_lot::Mutex<Vec<(Instant, Instant)>>,
 }
 
 impl Paced {
@@ -91,6 +92,7 @@ impl ChatModel for PacedModel {
         _options: &CompletionOptions,
         on_event: &mut (dyn FnMut(TurnEvent) -> std::ops::ControlFlow<()> + Send),
     ) -> Result<AssistantTurn, InferenceError> {
+        let start = Instant::now();
         self.0.prompts.lock().push(format!("{messages:?}"));
         let step = self.0.steps.lock().pop_front().unwrap();
         if let Some((reached, resume)) = step.pause {
@@ -100,6 +102,7 @@ impl ChatModel for PacedModel {
         std::thread::sleep(step.before_content);
         assert!(on_event(TurnEvent::TextDelta(ModelText::default())).is_continue());
         std::thread::sleep(step.after_content);
+        self.0.calls.lock().push((start, Instant::now()));
         Ok(step.turn)
     }
 }
@@ -298,6 +301,15 @@ fn in_chat(kind: ChatTransportKind) -> Scope {
     scope
 }
 
+fn assert_standard_footer(line: &str) {
+    let seconds = line
+        .strip_prefix("portable · ")
+        .unwrap()
+        .strip_suffix(" s")
+        .unwrap();
+    assert!(seconds.parse::<u64>().is_ok(), "{line}");
+}
+
 const BRANCHES: &str = "{% if first_token > 0.25 %}slow{% else %}fast{% endif %} · {{ steps }}";
 
 #[tokio::test(flavor = "multi_thread")]
@@ -307,6 +319,7 @@ async fn an_agent_reads_sets_and_clears_the_line_and_the_next_answer_shows_the_b
         let scope = in_chat(chat.kind);
         let models = Paced::new([
             step(300, answer("one")),
+            step(0, script_call("printf one; printf two")),
             step(0, answer("two")),
             step(0, answer("three")),
             step(0, answer("four")),
@@ -329,13 +342,14 @@ async fn an_agent_reads_sets_and_clears_the_line_and_the_next_answer_shows_the_b
             assert!(shown["variables"][name].is_string(), "{shown}");
         }
 
+        assert_eq!(shown["variables"]["steps"], "shell tool runs, zero if none");
         fixture.set(&scope, BRANCHES).await;
         let shown = fixture.show(&scope).await;
         assert_eq!(shown["footerTemplate"]["template"], BRANCHES);
         assert_eq!(shown["footerTemplate"]["sample"], "slow · 2");
         assert_eq!(
             chat.ask(&runner, "first").await,
-            ("one".into(), "slow · 1".into())
+            ("one".into(), "slow · 0".into())
         );
         assert_eq!(
             chat.ask(&runner, "first").await,
@@ -343,7 +357,7 @@ async fn an_agent_reads_sets_and_clears_the_line_and_the_next_answer_shows_the_b
         );
         let (text, line) = chat.ask(&runner, "second").await;
         assert_eq!(text, "three");
-        assert!(line.contains(" · 1 step · "), "{line}");
+        assert_standard_footer(&line);
 
         let (status, _) = fixture
             .patch(&scope, json!({"reset":["footerTemplate"]}))
@@ -351,10 +365,10 @@ async fn an_agent_reads_sets_and_clears_the_line_and_the_next_answer_shows_the_b
         assert_eq!(status, StatusCode::OK);
         let (text, line) = chat.ask(&runner, "first").await;
         assert_eq!(text, "four");
-        assert!(line.contains(" · 1 step · "), "{line}");
+        assert_standard_footer(&line);
         for prompt in models.prompts.lock().iter() {
             assert!(
-                !prompt.contains("slow · 1") && !prompt.contains("first_token"),
+                !prompt.contains("slow · 0") && !prompt.contains("first_token"),
                 "{prompt}"
             );
         }
@@ -478,7 +492,7 @@ async fn threads_of_one_group_direct_message_keep_their_own_templates() {
     assert_eq!(ask(&first).await, ("one".into(), "first thread".into()));
     let (text, line) = ask(&second).await;
     assert_eq!(text, "two");
-    assert!(line.contains(" · 1 step · "), "{line}");
+    assert_standard_footer(&line);
 }
 
 #[test]
@@ -577,7 +591,7 @@ async fn model_time_includes_the_model_that_listens_to_audio() {
     };
     assert!(tool_time >= 1.1, "{line}");
     assert!(model_time >= tool_time.min(1.1) + 0.2 - 0.002, "{line}");
-    assert!((steps - 2.0).abs() < f64::EPSILON, "{line}");
+    assert_eq!(steps, 0.0, "{line}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -613,6 +627,18 @@ async fn a_refused_template_says_why_and_leaves_the_old_one() {
     let fixture = Fixture::new().await;
     let slack = in_chat(ChatTransportKind::Slack);
     fixture.set(&slack, "kept").await;
+    assert_eq!(
+        fixture
+            .patch(
+                &slack,
+                json!({"set":{"footerTemplate":"new","progressDetail":"plain"}})
+            )
+            .await,
+        (
+            StatusCode::CONFLICT,
+            "this gateway saves no settings, so nothing changed".into()
+        )
+    );
     for (patch, reason) in [
         (
             json!({"set":{"footerTemplate":"{{ frist_token }}"}}),
@@ -735,11 +761,11 @@ async fn a_template_that_fails_or_runs_away_on_real_values_still_delivers_the_an
     let models = Paced::new([step(0, answer("one")), step(0, answer("two"))]);
     let runner = fixture.runner(&models, 2).await;
     for (text, broken) in [("one", "{{ model + 1 }}"), ("two", "{{ 'x' * 9999999 }}")] {
-        let template = format!("{{% if steps == 1 %}}{broken}{{% endif %}}");
+        let template = format!("{{% if steps == 0 %}}{broken}{{% endif %}}");
         fixture.set(&scope, &template).await;
         let (delivered, line) = chat.ask(&runner, "first").await;
         assert_eq!(delivered, text);
-        assert!(line.contains(" · 1 step · "), "{line}");
+        assert_standard_footer(&line);
     }
 }
 
@@ -774,9 +800,27 @@ async fn a_real_turn_measures_each_wait_and_counts_side_by_side_tools_once() {
                 inbound.received_at,
             )
         });
+        let (capture, _guard) = crate::tests::capture_spans();
         let started = Instant::now();
-        run_session(runner, route, inbound, Arc::clone(&chat.driver)).await;
+        run_session(
+            Arc::clone(&runner),
+            route,
+            inbound,
+            Arc::clone(&chat.driver),
+        )
+        .await;
         let real = started.elapsed().as_secs_f64();
+        runner.thread_owner.drain().await;
+        let jobs = capture.events_where("job", &[]);
+        let order = jobs
+            .iter()
+            .filter_map(|event| event.field("message"))
+            .filter(|name| matches!(*name, "job.started" | "job.finished"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            ["job.started", "job.started", "job.finished", "job.finished"]
+        );
         let (text, line) = chat.last();
         assert_eq!(text, "done");
         let values: Vec<f64> = line.split(',').map(|n| n.parse().unwrap()).collect();
@@ -788,7 +832,15 @@ async fn a_real_turn_measures_each_wait_and_counts_side_by_side_tools_once() {
         assert!((0.0..real).contains(&prepare), "{line}");
         assert!((0.3..real).contains(&first_token), "{line}");
         assert!(model_time >= first_token + 0.2 - 0.002, "{line}");
-        assert!((2.0..4.0).contains(&tool_time), "{line}");
+        let calls = models.calls.lock();
+        let [(_, first_end), (second_start, _)] = calls.as_slice() else {
+            panic!("expected two model calls, got {calls:?}");
+        };
+        let between = second_start.duration_since(*first_end).as_secs_f64();
+        assert!(
+            (2.0..=between).contains(&tool_time),
+            "{line}, {between} s between calls"
+        );
         assert!(
             total >= arrival + 3.0 + model_time + tool_time - 0.01,
             "{line}"

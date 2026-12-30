@@ -1,5 +1,4 @@
 use dekopon_provider_sdk::{
-    EffectKind, RiskLevel,
     clap::Parser,
     provider::{Capability, Proposal, Provider, Stdout, Usage},
 };
@@ -12,7 +11,7 @@ struct GatewayActions;
 #[command(
     name = "chat-progress",
     about = "Send a short note to the current chat",
-    after_help = "Checklist: a note that starts with plan: shows a checklist, so people watching a long task see where it is. A short task doesn't need one.\n  chat-progress 'plan: Read | Compare | Write'  # start the first item, with your own titles\n  chat-progress 'plan: 2'  # the first is finished, start the second\n  chat-progress 'plan: 3'\n  chat-progress 'plan: done'  # only after finishing the last item\nUse a few items, not one per command, and go in order, one number at a time.\nKeep the whole note under 100 characters. A longer one is cut, and its last items are lost.\nGive the full answer separately, never as an item.\nWhere a live card lists your bash calls, they go under the item you are on.\nWhere the chat has no checklist, the plan shows as a plain note."
+    after_help = "Checklist: a note that starts with plan: shows a checklist, so people watching a long task see where it is. A short task doesn't need one.\n  chat-progress 'plan: Read | Compare | Write'  # start the first item, with your own titles\n  chat-progress 'plan: 2'  # the first is finished, start the second\n  chat-progress 'plan: 3'\n  chat-progress 'plan: done'  # only after finishing the last item\nUse a few items, not one per command, and go in order, one number at a time.\nKeep the whole note under 100 characters. A longer one is cut, and its last items are lost.\nGive the full answer separately, never as an item.\nWhere a live card lists your bash calls, they go under the item you are on.\nWhere notes can show but checklists cannot, a plan appears as a plain note. A note that isn't shown says why on stderr and still exits 0. A script can show 8 plain notes and a turn 24. Checklists don't count."
 )]
 struct ProgressArgs {
     /// What you are doing now, in a few words. People in the chat see it while you work.
@@ -35,8 +34,6 @@ impl Capability for Note {
     type Provider = GatewayActions;
     const NAME: &'static str = "progress";
     const DESCRIPTION: &'static str = "Send a short progress note to the current chat";
-    const EFFECT: EffectKind = EffectKind::LocalWrite;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = NoteInput;
     type Needs = ();
     type Error = std::convert::Infallible;
@@ -57,8 +54,6 @@ impl Capability for Inspect {
     type Provider = GatewayActions;
     const NAME: &'static str = "inspect-agent-config";
     const DESCRIPTION: &'static str = "Access the current agent's bounded effective configuration";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = NoInput;
     type Needs = ();
     type Error = std::convert::Infallible;
@@ -69,15 +64,13 @@ impl Capability for Inspect {
 }
 
 macro_rules! host_action {
-    ($type:ident, $name:literal, $description:literal, $effect:ident) => {
+    ($type:ident, $name:literal, $description:literal) => {
         struct $type;
 
         impl Capability for $type {
             type Provider = GatewayActions;
             const NAME: &'static str = $name;
             const DESCRIPTION: &'static str = $description;
-            const EFFECT: EffectKind = EffectKind::$effect;
-            const RISK: RiskLevel = RiskLevel::Low;
             type Input = NoInput;
             type Needs = ();
             type Error = std::convert::Infallible;
@@ -89,78 +82,68 @@ macro_rules! host_action {
     };
 }
 
-host_action!(
-    Ask,
-    "ask",
-    "Ask for a choice in the current chat",
-    LocalWrite
-);
+host_action!(Ask, "ask", "Ask for a choice in the current chat");
 host_action!(
     ScheduleWake,
     "schedule-wake",
-    "Schedule a one-time wake in this conversation",
-    LocalWrite
+    "Schedule a one-time wake in this conversation"
 );
-host_action!(
-    Watch,
-    "watch",
-    "Schedule a watch in this conversation",
-    LocalWrite
-);
+host_action!(Watch, "watch", "Schedule a watch in this conversation");
 host_action!(
     Repeat,
     "repeat",
-    "Schedule a repeating watch or reminder in this conversation",
-    LocalWrite
+    "Schedule a repeating watch or reminder in this conversation"
 );
 host_action!(
     ScheduleDigest,
     "schedule-digest",
-    "Schedule a recurring space digest",
-    LocalWrite
+    "Schedule a recurring space digest"
 );
 host_action!(
     ListWakes,
     "list-wakes",
-    "List pending wakes in the caller's scope",
-    ReadOnly
+    "List pending wakes in the caller's scope"
 );
 host_action!(
     CancelWake,
     "cancel-wake",
-    "Cancel a pending wake in the caller's scope",
-    LocalWrite
+    "Cancel a pending wake in the caller's scope"
 );
 host_action!(
     Subscribe,
     "subscribe",
-    "Follow a pull request's workflow runs in this conversation",
-    LocalWrite
+    "Follow a pull request's workflow runs in this conversation"
+);
+host_action!(
+    Follow,
+    "follow",
+    "Follow a GitHub issue or workflow run in this conversation"
+);
+host_action!(
+    FollowComments,
+    "follow-comments",
+    "Let registered GitHub commenters start turns in this conversation"
 );
 host_action!(
     ListSubscriptions,
     "list-subscriptions",
-    "List followed pull requests in the caller's scope",
-    ReadOnly
+    "List GitHub watches in the caller's scope"
 );
 host_action!(
     CancelSubscription,
     "cancel-subscription",
-    "Stop following a pull request in the caller's scope",
-    LocalWrite
+    "Cancel a GitHub watch or link in the caller's scope"
 );
 
 host_action!(
     CheckWatch,
     "check-watch",
-    "Recheck an already scheduled read-only watch or digest",
-    ReadOnly
+    "Recheck an already scheduled watch or digest"
 );
 host_action!(
     DeliverWake,
     "deliver-wake",
-    "Read a saved wake into a turn for its original conversation",
-    ReadOnly
+    "Read a saved wake into a turn for its original conversation"
 );
 
 impl Provider for GatewayActions {
@@ -179,6 +162,8 @@ impl Provider for GatewayActions {
         ListWakes,
         CancelWake,
         Subscribe,
+        Follow,
+        FollowComments,
         ListSubscriptions,
         CancelSubscription,
         CheckWatch,
@@ -246,7 +231,7 @@ mod tests {
             "chat-progress 'plan: 2'",
             "chat-progress 'plan: done'",
             "under 100 characters",
-            "Where the chat has no checklist, the plan shows as a plain note.",
+            "Where notes can show but checklists cannot, a plan appears as a plain note. A note that isn't shown says why on stderr and still exits 0. A script can show 8 plain notes and a turn 24. Checklists don't count.",
         ] {
             assert_eq!(stdout.matches(said).count(), 1, "{said}:\n{stdout}");
         }

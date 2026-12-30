@@ -75,13 +75,11 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 48 filtered outtest 
         self.assertEqual(outer["cases"], [{"name": "one", "status": "failed"},
                                           {"name": "two", "status": "ignored"}])
 
-    def test_expected_panic_decoration_preserves_identity_and_timing(self):
+    def test_expected_panic_decoration_preserves_identity(self):
         chunks = [b"running 1 test\ntest raises - should panic", b" ... ", b"ok\n", summary(passed=1).encode()]
-        marks = [(sum(map(len, chunks[:n])), stamp) for n, stamp in enumerate((0.1, 0.2, 0.5, 0.6), 1)]
-        outer = profile.parse_harness(b"".join(chunks), [case("raises")], marks=marks)
+        outer = profile.parse_harness(b"".join(chunks), [case("raises")])
         observed, = outer["cases"]
         self.assertEqual(observed["name"], "raises")
-        self.assertAlmostEqual(observed["observed_s"], 0.3)
 
     def test_serial_case_accepts_inherited_child_stdout_on_start_line(self):
         output = ('running 1 test\ntest launches_daemon ... {"message":"broker.started"}\n'
@@ -98,19 +96,25 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 48 filtered outtest 
         with self.assertRaisesRegex(profile.ProfileError, "selection"):
             profile.parse_harness(output.replace("1 filtered", "0 filtered").encode(), cases, selected_name="one")
 
-    def test_serial_estimates_only_when_start_and_result_are_read_separately(self):
-        chunks = [
-            b"running 2 tests\ntest one ... ",
-            b"ok\ntest two ... ok\n",
-            summary(passed=2).encode(),
-        ]
-        marks = [(len(chunks[0]), 0.1), (len(chunks[0]) + len(chunks[1]), 0.4),
-                 (sum(map(len, chunks)), 0.5)]
-        outer = profile.parse_harness(b"".join(chunks), [case("one"), case("two")], marks=marks)
-        one, two = outer["cases"]
-        self.assertAlmostEqual(one["observed_s"], 0.3)
-        self.assertIsNone(two["observed_s"])
-        self.assertIn("same read", two["timing_issue"])
+    def test_parallel_cases_have_independent_timings_even_in_a_single_read(self):
+        output = """{"type":"suite","event":"started","test_count":2}
+{"type":"test","event":"started","name":"one"}
+{"type":"test","event":"started","name":"two"}
+{"message":"child stdout"}
+{"type":"test","event":"ok","name":"two","exec_time":0.1}
+{"type":"test","event":"ok","name":"one","exec_time":0.3}
+{"type":"suite","event":"ok","passed":2,"ignored":0,"failed":0,"measured":0,"filtered_out":0,"exec_time":0.32}
+"""
+        roster = [case("one"), case("two")]
+        result = profile.timed_harness(output, roster)
+        self.assertEqual({row["name"]: row["observed_s"] for row in result["cases"]}, {"one": .3, "two": .1})
+        for broken in ("null", "true", "-1", "NaN", "1e90"):
+            with self.subTest(broken=broken):
+                result = profile.timed_harness(output.replace("0.3}", broken + "}"), roster)
+                self.assertEqual(result["cases"][1], {"name": "one", "status": "passed"})
+        for damaged in (output.replace("two", "one"), output.splitlines()[0], output.replace("two", "new")):
+            with self.assertRaises(profile.ProfileError):
+                profile.timed_harness(damaged, roster)
 
 
 class SelectionTests(unittest.TestCase):
@@ -200,11 +204,18 @@ class TimingTests(unittest.TestCase):
         self.assertIn("| demo | 8.5000 | 8.0000–9.0000 | 2/5 |", markdown)
         self.assertEqual(len(report["runs"]), 5)
 
-    def test_serial_failure_retains_timings_only_for_passing_cases(self):
+    def test_attribution_retains_timings_only_for_passing_cases(self):
         binary = {"id": "demo", "cases": [case("slow"), case("failed"), case("ignored", ignored=True)]}
-        job = {"case": None, "exit_code": 101, "stdout_receipts": "sample.json",
-               "outer": {"cases": [{"name": "slow", "status": "passed", "observed_s": 10},
-                                   {"name": "failed", "status": "failed", "observed_s": 0.01}]}}
+        output = """{"type":"suite","event":"started","test_count":3}
+{"type":"test","event":"started","name":"slow"}
+{"type":"test","event":"ok","name":"slow","exec_time":10}
+{"type":"test","event":"started","name":"failed"}
+{"type":"test","event":"failed","name":"failed","exec_time":0.01}
+{"type":"test","event":"started","name":"ignored"}
+{"type":"test","event":"ignored","name":"ignored"}
+{"type":"suite","event":"failed","passed":1,"ignored":1,"failed":1,"measured":0,"filtered_out":0}
+"""
+        job = {"case": None, "exit_code": 101, "outer": profile.timed_harness(output, binary["cases"])}
         report = {"kind": "attribute", "status": "incomplete", "errors": [], "binaries": [binary],
                   "runs": [{"binaries": [{"id": "demo", "jobs": [job]}]}]}
         self.assertEqual(profile.timing_rows(report),

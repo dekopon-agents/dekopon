@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use dekopon_capability::HttpPathRule;
+use dekopon_capability::{HttpPathRule, SecretUseGrantError};
 use dekopon_core::{Redacted, SecretBytes, SecretSinkKind};
 use dekopon_test_support::LoopbackServer;
 
@@ -61,6 +61,34 @@ fn bound_credentials_fail_closed_on_structural_problems() {
     )
     .expect_err("control bytes are refused");
     assert!(!error.to_string().contains("tell-nobody"), "{error}");
+}
+
+#[test]
+fn only_bearer_and_anonymous_grants_can_name_subdomains() {
+    let host = "*.example.com";
+    for sink in [
+        SecretSinkKind::HttpBot,
+        SecretSinkKind::HttpHeader,
+        SecretSinkKind::HttpBasic,
+        SecretSinkKind::VmEgressProfile,
+        SecretSinkKind::VmPrecondition,
+    ] {
+        assert_eq!(
+            secret_grant(host, sink, None, "/").validate(),
+            Err(SecretUseGrantError::InvalidHosts {
+                hosts: vec![host.into()]
+            }),
+            "{sink:?}"
+        );
+    }
+    for sink in [SecretSinkKind::Nothing, SecretSinkKind::HttpBearer] {
+        assert_eq!(secret_grant(host, sink, None, "/").validate(), Ok(()));
+    }
+    let grant = secret_grant(host, SecretSinkKind::HttpBearer, None, "/");
+    let stored =
+        BoundCredential::secret_bearer(SecretBytes::new(b"fixture-bearer-token".to_vec()), &grant)
+            .unwrap();
+    assert!(!stored.matches("a.example.com", 443, "https"));
 }
 
 #[test]

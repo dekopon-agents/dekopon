@@ -31,13 +31,13 @@ use tracing::{Instrument as _, Span};
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
-    config::{LivenessMode, LivenessSettings},
     transport::{
         AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, InputRefusal,
         LivenessTarget, MediaRefusal, MessageId, OutboundReply, RateLimitRetry, ReplyTarget,
         SeenIds, SteerAck, TextUnit, TransportError, TransportEvent, TransportIdentity,
         TypingLease, bound_inbound, credential_client,
         limits::whatsapp::{ATTACHMENTS_PER_REPLY, MAX_CAPTION_CHARS, MAX_WHATSAPP_TEXT_CHARS},
+        receipt::{Attempt, Part, Receipt, Sending, text_parts},
         receive_span, record_conversation,
         webhook::{
             self, MAX_WEBHOOK_CONCURRENCY, VerifyFailure, WEBHOOK_REQUEST_TIMEOUT, content_free,
@@ -76,7 +76,6 @@ struct WebhookState {
     verify_token: Arc<Redacted<String>>,
     waba_id: String,
     phone_number_id: String,
-    native: bool,
     sender: Sender<QueuedDelivery, Refuse>,
     seen: Arc<Mutex<SeenIds>>,
     refusals: Arc<Mutex<RefusalLog>>,
@@ -184,7 +183,6 @@ impl WhatsappTransport {
         app_secret: String,
         verify_token: String,
         access_token: String,
-        liveness: LivenessSettings,
     ) -> Result<Self, TransportError> {
         let (sender, receiver) =
             dekopon_concurrency::Queue::refusing("whatsapp.deliveries", WEBHOOK_QUEUE);
@@ -210,7 +208,6 @@ impl WhatsappTransport {
                 verify_token: Arc::new(Redacted::new(verify_token)),
                 waba_id,
                 phone_number_id,
-                native: liveness.mode == LivenessMode::Native,
                 sender,
                 seen: Arc::new(Mutex::new("whatsapp.seen", SeenIds::new(RECENT_MESSAGES))),
                 refusals: Arc::new(Mutex::new("whatsapp.refusals", RefusalLog::new())),
@@ -398,7 +395,9 @@ async fn process_webhook(
     if messages.is_empty() {
         return content_free(StatusCode::OK);
     }
-    let permit_count = u32::try_from(messages.len()).expect("delivery bound fits u32");
+    let Ok(permit_count) = u32::try_from(messages.len()) else {
+        return refuse(state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE);
+    };
     let Ok(capacity) = state.queue_capacity.try_acquire_many(permit_count) else {
         return refuse(state, Refusal::Saturated, StatusCode::SERVICE_UNAVAILABLE);
     };
@@ -518,8 +517,21 @@ fn contacts_text(contacts: &Value) -> Result<String, ReceiveRefusal> {
     Ok(lines.join("\n"))
 }
 
-fn parse_message_content(message: &Value) -> Option<(&'static str, &'static str, Admission<'_>)> {
-    let content = match message.get("type").and_then(Value::as_str)? {
+fn trace_token(value: &str) -> &str {
+    if !value.is_empty()
+        && value.len() <= 100
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-/".contains(&byte))
+    {
+        value
+    } else {
+        UNKNOWN
+    }
+}
+
+fn parse_message_content(message: &Value) -> Option<(&str, &str, Admission<'_>)> {
+    let (kind, media, admission) = match message.get("type").and_then(Value::as_str)? {
         "text" => {
             let text = message.pointer("/text/body").and_then(Value::as_str)?;
             if text.trim().is_empty() {
@@ -527,7 +539,7 @@ fn parse_message_content(message: &Value) -> Option<(&'static str, &'static str,
             }
             (
                 "text",
-                UNKNOWN,
+                None,
                 Admission {
                     text: Cow::Borrowed(text),
                     asset: Ok(None),
@@ -536,62 +548,47 @@ fn parse_message_content(message: &Value) -> Option<(&'static str, &'static str,
         }
         "image" => {
             let image = &message["image"];
-            (
-                "image",
-                media::declared_mime(image),
-                media::inbound_image(image),
-            )
+            ("image", Some(image), media::inbound_image(image))
         }
         "document" => {
             let document = &message["document"];
             (
                 "document",
-                media::declared_mime(document),
+                Some(document),
                 media::inbound_document(document),
             )
         }
         "audio" => {
             let audio = &message["audio"];
-            (
-                "audio",
-                media::declared_mime(audio),
-                media::inbound_audio(audio),
-            )
+            ("audio", Some(audio), media::inbound_audio(audio))
         }
         "video" => {
             let video = &message["video"];
-            (
-                "video",
-                media::declared_mime(video),
-                media::inbound_video(video),
-            )
+            ("video", Some(video), media::inbound_video(video))
         }
         "sticker" => {
             let sticker = &message["sticker"];
-            (
-                "sticker",
-                media::declared_mime(sticker),
-                media::inbound_sticker(sticker),
-            )
+            ("sticker", Some(sticker), media::inbound_sticker(sticker))
         }
         "location" => (
             "location",
-            UNKNOWN,
+            None,
             Admission::described(location_text(&message["location"])),
         ),
         "contacts" => (
             "contacts",
-            UNKNOWN,
+            None,
             Admission::described(contacts_text(&message["contacts"])),
         ),
         "reaction" | "system" => return None,
-        _ => (
-            UNKNOWN,
-            UNKNOWN,
+        kind => (
+            trace_token(kind),
+            None,
             Admission::refused(ReceiveRefusal::Message(InputRefusal::Unsupported)),
         ),
     };
-    Some(content)
+    let declared_mime = media.map_or(UNKNOWN, |media| media::declared_mime(media, &admission));
+    Some((kind, declared_mime, admission))
 }
 
 fn parse_delivery(
@@ -656,7 +653,7 @@ fn parse_delivery(
                     || message.get("participant").is_some()
                 {
                     tracing::debug!(
-                        event = "gateway_message_ignored",
+                        name: "gateway.message.ignored",
                         transport = %state.name,
                         reason = "group-unsupported",
                         message.index = index,
@@ -665,10 +662,7 @@ fn parse_delivery(
                     continue;
                 }
                 if !canonical_whatsapp_message_id(id)
-                    || sender.is_empty()
-                    || sender.len() > 64
-                    || sender.starts_with('0')
-                    || !sender.bytes().all(|byte| byte.is_ascii_digit())
+                    || !valid_recipient(sender)
                     || own_number.as_deref() == Some(sender)
                 {
                     continue;
@@ -701,7 +695,9 @@ fn parse_delivery(
                 receipt.record("whatsapp.message.declared_mime", declared_mime);
                 receipt.record("whatsapp.message.disposition_reason", reason);
                 accepted.push(InboundMessage {
+                    comment: None,
                     control_text: None,
+                    request_name: None,
                     slack_private_follow: false,
                     slack_room_text: None,
                     trigger_instructions: None,
@@ -718,7 +714,7 @@ fn parse_delivery(
                     reply: ReplyTarget::WhatsApp {
                         recipient: sender.to_owned(),
                     },
-                    liveness: state.native.then(|| LivenessTarget::WhatsApp {
+                    liveness: Some(LivenessTarget::WhatsApp {
                         recipient: sender.to_owned(),
                         inbound_message_id: id.to_owned(),
                     }),
@@ -741,6 +737,13 @@ fn digits_only(value: &str) -> String {
         .filter(u8::is_ascii_digit)
         .map(char::from)
         .collect()
+}
+
+fn valid_recipient(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && !value.starts_with('0')
+        && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn canonical_whatsapp_message_id(value: &str) -> bool {
@@ -793,7 +796,12 @@ impl WhatsappDriver {
         )
     }
 
-    async fn send_text(&self, recipient: &str, body: &str) -> Result<(), TransportError> {
+    async fn send_text(
+        &self,
+        recipient: &str,
+        body: &str,
+        sending: &mut Sending<'_>,
+    ) -> Result<(), TransportError> {
         self.send_message(
             &json!({
                 "messaging_product": "whatsapp",
@@ -802,7 +810,7 @@ impl WhatsappDriver {
                 "type": "text",
                 "text": { "preview_url": false, "body": body }
             }),
-            RateLimitRetry::Once,
+            Some(sending),
         )
         .await
     }
@@ -810,11 +818,15 @@ impl WhatsappDriver {
     async fn send_message(
         &self,
         body: &Value,
-        retry: RateLimitRetry,
+        sending: Option<&mut Sending<'_>>,
     ) -> Result<(), TransportError> {
         let payload = axum::body::Bytes::from(body.to_string());
+        let footer = sending.as_deref().is_some_and(Sending::is_footer);
+        let retry = sending
+            .as_deref()
+            .map_or(RateLimitRetry::Never, Sending::retry);
         let value = self
-            .post(retry, || {
+            .post(retry, sending, || {
                 Ok(self
                     .http
                     .post(self.messages_url())
@@ -828,7 +840,11 @@ impl WhatsappDriver {
                 .and_then(Value::as_str)
                 .is_some_and(canonical_whatsapp_message_id)
         {
-            return Err(media::unreadable("message-acceptance"));
+            return Err(if footer {
+                TransportError::Response
+            } else {
+                media::unreadable("message-acceptance")
+            });
         }
         Ok(())
     }
@@ -836,21 +852,35 @@ impl WhatsappDriver {
     async fn post(
         &self,
         mut retry: RateLimitRetry,
+        mut sending: Option<&mut Sending<'_>>,
         request: impl Fn() -> Result<reqwest::RequestBuilder, reqwest::Error>,
     ) -> Result<Value, TransportError> {
+        let footer = sending.as_deref().is_some_and(Sending::is_footer);
+        let request_failed = if footer {
+            super::request_failed
+        } else {
+            media::request_failed
+        };
         loop {
-            let response = request()
-                .map_err(media::request_failed)?
-                .bearer_auth(self.access_token.expose())
-                .send()
-                .await
-                .map_err(media::request_failed)?;
+            let request = request()
+                .map_err(request_failed)?
+                .bearer_auth(self.access_token.expose());
+            let response = match sending.as_deref_mut() {
+                Some(part) => part.send(request).await,
+                None => request.send().await,
+            }
+            .map_err(request_failed)?;
             let status = response.status();
             let header = super::retry_after_header(&response);
             let body = super::reply_body(status, bounded_response(response).await)?;
             let error = &body["error"];
-            if status.is_success() && error.is_null() {
-                return Ok(body);
+            if status.is_success() {
+                if error.is_null() {
+                    return Ok(body);
+                }
+                if let Some(part) = sending.as_deref_mut() {
+                    part.mark(Attempt::Held);
+                }
             }
             let code = error["code"].as_i64();
             let throttled = status == StatusCode::TOO_MANY_REQUESTS
@@ -860,7 +890,18 @@ impl WhatsappDriver {
             if throttled && retry.wait(delay.or(header)).await {
                 continue;
             }
-            return Err(super::reply_refused(status, code));
+            if !footer {
+                dekopon_core::warn_event!(
+                    event: "gateway_reply_refused",
+                    class: "service",
+                    http.response.status_code = status.as_u16(),
+                    service_code = code
+                );
+            }
+            return Err(TransportError::ReplyRefused {
+                status: status.as_u16(),
+                service_code: code,
+            });
         }
     }
 }
@@ -937,7 +978,7 @@ impl WhatsappDriver {
                 "type": "reaction",
                 "reaction": { "message_id": inbound_message_id, "emoji": emoji }
             }),
-            RateLimitRetry::Never,
+            None,
         )
         .await
     }
@@ -976,64 +1017,91 @@ impl ChatDriver for WhatsappDriver {
         target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
+        let mut receipt = Receipt::of(&reply);
+        self.send(target, reply, &mut receipt).await
+    }
+
+    async fn send(
+        &self,
+        target: &ReplyTarget,
+        reply: OutboundReply,
+        receipt: &mut Receipt,
+    ) -> Result<(), TransportError> {
         let OutboundReply {
-            text,
+            mut text,
             images,
             footer,
             ..
         } = reply;
-        let suffix = footer.as_ref().map(|footer| format!("_{}_", footer.line()));
-        let media = super::hydration::classify_media(&images, media::Upload::classify)?;
-        let mut images = super::hydration::ImageQueue::new(images);
+        let mut suffix = footer.as_ref().map(|footer| format!("_{}_", footer.line()));
         let ReplyTarget::WhatsApp { recipient } = target else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
-        for (upload, length) in media.iter().zip(images.decoded_lengths().await?) {
-            upload.check_size(length)?;
+        if !valid_recipient(recipient) {
+            return Err(TransportError::Misaddressed);
         }
-        let caption_fits = media.first().is_some_and(media::Upload::accepts_caption)
-            && text.chars().count() <= MAX_CAPTION_CHARS;
-        let caption = suffix.as_deref().and_then(|suffix| {
-            crate::progress::Footer::caption(&text, suffix, MAX_CAPTION_CHARS, TextUnit::Scalar)
-        });
-        let caption_text = caption.as_deref().unwrap_or(&text);
-        let total = images.len();
-        let mut accepted = 0_usize;
-        let mut confirmed = 0_usize;
-        for upload in media {
-            let read = images.next().await.ok_or(TransportError::Response)?;
-            let (index, image) = match read {
-                Ok(read) => read,
-                Err(error) => {
-                    return Err(self.reply_failure(error, accepted, confirmed, accepted..total));
+        let mut accepted = 0;
+        if !images.is_empty() {
+            let with_footer = suffix.as_deref().and_then(|suffix| {
+                crate::progress::Footer::caption(&text, suffix, MAX_CAPTION_CHARS, TextUnit::Scalar)
+            });
+            let caption_text = with_footer.as_deref().unwrap_or(&text);
+            let mut files =
+                super::hydration::MediaQueue::prepare(images, receipt, |asset, image| {
+                    let upload = media::Upload::classify(asset, image)?;
+                    upload.check_size(image.decoded_len()?)?;
+                    Ok(upload)
+                })
+                .await?;
+            while let Some((index, (upload, image))) = files.next(receipt).await? {
+                let caption = (index == 0
+                    && upload.accepts_caption()
+                    && !caption_text.is_empty()
+                    && text.chars().count() <= MAX_CAPTION_CHARS)
+                    .then_some(caption_text);
+                let sending = receipt.sending(Part::File {
+                    index,
+                    caption: caption.map(|_| text.len()),
+                });
+                let result = self
+                    .send_media(recipient, caption, image, upload, sending)
+                    .await;
+                if result.is_ok() {
+                    accepted += 1;
+                    if caption.is_some() && with_footer.is_some() {
+                        suffix = None;
+                    }
                 }
-            };
-            let caption =
-                (caption_fits && index == 0 && !caption_text.is_empty()).then_some(caption_text);
-            if let Err(error) = self.send_media(recipient, caption, image, upload).await {
-                return Err(self.reply_failure(error, accepted, confirmed, accepted..total));
+                if let Err(error) = result
+                    && receipt
+                        .file_failed(index, error)
+                        .inspect_err(|error| self.reply_failure(error, accepted))?
+                        .is_break()
+                {
+                    break;
+                }
             }
-            accepted += 1;
-            if caption_fits {
-                confirmed = text.len();
+            receipt.remaining_text(&mut text)?;
+            if text.trim().is_empty() && suffix.is_none() {
+                return Ok(());
             }
         }
-        if caption_fits && (footer.is_none() || caption.is_some()) {
-            return Ok(());
-        }
-        for chunk in crate::progress::Footer::chunks(
-            if caption_fits { "" } else { &text },
+        for (index, (part, chunk)) in text_parts(
+            &text,
             suffix.as_deref(),
             MAX_WHATSAPP_TEXT_CHARS,
             TextUnit::Scalar,
-        ) {
-            if let Err(error) = self.send_text(recipient, &chunk.text).await {
-                return Err(self.reply_failure(error, accepted, confirmed, total..total));
-            }
-            accepted += 1;
-            confirmed = chunk.confirms;
+            accepted > 0,
+        )
+        .enumerate()
+        {
+            let mut sending = receipt.sending(part);
+            let result = self.send_text(recipient, &chunk, &mut sending).await;
+            sending
+                .finish(result)
+                .inspect_err(|error| self.reply_failure(error, accepted + index))?;
         }
-        (accepted > 0).then_some(()).ok_or(TransportError::Response)
+        Ok(())
     }
 
     fn typing(&self) -> Option<&dyn TypingLease> {
@@ -1090,7 +1158,6 @@ mod tests {
                 verify_token: Arc::new(Redacted::new("verify".to_owned())),
                 waba_id: "123".to_owned(),
                 phone_number_id: "456".to_owned(),
-                native: true,
                 sender,
                 seen: Arc::new(dekopon_concurrency::Mutex::new(
                     "whatsapp.seen",
@@ -1361,23 +1428,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn liveness_off_withholds_the_target_rather_than_the_capability() {
-        let mut state = state();
-        state.native = false;
-        let payload = json!({
-            "object": "whatsapp_business_account",
-            "entry": [{"id":"123","changes":[{"field":"messages","value":{
-                "messaging_product":"whatsapp","metadata":{"phone_number_id":"456"},
-                "contacts":[{"wa_id":"1603"}],
-                "messages":[{"id":"one","from":"1603","type":"text","text":{"body":"hello"}}]
-            }}]}]
-        });
-        let messages = parse_delivery(&state, &payload, &received()).expect("delivery");
-        assert_eq!(messages.len(), 1);
-        assert!(messages[0].liveness.is_none());
-    }
-
     #[tokio::test]
     async fn listener_failures_surface_and_reconnect_reuses_the_port() {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe bind");
@@ -1393,10 +1443,6 @@ mod tests {
             "secret".to_owned(),
             "verify".to_owned(),
             "access".to_owned(),
-            LivenessSettings {
-                mode: LivenessMode::Native,
-                ..LivenessSettings::default()
-            },
         )
         .expect("transport");
         assert!(blocked.connect().await.is_err());
@@ -1413,10 +1459,6 @@ mod tests {
             "secret".to_owned(),
             "verify".to_owned(),
             "access".to_owned(),
-            LivenessSettings {
-                mode: LivenessMode::Native,
-                ..LivenessSettings::default()
-            },
         )
         .expect("transport");
         running.connect().await.expect("listener starts");
@@ -1655,7 +1697,7 @@ mod tests {
         indicators: &str,
     ) -> crate::progress::ProgressInputs {
         use crate::{
-            config::{LivenessConfig, ResolvedLiveness},
+            config::LivenessConfig,
             progress::{ProgressDetail, ProgressInputs, Visibility},
             session::SessionCancellation,
         };
@@ -1669,10 +1711,7 @@ mod tests {
         let settings = serde_yaml::from_str::<LivenessConfig>(indicators)
             .expect("indicators")
             .settings();
-        let liveness = Arc::new(ResolvedLiveness {
-            settings,
-            ..ResolvedLiveness::default()
-        });
+
         ProgressInputs {
             turn: std::sync::Arc::default(),
             driver: Arc::new(driver(endpoint)),
@@ -1681,12 +1720,9 @@ mod tests {
             transport: message.transport,
             detail: ProgressDetail::Plain,
             settings,
-            keep_alive: liveness.keep_alive.clone(),
-            liveness,
             cancellation: SessionCancellation::new(),
             max_duration: None,
             visibility: Visibility::Normal,
-            answer: crate::progress::AnswerPlace::Progress,
             sign: None,
         }
     }
@@ -1705,18 +1741,13 @@ mod tests {
         let answer = || Terminal::Answered(OutboundReply::text("done"));
         let stop = Terminal::Stopped(StopCause::Cancelled(CancelSource::Operator));
         let failed = Terminal::Failed("failed".to_owned());
-        let working = ("mode: native\nreaction: { working: on }", true, true);
-        let only_reactions = (
-            "mode: native\ntyping: off\nreaction: { working: on }",
-            true,
-            false,
-        );
-        let defaults = ("mode: native", false, true);
+        let working = ("reaction: { working: on }", true, true);
+        let defaults = ("{}", false, true);
         for (id, (config, marking, typing), terminal, expected, refuse) in [
             ("wamid.answer", working, answer(), "done", false),
             ("wamid.stop", working, stop, STOPPED_REPLY, false),
             ("wamid.failed", working, failed, "failed", false),
-            ("wamid.refused", only_reactions, answer(), "done", true),
+            ("wamid.refused", working, answer(), "done", true),
             ("wamid.default", defaults, answer(), "done", false),
         ] {
             let capture = CaptureLayer::workspace();
@@ -1780,7 +1811,7 @@ mod tests {
             let failures = capture.events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_progress_rendered"),
+                    ("message", "gateway.progress.rendered"),
                     ("primitive", "reaction"),
                     ("outcome", "error"),
                 ],

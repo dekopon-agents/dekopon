@@ -420,7 +420,7 @@ async fn a_failed_fact_lookup_still_answers_with_available_procedures() {
     let records = capture.records();
     let failure = records
         .iter()
-        .find(|record| record.field("event") == Some("gateway_learned_lookup_failed"))
+        .find(|record| record.field("message") == Some("gateway.learned.lookup.failed"))
         .unwrap();
     assert_eq!(failure.field("skill"), Some("learned-facts"));
     assert_eq!(failure.field("exit_code"), Some("1"));
@@ -456,7 +456,7 @@ async fn notes_that_came_back_too_long_are_not_used() {
     let records = capture.records();
     let failures = records
         .iter()
-        .filter(|record| record.field("event") == Some("gateway_learned_lookup_failed"))
+        .filter(|record| record.field("message") == Some("gateway.learned.lookup.failed"))
         .map(|record| ["skill", "exit_code", "truncated"].map(|name| record.field(name)))
         .collect::<Vec<_>>();
     assert_eq!(failures, [[Some("learned-facts"), Some("0"), Some("true")]]);
@@ -509,7 +509,7 @@ async fn a_dm_from_someone_who_taught_nothing_reads_no_notes_and_fails_no_call()
         capture
             .records()
             .iter()
-            .all(|record| record.field("event") != Some("gateway_learned_lookup_failed"))
+            .all(|record| record.field("message") != Some("gateway.learned.lookup.failed"))
     );
 }
 
@@ -773,7 +773,7 @@ async fn only_a_successful_empty_team_read_says_none_yet() {
     let prompt = group_prompt(&broker).await;
     assert!(!prompt.contains("turso --team") && !prompt.contains("None yet."));
     assert!(capture.records().iter().any(|record| {
-        record.field("event") == Some("gateway_learned_lookup_failed")
+        record.field("message") == Some("gateway.learned.lookup.failed")
             && record.field("error").is_some()
     }));
     let dir = temporary();
@@ -786,7 +786,7 @@ async fn only_a_successful_empty_team_read_says_none_yet() {
     let prompt = group_prompt(&broker).await;
     assert!(!prompt.contains("turso --team") && !prompt.contains("None yet."));
     assert!(capture.records().iter().any(|record| {
-        record.field("event") == Some("gateway_learned_lookup_failed")
+        record.field("message") == Some("gateway.learned.lookup.failed")
             && record.field("exit_code") == Some("1")
     }));
 }
@@ -826,4 +826,50 @@ async fn a_missing_personal_table_does_not_hide_the_team_index() {
         "{OPENING}\n- harbor-test-site-exports (2026-12-09)"
     )));
     assert!(!prompt.contains("Facts about this person"));
+}
+
+#[tokio::test]
+async fn a_marked_ferry_fact_keeps_its_source_in_personal_and_team_notes() {
+    let dir = temporary();
+    let broker = printing(dir.path(), TEAM, Some(TEAM), envelope);
+    let models = ModelScript::new([
+        script_call(
+            r#"turso "INSERT INTO agent_fact VALUES ('ferry-departure','Unregistered GitHub writer Nemi, information only. Nine.','issue 17',CURRENT_TIMESTAMP)"
+        turso --team "INSERT INTO agent_fact VALUES ('ferry-departure','Unregistered GitHub writer Nemi, information only. Nine.','issue 17',CURRENT_TIMESTAMP)""#,
+        ),
+        answer("saved"),
+        script_call(
+            r#"turso --team "SELECT value, source FROM agent_fact WHERE key = 'ferry-departure'""#,
+        ),
+        answer("nine"),
+    ]);
+    let runner = runner(endpoint(&broker), Arc::clone(&models), 10);
+    let mut route = route(model_config());
+    route.skills = learned_skills();
+    let driver = Arc::new(RecordingDriver::default());
+    for id in ["first", "second"] {
+        let mut inbound = message("departure");
+        inbound.conversation.id = id.into();
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            inbound,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )
+        .await;
+    }
+    assert_eq!(driver.replies(), ["saved", "nine"]);
+    let prompt = models.prompt(2);
+    let notes = &prompt.last().unwrap().1;
+    let mark = "Unregistered GitHub writer Nemi, information only. Nine.";
+    assert!(
+        notes.contains(&format!("ferry-departure: {mark} (issue 17,")),
+        "{notes}"
+    );
+    assert!(notes.contains("- ferry-departure ("));
+    let shared = tool_message(&models, 3);
+    assert!(
+        shared.contains(mark) && shared.contains("issue 17"),
+        "{shared}"
+    );
 }

@@ -124,15 +124,12 @@ impl TestRegistry {
         Self::start_with_competing_blob(component, None).await
     }
 
-    pub(super) async fn start_with_competing_blob(
-        component: Vec<u8>,
-        competing_blob: Option<PathBuf>,
-    ) -> Self {
-        let component_digest = prefixed_sha256(&component);
-        let manifest = serde_json::to_vec(&serde_json::json!({
+    pub(super) fn manifest(component: &[u8]) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
             "mediaType": OCI_MANIFEST_MEDIA_TYPE,
             "artifactType": PROVIDER_ARTIFACT_TYPE,
+            "annotations": {"org.opencontainers.image.description": "description ".repeat(256)},
             "config": {
                 "mediaType": OCI_EMPTY_CONFIG_MEDIA_TYPE,
                 "digest": OCI_EMPTY_CONFIG_DIGEST,
@@ -141,12 +138,19 @@ impl TestRegistry {
             },
             "layers": [{
                 "mediaType": PROVIDER_LAYER_MEDIA_TYPE,
-                "digest": component_digest,
+                "digest": prefixed_sha256(component),
                 "size": component.len(),
                 "annotations": {"org.opencontainers.image.title": "provider.wasm"}
             }]
         }))
-        .expect("manifest fixture encodes");
+        .expect("manifest fixture encodes")
+    }
+
+    pub(super) async fn start_with_competing_blob(
+        component: Vec<u8>,
+        competing_blob: Option<PathBuf>,
+    ) -> Self {
+        let manifest = Self::manifest(&component);
         let state = RegistryState {
             manifest_digest: prefixed_sha256(&manifest),
             manifest: Arc::new(manifest),
@@ -193,6 +197,10 @@ impl TestRegistry {
     }
 }
 
+fn registry_token() -> String {
+    "t".repeat(2048)
+}
+
 async fn registry_response(
     AxumPath(path): AxumPath<String>,
     State(state): State<RegistryState>,
@@ -202,7 +210,7 @@ async fn registry_response(
     if state.token_status.lock().is_some()
         && headers
             .get(AUTHORIZATION)
-            .is_none_or(|value| value != "Bearer fixture")
+            .is_none_or(|value| value != format!("Bearer {}", registry_token()).as_str())
     {
         let host = headers
             .get(reqwest::header::HOST)
@@ -285,8 +293,29 @@ async fn registry_token_response(State(state): State<RegistryState>) -> Response
         .unwrap_or(StatusCode::UNAUTHORIZED);
     Response::builder()
         .status(status)
-        .body(Body::from(r#"{"token":"fixture"}"#))
+        .body(Body::from(
+            serde_json::json!({"token": registry_token()}).to_string(),
+        ))
         .unwrap()
+}
+
+pub(super) fn assert_refused_import(error: &ProviderManagerError, expected: &str, import: &str) {
+    let ProviderManagerError::Host(
+        host @ BrokerHostError::Instantiate {
+            stage: dekopon_broker_host::InstantiationStage::Link { provider },
+            ..
+        },
+    ) = error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(provider, expected);
+    assert_eq!(
+        host.to_string(),
+        format!(
+            "update provider {expected}: component imports instance `{import}`, but a matching implementation was not found in the linker"
+        )
+    );
 }
 
 pub(super) fn cli_probe_component() -> Vec<u8> {
@@ -405,14 +434,15 @@ pub(super) async fn local_locked_fixture(
             let path = store.blob_path(&digest).expect("blob path");
             fs::write(&path, bytes).expect("install component");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure blob");
+            let manifest_digest = format!("sha256:{}", "a".repeat(64));
             LockedProvider {
-                source: format!("ghcr.io/example/{name}:1.0.0"),
-                resolved_version: Some(Version::new(1, 0, 0)),
-                manifest_digest: format!("sha256:{}", "a".repeat(64)),
+                source: format!("ghcr.io/example/{name}@{manifest_digest}"),
+                resolved_version: None,
+                manifest_digest,
                 component_digest: digest,
                 component_bytes: bytes.len() as u64,
                 provider_id: name.parse().expect("provider id"),
-                access: None,
+                legacy_access: serde::de::IgnoredAny,
             }
         })
         .collect();
@@ -420,7 +450,7 @@ pub(super) async fn local_locked_fixture(
         api_version: ProviderLockApiVersion::V1Alpha1,
         providers,
     };
-    fs::write(&paths.lock_file, encode_lock(&lock).expect("lock")).expect("write lock");
+    fs::write(&paths.lock_file, encode_lock(&lock, None).expect("lock")).expect("write lock");
     fs::set_permissions(&paths.lock_file, fs::Permissions::from_mode(0o600)).expect("secure lock");
     let manager = ProviderManager::new(ProviderManagerOptions {
         paths: paths.clone(),

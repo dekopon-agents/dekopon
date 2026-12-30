@@ -103,7 +103,11 @@ fn a_computed_whole_number_prints_without_a_fraction_and_a_written_one_as_writte
             "50000000000000010\n50000000000000010",
         ),
         ("-0.0", "'., 1.5'", "-0.0\n1.5"),
-        ("100000000000000000000", ".", "1e+20"),
+        (
+            "100000000000000000001",
+            "'., .+0'",
+            "100000000000000000001\n1e+20",
+        ),
         ("9007199254740993", ".", "9007199254740993"),
         (r#"{"v":1.0}"#, "-c .", r#"{"v":1.0}"#),
         ("1.0", r#"-r '., "\(.)", tojson, .+0'"#, "1.0\n1.0\n1.0\n1"),
@@ -113,6 +117,250 @@ fn a_computed_whole_number_prints_without_a_fraction_and_a_written_one_as_writte
         assert_eq!(outcome.output, expected, "{input} | {arguments}");
         assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
     }
+}
+
+#[test]
+fn row_filters_match_jq_1_7_for_text_numbers_and_interpolation() {
+    for (script, expected) in [
+        (
+            r#"echo '[{"number":1,"title":"Hi"},{"number":2,"title":"Bye"}]' | jq -r '.[] | [.number, .title] | @tsv'"#,
+            "1\tHi\n2\tBye",
+        ),
+        (
+            r#"echo '["a\tb\nc\rd\\e,f\"g","é"]' | jq -r '@tsv, @csv'"#,
+            "a\\tb\\nc\\rd\\\\e,f\"g\té\n\"a\tb\nc\rd\\e,f\"\"g\",\"é\"",
+        ),
+        (
+            r#"echo '"\"x\"" "y\"\"z"' > rows; jq -sr '@csv' rows"#,
+            r#""""x""","y""""z""#,
+        ),
+        (
+            r#"echo '[null,true,false,98765432109876543210,1.20,-0,4,"",null]' | jq -r '.[6] /= 2 | @tsv, @csv'"#,
+            concat!(
+                "\ttrue\tfalse\t98765432109876543210\t1.20\t-0\t2\t\t\n",
+                ",true,false,98765432109876543210,1.20,-0,2,\"\","
+            ),
+        ),
+        (
+            r#"jq -n '[1,"a"] | @tsv, @csv'"#,
+            "\"1\\ta\"\n\"1,\\\"a\\\"\"",
+        ),
+        (
+            r#"jq -nr '[[],[1,"a"]] | .[] | @tsv, @csv'"#,
+            "\n\n1\ta\n1,\"a\"",
+        ),
+        (
+            r#"echo '{"x":[1,2],"y":["a,b","c"]}' | jq -r '@tsv "pre\(.x)/\(.y)post", @csv "pre\(.x)/\(.y)post"'"#,
+            "pre1\t2/a,b\tcpost\npre1,2/\"a,b\",\"c\"post",
+        ),
+        (
+            r#"echo '[["ok"],[1,[2]],["next"]]' | jq -r '.[] | try @tsv catch .'"#,
+            "ok\narray ([2]) is not valid in a csv row\nnext",
+        ),
+    ] {
+        let outcome = Interpreter::new(Limits::default(), shell_threads()).run(script, &Invoker);
+        assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn invalid_rows_exit_one_with_jq_1_7_reasons() {
+    for format in ["tsv", "csv"] {
+        for (input, reason) in [
+            (json!([1, [2]]), "array ([2]) is not valid in a csv row"),
+            (
+                json!([1,{"k":"hi"}]),
+                r#"object ({"k":"hi"}) is not valid in a csv row"#,
+            ),
+            (
+                json!([1,{"id":1234567890}]),
+                r#"object ({"id":12345...) is not valid in a csv row"#,
+            ),
+            (
+                json!(null),
+                &format!("null (null) cannot be {format}-formatted, only array"),
+            ),
+            (
+                json!("foo"),
+                &format!(r#"string ("foo") cannot be {format}-formatted, only array"#),
+            ),
+            (
+                json!({}),
+                &format!("object ({{}}) cannot be {format}-formatted, only array"),
+            ),
+            (
+                json!(true),
+                &format!("boolean (true) cannot be {format}-formatted, only array"),
+            ),
+        ] {
+            let outcome = filter(&format!("@{format}"), input);
+            assert_eq!(outcome.exit_code.get(), 1, "{format}: {outcome:?}");
+            assert_eq!(outcome.output, format!("jq: {}", json!(reason)));
+        }
+        let outcome = filter(&format!(r#"@{format} "pre\(.x)post""#), json!({"x":5}));
+        assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
+        assert_eq!(
+            outcome.output,
+            format!(r#"jq: "number (5) cannot be {format}-formatted, only array""#)
+        );
+    }
+}
+
+#[test]
+fn number_spellings_survive_selection_slurp_and_text_conversion() {
+    let document = r#"{"v":1.10,"id":100000000000000000001}"#;
+    let numbers = "[-0,1.10,1e3,1.20E-04,100000000000000000001]";
+    for (script, expected) in [
+        (format!("echo '{document}' | jq -c .").as_str(), document),
+        (&format!("echo '{document}' | jq .v"), "1.10"),
+        (
+            "echo '-0 1.10 1e3 1.20E-04 100000000000000000001' > doc; jq -s . doc",
+            numbers,
+        ),
+        (&format!("jq -nc '{numbers}'"), numbers),
+        (
+            "jq -nc '[100000000000000000001 + 0, 9007199254740993-0]'",
+            "[1e+20,9007199254740993]",
+        ),
+        (
+            r#"jq -nc '"100000000000000000001" | tonumber + 0'"#,
+            "1e+20",
+        ),
+        (
+            "jq -nc '[100000000000000000001,0,1.10] | .[0] += .[1]'",
+            "[1e+20,0,1.10]",
+        ),
+        ("jq -nc '[100000000000000000001,1] | add'", "1e+20"),
+        ("jq -nc '[1.10,2] | .[-0], .[-0:]'", "1.10\n[1.10,2]"),
+        (&format!(r#"jq -nc '"{numbers}" | fromjson'"#), numbers),
+        (r#"jq -nc '"1.10 -0 1e3" | fromjson'"#, "1.10\n-0\n1e3"),
+        (&format!("echo '{numbers}' | jq -r tojson"), numbers),
+        (&format!(r#"echo '{numbers}' | jq -r '"\(.)"'"#), numbers),
+        (
+            r#"jq -nc '[" -0 ", "1.10", "1e3", "1.20E-04", "100000000000000000001"] | map(tonumber)'"#,
+            numbers,
+        ),
+        (
+            r#"echo '[1.10,1e3]' | jq -c 'map(tonumber) | [., map(.+0)]'"#,
+            "[[1.10,1e3],[1.1,1000]]",
+        ),
+    ] {
+        let outcome = Interpreter::new(Limits::default(), shell_threads()).run(script, &Invoker);
+        assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn selecting_a_long_id_distinguishes_adjacent_integers() {
+    let ids = "[100000000000000000001,100000000000000000002]";
+    for source in [
+        ".",
+        ids,
+        &format!(r#""{ids}" | fromjson"#),
+        r#"["100000000000000000001","100000000000000000002"] | map(tonumber)"#,
+        r##""# ids\n[100000000000000000001,100000000000000000002]" | fromjson"##,
+    ] {
+        let script =
+            format!("echo '{ids}' | jq -c '{source} | map(select(. == 100000000000000000002))'");
+        let outcome = Interpreter::new(Limits::default(), shell_threads()).run(&script, &Invoker);
+        assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+        assert_eq!(outcome.output, "[100000000000000000002]", "{script}");
+    }
+}
+
+#[test]
+fn negation_calculates_a_value_but_a_signed_literal_keeps_its_spelling() {
+    for (source, expected) in [
+        ("map(-.)", "[-1.1]"),
+        ("[-1.10]", "[-1.10]"),
+        ("[-10000000000000000001]", "[-10000000000000000001]"),
+        ("[1.10,-1.10] | map(abs)", "[1.1,1.1]"),
+        (r#"map(-. | tostring)"#, r#"["-1.1"]"#),
+        ("[.[] as $x | -$x, -(-$x)]", "[-1.1,1.1]"),
+    ] {
+        let script = format!("echo '[1.10]' | jq -c '{source}'");
+        let outcome = Interpreter::new(Limits::default(), shell_threads()).run(&script, &Invoker);
+        assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn signed_and_padded_conversions_produce_valid_json() {
+    for conversion in ["tonumber", "fromjson"] {
+        let outcome = filter(
+            &format!("map({conversion}) | ., (tojson | fromjson)"),
+            json!(["+1.10", "008.30", "000123456789012345678901", "-00.20"]),
+        );
+        assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
+        let expected = "[1.10,8.30,123456789012345678901,-0.20]";
+        assert_eq!(outcome.output, format!("{expected}\n{expected}"));
+    }
+    let nested = filter(
+        "fromjson | tojson",
+        json!("[# comment\n-0, +1.10, {\"v\": 008.30}, 100000000000000000001]"),
+    );
+    assert_eq!(nested.exit_code.get(), 0, "{nested:?}");
+    assert_eq!(
+        nested.output,
+        r#""[-0,1.10,{\"v\":8.30},100000000000000000001]""#
+    );
+    let extended = filter(
+        "fromjson | [(.[0] | length), .[1:][]]",
+        json!(r#"[b"\x61", 1.10, -0]"#),
+    );
+    assert_eq!(extended.exit_code.get(), 0, "{extended:?}");
+    assert_eq!(extended.output, "[1,1.10,-0]");
+}
+
+#[test]
+fn tonumber_requires_one_number_before_yielding_anything() {
+    for text in [
+        "", "  ", "\n\r", "#x", "abc", "2 3", "100%", "0x10", "2 #x", "true", "[2]", "2e", "1.2.3",
+    ] {
+        let outcome = filter("tonumber", json!(text));
+        assert_eq!(outcome.exit_code.get(), 1, "{text:?}: {outcome:?}");
+        assert_eq!(
+            outcome.output,
+            format!(
+                "jq: {}",
+                json!(format!(
+                    "tonumber expects one number, for example 1.10, got {}",
+                    json!(text)
+                ))
+            ),
+            "{text:?}"
+        );
+    }
+    let outcome = filter("map(tonumber)", json!(["1", "", "2"]));
+    assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
+    assert_eq!(
+        outcome.output,
+        r#"jq: "tonumber expects one number, for example 1.10, got \"\"""#
+    );
+}
+
+#[test]
+fn malformed_json_reports_the_position_in_the_original_stream() {
+    let invalid = Interpreter::new(Limits::default(), shell_threads())
+        .run("echo '{\"a\":1,}' | jq .", &Invoker);
+    assert_eq!(invalid.exit_code.get(), 2, "{invalid:?}");
+    assert_eq!(
+        invalid.output,
+        "jq: invalid JSON input: string expected at line 1 column 8"
+    );
+    let invalid = filter("fromjson", json!("1 2x"));
+    assert_eq!(invalid.exit_code.get(), 1, "{invalid:?}");
+    assert_eq!(
+        invalid.output,
+        "1\n2\njq: \"cannot parse \\\"1 2x\\\" as JSON: byte offset 3: value expected\""
+    );
+    let deep = format!("# comment\n{}0{}", "[".repeat(150), "]".repeat(150));
+    let caught = filter("try fromjson catch false", json!(deep));
+    assert_eq!(caught.exit_code.get(), 0, "{caught:?}");
+    assert_eq!(caught.output, "false");
 }
 
 #[test]
@@ -163,6 +411,15 @@ fn string_results_are_quoted_unless_raw_output_is_requested() {
 
 #[test]
 fn invalid_json_input_has_status_two_even_after_a_valid_result() {
+    for text in ["01", "2x", "1.", "2e-", &"[".repeat(150)] {
+        let invalid = Interpreter::new(Limits::default(), shell_threads())
+            .run(&format!("echo '{text}' | jq ."), &Invoker);
+        assert_eq!(invalid.exit_code.get(), 2, "{text}: {invalid:?}");
+        assert!(
+            invalid.output.starts_with("jq: invalid JSON input:"),
+            "{invalid:?}"
+        );
+    }
     for flag in ["", "-s "] {
         let invalid = Interpreter::new(Limits::default(), shell_threads())
             .run(&format!("printf '1\\nnot json' | jq {flag}."), &Invoker);
@@ -225,7 +482,7 @@ fn raw_output_decodes_strings_and_leaves_every_other_result_as_it_is() {
             &Invoker,
         )
     };
-    let rest = format!("{object}\n[\"x\"]\nnull\n1.5\n1e+20\n-0.0");
+    let rest = format!("{object}\n[\"x\"]\nnull\n1.50\n1e20\n-0.0");
     assert_eq!(run("-r").output, format!("a\n\"é\n{rest}\n"));
     assert_eq!(run("-c").output, format!("\"a\\n\\\"é\"\n{rest}\n\"\""));
 }
@@ -361,7 +618,15 @@ fn non_json_values_and_deep_outputs_are_refused() {
 
 #[test]
 fn host_filters_are_missing_and_halt_ends_only_its_jq() {
-    for source in ["env", "now", "halt", "halt(3)", ".[", "no_such_function"] {
+    for source in [
+        "env",
+        "now",
+        "halt",
+        "halt(3)",
+        ".[",
+        "no_such_function",
+        "_main",
+    ] {
         let outcome = filter(source, json!({}));
         assert_eq!(outcome.exit_code.get(), 1, "{source}: {outcome:?}");
     }
@@ -596,7 +861,17 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
     let help = run("jq --help");
     assert_eq!(help.exit_code.get(), 0, "{help:?}");
     let help = help.output;
+    let (_, refused) = help.split_once("Refused:").expect("refused filters");
+    assert!(
+        !refused.contains("@tsv") && !refused.contains("@csv"),
+        "{help}"
+    );
+    let largest = r#"echo '[{"value":1e3},{"value":5}]' | jq 'max_by(.value)'"#;
+    let row = r#"echo '[1,"a"]' | jq -r '@tsv'"#;
+    let negate = "jq -n '100000000000000000001 | -.'";
     let cases = [
+        (largest, largest, 0, Exactly(r#"{"value":1e3}"#)),
+        (row, row, 0, Exactly("1\ta")),
         (
             "each JSON result prints on one line, with or without -c",
             "echo '{\"a\": [1, 2]}' | jq .",
@@ -610,10 +885,17 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
             Exactly("{\"a\":[1,2]}"),
         ),
         (
-            "100000000000000000001 prints 1e+20",
-            "jq -n 100000000000000000001",
+            "calculations can lose precision",
+            "jq -n '100000000000000000001 / 1'",
             0,
             Exactly("1e+20"),
+        ),
+        ("negation can round large IDs", negate, 0, Exactly("-1e+20")),
+        (
+            "regex classes and case-insensitive matching are ASCII-only",
+            r#"jq -nc '"É" | [test("[[:alpha:]]"), test("\\w"), test("é";"i")]'"#,
+            0,
+            Exactly("[false,false,false]"),
         ),
         (
             "debug and stderr print nothing extra",
@@ -662,18 +944,6 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
             "jq -n '$ENV'",
             1,
             Saying("undefined variable \"$ENV\""),
-        ),
-        (
-            "@csv",
-            "jq -n '[1] | @csv'",
-            1,
-            Saying("undefined filter \"@csv\""),
-        ),
-        (
-            "@tsv",
-            "jq -n '[1] | @tsv'",
-            1,
-            Saying("undefined filter \"@tsv\""),
         ),
         (
             "IN",

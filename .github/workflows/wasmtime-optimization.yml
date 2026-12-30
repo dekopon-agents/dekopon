@@ -27,7 +27,7 @@ permissions:
 
 concurrency:
   group: wasmtime-optimization-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  queue: max
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -35,16 +35,19 @@ env:
 
 jobs:
   wasmtime_optimization:
-    name: Wasmtime optimization (${{ matrix.os }})
+    name: Wasmtime optimization (${{ matrix.os }}, ${{ matrix.package }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
+        package: ${{ fromJSON(github.event_name == 'pull_request' && '["dekopon-broker-host", "dekopon-broker", "dekopon-brokerd"]' || '["all"]') }}
         os: ${{ fromJSON(inputs.runners || '["ubuntu-24.04", "ubuntu-24.04-arm"]') }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install
       - name: Select the optimized dependency lock
@@ -66,7 +69,38 @@ jobs:
       - name: Fetch released provider fixtures and build the gateway's two
         run: ci/fetch-external-provider-components.sh examples/providers
       - name: Test optimized broker and component host
-        run: cargo --config .cargo/wasmtime-optimization.toml test --locked -p dekopon-broker-host -p dekopon-broker -p dekopon-brokerd --all-features
-      - name: Build optimized release CLIs
-        if: github.event_name != 'pull_request'
-        run: cargo --config .cargo/wasmtime-optimization.toml build --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console
+        shell: bash
+        env:
+          PACKAGE: ${{ matrix.package }}
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          suite=(cargo --config .cargo/wasmtime-optimization.toml test --locked --all-features)
+          timed() {
+            local group=$1
+            shift
+            python3 scripts/shard-tests.py cargo --group "$group" --output "$RUNNER_TEMP/times" "${suite[@]}" "$@"
+          }
+          case "$PACKAGE" in
+            all) "${suite[@]}" -p dekopon-broker-host -p dekopon-broker -p dekopon-brokerd ;;
+            dekopon-brokerd)
+              suite+=(-p "$PACKAGE")
+              "${suite[@]}" --no-run
+              timed "$PACKAGE-units" --lib --bins &
+              units=$!
+              status=0
+              timed "$PACKAGE-integration" --test '*' || status=$?
+              wait "$units" || status=$?
+              timed "$PACKAGE-docs" --doc
+              exit "$status"
+              ;;
+            *) timed "$PACKAGE" -p "$PACKAGE" ;;
+          esac
+      - name: Save optimized test timings
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: timing-${{ matrix.package }}
+          path: ${{ runner.temp }}/times/*.json
+          overwrite: true
+          retention-days: 7

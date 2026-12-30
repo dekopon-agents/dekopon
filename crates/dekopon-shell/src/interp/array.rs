@@ -265,13 +265,19 @@ pub(super) fn resolve(name: &str, index: i64, length: usize) -> Result<usize, Co
 }
 
 impl Evaluator<'_> {
+    pub(super) fn subscript_text(&mut self, word: &Word) -> Result<String, CommandFailure> {
+        Ok(joined(
+            self.expand_word_with(word, ExpansionOutput::Legacy)?,
+        ))
+    }
+
     pub(super) fn subscript(
         &mut self,
         name: &str,
         word: &Word,
         on_text: Option<TextAccess>,
     ) -> Result<i64, CommandFailure> {
-        let text = joined(self.expand_word_with(word, ExpansionOutput::Legacy)?);
+        let text = self.subscript_text(word)?;
         if text.trim().is_empty() {
             return Err(bad_subscript(name, &text));
         }

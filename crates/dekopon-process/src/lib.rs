@@ -16,7 +16,8 @@ mod tree;
 mod usage;
 pub use threads::{ShellThreads, ThreadName, ThreadPermit};
 pub use tree::{
-    AssetChange, CallBudget, JobAssets, Lender, ProcessLink, Shortfall, StopNotice, TreeContext,
+    AssetChange, CallBudget, CommandError, CommandSummary, JobArtifacts, Lender, ProcessLink,
+    RecordCommand, RecordFailure, ScriptOrigin, Shortfall, StopNotice, TreeContext,
 };
 pub use usage::{UsageMeter, UsageTotal};
 
@@ -117,7 +118,10 @@ mod exit;
 mod job;
 pub mod pipe;
 pub use exit::ExitCode;
-pub use job::{JobId, JobOutcome, JobState, JobSummary, SubagentId, SubagentSummary};
+pub use job::{
+    JobId, JobOutcome, JobState, JobSummary, SubagentDetails, SubagentHandle, SubagentId,
+    SubagentLimit, SubagentNotes, SubagentReport, SubagentSummary, SubagentTurn,
+};
 
 #[cfg(test)]
 mod tests;

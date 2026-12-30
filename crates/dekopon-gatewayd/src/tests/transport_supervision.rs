@@ -1,7 +1,7 @@
 use super::*;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
-pub(super) type ServiceInput = Result<InboundMessage, Instant>;
+pub(super) type ServiceInput = Result<TransportEvent, Instant>;
 
 pub(super) struct FakeTransport {
     name: String,
@@ -57,7 +57,7 @@ impl ChatTransport for FakeTransport {
     fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {
         Box::pin(async move {
             match self.inbound.recv().await.ok_or(TransportError::Closed)? {
-                Ok(message) => Ok(TransportEvent::Message(Box::new(message))),
+                Ok(event) => Ok(event),
                 Err(until) => {
                     self.offline_until = Some(until);
                     Err(TransportError::Closed)
@@ -87,7 +87,9 @@ async fn a_reader_that_stops_because_the_daemon_stopped_is_not_a_dead_transport(
     ));
     drop(received);
     sender
-        .try_send(Ok(message("nobody is listening")))
+        .try_send(Ok(TransportEvent::Message(Box::new(message(
+            "nobody is listening",
+        )))))
         .expect("fixture accepts a message");
     reader
         .await
@@ -224,7 +226,9 @@ async fn exercise_outage(
     others: &mpsc::Sender<ServiceInput>,
     healthy: &RecordingDriver,
 ) {
-    people.try_send(Ok(message("hello"))).expect("sent");
+    people
+        .try_send(Ok(TransportEvent::Message(Box::new(message("hello")))))
+        .expect("sent");
     wait_for_reply(driver, 1).await;
     let outage = Duration::from_secs(5 * 3600);
     let online = Instant::now() + outage;
@@ -235,7 +239,9 @@ async fn exercise_outage(
         wait_for_reply(healthy, index + 1).await;
     }
     sleep_until(online).await;
-    people.try_send(Ok(message("back?"))).expect("sent");
+    people
+        .try_send(Ok(TransportEvent::Message(Box::new(message("back?")))))
+        .expect("sent");
     wait_for_reply(driver, 2).await;
 }
 
@@ -311,7 +317,7 @@ async fn serve_while(
 fn to_peer(text: &str) -> ServiceInput {
     let mut request = message(text);
     request.transport = "peer".into();
-    Ok(request)
+    Ok(TransportEvent::Message(Box::new(request)))
 }
 
 #[tokio::test(start_paused = true)]
@@ -339,7 +345,8 @@ async fn a_service_refused_at_start_stays_down_while_a_healthy_one_answers() {
     let http = spawn_http_mock(|_, _| json!({"ok": false, "error": "invalid_auth"}));
     let (others, peer) = FakeTransport::new("peer");
     let healthy = Arc::clone(&peer.driver);
-    let down = || capture.events_where("dekopon_gatewayd", &[("event", "gateway_transport_down")]);
+    let down =
+        || capture.events_where("dekopon_gatewayd", &[("message", "gateway.transport.down")]);
     serve_while(
         vec![Box::new(slack(&http.base)), Box::new(peer)],
         &["still here"],
@@ -382,17 +389,19 @@ async fn a_service_that_connects_after_eleven_failures_serves_beside_a_healthy_o
             others.try_send(to_peer("anyone there?")).expect("sent");
             wait_for_reply(&healthy, 1).await;
             sleep(Duration::from_secs(330)).await;
-            people.try_send(Ok(message("and you?"))).expect("sent");
+            people
+                .try_send(Ok(TransportEvent::Message(Box::new(message("and you?")))))
+                .expect("sent");
             wait_for_reply(&driver, 1).await;
         },
     )
     .await;
     assert_eq!(healthy.replies(), ["meanwhile"]);
     assert_eq!(driver.replies(), ["at last"]);
-    for event in ["gateway_transport_down", "gateway_transport_recovered"] {
+    for event in ["gateway.transport.down", "gateway.transport.recovered"] {
         let lines = capture.events_where(
             "dekopon_gatewayd",
-            &[("event", event), ("transport", "dev")],
+            &[("message", event), ("transport", "dev")],
         );
         assert_eq!(lines.len(), 1, "{event}");
     }
@@ -403,7 +412,7 @@ fn assert_outage_reports(capture: &dekopon_test_support::CaptureLayer) {
         capture.events_where(
             "dekopon_gatewayd",
             &[
-                ("event", "gateway_transport_down"),
+                ("message", "gateway.transport.down"),
                 ("transport", transport),
             ],
         )
@@ -420,7 +429,7 @@ fn assert_outage_reports(capture: &dekopon_test_support::CaptureLayer) {
     );
     let recovered = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_transport_recovered")],
+        &[("message", "gateway.transport.recovered")],
     );
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].field("transport"), Some("dev"));
@@ -434,11 +443,7 @@ fn assert_outage_reports(capture: &dekopon_test_support::CaptureLayer) {
 
 #[test]
 fn recovery_forwards_slack_agent_capabilities_without_rebuilding_them() {
-    let inner = slack_with(
-        "http://127.0.0.1:9",
-        SlackExperience::Agent,
-        LivenessConfig::default(),
-    );
+    let inner = slack("http://127.0.0.1:9");
     let driver = inner.driver();
     let fetcher = inner.asset_fetcher().expect("Slack assets");
     let ownership = inner.thread_ownership().expect("Agent ownership");
@@ -452,4 +457,80 @@ fn recovery_forwards_slack_agent_capabilities_without_rebuilding_them() {
         &ownership,
         &transport.thread_ownership().expect("forwarded ownership")
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn gateway_inbound_waits_follow_each_message_receipt() {
+    use crate::tests::{attribute, exporting_provider};
+    use opentelemetry::trace::{TraceContextExt as _, TracerProvider as _};
+    use tokio::time::{Duration, timeout};
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    use tracing_subscriber::prelude::*;
+
+    drop(dekopon_concurrency::report());
+    let (provider, exported) = exporting_provider();
+    let _subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("inbound")))
+        .set_default();
+    let queue = "gateway.inbound";
+    let (sender, mut inbound) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
+    let (people, transport) = FakeTransport::new("dev");
+    for (text, event) in [
+        ("first", TransportEvent::Message as fn(_) -> _),
+        ("second", TransportEvent::LateForward),
+    ] {
+        let mut post = message(text);
+        post.receive_span = crate::transport::receive_span(post.transport_kind);
+        people.send(Ok(event(Box::new(post)))).await.unwrap();
+    }
+    let mut reader = std::pin::pin!(crate::read_transport(
+        Box::new(transport),
+        sender,
+        crate::StartRefusal::StopsGateway
+    ));
+    let hold = Duration::from_millis(10);
+    assert!(timeout(hold, &mut reader).await.is_err());
+    assert!(matches!(
+        inbound.try_recv(),
+        Ok(TransportEvent::Connected { .. })
+    ));
+    assert!(timeout(hold, &mut reader).await.is_err());
+    let first = crate::tests::expect_message(inbound.try_recv().unwrap());
+    assert_eq!(first.text, "first");
+    assert!(first.assets.is_empty());
+    let progress = futures_util::poll!(&mut reader);
+    let TransportEvent::LateForward(second) = inbound.try_recv().unwrap() else {
+        panic!("late forward")
+    };
+    assert_eq!(second.text, "second");
+    if progress.is_pending() {
+        assert!(futures_util::poll!(&mut reader).is_pending());
+    }
+    assert!(inbound.is_empty());
+
+    let spans = exported.0.lock();
+    let waits: Vec<_> = spans
+        .iter()
+        .filter(|span| {
+            span.name == "sync.wait" && attribute(span, "sync.name").as_deref() == Some(queue)
+        })
+        .collect();
+    assert_eq!(waits.len(), 2);
+    assert_ne!(
+        waits[0].span_context.trace_id(),
+        waits[1].span_context.trace_id()
+    );
+    for (wait, message) in waits.into_iter().zip([&first, &second]) {
+        let context = message.receive_span.context();
+        let receipt = context.span();
+        let receipt = receipt.span_context();
+        assert_eq!(wait.parent_span_id, receipt.span_id(), "{queue}");
+        assert_eq!(wait.span_context.trace_id(), receipt.trace_id());
+        assert!(
+            attribute(wait, "sync.site")
+                .unwrap()
+                .contains("dekopon-gatewayd/src/lib.rs:")
+        );
+        assert_eq!(attribute(wait, "sync.outcome").as_deref(), Some("acquired"));
+    }
 }

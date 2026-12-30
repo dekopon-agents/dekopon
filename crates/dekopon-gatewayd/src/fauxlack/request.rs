@@ -4,13 +4,12 @@ use dekopon_broker_protocol::ConversationKind;
 use thiserror::Error;
 
 use super::{
-    Fauxlack, Server, wire,
+    Fauxlack, Server,
+    upload::{Upload, UploadError},
+    wire,
     world::{Container, KEPT_BYTES, Person, number},
 };
-use crate::transport::{
-    limits::{local_and_fauxlack::MAX_TEXT_BYTES, shared::MAX_ASSETS_PER_MESSAGE},
-    local::upload::{Upload, UploadError},
-};
+use crate::transport::limits::{fauxlack::MAX_TEXT_BYTES, shared::MAX_ASSETS_PER_MESSAGE};
 
 const THREADS_NAMED: usize = 10;
 

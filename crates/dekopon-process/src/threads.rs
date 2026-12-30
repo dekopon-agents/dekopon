@@ -39,7 +39,12 @@ impl ShellThreads {
     }
 
     pub fn has_capacity(&self) -> bool {
-        self.permits.available_permits() > 0
+        self.available() > 0
+    }
+
+    #[must_use]
+    pub fn available(&self) -> usize {
+        self.permits.available_permits()
     }
 
     #[track_caller]

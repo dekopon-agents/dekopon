@@ -97,6 +97,7 @@ impl ScriptRuntime for SteeringTool {
             capability_calls: 0,
             steps: 1,
             whole: None,
+            failed_commands: Default::default(),
         }
     }
 

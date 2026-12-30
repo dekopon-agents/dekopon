@@ -65,13 +65,14 @@ form_urlencoded = "1.2.2"
 getrandom = "0.4.3"
 futures-util = "0.3.31"
 h2 = "0.4.16"
+hifijson = "0.5.0"
 hmac = "0.13.0"
 http-auth = { version = "0.1.10", default-features = false }
 hyper = { version = "1.11.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.20", features = ["service", "tokio"] }
 indexmap = { version = "2.15.0", features = ["serde"] }
 jaq-core = "3.1.2"
-jaq-json = { version = "2.0.1", features = ["serde"] }
+jaq-json = "2.0.1"
 jaq-std = { version = "3.0.4", default-features = false, features = ["format", "log", "math", "regex", "std", "time"] }
 libc = "0.2.189"
 log = { version = "0.4.33", default-features = false }
@@ -87,10 +88,9 @@ opentelemetry-appender-tracing = "0.33.0"
 opentelemetry-http = { version = "0.33.0", default-features = false }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "internal-logs", "logs", "trace"] }
 opentelemetry_sdk = { version = "0.33.0", default-features = false, features = ["internal-logs", "logs", "trace"] }
-# The engine `jaq-std`'s `regex` feature already links into `dekopon-shell`. `grep` and `sed` use
-# that one directly rather than adding a second regex engine to the graph.
 rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
 regex-bites = "0.1.6"
+regex-syntax = "0.8"
 ring = "0.17.14"
 reqwest ={ version = "0.12.28", default-features = false, features = ["http2", "rustls-tls-webpki-roots", "stream"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
@@ -186,8 +186,9 @@ await_holding_refcell_ref = "deny"
 map_err_ignore = "deny"
 let_underscore_must_use = "deny"
 # A panic in `dekopon-gatewayd` drops a live chat session and one in `dekopon-brokerd` takes the only
-# authorization path down with it. `expect_used` follows once the poisoned-mutex policy is settled.
+# authorization path down with it.
 unwrap_used = "deny"
+expect_used = "deny"
 # `Arc::clone(&x)`/`Rc::clone(&x)` at the callsite distinguishes a refcount bump from a deep copy
 # of the pointee, which matters where the pointee is a session, a policy set, or a component.
 clone_on_ref_ptr = "deny"

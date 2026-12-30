@@ -13,8 +13,8 @@ async fn private_ca_registry_requires_the_bundle() {
                 Method::GET,
                 Url::parse(&format!("{}{path}", refused.endpoint)).expect("URL"),
                 None,
-                None,
                 RegistryOperation::Manifest,
+                REGISTRY_OPERATION_TIMEOUT,
             )
             .await
             .is_err()
@@ -39,8 +39,8 @@ async fn private_ca_registry_requires_the_bundle() {
             Method::GET,
             Url::parse(&format!("{}{path}", reached.endpoint)).expect("URL"),
             None,
-            None,
             RegistryOperation::Manifest,
+            REGISTRY_OPERATION_TIMEOUT,
         )
         .await
         .expect("trusted registry");

@@ -5,9 +5,9 @@ use std::{
 
 use dekopon_broker_host::{
     AskedLogin, HostLogin, LOGIN_CLOSED, LOGIN_UNBOUND, LoginRefusal, LoginRequest, RequestDenial,
-    SECRET_DENIED, SECRET_UNBOUND, UnusableLogin, WorkByHost,
+    SECRET_DENIED, SECRET_UNBOUND, UnusableLogin,
 };
-use dekopon_broker_protocol::pre_execution_denial;
+use dekopon_broker_protocol::message_denial;
 use dekopon_concurrency::Receiver;
 use dekopon_core::{
     Actor, CapabilityId, InvocationId, ProviderFailureDetail, ProviderId, SecretDrn,
@@ -33,7 +33,7 @@ pub(crate) fn told(
     capability: &CapabilityId,
     sentence: String,
 ) -> ProviderFailureDetail {
-    ProviderFailureDetail::new(code, &pre_execution_denial(capability.as_str(), sentence))
+    ProviderFailureDetail::new(code, &message_denial(capability.as_str(), sentence))
 }
 
 fn missing_login<'a>(
@@ -49,11 +49,18 @@ fn missing_login<'a>(
     }
 }
 
+fn login_name(secret: &SecretDrn) -> String {
+    match secret.family_prefix() {
+        Some(prefix) => format!("{prefix}/ROLE"),
+        None => secret.to_string(),
+    }
+}
+
 fn among(sentence: &str, open: &[&SecretDrn]) -> String {
     if open.is_empty() {
         return sentence.to_owned();
     }
-    let open = open.iter().map(|secret| secret.as_str());
+    let open = open.iter().copied().map(login_name);
     format!("{sentence}: {}", open.collect::<Vec<_>>().join(", "))
 }
 
@@ -99,7 +106,6 @@ pub(crate) struct LoginDesk<'a> {
     pub(crate) defaults: &'a [&'a SecretUseBinding],
     pub(crate) listed: &'a BTreeSet<SecretDrn>,
     pub(crate) egress_profile: Option<&'a SecretDrn>,
-    pub(crate) work: WorkByHost,
 }
 
 impl LoginDesk<'_> {
@@ -132,12 +138,7 @@ impl LoginDesk<'_> {
         picked: &mut BTreeMap<String, HostLogin>,
     ) -> Result<HostLogin, LoginRefusal> {
         let host = request.host();
-        let Some(binding) = self.defaults.iter().find(|binding| {
-            binding
-                .allowed_hosts
-                .iter()
-                .any(|allowed| request.reaches(allowed))
-        }) else {
+        let Some(binding) = request.select(self.defaults, |binding| &binding.allowed_hosts) else {
             self.broker.record_unbound_host(
                 &self.login_use(nth),
                 self.listed.iter().cloned().collect(),
@@ -161,20 +162,6 @@ impl LoginDesk<'_> {
                     picked.insert(binding.binding_id.clone(), login.clone());
                 })?
         };
-        let work_login = binding.secret.clone();
-        // A job starts only once the gateway can match a Stop to it.
-        self.work.settle(work_login).await.map_err(|error| {
-            tracing::debug!(
-                event = "broker_work_undeclared",
-                invocation = %self.invocation,
-                %error,
-                "broker.work.undeclared"
-            );
-            LoginRefusal::Failed(UnusableLogin {
-                code: "work-undeclared",
-                detail: None,
-            })
-        })?;
         Ok(login)
     }
 
@@ -266,10 +253,13 @@ pub(crate) fn credential_failure(
                 secret = %secret,
                 invocation = %invocation
             );
-            ("secret-resolution", Some(source.failure.detail()))
+            return source.failure.into();
         }
         CredentialFailure::Binding => ("secret-authorization", None),
-        CredentialFailure::Stopping => ("broker-stopping", Some(broker_stopping())),
+        CredentialFailure::Stopping => (
+            dekopon_broker_protocol::ERROR_BROKER_STOPPING,
+            Some(broker_stopping()),
+        ),
         CredentialFailure::Preconditions(detail) => ("vm-precondition-failed", Some(detail)),
         CredentialFailure::Material { secret, source } => {
             warn_unusable_secret(&secret, &source, invocation);
@@ -295,7 +285,7 @@ pub(crate) fn credential_failure(
 }
 
 impl Broker {
-    pub(crate) fn login_open(
+    fn login_open(
         &self,
         context: &AuthenticatedContext,
         capability: &CapabilityId,
@@ -303,23 +293,63 @@ impl Broker {
         binding: &SecretUseBinding,
         selection: SecretSelection,
     ) -> bool {
-        let decision = self.authorize_secret_sink(
-            context,
-            capability,
-            set,
-            (&binding.secret, binding.sink),
-            selection,
-        );
-        if decision.errors_present {
-            tracing::debug!(
-                event = "broker_login_policy_error",
-                secret = %binding.secret,
-                %capability,
-                policy.error_ids = joined(&decision.erroring_policy_ids),
-                "broker.login.policy_error"
-            );
-        }
-        decision.allowed
+        self.policy
+            .secret_resources(&binding.secret)
+            .iter()
+            .any(|secret| {
+                let decision = self.authorize_secret_sink(
+                    context,
+                    capability,
+                    set,
+                    (secret, binding.sink),
+                    selection,
+                );
+                if decision.errors_present {
+                    tracing::debug!(
+                        name: "broker.login.policy_error",
+                        %secret,
+                        %capability,
+                        policy.error_ids = joined(&decision.erroring_policy_ids),
+                        "broker.login.policy_error"
+                    );
+                }
+                decision.allowed
+            })
+    }
+
+    pub(crate) fn open_selection(
+        &self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        set: &ConstraintSet,
+        binding: &SecretUseBinding,
+    ) -> Option<SecretSelection> {
+        let selected = self.select_binding(context.actor(), capability, binding)?;
+        self.login_open(context, capability, set, binding, selected.selection)
+            .then_some(selected.selection)
+    }
+
+    fn open_logins<'a>(
+        &'a self,
+        context: &AuthenticatedContext,
+        capability: &CapabilityId,
+        set: &ConstraintSet,
+        kind: CommandKind,
+    ) -> impl Iterator<Item = &'a SecretUseBinding> {
+        self.constraints
+            .listed(context.actor(), &set.provider)
+            .into_iter()
+            .flat_map(|list| {
+                list.default
+                    .iter()
+                    .chain(list.pick.difference(&list.default))
+            })
+            .filter_map(|secret| self.secrets.http_binding(capability, secret))
+            .filter(move |binding| kind.offers(binding))
+            .filter(move |binding| {
+                self.open_selection(context, capability, set, binding)
+                    .is_some()
+            })
     }
 
     pub(crate) fn unnamed_login(
@@ -340,35 +370,37 @@ impl Broker {
         let closed = |binding: &SecretUseBinding| {
             !self.login_open(context, capability, set, binding, SecretSelection::Default)
         };
-        let picks = self.secrets.sendable_picks(list, capability, kind);
-        let no_default_open = !picks.is_empty()
-            && match &listed {
-                CommandLogin::NeedsName { .. } => true,
-                CommandLogin::One { binding, .. } => closed(binding),
-                CommandLogin::ByHost { bindings, .. } => {
-                    bindings.iter().all(|binding| closed(binding))
-                }
-                CommandLogin::Named
-                | CommandLogin::Anonymous
-                | CommandLogin::LonePick(_)
-                | CommandLogin::Unbound(_)
-                | CommandLogin::NeedsRunner { .. } => false,
-            };
-        if !no_default_open {
-            return listed;
-        }
-        let open = picks
-            .into_iter()
-            .filter(|binding| {
-                self.login_open(context, capability, set, binding, SecretSelection::Proposed)
-            })
+        let required = match &listed {
+            CommandLogin::NeedsName { listed, .. } => Some(*listed),
+            CommandLogin::One { binding, .. } if !list.pick.is_empty() && closed(binding) => None,
+            CommandLogin::ByHost { bindings, .. }
+                if !list.pick.is_empty() && bindings.iter().all(|binding| closed(binding)) =>
+            {
+                None
+            }
+            CommandLogin::Named
+            | CommandLogin::Anonymous
+            | CommandLogin::One { .. }
+            | CommandLogin::ByHost { .. }
+            | CommandLogin::LonePick(_)
+            | CommandLogin::Unbound(_)
+            | CommandLogin::NeedsRunner { .. } => return listed,
+        };
+        let open = self
+            .open_logins(context, capability, set, kind)
             .collect::<Vec<_>>();
-        match open.as_slice() {
-            [] => listed,
-            [only] => CommandLogin::LonePick(only),
-            [_, ..] => CommandLogin::NeedsName {
-                listed: &list.pick,
-                open: open.iter().map(|binding| &binding.secret).collect(),
+        let mut picks = open.iter().copied().filter(|binding| kind.sends(binding));
+        match (picks.next(), picks.next()) {
+            (None, _) if required.is_none() => listed,
+            (Some(only), None)
+                if (required.is_none() || list.default.is_empty())
+                    && only.secret.family_prefix().is_none() =>
+            {
+                CommandLogin::LonePick(only)
+            }
+            _ => CommandLogin::NeedsName {
+                listed: required.unwrap_or(&list.pick),
+                open: open.into_iter().map(|binding| &binding.secret).collect(),
             },
         }
     }
@@ -427,7 +459,6 @@ impl Broker {
         (CommandLogin::NeedsRunner { listed, open }, None)
     }
 
-    // Stop names the `sink: none` entry a job started under, and that name never takes a login.
     fn named_anonymous(
         &self,
         context: &AuthenticatedContext,
@@ -450,16 +481,6 @@ impl Broker {
                 bindings: vec![binding],
                 listed: &list.default,
             })
-    }
-
-    // Stop always names the login the work started with: an unnamed cancel could take whichever
-    // login is open by then, and end another account's job of the same name.
-    #[must_use]
-    pub fn stop_login(&self, cancel: &CapabilityId, started: SecretDrn) -> SecretUseProposal {
-        self.secrets
-            .http_binding(cancel, &started)
-            .and_then(SecretUseBinding::proposal)
-            .unwrap_or(SecretUseProposal::HttpBearer { secret: started })
     }
 
     fn login_when_unnamed(
@@ -539,29 +560,10 @@ impl Broker {
         let Some(asked) = denial.asked_of_a_login() else {
             return denial.detail("");
         };
-        let open = |binding: &&SecretUseBinding, selection| {
-            asked.covered_by(&binding.grant())
-                && self.login_open(context, capability, set, binding, selection)
-        };
         let covering = self
-            .constraints
-            .listed(context.actor(), &set.provider)
-            .into_iter()
-            .flat_map(|list| {
-                let defaults = self.secrets.default_bindings(list, capability);
-                defaults
-                    .into_iter()
-                    .filter(|binding| {
-                        kind.sends(binding) && open(binding, SecretSelection::Default)
-                    })
-                    .chain(
-                        self.secrets
-                            .sendable_picks(list, capability, kind)
-                            .into_iter()
-                            .filter(|binding| open(binding, SecretSelection::Proposed)),
-                    )
-            })
-            .map(|binding| binding.secret.as_str())
+            .open_logins(context, capability, set, kind)
+            .filter(|binding| asked.covered_by(&binding.grant()))
+            .map(|binding| login_name(&binding.secret))
             .collect::<Vec<_>>();
         let mut way_on = match (denial.outside_login(), login) {
             (None | Some(AskedLogin::SendsNothing), _)
@@ -620,6 +622,7 @@ impl Broker {
         decision: &CapabilityDecision,
     ) -> Result<(), Refusal> {
         let mut policy_ids = decision.policy_ids.clone();
+        let mut evaluation = crate::PolicyEvaluation::default();
         for binding in bindings {
             let evaluated = self.authorize_secret_sink(
                 context,
@@ -631,6 +634,11 @@ impl Broker {
             if evaluated.allowed {
                 return Ok(());
             }
+            evaluation.errors_present |= evaluated.errors_present;
+            crate::PolicyDenial::merge(&mut evaluation.denial, evaluated.denial);
+            crate::merge_space_decision(&mut evaluation.space, evaluated.space);
+            evaluation.github_denial = evaluation.github_denial.or(evaluated.github_denial);
+            evaluation.cause = evaluation.cause.or(evaluated.policy.refusal);
             policy_ids.extend(evaluated.policy.determining_policy_ids);
         }
         policy_ids.sort();
@@ -645,6 +653,7 @@ impl Broker {
                 .iter()
                 .map(|binding| binding.secret.clone())
                 .collect(),
+            evaluation: Some(Box::new(evaluation)),
             ..determined_refusal(SECRET_DENIED, policy_ids)
         })
     }
@@ -746,6 +755,7 @@ impl Broker {
             self.identities.principal_kind(context.principal()),
             decision.and_then(|decision| decision.space.clone()),
         );
+        authority.denial = decision.and_then(|decision| decision.denial.clone());
         authority.github_denial = decision.and_then(|decision| decision.github_denial.clone());
         let reason = match outcome {
             LoginOutcome::Unbound => Some(SECRET_UNBOUND),

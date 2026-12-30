@@ -184,6 +184,7 @@ fn every_answer_held_back_by_a_message_goes_out_once_and_in_order() {
         .filter_map(|item| match item {
             Item::Assistant(text) => Some(text.text()),
             Item::Instruction(_)
+            | Item::Quote(_)
             | Item::User(_)
             | Item::Steer(_)
             | Item::Reasoning(_)
@@ -434,6 +435,27 @@ fn a_model_call_that_fails_after_a_kept_reply_fails_the_turn() {
 }
 
 #[test]
+fn resuming_after_a_failed_follow_up_delivers_the_kept_reply_once() {
+    let chat = Chat::default();
+    let mut checkpoint = None;
+    let mut attempt = |prompt, steps| {
+        let model = Model::new(&chat, steps);
+        let inputs = SessionInputs::new(prompt, limits(8, 8)).with_checkpoint(&mut checkpoint);
+        run(&model, &RecordingRuntime::new(0), inputs).0
+    };
+    assert!(matches!(
+        attempt("report", [(answer("the report"), says("and this?"))]),
+        Err(PromptError::Model(InferenceError::Protocol(
+            ProtocolFailure::NoChoices
+        )))
+    ));
+    let next = attempt("continue", [(answer("the detail"), During::Quiet)]).unwrap();
+    assert_eq!(next.answer, "the report\n\nthe detail");
+    let last = attempt("another", [(answer("done"), During::Quiet)]).unwrap();
+    assert_eq!(last.answer, "done");
+}
+
+#[test]
 fn an_empty_answer_is_not_kept_and_its_message_carries_no_note() {
     let chat = Chat::default();
     let model = Model::new(
@@ -511,7 +533,17 @@ fn a_question_is_refused_while_a_reply_waits_and_a_held_back_one_is_taken_back()
         ],
     );
     let inputs = SessionInputs::new("report", limits(8, 8)).with_steering(&chat);
-    let outcome = run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap();
+    let (outcome, spans) = super::tool_traces::traced(3, || {
+        run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap()
+    });
+    let asking = spans
+        .find("prompt.model_turn", &[("model.turn", "2")])
+        .unwrap();
+    let ask_span = spans
+        .find("tool.call", &[("gen_ai.tool.call.id", "ask")])
+        .unwrap();
+    assert_eq!(ask_span.parent_span_id, asking.span_context.span_id());
+    assert!(ask_span.end_time <= asking.end_time);
     assert_eq!(outcome.answer, "the report\n\nText or JSON?");
     assert_eq!(
         model.last_shown(),

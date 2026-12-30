@@ -14,7 +14,7 @@ use wasmtime::component::{Resource, ResourceTable};
 
 use crate::{StorageRejection, StoreState, bindings};
 
-use bindings::dekopon::storage0_2_0::workspace as ws;
+use bindings::dekopon::storage::workspace as ws;
 
 impl crate::BrokerHostError {
     #[must_use]
@@ -150,24 +150,35 @@ impl StorageState {
             let mut slot = transaction.lock();
             let transaction = slot
                 .as_mut()
-                .ok_or(StorageHostError::corrupt("finalized-transaction"))?;
-            operation(transaction)
+                .ok_or((StorageHostError::corrupt("finalized-transaction"), false))?;
+            operation(transaction).map_err(|error| (error, transaction.has_saved()))
         })
         .await
         {
             Ok(result) => result,
             // A worker panic or cancellation must still pass through the terminal-state path below;
             // returning early would let the guest report success despite the failure.
-            Err(_) => Err(StorageHostError::Io),
+            Err(error) => {
+                dekopon_core::warn_event!(
+                    event: "storage_worker_failed",
+                    class: dekopon_core::TaskOutcome::from(error).category()
+                );
+                Err((StorageHostError::Io, false))
+            }
         };
-        if let Err(error) = &result
-            && terminal(error)
-            && let Self::Active { violation, .. } = self
-        {
-            error.trace_io_failure();
-            *violation = Some(StorageRejection::Class(error.class()));
-        }
-        result
+        result.map_err(|(error, saved)| {
+            if terminal(&error)
+                && let Self::Active { violation, .. } = self
+            {
+                error.trace_io_failure();
+                *violation = Some(if let StorageHostError::Limit(limit) = error {
+                    StorageRejection::Limit { limit, saved }
+                } else {
+                    StorageRejection::Class(error.class())
+                });
+            }
+            error
+        })
     }
 
     pub(crate) async fn finish(
@@ -855,15 +866,7 @@ pub(crate) fn new_table() -> ResourceTable {
     ResourceTable::new()
 }
 
-mod current {
-    use crate::bindings::dekopon::storage0_2_0::durable_files as durable;
-    include!("storage/namespace.rs");
-}
-
-mod legacy {
-    use crate::bindings::dekopon::storage0_1_3::durable_files as durable;
-    include!("storage/namespace.rs");
-}
+mod namespace;
 
 fn terminal(error: &StorageHostError) -> bool {
     !matches!(
@@ -901,6 +904,62 @@ mod tests {
             "c0123abc",
             "c0123abc:1712345678.000100",
         )
+    }
+
+    #[tokio::test]
+    async fn only_successful_changes_count_as_saved_when_an_open_is_refused() {
+        use dekopon_storage_host::StorageLimit;
+        let dir = tempfile::tempdir().unwrap();
+        let host = StorageHost::open(
+            dir.path().canonicalize().unwrap().join("root"),
+            StorageLimits {
+                max_open_handles: 1,
+                max_file_bytes: 4,
+                ..StorageLimits::default()
+            },
+        )
+        .unwrap();
+        let open = |transaction: &mut dekopon_storage_host::StorageHandle| {
+            transaction.vfs_open(
+                "a.db",
+                OpenOptions {
+                    write: true,
+                    create: true,
+                    ..OpenOptions::default()
+                },
+            )
+        };
+        let mut seed = host.begin(host.grant(request("seed")).unwrap()).unwrap();
+        let file = open(&mut seed).unwrap();
+        seed.vfs_close(file).unwrap();
+        seed.commit().unwrap();
+        let mut state =
+            StorageState::active(host.begin(host.grant(request("write")).unwrap()).unwrap());
+        let file = state.call(open).await.unwrap();
+        state
+            .call(move |store| store.vfs_write_at(file, 0, b"large"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            state.violation(),
+            Some(crate::StorageRejection::Limit {
+                limit: StorageLimit::FileBytes(4),
+                saved: false
+            })
+        );
+        state
+            .call(move |store| store.vfs_write_at(file, 0, b"kept"))
+            .await
+            .unwrap();
+        state.call(open).await.unwrap_err();
+        assert_eq!(
+            state.violation(),
+            Some(crate::StorageRejection::Limit {
+                limit: StorageLimit::OpenFiles,
+                saved: true
+            })
+        );
+        state.finish(false).await.unwrap();
     }
 
     #[tokio::test]
@@ -1092,7 +1151,7 @@ mod workspace_tests {
     use wasmtime::component::Resource;
 
     use super::{StorageState, Transaction, ws};
-    use crate::bindings::dekopon::storage0_2_0::durable_files;
+    use crate::bindings::dekopon::storage::durable_files;
     use crate::{
         BrokerHostLimits, BrokerHostOptions, Runtime, StorageRejection, StoreState,
         clock::ClockState, http::HttpState, settings::SettingsState,

@@ -18,12 +18,9 @@ use dekopon_broker_protocol::{
     gateway_control::{ConfirmedKey, SETTINGS_PATH},
 };
 use dekopon_capability::{
-    EffectKind, ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome,
-    InvocationResult,
+    ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome, InvocationResult,
 };
-use dekopon_core::{
-    Actor, AttestedSubject, CapabilityId, PrincipalId, RiskLevel, SecretDrn, SecretSinkKind,
-};
+use dekopon_core::{Actor, AttestedSubject, CapabilityId, PrincipalId, SecretDrn, SecretSinkKind};
 use dekopon_http_host::LoopbackHttpsPin;
 use dekopon_model_proxy::tls::{Listener, server_only_config};
 use serde_json::{Value, json};
@@ -63,7 +60,10 @@ impl SecretResolver for SettingsSigner {
         };
         Ok(SecretMaterial::signed(
             self.0.clone(),
-            SignedLogin(Arc::new(BTreeMap::from([(id.into(), operation.into())]))),
+            SignedLogin {
+                operations: Arc::new(BTreeMap::from([(id.into(), operation.into())])),
+                exchange: None,
+            },
         ))
     }
 }
@@ -203,8 +203,42 @@ async fn mounted_settings_commands_apply_and_reset_only_broker_approved_patches(
     assert_footer_settings(&broker).await;
     assert_footer_template(&broker).await;
     assert_thread_models(&broker).await;
+    assert_repeating_wakes(&broker).await;
     server.abort();
     let _stopped = server.await;
+}
+
+async fn assert_repeating_wakes(broker: &Broker) {
+    let mut pause = None;
+    for (index, (patch, expected)) in [
+        (None, Some("ask")),
+        (Some(r#"{"set":{"repeatingWakes":"never"}}"#), Some("never")),
+        (
+            Some(r#"{"preview":true,"set":{"repeatingWakes":"yes"}}"#),
+            Some("yes"),
+        ),
+        (None, Some("never")),
+        (Some(r#"{"set":{"repeatingWakes":"notFor30Days"}}"#), None),
+        (None, None),
+        (Some(r#"{"set":{"repeatingWakes":"yes"}}"#), Some("yes")),
+        (None, Some("yes")),
+        (Some(r#"{"reset":["repeatingWakes"]}"#), Some("ask")),
+        (None, Some("ask")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (result, bytes) = invoke(broker, patch, index + 400).await;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        let view: Value = serde_json::from_slice(&bytes).unwrap();
+        let choice = &view["effective"]["repeatingWakes"];
+        if let Some(expected) = expected {
+            assert_eq!(choice, expected);
+        } else {
+            let until = humantime::parse_rfc3339(choice["notUntil"].as_str().unwrap()).unwrap();
+            assert_eq!(*pause.get_or_insert(until), until);
+        }
+    }
 }
 
 async fn assert_thread_models(broker: &Broker) {
@@ -416,13 +450,10 @@ async fn broker(
         .parse::<dekopon_core::ProviderId>()
         .unwrap();
     let actor = "alice".parse::<PrincipalId>().unwrap();
-    let cases = [
-        (READ, READ_SECRET, "GET", EffectKind::ReadOnly),
-        (PATCH, PATCH_SECRET, "PATCH", EffectKind::LocalWrite),
-    ];
+    let cases = [(READ, READ_SECRET, "GET"), (PATCH, PATCH_SECRET, "PATCH")];
     let mut bindings = Vec::new();
     let mut constraints = Vec::new();
-    for (capability, secret, method, effect) in cases {
+    for (capability, secret, method) in cases {
         let capability = capability.parse::<CapabilityId>().unwrap();
         let secret = secret.parse::<SecretDrn>().unwrap();
         bindings.push(SecretUseBinding {
@@ -445,8 +476,6 @@ async fn broker(
             ConstraintSet {
                 provider: provider.clone(),
                 egress_profile: None,
-                effect,
-                risk: RiskLevel::Low,
                 constraints: ExecutionConstraints {
                     timeout_ms: 5_000,
                     http: Some(HttpConstraints {

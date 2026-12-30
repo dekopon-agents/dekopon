@@ -21,7 +21,6 @@ pub mod fauxlack;
 mod follow;
 mod gateway;
 mod jobs;
-mod left_work;
 mod memory;
 use memory::journal;
 mod message_status;
@@ -36,11 +35,11 @@ mod session;
 mod settings;
 mod spools;
 mod store;
+mod summary;
 mod threads;
 mod transport;
 mod wake;
 
-pub mod chat;
 pub mod cli;
 
 use std::{
@@ -63,11 +62,10 @@ use tracing::Instrument as _;
 pub use config::{
     CONFIG_API_VERSION, ConfigApiVersion, ConfigError, ConfigProblem, ConversationMatchConfig,
     DEFAULT_FORGET_AFTER, DEFAULT_STOP_WORDS, GatewayChanges, GatewaydConfig,
-    HARD_MAX_CONFIG_BYTES, IndicatorSurface, KeepAliveConfig, Listener, ListenerOwner,
-    LivenessConfig, LivenessMode, LivenessOverride, LivenessSettings, MemoryConfig, MemoryLevel,
-    MemoryPolicy, MemoryWindow, ProgressSurface, ReactionConfig, ResolvedConfig, ResolvedJournal,
-    ResolvedRoute, ResolvedTelemetry, SeenReaction, SlackExperience, TelemetryConfig,
-    TemplateOverrides, TransportConfig, WorkingReaction,
+    HARD_MAX_CONFIG_BYTES, Listener, ListenerOwner, LivenessConfig, LivenessSettings, MemoryConfig,
+    MemoryLevel, MemoryMode, MemoryPolicy, MemoryWindow, ProgressSurface, ReactionConfig,
+    ResolvedConfig, ResolvedJournal, ResolvedRoute, ResolvedTelemetry, SeenReaction,
+    TelemetryConfig, TransportConfig, Warning, WorkingReaction,
 };
 pub use probe::{NotProbed, ProbeError, ProbeProblem, ProbeScope};
 pub use routes::{RouteError, RouteProblem};
@@ -88,14 +86,14 @@ use crate::{
         AssetFetcher, ChatDriver, ChatTransport, ThreadOwnership, TransportEvent,
         discord::{DiscordTransport, MessageContent},
         github::GithubTransport,
-        local::LocalTransport,
         slack::SlackTransport,
         telegram::TelegramTransport,
         whatsapp::WhatsappTransport,
     },
 };
 
-pub const OTEL_LOG_FILTER: &str = "dekopon_=warn,model=warn,job=debug,meter=info,sync=trace";
+pub const OTEL_LOG_FILTER: &str =
+    "dekopon_=warn,dekopon_gatewayd::summary=info,model=warn,job=debug,meter=info,sync=trace";
 pub const OTEL_TRACE_FILTER: &str = "dekopon_gatewayd=trace,dekopon_agent=trace,dekopon_process=trace,dekopon_shell=trace,dekopon_model=trace,gateway=debug,prompt=debug,model=debug,asset=debug,shell=debug,job=debug,broker=debug,provider=debug,http=debug,credential=debug,memory=debug,telemetry=debug,sync=trace,hyper=off,h2=off,reqwest=off,tungstenite=off,tokio_tungstenite=off";
 
 const EGRESS_USER_AGENT: &str = concat!("dekopon-gatewayd/", env!("CARGO_PKG_VERSION"));
@@ -181,12 +179,12 @@ where
     clippy::too_many_lines,
     reason = "gateway boot owns resident transports and reload owners until shutdown"
 )]
-async fn run_with_service(
+async fn serve_with_service(
     config_path: &Path,
     (signals, shutdown_wait): (impl Stream<Item = ()> + Send, Duration),
     service: &config::InProcess,
     shell_threads: u32,
-) -> Result<(), GatewaydError> {
+) -> Result<gateway::Exit, GatewaydError> {
     let (
         candidate,
         Prepared {
@@ -196,6 +194,10 @@ async fn run_with_service(
     ) = boot_candidate_with_service(config_path, service).await?;
     let config = &candidate.config;
     let (durable, store_fatal, restored) = acquire_store(config, &generation.load().routes).await?;
+    #[cfg(test)]
+    if let Some(store) = &durable {
+        tests::observe_store(store);
+    }
 
     let broker_client = BrokerClient::new(
         &config.broker.socket_path,
@@ -215,8 +217,8 @@ async fn run_with_service(
         return Err(GatewaydError::BrokerGeneration);
     }
     tracing::info!(
-        event = "gateway_broker_ready",
-        capability.count = capabilities.len(),
+        name: "gateway.broker.ready",
+        { capability.count = capabilities.len() },
         "gateway.broker.ready"
     );
     let (journal, boot) = match open_journal(config.journal.clone(), &config.memory).await? {
@@ -246,12 +248,14 @@ async fn run_with_service(
             &mut thread_ownership,
         );
         if let Some(store) = &durable
-            && let Some(slack) = transport.driver().slack()
+            && let Some(marks) = transport.driver().catchup_marks()
         {
-            slack
-                .restore_marks(Arc::clone(store))
+            marks
+                .restore(Arc::clone(store))
                 .await
-                .map_err(|store::StoreFailed| GatewaydError::SlackMarks)?;
+                .map_err(|store::StoreFailed| GatewaydError::CatchupMarks {
+                    transport: transport.name().to_owned(),
+                })?;
         }
         transports.push(transport);
     }
@@ -264,37 +268,38 @@ async fn run_with_service(
         }
     }
 
-    let running = match &config.durable {
-        Some(durable) => session::Folder::beside(&durable.path),
-        None => session::Folder::new(None),
-    };
+    let running = session::Folder::new(durable.clone());
     // Before a chat is read, so what is read finds the marks past a cut turn's own messages, and
     // before the assets are attached, which deletes every file that no saved turn names.
-    let mut cut = {
+    let (mut cut, histories) = {
+        let marks = drivers
+            .iter()
+            .filter_map(|(name, driver)| Some((name.clone(), Arc::clone(driver.catchup_marks()?))))
+            .collect();
+        let store = durable.clone();
         let (running, journal) = (Arc::clone(&running), journal.clone());
         let (follow, serving) = (follow.clone(), generation.load());
         offload(move || {
-            session::Start {
+            let now = SystemTime::now();
+            let histories = match store {
+                Some(store) => children::Histories::restore(store, now)?,
+                None => children::Histories::default(),
+            };
+            let cut = session::Start {
+                histories: &histories,
                 folder: &running,
                 journal: journal.as_deref(),
                 follow: follow.as_ref(),
                 routes: &serving.routes,
-                now: SystemTime::now(),
+                now,
             }
-            .recover()
+            .recover(&marks)?;
+            Ok::<_, GatewaydError>((cut, histories))
         })
         .await
-        .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))?
+        .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))??
     };
     cut.report();
-    for (transport, post) in &cut.posts {
-        if let Some(slack) = drivers
-            .get(transport.as_str())
-            .and_then(|driver| driver.slack())
-        {
-            slack.hold_cut(vec![post.clone()]);
-        }
-    }
 
     for transport in transports {
         readers.spawn(read_transport(Box::new(transport), sender.clone(), refusal));
@@ -326,7 +331,8 @@ async fn run_with_service(
     let reserved_jobs = offers.reserved_job_ids();
     // Without either, the store only holds finished jobs, and no turn gets the `wake` command.
     let wakes = (config.wakes.is_some() || durable.is_some()).then(|| Arc::clone(&offers));
-    let configured = Arc::new(ConfiguredModels::default());
+    let configured =
+        Arc::new(ConfiguredModels::new(&config.broker).map_err(GatewaydError::BrokerProbe)?);
     let budgets = config.metering.clone();
     let spend = durable.clone();
     let metering = offload(move || {
@@ -357,7 +363,7 @@ async fn run_with_service(
                 .map_err(|error| GatewaydError::Journal {
                     kind: match error {
                         journal::JournalError::Io { kind } => kind,
-                        journal::JournalError::Corrupt => std::io::ErrorKind::InvalidData,
+                        journal::JournalError::Corrupt(_) => std::io::ErrorKind::InvalidData,
                     },
                 })?;
         }
@@ -412,7 +418,7 @@ async fn run_with_service(
         mail,
         jobs: Arc::new(
             jobs::Jobs::new(config.sessions.max_jobs, Arc::clone(&thread_owner))
-                .with_durable(durable.clone(), reserved_jobs)
+                .with_folder(Arc::clone(&running), reserved_jobs)
                 .with_ended_jobs(offers),
         ),
         metering: Arc::clone(&metering),
@@ -430,9 +436,9 @@ async fn run_with_service(
     ));
 
     tracing::info!(
-        event = "gateway_started",
-        transport.count = config.transports.len(),
-        route.count = candidate.routes.len(),
+        name: "gateway.started",
+        { transport.count = config.transports.len(),
+        route.count = candidate.routes.len() },
         "gateway.started"
     );
 
@@ -452,10 +458,12 @@ async fn run_with_service(
     };
     let mail_room = session::MailRoom::of(&runner);
     let runner_threads = runner.shell_threads.clone();
-    let live_calls = Arc::new(calls::LiveCalls::default());
+    let live_calls = Arc::new(calls::LiveCalls::new(histories));
     let children = Arc::new(children::Children::new(Arc::clone(&live_calls), &runner));
-    fauxlack::socket::listen(config, &mut owned_tasks).map_err(GatewaydError::Fauxlack)?;
-    let _command_sockets = chat::gateways::open_command_sockets(config);
+    fauxlack::socket::listen(config, &mut owned_tasks)
+        .await
+        .map_err(GatewaydError::Fauxlack)?;
+    let _discovery = fauxlack::gateways::announce(config.fauxlack_socket.as_deref()).await;
     let gateway = gateway::Gateway::serving(
         runner,
         generation.clone(),
@@ -504,7 +512,9 @@ async fn run_with_service(
             enqueue_boot(&sender, boot).await;
         }
     }
-    let outcome = gateway.serve(receiver, stopped, shutdown_grace).await;
+    let exit = gateway
+        .serve_until_stopped(receiver, stopped, shutdown_grace)
+        .await;
     readers.abort_all();
     owned_tasks.shutdown().await;
     configured.drain_credentials().await;
@@ -533,10 +543,20 @@ async fn run_with_service(
         );
         return Err(error);
     }
-    match outcome {
+    Ok(exit)
+}
+
+async fn run_with_service(
+    config_path: &Path,
+    shutdown: (impl Stream<Item = ()> + Send, Duration),
+    service: &config::InProcess,
+    shell_threads: u32,
+) -> Result<(), GatewaydError> {
+    let exit = serve_with_service(config_path, shutdown, service, shell_threads).await?;
+    match exit.finish().await {
         ServeOutcome::Shutdown => {
             tracing::info!(
-                event = "gateway_stopped",
+                name: "gateway.stopped",
                 reason = "shutdown",
                 "gateway.stopped"
             );
@@ -632,10 +652,10 @@ async fn acquire_store(
         fatal,
     } = acquired;
     tracing::info!(
-        event = "gateway_store_acquired",
-        store.schema = %report.schema,
+        name: "gateway.store.acquired",
+        { store.schema = %report.schema,
         store.migrated.from = report.migration.as_ref().map(|migrated| migrated.from.to_string()),
-        store.backup = report.migration.as_ref().map(|migrated| migrated.backup.display().to_string()),
+        store.backup = report.migration.as_ref().map(|migrated| migrated.backup.display().to_string()) },
         "gateway.store.acquired"
     );
     if let Some(old) = &report.old_wakes {
@@ -666,7 +686,13 @@ async fn acquire_store(
     for (_, row) in rows.wakes {
         restored.reserved = restored.reserved.max(Some(row.id));
         let kept = match answering(&row.anchor) {
-            Some(route) if route.agent == row.anchor.agent => route.stores_memory().then_some(row),
+            Some(route) if route.agent == row.anchor.agent => match &row.kind {
+                store::WakeRowKind::Subscription(_) => Some(row),
+                store::WakeRowKind::Once
+                | store::WakeRowKind::Watch(_)
+                | store::WakeRowKind::Repeat(_)
+                | store::WakeRowKind::Digest(_) => route.stores_memory().then_some(row),
+            },
             Some(_) => row.under_another_agent(),
             None => {
                 dekopon_core::warn_event!(
@@ -698,7 +724,7 @@ async fn acquire_store(
             else {
                 return false;
             };
-            routes.routes().iter().any(|route| {
+            routes.routes().any(|route| {
                 route.follow
                     && route.transport == transport.as_str()
                     && route.stores_memory()
@@ -734,12 +760,12 @@ async fn acquire_store(
         }
     }
     tracing::info!(
-        event = "gateway_store_restored",
-        store.wakes = restored.wakes.len(),
+        name: "gateway.store.restored",
+        { store.wakes = restored.wakes.len(),
         store.jobs.interrupted = restored.jobs.len(),
         store.follows = restored.follows.len(),
         store.ownership = restored.ownership.len(),
-        store.skipped = skipped,
+        store.skipped = skipped },
         "gateway.store.restored"
     );
     Ok((Some(store), Some(fatal), restored))
@@ -751,11 +777,11 @@ async fn enqueue_boot(sender: &memory::engine::Sender, boot: memory::journal::re
         sender.enqueue(task).await;
     }
     tracing::info!(
-        event = "gateway_memory_startup",
-        memory.journals.reset = boot.reset,
+        name: "gateway.memory.startup",
+        { memory.journals.reset = boot.reset,
         memory.slots.requeued = boot.requeued,
         memory.slots.enqueued = enqueued,
-        memory.slots.overflowed = boot.overflowed,
+        memory.slots.overflowed = boot.overflowed },
         "gateway.memory.startup"
     );
 }
@@ -796,7 +822,7 @@ async fn open_journal(
     .map_err(|error| GatewaydError::Journal {
         kind: match error {
             journal::JournalError::Io { kind } => kind,
-            journal::JournalError::Corrupt => std::io::ErrorKind::InvalidData,
+            journal::JournalError::Corrupt(_) => std::io::ErrorKind::InvalidData,
         },
     })?;
     Ok(Some((Arc::new(journal.0), journal.1)))
@@ -853,6 +879,8 @@ pub struct CheckReport {
 
 #[derive(Debug, Error)]
 pub enum CheckWarning {
+    #[error(transparent)]
+    Route(#[from] Warning),
     #[error("baseline routes did not bind, so every model is probed")]
     BaselineRoutes {
         #[source]
@@ -867,7 +895,7 @@ pub enum CheckWarning {
     )]
     MemoryWithoutJournal,
     #[error(
-        "sessions.durable is unset. Token budgets are counted in memory, so a restart gives every agent its whole budget back. Set sessions.durable.path to keep the count"
+        "sessions.durable is unset. Token budgets are counted in memory, so a restart resets all token budgets. Set sessions.durable.path to keep the count"
     )]
     BudgetsWithoutStore,
     #[error(
@@ -926,6 +954,48 @@ pub struct CheckedRoutes {
 }
 
 impl CheckedRoutes {
+    pub fn aws_logins(
+        &self,
+    ) -> Vec<(
+        &str,
+        Option<&dekopon_core::AgentId>,
+        dekopon_broker_protocol::aws::AwsTarget,
+    )> {
+        let mut logins = Vec::new();
+        for config in self.routes.models.values() {
+            if let config::ModelConfig::Bedrock {
+                name,
+                login: Some(login),
+                region,
+                model,
+                ..
+            } = config.as_ref()
+            {
+                let target = dekopon_model::bedrock::target(login.clone(), region, model);
+                let agents = self
+                    .routes
+                    .routes()
+                    .filter(|route| {
+                        route.binds(name)
+                            || memory::generation::plan(route, None)
+                                .is_some_and(|plan| plan.model == *name)
+                    })
+                    .map(|route| &route.agent)
+                    .collect::<std::collections::BTreeSet<_>>();
+                if agents.is_empty() {
+                    logins.push((name.as_str(), None, target));
+                } else {
+                    logins.extend(
+                        agents
+                            .into_iter()
+                            .map(|agent| (name.as_str(), Some(agent), target.clone())),
+                    );
+                }
+            }
+        }
+        logins
+    }
+
     pub async fn load(config: &Path, catalog: Option<&Path>) -> Result<Self, GatewaydError> {
         let (candidate, report) =
             load_candidate(config, catalog, config::LoadMode::Check, None).await;
@@ -1199,8 +1269,16 @@ async fn load_candidate_with_service(
                 report.warnings.push(CheckWarning::MemoryWithoutJournal);
             }
             if mode == config::LoadMode::Check {
+                report.warnings.extend(
+                    config
+                        .route_warnings(routes)
+                        .cloned()
+                        .map(CheckWarning::Route),
+                );
                 report.warnings.extend(guest_model_warnings(config));
-                if config.durable.is_none() && !config.metering.budgets.is_empty() {
+                if config.durable.is_none()
+                    && (!config.metering.budgets.is_empty() || !config.metering.models.is_empty())
+                {
                     report.warnings.push(CheckWarning::BudgetsWithoutStore);
                 }
             }
@@ -1377,11 +1455,11 @@ fn spawn_tick(
         Ok(ticket) => ticket,
         Err(limit) => {
             tracing::info!(
-                event = "gateway_wake_tick_skipped",
-                wake.id = %wake,
+                name: "gateway.wake.tick.skipped",
+                { wake.id = %wake,
                 reason = "shell-threads",
                 limit.maximum = runner.thread_owner.maximum,
-                cause = ?limit,
+                cause = ?limit },
                 "gateway.wake.tick.skipped"
             );
             ticks.spawn(put_back_tick(store, wake));
@@ -1401,7 +1479,7 @@ fn spawn_tick(
     });
     let broker = runner.broker.clone();
     let runtime = tokio::runtime::Handle::current();
-    let run = jobs::ReadOnlyRun::begin(Arc::clone(&runner.jobs));
+    let run = jobs::ScopedRun::begin(Arc::clone(&runner.jobs));
     let job_control = routes.route_for_anchor(tick.anchor()).map(|route| {
         jobs::JobContext::from_probe(
             &run,
@@ -1655,13 +1733,13 @@ fn prepare(config: &ResolvedConfig, routes: &RoutingTable) -> Result<Prepared, G
             | TransportConfig::CheckWebhook { .. }
             | TransportConfig::SlackSocketMode { .. }
             | TransportConfig::DiscordGateway { .. }
-            | TransportConfig::TelegramLongPoll { .. }
-            | TransportConfig::Local { .. } => None,
+            | TransportConfig::TelegramLongPoll { .. } => None,
         })
         .collect::<std::collections::HashSet<_>>();
     let mut github_mounts = HashMap::new();
     for spec in &config.transports {
         if let TransportConfig::GithubWebhook {
+            receives: _,
             name,
             bind,
             secret_env,
@@ -1708,29 +1786,12 @@ pub(crate) struct Prepared {
     generation: gateway::CurrentGeneration,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one constructor arm per transport kind"
-)]
 fn build_transport(
     spec: &TransportConfig,
     config: &ResolvedConfig,
     generation: &gateway::CurrentGeneration,
     github_mounts: &mut HashMap<std::net::SocketAddr, (String, String)>,
 ) -> Result<Box<dyn ChatTransport>, TransportError> {
-    let surface = |liveness: &LivenessConfig| {
-        let mut settings = liveness.settings();
-        if config
-            .routes
-            .iter()
-            .filter(|route| route.transport == spec.name())
-            .flat_map(|route| route.indicators.values())
-            .any(|resolved| resolved.settings.mode == LivenessMode::Native)
-        {
-            settings.mode = LivenessMode::Native;
-        }
-        settings
-    };
     Ok(match spec {
         TransportConfig::Fauxlack {
             name, server, bot, ..
@@ -1748,6 +1809,7 @@ fn build_transport(
             ))
         }
         TransportConfig::GithubWebhook {
+            receives: _,
             name,
             secret_env,
             bind,
@@ -1775,7 +1837,6 @@ fn build_transport(
             name,
             app_token_env,
             bot_token_env,
-            experience,
             endpoint,
             ..
         } => Box::new(
@@ -1786,7 +1847,6 @@ fn build_transport(
                     .unwrap_or_else(|| config::SLACK_ENDPOINT.to_owned()),
                 transport::read_credential(app_token_env)?,
                 transport::read_credential(bot_token_env)?,
-                *experience,
             )?
             .with_generation(generation.clone()),
         ),
@@ -1794,8 +1854,8 @@ fn build_transport(
             name,
             bot_token_env,
             message_content,
-            liveness,
             endpoint,
+            ..
         } => Box::new(DiscordTransport::new(
             name.clone(),
             endpoint
@@ -1807,7 +1867,6 @@ fn build_transport(
             } else {
                 MessageContent::Withheld
             },
-            surface(liveness),
         )?),
         TransportConfig::WhatsappCloudApi {
             name,
@@ -1819,7 +1878,6 @@ fn build_transport(
             waba_id,
             phone_number_id,
             graph_api_version,
-            liveness,
             graph_endpoint,
             ..
         } => {
@@ -1836,7 +1894,6 @@ fn build_transport(
                 transport::read_credential(app_secret_env)?,
                 transport::read_credential(verify_token_env)?,
                 transport::read_credential(access_token_env)?,
-                surface(liveness),
             )?;
             match github_mounts.remove(bind) {
                 Some((name, secret)) => Box::new(GithubTransport::new(
@@ -1852,27 +1909,15 @@ fn build_transport(
         TransportConfig::TelegramLongPoll {
             name,
             bot_token_env,
-            liveness,
             endpoint,
+            ..
         } => Box::new(TelegramTransport::new(
             name.clone(),
             endpoint
                 .clone()
                 .unwrap_or_else(|| config::TELEGRAM_ENDPOINT.to_owned()),
             transport::read_credential(bot_token_env)?,
-            surface(liveness),
         )?),
-        TransportConfig::Local {
-            name,
-            socket_path,
-            allowed_subjects,
-            liveness,
-        } => Box::new(LocalTransport::new(
-            name.clone(),
-            socket_path.clone(),
-            allowed_subjects.clone(),
-            surface(liveness),
-        )),
     })
 }
 
@@ -1902,8 +1947,8 @@ pub enum GatewaydError {
     },
     #[error("chat transport task failed")]
     TransportTask(#[source] dekopon_core::TaskOutcome),
-    #[error("could not restore Slack catch-up marks")]
-    SlackMarks,
+    #[error("could not restore catch-up marks for {transport}")]
+    CatchupMarks { transport: String },
     #[error("every chat transport ended; the gateway can no longer be reached")]
     TransportsLost,
     #[error("conversation journal directory is unusable: {kind}")]

@@ -7,26 +7,33 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
+use aws_credential_types::Credentials;
+use aws_sigv4::{
+    http_request::{SignableBody, SignableRequest, SigningSettings, sign},
+    sign::v4,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_broker::{
-    BrokerBuildError, LoginFailure, MAX_SECRET_BINDINGS, SecretCatalog, SecretMaterial,
-    SecretResolutionError, SecretResolver, SecretUseBinding, SignedLogin,
+    AuthenticatedContext, BrokerBuildError, LoginFailure, MAX_SECRET_BINDINGS, SecretCatalog,
+    SecretMaterial, SecretResolutionError, SecretResolver, SecretUseBinding, SignedLogin,
+    VmLoginError,
 };
-use dekopon_capability::{HttpPathRule, SecretUseGrantError};
+use dekopon_broker_protocol::gateway_control::jwks::Location;
+use dekopon_capability::{HostScope, HttpPathRule, SecretUseGrantError};
 use dekopon_concurrency::{OffloadTrace, offload};
 use dekopon_core::{
-    CapabilityId, FileHygieneError, FileTier, Redacted, SecretDrn, SecretSinkKind,
+    Actor, CapabilityId, FileHygieneError, FileTier, Redacted, SecretDrn, SecretSinkKind,
+    VmPrecondition,
     projection::{Projection as MountedFile, ProjectionError},
     read_trusted_file,
     yaml::{self, YamlError},
 };
 use dekopon_telemetry::egress::{Timeout, client_builder};
 use futures_util::StreamExt as _;
-use hmac::{Hmac, KeyInit as _, Mac as _};
 use reqwest::{
     Url,
     header::{self, HeaderName},
@@ -38,11 +45,7 @@ use serde::{
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
-use time::{
-    OffsetDateTime,
-    format_description::{BorrowedFormatItem, well_known::Rfc3339},
-    macros::format_description,
-};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     fs::OpenOptions,
     io::AsyncReadExt as _,
@@ -60,9 +63,12 @@ use crate::secret_lints::Finding;
 use crate::token_issuer::{Issuer, JwtSource, SelfSignedIssuer, SignedJwtConfigError};
 
 pub(crate) mod chatgpt;
+mod login_expiry;
 pub(crate) mod oauth2;
 mod slot;
 
+pub(crate) use login_expiry::LoginExpiries;
+pub use login_expiry::LoginNotice;
 pub use slot::{SecretSlot, SecretSlotError};
 
 pub const SECRET_MAP_API_VERSION: &str = "dekopon.dev/secret-map/v1alpha1";
@@ -114,8 +120,6 @@ impl RefreshError {
     }
 }
 
-type HmacSha256 = Hmac<Sha256>;
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 enum SecretMapApiVersion {
     #[serde(rename = "dekopon.dev/secret-map/v1alpha1")]
@@ -137,21 +141,113 @@ struct SecretMapFile<S = SecretSource> {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct SecretEntry<S = SecretSource> {
+    #[serde(deserialize_with = "entry_drn")]
     drn: SecretDrn,
     #[serde(default)]
     destinations: Vec<String>,
     source: Option<S>,
     #[serde(default)]
     projection: Projection,
+    #[serde(default)]
+    gateway_aws: Option<dekopon_broker::GatewayAws>,
+    #[serde(default)]
     bindings: Vec<Binding>,
+}
+
+fn entry_drn<'de, D: serde::Deserializer<'de>>(input: D) -> Result<SecretDrn, D::Error> {
+    SecretDrn::parse_entry(String::deserialize(input)?).map_err(serde::de::Error::custom)
 }
 
 enum SourceShape {
     Resolved(SecretSource),
-    Template { persona: bool, subscription: bool },
+    Template {
+        persona: bool,
+        subscription: bool,
+        file: Option<(&'static str, PathBuf)>,
+        control_jwks: Option<String>,
+    },
 }
 
 impl SourceShape {
+    fn login_file(&self) -> Option<(&'static str, &Path)> {
+        let file = match self {
+            Self::Template { file, .. } => {
+                file.as_ref().map(|(field, path)| (*field, path.as_path()))
+            }
+            Self::Resolved(SecretSource::SecureFile { path }) => Some(("path", path.as_path())),
+            Self::Resolved(source) => source.bootstrap_file(),
+        };
+        file.filter(|(_, path)| !path.to_string_lossy().contains("{{"))
+    }
+
+    fn control_jwks(&self) -> Option<&str> {
+        match self {
+            Self::Template { control_jwks, .. } => control_jwks.as_deref(),
+            Self::Resolved(source) => {
+                if let SecretSource::SignedJwt(jwt) = source
+                    && let JwtSource::Control(config) = jwt.as_ref()
+                {
+                    Some(config.jwks_uri.as_str())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn check_mounts(
+        &self,
+        drn: &SecretDrn,
+        paths: &BTreeSet<PathBuf>,
+        problems: &mut Vec<crate::BrokerdError>,
+    ) -> bool {
+        use crate::BrokerdError;
+
+        let file = self.login_file();
+        let uri = self.control_jwks().filter(|uri| !uri.contains("{{"));
+        let checked = file.is_some() || uri.is_some();
+        let missing = file.and_then(|(field, path)| {
+            if !reportable_path(path) {
+                problems.push(BrokerdError::InvalidLoginPath {
+                    drn: drn.clone(),
+                    field,
+                });
+                None
+            } else {
+                (!paths.contains(path)).then(|| path.to_path_buf())
+            }
+        });
+        let keys = uri.and_then(|uri| {
+            match Location::parse(uri).filter(|_| !uri.contains(char::is_control)) {
+                Some(Location::File(path)) if reportable_path(&path) => {
+                    (!paths.contains(&path)).then_some(path)
+                }
+                Some(Location::Remote(_)) => None,
+                Some(Location::File(_)) | None => {
+                    problems.push(BrokerdError::InvalidJwksUri { drn: drn.clone() });
+                    None
+                }
+            }
+        });
+        match (missing, keys) {
+            (Some(path), Some(keys)) if path != keys => {
+                problems.push(BrokerdError::UnmountedPair {
+                    drn: drn.clone(),
+                    path,
+                    keys,
+                });
+            }
+            (Some(path), _) | (None, Some(path)) => {
+                problems.push(BrokerdError::Unmounted {
+                    drn: drn.clone(),
+                    path,
+                });
+            }
+            (None, None) => {}
+        }
+        checked
+    }
+
     fn is_persona(&self) -> bool {
         match self {
             Self::Resolved(source) => source.is_persona(),
@@ -174,6 +270,7 @@ impl SecretEntry {
             destinations: self.destinations,
             source: self.source.map(SourceShape::Resolved),
             projection: self.projection,
+            gateway_aws: self.gateway_aws,
             bindings: self.bindings,
         }
     }
@@ -181,20 +278,56 @@ impl SecretEntry {
 
 impl<'de> Deserialize<'de> for SourceShape {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = serde_yaml::Value::deserialize(deserializer)?;
+        let mut value = serde_yaml::Value::deserialize(deserializer)?;
+        let templated = has_template(&value);
+        let persona = value.get("kind").and_then(serde_yaml::Value::as_str) == Some("signedJwt")
+            && JwtSource::is_persona(&value);
+        if persona {
+            // Preserve the typed login shape even when a template stands for a number or an unquoted string.
+            if value.get("ttl").is_some_and(has_template) {
+                value["ttl"] = 1.into();
+            }
+            for key in ["privateKey", "iss", "jwksUri", "aud"] {
+                if value
+                    .get(key)
+                    .is_some_and(|field| field.is_mapping() && has_template(field))
+                {
+                    value[key] = "{{ template }}".into();
+                }
+            }
+        }
         match serde_yaml::from_value::<SecretSource>(value.clone()) {
             Ok(source) => Ok(Self::Resolved(source)),
             Err(_)
-                if has_template(&value)
+                if templated
                     && value.get("runnerSecret").is_none()
-                    && value.get("helper").is_none() =>
+                    && value.get("helper").is_none()
+                    && value.get("menu").is_none() =>
             {
+                let kind = value.get("kind").and_then(serde_yaml::Value::as_str);
+                let text = |name: &str| value.get(name).and_then(serde_yaml::Value::as_str);
+                let file = |field| text(field).map(|path| (field, PathBuf::from(path)));
+                let file = match kind {
+                    Some("secureFile") => file("path"),
+                    _ => [
+                        "tokenFile",
+                        "credentialsFile",
+                        "privateKey",
+                        "authFile",
+                        "seedPath",
+                    ]
+                    .into_iter()
+                    .find_map(file),
+                };
                 Ok(Self::Template {
-                    persona: value.get("kind").and_then(serde_yaml::Value::as_str)
-                        == Some("signedJwt")
-                        && JwtSource::is_persona(&value),
-                    subscription: value.get("kind").and_then(serde_yaml::Value::as_str)
-                        == Some("chatgptSubscription"),
+                    persona,
+                    subscription: kind == Some("chatgptSubscription"),
+                    file,
+                    control_jwks: if kind == Some("signedJwt") && !persona {
+                        text("jwksUri").map(str::to_owned)
+                    } else {
+                        None
+                    },
                 })
             }
             Err(error) => Err(serde::de::Error::custom(error)),
@@ -589,9 +722,9 @@ impl ScheduledCatalog {
                                         .map(|byte| format!("{byte:02x}"))
                                         .collect();
                                     tracing::info!(
-                                        event = "broker_credential_record_recovered",
-                                        generation.digest = generation,
-                                        credential.digest = %digest,
+                                        name: "broker.credential.record.recovered",
+                                        { generation.digest = generation,
+                                        credential.digest = %digest },
                                         "broker.credential.record.recovered"
                                     );
                                 }
@@ -739,21 +872,48 @@ impl fmt::Debug for MapResolver {
 }
 
 impl MapResolver {
-    fn vm_issuer(
-        &self,
-        secret: &SecretDrn,
-    ) -> Result<&SelfSignedIssuer, dekopon_broker::VmLoginError> {
+    fn persona(&self, secret: &SecretDrn) -> Option<&Arc<SelfSignedIssuer>> {
         match self
             .entries
             .get(secret)
             .and_then(|entry| entry.minted.as_deref())
         {
-            Some(Minted::SignedJwt(Issuer::Persona(issuer))) => Ok(issuer),
+            Some(Minted::SignedJwt(Issuer::Persona(issuer))) => Some(issuer),
             Some(
                 Minted::SignedJwt(Issuer::Http(_)) | Minted::Chatgpt(_) | Minted::GithubApp(_),
             )
-            | None => Err(dekopon_broker::VmLoginError::Unavailable),
+            | None => None,
         }
+    }
+}
+
+impl SelfSignedIssuer {
+    async fn issue_for(
+        &self,
+        entry: &SecretDrn,
+        secret: &SecretDrn,
+        origin: Option<&str>,
+        context: &AuthenticatedContext,
+    ) -> Result<dekopon_broker::IssuedToken, VmLoginError> {
+        let agent = match context.actor() {
+            Actor::Agent { agent } => agent,
+            Actor::Human { .. } | Actor::Service { .. } => {
+                return Err(VmLoginError::Unavailable);
+            }
+        };
+        let site = self.site(secret, origin)?;
+        self.issue(site, context.principal(), agent, entry.role(secret))
+            .await
+            .map_err(|error| {
+                dekopon_core::warn_event!(
+                    event: "secret_source_resolution_failed",
+                    class: error.category(),
+                    error: &error,
+                    secret = %secret,
+                    source_kind = "signed-jwt"
+                );
+                error.vm_failure()
+            })
     }
 }
 
@@ -769,34 +929,58 @@ impl SecretResolver for MapResolver {
     }
 
     fn vm_sites(&self, secret: &SecretDrn) -> Option<String> {
-        self.vm_issuer(secret).ok().map(SelfSignedIssuer::sites)
+        self.persona(secret).map(|issuer| issuer.sites())
     }
 
-    fn check_vm_site(
-        &self,
-        secret: &SecretDrn,
-        site: Option<&str>,
-    ) -> Result<(), dekopon_broker::VmLoginError> {
-        self.vm_issuer(secret)?.site(secret, site).map(drop)
+    fn check_vm_site(&self, entry: &SecretDrn, slot: &VmPrecondition) -> Result<(), VmLoginError> {
+        self.persona(entry)
+            .ok_or(VmLoginError::Unavailable)?
+            .site(&slot.secret, slot.site.as_deref())
+            .map(drop)
     }
 
     async fn vm_login(
         &self,
+        entry: &SecretDrn,
+        slot: &VmPrecondition,
+        context: &AuthenticatedContext,
+    ) -> Result<dekopon_broker::IssuedToken, VmLoginError> {
+        self.persona(entry)
+            .ok_or(VmLoginError::Unavailable)?
+            .issue_for(entry, &slot.secret, slot.site.as_deref(), context)
+            .await
+    }
+
+    fn site_issuer(
+        &self,
+        entry: &SecretDrn,
         secret: &SecretDrn,
-        site: Option<&str>,
-    ) -> Result<dekopon_broker::IssuedToken, dekopon_broker::VmLoginError> {
-        let issuer = self.vm_issuer(secret)?;
-        let site = issuer.site(secret, site)?;
-        issuer.issue(site).await.map_err(|error| {
-            dekopon_core::warn_event!(
-                event: "secret_source_resolution_failed",
-                class: error.category(),
-                error: &error,
-                secret = %secret,
-                source_kind = "signed-jwt"
-            );
-            error.vm_failure()
-        })
+        context: &AuthenticatedContext,
+    ) -> Option<dekopon_http_host::SiteIssuer> {
+        let issuer = Arc::clone(self.persona(entry)?);
+        let caller = Arc::new((entry.clone(), secret.clone(), context.clone()));
+        Some(Arc::new(move |origin| {
+            let issuer = Arc::clone(&issuer);
+            let caller = Arc::clone(&caller);
+            Box::pin(async move {
+                let (entry, secret, context) = caller.as_ref();
+                issuer
+                    .issue_for(entry, secret, Some(&origin), context)
+                    .await
+                    .map(|issued| issued.token)
+                    .map_err(|error| {
+                        let failure = match error {
+                            VmLoginError::Retry(_) => LoginFailure::Unanswered,
+                            VmLoginError::Permanent(_)
+                            | VmLoginError::Unavailable
+                            | VmLoginError::OtherSite { .. }
+                            | VmLoginError::NoSite { .. }
+                            | VmLoginError::OutsideFamily { .. } => LoginFailure::Permanent,
+                        };
+                        failure.into()
+                    })
+            })
+        }))
     }
 
     async fn egress_profile(
@@ -829,7 +1013,6 @@ impl SecretResolver for MapResolver {
             }
         })?;
         Ok(dekopon_broker::EgressProfileMaterial {
-            cookies: dekopon_broker::CookieSet::default(),
             tokens: vec![token],
         })
     }
@@ -934,7 +1117,7 @@ impl MapResolver {
                 read_private_file(path, self.expected_uid, HARD_MAX_SOURCE_RESPONSE_BYTES).await
             }
             SecretSource::KubernetesProjection { root, key, .. } => {
-                read_kubernetes_projection(root, key).await
+                read_kubernetes_projection(root, key, MountedFile::mounted_read_only).await
             }
             SecretSource::OAuth2Refresh {
                 record_path,
@@ -1079,11 +1262,8 @@ impl MapResolver {
                 reject_bootstrap_reflection(
                     material,
                     &[
-                        credentials.secret_access_key.expose(),
-                        credentials
-                            .session_token
-                            .as_ref()
-                            .map_or("", |token| token.expose()),
+                        credentials.secret_access_key(),
+                        credentials.session_token().unwrap_or(""),
                     ],
                 )
             }
@@ -1122,11 +1302,8 @@ impl MapResolver {
                             .ok_or(SourceError::Missing)?,
                     )?,
                     &[
-                        credentials.secret_access_key.expose(),
-                        credentials
-                            .session_token
-                            .as_ref()
-                            .map_or("", |token| token.expose()),
+                        credentials.secret_access_key(),
+                        credentials.session_token().unwrap_or(""),
                     ],
                 )
             }
@@ -1193,8 +1370,14 @@ impl MapResolver {
                 timeout_ms,
                 ..
             } => {
-                let token =
-                    parse_token(read_kubernetes_projection(bootstrap_root, token_key).await?)?;
+                let token = parse_token(
+                    read_kubernetes_projection(
+                        bootstrap_root,
+                        token_key,
+                        MountedFile::mounted_read_only,
+                    )
+                    .await?,
+                )?;
                 let mut url = endpoint_url(endpoint, false)?;
                 url.path_segments_mut()
                     .map_err(|source| classified(SourceError::Config, &source))?
@@ -1308,7 +1491,7 @@ impl MapResolver {
         &self,
         client: &reqwest::Client,
         row: AwsPost<'_>,
-    ) -> Result<(Value, AwsCredentialsFile), SourceError> {
+    ) -> Result<(Value, Credentials), SourceError> {
         let AwsPost {
             endpoint,
             region,
@@ -1318,70 +1501,52 @@ impl MapResolver {
             body,
             timeout_ms,
         } = row;
-        let credentials = read_aws_credentials(credentials_file, self.expected_uid).await?;
+        let file = read_aws_credentials(credentials_file, self.expected_uid).await?;
+        let credentials = Credentials::new(
+            file.access_key_id,
+            file.secret_access_key.into_inner(),
+            file.session_token.map(Redacted::into_inner),
+            None,
+            "credentialsFile",
+        );
         let url = endpoint_url(endpoint, true)?;
-        let host = url.host_str().ok_or(SourceError::Config)?;
-        let authority = url
-            .port()
-            .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
         let body = serde_json::to_vec(&body)
             .map_err(|source| classified(SourceError::Malformed, &source))?;
-        let now = OffsetDateTime::now_utc();
-        const AMZ: &[BorrowedFormatItem<'_>] =
-            format_description!("[year][month][day]T[hour][minute][second]Z");
-        const DAY: &[BorrowedFormatItem<'_>] = format_description!("[year][month][day]");
-        let amz_date = now
-            .format(AMZ)
-            .map_err(|source| classified(SourceError::Internal, &source))?;
-        let date = now
-            .format(DAY)
-            .map_err(|source| classified(SourceError::Internal, &source))?;
-        let payload_hash = hex_sha256(&body);
-        let mut canonical_headers = format!(
-            "content-type:application/x-amz-json-1.1\nhost:{authority}\nx-amz-date:{amz_date}\n"
-        );
-        let mut signed_headers = "content-type;host;x-amz-date".to_owned();
-        if let Some(token) = &credentials.session_token {
-            canonical_headers.push_str(&format!("x-amz-security-token:{}\n", token.expose()));
-            signed_headers.push_str(";x-amz-security-token");
+        let headers = [
+            ("content-type", "application/x-amz-json-1.1"),
+            ("x-amz-target", target),
+        ];
+        let identity = credentials.clone().into();
+        let params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(region)
+            .name(service)
+            .time(SystemTime::now())
+            .settings(SigningSettings::default())
+            .build()
+            .map_err(|source| classified(SourceError::Internal, &source))?
+            .into();
+        let (instructions, _) =
+            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                let request = SignableRequest::new(
+                    "POST",
+                    url.as_str(),
+                    headers.into_iter(),
+                    SignableBody::Bytes(&body),
+                )?;
+                sign(request, &params)
+            })
+            .map_err(|source| classified(SourceError::Internal, &source))?
+            .into_parts();
+        let mut request = client.post(url).body(body);
+        for (name, value) in headers {
+            request = request.header(name, value);
         }
-        canonical_headers.push_str(&format!("x-amz-target:{target}\n"));
-        signed_headers.push_str(";x-amz-target");
-        let canonical_request = format!(
-            "POST\n{}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
-            if url.path().is_empty() {
-                "/"
-            } else {
-                url.path()
-            }
-        );
-        let scope = format!("{date}/{region}/{service}/aws4_request");
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-            hex_sha256(canonical_request.as_bytes())
-        );
-        let date_key = hmac(
-            format!("AWS4{}", credentials.secret_access_key.expose()).as_bytes(),
-            date.as_bytes(),
-        )?;
-        let region_key = hmac(&date_key, region.as_bytes())?;
-        let service_key = hmac(&region_key, service.as_bytes())?;
-        let signing_key = hmac(&service_key, b"aws4_request")?;
-        let signature = hex(&hmac(&signing_key, string_to_sign.as_bytes())?);
-        let authorization = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
-            credentials.access_key_id
-        );
-        let mut request = client
-            .post(url)
-            .header(header::CONTENT_TYPE, "application/x-amz-json-1.1")
-            .header(header::HOST, authority)
-            .header("x-amz-date", amz_date)
-            .header("x-amz-target", target)
-            .header(header::AUTHORIZATION, authorization)
-            .body(body);
-        if let Some(token) = &credentials.session_token {
-            request = request.header("x-amz-security-token", token.expose());
+        for signed in instructions.into_parts().0 {
+            let mut value = header::HeaderValue::from_str(signed.value())
+                .map_err(|source| classified(SourceError::Malformed, &source))?;
+            value.set_sensitive(true);
+            request = request.header(signed.name(), value);
         }
         let value = bounded_json(request, timeout_ms).await?;
         Ok((value, credentials))
@@ -1506,8 +1671,8 @@ impl Check<'_> {
     fn run(self) -> Result<(), &'static str> {
         match self {
             Self::Absolute(path) => validate_absolute(path),
-            Self::Endpoint(endpoint) => validate_endpoint(endpoint, true),
-            Self::HttpsEndpoint(endpoint) => validate_endpoint(endpoint, false),
+            Self::Endpoint(endpoint) => validate_endpoint(endpoint, true).map(drop),
+            Self::HttpsEndpoint(endpoint) => validate_endpoint(endpoint, false).map(drop),
             Self::Text(value) => validate_text(value),
             Self::Segment(value) => validate_locator_segment(value),
             Self::OneComponent(value) => validate_one_component(value),
@@ -1528,29 +1693,40 @@ impl SecretSource {
     }
 
     fn bootstrap_path(&self) -> Option<PathBuf> {
+        if let Self::KubernetesTokenRequest {
+            bootstrap_root,
+            token_key,
+            ..
+        } = self
+        {
+            return Some(bootstrap_root.join(token_key));
+        }
+        self.bootstrap_file().map(|(_, path)| path.to_path_buf())
+    }
+
+    fn bootstrap_file(&self) -> Option<(&'static str, &Path)> {
         match self {
             Self::OnePasswordConnect { token_file, .. }
             | Self::VaultKv1 { token_file, .. }
             | Self::VaultKv2 { token_file, .. }
             | Self::GcpSecretManager { token_file, .. }
             | Self::AzureKeyVault { token_file, .. }
-            | Self::KubernetesApi { token_file, .. } => Some(token_file.clone()),
-            Self::KubernetesTokenRequest {
-                bootstrap_root,
-                token_key,
-                ..
-            } => Some(bootstrap_root.join(token_key)),
+            | Self::KubernetesApi { token_file, .. } => Some(("tokenFile", token_file)),
             Self::AwsSecretsManager {
                 credentials_file, ..
             }
             | Self::AwsSsmParameter {
                 credentials_file, ..
-            } => Some(credentials_file.clone()),
-            Self::OAuth2Refresh { seed_path, .. } => seed_path.clone(),
-            Self::GithubApp { private_key, .. } => Some(private_key.clone()),
-            Self::SignedJwt(config) => Some(config.private_key().to_path_buf()),
-            Self::ChatgptSubscription { auth_file } => Some(auth_file.clone()),
-            Self::SecureFile { .. } | Self::KubernetesProjection { .. } => None,
+            } => Some(("credentialsFile", credentials_file)),
+            Self::OAuth2Refresh { seed_path, .. } => {
+                seed_path.as_deref().map(|path| ("seedPath", path))
+            }
+            Self::GithubApp { private_key, .. } => Some(("privateKey", private_key)),
+            Self::SignedJwt(config) => Some(("privateKey", config.private_key())),
+            Self::ChatgptSubscription { auth_file } => Some(("authFile", auth_file)),
+            Self::SecureFile { .. }
+            | Self::KubernetesTokenRequest { .. }
+            | Self::KubernetesProjection { .. } => None,
         }
     }
 
@@ -1864,6 +2040,9 @@ fn sanitized_yaml_diagnostic(error: &serde_yaml::Error, bytes: &[u8]) -> String 
         "seedPath",
         "recordPath",
         "tokenEndpoint",
+        "exchange",
+        "scope",
+        "parameters",
         "clientId",
         "timeoutMs",
         "cycle",
@@ -1871,9 +2050,18 @@ fn sanitized_yaml_diagnostic(error: &serde_yaml::Error, bytes: &[u8]) -> String 
         "extraFormFields",
         "kind",
         "bindings",
+        "gatewayAws",
+        "paths",
+        "agents",
+        "region",
+        "service",
+        "roleArn",
         "projection",
         "iss",
         "jwksUri",
+        "drn",
+        "claims",
+        "menu",
         "helper",
     ];
     let named_field = message
@@ -1986,7 +2174,7 @@ async fn local_findings(entries: &[SecretEntry], uid: u32) -> LocalFindings {
             SecretSource::KubernetesProjection { root, key, .. } => (
                 "kubernetesProjection",
                 root.join(key),
-                read_kubernetes_projection(root, key)
+                read_kubernetes_projection(root, key, MountedFile::mounted_read_only)
                     .await
                     .map_err(MaterialError::from),
             ),
@@ -2048,19 +2236,112 @@ fn material_findings(entry: &SecretEntry, bytes: Vec<u8>) -> Result<Vec<Finding>
     Ok(crate::secret_lints::run(&view).collect())
 }
 
-pub(crate) async fn load_shapes(
+type GatewayTarget<'a> = (
+    &'a str,
+    Option<&'a dekopon_core::AgentId>,
+    dekopon_broker_protocol::aws::AwsTarget,
+);
+
+pub async fn check_gateway_logins(
+    broker: &Path,
+    targets: &[GatewayTarget<'_>],
+) -> Result<(), crate::BrokerdError> {
+    let uid = crate::current_uid();
+    let (config, refusal) =
+        crate::config::load_in(broker, uid, crate::config::LoadMode::Check).await?;
+    if let Some(error) = refusal {
+        return Err(error.into());
+    }
+    if let Some(path) = config.secret_map_path {
+        read_shapes(&path, uid, ShapeMode::Gateway(targets), &mut Vec::new()).await?;
+    } else {
+        let problems = gateway_problems(&dekopon_broker::GatewayLogins::default(), targets);
+        if !problems.is_empty() {
+            return Err(SecretMapError::Validation { problems }.into());
+        }
+    }
+    Ok(())
+}
+
+fn gateway_problems(
+    logins: &dekopon_broker::GatewayLogins,
+    targets: &[GatewayTarget<'_>],
+) -> Vec<String> {
+    let mut faults = Vec::new();
+    for (name, agent, target) in targets {
+        for reason in logins.problems(target, *agent) {
+            faults.push(format!(
+                "{name} (agent {}, login {}): {reason}",
+                agent.map_or("unbound", dekopon_core::AgentId::as_str),
+                target.login
+            ));
+        }
+    }
+    faults
+}
+
+pub(super) enum ShapeMode<'a> {
+    References,
+    Gateway(&'a [GatewayTarget<'a>]),
+    Check(Option<&'a mut Vec<SecretMapError>>),
+    MountedFiles {
+        paths: Option<&'a BTreeSet<PathBuf>>,
+        problems: &'a mut Vec<crate::BrokerdError>,
+    },
+}
+
+pub(super) async fn load_references(
     path: &Path,
     expected_uid: u32,
-    mut material_problems: Option<&mut Vec<SecretMapError>>,
     lints: &mut Vec<String>,
 ) -> Result<(SecretCatalog, Vec<u8>), SecretMapError> {
+    read_shapes(path, expected_uid, ShapeMode::References, lints).await
+}
+
+#[cfg(test)]
+async fn load_shapes(
+    path: &Path,
+    expected_uid: u32,
+    material_problems: Option<&mut Vec<SecretMapError>>,
+    lints: &mut Vec<String>,
+) -> Result<(SecretCatalog, Vec<u8>), SecretMapError> {
+    read_shapes(
+        path,
+        expected_uid,
+        ShapeMode::Check(material_problems),
+        lints,
+    )
+    .await
+}
+
+pub(super) async fn read_shapes(
+    path: &Path,
+    expected_uid: u32,
+    mut mode: ShapeMode<'_>,
+    lints: &mut Vec<String>,
+) -> Result<(SecretCatalog, Vec<u8>), SecretMapError> {
+    let (display, mut material_problems) = match &mut mode {
+        ShapeMode::References | ShapeMode::Gateway(_) => (None, None),
+        ShapeMode::Check(problems) => (Some(Path::display as PathDisplay), problems.take()),
+        ShapeMode::MountedFiles { .. } => (Some(display_login_path as PathDisplay), None),
+    };
     let bytes = read_map_bytes(path, expected_uid, MountedFile::resolve).await?;
     let templated = material_problems.is_none()
         && yaml::from_slice::<serde_yaml::Value>(&bytes).is_ok_and(|map| has_template(&map));
+    let mut problems = Vec::new();
     let secrets = if templated {
         decode_map::<SecretMapFile<SourceShape>>(path, &bytes)?.secrets
     } else {
-        let secrets = decode_map::<SecretMapFile>(path, &bytes)?.secrets;
+        let file = decode_map::<SecretMapFile>(path, &bytes)?;
+        if let Some(display) = display {
+            let resolved = crate::config::resolve_map_path(path).await;
+            let map_path = resolved.as_deref().unwrap_or_else(|error| {
+                problems.push(dekopon_core::error_chain(error));
+                path
+            });
+            problems.extend(file.structure_problems(map_path, display));
+        }
+        let secrets = file.secrets;
         if let Some(problems) = material_problems.as_deref_mut() {
             let found = local_findings(&secrets, expected_uid).await;
             problems.extend(found.unusable);
@@ -2068,19 +2349,32 @@ pub(crate) async fn load_shapes(
         }
         secrets.into_iter().map(SecretEntry::shape).collect()
     };
-    let mut problems = Vec::new();
     problems.extend(entry_count_problem(&secrets));
     let mut seen = BTreeSet::new();
     let mut personas = BTreeSet::new();
     let mut subscriptions = BTreeSet::new();
-    let mut audience_problems = Vec::new();
+    let mut entry_problems = Vec::new();
     let mut ledger = BindingLedger::default();
+    let mut gateway = dekopon_broker::GatewayLogins::default();
     for mut entry in secrets {
         if !seen.insert(entry.drn.clone()) {
             problems.push(format!("duplicate DRN {}", entry.drn));
         }
-        problems.extend(binding_count_problem(&entry.drn, entry.bindings.len()));
+
         problems.extend(source_problem(&entry));
+        let checked_file = match &mut mode {
+            ShapeMode::MountedFiles {
+                paths: Some(paths),
+                problems,
+            } => entry
+                .source
+                .as_ref()
+                .is_some_and(|source| source.check_mounts(&entry.drn, paths, problems)),
+            ShapeMode::References
+            | ShapeMode::Gateway(_)
+            | ShapeMode::Check(_)
+            | ShapeMode::MountedFiles { paths: None, .. } => false,
+        };
         if entry.source.as_ref().is_some_and(SourceShape::is_persona) {
             personas.insert(entry.drn.clone());
         }
@@ -2095,19 +2389,26 @@ pub(crate) async fn load_shapes(
             None => BoundSource::Absent,
             Some(SourceShape::Resolved(source)) => BoundSource::Resolved(source),
             Some(SourceShape::Template { .. }) => {
+                let checked = if checked_file {
+                    "its file path, destinations and bindings"
+                } else {
+                    "only its destinations and bindings"
+                };
                 lints.push(format!(
-                    "{} has a templated source here; only its destinations and bindings were checked",
+                    "{} has a templated source here; {checked} were checked",
                     entry.drn
                 ));
                 BoundSource::Templated
             }
         };
+        check_login_entry(&entry.drn, &source, &mut entry_problems);
         ledger.admit(
             entry_bindings(
                 &entry.drn,
                 &entry.destinations,
                 entry.bindings,
                 source,
+                (entry.gateway_aws, &mut gateway),
                 &mut problems,
             ),
             &mut problems,
@@ -2120,15 +2421,20 @@ pub(crate) async fn load_shapes(
                 problems.push(error);
             }
         } else if let SecretSource::SignedJwt(config) = source {
-            audience_problems.extend(config.audience_problem().map(|source| SignedJwtProblem {
-                secret: entry.drn,
-                source,
+            entry_problems.extend(config.shape_problems().into_iter().map(|source| {
+                SignedJwtProblem {
+                    secret: entry.drn.clone(),
+                    source,
+                }
             }));
         }
     }
+    if let ShapeMode::Gateway(targets) = mode {
+        problems.extend(gateway_problems(&gateway, targets));
+    }
     let bindings = ledger.finish(&mut problems);
     let mut jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
-    jwt_problems.extend(audience_problems);
+    jwt_problems.extend(entry_problems);
     if !jwt_problems.is_empty() {
         return Err(SecretMapError::SignedJwtValidation {
             problems,
@@ -2139,7 +2445,14 @@ pub(crate) async fn load_shapes(
         return Err(SecretMapError::Validation { problems });
     }
     SecretCatalog::unresolved(bindings)
-        .map(|catalog| (catalog.with_subscription_profiles(subscriptions), bytes))
+        .map(|catalog| {
+            (
+                catalog
+                    .with_gateway_logins(gateway)
+                    .with_subscription_profiles(subscriptions),
+                bytes,
+            )
+        })
         .map_err(|source| SecretMapError::Catalog { source })
 }
 
@@ -2283,6 +2596,37 @@ fn source_problem<S>(entry: &SecretEntry<S>) -> Option<String> {
         .then(|| format!("{drn} sends nothing, so it takes no source and no projection"))
 }
 
+fn gateway_login(
+    drn: &SecretDrn,
+    scope: &mut dekopon_broker::GatewayAws,
+    problems: &mut Vec<String>,
+) {
+    scope.service.make_ascii_lowercase();
+    scope.region.make_ascii_lowercase();
+    if let Err(error) = dekopon_http_host::AssertionScope::aws(&scope.service, &scope.region) {
+        problems.push(format!("{drn} gatewayAws: {error}"));
+    }
+    if scope.agents.is_empty() {
+        problems.push(format!(
+            "{drn} gatewayAws.agents must list the agents allowed to sign"
+        ));
+    }
+    if scope.paths.is_empty() {
+        problems.push(format!("{drn} gatewayAws.paths must list exact URL paths"));
+    }
+    for path in &scope.paths {
+        if !path.starts_with('/')
+            || path.contains(['*', '?', '#', '\\'])
+            || !Url::parse(&format!("https://example.com{path}"))
+                .is_ok_and(|url| url.path() == path)
+        {
+            problems.push(format!(
+                "{drn} gatewayAws.paths needs exact encoded paths, got {path:?}"
+            ));
+        }
+    }
+}
+
 fn binding_count_problem(drn: &SecretDrn, count: usize) -> Option<String> {
     (count == 0 || count > MAX_BINDINGS_PER_SECRET)
         .then(|| format!("{drn} has an invalid binding count"))
@@ -2346,47 +2690,93 @@ enum BoundSource<'a> {
     Resolved(&'a mut SecretSource),
 }
 
+impl<'a> BoundSource<'a> {
+    fn jwt(self) -> (bool, Option<&'a mut JwtSource>) {
+        let (checks_operation, source) = match self {
+            BoundSource::Absent => (true, None),
+            BoundSource::Templated => (false, None),
+            BoundSource::Resolved(source) => (true, Some(source)),
+        };
+        let jwt = source.and_then(|source| match source {
+            SecretSource::SignedJwt(config) => Some(config.as_mut()),
+            SecretSource::SecureFile { .. }
+            | SecretSource::KubernetesProjection { .. }
+            | SecretSource::OnePasswordConnect { .. }
+            | SecretSource::VaultKv1 { .. }
+            | SecretSource::VaultKv2 { .. }
+            | SecretSource::AwsSecretsManager { .. }
+            | SecretSource::AwsSsmParameter { .. }
+            | SecretSource::GcpSecretManager { .. }
+            | SecretSource::AzureKeyVault { .. }
+            | SecretSource::KubernetesTokenRequest { .. }
+            | SecretSource::KubernetesApi { .. }
+            | SecretSource::ChatgptSubscription { .. }
+            | SecretSource::GithubApp { .. }
+            | SecretSource::OAuth2Refresh { .. } => None,
+        });
+        (checks_operation, jwt)
+    }
+}
+
 fn entry_bindings(
     drn: &SecretDrn,
     destinations: &[String],
     entry: Vec<Binding>,
     source: BoundSource<'_>,
+    (mut gateway_aws, logins): (
+        Option<dekopon_broker::GatewayAws>,
+        &mut dekopon_broker::GatewayLogins,
+    ),
     problems: &mut Vec<String>,
 ) -> Vec<SecretUseBinding> {
-    if destinations.is_empty()
-        || destinations
-            .iter()
-            .any(|destination| !valid_destination(destination))
-    {
+    if destinations.is_empty() {
         problems.push(format!(
             "{drn} destinations must be a nonempty list of host or host:port authorities"
         ));
     }
-    let (checks_operation, source) = match source {
-        BoundSource::Absent => (true, None),
-        BoundSource::Templated => (false, None),
-        BoundSource::Resolved(source) => (true, Some(source)),
+    let (checks_operation, jwt) = source.jwt();
+    let (mut control, persona) = match jwt {
+        Some(JwtSource::Control(config)) => (Some(config), None),
+        Some(JwtSource::Persona(config)) => (None, Some(config)),
+        None => (None, None),
     };
-    let mut control = source.and_then(|source| match source {
-        SecretSource::SignedJwt(config) => match config.as_mut() {
-            JwtSource::Control(config) => Some(&mut config.operations),
-            JwtSource::Persona(_) => None,
-        },
-        SecretSource::SecureFile { .. }
-        | SecretSource::KubernetesProjection { .. }
-        | SecretSource::OnePasswordConnect { .. }
-        | SecretSource::VaultKv1 { .. }
-        | SecretSource::VaultKv2 { .. }
-        | SecretSource::AwsSecretsManager { .. }
-        | SecretSource::AwsSsmParameter { .. }
-        | SecretSource::GcpSecretManager { .. }
-        | SecretSource::AzureKeyVault { .. }
-        | SecretSource::KubernetesTokenRequest { .. }
-        | SecretSource::KubernetesApi { .. }
-        | SecretSource::ChatgptSubscription { .. }
-        | SecretSource::GithubApp { .. }
-        | SecretSource::OAuth2Refresh { .. } => None,
-    });
+    problems.extend(binding_count_problem(
+        drn,
+        entry.len() + usize::from(gateway_aws.is_some()),
+    ));
+    let role = control
+        .as_ref()
+        .is_some_and(|config| config.sink() == SecretSinkKind::AwsSigV4);
+    let scope = if let Some(gateway) = &mut gateway_aws {
+        if checks_operation && !role {
+            problems.push(format!(
+                "{drn} gatewayAws requires a signedJwt exchange with roleArn"
+            ));
+        }
+        gateway_login(drn, gateway, problems);
+        HostScope::Exact
+    } else if (persona.is_some()
+        && entry
+            .iter()
+            .any(|binding| binding.sink == SecretSinkKind::HttpBearer))
+        || entry
+            .iter()
+            .all(|binding| binding.sink == SecretSinkKind::Nothing)
+    {
+        HostScope::WithSubdomains
+    } else {
+        HostScope::Exact
+    };
+    logins.register(
+        drn.clone(),
+        gateway_aws.filter(|_| !checks_operation || role),
+        destinations,
+    );
+    for destination in scope.invalid_destinations(destinations) {
+        problems.push(format!(
+            "{drn} invalid destination {destination:?}: use an exact authority or, for sink: none or a site-signed bearer, a single entry per *.example.com pattern"
+        ));
+    }
     let egress = entry
         .iter()
         .filter(|binding| binding.sink == SecretSinkKind::VmEgressProfile)
@@ -2412,21 +2802,27 @@ fn entry_bindings(
             allow_query: binding.allow_query,
             max_injections: binding.max_injections,
         };
-        if let Some(operations) = &mut control {
+        if let Some(config) = &mut control {
             let operation = binding.operation.filter(|operation| {
                 !operation.is_empty()
                     && operation
                         .bytes()
                         .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
             });
-            if operation.is_none()
-                || dekopon_http_host::AssertionScope::try_from(&resolved.grant()).is_err()
-            {
-                problems.push(format!("{} binding #{} requires a signedJwt control operation of [a-z0-9._-] on one exact GET or PATCH, or one segment-prefix POST, with an httpBearer sink and no query", drn, position + 1));
+            let sink = config.sink();
+            if operation.is_none() || resolved.sink != sink {
+                problems.push(format!("{} binding #{} requires a signedJwt operation of [a-z0-9._-] and an {sink} sink", drn, position + 1));
             }
             if let Some(operation) = operation {
-                operations.insert(resolved.binding_id.clone(), operation.into());
+                config
+                    .operations
+                    .insert(resolved.binding_id.clone(), operation.into());
             }
+        } else if checks_operation && resolved.sink == SecretSinkKind::AwsSigV4 {
+            problems.push(format!(
+                "{drn} binding #{} awsSigV4 requires a signedJwt exchange with roleArn",
+                position + 1
+            ));
         } else if checks_operation && binding.operation.is_some() {
             problems.push(format!(
                 "{} binding #{} operation requires a control signedJwt",
@@ -2435,10 +2831,19 @@ fn entry_bindings(
             ));
         }
 
-        if let Some(host) = resolved
+        if let Some(config) = &persona
+            && resolved.sink == SecretSinkKind::HttpBearer
+        {
+            for host in config.outside_audience(&resolved.allowed_hosts) {
+                problems.push(format!(
+                    "{drn} binding #{}: narrow allowedHosts to the signedJwt aud, which excludes {host:?}", position + 1
+                ));
+            }
+        }
+        for host in resolved
             .allowed_hosts
             .iter()
-            .find(|host| !dekopon_http_host::destinations_cover(destinations, host.as_str()))
+            .filter(|host| !dekopon_http_host::destinations_cover(destinations, host.as_str()))
         {
             problems.push(format!(
                 "{} binding #{} allows host {host:?} outside the entry's destinations",
@@ -2458,7 +2863,7 @@ fn entry_bindings(
                 position + 1
             ));
         }
-        if let Err(error) = resolved.validate() {
+        if let Err(error) = resolved.grant().validate_with_bearer_scope(scope) {
             let reason = if let SecretUseGrantError::InvalidPath { .. } = error {
                 "secret path is not canonical".to_owned()
             } else {
@@ -2473,15 +2878,6 @@ fn entry_bindings(
         bindings.push(resolved);
     }
     bindings
-}
-
-fn valid_destination(value: &str) -> bool {
-    !value.is_empty()
-        && value.trim() == value
-        && !value
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-        && !value.contains(['/', '?', '#', '@', '*'])
 }
 
 async fn read_map_bytes(
@@ -2537,7 +2933,7 @@ fn removed_signed_jwt_field_error(path: &Path, bytes: &[u8]) -> Option<SecretMap
         let Some(secret) = entry
             .get("drn")
             .and_then(serde_yaml::Value::as_str)
-            .and_then(|value| value.parse::<SecretDrn>().ok())
+            .and_then(|value| SecretDrn::parse_entry(value.to_owned()).ok())
         else {
             continue;
         };
@@ -2582,6 +2978,92 @@ fn removed_signed_jwt_field_error(path: &Path, bytes: &[u8]) -> Option<SecretMap
     })
 }
 
+type PathDisplay = fn(&Path) -> std::path::Display<'_>;
+
+fn reportable_path(path: &Path) -> bool {
+    path.is_absolute() && path.to_str().is_some_and(|s| !s.contains(char::is_control))
+}
+
+fn display_login_path(path: &Path) -> std::path::Display<'_> {
+    if reportable_path(path) {
+        path.display()
+    } else {
+        Path::new("[redacted]").display()
+    }
+}
+
+impl SecretMapFile {
+    fn structure_problems(&self, map_path: &Path, display: PathDisplay) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.map_revision.is_empty()
+            || self.map_revision.len() > 128
+            || self.map_revision.trim() != self.map_revision
+            || self
+                .map_revision
+                .bytes()
+                .any(|byte| byte.is_ascii_control())
+        {
+            problems.push(
+                "mapRevision must be nonempty and at most 128 bytes, with no leading or trailing whitespace and no ASCII control characters"
+                    .to_owned(),
+            );
+        }
+        let mut self_rotated_paths = BTreeSet::new();
+        let mut file_owners: BTreeMap<PathBuf, BTreeSet<&SecretDrn>> = BTreeMap::new();
+        let mut bootstrap_paths = BTreeSet::new();
+        let mut material_paths = BTreeSet::new();
+        for entry in &self.secrets {
+            let Some(source) = &entry.source else {
+                continue;
+            };
+            if let SecretSource::OAuth2Refresh { record_path, .. } = source {
+                self_rotated_paths.insert(record_path);
+            }
+            if let SecretSource::ChatgptSubscription { auth_file } = source {
+                self_rotated_paths.insert(auth_file);
+            }
+            if let Some(path) = source.bootstrap_path() {
+                bootstrap_paths.insert(path.clone());
+                file_owners.entry(path).or_default().insert(&entry.drn);
+            }
+            if let Some(path) = source.material_file() {
+                material_paths.insert(path.clone());
+                file_owners.entry(path).or_default().insert(&entry.drn);
+            }
+        }
+        if bootstrap_paths.contains(map_path) {
+            problems.push(
+                "private secret map cannot be used as a backend bootstrap credential".to_owned(),
+            );
+        }
+        for path in material_paths {
+            if path == map_path {
+                problems.push("private secret map cannot be used as secret material".to_owned());
+            }
+            if bootstrap_paths.contains(&path) {
+                problems.push(format!(
+                    "secret material path {} is also a backend bootstrap credential",
+                    display(&path)
+                ));
+            }
+        }
+        for (path, owners) in &file_owners {
+            if self_rotated_paths.contains(path) && owners.len() > 1 {
+                problems.push(format!(
+                    "secret path {} is used by secret-map entries {}",
+                    display(path),
+                    owners
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        problems
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     clippy::wildcard_enum_match_arm,
@@ -2592,56 +3074,24 @@ async fn validate_map(
     map_path: &Path,
     expected_uid: u32,
 ) -> Result<ValidatedMap, SecretMapError> {
-    let mut problems = Vec::new();
-    if file.map_revision.is_empty()
-        || file.map_revision.len() > 128
-        || file.map_revision.trim() != file.map_revision
-        || file
-            .map_revision
-            .bytes()
-            .any(|byte| byte.is_ascii_control())
-    {
-        problems.push("mapRevision must be nonempty and at most 128 bytes".to_owned());
-    }
+    let mut problems = file.structure_problems(map_path, Path::display);
     problems.extend(entry_count_problem(&file.secrets));
     let mut seen = BTreeSet::new();
-    let mut self_rotated_paths = BTreeSet::new();
-    let mut file_owners: BTreeMap<PathBuf, BTreeSet<SecretDrn>> = BTreeMap::new();
-    let mut bootstrap_paths = BTreeSet::new();
-    let mut material_paths = BTreeSet::new();
     let mut ledger = BindingLedger::default();
+    let mut gateway = dekopon_broker::GatewayLogins::default();
     let mut entries = Vec::new();
+    let mut entry_problems = Vec::new();
     for entry in file.secrets {
         if !seen.insert(entry.drn.clone()) {
             problems.push(format!("duplicate DRN {}", entry.drn));
         }
         problems.extend(source_problem(&entry));
-        if let Some(source) = &entry.source {
-            if let Err(reason) = source.validate() {
-                problems.push(format!("{} source is invalid: {reason}", entry.drn));
-            }
-            if let SecretSource::OAuth2Refresh { record_path, .. } = source {
-                self_rotated_paths.insert(record_path.clone());
-            }
-            if let SecretSource::ChatgptSubscription { auth_file } = source {
-                self_rotated_paths.insert(auth_file.clone());
-            }
-            if let Some(path) = source.bootstrap_path() {
-                bootstrap_paths.insert(path.clone());
-                file_owners
-                    .entry(path)
-                    .or_default()
-                    .insert(entry.drn.clone());
-            }
-            if let Some(path) = source.material_file() {
-                material_paths.insert(path.clone());
-                file_owners
-                    .entry(path)
-                    .or_default()
-                    .insert(entry.drn.clone());
-            }
+        if let Some(source) = &entry.source
+            && let Err(reason) = source.validate()
+        {
+            problems.push(format!("{} source is invalid: {reason}", entry.drn));
         }
-        problems.extend(binding_count_problem(&entry.drn, entry.bindings.len()));
+
         problems.extend(
             entry
                 .projection
@@ -2667,50 +3117,26 @@ async fn validate_map(
             destinations,
             mut source,
             projection,
+            gateway_aws,
             bindings: entry,
         } = entry;
+        let bound = source
+            .as_mut()
+            .map_or(BoundSource::Absent, BoundSource::Resolved);
+        check_login_entry(&drn, &bound, &mut entry_problems);
         ledger.admit(
             entry_bindings(
                 &drn,
                 &destinations,
                 entry,
-                source
-                    .as_mut()
-                    .map_or(BoundSource::Absent, BoundSource::Resolved),
+                bound,
+                (gateway_aws, &mut gateway),
                 &mut problems,
             ),
             &mut problems,
         );
         if let Some(source) = source {
             entries.push((drn, (source, projection)));
-        }
-    }
-    if bootstrap_paths.contains(map_path) {
-        problems
-            .push("private secret map cannot be used as a backend bootstrap credential".to_owned());
-    }
-    for path in material_paths {
-        if path == map_path {
-            problems.push("private secret map cannot be used as secret material".to_owned());
-        }
-        if bootstrap_paths.contains(&path) {
-            problems.push(format!(
-                "secret material path {} is also a backend bootstrap credential",
-                path.display()
-            ));
-        }
-    }
-    for (path, owners) in &file_owners {
-        if self_rotated_paths.contains(path) && owners.len() > 1 {
-            problems.push(format!(
-                "secret path {} is used by secret-map entries {}",
-                path.display(),
-                owners
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
         }
     }
     let bindings = ledger.finish(&mut problems);
@@ -2737,7 +3163,8 @@ async fn validate_map(
         .filter(|(_, (source, _))| source.is_persona())
         .map(|(drn, _)| drn.clone())
         .collect();
-    let jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
+    let mut jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
+    jwt_problems.extend(entry_problems);
     let minting = entries
         .iter()
         .filter(|(_, (source, _))| {
@@ -2805,7 +3232,11 @@ async fn validate_map(
         .map(|(drn, _)| drn.clone())
         .collect();
     let catalog = SecretCatalog::new(bindings, dyn_resolver)
-        .map(|catalog| catalog.with_subscription_profiles(subscriptions))
+        .map(|catalog| {
+            catalog
+                .with_gateway_logins(gateway)
+                .with_subscription_profiles(subscriptions)
+        })
         .and_then(|catalog| catalog.with_authority_revision(file.map_revision))
         .map_err(|source| SecretMapError::Catalog { source })?;
     Ok(ValidatedMap {
@@ -2831,13 +3262,54 @@ struct MintedSources {
     minted_digest: [u8; 32],
 }
 
+fn check_login_entry(
+    drn: &SecretDrn,
+    source: &BoundSource<'_>,
+    problems: &mut Vec<SignedJwtProblem>,
+) {
+    if let BoundSource::Resolved(SecretSource::SignedJwt(jwt)) = source
+        && let JwtSource::Persona(config) = jwt.as_ref()
+    {
+        problems.extend(
+            config
+                .entry_problems(drn)
+                .into_iter()
+                .map(|source| SignedJwtProblem {
+                    secret: drn.clone(),
+                    source,
+                }),
+        );
+    } else if drn.family_prefix().is_some() {
+        problems.push(SignedJwtProblem {
+            secret: drn.clone(),
+            source: SignedJwtConfigError::RoleSource,
+        });
+    }
+}
+
 fn signed_jwt_binding_problems(
     personas: &BTreeSet<SecretDrn>,
     bindings: &[SecretUseBinding],
 ) -> Vec<SignedJwtProblem> {
     let mut problems = Vec::new();
+    for family in personas
+        .iter()
+        .filter(|name| name.family_prefix().is_some())
+    {
+        for other in personas {
+            if other != family && other.role(family).is_some() {
+                problems.push(SignedJwtProblem {
+                    secret: family.clone(),
+                    source: SignedJwtConfigError::Overlap(other.clone()),
+                });
+            }
+        }
+    }
     for binding in bindings {
         let jwt = personas.contains(&binding.secret);
+        if jwt && binding.sink == SecretSinkKind::HttpBearer {
+            continue;
+        }
         if jwt != (binding.sink == SecretSinkKind::VmPrecondition)
             || jwt
                 && (binding.allow_query
@@ -2983,7 +3455,7 @@ async fn kubernetes_client(
     ca_key: &str,
     timeout: Duration,
 ) -> Result<reqwest::Client, SourceError> {
-    let pem = read_kubernetes_projection(root, ca_key).await?;
+    let pem = read_kubernetes_projection(root, ca_key, MountedFile::mounted_read_only).await?;
     let certificates = reqwest::Certificate::from_pem_bundle(&pem)
         .map_err(|source| classified(SourceError::Config, &source))?;
     if certificates.is_empty() {
@@ -3048,10 +3520,13 @@ fn validate_text(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_endpoint(endpoint: &str, allow_loopback_http: bool) -> Result<(), &'static str> {
+pub(crate) fn validate_endpoint(
+    endpoint: &str,
+    allow_loopback_http: bool,
+) -> Result<Url, &'static str> {
     let url = Url::parse(endpoint).map_err(|source| {
         tracing::debug!(
-            event = "secret_source_configuration_cause",
+            name: "secret.source.configuration.cause",
             category = "invalid-endpoint",
             reason = %source,
             "secret.source.configuration.cause"
@@ -3070,13 +3545,12 @@ fn validate_endpoint(endpoint: &str, allow_loopback_http: bool) -> Result<(), &'
     {
         return Err("endpoint must be credential-free HTTPS or explicit literal loopback HTTP");
     }
-    Ok(())
+    Ok(url)
 }
 
 fn endpoint_url(endpoint: &str, allow_loopback_http: bool) -> Result<Url, SourceError> {
     validate_endpoint(endpoint, allow_loopback_http)
-        .map_err(|source| classified(SourceError::Config, &source))?;
-    Url::parse(endpoint).map_err(|source| classified(SourceError::Config, &source))
+        .map_err(|source| classified(SourceError::Config, &source))
 }
 
 fn logical_parts(path: &str) -> Result<Vec<&str>, &'static str> {
@@ -3152,7 +3626,11 @@ fn unread(error: &std::io::Error) -> SourceError {
     }
 }
 
-async fn read_kubernetes_projection(root: &Path, key: &str) -> Result<Vec<u8>, SourceError> {
+async fn read_kubernetes_projection(
+    root: &Path,
+    key: &str,
+    read_only: impl FnOnce(&Path) -> Result<bool, ProjectionError>,
+) -> Result<Vec<u8>, SourceError> {
     validate_absolute(root).map_err(|source| classified(SourceError::Config, &source))?;
     validate_one_component(key).map_err(|source| classified(SourceError::Config, &source))?;
     let root_metadata = tokio::fs::symlink_metadata(root)
@@ -3162,17 +3640,17 @@ async fn read_kubernetes_projection(root: &Path, key: &str) -> Result<Vec<u8>, S
     if !root_metadata.is_dir() {
         return Err(SourceError::Insecure);
     }
-    if root_metadata.permissions().mode() & 0o022 != 0 {
-        // Kubelet's AtomicWriter root is commonly mode 01777; that's safe only because the chart
-        // always mounts it read-only, otherwise another process could swap data mid-snapshot.
-        let filesystem =
-            rustix::fs::statvfs(root).map_err(|source| classified(SourceError::Io, &source))?;
-        if !filesystem
-            .f_flag
-            .contains(rustix::fs::StatVfsMountFlags::RDONLY)
-        {
-            return Err(SourceError::Insecure);
-        }
+    // Kubelet's AtomicWriter root is commonly mode 01777; that's safe only because the chart
+    // always mounts it read-only, otherwise another process could swap data mid-snapshot.
+    if root_metadata.permissions().mode() & 0o022 != 0
+        && !read_only(root).map_err(|error| match error {
+            ProjectionError::Io { source, .. } => classified(SourceError::Io, &source),
+            ProjectionError::Untrusted { .. } | ProjectionError::Switched { .. } => {
+                classified(SourceError::Insecure, &error)
+            }
+        })?
+    {
+        return Err(SourceError::Insecure);
     }
     let target = tokio::fs::read_link(root.join("..data"))
         .await
@@ -3240,7 +3718,7 @@ async fn bounded_json(
         .map_err(|source| classify_http_failure(&source))?;
     if !response.status().is_success() {
         tracing::debug!(
-            event = "secret_source_cause_classified",
+            name: "secret.source.cause.classified",
             category = "rejected",
             cause_type = "http-status",
             http.response.status_code = response.status().as_u16(),
@@ -3574,13 +4052,6 @@ fn crc32c(bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn hmac(key: &[u8], value: &[u8]) -> Result<Vec<u8>, SourceError> {
-    let mut mac = HmacSha256::new_from_slice(key)
-        .map_err(|source| classified(SourceError::Internal, &source))?;
-    mac.update(value);
-    Ok(mac.finalize().into_bytes().to_vec())
-}
-
 fn hex_sha256(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
@@ -3609,12 +4080,16 @@ pub enum SourceError {
     File(FileHygieneError),
     #[error("source I/O failed")]
     Io,
+    #[error("source record lock timed out")]
+    RecordBusy,
     #[error("source request timed out")]
     Timeout,
     #[error("source transport failed")]
     Transport,
     #[error("source rejected the request")]
     Rejected,
+    #[error("source temporarily rejected the request")]
+    TemporarilyRejected,
     #[error("source requires reauthorization")]
     ReauthorizationRequired,
     #[error("source value is missing")]
@@ -3671,7 +4146,7 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
     let any = source as &dyn std::any::Any;
     if let Some(source) = any.downcast_ref::<std::io::Error>() {
         tracing::debug!(
-            event = "secret_source_cause_classified",
+            name: "secret.source.cause.classified",
             category,
             cause_type = "io",
             error.kind = ?source.kind(),
@@ -3680,7 +4155,7 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
         );
     } else if let Some(source) = any.downcast_ref::<reqwest::Error>() {
         tracing::debug!(
-            event = "secret_source_cause_classified",
+            name: "secret.source.cause.classified",
             category,
             cause_type = "http",
             error.timeout = source.is_timeout(),
@@ -3693,7 +4168,7 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
         // the branch above; its errno appears one hop down the chain.
         let cause = io_cause(source);
         tracing::debug!(
-            event = "secret_source_cause_classified",
+            name: "secret.source.cause.classified",
             category,
             cause_type = "file-hygiene",
             error.check = source.category(),
@@ -3703,7 +4178,7 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
         );
     } else if let Some(source) = any.downcast_ref::<serde_json::Error>() {
         tracing::debug!(
-            event = "secret_source_cause_classified",
+            name: "secret.source.cause.classified",
             category,
             cause_type = "json",
             error.class = ?source.classify(),
@@ -3715,7 +4190,7 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
         // Unrecognized dependency error types are logged only by type name and category, since
         // rendering them directly could leak secret-derived byte offsets.
         tracing::debug!(
-            event = "secret_source_cause_classified",
+            name: "secret.source.cause.classified",
             category,
             cause_type = std::any::type_name::<E>(),
             "secret.source.cause.classified"
@@ -3727,11 +4202,12 @@ impl SourceError {
     const fn failure(&self) -> LoginFailure {
         match self {
             Self::Timeout | Self::Transport => LoginFailure::Unanswered,
-            Self::Rejected => LoginFailure::Refused,
+            Self::Rejected | Self::TemporarilyRejected => LoginFailure::Refused,
             Self::Config
             | Self::Insecure
             | Self::File(_)
             | Self::Io
+            | Self::RecordBusy
             | Self::ReauthorizationRequired
             | Self::Missing
             | Self::Integrity
@@ -3744,15 +4220,35 @@ impl SourceError {
         }
     }
 
+    pub(crate) const fn retry_seed(&self) -> bool {
+        match self {
+            Self::RecordBusy | Self::Timeout | Self::Transport | Self::TemporarilyRejected => true,
+            Self::Config
+            | Self::Insecure
+            | Self::File(_)
+            | Self::Io
+            | Self::Rejected
+            | Self::ReauthorizationRequired
+            | Self::Missing
+            | Self::Integrity
+            | Self::BootstrapReflected
+            | Self::Empty
+            | Self::Expired
+            | Self::Malformed
+            | Self::TooLarge
+            | Self::Internal => false,
+        }
+    }
+
     pub(crate) fn category(&self) -> &'static str {
         match self {
             Self::Config => "configuration",
             Self::Insecure => "insecure-file",
             Self::File(error) => file_category(error),
-            Self::Io => "io",
+            Self::Io | Self::RecordBusy => "io",
             Self::Timeout => "timeout",
             Self::Transport => "transport",
-            Self::Rejected => "rejected",
+            Self::Rejected | Self::TemporarilyRejected => "rejected",
             Self::ReauthorizationRequired => "reauthorization-required",
             Self::Missing => "missing",
             Self::Integrity => "integrity",

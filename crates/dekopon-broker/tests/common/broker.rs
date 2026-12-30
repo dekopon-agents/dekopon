@@ -3,8 +3,8 @@ use dekopon_broker::{
     PolicyEngine,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
-use dekopon_capability::{EffectKind, ExecutionConstraints};
-use dekopon_core::{CapabilityId, InvocationId, PrincipalId, ProviderId, RiskLevel};
+use dekopon_capability::ExecutionConstraints;
+use dekopon_core::{CapabilityId, InvocationId, PrincipalId, ProviderId};
 use dekopon_test_support::provider_fixture;
 use serde_json::json;
 
@@ -28,8 +28,6 @@ pub(crate) fn constraint_set(capability_id: &str) -> (CapabilityId, ConstraintSe
         ConstraintSet {
             egress_profile: None,
             provider: provider(),
-            effect: EffectKind::ReadOnly,
-            risk: RiskLevel::Low,
             constraints: ExecutionConstraints::default(),
         },
     )

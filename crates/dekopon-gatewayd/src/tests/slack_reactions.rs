@@ -7,7 +7,7 @@ const EARLY: &str = "1700000000.000100";
 const LATE: &str = "1700000000.000101";
 const REACTOR: &str = "u8other";
 
-fn reaction(name: &str, reply: &str, user: &str) -> Value {
+pub(super) fn reaction(name: &str, reply: &str, user: &str) -> Value {
     events_envelope(
         name,
         json!({
@@ -22,7 +22,7 @@ fn end() -> Value {
     events_envelope("end", direct_message("u9xyz", "1700000000.000300", "done"))
 }
 
-fn slack_api(socket: &SocketMock) -> HttpMock {
+pub(super) fn slack_api(socket: &SocketMock) -> HttpMock {
     let standard = slack_handler(vec![socket.url.clone()]);
     let posts = AtomicUsize::new(100);
     spawn_http_mock(move |path, body| {
@@ -46,7 +46,7 @@ async fn enabled_routes(directory: &Path) -> Arc<RoutingTable> {
     reaction_routes(directory, json!({"mode":"oneShot"})).await
 }
 
-async fn reaction_routes(directory: &Path, memory: Value) -> Arc<RoutingTable> {
+pub(super) fn reaction_document(directory: &Path, memory: Value) -> Value {
     let mut doc = document(directory);
     doc["transports"][0] = json!({"name":"scientist-slack","kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"});
     doc["routes"][0] = json!({
@@ -55,7 +55,11 @@ async fn reaction_routes(directory: &Path, memory: Value) -> Arc<RoutingTable> {
     });
     doc["sessions"] = json!({"memory":{"path":directory.join("journal")},
         "assets":{"path":directory.join("assets")}});
-    let config = resolved(directory, &doc).await;
+    doc
+}
+
+async fn reaction_routes(directory: &Path, memory: Value) -> Arc<RoutingTable> {
+    let config = resolved(directory, &reaction_document(directory, memory)).await;
     Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap())
 }
 
@@ -147,7 +151,7 @@ async fn thumbs_up_revisits_only_the_selected_answer_once_as_the_reactor() {
     waiting.message_id = MessageId::Follow("waiting".into(), 1);
     assert!(matches!(
         running.gate.admit_due(
-            &routes.routes()[0],
+            routes.first_route(),
             waiting,
             crate::collection::Dispositions::new(Vec::new()),
             crate::session::Due::WhenQuiet,
@@ -201,30 +205,23 @@ async fn only_finalized_answers_take_fire_and_thumbs_up_defaults_off() {
     transport.connect().await.unwrap();
     let inbound = next_message(&mut transport).await;
     let driver = transport.driver();
-    let progress = driver.progress().unwrap();
     let trace = dekopon_core::TraceId::new([1; 16]).unwrap();
-    for text in ["failed", "final answer"] {
-        let posted = progress
-            .post(
-                inbound.liveness.as_ref().unwrap(),
-                &ProgressText::for_test("working"),
-                false,
-            )
-            .await
-            .unwrap();
-        let mut reply = OutboundReply::text(text);
-        reply.slack_turn = Some(Arc::new(AnswerTurn::new(
-            &inbound,
-            &fixture.routes.routes()[0].agent,
-            trace,
-        )));
-        let result = progress.finalize(&posted, &reply).await;
-        if text == "failed" {
-            assert!(matches!(result, Err(TransportError::Service { .. })));
-        } else {
-            result.unwrap();
-        }
-    }
+    driver
+        .progress()
+        .unwrap()
+        .post(
+            inbound.liveness.as_ref().unwrap(),
+            &ProgressText::for_test("Checking"),
+        )
+        .await
+        .unwrap();
+    let mut reply = OutboundReply::text("final answer");
+    reply.slack_turn = Some(Arc::new(AnswerTurn::new(
+        &inbound,
+        &fixture.routes.first_route().agent,
+        trace,
+    )));
+    driver.reply(&inbound.reply, reply).await.unwrap();
     let (capture, _guard) = capture_spans();
     assert_eq!(next_message(&mut transport).await.text, "done");
     let ratings = capture.events_where(
@@ -263,7 +260,7 @@ async fn a_thumbs_up_on_a_deleted_answer_starts_no_turn() {
         let mut reply = OutboundReply::text(text);
         reply.slack_turn = Some(Arc::new(AnswerTurn::new(
             &original,
-            &routes.routes()[0].agent,
+            &routes.first_route().agent,
             dekopon_core::TraceId::new([3; 16]).unwrap(),
         )));
         driver.reply(&original.reply, reply).await.unwrap();
@@ -287,12 +284,10 @@ async fn non_slack_routes_report_every_unsupported_reaction_wake() {
     let mut doc = document(directory.path());
     doc["routes"][0]["wakeOnThumbsUp"] = json!(true);
     doc["routes"] = json!([doc["routes"][0], doc["routes"][0]]);
-    let ConfigError::Invalid { problems, .. } = load(directory.path(), &doc).await.unwrap_err()
-    else {
-        panic!("expected route problems")
-    };
+    let config = load(directory.path(), &doc).await.unwrap();
     for index in [0, 1] {
-        assert!(problems.iter().any(|problem| matches!(problem, ConfigProblem::UnsupportedReactionWake {route} if *route == index)));
+        assert!(config.warnings.iter().any(|warning| matches!(warning, crate::Warning::Unused {route,key:"wakeOnThumbsUp",..} if *route == index)));
+        assert!(!config.routes[index].wake_on_thumbs_up);
     }
 }
 
@@ -302,7 +297,7 @@ async fn a_reaction_queues_a_fresh_turn_and_cannot_steer_or_outlive_opt_in_at_di
 
     let directory = temporary();
     let routes = enabled_routes(directory.path()).await;
-    let route = &routes.routes()[0];
+    let route = routes.first_route();
     let socket = spawn_socket_mock(vec![reaction("thumbsup", EARLY, REACTOR)]);
     let http = slack_api(&socket);
     let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
@@ -359,7 +354,7 @@ async fn a_reaction_queues_a_fresh_turn_and_cannot_steer_or_outlive_opt_in_at_di
 async fn a_wake_on_the_first_private_reply_joins_the_invited_thread_journal() {
     let directory = temporary();
     let routes = reaction_routes(directory.path(), json!({"mode":"persistent"})).await;
-    let route = &routes.routes()[0];
+    let route = routes.first_route();
     let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
     let table = Arc::new(crate::follow::FollowTable::restored(
         None,
@@ -439,18 +434,13 @@ async fn both_thumbs_up_names_accept_only_slack_skin_tones() {
         frames.push(end());
         let socket = spawn_socket_mock(frames);
         let http = slack_api(&socket);
-        let mut transport = slack_with(
-            &http.base,
-            SlackExperience::Agent,
-            LivenessConfig::default(),
-        )
-        .with_generation(generation.clone());
+        let mut transport = slack(&http.base).with_generation(generation.clone());
         transport.connect().await.unwrap();
         let root = next_message(&mut transport).await;
         let mut reply = OutboundReply::text("answer");
         reply.slack_turn = Some(Arc::new(AnswerTurn::new(
             &root,
-            &routes.routes()[0].agent,
+            &routes.first_route().agent,
             dekopon_core::TraceId::new([2; 16]).unwrap(),
         )));
         transport.driver().reply(&root.reply, reply).await.unwrap();
@@ -462,7 +452,7 @@ async fn both_thumbs_up_names_accept_only_slack_skin_tones() {
                 wake.message_id.to_string(),
                 format!("1700000000.00020{tone}")
             );
-            assert_eq!(wake.reaction_agent(), Some(&routes.routes()[0].agent));
+            assert_eq!(wake.reaction_agent(), Some(&routes.first_route().agent));
         }
         assert_eq!(next_message(&mut transport).await.text, "done");
     }

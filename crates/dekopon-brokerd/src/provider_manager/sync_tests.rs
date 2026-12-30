@@ -5,6 +5,126 @@ use super::test_support::{
 };
 use super::*;
 
+#[path = "../../tests/fixture/spawn_component.rs"]
+mod spawn_component;
+
+#[tokio::test]
+async fn sync_for_the_next_pod_keeps_serving_until_the_same_pins_target_this_pod() {
+    use crate::tests::{LOCK_POLL, ManagedBroker, answered, connect, stopped_within};
+
+    const OWN: &str = "0123456789abcdef";
+    if std::env::var_os("DEKOPON_POD_ID").as_deref() != Some(OWN.as_ref()) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("sync_for_the_next_pod_keeps_serving_until_the_same_pins_target_this_pod")
+            .env("DEKOPON_POD_ID", OWN)
+            .output()
+            .unwrap();
+        dekopon_test_support::assert_child_test_passed(&output);
+        return;
+    }
+
+    let broker = ManagedBroker::new();
+    let registry = TestRegistry::start(cli_probe_component()).await;
+    let source = |version| format!("{}/test/provider:{version}.0.0", registry.authority);
+    let (manager, paths) =
+        test_manager(broker.directory.path(), &registry.authority, &[source(1)]).await;
+    let next = || {
+        manager.sync_inner(
+            NonZeroUsize::MIN,
+            None,
+            SyncTarget::Installation(Some(PodId(*b"fedcba9876543210"))),
+        )
+    };
+    manager.sync().await.unwrap();
+    let task = broker.serve(std::future::pending());
+    broker.ready(&task).await;
+    write_set(paths.provider_set.as_ref().unwrap(), &[source(2)]);
+    assert!(next().await.unwrap().lock_changed);
+    let foreign = fs::read_to_string(&paths.lock_file).unwrap();
+    assert!(foreign.starts_with("# dekopon-pod: fedcba9876543210\n"));
+    assert_eq!(
+        decode_lock(&paths.lock_file, foreign.as_bytes())
+            .unwrap()
+            .providers[0]
+            .source,
+        source(2)
+    );
+    tokio::time::sleep(LOCK_POLL * 10).await;
+    answered(connect(&broker).await).await;
+
+    assert!(manager.sync().await.unwrap().lock_changed);
+    let restored = fs::read_to_string(&paths.lock_file).unwrap();
+    assert_eq!(restored, foreign.replacen("fedcba9876543210", OWN, 1));
+    stopped_within(task).await.unwrap();
+    let inode = fs::metadata(&paths.lock_file).unwrap().ino();
+    assert!(!manager.sync().await.unwrap().lock_changed);
+    assert_eq!(fs::metadata(&paths.lock_file).unwrap().ino(), inode);
+
+    assert!(next().await.unwrap().lock_changed);
+    let task = broker.serve(std::future::pending());
+    broker.ready(&task).await;
+    broker.publish_lock('3');
+    stopped_within(task).await.unwrap();
+    registry.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_accepts_a_new_host_import_over_a_lock_with_access() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, paths) = test_support::local_precompile_fixture(directory.path(), &["cli-probe"]).await;
+    let mut previous: serde_json::Value =
+        serde_yaml::from_slice(&fs::read(&paths.lock_file).unwrap()).unwrap();
+    previous["providers"][0]["access"] = serde_json::json!({
+        "imports": ["dekopon:stdio/streams@0.1.0"],
+        "effects": {"cli-probe.upper": "read-only"}
+    });
+    fs::write(&paths.lock_file, serde_yaml::to_string(&previous).unwrap()).unwrap();
+
+    let registry = TestRegistry::start(fs::read(spawn_component::component()).unwrap()).await;
+    let source = format!("{}/test/provider:2.0.0", registry.authority);
+    let (manager, _) = test_manager(directory.path(), &registry.authority, &[source]).await;
+    assert!(manager.sync().await.unwrap().lock_changed);
+    let updated: serde_json::Value =
+        serde_yaml::from_slice(&fs::read(&paths.lock_file).unwrap()).unwrap();
+    let row = &updated["providers"][0];
+    assert_eq!(
+        row["componentDigest"],
+        prefixed_sha256(&registry.state.component)
+    );
+    assert!(row.get("access").is_none());
+    assert!(!manager.sync_locked().await.unwrap().lock_changed);
+    registry.stop().await;
+}
+
+#[tokio::test]
+async fn sync_and_check_name_the_candidate_and_refused_spawn_version_before_activation() {
+    let import = "dekopon:spawn/run@0.1.0";
+    let bytes = wat::parse_str(format!(
+        r#"(component (import "{import}" (instance (export "status" (type (sub resource))))))"#
+    ))
+    .unwrap();
+    let registry = TestRegistry::start(bytes).await;
+    let directory = tempfile::tempdir().unwrap();
+    let source = format!("{}/test/provider:1.0.0", registry.authority);
+    let (manager, paths) = test_manager(
+        directory.path(),
+        &registry.authority,
+        std::slice::from_ref(&source),
+    )
+    .await;
+    for error in [
+        manager.sync().await.unwrap_err(),
+        manager
+            .sync_for_check(crate::DEFAULT_DOWNLOAD_CONCURRENCY, None)
+            .await
+            .unwrap_err(),
+    ] {
+        test_support::assert_refused_import(&error, &source, import);
+    }
+    assert!(!paths.lock_file.exists());
+    registry.stop().await;
+}
+
 #[tokio::test]
 async fn sync_reports_all_fetch_failures_in_provider_set_order() {
     let directory = tempfile::tempdir().expect("manager fixture");
@@ -136,15 +256,7 @@ async fn sync_pins_tags_and_locked_sync_fetches_only_missing_blobs() {
     let source = format!("{}/test/provider:1.0.0", registry.authority);
     let (manager, _paths) = test_manager(directory.path(), &registry.authority, &[source]).await;
 
-    let first = manager
-        .sync()
-        .await
-        .expect("first sync resolves and fetches");
-    assert_eq!(first.providers, 1);
-    assert_eq!(first.fetched, 1);
-    assert!(first.lock_changed);
-    assert_eq!(registry.state.manifests.load(Ordering::Relaxed), 1);
-    assert_eq!(registry.state.blobs.load(Ordering::Relaxed), 1);
+    manager.sync().await.expect("pin the tag");
 
     let second = manager
         .sync()

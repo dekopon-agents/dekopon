@@ -42,7 +42,7 @@
 )]
 mod template;
 
-use std::{collections::BTreeSet, fmt, num::NonZeroU8};
+use std::{collections::BTreeSet, num::NonZeroU8};
 
 use dekopon_core::{
     Actor, CallUsage, CapabilityId, InvocationId, ProviderFailureDetail, ProviderId, SecretDrn,
@@ -56,25 +56,6 @@ pub use template::{
     ChatSlot, ChatSlotValues, MAX_TEMPLATE_PATH_BYTES, MAX_TEMPLATE_QUERY_KEY_BYTES, PathSegment,
     PathTemplate, PathTemplateError, QueryTemplate, RequestTemplate,
 };
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum EffectKind {
-    ReadOnly,
-    LocalWrite,
-    ExternalWrite,
-}
-
-impl fmt::Display for EffectKind {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let value = match self {
-            Self::ReadOnly => "read-only",
-            Self::LocalWrite => "local-write",
-            Self::ExternalWrite => "external-write",
-        };
-        formatter.write_str(value)
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -161,14 +142,9 @@ impl HttpConstraints {
                 maximum: MAX_HTTP_SCOPE_ENTRIES,
             });
         }
-        if let Some(value) = self
-            .allowed_hosts
-            .iter()
-            .find(|value| !is_authority_scope(value))
-        {
-            return Err(HttpConstraintsError::InvalidHost {
-                value: value.clone(),
-            });
+        let hosts = HostScope::WithSubdomains.invalid_hosts(&self.allowed_hosts);
+        if !hosts.is_empty() {
+            return Err(HttpConstraintsError::InvalidHosts { hosts });
         }
         if let Some(value) = self
             .allowed_methods
@@ -251,9 +227,58 @@ impl HttpConstraints {
     }
 }
 
-fn is_authority_scope(value: &str) -> bool {
+#[derive(Clone, Copy)]
+pub enum HostScope {
+    Exact,
+    WithSubdomains,
+}
+
+impl HostScope {
+    pub fn invalid_destinations(self, entries: &[String]) -> impl Iterator<Item = &String> {
+        self.invalid(entries, is_destination_scope)
+    }
+
+    fn invalid_hosts(self, hosts: &[String]) -> Vec<String> {
+        self.invalid(hosts, |host| {
+            host.len() <= MAX_HTTP_HOST_BYTES && is_destination_scope(host)
+        })
+        .cloned()
+        .collect()
+    }
+
+    fn invalid(self, entries: &[String], exact: fn(&str) -> bool) -> impl Iterator<Item = &String> {
+        let mut seen = BTreeSet::new();
+        entries
+            .iter()
+            .filter(move |entry| match (self, entry.strip_prefix("*.")) {
+                (Self::WithSubdomains, Some(suffix)) => {
+                    !is_dns_hostname(suffix) || !seen.insert(suffix.to_ascii_lowercase())
+                }
+                (Self::Exact, _) | (Self::WithSubdomains, None) => !exact(entry),
+            })
+    }
+}
+
+#[must_use]
+pub fn is_dns_hostname(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && host
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[must_use]
+pub fn is_destination_scope(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= MAX_HTTP_HOST_BYTES
         && value.trim() == value
         && !value
             .bytes()
@@ -293,8 +318,10 @@ pub enum HttpConstraintsError {
     NoMethods,
     #[error("HTTP authorization allows at most {maximum} host or method entries")]
     TooManyEntries { maximum: usize },
-    #[error("HTTP allowed host {value:?} is not an exact authority")]
-    InvalidHost { value: String },
+    #[error(
+        "invalid allowedHosts entries {hosts:?}: use a host, host:port or a single entry per *.example.com pattern"
+    )]
+    InvalidHosts { hosts: Vec<String> },
     #[error("HTTP allowed method {value:?} is not an exact HTTP method token")]
     InvalidMethod { value: String },
     #[error("HTTP authorization limits must be greater than zero")]
@@ -395,6 +422,10 @@ pub struct SecretUseGrant {
 
 impl SecretUseGrant {
     pub fn validate(&self) -> Result<(), SecretUseGrantError> {
+        self.validate_with_bearer_scope(HostScope::WithSubdomains)
+    }
+
+    pub fn validate_with_bearer_scope(&self, bearer: HostScope) -> Result<(), SecretUseGrantError> {
         if self.allowed_hosts.is_empty()
             || self.allowed_methods.is_empty()
             || self.allowed_paths.is_empty()
@@ -425,15 +456,25 @@ impl SecretUseGrant {
             || self.allowed_methods.len() > MAX_HTTP_SCOPE_ENTRIES
             || self.allowed_paths.len() > MAX_HTTP_SCOPE_ENTRIES
             || self
-                .allowed_hosts
-                .iter()
-                .any(|value| !is_authority_scope(value))
-            || self
                 .allowed_methods
                 .iter()
                 .any(|value| value.len() > MAX_HTTP_METHOD_BYTES || !is_http_token(value))
         {
             return Err(SecretUseGrantError::InvalidScope);
+        }
+        let scope = match self.sink {
+            SecretSinkKind::Nothing => HostScope::WithSubdomains,
+            SecretSinkKind::HttpBearer => bearer,
+            SecretSinkKind::HttpBasic
+            | SecretSinkKind::AwsSigV4
+            | SecretSinkKind::HttpBot
+            | SecretSinkKind::HttpHeader
+            | SecretSinkKind::VmPrecondition
+            | SecretSinkKind::VmEgressProfile => HostScope::Exact,
+        };
+        let hosts = scope.invalid_hosts(&self.allowed_hosts);
+        if !hosts.is_empty() {
+            return Err(SecretUseGrantError::InvalidHosts { hosts });
         }
         for path in &self.allowed_paths {
             path.validate()?;
@@ -446,6 +487,7 @@ impl SecretUseGrant {
                     SecretSinkKind::HttpBearer
                     | SecretSinkKind::HttpBasic
                     | SecretSinkKind::HttpBot
+                    | SecretSinkKind::AwsSigV4
                     | SecretSinkKind::HttpHeader
                     | SecretSinkKind::VmPrecondition
                     | SecretSinkKind::Nothing,
@@ -462,6 +504,7 @@ impl SecretUseGrant {
             (
                 SecretSinkKind::HttpBearer
                 | SecretSinkKind::HttpBot
+                | SecretSinkKind::AwsSigV4
                 | SecretSinkKind::HttpHeader
                 | SecretSinkKind::VmPrecondition
                 | SecretSinkKind::VmEgressProfile
@@ -478,6 +521,7 @@ impl SecretUseGrant {
                 SecretSinkKind::HttpBearer
                 | SecretSinkKind::HttpBasic
                 | SecretSinkKind::HttpBot
+                | SecretSinkKind::AwsSigV4
                 | SecretSinkKind::VmPrecondition
                 | SecretSinkKind::VmEgressProfile
                 | SecretSinkKind::Nothing,
@@ -487,6 +531,7 @@ impl SecretUseGrant {
                 SecretSinkKind::HttpBearer
                 | SecretSinkKind::HttpBasic
                 | SecretSinkKind::HttpBot
+                | SecretSinkKind::AwsSigV4
                 | SecretSinkKind::VmPrecondition
                 | SecretSinkKind::VmEgressProfile
                 | SecretSinkKind::Nothing,
@@ -502,6 +547,10 @@ pub enum SecretUseGrantError {
     EmptyScope,
     #[error("secret use scopes are oversized or structurally invalid")]
     InvalidScope,
+    #[error(
+        "invalid allowedHosts entries {hosts:?}: use exact authorities or, for sink: none or a site-signed bearer, a single entry per *.example.com pattern"
+    )]
+    InvalidHosts { hosts: Vec<String> },
     #[error("secret path {path:?} is not canonical")]
     InvalidPath { path: String },
     #[error(
@@ -527,12 +576,7 @@ pub enum SecretUseGrantError {
     UnexpectedHeader,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum StorageInterface {
-    DurableFiles,
-    Workspace,
-}
+pub use dekopon_core::StorageInterface;
 
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
@@ -732,13 +776,66 @@ mod storage_retention_tests {
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct AssetConstraints {
+pub struct AssetConstraints<Limit: Default + PartialEq = FileBytes> {
     #[serde(default)]
     pub attach: bool,
     #[serde(default)]
     pub remove: bool,
     #[serde(default)]
     pub send: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub max_file_bytes: Limit,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "u64")]
+pub struct FileBytes(u64);
+
+impl FileBytes {
+    const MAXIMUM: u64 = dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES as u64;
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+impl Default for FileBytes {
+    fn default() -> Self {
+        Self(dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error(
+    "maxFileBytes takes 1 to {}, the most one call may write; got {given}",
+    FileBytes::MAXIMUM
+)]
+pub struct FileBytesError {
+    given: i128,
+}
+
+impl TryFrom<u64> for FileBytes {
+    type Error = FileBytesError;
+
+    fn try_from(bytes: u64) -> Result<Self, Self::Error> {
+        Self::try_from(i128::from(bytes))
+    }
+}
+
+impl TryFrom<i128> for FileBytes {
+    type Error = FileBytesError;
+
+    fn try_from(given: i128) -> Result<Self, Self::Error> {
+        match u64::try_from(given) {
+            Ok(bytes @ 1..=Self::MAXIMUM) => Ok(Self(bytes)),
+            Ok(_) | Err(_) => Err(FileBytesError { given }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -895,9 +992,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AuthorizationError, EffectKind, ExecutionConstraints, HttpConstraints,
-        HttpConstraintsError, HttpPathRule, MAX_HTTP_SCOPE_ENTRIES, ProposedInvocation,
-        SecretUseGrant, SecretUseGrantError, broker,
+        AuthorizationError, ExecutionConstraints, HttpConstraints, HttpConstraintsError,
+        HttpPathRule, MAX_HTTP_SCOPE_ENTRIES, ProposedInvocation, SecretUseGrant,
+        SecretUseGrantError, broker,
     };
 
     fn proposal() -> ProposedInvocation {
@@ -914,20 +1011,6 @@ mod tests {
                 .expect("valid fixture"),
             json!({"body": "Looks good"}),
         )
-    }
-
-    #[test]
-    fn display_matches_the_serde_rendering_for_every_variant() {
-        for effect in [
-            EffectKind::ReadOnly,
-            EffectKind::LocalWrite,
-            EffectKind::ExternalWrite,
-        ] {
-            assert_eq!(
-                serde_json::to_value(effect).expect("effect serializes"),
-                json!(effect.to_string()),
-            );
-        }
     }
 
     #[test]
@@ -1063,38 +1146,22 @@ mod tests {
             ),
             (
                 HttpConstraints {
-                    allowed_hosts: vec![" api.github.com".to_owned()],
+                    allowed_hosts: [
+                        " api.example.com",
+                        "*",
+                        "a/b",
+                        "",
+                        "*.example.com",
+                        "*.EXAMPLE.com",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
                     ..valid.clone()
                 },
-                HttpConstraintsError::InvalidHost {
-                    value: " api.github.com".to_owned(),
-                },
-            ),
-            (
-                HttpConstraints {
-                    allowed_hosts: vec!["*".to_owned()],
-                    ..valid.clone()
-                },
-                HttpConstraintsError::InvalidHost {
-                    value: "*".to_owned(),
-                },
-            ),
-            (
-                HttpConstraints {
-                    allowed_hosts: vec!["a/b".to_owned()],
-                    ..valid.clone()
-                },
-                HttpConstraintsError::InvalidHost {
-                    value: "a/b".to_owned(),
-                },
-            ),
-            (
-                HttpConstraints {
-                    allowed_hosts: vec![String::new()],
-                    ..valid.clone()
-                },
-                HttpConstraintsError::InvalidHost {
-                    value: String::new(),
+                HttpConstraintsError::InvalidHosts {
+                    hosts: [" api.example.com", "*", "a/b", "", "*.EXAMPLE.com"]
+                        .map(String::from)
+                        .to_vec(),
                 },
             ),
             (
@@ -1229,5 +1296,29 @@ mod tests {
         };
 
         http.validate().expect("an exact grant is enforceable");
+    }
+
+    #[test]
+    fn a_file_may_be_as_large_as_all_that_one_call_writes_and_no_larger() {
+        let read = |max: u64| {
+            serde_json::from_value::<super::AssetConstraints>(
+                json!({"attach": true, "maxFileBytes": max}),
+            )
+        };
+        for limit in [1, 41943040] {
+            let grant = read(limit).unwrap();
+            assert_eq!(grant.max_file_bytes.get(), limit);
+            assert_eq!(serde_json::to_value(grant).unwrap()["maxFileBytes"], limit);
+        }
+        for wrong in [0, 41943041] {
+            assert!(read(wrong).is_err());
+        }
+        let unset: super::AssetConstraints =
+            serde_json::from_value(json!({"attach":true})).unwrap();
+        assert_eq!(unset.max_file_bytes.get(), 8 * 1024 * 1024);
+        assert_eq!(
+            serde_json::to_value(unset).unwrap(),
+            json!({"attach":true, "remove":false, "send":false})
+        );
     }
 }

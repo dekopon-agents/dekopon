@@ -2,7 +2,6 @@ use dekopon_provider_sdk::clap::Parser;
 use dekopon_provider_sdk::provider::{
     Capability, Clock, Code, Failure, Monotonic, Proposal, Provider, Random, Stdout, Usage,
 };
-use dekopon_provider_sdk::{EffectKind, RiskLevel};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -72,8 +71,6 @@ impl Capability for Now {
     type Provider = ClockProbe;
     const NAME: &'static str = "now";
     const DESCRIPTION: &'static str = "Reads the broker host's wall clock in UTC";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = Empty;
     type Needs = (Clock, Monotonic, Random);
     type Error = ClockError;

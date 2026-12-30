@@ -666,7 +666,7 @@ unless { context.sink == "httpHeader" };
     let access = candidate.ready.credential_access.as_ref().expect("a table");
     assert!(
         access.to_string().contains(&format!(
-            "\n  capability\thttp-probe.fetch\thttpHeader x-subscription-token on {authority}\n"
+            "\n  capability\thttp-probe.fetch\tGET\thttpHeader x-subscription-token on {authority}\n"
         )),
         "{access}"
     );

@@ -3,7 +3,7 @@ use std::{
     net::TcpListener,
     os::unix::fs::PermissionsExt as _,
     path::Path,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
 };
 
@@ -83,6 +83,7 @@ pub(super) fn chatgpt_auth_document() -> String {
 
     let payload = URL_SAFE_NO_PAD.encode(
         serde_json::to_vec(&serde_json::json!({
+            "scope": "read write ".repeat(135),
             "https://api.openai.com/auth": {"chatgpt_account_id": "acct-fixture"}
         }))
         .expect("serialize JWT fixture"),
@@ -101,4 +102,36 @@ pub(super) fn minted_map(entry: &str) -> String {
     format!(
         "apiVersion: dekopon.dev/secret-map/v1alpha1\nmapRevision: test\nsecrets:\n{entry}    bindings:\n      - id: minted\n        capabilities: [http-probe.fetch]\n        sink: httpBearer\n        allowedHosts: [chatgpt.com]\n        allowedMethods: [POST]\n        allowedPaths: [{{ match: exact, path: /backend-api/codex/responses }}]\n"
     )
+}
+
+impl super::GithubAppCredential {
+    pub(crate) async fn from_test_map(pem: &[u8], mut entry: serde_json::Value) -> Self {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let key = directory.path().join("app.pem");
+        write(&key, pem).await;
+        let map = directory.path().join("map.yaml");
+        entry["source"]["privateKey"] = serde_json::json!(key);
+        let document = serde_json::json!({
+            "apiVersion": super::SECRET_MAP_API_VERSION,
+            "mapRevision": "test",
+            "secrets": [entry],
+        })
+        .to_string();
+        write(&map, document.as_bytes()).await;
+        let resolver = load_with_bytes(&map, uid())
+            .await
+            .expect("GitHub App map")
+            .scheduled
+            .resolver
+            .expect("map resolver");
+        let mut resolver = Arc::into_inner(resolver).expect("sole resolver");
+        let (_, entry) = resolver.entries.pop_first().expect("map entry");
+        let source = entry.minted.expect("minted source");
+        match Arc::into_inner(source).expect("sole source") {
+            super::Minted::GithubApp(app) => *app,
+            super::Minted::Chatgpt(_) | super::Minted::SignedJwt(_) => {
+                panic!("expected GitHub App")
+            }
+        }
+    }
 }

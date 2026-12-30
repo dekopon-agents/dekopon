@@ -1,4 +1,10 @@
 use super::*;
+use crate::session::PickUp;
+use serde::Deserialize as _;
+
+#[cfg(target_os = "linux")]
+#[path = "power_cut.rs"]
+mod power_cut;
 
 const GOES_ON: &str = "A restart cut this off. I'll pick it up again in a minute.";
 const WHEN_TOLD: &str = "A restart cut this off. Write \"go on\" and I'll pick it up.";
@@ -6,18 +12,67 @@ const SEND_AGAIN: &str = "A restart cut this off. Please send it again.";
 const STEP: &str = "echo first-step-$((40 + 2))";
 const CUT: &str = "echo second-$((40 + 3)); sleep 60; echo third-$((40 + 4))";
 const NOTE: &str = "[gateway: this request began at ";
-const BEFORE_ANSWER: &str = " and cut it here, before you answered. Nothing was run again, and your files are still there.]";
+const BEFORE_ANSWER: &str =
+    " and cut it here, before you answered. Nothing was run again, and your files are still there.";
 const GO_ON: &str = "[gateway: go on with the request above.";
 
 impl World {
-    fn running(&self) -> Vec<PathBuf> {
-        files_in(&self.directory.path().join("state").join("running"))
+    async fn wait_for_stop_commit(&self) {
+        self.until("the silent Stop commits", |world| {
+            let (_snapshot, db) = store_copy(&world.directory.path().join("state"));
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE name GLOB 'follow-stop/*')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        })
+        .await;
+    }
+
+    fn rows(&self) -> BTreeMap<String, String> {
+        let dir = self.directory.path().join("state");
+        if self.config["sessions"]["durable"].is_null() {
+            assert!(!dir.join("state.sqlite").exists());
+            return BTreeMap::new();
+        }
+        running_rows(&dir)
+    }
+
+    fn running(&self) -> Vec<String> {
+        self.rows().into_keys().collect()
+    }
+
+    fn replace(&self, name: &str, lines: &str) {
+        put_running(&durable_store(self.directory.path()), name, lines);
+    }
+
+    fn age(&self, name: &str, seconds: i64) {
+        durable_store(self.directory.path())
+            .hold_for_test()
+            .execute(
+                "UPDATE running SET written_ms=written_ms-?2 WHERE name=?1",
+                rusqlite::params![name, seconds * 1000],
+            )
+            .unwrap();
+    }
+
+    async fn turn_closed(&self) {
+        self.until("the turn and job files are gone", |world| {
+            world.running().is_empty()
+        })
+        .await;
     }
 
     fn written(&self) -> String {
-        self.running()
-            .iter()
-            .map(|path| fs::read_to_string(path).unwrap_or_default())
+        self.rows().into_values().collect()
+    }
+
+    fn lines(&self) -> Vec<Value> {
+        assert_eq!(self.running().len(), 1);
+        self.written()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     }
 
@@ -46,7 +101,7 @@ impl World {
             world.asked().len() == asked && world.written().contains("sleep 60")
         })
         .await;
-        self.settled().await;
+        self.observation_window().await;
     }
 
     async fn cut_in(&self, how: End, message: &Value) {
@@ -54,6 +109,29 @@ impl World {
         self.asleep_in(message).await;
         gateway.end().await;
         assert_eq!(self.running().len(), 1);
+    }
+
+    async fn uploading(&self, request: &Value, delivery: AssistantTurn) {
+        self.see(|chats| {
+            chats.scripted.extend([
+                script_call("gpt-image edit --prompt bars"),
+                script_call(SEND_PICTURE),
+                delivery,
+            ]);
+        });
+        self.say(request);
+        self.until("Slack receives the upload request", |world| {
+            world.see(|chats| chats.calls.iter().any(|(method, _)| method == UPLOAD_URL))
+        })
+        .await;
+    }
+
+    fn told(&self) -> Vec<PickUp> {
+        self.lines()
+            .iter()
+            .filter_map(|line| line.get("told"))
+            .map(|line| PickUp::deserialize(line).unwrap())
+            .collect()
     }
 
     fn posted(&self) -> Vec<String> {
@@ -94,13 +172,12 @@ impl World {
     }
 
     fn append(&self, lines: &[Value]) {
-        use std::io::Write as _;
-        let [path] = &self.running()[..] else {
+        let [name] = &self.running()[..] else {
             panic!("one turn was cut");
         };
-        let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        let record = durable_store(self.directory.path()).running(name.clone());
         for line in lines {
-            writeln!(file, "{line}").unwrap();
+            record.append(line);
         }
     }
 }
@@ -133,26 +210,258 @@ fn shown(messages: &[Value]) -> String {
 }
 
 #[tokio::test]
+async fn a_confirmed_restart_notice_survives_abandoned_cleanup() {
+    enum During {
+        Script,
+        Answer,
+    }
+    dekopon_test_support::supply_worker();
+    for (during, resumed) in [(During::Script, "answer 3"), (During::Answer, "answer 4")] {
+        let mut world = World::granted(Grant::PicturesOnly).await;
+        world.config["transports"][0]["indicators"] = json!({
+            "reaction": {"working": "on"}
+        });
+        world.see(|chats| chats.parked.insert(("reactions.remove", "")));
+        let request = said(DIRECT, None, ASKER, "file the release notes");
+        let first = world.start().await;
+        match during {
+            During::Script => world.asleep_in(&request).await,
+            During::Answer => {
+                world.see(|chats| {
+                    chats
+                        .refused
+                        .insert((UPLOAD_URL, ""), Refusal::RateLimited { seconds: 60 });
+                });
+                world.uploading(&request, answer("here")).await;
+            }
+        }
+        first.stop().await;
+        assert_eq!(world.posted(), [GOES_ON]);
+        assert_eq!(world.events("gateway.sessions.abandoned"), 1);
+        assert_eq!(
+            world
+                .logs
+                .events_where(
+                    "dekopon_gatewayd::summary",
+                    &[("summary.outcome", "cancelled")]
+                )
+                .len(),
+            1
+        );
+        assert_eq!(world.told(), [PickUp::ByItself]);
+        assert!(!world.lines().iter().any(|line| line.get("cut").is_some()));
+        assert_eq!(world.scripts_here(), 2);
+        world.see(|chats| {
+            let calls: Vec<_> = chats
+                .calls
+                .iter()
+                .map(|(method, args)| (method.as_str(), args))
+                .filter(|(method, _)| matches!(*method, "chat.postMessage" | "reactions.remove"))
+                .collect();
+            let target = HashMap::from([
+                ("channel".into(), DIRECT.into()),
+                ("timestamp".into(), ts(&request).into()),
+                ("name".into(), "tangerine".into()),
+            ]);
+            let post = ("chat.postMessage", &HashMap::new());
+            let remove = ("reactions.remove", &target);
+            assert!(
+                calls == [post, remove] || calls == [post, remove, remove],
+                "{calls:?}"
+            );
+            chats.parked.clear();
+        });
+        world.observation_window().await;
+        world.logs.clear();
+        let second = world.start().await;
+        world.answers(2).await;
+        assert_eq!(world.posted(), [GOES_ON, resumed]);
+        assert!(world.see(|chats| {
+            chats
+                .posts
+                .iter()
+                .all(|post| post["channel"] == DIRECT && post["thread_ts"] == ts(&request))
+        }));
+        assert_eq!(world.scripts_here(), 0);
+        match during {
+            During::Script => in_order(&world.shown(), &["first-step-42", "sleep 60", NOTE, GO_ON]),
+            During::Answer => in_order(
+                &world.shown(),
+                &["here", NOTE, "It may not have arrived.", GO_ON],
+            ),
+        }
+        assert!(world.running().is_empty());
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_streamed_restart_notice_survives_a_stalled_formatting_edit() {
+    let mut world = World::new().await;
+    world.config["models"]["local-qwen"]["stream"] = json!(true);
+    world.config["transports"][0]["indicators"] = json!({"stream": true});
+    let partial = "The release includes several changes. ".repeat(8);
+    world.see(|chats| {
+        chats.scripted.push_back(answer(&partial));
+        chats.parked.insert(("chat.update", ""));
+    });
+    let request = said(DIRECT, None, ASKER, "summarize the release");
+    let first = world.start().await;
+    world.say(&request);
+    world
+        .until("the answer appears in the thread", |world| {
+            world.see(|chats| !chats.replies(DIRECT, ts(&request)).is_empty())
+        })
+        .await;
+    first.stop().await;
+    assert_eq!(world.events("gateway.sessions.abandoned"), 1);
+    world.see(|chats| {
+        let messages = chats.replies(DIRECT, ts(&request));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["text"], format!("{partial}\n\n{GOES_ON}"));
+        assert!(
+            chats
+                .calls
+                .iter()
+                .any(|(method, _)| method == "chat.update")
+        );
+        chats.parked.clear();
+    });
+    let told = world.told();
+    world.observation_window().await;
+    world.config["models"]["local-qwen"]["stream"] = json!(false);
+    let second = world.start().await;
+    world.answers(1).await;
+    assert_eq!(world.posted(), ["answer 2"]);
+    assert_eq!(told, [PickUp::ByItself]);
+    in_order(
+        &world.shown(),
+        &[
+            partial.trim_end(),
+            NOTE,
+            "[gateway: finish the answer above.",
+        ],
+    );
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_restart_notice_is_still_owed() {
+    let world = World::new().await;
+    world.see(|chats| {
+        chats
+            .refused
+            .insert(("chat.postMessage", ""), Refusal::Once("internal_error"));
+    });
+    let request = said(DIRECT, None, ASKER, "file the release notes");
+    world.cut_in(End::Stop, &request).await;
+    assert_eq!(world.events("gateway.reply.failed"), 1);
+    assert!(world.told().is_empty());
+    assert!(world.posted().is_empty());
+    let second = world.start().await;
+    world.answers(2).await;
+    assert_eq!(world.posted(), [GOES_ON, "answer 3"]);
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn a_refused_continuation_never_announces_pickup() {
+    let mut world = World::new().await;
+    world.config["routes"][0]["indicators"] = json!({"progress":"card"});
+    world
+        .cut_in(End::Stop, &said(DIRECT, None, ASKER, "Review"))
+        .await;
+    world.age(&world.running()[0], 60);
+    world.config["metering"]["budgets"]["reviewer"]["meters"] =
+        json!([{"kind": "rolling", "limit": 10, "period": "1h"}]);
+    let second = world.start().await;
+    world.wait_for_posts(3).await;
+    world.settled().await;
+    second.stop().await;
+    assert_eq!(world.asked().len(), 2);
+    let posts = world.posted();
+    assert!(
+        posts.last().unwrap().contains("10-token budget"),
+        "{posts:?}"
+    );
+    assert!(!posts.join(" ").contains("Resumed"), "{posts:?}");
+    assert_eq!(posts.len(), 3, "{posts:?}");
+}
+
+#[tokio::test]
+async fn restart_closes_the_old_card_and_pickup_belongs_to_the_running_continuation() {
+    for age in [60, 3700] {
+        let mut world = World::new().await;
+        world.config["routes"][0]["indicators"] = json!({"progress":"card"});
+        let cards = || {
+            world.see(|chats| {
+                chats
+                    .messages
+                    .iter()
+                    .filter_map(|msg| msg["blocks"][0]["title"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let request = said(DIRECT, None, ASKER, "file the release notes");
+        world.cut_in(End::Stop, &request).await;
+        let interrupted = cards();
+        assert_eq!(interrupted.len(), 1, "{:?}", world.posted());
+        assert!(
+            interrupted[0].starts_with("Interrupted by restart at step 2"),
+            "{interrupted:?}"
+        );
+        assert!(!world.posted().join(" ").contains("Resumed"));
+        world.age(&world.running()[0], age);
+        world.see(|chats| chats.parked.insert(("model", "")));
+        let second = world.start().await;
+        if age == 3700 {
+            world.answers(3).await;
+            assert_eq!(world.asked().len(), 2);
+            assert_eq!(cards(), interrupted);
+            second.stop().await;
+            continue;
+        }
+        world
+            .until("the continuation asks the model", |w| w.asked().len() == 3)
+            .await;
+        world.wait_for_posts(3).await;
+        let running = cards();
+        assert_eq!(running.len(), 2);
+        assert_eq!(running[0], interrupted[0]);
+        assert!(
+            running[1].starts_with("Resumed after restart"),
+            "{running:?}"
+        );
+        world.see(|chats| chats.parked.remove(&("model", "")));
+        world.answers(4).await;
+        assert_eq!(world.asked().len(), 3);
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn a_cut_turn_goes_on_once_with_its_finished_steps_and_no_command_runs_again() {
     for how in [End::Kill, End::Stop] {
         let world = World::new().await;
         let request = said(DIRECT, None, ASKER, "file the release notes");
         world.cut_in(how, &request).await;
-        let told = world.posted();
-        assert_eq!(
-            told,
-            match how {
-                End::Kill => vec![],
-                End::Stop => vec![GOES_ON],
+        match how {
+            End::Kill => {
+                assert!(world.told().is_empty());
+                assert!(world.posted().is_empty());
             }
-        );
-        if let End::Stop = how {
-            assert_eq!(world.scripts_here(), 2);
+            End::Stop => {
+                assert_eq!(world.told(), [PickUp::ByItself]);
+                assert_eq!(world.posted(), [GOES_ON]);
+                assert_eq!(world.scripts_here(), 2);
+            }
         }
+        world.append(&[json!({"helper": 7})]);
         world.logs.clear();
         let second = world.start().await;
-        world.caught_up(1).await;
+        world.wait_for_catchup_reports(1).await;
         world.answers(2).await;
+        assert_eq!(world.scripts_here(), 0, "a command ran again after {how:?}");
         assert_eq!(world.posted(), [GOES_ON, "answer 3"]);
         assert_eq!(world.asked().len(), 3, "{:#?}", world.asked());
         let shown = world.shown();
@@ -173,10 +482,14 @@ async fn a_cut_turn_goes_on_once_with_its_finished_steps_and_no_command_runs_aga
                 "Check what the cut script did before you repeat any of it. The person has been told you're picking it up.]",
             ],
         );
+        assert_eq!(
+            shown.matches("s7 has no saved history").count(),
+            1,
+            "{shown}"
+        );
         assert!(!shown.contains("third-44"), "{shown}");
         assert_eq!(shown.matches(NOTE).count(), 1);
         assert_eq!(shown.matches("file the release notes").count(), 1);
-        assert_eq!(world.scripts_here(), 0);
         assert!(world.running().is_empty());
         second.stop().await;
     }
@@ -199,8 +512,18 @@ async fn a_turn_that_went_on_and_is_cut_again_waits_for_the_person() {
                 world.asked().len() == 3 && world.written().contains("sleep 50")
             })
             .await;
-        world.settled().await;
+        world.observation_window().await;
         second.end().await;
+        match how {
+            End::Kill => {
+                assert!(world.told().is_empty());
+                assert_eq!(world.posted(), [GOES_ON]);
+            }
+            End::Stop => {
+                assert_eq!(world.told(), [PickUp::WhenTold]);
+                assert_eq!(world.posted(), [GOES_ON, WHEN_TOLD]);
+            }
+        }
         let third = world.start().await;
         world.answers(2).await;
         assert_eq!(world.posted(), [GOES_ON, WHEN_TOLD]);
@@ -245,7 +568,7 @@ async fn a_kill_on_either_side_of_the_mark_gets_one_answer() {
                 world.set_marks(before);
             }
             let second = world.start().await;
-            world.caught_up(2).await;
+            world.wait_for_catchup_reports(2).await;
             world.answers(3).await;
             assert_eq!(world.posted()[1..], [GOES_ON, "answer 4"], "{channel}");
             assert_eq!(world.shown().matches("file the notes").count(), 1);
@@ -257,23 +580,24 @@ async fn a_kill_on_either_side_of_the_mark_gets_one_answer() {
 
 #[tokio::test]
 async fn a_turn_cut_too_long_ago_waits_for_the_person() {
-    let world = World::new().await;
-    let request = said(DIRECT, None, ASKER, "file the release notes");
-    world.cut_in(End::Kill, &request).await;
-    let file = fs::File::options()
-        .append(true)
-        .open(&world.running()[0])
-        .unwrap();
-    file.set_modified(SystemTime::now() - Duration::from_secs(3700))
-        .unwrap();
-    let second = world.start().await;
-    world.answers(1).await;
-    assert_eq!(world.posted(), [WHEN_TOLD]);
-    assert_eq!(world.asked().len(), 2);
-    world.say(&said(DIRECT, Some(ts(&request)), ASKER, "go on"));
-    world.answers(2).await;
-    in_order(&world.shown(), &["file the release notes", NOTE, "go on"]);
-    second.stop().await;
+    for how in [End::Kill, End::Stop] {
+        let world = World::new().await;
+        let request = said(DIRECT, None, ASKER, "file the release notes");
+        world.cut_in(how, &request).await;
+        world.age(&world.running()[0], 3700);
+        let second = world.start().await;
+        let expected = match how {
+            End::Kill => vec![WHEN_TOLD],
+            End::Stop => vec![GOES_ON, WHEN_TOLD],
+        };
+        world.answers(expected.len()).await;
+        assert_eq!(world.posted(), expected);
+        assert_eq!(world.asked().len(), 2);
+        world.say(&said(DIRECT, Some(ts(&request)), ASKER, "go on"));
+        world.answers(expected.len() + 1).await;
+        in_order(&world.shown(), &["file the release notes", NOTE, "go on"]);
+        second.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -433,6 +757,121 @@ async fn a_cut_followed_line_goes_on_in_its_shared_history_and_no_line_is_posted
     }
 }
 
+const MARKER: &str = "[gateway: Slack supplied a link preview]";
+const TITLE: &str = "PRIVATE-TITLE";
+
+fn add_preview(post: &mut Value) {
+    post["attachments"] = json!([{"is_msg_unfurl": true, "is_share": true,
+        "author_id": "UORIGINAL", "channel_id": "CORIGINAL", "ts": "1700000000.000100",
+        "text": TITLE}]);
+}
+
+#[tokio::test]
+async fn only_a_late_preview_taken_by_the_model_marks_its_post_after_a_cut() {
+    enum Finish {
+        Staged,
+        Sent,
+        Answered,
+    }
+
+    for finish in [Finish::Staged, Finish::Sent, Finish::Answered] {
+        let (cut, sent) = match finish {
+            Finish::Staged => (true, false),
+            Finish::Sent => (true, true),
+            Finish::Answered => (false, true),
+        };
+        let mut world = World::new().await;
+        world.config["routes"][0]["steering"] = json!("boundary");
+        let first = world.begin(End::Kill).await;
+        let root = world.followed(ROOM).await;
+        world.see(|chats| {
+            chats.scripted.push_back(script_call(STEP));
+            chats.parked.insert(("model", ""));
+        });
+        let request = |text| said(ROOM, Some(&root), COLLEAGUE, text);
+        world.say(&request("<@U0BOTBOT> check the build"));
+        world
+            .until("the model sees the result", |w| w.asked().len() == 3)
+            .await;
+        let mut post = request("<@U0BOTBOT> review the link");
+        world.say(&post);
+        world.acknowledged(&post).await;
+        add_preview(&mut post);
+        let late = json!({"type": "message", "subtype": "message_changed", "channel": ROOM,
+            "ts": ago(0), "message": post});
+        world.deliver(&late);
+        world.acknowledged(&late).await;
+        world.observation_window().await;
+        assert!(!world.shown().contains(TITLE));
+        world.see(|chats| {
+            chats.parked.clear();
+            if cut {
+                chats.scripted.push_back(script_call(CUT));
+            }
+        });
+        if cut {
+            world.asleep(4).await;
+        } else {
+            world.answers(2).await;
+            world.turn_closed().await;
+        }
+        in_order(
+            &world.shown(),
+            &[
+                "first-step-42",
+                "review the link",
+                "link preview to Slack post",
+                TITLE,
+            ],
+        );
+        first.end().await;
+        if !sent {
+            // seal_or_take records the steer before the next request, with no external wait between them.
+            let written = world.written();
+            let staged = written
+                .lines()
+                .find(|line| {
+                    let row: Value = serde_json::from_str(line).unwrap();
+                    row["item"]["steer"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(TITLE))
+                })
+                .unwrap();
+            let (before, _) = written.split_once(staged).unwrap();
+            world.replace(&world.running()[0], &format!("{before}{staged}\n"));
+        }
+        let check = |replay: String| {
+            in_order(
+                &replay,
+                &["check the build", "first-step-42", "review the link"],
+            );
+            assert_eq!(
+                replay.matches(MARKER).count(),
+                usize::from(sent),
+                "{replay}"
+            );
+            if sent {
+                in_order(&replay, &["first-step-42", MARKER, "review the link"]);
+            }
+            assert!(
+                !replay.contains(TITLE) && !replay.contains("quoted Slack forward"),
+                "{replay}"
+            );
+        };
+        let second = world.start().await;
+        if cut {
+            world.answers(3).await;
+            in_order(&world.shown(), &["first-step-42", NOTE, GO_ON]);
+            check(world.shown());
+        }
+        let posts = world.posted().len();
+        world.say(&said(ROOM, Some(&root), ASKER, "<@U0BOTBOT> and now"));
+        world.answers(posts + 1).await;
+        check(world.shown());
+        second.stop().await;
+    }
+}
+
 impl World {
     // The turn that went on is in the history that everyone in the chat shares.
     async fn next_speaker_reads(&self, channel: &str, root: &str, request: &str) {
@@ -470,9 +909,16 @@ async fn a_cut_request_in_a_shared_chat_goes_on_in_the_same_history() {
             );
             world.asleep_in(&request).await;
             first.end().await;
+            world.append(&[json!({"helper": 7})]);
             let second = world.start().await;
             world.answers(3).await;
             assert_eq!(world.posted()[1..], [GOES_ON, "answer 4"]);
+            let shown = world.shown();
+            assert_eq!(
+                shown.matches("s7 has no saved history").count(),
+                1,
+                "{shown}"
+            );
             world
                 .next_speaker_reads(channel, &root, "file the notes")
                 .await;
@@ -490,7 +936,7 @@ async fn a_line_written_while_dekopon_was_down_joins_the_turn_that_goes_on() {
     world.post(&said(DIRECT, Some(ts(&request)), ASKER, "and tag it 1.2"));
     world.see(|chats| chats.parked.insert(("model", "")));
     let second = world.start().await;
-    world.caught_up(1).await;
+    world.dispatched_while_parked(1).await;
     world
         .until("the turn that goes on is at work", |world| {
             world.asked().len() == 3
@@ -518,15 +964,28 @@ async fn a_follow_the_cut_turn_asked_for_holds() {
                 .scripted
                 .extend([script_call("follow stay"), script_call(CUT)]);
         });
-        let request = said(channel, None, ASKER, "<@U0BOTBOT> watch this release");
+        let mut request = said(channel, None, ASKER, "<@U0BOTBOT> watch this release");
+        if channel == PRIVATE {
+            add_preview(&mut request);
+        }
         world.say(&request);
         world
             .until("the second script runs", |world| {
                 world.asked().len() == 2 && world.written().contains("sleep 60")
             })
             .await;
-        world.settled().await;
+        world.observation_window().await;
         first.end().await;
+        if channel == PRIVATE {
+            assert!(world.shown().contains(TITLE));
+            let previews: Vec<_> = world
+                .written()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|row| row.get("previewsSent").is_some())
+                .collect();
+            assert_eq!(previews, [json!({"previewsSent": [ts(&request)]})]);
+        }
         let second = world.start().await;
         world.answers(2).await;
         second.stop().await;
@@ -542,6 +1001,11 @@ async fn a_follow_the_cut_turn_asked_for_holds() {
             &world.shown(),
             &["watch this release", NOTE, "answer 3", "it is out now"],
         );
+        if channel == PRIVATE {
+            let shown = world.shown();
+            assert_eq!(shown.matches(MARKER).count(), 1, "{shown}");
+            assert!(!shown.contains(TITLE), "{shown}");
+        }
         third.stop().await;
     }
 }
@@ -555,7 +1019,7 @@ async fn a_turn_that_ends_leaves_no_file() {
         world.say(&said(CHANNEL, None, user, "<@U0BOTBOT> what is new"));
         posts += 1;
         world.answers(posts).await;
-        assert!(world.running().is_empty(), "{user}");
+        world.turn_closed().await;
     }
     let journal = world.directory.path().join("journal");
     let sealed = |mode| {
@@ -569,11 +1033,7 @@ async fn a_turn_that_ends_leaves_no_file() {
     world.say(&said(CHANNEL, None, ASKER, "<@U0BOTBOT> what else"));
     posts += 1;
     world.answers(posts).await;
-    world
-        .until("the failed save is over", |world| {
-            world.running().is_empty()
-        })
-        .await;
+    world.turn_closed().await;
     sealed(0o700);
     gateway.stop().await;
 }
@@ -597,7 +1057,7 @@ async fn a_request_nothing_kept_is_asked_for_again() {
         world
             .until("the model is asked", |world| world.asked().len() == 1)
             .await;
-        world.settled().await;
+        world.observation_window().await;
         assert!(!world.written().contains("file the release notes"));
         first.stop().await;
         world.see(|chats| chats.parked.clear());
@@ -613,7 +1073,7 @@ async fn a_request_nothing_kept_is_asked_for_again() {
 
 #[tokio::test]
 async fn a_picture_the_cut_turn_made_is_still_there_to_send() {
-    let mut world = World::granted(Grant::Pictures).await;
+    let mut world = World::granted(Grant::PicturesWithPost).await;
     let first = world.begin(End::Kill).await;
     dekopon_test_support::supply_worker();
     let (draw, send) = (
@@ -639,28 +1099,26 @@ async fn a_picture_the_cut_turn_made_is_still_there_to_send() {
 
 #[tokio::test]
 async fn a_record_the_cut_turn_forgot_does_not_come_back_from_its_file() {
-    const DECISION: &str = "the friday deploy is approved";
     let mut world = World::new().await;
     world.config["routes"][0]["memory"]["forgetting"] = json!("on");
     let first = world.begin(End::Kill).await;
+    forget_during_script(&world).await;
+    first.end().await;
+    check_forgotten(&world).await;
+}
+
+const DECISION: &str = "the friday deploy is approved";
+
+async fn forget_during_script(world: &World) {
     let decided = said(DIRECT, None, ASKER, DECISION);
     world.say(&decided);
     world.answers(1).await;
     dekopon_test_support::supply_worker();
     world.see(|chats| {
         chats.scripted.extend([
-            tool_call("find", "find_memory_records", json!({"terms": ["deploy"]})),
-            tool_call(
-                "read",
-                "read_memory_record",
-                json!({"recordId": 1, "representationId": "native"}),
-            ),
-            tool_call(
-                "forget",
-                "forget_memory_records",
-                json!({"topic": "that decision", "recordIds": [1]}),
-            ),
-            script_call(CUT),
+            script_call("record find deploy"),
+            script_call("record read 1 native"),
+            script_call(&format!("record forget --topic 'that decision' 1; {CUT}")),
         ]);
     });
     world.say(&said(
@@ -669,9 +1127,14 @@ async fn a_record_the_cut_turn_forgot_does_not_come_back_from_its_file() {
         ASKER,
         "forget that decision",
     ));
-    world.asleep(5).await;
+    world.asleep(4).await;
     assert!(world.written().contains(DECISION));
-    first.end().await;
+    world
+        .until("forget recorded", |w| w.written().contains("\"forgot\""))
+        .await;
+}
+
+async fn check_forgotten(world: &World) {
     let second = world.start().await;
     world.answers(3).await;
     let shown = world.shown();
@@ -693,7 +1156,7 @@ async fn a_part_of_the_answer_on_the_screen_is_finished_below_it() {
         &[
             "file the release notes",
             "The first half",
-            " and cut it here while your answer was being posted. The person sees the part above. Nothing was run again, and your files are still there.]",
+            " and cut it here while your answer was being posted. The person sees the part above. Nothing was run again, and your files are still there.",
             "[gateway: finish the answer above. What you write next is a new message below that part.]",
         ],
     );
@@ -714,6 +1177,7 @@ async fn a_stored_file_is_read_with_a_field_and_a_line_that_this_release_does_no
     opening["turn"]["later"] = json!({"new": true});
     lines[0] = opening.to_string();
     lines.insert(1, json!({"later": 7}).to_string());
+    fs::create_dir(&folder).unwrap();
     fs::write(folder.join("turn-stored.jsonl"), lines.join("\n")).unwrap();
     let old = folder.join("turn-old.jsonl");
     fs::write(&old, STORED).unwrap();
@@ -741,10 +1205,10 @@ async fn a_stored_file_is_read_with_a_field_and_a_line_that_this_release_does_no
     world
         .until("the turn is over", |world| world.running().len() == 1)
         .await;
-    assert_eq!(world.running(), [folder.join("job-3.jsonl")]);
+    assert_eq!(world.running(), ["job-3.jsonl"]);
     let counted: Vec<_> = world
         .logs
-        .events_where("dekopon_gatewayd", &[("event", "gateway_cut_turns")])
+        .events_where("dekopon_gatewayd", &[("message", "gateway.cut_turns")])
         .iter()
         .map(|event| {
             [
@@ -762,56 +1226,127 @@ async fn a_stored_file_is_read_with_a_field_and_a_line_that_this_release_does_no
 
 #[tokio::test]
 async fn a_persons_stop_ends_the_turn_that_went_on_for_good() {
-    let world = World::new().await;
-    let request = said(DIRECT, None, ASKER, "file the release notes");
-    world.cut_in(End::Kill, &request).await;
-    world.see(|chats| chats.scripted.push_back(script_call("sleep 50")));
-    let second = world.start().await;
+    for (main_box, stored) in [(false, false), (true, false), (true, true)] {
+        let world = World::new().await;
+        let request = said(DIRECT, None, ASKER, "file the release notes");
+        if stored {
+            dekopon_test_support::supply_worker();
+            world.start().await.stop().await;
+            fs::create_dir(world.directory.path().join("state/running")).unwrap();
+            fs::write(
+                world
+                    .directory
+                    .path()
+                    .join("state/running/turn-stored.jsonl"),
+                STORED,
+            )
+            .unwrap();
+        } else {
+            world.cut_in(End::Kill, &request).await;
+        }
+        let asked = world.asked().len() + 1;
+        world.see(|chats| chats.scripted.push_back(script_call("sleep 50")));
+        let second = world.start().await;
+        world
+            .until("the turn that goes on is at work", |world| {
+                world.asked().len() == asked && world.written().contains("sleep 50")
+            })
+            .await;
+        world.observation_window().await;
+        world.say(&said(
+            DIRECT,
+            (!main_box).then(|| ts(&request)),
+            ASKER,
+            "stop",
+        ));
+        world.answers(if main_box { 3 } else { 2 }).await;
+        world.turn_closed().await;
+        second.stop().await;
+        let third = world.start().await;
+        world.settled().await;
+        let posted = world.posted();
+        assert_eq!(posted.len(), if main_box { 3 } else { 2 }, "{posted:?}");
+        assert_eq!(posted[0], GOES_ON);
+        assert!(
+            posted.iter().any(|text| text.starts_with("Stopped.")),
+            "{posted:?}"
+        );
+        if main_box {
+            let summary = "Stopped 1 answer:\n• \"file the release notes\"\nAnything I already did was not undone.";
+            assert!(posted.iter().any(|text| text == summary), "{posted:?}");
+        }
+        assert_eq!(world.asked().len(), asked);
+        third.stop().await;
+    }
+}
+
+const QUEUE_NOTE: &str = "The previous reply's attachment queue is empty after restart. Queue a retained, unsent file again if still needed. An earlier upload may have succeeded.]";
+const SEND_PICTURE: &str = "gpt-image send chat-asset:1";
+const UPLOAD_URL: &str = "files.getUploadURLExternal";
+
+async fn cut_queued_picture(how: End, grant: Grant) -> World {
+    let world = World::granted(grant).await;
+    let first = world.begin(how).await;
+    dekopon_test_support::supply_worker();
+    world.see(|chats| {
+        chats.scripted.extend([
+            script_call("gpt-image edit --prompt bars"),
+            script_call(SEND_PICTURE),
+            script_call(CUT),
+        ])
+    });
+    world.say(&said(DIRECT, None, ASKER, "draw the bars"));
+    world.asleep(3).await;
+    assert!(
+        world.shown().contains("chat-asset:1 will be attached"),
+        "{}",
+        world.shown()
+    );
+    first.end().await;
+    assert!(world.see(|chats| chats.uploads.is_empty()));
     world
-        .until("the turn that goes on is at work", |world| {
-            world.asked().len() == 3 && world.written().contains("sleep 50")
-        })
-        .await;
-    world.settled().await;
-    world.say(&said(DIRECT, Some(ts(&request)), ASKER, "stop"));
-    world
-        .until("the turn is over", |world| world.running().is_empty())
-        .await;
-    second.stop().await;
-    let third = world.start().await;
-    world.settled().await;
-    let posted = world.posted();
-    assert_eq!(posted.len(), 2, "{posted:?}");
-    assert_eq!(posted[0], GOES_ON);
-    assert!(posted[1].starts_with("Stopped."), "{posted:?}");
-    assert_eq!(world.asked().len(), 3);
-    third.stop().await;
+}
+
+#[tokio::test]
+async fn a_resumed_reply_explains_the_empty_queue_and_does_not_start_an_upload() {
+    for how in [End::Kill, End::Stop] {
+        for (grant, promise) in [
+            (
+                Grant::PicturesWithPost,
+                "will be attached to your next `chat slack message post` or final answer (1 of 10); not sent yet",
+            ),
+            (
+                Grant::PicturesOnly,
+                "will be attached to your final answer (1 of 10); not sent yet",
+            ),
+        ] {
+            let world = cut_queued_picture(how, grant).await;
+            let before = world.shown();
+            let receipt = before
+                .lines()
+                .find(|line| line.contains("chat-asset:1 will be attached"))
+                .unwrap();
+            assert!(receipt.contains(promise), "{receipt}");
+            let second = world.start().await;
+            world.answers(2).await;
+            second.stop().await;
+            assert_eq!(world.posted(), [GOES_ON, "answer 4"]);
+            world.see(|chats| {
+                in_order(
+                    &shown(&chats.asked[3]),
+                    &[receipt, "sleep 60", NOTE, BEFORE_ANSWER, QUEUE_NOTE, GO_ON],
+                );
+                assert!(!chats.calls.iter().any(|(method, _)| method == UPLOAD_URL));
+            });
+        }
+    }
 }
 
 #[tokio::test]
 async fn a_queued_picture_can_be_sent_once_after_a_cut() {
     for how in [End::Kill, End::Stop] {
-        let world = World::granted(Grant::Pictures).await;
-        let first = world.begin(how).await;
-        dekopon_test_support::supply_worker();
-        let send = "gpt-image send chat-asset:1";
-        world.see(|chats| {
-            chats.scripted.extend([
-                script_call("gpt-image edit --prompt bars"),
-                script_call(send),
-                script_call(CUT),
-                script_call(send),
-            ])
-        });
-        world.say(&said(DIRECT, None, ASKER, "draw the bars"));
-        world.asleep(3).await;
-        assert!(
-            world.shown().contains("chat-asset:1 queued"),
-            "{}",
-            world.shown()
-        );
-        first.end().await;
-        assert!(world.see(|chats| chats.uploads.is_empty()));
+        let world = cut_queued_picture(how, Grant::PicturesWithPost).await;
+        world.see(|chats| chats.scripted.push_back(script_call(SEND_PICTURE)));
         let second = world.start().await;
         world.answers(2).await;
         second.stop().await;
@@ -826,22 +1361,11 @@ async fn a_queued_picture_can_be_sent_once_after_a_cut() {
 #[tokio::test]
 async fn a_picture_is_marked_sent_before_the_first_upload_request() {
     for delivery in [answer("here"), script_call("chat slack message post bars")] {
-        let world = World::granted(Grant::Pictures).await;
+        let world = World::granted(Grant::PicturesWithPost).await;
         let first = world.begin(End::Kill).await;
-        let describe = "files.getUploadURLExternal";
-        world.see(|chats| {
-            chats.parked.insert((describe, ""));
-            chats.scripted.extend([
-                script_call("gpt-image edit --prompt bars"),
-                script_call("gpt-image send chat-asset:1"),
-                delivery,
-            ]);
-        });
-        world.say(&said(DIRECT, None, ASKER, "draw the bars"));
+        world.see(|chats| chats.parked.insert((UPLOAD_URL, "")));
         world
-            .until("Slack receives the upload request", |world| {
-                world.see(|chats| chats.calls.iter().any(|(method, _)| method == describe))
-            })
+            .uploading(&said(DIRECT, None, ASKER, "draw the bars"), delivery)
             .await;
         first.end().await;
         assert_eq!(world.asked().len(), 3);
@@ -859,7 +1383,7 @@ async fn cut_job_report(channel: &str, how: End) -> World {
     let root = world.followed(channel).await;
     world.see(|chats| {
         chats.scripted.extend([
-            script_call("sleep 1 && echo built-$((20 + 3)) &"),
+            script_call("build && echo built-$((20 + 3)) &"),
             answer("started"),
         ])
     });
@@ -870,6 +1394,19 @@ async fn cut_job_report(channel: &str, how: End) -> World {
         ASKER,
         "<@U0BOTBOT> build the release",
     ));
+    world
+        .until(
+            "the starting turn closed with the build still running",
+            |world| {
+                world.see(|chats| chats.build_stdout.is_some() && chats.posts.len() == 2)
+                    && matches!(&world.running()[..], [job] if job.ends_with("job-1.jsonl"))
+            },
+        )
+        .await;
+    assert_eq!(world.posted()[1], "started");
+    assert_eq!(world.asked().len(), 3);
+    // The shell waits for EOF on the broker's stdout before it runs echo.
+    drop(world.see(|chats| chats.build_stdout.take().unwrap()));
     world.asleep(5).await;
     assert!(world.shown().contains("built-23"), "{}", world.shown());
     first.end().await;
@@ -914,7 +1451,7 @@ async fn a_cut_job_report_keeps_its_shared_history_while_waiting_for_budget() {
                     "first-step-42",
                     CUT,
                     NOTE,
-                    "It waited because your token budget was spent.",
+                    "It waited because a token budget was spent.",
                 ],
             );
         }
@@ -924,20 +1461,1127 @@ async fn a_cut_job_report_keeps_its_shared_history_while_waiting_for_budget() {
 #[tokio::test]
 async fn a_different_jobs_cut_report_does_not_restore_the_room() {
     let world = cut_job_report(PRIVATE, End::Kill).await;
-    let [path] = &world.running()[..] else {
+    let running = world
+        .running()
+        .into_iter()
+        .filter(|path| path.starts_with("turn-"))
+        .collect::<Vec<_>>();
+    let [path] = &running[..] else {
         panic!("one report was cut");
     };
-    let written = fs::read_to_string(path).unwrap();
+    let written = &world.rows()[path];
     let (opening, rest) = written.split_once('\n').unwrap();
     let mut opening: Value = serde_json::from_str(opening).unwrap();
     let id = &mut opening["turn"]["origin"]["job"]["id"];
     assert_eq!(*id, 1);
     *id = json!(2);
-    fs::write(path, format!("{opening}\n{rest}")).unwrap();
+    world.replace(path, &format!("{opening}\n{rest}"));
+    let job = "job-1.jsonl";
+    let written = &world.rows()[job];
+    let (header, rest) = written.split_once('\n').unwrap();
+    let mut header: Value = serde_json::from_str(header).unwrap();
+    assert_eq!(header["room"], "followed");
+    header["room"] = json!("outside");
+    world.replace(job, &format!("{header}\n{rest}"));
     let second = world.start().await;
     world.answers(3).await;
     let shown = world.shown();
-    assert!(shown.contains("job 1 ended"), "{shown}");
+    assert!(shown.contains("job 1, ended before that"), "{shown}");
     assert!(!shown.contains("first-step-42"), "{shown}");
     second.stop().await;
+}
+
+#[tokio::test]
+async fn a_restart_returns_both_jobs_to_the_cut_turn_without_running_them_again() {
+    dekopon_test_support::supply_worker();
+    for how in [End::Kill, End::Stop] {
+        let world = World::new().await;
+        let first = world.begin(how).await;
+        both_jobs(&world).await;
+        first.end().await;
+        check_both_jobs(&world, how).await;
+    }
+}
+
+const FINISHED: &str = "echo finished-$((10 + 1))";
+const CUT_JOB: &str = "{ echo first-$((20 + 2)); echo second-$((30 + 3)); sleep 60; echo never; }";
+async fn both_jobs(world: &World) {
+    world.see(|chats| {
+        chats
+            .scripted
+            .push_back(script_call(&format!("{FINISHED} & {CUT_JOB} & sleep 60")));
+    });
+    world.say(&said(DIRECT, None, ASKER, "run both checks"));
+    world
+        .until("both jobs wrote their output", |world| {
+            let written = world.written();
+            written.contains("finished-11")
+                && written.contains("Succeeded")
+                && written.contains("second-33")
+        })
+        .await;
+}
+
+async fn check_both_jobs(world: &World, how: End) {
+    world.logs.clear();
+    world.see(|chats| {
+        chats.scripted.extend([
+            script_call("jobs; jobs --result 1; jobs --result 2"),
+            script_call("echo fresh & wait"),
+            answer("only the second check needs work"),
+        ]);
+    });
+    let second = world.start().await;
+    world.answers(2).await;
+    let shown = world.shown();
+    in_order(
+        &shown,
+        &[
+            "run both checks",
+            NOTE,
+            GO_ON,
+            "1 was cut and 1 had ended without your seeing it. Nothing was run again.",
+            "job 1, ended before that: `jobs --result 1`",
+            "job 2, cut after",
+            "`jobs --result 2` has its script and what it had printed",
+            "[1] succeeded exit 0",
+            "[2] interrupted",
+            "[3]",
+            "fresh",
+        ],
+    );
+    assert_eq!(
+        shown
+            .matches("Of the jobs you had started in this chat")
+            .count(),
+        1,
+        "{shown}"
+    );
+    let results = shown
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value.get("outcome").is_some())
+        .collect::<Vec<_>>();
+    let [one, two] = &results[..] else {
+        panic!("{shown}")
+    };
+    assert_eq!(one["script"], FINISHED);
+    assert_eq!(one["outcome"], "succeeded");
+    assert_eq!(one["exit"], 0);
+    assert_eq!(one["output"], "finished-11");
+    assert_eq!(two["script"], CUT_JOB);
+    assert_eq!(two["outcome"], "interrupted");
+    assert_eq!(two.get("exit"), Some(&Value::Null));
+    let output = two["output"].as_str().unwrap();
+    let printed = match how {
+        End::Kill => output,
+        End::Stop => output
+            .strip_suffix("\ndekopon-shell: script cancelled")
+            .unwrap_or(output),
+    };
+    assert_eq!(printed, "first-22\nsecond-33");
+    assert_eq!(world.scripts_here(), 2);
+    assert_eq!(
+        world.posted(),
+        [GOES_ON, "only the second check needs work"]
+    );
+    world.turn_closed().await;
+    second.stop().await;
+}
+
+async fn legacy_folder(world: &World) -> PathBuf {
+    dekopon_test_support::supply_worker();
+    let first = world.begin(End::Kill).await;
+    both_jobs(world).await;
+    first.end().await;
+    let state = world.directory.path().join("state");
+    let folder = state.join("running");
+    fs::create_dir(&folder).unwrap();
+    let rows = world.rows();
+    assert_eq!(rows.len(), 3);
+    for (name, lines) in rows {
+        fs::write(folder.join(name), lines).unwrap();
+    }
+    rusqlite::Connection::open(state.join("state.sqlite"))
+        .unwrap()
+        .execute_batch("DROP TABLE running; PRAGMA user_version=8;")
+        .unwrap();
+    folder
+}
+
+async fn check_import(world: &World, folder: &Path) {
+    check_both_jobs(world, End::Kill).await;
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+    world.logs.clear();
+    let third = world.start().await;
+    world.caught_up(1).await;
+    third.stop().await;
+    assert_eq!(world.asked().len(), 4);
+    assert_eq!(
+        world.posted(),
+        [GOES_ON, "only the second check needs work"]
+    );
+}
+
+fn waiting_quote(world: &World, root: &str) {
+    use crate::wake::{Anchor, WakeStore};
+    let message = main_box_stop::direct((ASKER, "d0123abc"), root, root, "watch");
+    let anchor = Anchor::from_inbound(&message, &journal_route()).unwrap();
+    let (store, _) = WakeStore::restored(
+        Some(&durable_store(world.directory.path())),
+        vec![],
+        None,
+        vec![],
+        Default::default(),
+    );
+    let now = SystemTime::now();
+    let mut watch = subscriptions::request(
+        subscriptions::subscription_target("acme/widget", 17),
+        "watch".into(),
+    );
+    watch.comments = true;
+    store
+        .subscribe(anchor, watch, now, subscriptions::FOLLOWED)
+        .unwrap();
+    store.quote(&subscriptions::visitor(7), now).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_quote_write_leaves_the_comment_on_the_subscription() {
+    let world = World::with_repeats().await;
+    let request = said(DIRECT, None, ASKER, "check the notes");
+    waiting_quote(&world, ts(&request));
+    durable_store(world.directory.path())
+        .hold_for_test()
+        .execute_batch(
+            "CREATE TRIGGER refuse_quote BEFORE INSERT ON running
+         WHEN instr(CAST(NEW.line AS TEXT), 'ferry-7') > 0
+         BEGIN SELECT RAISE(ABORT, 'quote refused'); END;",
+        )
+        .unwrap();
+    let running = world.start().await;
+    world.say(&request);
+    assert_store_failure(running).await;
+    let rows = durable_store(world.directory.path())
+        .restore(SystemTime::now())
+        .unwrap();
+    let crate::store::WakeRowKind::Subscription(watch) = &rows.wakes[0].1.kind else {
+        panic!("subscription lost");
+    };
+    assert_eq!(watch.quotes.len(), 1);
+    assert_eq!(watch.quotes[0].body, "ferry-7");
+}
+
+async fn assert_store_failure(running: Running) {
+    let ended = tokio::time::timeout(Duration::from_secs(20), running.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ended,
+        Err(crate::GatewaydError::Store(
+            crate::store::StoreError::Sqlite { .. }
+        ))
+    ));
+}
+
+#[tokio::test]
+async fn a_failed_opening_stops_the_gateway_before_the_model_runs() {
+    let world = World::new().await;
+    durable_store(world.directory.path())
+        .hold_for_test()
+        .execute_batch(
+            "CREATE TRIGGER refuse_open BEFORE INSERT ON running
+         BEGIN SELECT RAISE(ABORT, 'opening refused'); END;",
+        )
+        .unwrap();
+    let running = world.start().await;
+    world.say(&said(DIRECT, None, ASKER, "check the notes"));
+    assert_store_failure(running).await;
+    assert!(world.asked().is_empty());
+    assert!(world.running().is_empty());
+}
+
+#[tokio::test]
+async fn upgrading_imports_both_jobs_and_the_cut_turn_once() {
+    let world = World::new().await;
+    let folder = legacy_folder(&world).await;
+    check_import(&world, &folder).await;
+}
+
+#[tokio::test]
+async fn a_joined_or_waited_result_stays_until_the_turn_that_read_it_is_saved() {
+    dekopon_test_support::supply_worker();
+    for finish in ["sleep 1", "wait"] {
+        let world = World::new().await;
+        let first = world.begin(End::Kill).await;
+        world.see(|chats| {
+            chats.scripted.extend([
+                script_call(&format!("echo arrived-$((4 + 8)) & {finish}")),
+                script_call("sleep 60"),
+            ]);
+        });
+        world.say(&said(DIRECT, None, ASKER, "keep the result"));
+        world.asleep(2).await;
+        let shown = world.shown();
+        assert!(shown.contains("arrived-12"), "{shown}");
+        assert_eq!(
+            shown.contains("[gateway: job 1 finished"),
+            finish != "wait",
+            "{shown}"
+        );
+        first.end().await;
+        world.see(|chats| {
+            chats
+                .scripted
+                .extend([script_call("jobs --result 1"), answer("kept")]);
+        });
+        let second = world.start().await;
+        world.answers(2).await;
+        let shown = world.shown();
+        assert!(shown.contains("job 1, ended before that"), "{shown}");
+        assert!(shown.contains(r#""output":"arrived-12""#), "{shown}");
+        second.stop().await;
+        assert!(world.running().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_nested_job_keeps_complete_lines_and_an_old_cut_expires() {
+    dekopon_test_support::supply_worker();
+    let world = World::new().await;
+    let first = world.begin(End::Kill).await;
+    world.see(|chats| {
+        chats.scripted.push_back(script_call(
+            "{ { echo nested-$((40+2)); sleep 60; } & sleep 60; } & sleep 60",
+        ));
+    });
+    world.say(&said(DIRECT, None, ASKER, "start a nested check"));
+    world
+        .until("nested output", |world| {
+            assert!(
+                world.see(|chats| chats.asked.len()) <= 1,
+                "script returned before nested output:\n{}",
+                world.shown()
+            );
+            world.written().contains("nested-42")
+        })
+        .await;
+    first.end().await;
+    let parent = "job-1.jsonl";
+    world.age(parent, 86_401);
+    let child = "job-2.jsonl";
+    world.replace(
+        child,
+        &format!(r#"{}{{"Printed":"unfinished"#, world.rows()[child]),
+    );
+    world.see(|chats| {
+        chats
+            .scripted
+            .extend([script_call("jobs; jobs --result 2"), answer("nested")]);
+    });
+    let second = world.start().await;
+    world.answers(2).await;
+    let shown = world.shown();
+    assert!(!world.rows().contains_key(parent));
+    assert!(!shown.contains("job 1, cut after"), "{shown}");
+    in_order(
+        &shown,
+        &[
+            "job 2, cut after",
+            "[2] interrupted",
+            r#""output":"nested-42""#,
+        ],
+    );
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn jobs_stay_in_memory_without_both_durable_sessions_and_chat_history() {
+    dekopon_test_support::supply_worker();
+    for durable in [false, true] {
+        let mut world = World::new().await;
+        if durable {
+            world.config["routes"][0]["memory"] = json!({"mode": "oneShot"});
+        } else {
+            world.config["sessions"]
+                .as_object_mut()
+                .unwrap()
+                .remove("durable");
+        }
+        let first = world.start().await;
+        world.see(|chats| {
+            chats
+                .scripted
+                .extend([script_call("sleep 60 & jobs"), answer("started")]);
+        });
+        world.say(&said(DIRECT, None, ASKER, "run a check"));
+        world.answers(1).await;
+        assert!(world.shown().contains("[1] running"), "{}", world.shown());
+        assert!(world.running().is_empty());
+        first.stop().await;
+        let second = world.start().await;
+        world.settled().await;
+        assert_eq!(world.asked().len(), 2);
+        assert!(world.running().is_empty());
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_background_wait_does_not_acknowledge_the_child_before_the_chat_hears() {
+    dekopon_test_support::supply_worker();
+    let world = World::new().await;
+    let first = world.begin(End::Kill).await;
+    world.see(|chats| {
+        chats.scripted.push_back(script_call(
+            "{ echo child-$((20+3)) & wait; echo held-$((40+2)); sleep 60; } & sleep 60",
+        ));
+    });
+    world.say(&said(DIRECT, None, ASKER, "run both checks"));
+    world
+        .until("the background wait returned", |world| {
+            world.written().contains("held-42")
+        })
+        .await;
+    first.end().await;
+    world.see(|chats| {
+        chats
+            .scripted
+            .extend([script_call("jobs --result 2"), answer("child done")]);
+    });
+    let second = world.start().await;
+    world.answers(2).await;
+    in_order(
+        &world.shown(),
+        &[
+            "job 1, cut after",
+            "job 2, ended before that",
+            r#""output":"child-23""#,
+        ],
+    );
+    second.stop().await;
+    assert!(world.running().is_empty());
+}
+
+#[tokio::test]
+async fn a_second_restart_reoffers_the_cut_report_in_a_shared_chat() {
+    for channel in [ROOM, PRIVATE] {
+        for how in [End::Kill, End::Stop] {
+            let world = cut_job_report(channel, how).await;
+            world.script_the_cut();
+            let second = world.begin(how).await;
+            world.asleep(7).await;
+            second.end().await;
+            world.see(|chats| chats.scripted.push_back(answer("read the report")));
+            let third = world.start().await;
+            world.answers(3).await;
+            assert_eq!(world.asked().len(), 8, "{}", world.logs.events_text());
+            assert_eq!(world.posted().last().unwrap(), "read the report");
+            assert!(world.shown().contains("job 1, ended before that"));
+            world.turn_closed().await;
+            third.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn saving_an_answer_after_a_kill_retires_the_jobs_that_turn_read() {
+    dekopon_test_support::supply_worker();
+    for finish in ["wait", "sleep 1", "echo started"] {
+        let world = World::new().await;
+        let first = world.begin(End::Kill).await;
+        world.see(|chats| {
+            if finish == "echo started" {
+                chats.scripted.extend([
+                    script_call("sleep 1 && echo arrived-12 &"),
+                    answer("started"),
+                ]);
+            } else {
+                chats
+                    .scripted
+                    .push_back(script_call(&format!("echo arrived-12 & {finish}")));
+            }
+            chats.scripted.push_back(script_call("sleep 60"));
+        });
+        world.say(&said(DIRECT, None, ASKER, "keep the result"));
+        let requests = if finish == "echo started" { 3 } else { 2 };
+        world.asleep(requests).await;
+        assert!(world.shown().contains("arrived-12"));
+        first.end().await;
+        let turn = world
+            .running()
+            .into_iter()
+            .find(|path| path.starts_with("turn-"))
+            .unwrap();
+        let file = durable_store(world.directory.path()).running(turn);
+        for line in [
+            json!({"item": {"assistant": {"text": "Done.", "original_bytes": 5}}}),
+            json!({"answer": "Done."}),
+            json!({"over": {"delivered": true, "said": "Done."}}),
+        ] {
+            file.append(&line);
+        }
+        drop(file);
+        let posts = world.posted();
+        let second = world.start().await;
+        world.settled().await;
+        assert_eq!(world.asked().len(), requests);
+        assert_eq!(world.posted(), posts);
+        assert!(world.running().is_empty());
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_resumption_keeps_the_message_and_file_that_joined_its_job_report() {
+    dekopon_test_support::supply_worker();
+    let mut world = World::new().await;
+    world.config["routes"][0]["steering"] = json!("boundary");
+    let request = said(DIRECT, None, ASKER, "file the release notes");
+    let first = world.begin(End::Kill).await;
+    world.see(|chats| {
+        chats
+            .scripted
+            .push_back(script_call("{ echo started; sleep 60; } & sleep 60"))
+    });
+    world.say(&request);
+    world
+        .until("the background job started", |world| {
+            world.written().contains("Printed")
+        })
+        .await;
+    world.observation_window().await;
+    first.end().await;
+    let mut added = said(DIRECT, Some(ts(&request)), ASKER, "and tag it 1.2");
+    added["files"] = json!([{"id":"F0123", "name":"tags.txt", "mimetype":"text/plain", "size":9,
+        "url_private_download":"https://files.slack.com/files-pri/tags.txt"}]);
+    world.post(&added);
+    world.see(|chats| {
+        chats.parked.insert(("model", ""));
+        chats.refused.insert(("model", ""), Refusal::Once("login"));
+    });
+    let second = world.start().await;
+    world.dispatched_while_parked(1).await;
+    world
+        .until("the resumed request reached the model", |world| {
+            world.asked().len() == 2
+        })
+        .await;
+    world.see(|chats| chats.parked.clear());
+    world.answers(2).await;
+    in_order(
+        &world.shown(),
+        &[GO_ON, "job 1, cut after", "and tag it 1.2", "tags.txt"],
+    );
+    second.stop().await;
+    let third = world.start().await;
+    world.answers(3).await;
+    let shown = world.shown();
+    in_order(&shown, &["and tag it 1.2", "tags.txt", "job 1, cut after"]);
+    assert_eq!(shown.matches("and tag it 1.2").count(), 1);
+    third.stop().await;
+}
+
+impl World {
+    async fn with_repeats() -> Self {
+        let mut world = Self::granted(Grant::Repeat).await;
+        world.config["sessions"]["wakes"] = json!({});
+        world.config["sessions"]["maxConcurrent"] = json!(1);
+        world
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_chat_can_set_a_requested_repeat_and_offer_another() {
+    for how in [End::Kill, End::Stop] {
+        let world = World::with_repeats().await;
+        world
+            .cut_in(
+                how,
+                &said(
+                    DIRECT,
+                    None,
+                    ASKER,
+                    "File the notes, then remind me daily to check them.",
+                ),
+            )
+            .await;
+        world.see(|chats| {
+            chats.scripted.extend([
+                script_call("wake every 1d 'Check the notes.' --asked"),
+                script_call("wake every 1d 'Review the build.' --from 'in 2h'"),
+            ])
+        });
+        let second = world.start().await;
+        world.answers(2).await;
+        second.stop().await;
+        assert!(
+            world.shown().contains("Repeating until cancelled."),
+            "{}",
+            world.shown()
+        );
+        let posts = world.posted();
+        assert!(
+            posts[1].contains("Review the build.")
+                && posts[1].contains("2h after you agree")
+                && posts[1].contains("Just this once"),
+            "{posts:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_finished_jobs_report_can_set_a_requested_repeat() {
+    dekopon_test_support::supply_worker();
+    let world = World::with_repeats().await;
+    world.see(|chats| {
+        chats.scripted.extend([
+            script_call("sleep 1 && echo built-$((20 + 3)) &"),
+            answer("started"),
+            script_call("wake every 1d 'Check the build.' --asked"),
+        ])
+    });
+    let gateway = world.start().await;
+    world.say(&said(
+        DIRECT,
+        None,
+        ASKER,
+        "Build it, then remind me daily to check it.",
+    ));
+    world.answers(2).await;
+    gateway.stop().await;
+    in_order(&world.shown(), &["built-23", "Repeating until cancelled."]);
+}
+
+impl World {
+    async fn offer_repeat(&self) -> GatewayChild {
+        let gateway = self.start_child().await;
+        self.see(|chats| {
+            chats
+                .scripted
+                .push_back(script_call("wake every 1d review"))
+        });
+        self.say(&said(DIRECT, None, ASKER, "Review the work"));
+        self.answers(1).await;
+        gateway
+    }
+
+    fn press_never(&self) {
+        let question = self.see(|chats| {
+            chats
+                .messages
+                .iter()
+                .find(|msg| msg["blocks"][1]["elements"][3]["text"]["text"] == "Never")
+                .unwrap()
+                .clone()
+        });
+        let mut button = question["blocks"][1]["elements"][3].clone();
+        button["action_ts"] = json!(ago(0));
+        let frame = json!({"type": "interactive", "envelope_id": "press", "payload": {
+            "type": "block_actions", "team": {"id": WORKSPACE}, "user": {"id": ASKER},
+            "channel": {"id": DIRECT}, "message": question, "actions": [button],
+        }});
+        self.see(|chats| {
+            chats
+                .line
+                .as_ref()
+                .unwrap()
+                .send(Push::Frame(frame))
+                .unwrap()
+        });
+    }
+
+    fn check_never(&self) {
+        let saved = durable_store(self.directory.path())
+            .settings(&"alice".parse().unwrap(), &"reviewer".parse().unwrap())
+            .unwrap();
+        assert_eq!(
+            saved.repeating_wakes(SystemTime::now()),
+            crate::settings::RepeatPolicy::Never
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_repeat_choice_is_durable_before_slack_takes_the_buttons_away() {
+    let world = World::with_repeats().await;
+    let gateway = world.offer_repeat().await;
+    world.see(|chats| {
+        chats.parked.insert(("chat.update", ""));
+        chats.calls.clear();
+    });
+    world.press_never();
+    world
+        .until("Slack receives the edit", |w| {
+            w.see(|chats| {
+                chats
+                    .calls
+                    .iter()
+                    .any(|(method, _)| method == "chat.update")
+            })
+        })
+        .await;
+    gateway.terminate().unwrap();
+    assert_eq!(world.asked().len(), 1);
+    world.check_never();
+}
+
+#[tokio::test]
+async fn a_repeat_choice_survives_a_full_queue_and_a_killed_gateway() {
+    let world = World::with_repeats().await;
+    let gateway = world.offer_repeat().await;
+    world.see(|chats| chats.parked.insert(("model", "")));
+    world.say(&said(CHANNEL, None, ASKER, "<@U0BOTBOT> working"));
+    world
+        .until("the only slot is busy", |w| w.asked().len() == 2)
+        .await;
+    let waiting = said(ROOM, None, ASKER, "<@U0BOTBOT> waiting");
+    world.say(&waiting);
+    world.acknowledged(&waiting).await;
+    world.observation_window().await;
+    world.press_never();
+    world
+        .until("the press cannot start a turn", |w| {
+            w.posted()
+                .iter()
+                .any(|text| text == crate::session::CAPACITY_REPLY)
+        })
+        .await;
+    gateway.terminate().unwrap();
+    assert_eq!(world.asked().len(), 2);
+    assert!(world.see(|chats| chats.messages.iter().any(|message| {
+        message["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Selected: Never")
+    })));
+    world.check_never();
+}
+
+#[tokio::test]
+async fn a_main_box_stop_after_a_choice_names_the_original_request() {
+    for waiting in [false, true] {
+        let world = World::with_repeats().await;
+        let gateway = world.offer_repeat().await;
+        world.see(|chats| chats.parked.insert(("model", "")));
+        if waiting {
+            world.say(&said(CHANNEL, None, ASKER, "<@U0BOTBOT> working"));
+            world
+                .until("the only slot is busy", |w| w.asked().len() == 2)
+                .await;
+        }
+        world.press_never();
+        if waiting {
+            world
+                .until("the choice is recorded", |w| {
+                    w.see(|chats| {
+                        chats.messages.iter().any(|message| {
+                            message["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains("Selected: Never"))
+                        })
+                    })
+                })
+                .await;
+            world.observation_window().await;
+        } else {
+            world
+                .until("the choice is running", |w| w.asked().len() == 2)
+                .await;
+        }
+        world.say(&said(DIRECT, None, ASKER, "stop"));
+        world.answers_during_work(3).await;
+        gateway.terminate().unwrap();
+        assert_eq!(world.asked().len(), 2);
+        let posted = world.posted();
+        assert!(
+            posted.iter().any(|text| text
+                == "Stopped 1 answer:\n• \"Review the work\"\nAnything I already did was not undone."),
+            "{posted:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_kill_at_the_native_stop_reply_leaves_no_job_to_report() {
+    let world = World::new().await;
+    let first = world.begin(End::Kill).await;
+    let root = world.seed_direct().await;
+    world.see(|chats| {
+        chats
+            .scripted
+            .extend([script_call("sleep 60 &"), script_call("sleep 60")])
+    });
+    world.say(&said(DIRECT, Some(&root), ASKER, "run both checks"));
+    world
+        .until("the job and the foreground turn are running", |world| {
+            world.asked().len() == 3 && world.rows().contains_key("job-1.jsonl")
+        })
+        .await;
+    world.deliver(&json!({"type": "agent_session_stopped", "channel": DIRECT,
+        "thread_ts": root, "user": ASKER, "ts": ago(0), "text": ""}));
+    world.wait_for_posts(2).await;
+    first.end().await;
+    assert_eq!(
+        world.see(|chats| chats.posts[1]["text"].clone()),
+        crate::session::STOPPED_REPLY
+    );
+    assert!(!world.running().iter().any(|name| name.starts_with("job-")));
+    let second = world.start().await;
+    world.caught_up(1).await;
+    second.stop().await;
+    let after = world.turns_since(3);
+    assert!(
+        after.iter().all(|turn| !turn.contains("job 1, cut after")),
+        "{after:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_group_stop_survives_a_kill_while_the_inviting_turn_is_still_open() {
+    enum Stop {
+        Missed,
+        Live,
+        Reaction,
+    }
+    for (via, how) in [
+        (Stop::Missed, End::Kill),
+        (Stop::Live, End::Kill),
+        (Stop::Reaction, End::Kill),
+        (Stop::Live, End::Stop),
+    ] {
+        let world = World::new().await;
+        dekopon_test_support::supply_worker();
+        let first = world.begin(how).await;
+        let root = world.followed(ROOM).await;
+        world.see(|chats| {
+            chats
+                .scripted
+                .extend([script_call("sleep 60 &"), answer("Working.")])
+        });
+        let work = said(ROOM, Some(&root), ASKER, "check in the background");
+        world.lose_connection(Loss::Refreshed, &[work]).await;
+        world.answers(2).await;
+        world
+            .until("only the followed job remains", |world| {
+                world.running() == ["job-1.jsonl"]
+            })
+            .await;
+        let post = world.see(|chats| ts(chats.messages.last().unwrap()).to_owned());
+        world.see(|chats| {
+            chats
+                .scripted
+                .extend([script_call("follow stay"), script_call(CUT)])
+        });
+        world.say(&said(ROOM, Some(&root), ASKER, "<@U0BOTBOT> stay here"));
+        world.asleep(5).await;
+        assert!(world.written().contains(r#""follow":"#));
+        let stop = said(ROOM, Some(&root), COLLEAGUE, "stop");
+        match via {
+            Stop::Missed => {
+                world
+                    .lose_connection(Loss::Refreshed, std::slice::from_ref(&stop))
+                    .await
+            }
+            Stop::Live => world.say(&stop),
+            Stop::Reaction => {
+                world.send_event(
+                    "leave",
+                    json!({"type": "reaction_added", "user": COLLEAGUE, "item_user": BOT,
+                        "reaction": "thumbsdown", "item": {"type": "message", "channel": ROOM, "ts": post}}),
+                );
+            }
+        }
+        world
+            .until("the gateway saves the Stop", |world| {
+                let (snapshot, db) = store_copy(&world.directory.path().join("state"));
+                drop(db);
+                let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+                    path: snapshot.path().join("state.sqlite"),
+                    sync: crate::store::SyncMode::Normal,
+                })
+                .unwrap()
+                .store;
+                match via {
+                    Stop::Missed | Stop::Live => {
+                        let marks: Value = store
+                            .read_meta("slack-marks/fixture-slack")
+                            .unwrap()
+                            .unwrap();
+                        marks["chats"][ROOM]["threads"][&root] == ts(&stop)
+                    }
+                    Stop::Reaction => store.restore(SystemTime::now()).unwrap().follows.is_empty(),
+                }
+            })
+            .await;
+        first.end().await;
+        let store = durable_store(world.directory.path());
+        assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+        assert!(store.names("job-*").is_empty());
+        assert_eq!(store.meta_for_test("follow-stop/").len(), 1);
+        drop(store);
+        assert_eq!(world.running().len(), 1);
+        let second = world.start().await;
+        world.caught_up(1).await;
+        world.answers(4).await;
+        second.stop().await;
+        assert_eq!(world.asked().len(), 6);
+        let shown = world.shown();
+        assert!(shown.contains(GO_ON));
+        assert!(!shown.contains("job 1, cut after"), "{shown}");
+        let store = durable_store(world.directory.path());
+        assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_stop_reply_survives_a_restart_before_another_members_tag_is_answered() {
+    for how in [End::Kill, End::Stop] {
+        let mut world = World::new().await;
+        world.config["routes"][0]["steering"] = json!("queue");
+        let first = world.begin(how).await;
+        let request = said(ROOM, None, ASKER, "<@U0BOTBOT> file the notes");
+        world.asleep_in(&request).await;
+        let root = Some(ts(&request));
+        world.say(&said(ROOM, root, COLLEAGUE, "<@U0BOTBOT> queue this"));
+        world.say(&said(ROOM, root, COLLEAGUE, "stop"));
+        world.wait_for_posts(1).await;
+        first.end().await;
+        assert_eq!(
+            world.posted().first().unwrap(),
+            crate::session::STOPPED_REPLY
+        );
+        assert_eq!(world.running().len(), 1);
+        let second = world.start().await;
+        world.answers(3).await;
+        second.stop().await;
+        assert_eq!(
+            world.posted(),
+            [crate::session::STOPPED_REPLY, GOES_ON, "answer 3"]
+        );
+        in_order(&world.shown(), &["file the notes", GO_ON]);
+        let store = durable_store(world.directory.path());
+        assert!(
+            store.restore(SystemTime::now()).unwrap().follows.is_empty(),
+            "{how:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_silent_stop_before_the_first_follow_survives_a_restart() {
+    for (channel, how) in [
+        (ROOM, End::Kill),
+        (PRIVATE, End::Stop),
+        (CHANNEL, End::Kill),
+    ] {
+        let world = World::new().await;
+        let first = world.begin(how).await;
+        let request = said(channel, None, ASKER, "<@U0BOTBOT> file the notes");
+        world.asleep_in(&request).await;
+        let root = Some(ts(&request));
+        if channel == ROOM {
+            world
+                .lose_connection(Loss::Refreshed, &[said(channel, root, COLLEAGUE, "stop")])
+                .await;
+        } else {
+            let post = said(channel, root, BOT, "Working.");
+            world.post(&post);
+            world.send_event(
+                "leave",
+                json!({"type": "reaction_added", "user": COLLEAGUE, "item_user": BOT,
+                    "reaction": "thumbsdown", "item": {"type": "message", "channel": channel, "ts": ts(&post)}}),
+            );
+        }
+        world.wait_for_stop_commit().await;
+        first.end().await;
+        assert_eq!(world.running().len(), 1);
+        world.see(|chats| chats.scripted.push_back(script_call("follow stay")));
+        let second = world.start().await;
+        world.answers(2).await;
+        second.stop().await;
+        assert_eq!(world.posted(), [GOES_ON, "answer 4"]);
+        in_order(
+            &world.shown(),
+            &["file the notes", GO_ON, "not following this chat"],
+        );
+        let store = durable_store(world.directory.path());
+        assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_later_tag_can_follow_after_a_restart_and_retires_the_stop() {
+    for missed in [false, true] {
+        let world = World::new().await;
+        let first = world.start().await;
+        let root = world.followed(ROOM).await;
+        let stop = said(ROOM, Some(&root), COLLEAGUE, "stop");
+        let later = said(ROOM, Some(&root), ASKER, "<@U0BOTBOT> watch again");
+        if missed {
+            world.script_the_cut();
+            world.lose_connection(Loss::Refreshed, &[stop, later]).await;
+            world.asleep(3).await;
+        } else {
+            world.say(&stop);
+            world.settled().await;
+            world.asleep_in(&later).await;
+        }
+        first.stop().await;
+        let store = durable_store(world.directory.path());
+        assert_eq!(store.meta_for_test("follow-stop/").len(), 1);
+        assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+        drop(store);
+        let second = world.start().await;
+        world.answers(3).await;
+        second.stop().await;
+        let store = durable_store(world.directory.path());
+        assert!(store.meta_for_test("follow-stop/").is_empty());
+        assert_eq!(store.restore(SystemTime::now()).unwrap().follows.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_stop_at_the_turn_opening_wins_over_a_late_invitation_and_an_older_stop() {
+    let world = World::new().await;
+    world
+        .cut_in(End::Kill, &said(ROOM, None, ASKER, INVITE))
+        .await;
+    let opening = &world.lines()[0]["turn"];
+    let anchor: crate::store::AnchorRow =
+        serde_json::from_value(opening["anchor"].clone()).unwrap();
+    let key = crate::routes::follow_key(
+        anchor.transport.as_str(),
+        &anchor.agent,
+        &anchor.conversation,
+    );
+    let received: SystemTime = serde_json::from_value(opening["receivedAt"].clone()).unwrap();
+    let store = durable_store(world.directory.path());
+    store.stop_bids(&key, received).unwrap();
+    store.stop_bids(&key, SystemTime::UNIX_EPOCH).unwrap();
+    drop(store);
+    world.append(&[json!({"mayFollow": "afterAnswer"}), json!({"follow": key})]);
+
+    let second = world.start().await;
+    world.answers(2).await;
+    second.stop().await;
+    let store = durable_store(world.directory.path());
+    assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+    assert_eq!(
+        store.meta_for_test("follow-stop/"),
+        [received
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            .to_string()]
+    );
+    drop(store);
+    assert!(world.running().is_empty());
+    world.start().await.stop().await;
+    assert!(
+        durable_store(world.directory.path())
+            .meta_for_test("follow-stop/")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_redelivered_stop_preserves_a_newer_tag_through_restart() {
+    let world = World::new().await;
+    let seed = world.start().await;
+    let root = world.followed(ROOM).await;
+    seed.stop().await;
+
+    let first = world.start().await;
+    world.caught_up(2).await;
+    world.see(|chats| {
+        chats.refused.insert(
+            ("conversations.info", ROOM),
+            Refusal::Once("internal_error"),
+        )
+    });
+    let stop = said(ROOM, Some(&root), COLLEAGUE, "stop");
+    world.send_event("lost", stop.clone());
+    world
+        .until("the first lookup fails", |world| {
+            world.see(|chats| chats.refused.is_empty())
+        })
+        .await;
+    world
+        .asleep_in(&said(ROOM, Some(&root), ASKER, "<@U0BOTBOT> watch again"))
+        .await;
+    world.say(&stop);
+    world.wait_for_stop_commit().await;
+    first.stop().await;
+    assert_eq!(world.running().len(), 1);
+    let store = durable_store(world.directory.path());
+    assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+    drop(store);
+
+    let second = world.start().await;
+    world.answers(3).await;
+    second.stop().await;
+    in_order(&world.shown(), &["watch again", GO_ON]);
+    let store = durable_store(world.directory.path());
+    assert_eq!(store.restore(SystemTime::now()).unwrap().follows.len(), 1);
+}
+
+#[tokio::test]
+async fn a_waiting_tag_is_answered_without_following_after_a_stop_and_restart() {
+    for (channel, how) in [
+        (ROOM, End::Kill),
+        (PRIVATE, End::Stop),
+        (CHANNEL, End::Kill),
+    ] {
+        let mut world = World::new().await;
+        world.config["routes"][0]["steering"] = json!("queue");
+        world.config["sessions"]["maxConcurrent"] = json!(1);
+        let first = world.begin(how).await;
+        let root = world.followed(channel).await;
+        let post = world.see(|chats| ts(chats.messages.last().unwrap()).to_owned());
+        let thread = Some(root.as_str());
+        let working = if channel == PRIVATE {
+            said(DIRECT, None, ASKER, "hold the only place")
+        } else {
+            said(channel, thread, ASKER, INVITE)
+        };
+        world.asleep_in(&working).await;
+        world.say(&said(
+            channel,
+            thread,
+            COLLEAGUE,
+            "<@U0BOTBOT> waiting here",
+        ));
+        if channel == ROOM {
+            world.say(&said(channel, thread, THIRD, "stop"));
+        } else {
+            world.send_event("leave", json!({"type": "reaction_added", "user": THIRD, "item_user": BOT,
+                "reaction": "thumbsdown", "item": {"type": "message", "channel": channel, "ts": post}}));
+        }
+        world.wait_for_stop_commit().await;
+        first.end().await;
+        assert_eq!(world.running().len(), 1);
+        let second = world.start().await;
+        world.answers(4).await;
+        second.stop().await;
+        assert!(
+            world
+                .turns_since(3)
+                .iter()
+                .any(|turn| turn.contains("waiting here"))
+        );
+        let store = durable_store(world.directory.path());
+        assert!(
+            store.restore(SystemTime::now()).unwrap().follows.is_empty(),
+            "{channel}"
+        );
+        drop(store);
+        world.start().await.stop().await;
+        assert!(
+            durable_store(world.directory.path())
+                .meta_for_test("follow-stop/")
+                .is_empty()
+        );
+    }
 }

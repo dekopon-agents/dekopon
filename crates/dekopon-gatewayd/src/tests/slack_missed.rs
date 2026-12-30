@@ -12,6 +12,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
+use crate::transport::PendingDelivery;
 
 #[path = "cut_turns.rs"]
 mod cut_turns;
@@ -70,6 +71,7 @@ fn latest(messages: &[Value]) -> String {
 
 enum Push {
     Frame(Value),
+    Probe(oneshot::Sender<PendingDelivery>),
     Drop,
 }
 
@@ -97,6 +99,7 @@ struct Chats {
     private_became_public: bool,
     asked: Vec<Vec<Value>>,
     scripted: VecDeque<AssistantTurn>,
+    build_stdout: Option<std::os::fd::OwnedFd>,
 }
 
 impl Chats {
@@ -202,6 +205,14 @@ impl Chats {
                     "is_private": (channel == PRIVATE && !self.private_became_public)
                         || (channel == CHANNEL && self.channel_became_private)}})
             }
+            "reactions.get" => {
+                let message = self
+                    .messages
+                    .iter()
+                    .find(|msg| msg["ts"] == query["timestamp"])
+                    .unwrap();
+                json!({"ok": true, "type": "message", "channel": query["channel"], "message": message})
+            }
             "conversations.history" => self.history(query),
             "conversations.replies" => self.thread(query),
             "files.getUploadURLExternal" => {
@@ -220,19 +231,46 @@ impl Chats {
                     json!({"ts": ago(0), "thread_ts": self.uploads.last().unwrap()["thread_ts"]});
                 json!({"ok": true, "file": {"shares": {"private": {DIRECT: [share]}}}})
             }
-            "chat.postMessage" => {
+            "chat.update" => {
+                let edit: Value = serde_json::from_str(body).unwrap();
+                if let Some(message) = self.messages.iter_mut().find(|msg| msg["ts"] == edit["ts"])
+                {
+                    message["text"] = edit["text"].clone();
+                    message["blocks"] = edit["blocks"].clone();
+                }
+                json!({"ok": true, "ts": edit["ts"]})
+            }
+            "chat.appendStream" | "chat.stopStream" => {
+                let piece: Value = serde_json::from_str(body).unwrap();
+                let message = self
+                    .messages
+                    .iter_mut()
+                    .find(|msg| msg["ts"] == piece["ts"])
+                    .unwrap();
+                if let Some(more) = piece["markdown_text"].as_str() {
+                    message["text"] = json!(format!("{}{more}", message["text"].as_str().unwrap()));
+                }
+                json!({"ok": true})
+            }
+            "chat.postMessage" | "chat.startStream" => {
                 let post: Value = serde_json::from_str(body).unwrap();
                 let channel = post["channel"].as_str().unwrap().to_ascii_uppercase();
                 let mut message = said(
                     &channel,
                     post["thread_ts"].as_str(),
                     BOT,
-                    post["text"].as_str().unwrap_or_default(),
+                    post["text"]
+                        .as_str()
+                        .or_else(|| post["markdown_text"].as_str())
+                        .unwrap_or_default(),
                 );
                 message["bot_id"] = json!("B0BOTBOT");
+                message["blocks"] = post["blocks"].clone();
                 let answer = json!({"ok": true, "channel": channel, "ts": message["ts"]});
                 self.messages.push(message);
-                self.posts.push(post);
+                if method == "chat.postMessage" {
+                    self.posts.push(post);
+                }
                 answer
             }
             _ => json!({"ok": true, "ts": ago(0)}),
@@ -266,11 +304,12 @@ async fn fake_http(State(slack): State<Arc<FakeSlack>>, request: Request) -> Res
     }
     let method = url.path().trim_start_matches("/api/").to_owned();
     let channel = query.get("channel").cloned().unwrap_or_default();
-    slack
-        .chats
-        .lock()
-        .calls
-        .push((method.clone(), query.clone()));
+    let args = if method == "reactions.remove" {
+        serde_json::from_str(&body).unwrap()
+    } else {
+        query.clone()
+    };
+    slack.chats.lock().calls.push((method.clone(), args));
     slack.unparked(&method, &channel).await;
     let refusal = slack
         .chats
@@ -331,9 +370,23 @@ impl FakeSlack {
             Some(reply) => reply,
             None => {
                 self.unparked("model", "").await;
+                if let Some(Refusal::Once(error)) = self.chats.lock().refused.remove(&("model", ""))
+                {
+                    return answered(401, &json!({"error": {"message": error}}));
+                }
                 answer(&format!("answer {turn}"))
             }
         };
+        if request["stream"] == true {
+            let events = super::failover::answer_events(reply.content.as_deref().unwrap());
+            let partial = futures_util::stream::once(async { Ok::<_, std::io::Error>(events) });
+            return Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(
+                    partial.chain(futures_util::stream::pending()),
+                ))
+                .unwrap();
+        }
         answered(
             200,
             &json!({"choices": [{"message": reply, "finish_reason": "stop"}]}),
@@ -346,6 +399,7 @@ impl FakeSlack {
             let hello = json!({"type": "hello", "num_connections": 1}).to_string();
             socket.send(Message::text(hello)).await.unwrap();
             let (line, mut pushes) = mpsc::unbounded_channel();
+            let mut probe: Option<oneshot::Sender<PendingDelivery>> = None;
             {
                 let mut chats = self.chats.lock();
                 chats.line = Some(line);
@@ -359,6 +413,10 @@ impl FakeSlack {
                                 break;
                             }
                         }
+                        Some(Push::Probe(reply)) => {
+                            probe = Some(reply);
+                            socket.send(Message::text(crate::transport::slack::DELIVERY_PROBE)).await.unwrap();
+                        }
                         Some(Push::Drop) | None => break,
                     },
                     frame = socket.next() => match frame {
@@ -366,6 +424,10 @@ impl FakeSlack {
                             let ack: Value = serde_json::from_str(&text).unwrap();
                             let id = ack["envelope_id"].as_str().unwrap().to_owned();
                             self.chats.lock().acks.push(id);
+                        }
+                        Some(Ok(Message::Binary(bytes))) => {
+                            let pending = serde_json::from_slice(&bytes).unwrap();
+                            probe.take().unwrap().send(pending).unwrap();
                         }
                         Some(Ok(_)) => {}
                         Some(Err(_)) | None => break,
@@ -380,12 +442,15 @@ impl FakeSlack {
 enum Grant {
     Nothing,
     Follow,
-    Pictures,
+    Repeat,
+    PicturesWithPost,
+    PicturesOnly,
 }
 
-fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
+fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixture {
     let mut run = VecDeque::new();
-    BrokerFixture::scripted(directory, move |request, _| {
+    let pictures = grant == Grant::PicturesWithPost || grant == Grant::PicturesOnly;
+    BrokerFixture::scripted(directory, move |request, mut descriptors| {
         let response = match &request.request {
             BrokerRequest::ObserveGeneration => ResponseEnvelope {
                 api_version: ProtocolVersion::V1Alpha2,
@@ -403,16 +468,27 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
                         match grant {
                             Grant::Nothing => vec![capability("cli-probe.upper")],
                             Grant::Follow => vec![capability(STAY)],
-                            Grant::Pictures => vec![
+                            Grant::Repeat => vec![
+                                capability("gateway-actions.repeat"),
+                                capability("gateway-actions.schedule-wake"),
+                                capability(crate::wake::DELIVER_WAKE_CAPABILITY),
+                            ],
+                            Grant::PicturesOnly => {
+                                vec![capability("gpt-image.edit"), capability("gpt-image.send")]
+                            }
+                            Grant::PicturesWithPost => vec![
                                 capability("gpt-image.edit"),
                                 capability("gpt-image.send"),
                                 capability("chat.slack.message.post"),
                             ],
                         },
                         match grant {
-                            Grant::Nothing => Vec::new(),
+                            Grant::Nothing | Grant::Repeat => Vec::new(),
                             Grant::Follow => vec!["follow".to_owned()],
-                            Grant::Pictures => vec!["gpt-image".to_owned(), "chat".to_owned()],
+                            Grant::PicturesOnly => vec!["gpt-image".to_owned()],
+                            Grant::PicturesWithPost => {
+                                vec!["gpt-image".to_owned(), "chat".to_owned()]
+                            }
                         },
                         BTreeMap::new(),
                         who.map(|who| {
@@ -432,11 +508,31 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
                 dekopon_broker_protocol::ERROR_STORAGE_ABSENT,
                 "no workspace is stored",
             ),
-            BrokerRequest::Run { word, .. } if grant == Grant::Pictures && word == "chat" => {
+            BrokerRequest::Invoke { invocation, .. }
+                if grant == Grant::Repeat
+                    && matches!(
+                        invocation.capability.as_str(),
+                        "gateway-actions.repeat"
+                            | "gateway-actions.schedule-wake"
+                            | crate::wake::DELIVER_WAKE_CAPABILITY
+                    ) =>
+            {
+                ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new())
+            }
+            BrokerRequest::Run { word, streams, .. } if word == "build" => {
+                let streams =
+                    dekopon_broker_protocol::Streams::split_from(&mut descriptors, *streams)
+                        .unwrap();
+                slack.chats.lock().build_stdout = Some(streams.stdout);
+                rendered("", "", 0)
+            }
+            BrokerRequest::Run { word, .. }
+                if grant == Grant::PicturesWithPost && word == "chat" =>
+            {
                 super::reply_attachments::post_proposal("bars")
             }
             BrokerRequest::Run { argv, .. }
-                if grant == Grant::Pictures
+                if pictures
                     && argv.contains(&dekopon_broker_protocol::Arg::Text("send".into())) =>
             {
                 run.extend([
@@ -450,8 +546,10 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::UpcallResult { .. }
+            | BrokerRequest::ResolveWriter { .. }
+            | BrokerRequest::SignAwsPost { .. }
             | BrokerRequest::WouldPass { .. } => {
-                if run.is_empty() && grant == Grant::Pictures {
+                if run.is_empty() && pictures {
                     run.extend([
                         plain_response(invoked("gpt-image.edit", json!({}))),
                         asset_response(b"\x89PNG\r\n\x1a\nbars", "image/png"),
@@ -475,31 +573,6 @@ fn brokered(directory: &Path, grant: Grant) -> BrokerFixture {
         };
         Some((response, Vec::new()))
     })
-}
-
-struct GatewayChild(Option<std::process::Child>);
-
-impl GatewayChild {
-    fn terminate(mut self) -> std::io::Result<std::process::ExitStatus> {
-        let child = self.0.as_mut().unwrap();
-        child.kill()?;
-        let result = child.wait()?;
-        self.0 = None;
-        Ok(result)
-    }
-}
-
-impl Drop for GatewayChild {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.0 {
-            if let Err(error) = child.kill() {
-                eprintln!("fixture gateway kill: {error}");
-            }
-            if let Err(error) = child.wait() {
-                eprintln!("fixture gateway wait: {error}");
-            }
-        }
-    }
 }
 
 struct Running {
@@ -561,7 +634,7 @@ impl World {
 
     async fn granted(grant: Grant) -> Self {
         let (logs, guard) = capture_spans();
-        let directory = temporary();
+        let directory = catalog_root();
         let sockets = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", http.local_addr().unwrap());
@@ -578,19 +651,14 @@ impl World {
             .fallback(fake_http)
             .with_state(Arc::clone(&slack));
         tokio::spawn(async move { axum::serve(http, service).await.unwrap() });
-        fs::write(
-            directory.path().join("dekopon.yaml"),
-            catalog_text(true, Some("reasoning")),
-        )
-        .unwrap();
-        let broker = brokered(directory.path(), grant);
+        let broker = brokered(directory.path(), grant, Arc::clone(&slack));
         let mut config = document(directory.path());
         config["broker"]["serverUid"] = json!(crate::current_uid());
         // Cargo sets both variables, so they stand in for tokens.
         config["transports"] = json!([{"name": "fixture-slack", "kind": "slackSocketMode",
             "appTokenEnv": "CARGO_PKG_NAME", "botTokenEnv": "CARGO_PKG_VERSION", "endpoint": base}]);
-        config["models"][0]["endpoint"] = json!(format!("{base}/v1"));
-        config["models"][0]["stream"] = json!(false);
+        config["models"]["local-qwen"]["endpoint"] = json!(format!("{base}/v1"));
+        config["models"]["local-qwen"]["stream"] = json!(false);
         config["routes"][0] = json!({"transport": "fixture-slack", "conversation": {"kind": "any"},
             "agent": "reviewer", "memory": {"mode": "persistent", "summaries": "off"}});
         config["sessions"] = json!({
@@ -646,19 +714,7 @@ impl World {
     async fn start_child(&self) -> GatewayChild {
         let before = self.see(|chats| chats.connections);
         let path = write_config(self.directory.path(), &self.config);
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        let child = command
-            .args([
-                "--ignored",
-                "--exact",
-                "tests::slack_missed::slack_gateway_subprocess",
-            ])
-            .env("DEKOPON_SLACK_TEST_CONFIG", path)
-            // The CI shard reads the parent's stdout as a single libtest run.
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("the fixture gateway subprocess starts");
-        let child = GatewayChild(Some(child));
+        let child = GatewayChild::start(path);
         self.connected(before + 1).await;
         child
     }
@@ -686,7 +742,7 @@ impl World {
 
     fn events(&self, name: &str) -> usize {
         self.logs
-            .events_where("dekopon_gatewayd", &[("event", name)])
+            .events_where("dekopon_gatewayd", &[("message", name)])
             .len()
     }
 
@@ -695,22 +751,68 @@ impl World {
             .events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_slack_catchup_read_failed"),
+                    ("message", "gateway.slack.catchup.read.failed"),
                     ("channel", channel),
                 ],
             )
             .len()
     }
 
-    async fn caught_up(&self, times: usize) {
+    async fn wait_for_catchup_reports(&self, times: usize) {
         self.until("the read is over", |world| {
-            world.events("gateway_slack_catchup") >= times
+            world.events("gateway.slack.catchup") >= times
         })
         .await;
+    }
+
+    async fn caught_up(&self, times: usize) {
+        self.wait_for_catchup_reports(times).await;
         self.settled().await;
     }
 
+    async fn dispatched_while_parked(&self, times: usize) {
+        self.wait_for_catchup_reports(times).await;
+        self.wait_for_delivery(|pending| pending.chats == 0).await;
+    }
+
     async fn settled(&self) {
+        self.wait_for_delivery(|pending| *pending == PendingDelivery::default())
+            .await;
+    }
+
+    async fn wait_for_delivery(&self, done: impl Fn(&PendingDelivery) -> bool) {
+        let mut last = None;
+        let wait = async {
+            loop {
+                // A probe follows earlier frames and released chats through the same dispatch queue.
+                let (reply, probe) = oneshot::channel();
+                self.see(|chats| {
+                    chats
+                        .line
+                        .as_ref()
+                        .unwrap()
+                        .send(Push::Probe(reply))
+                        .unwrap()
+                });
+                let pending = probe.await.expect("the gateway answers the probe");
+                if done(&pending) {
+                    return;
+                }
+                last = Some(pending);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        if let Err(error) = tokio::time::timeout(Duration::from_secs(20), wait).await {
+            panic!(
+                "delivery stalled ({error}): {last:?}, parked: {:?}, posts: {:#?}\n{}",
+                self.see(|chats| chats.parked.clone()),
+                self.see(|chats| chats.posts.clone()),
+                self.logs.events_text()
+            );
+        }
+    }
+
+    async fn observation_window(&self) {
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
 
@@ -733,7 +835,11 @@ impl World {
             event["type"] = json!("app_mention");
             event.as_object_mut().unwrap().remove("channel_type");
         }
-        let mut frame = events_envelope(ts(message), event);
+        self.send_event(ts(message), event);
+    }
+
+    fn send_event(&self, id: &str, event: Value) {
+        let mut frame = events_envelope(id, event);
         frame["payload"]["team_id"] = json!(WORKSPACE);
         self.see(|chats| {
             chats
@@ -763,15 +869,29 @@ impl World {
     }
 
     async fn answers(&self, count: usize) {
-        self.until("an answer is posted", |world| {
+        self.wait_for_posts(count).await;
+        self.settled().await;
+        self.assert_answers(count);
+    }
+
+    async fn answers_during_work(&self, count: usize) {
+        self.wait_for_posts(count).await;
+        self.observation_window().await;
+        self.assert_answers(count);
+    }
+
+    async fn wait_for_posts(&self, count: usize) {
+        self.until(&format!("{count} answers are posted"), |world| {
             world.see(|chats| chats.posts.len()) >= count
         })
         .await;
-        self.settled().await;
+    }
+
+    fn assert_answers(&self, count: usize) {
         assert_eq!(
             self.see(|chats| chats.posts.len()),
             count,
-            "{:#?}\n{:#?}",
+            "unexpected number of Slack posts: {:#?}\n{:#?}",
             self.asked(),
             self.see(|chats| chats.posts.clone())
         );
@@ -828,7 +948,7 @@ async fn a_reply_missed_in_a_followed_thread_is_answered_by_the_next_gateway() {
             "please redo it in blue",
         ));
         let second = world.start().await;
-        world.caught_up(2).await;
+        world.wait_for_catchup_reports(2).await;
         world.answers(2).await;
         let turns = world.turns_since(before);
         assert_eq!(turns.len(), 1, "{channel}: {turns:#?}");
@@ -843,6 +963,45 @@ async fn a_reply_missed_in_a_followed_thread_is_answered_by_the_next_gateway() {
         assert_eq!(world.see(|chats| chats.posts[1]["thread_ts"].clone()), root);
         second.stop().await;
     }
+}
+
+#[tokio::test]
+async fn slack_shutdown_releases_the_store_when_a_progress_post_outlasts_grace() {
+    let mut world = World::new().await;
+    world.config["shutdownGraceMs"] = json!(250);
+    let first = world.start().await;
+    world.seed_direct().await;
+    world.see(|chats| chats.parked.insert(("chat.postMessage", "")));
+    let request = said(DIRECT, None, ASKER, "hold this answer");
+    world.post(&request);
+    world.deliver(&request);
+    world
+        .until("the second post is in flight", |world| {
+            world.see(|chats| {
+                chats
+                    .calls
+                    .iter()
+                    .filter(|(method, _)| method == "chat.postMessage")
+                    .count()
+                    == 2
+            })
+        })
+        .await;
+    first.stop().await;
+    assert_eq!(world.events("gateway.sessions.abandoned"), 1);
+    let mut next = world.boot();
+    tokio::select! {
+        result = &mut next.task => panic!("gateway stopped before Slack connected: {result:?}"),
+        () = world.connected(2) => {}
+    }
+    world.see(|chats| chats.parked.clear());
+    world.caught_up(2).await;
+    let restored = world.see(|chats| json!(chats.asked.last().unwrap()).to_string());
+    in_order(
+        &restored,
+        &["hold this answer", "go on with the request above"],
+    );
+    next.stop().await;
 }
 
 #[tokio::test]
@@ -926,7 +1085,7 @@ async fn a_message_missed_while_the_connection_was_lost_is_answered_without_a_re
             let before = world.asked().len();
             let missed = said(channel, Some(&root), ASKER, "please redo it in blue");
             world.lose_connection(loss, &[missed]).await;
-            world.caught_up(2).await;
+            world.wait_for_catchup_reports(2).await;
             world.answers(posts + 1).await;
             let turns = world.turns_since(before);
             assert_eq!(turns.len(), 1, "{channel}: {turns:#?}");
@@ -951,14 +1110,13 @@ async fn a_first_start_reads_nothing() {
             )
         })
     }));
-    assert_eq!(world.events("gateway_slack_catchup"), 1);
+    assert_eq!(world.events("gateway.slack.catchup"), 1);
     running.stop().await;
 }
 
 #[tokio::test]
 async fn a_missed_stop_withdraws_what_its_sender_had_missed_before_it() {
-    let mut world = World::new().await;
-    world.config["transports"][0]["experience"] = json!("classic");
+    let world = World::new().await;
     let first = world.start().await;
     world.seed_direct().await;
     first.stop().await;
@@ -988,6 +1146,7 @@ async fn a_reply_missed_in_a_thread_its_asker_owns_is_answered() {
     world.post(&said(CHANNEL, Some(&roots[1]), COLLEAGUE, "nice work"));
     let second = world.start().await;
     world.caught_up(2).await;
+    world.assert_answers(3);
     let turns = world.turns_since(before);
     assert_eq!(turns.len(), 1, "{turns:#?}");
     in_order(&turns[0], &["and in blue"]);
@@ -1111,8 +1270,7 @@ async fn an_old_direct_thread_is_read_behind_newer_posts() {
 
 #[tokio::test]
 async fn a_live_stop_withdraws_the_senders_request_still_in_the_read() {
-    let mut world = World::new().await;
-    world.config["transports"][0]["experience"] = json!("classic");
+    let world = World::new().await;
     let first = world.start().await;
     world.seed_direct().await;
     first.stop().await;
@@ -1127,6 +1285,61 @@ async fn a_live_stop_withdraws_the_senders_request_still_in_the_read() {
     world.caught_up(2).await;
     assert!(world.turns_since(1).is_empty(), "{:#?}", world.asked());
     running.stop().await;
+}
+
+#[tokio::test]
+async fn a_dm_stop_withdrawing_a_message_names_running_work_only_when_live() {
+    for (live, working) in [(false, true), (true, false), (true, true)] {
+        let world = World::new().await;
+        let running = world.start().await;
+        let root = world.seed_direct().await;
+        if working {
+            world.see(|chats| chats.parked.insert(("model", "")));
+            let work = said(DIRECT, Some(&root), ASKER, "review the draft");
+            world.post(&work);
+            world.deliver(&work);
+            world
+                .until("the turn is running", |world| world.asked().len() == 2)
+                .await;
+        }
+        world.disconnect(Loss::Dropped).await;
+        world.post(&said(DIRECT, None, ASKER, "send the draft"));
+        let stop = said(DIRECT, None, ASKER, "stop");
+        world.post(&stop);
+        world.see(|chats| {
+            chats.parked.insert(("conversations.history", DIRECT));
+            chats.parked.remove(&("apps.connections.open", ""));
+        });
+        world.connected(2).await;
+        if live {
+            world.deliver(&stop);
+            world.acknowledged(&stop).await;
+        }
+        world.see(|chats| chats.parked.remove(&("conversations.history", DIRECT)));
+        world.caught_up(2).await;
+        assert_eq!(world.asked().len(), 1 + usize::from(working));
+        assert_eq!(
+            world.events("gateway.session.stop.requested"),
+            usize::from(working)
+        );
+        world.see(|chats| {
+            let replies: Vec<_> = chats
+                .posts
+                .iter()
+                .filter(|post| post["thread_ts"] == ts(&stop))
+                .map(|post| post["text"].as_str().unwrap())
+                .collect();
+            if live && working {
+                assert_eq!(
+                    replies,
+                    ["Stopped 1 answer:\n• \"review the draft\"\nAnything I already did was not undone."]
+                );
+            } else {
+                assert!(replies.is_empty(), "{replies:?}");
+            }
+        });
+        running.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -1242,13 +1455,15 @@ async fn refused_slack_reads_are_retried_per_chat_and_do_not_block_live_messages
 
 #[tokio::test]
 async fn a_paused_replies_method_leaves_history_free_to_finish_another_chat() {
-    let mut world = World::new().await;
-    world.config["transports"][0]["experience"] = json!("classic");
+    let world = World::new().await;
     let first = world.start().await;
-    world.seed_direct().await;
+    let direct = world.seed_direct().await;
     let root = world.followed(CHANNEL).await;
     first.stop().await;
     world.see(|chats| {
+        chats
+            .messages
+            .retain(|message| message["thread_ts"] != direct);
         chats.refused.insert(
             ("conversations.replies", CHANNEL),
             Refusal::RateLimited { seconds: 2 },
@@ -1262,7 +1477,7 @@ async fn a_paused_replies_method_leaves_history_free_to_finish_another_chat() {
     ));
     world.post(&said(DIRECT, None, ASKER, "read this meanwhile"));
     let second = world.start().await;
-    world.answers(3).await;
+    world.answers_during_work(3).await;
     assert!(world.turns_since(2)[0].contains("read this meanwhile"));
     world.see(|chats| chats.refused.clear());
     world.answers(4).await;
@@ -1330,7 +1545,7 @@ async fn a_waiting_slack_request_and_followed_line_survive_shutdown_and_sigkill(
             world.deliver(line);
             world.acknowledged(line).await;
         }
-        world.settled().await;
+        world.observation_window().await;
         first.end().await;
         world.see(|chat| chat.parked.clear());
         let second = world.start().await;
@@ -1373,11 +1588,11 @@ async fn old_marks_are_removed_without_changing_the_store_schema() {
             path,
             sync: crate::store::SyncMode::Normal,
         },
-        &crate::store::testing::STEPS[..7],
+        crate::store::testing::STEPS,
     )
-    .expect("the previous schema opens the catch-up store");
+    .expect("the same schema opens the catch-up store");
     assert!(prior.report.migration.is_none());
-    assert_eq!(prior.report.schema, crate::store::SchemaVersion::new(7));
+    assert_eq!(prior.report.schema, crate::store::SchemaVersion::CURRENT);
     prior.store.restore(SystemTime::now()).unwrap();
     drop(prior);
     world.post(&said(DIRECT, None, ASKER, "outside any mark"));
@@ -1393,6 +1608,78 @@ async fn old_marks_are_removed_without_changing_the_store_schema() {
     assert!(saved["chats"].get(DIRECT).is_none());
 }
 
+impl World {
+    async fn restart_parked(
+        &self,
+        method: &'static str,
+        channel: &'static str,
+        root: &str,
+    ) -> Running {
+        let before = self.see(|chats| {
+            chats.parked.insert((method, channel));
+            chats.calls.len()
+        });
+        // The HTTP timeout and the live wait must start at the same instant.
+        tokio::time::pause();
+        let running = self.boot();
+        yield_until("catch-up reaches the parked read", || {
+            self.see(|chats| {
+                chats.calls[before..]
+                    .iter()
+                    .any(|(name, query)| name == method && query["channel"] == channel)
+            })
+        })
+        .await;
+        assert!(
+            self.see(|chats| chats.calls[before..].iter().any(|(name, query)| {
+                name == "conversations.replies"
+                    && query["channel"] == channel
+                    && query["ts"] == root
+            }))
+        );
+        running
+    }
+
+    async fn await_ack(&self, id: &str) {
+        yield_until("the gateway acknowledges the envelope", || {
+            self.see(|chats| chats.acks.iter().any(|ack| ack == id))
+        })
+        .await;
+    }
+
+    async fn socket_round_trip(&self, id: &str) {
+        self.send_event(id, json!({"type": "user_typing"}));
+        self.await_ack(id).await;
+    }
+
+    async fn wait_out_live_deadline(&self, answered: usize) {
+        // Slack acknowledges before admission, but reads the next frame only after it.
+        self.socket_round_trip("admitted").await;
+        let tick = Duration::from_millis(1);
+        tokio::time::advance(Duration::from_secs(30) - tick).await;
+        self.socket_round_trip("still-held").await;
+        assert_eq!(self.events("gateway.slack.catchup.abandoned"), 0);
+        assert_eq!(self.events("gateway.slack.catchup"), 1);
+        assert_eq!(self.asked().len(), answered);
+        assert_eq!(self.see(|chats| chats.posts.len()), answered);
+
+        tokio::time::advance(2 * tick).await;
+        tokio::time::resume();
+        let posted = self.until("the live message is answered", |world| {
+            world.see(|chats| chats.posts.len() > answered)
+        });
+        tokio::time::timeout(Duration::from_secs(5), posted)
+            .await
+            .expect("the live message runs after the wait expires");
+        self.see(|chats| chats.parked.clear());
+        self.answers(answered + 1).await;
+        assert_eq!(self.events("gateway.slack.catchup.abandoned"), 1);
+        assert_eq!(self.events("gateway.slack.catchup.retry"), 0);
+        assert_eq!(self.events("gateway.slack.catchup.read.failed"), 0);
+        assert_eq!(self.see(|chats| chats.connections), 2);
+    }
+}
+
 #[tokio::test]
 async fn a_live_message_waits_thirty_seconds_for_a_stuck_look_then_opens_the_chat() {
     let world = World::new().await;
@@ -1405,38 +1692,204 @@ async fn a_live_message_waits_thirty_seconds_for_a_stuck_look_then_opens_the_cha
         COLLEAGUE,
         "an older question still in Slack",
     ));
-    world.see(|chats| chats.parked.insert(("conversations.replies", CHANNEL)));
-    let second = world.start().await;
+    let second = world
+        .restart_parked("conversations.replies", CHANNEL, &root)
+        .await;
     let live = said(
         CHANNEL,
         Some(&root),
         ASKER,
         "<@U0BOTBOT> proceed from this live request",
     );
-    let since = tokio::time::Instant::now();
+    let since = Instant::now();
     world.deliver(&live);
-    tokio::time::timeout(Duration::from_secs(5), world.acknowledged(&live))
-        .await
-        .unwrap();
+    world.await_ack(ts(&live)).await;
+    assert!(since.elapsed() < Duration::from_secs(5));
     let unrelated = said(CHANNEL, None, ASKER, "<@U0BOTBOT> a different thread");
     world.deliver(&unrelated);
-    world.answers(2).await;
-    assert!(world.turns_since(1)[0].contains("a different thread"));
-    tokio::time::timeout(Duration::from_secs(35), async {
-        while world.see(|chats| chats.posts.len()) < 3 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    yield_until("the other thread is answered", || {
+        world.see(|chats| chats.posts.len() >= 2)
     })
-    .await
-    .expect("a stuck page does not hold a live message indefinitely");
-    assert!(since.elapsed() >= Duration::from_secs(30));
-    assert_eq!(world.events("gateway_slack_catchup_abandoned"), 1);
-    world.see(|chats| chats.parked.clear());
-    world.answers(3).await;
+    .await;
+    assert!(world.turns_since(1)[0].contains("a different thread"));
+    world.wait_out_live_deadline(2).await;
     let turns = world.turns_since(1).join("\n");
     assert!(turns.contains("proceed from this live request"));
     assert!(!turns.contains("an older question still in Slack"));
     second.stop().await;
+}
+
+#[tokio::test]
+async fn queued_tags_survive_restart_in_an_old_channel_thread() {
+    queued_tags_in_an_old_thread(CHANNEL, Delivery::InOrder).await;
+}
+
+#[tokio::test]
+async fn queued_tags_survive_restart_under_a_root_outside_direct_history() {
+    queued_tags_in_an_old_thread(DIRECT, Delivery::InOrder).await;
+}
+
+#[tokio::test]
+async fn restart_does_not_revive_a_tag_cancelled_by_its_sender() {
+    queued_tags_in_an_old_thread(CHANNEL, Delivery::StopSecond).await;
+}
+
+#[tokio::test]
+async fn restart_recovers_an_earlier_tag_delivered_after_reconnect() {
+    for channel in [CHANNEL, DIRECT] {
+        queued_tags_in_an_old_thread(channel, Delivery::Reversed).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    InOrder,
+    Reversed,
+    StopSecond,
+}
+
+async fn queued_tags_in_an_old_thread(channel: &str, delivery: Delivery) {
+    let mut world = World::new().await;
+    world.config["sessions"]["maxConcurrent"] = json!(1);
+    let first = world.start().await;
+    let idle = said_at(channel, None, ASKER, INVITE, &ago(90_001));
+    let old = said_at(
+        channel,
+        None,
+        ASKER,
+        "<@U0BOTBOT> yesterday's request",
+        &ago(90_000),
+    );
+    for (count, root) in [(1, &idle), (2, &old)] {
+        world.post(root);
+        world.deliver(root);
+        world.answers(count).await;
+    }
+
+    world.see(|chats| chats.parked.insert(("model", "")));
+    let working = said(PRIVATE, None, ASKER, "<@U0BOTBOT> hold the only place");
+    world.post(&working);
+    world.deliver(&working);
+    world
+        .until("the only place is taken", |world| world.asked().len() == 3)
+        .await;
+    let question =
+        |user, text, seconds| said_at(channel, Some(ts(&old)), user, text, &ago(seconds));
+    let earlier = question(ASKER, "<@U0BOTBOT> first question", 2);
+    let sender = if delivery == Delivery::StopSecond {
+        COLLEAGUE
+    } else {
+        ASKER
+    };
+    let later = question(sender, "<@U0BOTBOT> second question", 1);
+    let queue = async |tag: &Value, count| {
+        world.post(tag);
+        world.deliver(tag);
+        world.acknowledged(tag).await;
+        world
+            .until("the tag waits for a place", |world| {
+                world
+                    .logs
+                    .events_where(
+                        "dekopon_gatewayd::audit",
+                        &[("audit.event", "gateway.admission"), ("outcome", "queued")],
+                    )
+                    .len()
+                    == count
+            })
+            .await;
+    };
+    match delivery {
+        Delivery::InOrder | Delivery::StopSecond => {
+            queue(&earlier, 1).await;
+            queue(&later, 2).await;
+        }
+        Delivery::Reversed => {
+            queue(&later, 1).await;
+            world.lose_connection(Loss::Refreshed, &[]).await;
+            world.dispatched_while_parked(2).await;
+            queue(&earlier, 2).await;
+        }
+    }
+    if delivery == Delivery::StopSecond {
+        let stop = json!({"type": "agent_session_stopped", "channel": channel,
+            "thread_ts": ts(&old), "user": COLLEAGUE, "ts": ago(0), "text": ""});
+        world.deliver(&stop);
+        world.acknowledged(&stop).await;
+        world.answers_during_work(3).await;
+        assert_eq!(
+            world.see(|chats| chats.posts[2]["text"].clone()),
+            crate::session::STOPPED_REPLY
+        );
+    }
+    first.stop().await;
+    assert_eq!(world.asked().len(), 3);
+    let saved = || {
+        durable_store(world.directory.path())
+            .read_meta::<Value>("slack-marks/fixture-slack")
+            .unwrap()
+            .unwrap()
+    };
+    let before = saved();
+    assert!(!before.to_string().contains("question"));
+    assert_eq!(
+        before["chats"][channel]["threads"].get(ts(&idle)).is_some(),
+        delivery != Delivery::Reversed
+    );
+    let posts = world.see(|chats| {
+        chats.calls.clear();
+        chats.parked.clear();
+        chats.posts.len()
+    });
+
+    let looks = world.events("gateway.slack.catchup");
+    let second = world.start().await;
+    world.caught_up(looks + 1).await;
+    world.see(|chats| {
+        let roots: Vec<_> = chats
+            .calls
+            .iter()
+            .filter(|(method, query)| {
+                method == "conversations.replies"
+                    && query["channel"] == channel
+                    && query.contains_key("oldest")
+            })
+            .map(|(_, query)| query["ts"].as_str())
+            .collect();
+        assert_eq!(roots, [ts(&old)]);
+    });
+    world.answers(posts + 2).await;
+    second.stop().await;
+    let after = saved();
+    let chat = &after["chats"][channel];
+    assert!(chat["threads"].get(ts(&idle)).is_none());
+    assert_eq!(chat["threads"][ts(&old)], ts(&later));
+    assert!(chat.get("slack_waiting").is_none());
+    let turns = world.turns_since(3);
+    assert_eq!(turns.len(), 2, "{turns:#?}");
+    let fresh = turns
+        .iter()
+        .find(|turn| turn.contains("Slack couldn't reach me until"))
+        .unwrap();
+    match delivery {
+        Delivery::InOrder | Delivery::Reversed => {
+            in_order(fresh, &["first question", "second question"]);
+            assert_eq!(fresh.matches("question").count(), 2);
+        }
+        Delivery::StopSecond => {
+            assert!(fresh.contains("first question"));
+            assert!(!turns.concat().contains("second question"), "{turns:#?}");
+        }
+    }
+    assert!(!turns.concat().contains("yesterday's request"));
+    world.see(|chats| {
+        assert!(
+            chats
+                .posts
+                .iter()
+                .all(|post| post["text"] != crate::session::RESTARTING_REPLY)
+        );
+    });
 }
 
 #[tokio::test]
@@ -1460,7 +1913,7 @@ async fn the_first_tag_waiting_for_a_place_is_read_back_after_shutdown() {
     world.post(&first_tag);
     world.deliver(&first_tag);
     world.acknowledged(&first_tag).await;
-    world.settled().await;
+    world.observation_window().await;
     assert_eq!(world.asked().len(), 1);
     first.stop().await;
     assert!(!world.see(|chats| chats.posts.iter().any(|post| post["channel"] == PRIVATE)));
@@ -1548,7 +2001,7 @@ async fn reconnect_during_a_turn_puts_the_older_line_before_the_new_live_line() 
     world.deliver(&live);
     world.acknowledged(&live).await;
     world.see(|chats| chats.parked.remove(&("conversations.history", DIRECT)));
-    world.caught_up(2).await;
+    world.dispatched_while_parked(2).await;
     assert_eq!(world.asked().len(), 2);
     world.see(|chats| chats.parked.clear());
     world.answers(2).await;
@@ -1596,7 +2049,7 @@ async fn catchup_uses_current_admission_for_strangers_bots_and_unfollowed_thread
         world.post(&line);
     }
     let second = world.start().await;
-    world.caught_up(2).await;
+    world.wait_for_catchup_reports(2).await;
     world.answers(2).await;
     assert!(world.turns_since(1).is_empty(), "{:#?}", world.asked());
     assert!(world.see(|chats| {
@@ -1606,18 +2059,6 @@ async fn catchup_uses_current_admission_for_strangers_bots_and_unfollowed_thread
             .contains("operator")
     }));
     second.stop().await;
-}
-
-#[tokio::test]
-#[ignore = "run as the child of a_waiting_slack_request_and_followed_line_survive_shutdown_and_sigkill"]
-async fn slack_gateway_subprocess() {
-    let Some(path) = std::env::var_os("DEKOPON_SLACK_TEST_CONFIG") else {
-        return;
-    };
-    dekopon_test_support::supply_worker();
-    crate::run(path, futures_util::stream::pending(), Duration::ZERO, 32)
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -1640,17 +2081,17 @@ async fn a_turn_ending_during_shutdown_cannot_start_the_waiting_request() {
     world.post(&waiting);
     world.deliver(&waiting);
     world.acknowledged(&waiting).await;
-    world.settled().await;
+    world.observation_window().await;
     first.stop.send(()).unwrap();
     world
         .until("gateway begins draining", |world| {
-            world.events("gateway_stop_begun") == 1
+            world.events("gateway.stop.begun") == 1
         })
         .await;
     world.see(|chats| chats.parked.clear());
     stopped(first.task).await;
     assert_eq!(world.asked().len(), 2, "{:#?}", world.asked());
-    world.answers(2).await;
+    world.assert_answers(2);
     let second = world.start().await;
     world.answers(3).await;
     in_order(
@@ -1730,13 +2171,13 @@ impl World {
                 world.asked().len() == asked + 1
             })
             .await;
-        let looks = world.events("gateway_slack_catchup");
+        let looks = world.events("gateway.slack.catchup");
         let stop_then_answer = async || {
-            world.settled().await;
+            world.observation_window().await;
             world.post(&said(ROOM, Some(&root), ASKER, "stop"));
-            world.settled().await;
+            world.observation_window().await;
             world.see(|chats| chats.parked.remove(&("model", "")));
-            world.answers(posts + 1).await;
+            world.answers_during_work(posts + 1).await;
             let operation = if renewed { "refreshed" } else { "invited" };
             assert!(
                 !world
@@ -1756,7 +2197,7 @@ impl World {
                 first.stop.send(()).unwrap();
                 world
                     .until("gateway begins draining", |world| {
-                        world.events("gateway_stop_begun") == 1
+                        world.events("gateway.stop.begun") == 1
                     })
                     .await;
                 stop_then_answer().await;
@@ -1855,7 +2296,7 @@ async fn a_live_reply_held_in_an_old_direct_thread_survives_a_shutdown() {
     world.post(&held);
     world.deliver(&held);
     world.acknowledged(&held).await;
-    world.settled().await;
+    world.observation_window().await;
     second.stop().await;
     assert_eq!(world.asked().len(), 1);
     world.see(|chats| chats.parked.clear());
@@ -1917,7 +2358,7 @@ async fn a_deleted_post_costs_its_chat_nothing_and_is_asked_for_once() {
     world.post(&said(DIRECT, None, ASKER, "are you there"));
     for (catchups, start) in [(2, "the restart"), (3, "the next connect")] {
         let running = world.start().await;
-        world.caught_up(catchups).await;
+        world.wait_for_catchup_reports(catchups).await;
         world.answers(3).await;
         for (channel, root) in &deleted {
             let asked = world.see(|chats| {
@@ -1938,7 +2379,7 @@ async fn a_deleted_post_costs_its_chat_nothing_and_is_asked_for_once() {
     let turns = world.turns_since(2);
     assert_eq!(turns.len(), 1, "{turns:#?}");
     in_order(&turns[0], &["are you there"]);
-    assert_eq!(world.events("gateway_slack_catchup_read_failed"), 0);
+    assert_eq!(world.events("gateway.slack.catchup.read.failed"), 0);
 }
 
 #[tokio::test]
@@ -1961,10 +2402,10 @@ async fn the_late_note_leaves_the_posts_and_a_jobs_notice_in_place_in_shared_his
     let second = world.start().await;
     world
         .until("the job ends while the turn runs", |world| {
-            world.asked().len() == before + 2 && world.events("gateway_job_finished") == 1
+            world.asked().len() == before + 2 && world.events("gateway.job.finished") == 1
         })
         .await;
-    world.settled().await;
+    world.observation_window().await;
     world.see(|chats| chats.parked.clear());
     world.answers(2).await;
     let recovered = world.turns_since(before);
@@ -2035,13 +2476,13 @@ async fn a_live_stop_leaves_the_notices_of_jobs_cut_by_a_restart(jobs: usize) {
         })
         .await;
     world.see(|chats| chats.parked.remove(&("apps.connections.open", "")));
-    world.caught_up(2).await;
+    world.dispatched_while_parked(2).await;
     world.see(|chats| chats.parked.clear());
-    world.answers(posts + 1 + jobs).await;
+    world.answers(posts + 2).await;
     let turns = world.turns_since(before);
-    assert_eq!(turns.len(), jobs, "{turns:#?}");
+    assert_eq!(turns.len(), 1, "{turns:#?}");
     for job in 1..=jobs {
-        let notice = format!("[gateway: job {job} was running when the gateway restarted");
+        let notice = format!("job {job}, cut after");
         assert!(
             turns.iter().any(|turn| turn.contains(&notice)),
             "{turns:#?}"
@@ -2079,14 +2520,14 @@ async fn a_live_stop_is_carried_out_once_over_a_restart(channel: &str) {
     world.deliver(&stop);
     world
         .until("the stop is carried out", |world| {
-            world.events("gateway_session_stop_ignored") == 1
+            world.events("gateway.session.stop.ignored") == 1
         })
         .await;
     world.settled().await;
     first.stop().await;
     let second = world.start().await;
     world.caught_up(2).await;
-    assert_eq!(world.events("gateway_session_stop_ignored"), 1);
+    assert_eq!(world.events("gateway.session.stop.ignored"), 1);
     second.stop().await;
 }
 
@@ -2128,19 +2569,9 @@ async fn rows_of_a_channel_whose_kind_was_never_confirmed_are_not_released() {
         COLLEAGUE,
         "written while the channel was private",
     ));
-    world.see(|chats| {
-        chats.private_became_public = true;
-        chats.parked.insert(("conversations.info", PRIVATE));
-    });
-    let second = world.start().await;
-    world
-        .until("the replies are read and the kind is asked for", |world| {
-            world.see(|chats| {
-                chats.calls.iter().any(|(method, query)| {
-                    method == "conversations.info" && query["channel"] == PRIVATE
-                })
-            })
-        })
+    world.see(|chats| chats.private_became_public = true);
+    let second = world
+        .restart_parked("conversations.info", PRIVATE, &root)
         .await;
     let mut live = said(
         PRIVATE,
@@ -2150,21 +2581,12 @@ async fn rows_of_a_channel_whose_kind_was_never_confirmed_are_not_released() {
     );
     live["channel_type"] = json!("channel");
     world.deliver(&live);
-    tokio::time::timeout(Duration::from_secs(35), async {
-        while world.see(|chats| chats.posts.len()) < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("a stalled kind does not hold a live message indefinitely");
-    world.answers(2).await;
-    assert_eq!(world.events("gateway_slack_catchup_abandoned"), 1);
+    world.wait_out_live_deadline(1).await;
     let turns = world.turns_since(before);
     assert_eq!(turns.len(), 1, "{turns:#?}");
     assert!(turns[0].contains("proceed from this live request"));
     let prompts = world.see(|chats| json!(chats.asked).to_string());
     assert!(!prompts.contains("written while the channel was private"));
-    world.see(|chats| chats.parked.clear());
     second.stop().await;
     let journal = world.directory.path().join("journal");
     assert_ne!(

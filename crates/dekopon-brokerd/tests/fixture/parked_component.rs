@@ -7,6 +7,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn component() -> tempfile::NamedTempFile {
+    with_command("invalid")
+}
+
+pub fn with_command(command: &str) -> tempfile::NamedTempFile {
     let manifest = json!({
         "apiVersion": "dekopon.dev/provider/v1alpha1",
         "id": "cli-probe",
@@ -15,8 +19,6 @@ pub fn component() -> tempfile::NamedTempFile {
         "capabilities": [{
             "id": "cli-probe.upper",
             "description": "Parks on stdin",
-            "effect": "read-only",
-            "risk": "Low",
             "inputSchema": {"type": "object"}
         }]
     })
@@ -48,11 +50,12 @@ pub fn component() -> tempfile::NamedTempFile {
         (import "host" "stdin" (func $stdin (param i32)))
         (data (i32.const 0) "{descriptor}")
         (data (i32.const 64) "{manifest}")
+        (data (i32.const 1024) "{command}")
         (func (export "describe") (result i32) i32.const 0)
         (func (export "run-command") (param i32 i32 i32) (result i32)
             local.get 2 if loop br 0 end end
-            i32.const 128 i32.const 2 i32.store
-            i32.const 132 i32.const 2 i32.store
+            i32.const 128 i32.const 1024 i32.store
+            i32.const 132 i32.const {length} i32.store
             i32.const 128)
         (func (export "invoke") (param i32 i32 i32 i32) (result i32)
             i32.const 32 call $stdin
@@ -69,6 +72,8 @@ pub fn component() -> tempfile::NamedTempFile {
     (func (export "invoke") (param "capability" string) (param "input-json" string) (result (result (error u8)))
         (canon lift (core func $guest "invoke") (memory $memory) (realloc $realloc)))
 )"#,
+        command = hex(command.as_bytes()),
+        length = command.len(),
         descriptor = descriptor,
         manifest = hex(manifest.as_bytes())
     );

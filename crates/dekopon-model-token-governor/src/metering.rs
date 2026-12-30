@@ -1,18 +1,18 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
-use dekopon_concurrency::Mutex;
+use dekopon_concurrency::{Mutex, MutexGuard};
 use dekopon_core::{AgentId, VmSession};
 
 use crate::{
     ModelUsage,
-    budget::{Budget, Refusal, Reservation},
+    budget::{Budget, BudgetOwner, Reservation},
     ledger::{AdmittedCall, Ledger, NotAdmitted, RowId},
     meter::{MeterSpec, Opening, Tokens, UnixMillis},
 };
@@ -25,6 +25,7 @@ pub const REASONING_OUTPUT_RESERVE: Tokens = Tokens(4_096);
 
 pub struct Metering {
     budgets: HashMap<AgentId, Mutex<Budget>>,
+    models: HashMap<String, Mutex<Budget>>,
     ledger: Option<Ledger>,
     now: Clock,
 }
@@ -201,19 +202,35 @@ pub struct Admission {
     settled: bool,
 }
 
+#[derive(PartialEq)]
+enum AdmissionMode {
+    Check,
+    PastLimit,
+}
+
 struct Held {
-    reservation: Reservation,
+    reservations: [Option<Reservation>; 2],
     row: Option<RowId>,
 }
 
 impl Metering {
     #[must_use]
     pub fn new(budgets: Vec<Budget>, now: Clock) -> Self {
+        let mut agents = HashMap::new();
+        let mut models = HashMap::new();
+        for budget in budgets {
+            match &budget.owner {
+                BudgetOwner::Agent(agent) => {
+                    agents.insert(agent.clone(), Mutex::new("tokens.budgets", budget));
+                }
+                BudgetOwner::Model(name) => {
+                    models.insert(name.clone(), Mutex::new("tokens.models", budget));
+                }
+            }
+        }
         Self {
-            budgets: budgets
-                .into_iter()
-                .map(|budget| (budget.agent().clone(), Mutex::new("tokens.budgets", budget)))
-                .collect(),
+            budgets: agents,
+            models,
             ledger: None,
             now,
         }
@@ -242,6 +259,26 @@ impl Metering {
             .is_none_or(|budget| budget.lock().covers(model))
     }
 
+    #[track_caller]
+    fn applicable(&self, call: &Call) -> [Option<MutexGuard<'_, Budget>>; 2] {
+        let agent = self
+            .budgets
+            .get(&call.agent)
+            .map(Mutex::lock)
+            .filter(|budget| budget.covers(&call.model));
+        let model = self.models.get(&call.model).map(Mutex::lock);
+        [agent, model]
+    }
+
+    #[must_use]
+    pub fn limit(&self, call: &Call) -> Option<Tokens> {
+        self.applicable(call)
+            .iter()
+            .flatten()
+            .filter_map(|budget| budget.limit())
+            .min()
+    }
+
     pub fn unadmitted(call: Call, estimate: Estimate) -> Unadmitted {
         Unadmitted {
             call,
@@ -257,9 +294,7 @@ impl Metering {
         call: Call,
         estimate: Estimate,
     ) -> Result<Admission, NotAdmitted> {
-        let held = self.hold(&call, estimate, |budget, now| {
-            budget.reserve(now, estimate.total())
-        })?;
+        let held = self.hold(&call, estimate, AdmissionMode::Check)?;
         Ok(self.admission(call, estimate, held))
     }
 
@@ -268,9 +303,7 @@ impl Metering {
         call: Call,
         estimate: Estimate,
     ) -> Result<Admission, NotAdmitted> {
-        let held = self.hold(&call, estimate, |budget, _| {
-            Ok(budget.reserve_past_limit(estimate.total()))
-        })?;
+        let held = self.hold(&call, estimate, AdmissionMode::PastLimit)?;
         Ok(self.admission(call, estimate, held))
     }
 
@@ -294,26 +327,37 @@ impl Metering {
         &self,
         call: &Call,
         asked: Estimate,
-        reserve: impl FnOnce(&mut Budget, UnixMillis) -> Result<Reservation, Refusal>,
+        mode: AdmissionMode,
     ) -> Result<Option<Held>, NotAdmitted> {
-        let Some(budget) = self.budgets.get(&call.agent) else {
-            return Ok(None);
-        };
-        let (at, reserved) = {
-            let mut budget = budget.lock();
-            if !budget.covers(&call.model) {
+        let (at, reservations) = {
+            let mut budgets = self.applicable(call);
+            if budgets.iter().all(Option::is_none) {
                 return Ok(None);
             }
             let now = self.now();
-            (now, reserve(&mut budget, now))
+            if mode == AdmissionMode::Check
+                && let Some(refusal) = budgets
+                    .iter()
+                    .flatten()
+                    .filter_map(|budget| budget.explain(now, asked.total()))
+                    .max_by_key(|refusal| (refusal.retry, std::cmp::Reverse(refusal.remaining)))
+            {
+                drop(budgets);
+                record(call, asked, &Charge::refused(), None);
+                return Err(NotAdmitted::OverBudget(refusal));
+            }
+            (
+                now,
+                budgets.each_mut().map(|budget| {
+                    budget
+                        .as_mut()
+                        .map(|budget| budget.reserve_past_limit(asked.total()))
+                }),
+            )
         };
-        let reservation = reserved.map_err(|refusal| {
-            record(call, asked, &Charge::refused(), None);
-            NotAdmitted::OverBudget(refusal)
-        })?;
         let Some(ledger) = &self.ledger else {
             return Ok(Some(Held {
-                reservation,
+                reservations,
                 row: None,
             }));
         };
@@ -326,30 +370,66 @@ impl Metering {
         });
         match saved {
             Ok(row) => Ok(Some(Held {
-                reservation,
+                reservations,
                 row: Some(row),
             })),
             Err(unsaved) => {
-                budget.lock().settle(reservation, at, Tokens(0));
+                self.finish_reservations(call, reservations, Tokens(0));
                 Err(NotAdmitted::Unsaved(unsaved))
             }
         }
     }
 
-    pub fn reload_limits(&self, agent: &AgentId, specs: &[MeterSpec]) {
-        if let Some(budget) = self.budgets.get(agent) {
-            let mut budget = budget.lock();
-            budget.reload_limits(self.now(), specs);
+    pub fn reload_limits(
+        &self,
+        agents: BTreeMap<&AgentId, &[MeterSpec]>,
+        models: &BTreeMap<String, Vec<MeterSpec>>,
+    ) {
+        // Reversing the lock order in applicable would deadlock admissions during reload.
+        let mut updates = agents
+            .into_iter()
+            .filter_map(|(agent, specs)| Some((self.budgets.get(agent)?.lock(), specs)))
+            .chain(models.iter().filter_map(|(model, specs)| {
+                Some((self.models.get(model)?.lock(), specs.as_slice()))
+            }))
+            .collect::<Vec<_>>();
+        let now = self.now();
+        for (budget, specs) in &mut updates {
+            budget.reload_limits(now, specs);
         }
     }
 
+    // The store serializes pruning with writes and stops on a failed transaction.
+    pub fn advance_windows(&self, now: UnixMillis) -> Vec<Range<UnixMillis>> {
+        let mut ranges = Vec::new();
+        for budget in self.budgets.values().chain(self.models.values()) {
+            let mut budget = budget.lock();
+            let since = now.saturating_sub(budget.horizon(now));
+            if since > budget.retained_since {
+                ranges.push(budget.retained_since..since);
+                budget.retained_since = since;
+            }
+        }
+        ranges.sort_unstable_by_key(|range| range.start);
+        ranges.dedup_by(|next, prev| {
+            if next.start > prev.end {
+                return false;
+            }
+            prev.end = prev.end.max(next.end);
+            true
+        });
+        ranges
+    }
+
     #[must_use]
-    pub fn lookback(&self, now: UnixMillis) -> Duration {
-        self.budgets
-            .values()
-            .map(|budget| budget.lock().horizon(now))
-            .max()
-            .unwrap_or_default()
+    pub fn retains(&self, row: &HistoryRow) -> bool {
+        self.models
+            .get(&row.model)
+            .is_some_and(|budget| row.at >= budget.lock().retained_since)
+            || self.budgets.get(&row.agent).is_some_and(|budget| {
+                let budget = budget.lock();
+                row.at >= budget.retained_since && budget.covers(&row.model)
+            })
     }
 
     #[must_use]
@@ -357,13 +437,16 @@ impl Metering {
         &self,
         now: UnixMillis,
         openings: &Openings,
-        rows: &[HistoryRow],
+        rows: &[(RowId, HistoryRow)],
     ) -> Openings {
         self.budgets
             .iter()
             .filter_map(|(agent, budget)| {
                 let budget = budget.lock();
-                let next = budget.openings_after(now, of(openings, agent), &covered(&budget, rows));
+                let expired = covered(agent, &budget, rows.iter().map(|(_, row)| row))
+                    .filter(|(at, _)| *at < budget.retained_since)
+                    .collect::<Vec<_>>();
+                let next = budget.openings_after(now, of(openings, agent), &expired);
                 (!next.is_empty()).then(|| (agent.clone(), next))
             })
             .collect()
@@ -371,9 +454,17 @@ impl Metering {
 
     pub fn restore(&self, openings: &Openings, rows: &[HistoryRow]) {
         let now = self.now();
+        for (model, budget) in &self.models {
+            let history = rows
+                .iter()
+                .filter(|row| row.model == *model)
+                .map(|row| (row.at, row.tokens))
+                .collect::<Vec<_>>();
+            budget.lock().restore(now, &[], &history);
+        }
         for (agent, budget) in &self.budgets {
             let mut budget = budget.lock();
-            let history = covered(&budget, rows);
+            let history = covered(agent, &budget, rows.iter()).collect::<Vec<_>>();
             budget.restore(now, of(openings, agent), &history);
             let used = budget
                 .statuses(now)
@@ -382,8 +473,8 @@ impl Metering {
                 .map_or(0, |(_, status)| status.used.0);
             drop(budget);
             tracing::info!(
+                name: "meter.restore",
                 target: "meter",
-                event = "meter.restore",
                 agent = agent.as_str(),
                 rows = history.len(),
                 used_tokens = int(used),
@@ -400,14 +491,27 @@ impl Metering {
             .map(|budget| budget.lock().statuses(now))
     }
 
+    fn finish_reservations(
+        &self,
+        call: &Call,
+        reservations: [Option<Reservation>; 2],
+        actual: Tokens,
+    ) -> UnixMillis {
+        let mut budgets = self.applicable(call);
+        let at = budgets
+            .iter()
+            .flatten()
+            .fold(self.now(), |at, budget| at.max(budget.last_seen()));
+        for (budget, reservation) in budgets.iter_mut().zip(reservations) {
+            if let (Some(budget), Some(reservation)) = (budget, reservation) {
+                budget.settle(reservation, at, actual);
+            }
+        }
+        at
+    }
+
     fn settle(&self, call: &Call, held: Held, actual: Tokens) {
-        let Some(budget) = self.budgets.get(&call.agent) else {
-            return;
-        };
-        let at = {
-            let mut budget = budget.lock();
-            budget.settle(held.reservation, self.now(), actual)
-        };
+        let at = self.finish_reservations(call, held.reservations, actual);
         if let (Some(ledger), Some(row)) = (&self.ledger, held.row) {
             (ledger.settled)(row, at, actual);
         }
@@ -420,11 +524,13 @@ fn of<'a>(openings: &'a Openings, agent: &AgentId) -> &'a [Opening] {
     openings.get(agent).map_or(&[], Vec::as_slice)
 }
 
-fn covered(budget: &Budget, rows: &[HistoryRow]) -> Vec<(UnixMillis, Tokens)> {
-    rows.iter()
-        .filter(|row| &row.agent == budget.agent() && budget.covers(&row.model))
+fn covered<'a>(
+    agent: &'a AgentId,
+    budget: &'a Budget,
+    rows: impl Iterator<Item = &'a HistoryRow> + 'a,
+) -> impl Iterator<Item = (UnixMillis, Tokens)> + 'a {
+    rows.filter(move |row| &row.agent == agent && budget.covers(&row.model))
         .map(|row| (row.at, row.tokens))
-        .collect()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -544,6 +650,7 @@ fn int(value: u64) -> i64 {
 
 fn record(call: &Call, estimate: Estimate, charge: &Charge, error_kind: Option<&str>) {
     tracing::info!(
+        name: "model.call.charged",
         target: "meter",
         {
         meter.schema = 1_i64,
@@ -563,6 +670,84 @@ fn record(call: &Call, estimate: Estimate, charge: &Charge, error_kind: Option<&
         outcome = charge.outcome,
         error.kind = error_kind,
         },
-        "model call charged"
+        "model.call.charged"
     );
+}
+
+#[test]
+fn admission_and_reload_exclude_each_other_on_both_budgets() {
+    use crate::tests::{call, estimate, rolling};
+    use std::sync::{Weak, atomic::AtomicUsize};
+
+    let calls = [
+        call("astra"),
+        Call {
+            agent: "other".parse().unwrap(),
+            via: Via::Proxy { session: None },
+            ..call("astra")
+        },
+    ];
+    let locked_agents = Arc::new(AtomicUsize::new(0));
+    let metering = Arc::new_cyclic(|weak: &Weak<Metering>| {
+        let weak = Weak::clone(weak);
+        let locked_agents = Arc::clone(&locked_agents);
+        let mut budgets = calls
+            .iter()
+            .map(|call| Budget::new(call.agent.clone(), None, &[rolling(100)], UnixMillis(0)))
+            .collect::<Vec<_>>();
+        budgets.push(Budget::for_model(
+            "astra".into(),
+            &[rolling(200)],
+            UnixMillis(0),
+        ));
+        Metering::new(
+            budgets,
+            Arc::new(move || {
+                let metering = weak.upgrade().unwrap();
+                assert!(metering.models["astra"].try_lock().is_none());
+                let locked = metering
+                    .budgets
+                    .values()
+                    .filter(|budget| budget.try_lock().is_none())
+                    .count();
+                locked_agents.store(locked, Ordering::Relaxed);
+                UnixMillis(0)
+            }),
+        )
+        .with_ledger(Ledger {
+            admitted: Box::new(|_| panic!("refused call reached the ledger")),
+            settled: Box::new(|_, _, _| panic!("refused call settled")),
+        })
+    });
+    let refused = |personal| {
+        for call in &calls {
+            let owner = if personal == 100 {
+                BudgetOwner::Agent(call.agent.clone())
+            } else {
+                BudgetOwner::Model(call.model.clone())
+            };
+            match metering.admit(call.clone(), estimate(140)) {
+                Err(NotAdmitted::OverBudget(refusal)) => {
+                    assert_eq!(refusal.owner, owner);
+                    assert_eq!(refusal.requested, Tokens(150));
+                }
+                Err(NotAdmitted::Unsaved(error)) => panic!("{error}"),
+                Ok(_) => panic!("unexpected admission"),
+            }
+            assert_eq!(locked_agents.swap(0, Ordering::Relaxed), 1);
+        }
+    };
+    refused(100);
+    for (personal, shared) in [(200, 100), (100, 200)] {
+        let meters = [rolling(personal)];
+        metering.reload_limits(
+            calls
+                .iter()
+                .map(|call| (&call.agent, meters.as_slice()))
+                .collect(),
+            &BTreeMap::from([("astra".into(), vec![rolling(shared)])]),
+        );
+        assert_eq!(locked_agents.swap(0, Ordering::Relaxed), calls.len());
+        refused(personal);
+    }
 }

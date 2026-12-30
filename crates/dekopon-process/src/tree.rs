@@ -12,14 +12,14 @@ use std::{
 };
 
 use crate::{CancelSignal, LimitExceeded, Limits, ShellThreads, UsageMeter};
-use dekopon_concurrency::{AsyncMutex, Backpressure};
+use dekopon_concurrency::{AsyncMutex, Backpressure, Mutex};
 use serde::{Deserialize, Serialize};
 use tokio::time::Sleep;
 
 #[derive(Clone, Debug)]
 pub struct CallBudget {
     used: Arc<AtomicU32>,
-    read_only: Arc<AtomicU32>,
+    finished: Arc<AtomicU32>,
     maximum: u32,
 }
 
@@ -28,7 +28,7 @@ impl CallBudget {
     pub fn new(maximum: u32) -> Self {
         Self {
             used: Arc::new(AtomicU32::new(0)),
-            read_only: Arc::default(),
+            finished: Arc::default(),
             maximum,
         }
     }
@@ -37,7 +37,7 @@ impl CallBudget {
     pub fn resume(used: u32, maximum: u32) -> Self {
         Self {
             used: Arc::new(AtomicU32::new(used)),
-            read_only: Arc::default(),
+            finished: Arc::default(),
             maximum,
         }
     }
@@ -47,15 +47,15 @@ impl CallBudget {
         self.used.load(Ordering::Relaxed)
     }
 
-    pub fn record_read_only(&self) {
-        self.read_only.fetch_add(1, Ordering::Release);
+    pub fn record_finished(&self) {
+        self.finished.fetch_add(1, Ordering::Release);
     }
 
     #[must_use]
-    pub fn used_beyond_reads(&self) -> u32 {
-        // Reads load first: a read that ends between the two loads must not hide another call.
-        let read_only = self.read_only.load(Ordering::Acquire);
-        self.used().saturating_sub(read_only)
+    pub fn unfinished(&self) -> u32 {
+        // Load completions first so a call finishing between loads cannot hide another call.
+        let finished = self.finished.load(Ordering::Acquire);
+        self.used().saturating_sub(finished)
     }
 
     #[must_use]
@@ -96,32 +96,54 @@ pub enum AssetChange {
 }
 
 #[derive(Clone, Debug)]
-pub struct JobAssets(Arc<dekopon_concurrency::Mutex<Vec<AssetChange>>>);
+pub struct JobArtifacts(Arc<dekopon_concurrency::Mutex<Changes>>);
 
-impl Default for JobAssets {
+#[derive(Debug, Default)]
+struct Changes {
+    assets: Vec<AssetChange>,
+    subagents: crate::SubagentNotes,
+}
+
+impl Default for JobArtifacts {
     fn default() -> Self {
         Self(Arc::new(dekopon_concurrency::Mutex::new(
-            "job.assets",
-            Vec::new(),
+            "job.artifacts",
+            Changes::default(),
         )))
     }
 }
 
-impl JobAssets {
+impl JobArtifacts {
     pub fn record(&self, id: u64) {
-        self.0.lock().push(AssetChange::Attached(id));
+        self.0.lock().assets.push(AssetChange::Attached(id));
     }
 
     pub fn remove(&self, id: u64) {
-        self.0.lock().push(AssetChange::Removed(id));
+        self.0.lock().assets.push(AssetChange::Removed(id));
     }
 
     pub fn take_changes(&self) -> Vec<AssetChange> {
-        std::mem::take(&mut *self.0.lock())
+        std::mem::take(&mut self.0.lock().assets)
     }
 
-    pub fn apply(&self, changes: Vec<AssetChange>) {
-        self.0.lock().extend(changes);
+    pub fn apply(&self, changes: Vec<AssetChange>, subagents: Vec<crate::SubagentSummary>) {
+        let mut job = self.0.lock();
+        job.assets.extend(changes);
+        for summary in subagents {
+            job.subagents.update(summary);
+        }
+    }
+
+    pub fn record_subagent(&self, note: Arc<dekopon_concurrency::Mutex<crate::SubagentSummary>>) {
+        self.0.lock().subagents.record(note);
+    }
+
+    pub fn collect_subagents(&self, summaries: &[crate::SubagentSummary]) {
+        self.0.lock().subagents.collect(summaries);
+    }
+
+    pub fn subagents(&self) -> Vec<crate::SubagentSummary> {
+        self.0.lock().subagents.snapshot()
     }
 
     pub fn take(&self) -> Vec<u64> {
@@ -258,13 +280,75 @@ impl Allowance {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct CommandSummary {
+    pub failed: u64,
+    pub exited_nonzero: u64,
+    pub first: Vec<CommandError>,
+}
+
+#[derive(Debug)]
+pub struct CommandError {
+    pub command: String,
+    pub reason: String,
+    pub span_id: Option<[u8; 8]>,
+}
+
+impl CommandSummary {
+    const LIMIT: usize = 3;
+
+    pub fn record_failure(&mut self, example: impl FnOnce() -> CommandError) {
+        self.failed += 1;
+        if self.first.len() < Self::LIMIT {
+            self.first.push(example());
+        }
+    }
+
+    pub fn append(&mut self, other: Self) {
+        self.failed += other.failed;
+        self.exited_nonzero += other.exited_nonzero;
+        self.first.extend(
+            other
+                .first
+                .into_iter()
+                .take(Self::LIMIT.saturating_sub(self.first.len())),
+        );
+    }
+}
+
 // A write end of the socket to the process a script runs in. A script that one of its commands'
 // providers starts joins that process through it.
 #[derive(Clone, Debug)]
-pub struct ProcessLink(pub Arc<AsyncMutex<OwnedFd, Backpressure>>);
+pub struct ProcessLink {
+    pub socket: Arc<AsyncMutex<OwnedFd, Backpressure>>,
+    pub commands: Arc<Mutex<CommandSummary>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScriptOrigin {
+    Main,
+    Child,
+}
+
+pub enum RecordFailure {
+    Usage(String),
+    Failed(String),
+}
+
+type RunRecord = dyn Fn(&[String]) -> Result<String, RecordFailure> + Send + Sync;
+
+#[derive(Clone)]
+pub struct RecordCommand(pub Arc<RunRecord>);
+
+impl fmt::Debug for RecordCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RecordCommand")
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TreeContext {
+    pub origin: ScriptOrigin,
     cancel: Vec<CancelSignal>,
     script_end: Option<ScriptEnd>,
     deadline: Instant,
@@ -273,9 +357,10 @@ pub struct TreeContext {
     limits: Limits,
     threads: ShellThreads,
     usage: UsageMeter,
-    pub job_assets: Option<JobAssets>,
+    pub job_artifacts: Option<JobArtifacts>,
     pub tool_output: Option<Arc<dekopon_core::tool_output::Strategy>>,
     pub process: Option<ProcessLink>,
+    pub records: Option<RecordCommand>,
 }
 
 impl TreeContext {
@@ -283,6 +368,7 @@ impl TreeContext {
     pub fn new(limits: Limits, calls: CallBudget, threads: ShellThreads) -> Self {
         let started = Instant::now();
         Self {
+            origin: ScriptOrigin::Main,
             cancel: Vec::new(),
             script_end: None,
             deadline: started.checked_add(limits.timeout).unwrap_or(started),
@@ -291,9 +377,10 @@ impl TreeContext {
             limits,
             threads,
             usage: UsageMeter::default(),
-            job_assets: None,
+            job_artifacts: None,
             tool_output: None,
             process: None,
+            records: None,
         }
     }
 

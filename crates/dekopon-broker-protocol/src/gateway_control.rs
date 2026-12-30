@@ -26,6 +26,9 @@ pub const SETTINGS_READ_OPERATION: &str = "settings.read";
 pub const SETTINGS_PATCH_OPERATION: &str = "settings.patch";
 pub const MAX_SETTINGS_BODY_BYTES: usize = 4096;
 pub const SUBAGENTS_PATH: &str = "/v1/subagents";
+pub const LOGS_PATH: &str = "/v1/subagent-logs";
+pub const LOGS_OPERATION: &str = "agent.logs";
+pub const LOGS_CAPABILITY: &str = "gateway-control.agent.logs";
 pub const MESSAGE_PATH: &str = "/v1/arrivals/message";
 pub const MESSAGE_OPERATION: &str = "agent.message";
 pub const MESSAGE_CAPABILITY: &str = "gateway-control.agent.message";
@@ -39,10 +42,20 @@ pub const MAIL_SEND_ACROSS_PATH: &str = "/v1/mail/send-across";
 pub const MAIL_SEND_ACROSS_OPERATION: &str = "mail.send-across";
 pub const MAIL_WHO_PATH: &str = "/v1/mail/who";
 pub const MAIL_WHO_OPERATION: &str = "mail.who";
+pub const MODELS_CAPABILITY: &str = "gateway-control.agent.models";
 pub const MODELS_OPERATION: &str = "agent.models";
 pub const SPAWN_OPERATION: &str = "agent.spawn";
+pub const SPAWN_CAPABILITY: &str = "gateway-control.agent.spawn";
 pub const SUBAGENT_MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const ASSERTION_LIFETIME_SECONDS: u64 = 15;
+
+pub fn model_advice(granted: impl FnOnce(&str) -> bool) -> &'static str {
+    if granted(MODELS_CAPABILITY) {
+        "run `dekopon agent models` to see what you can use"
+    } else {
+        "Do the work yourself or ask for another model."
+    }
+}
 
 const CONTROL_TYPE: &str = "dekopon-control+jwt";
 const PUBLICATION_WINDOW: Duration = Duration::from_secs(300);
@@ -70,7 +83,7 @@ struct Call {
     transport_kind: ChatTransportKind,
     conversation: Conversation,
     invocation: InvocationId,
-    // Only a `mail.who` token carries it: an older gateway refuses a claim it doesn't know.
+    // Only a token for a question carries it: an older gateway refuses a claim it doesn't know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider: Option<ProviderId>,
 }
@@ -306,6 +319,11 @@ pub struct ConfirmedKey {
     publication: tokio::sync::watch::Receiver<Option<Arc<KeySet>>>,
 }
 
+enum Purpose {
+    Control(Option<[u8; 32]>),
+    WebIdentity,
+}
+
 impl ConfirmedKey {
     pub fn sign_http(
         &self,
@@ -315,6 +333,37 @@ impl ConfirmedKey {
         window: std::ops::Range<u64>,
         body_sha256: Option<[u8; 32]>,
     ) -> Result<Redacted<String>, AssertionError> {
+        self.sign(
+            audience,
+            operation,
+            scope,
+            window,
+            Purpose::Control(body_sha256),
+        )
+    }
+
+    pub fn sign_web_identity(
+        &self,
+        audience: &str,
+        operation: &str,
+        scope: &Scope,
+        window: std::ops::Range<u64>,
+    ) -> Result<Redacted<String>, AssertionError> {
+        self.sign(audience, operation, scope, window, Purpose::WebIdentity)
+    }
+
+    fn sign(
+        &self,
+        audience: &str,
+        operation: &str,
+        scope: &Scope,
+        window: std::ops::Range<u64>,
+        purpose: Purpose,
+    ) -> Result<Redacted<String>, AssertionError> {
+        let (typ, body_sha256) = match purpose {
+            Purpose::Control(digest) => (CONTROL_TYPE, digest),
+            Purpose::WebIdentity => ("JWT", None),
+        };
         let now = window.start;
         let expires = window
             .end
@@ -349,7 +398,7 @@ impl ConfirmedKey {
         };
         let header = Header {
             alg: "RS256".into(),
-            typ: CONTROL_TYPE.into(),
+            typ: typ.into(),
             kid: self.key.kid.clone(),
         };
         let mut message = format!("{}.{}", encode(&header)?, encode(&claims)?);
@@ -467,6 +516,11 @@ impl Verifier {
             audience,
             keys,
         }
+    }
+
+    #[must_use]
+    pub fn audience(&self) -> &str {
+        &self.audience
     }
 
     fn check(

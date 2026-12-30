@@ -1,7 +1,7 @@
 use super::*;
 use dekopon_broker_protocol::ChatTransportKind;
 
-fn listing(grants: &[&str]) -> ResponseEnvelope {
+pub(super) fn listing(grants: &[&str]) -> ResponseEnvelope {
     ResponseEnvelope::capabilities(
         grants.iter().map(|id| capability(id)).collect(),
         vec!["asset".into(), "probe".into()],
@@ -18,7 +18,7 @@ fn success() -> ResponseEnvelope {
 }
 
 #[derive(Default)]
-struct Downloads(AtomicUsize);
+pub(super) struct Downloads(AtomicUsize);
 
 impl AssetFetcher for Downloads {
     fn fetch(&self, _: &AssetSourceRef, _: u64) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
@@ -187,7 +187,7 @@ async fn only_a_granted_listing_guides_a_wrong_number_and_only_success_writes_fi
     }
     assert_eq!(
         tool_message(&models, 1),
-        "asset: denied: the gateway refused this call before it reached the broker: the conversation has no attachment with that number\n[exit code: 126]"
+        "asset: denied: the gateway refused this call before it reached the broker: chat-asset:99: the conversation has no attachment with that number\n[exit code: 126]"
     );
     assert_eq!(
         tool_message(&models, 2),
@@ -239,7 +239,7 @@ async fn a_wrong_number_leads_to_asset_ls_then_sending_only_the_named_file() {
     .await;
     assert_eq!(
         tool_message(&models, 1),
-        "asset: denied: the gateway refused this call before it reached the broker: the conversation has no attachment with that number. `asset ls` lists this chat's files\n[exit code: 126]"
+        "asset: denied: the gateway refused this call before it reached the broker: chat-asset:99: the conversation has no attachment with that number. `asset ls` lists this chat's files\n[exit code: 126]"
     );
     assert!(tool_message(&models, 2).contains("chat-asset:1 — map.png (image/png, 8 B)"));
     let mut runs = Vec::new();
@@ -279,4 +279,229 @@ async fn a_subagent_has_no_files_to_list() {
         .await
         .unwrap();
     assert_eq!(tool_message(&models, 1), "no files here\n[exit code: 0]");
+}
+
+fn two_pictures() -> asset::SessionAssets {
+    let access = AssetAccess::persistent(
+        private_conversation_key("dev", "second", SUBJECT),
+        1,
+        Arc::new(asset::AssetFence::new()),
+    );
+    let store = Arc::new(asset_store());
+    store.assets_for_access(
+        &access,
+        vec![
+            pending("one.png", "image/png", 8),
+            pending("two.png", "image/png", 8),
+        ],
+        Instant::now(),
+    );
+    asset::SessionAssets::new(
+        store,
+        access,
+        Some(Arc::new(Downloads::default())),
+        tokio::runtime::Handle::current(),
+        asset::NativeInputs::ALL,
+    )
+}
+
+fn picture_script(live: bool) -> (Vec<ResponseEnvelope>, Vec<AssistantTurn>) {
+    use dekopon_broker_protocol::{BrokerResponse, ProtocolVersion};
+    let leg = || {
+        ResponseEnvelope::chat_capabilities(
+            vec![
+                capability("asset.ls"),
+                capability("gateway-control.agent.message"),
+            ],
+            vec!["asset".into()],
+            BTreeMap::new(),
+            Some("alice".parse().unwrap()),
+        )
+    };
+    let mut responses = vec![leg()];
+    let mut turns = vec![];
+    if live {
+        responses.push(leg());
+        turns.push(script_call("echo ready"));
+    }
+    responses.extend([
+        proposal("asset.ls"),
+        success(),
+        leg(),
+        ResponseEnvelope {
+            api_version: ProtocolVersion::V1Alpha2,
+            response: BrokerResponse::WouldPass { passes: vec![true] },
+        },
+        leg(),
+    ]);
+    turns.extend([
+        script_call("asset ls"),
+        script_call("asset stat chat-asset:1"),
+        fetch_asset_call(2),
+        answer("Checked."),
+        fetch_asset_call(2),
+        answer("Again."),
+    ]);
+    (responses, turns)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn helpers_see_only_the_picture_shared_at_spawn_or_by_message_and_can_refetch_it() {
+    use crate::children::{
+        Children,
+        tests::{Fixture, claim, direct},
+    };
+    use crate::control::tests::Subagents;
+
+    for (live, images) in [(false, true), (true, true), (false, false)] {
+        let directory = temporary();
+        let (responses, turns) = picture_script(live);
+        let models = InterruptibleModel::new(turns);
+        let (broker, _) = stub_broker(directory.path(), responses).await;
+        let runner = runner_with(broker, Arc::new(Arc::clone(&models)), 1);
+        let mut fixture = Fixture::new(false, vec![], 1).await;
+        let durable = durable_store(directory.path());
+        let restored = || {
+            Arc::new(crate::calls::LiveCalls::new(
+                crate::children::Histories::restore(
+                    Arc::clone(&durable),
+                    std::time::SystemTime::now(),
+                )
+                .unwrap(),
+            ))
+        };
+        if live {
+            fixture.live = restored();
+        }
+        fixture.children = Arc::new(Children::new(Arc::clone(&fixture.live), &runner));
+        fixture.memory = crate::config::MemoryPolicy::Persistent(window());
+        if images {
+            Arc::get_mut(&mut fixture.routes)
+                .unwrap()
+                .models
+                .insert("local-qwen".into(), Arc::new(image_model()));
+        }
+        fixture.assets = Some(Arc::new(two_pictures()));
+        let tree = fixture.tree(Duration::from_secs(30));
+        let who = claim("writer", ChatTransportKind::Local, direct("second"), None);
+        let parent = fixture.register(&who, &tree);
+        let server = Subagents::serve(&fixture).await;
+        let bad = br#"{"task":"Look","input":"","assets":["chat-asset:2","chat-asset:99"]}"#;
+        let (status, line) = server
+            .post(parent.scope.clone(), "local-qwen", bad, bad)
+            .await;
+        assert_eq!(status, 400, "{line}");
+        assert!(line.contains("chat-asset:99"), "{line}");
+        assert_eq!(models.requests(), 0);
+        let body: &[u8] = if live {
+            br#"{"task":"Look","input":""}"#
+        } else {
+            br#"{"task":"Look","input":"","assets":["chat-asset:2"]}"#
+        };
+        let spawn = async {
+            let (status, line) = server
+                .post(parent.scope.clone(), "local-qwen", body, body)
+                .await;
+            assert_eq!(status, 200, "live={live} images={images}: {line}");
+        };
+        let send = async {
+            models.wait_until_entered().await;
+            if live {
+                let id = fixture.call_id(&parent.scope);
+                let (status, line) = server
+                    .message(
+                        &parent.scope,
+                        &id,
+                        json!({"text":"Now look","assets":["chat-asset:2"]}),
+                    )
+                    .await;
+                assert_eq!(status, 200, "{line}");
+            }
+            models.release();
+        };
+        tokio::join!(spawn, send);
+        let id = fixture.call_id(&parent.scope);
+        let server = if live {
+            drop(server);
+            fixture.live = restored();
+            fixture.children = Arc::new(Children::new(Arc::clone(&fixture.live), &runner));
+            Subagents::serve(&fixture).await
+        } else {
+            server
+        };
+        let next = fixture.register(&who, &tree);
+        let (status, line) = server
+            .message(&next.scope, &id, json!({"text":"Check again"}))
+            .await;
+        assert_eq!(status, 200, "{line}");
+        check_shared_picture(&models, live, images);
+    }
+}
+
+fn check_shared_picture(models: &InterruptibleModel, live: bool, images: bool) {
+    use dekopon_model::model::ContentPart;
+    let start = usize::from(live);
+    let contains = |i, needle: &str| {
+        models
+            .prompt(i)
+            .iter()
+            .any(|(_, text)| text.contains(needle))
+    };
+    assert!(
+        contains(start, "shared with you: chat-asset:2"),
+        "{:?}",
+        models.prompt(start)
+    );
+    let tool = |i| {
+        models
+            .prompt(i)
+            .into_iter()
+            .rev()
+            .find(|(role, _)| role == "tool")
+            .unwrap()
+            .1
+    };
+    if live {
+        assert!(contains(0, "You can't see this chat's files"));
+    }
+    let listed = tool(start + 1);
+    assert!(
+        listed.contains("chat-asset:2 — two.png") && !listed.contains("chat-asset:1"),
+        "{listed}"
+    );
+    assert!(
+        tool(start + 2).contains("chat-asset:1: the conversation has no attachment"),
+        "{}",
+        tool(start + 2)
+    );
+    let pictures = |i: usize| {
+        models.prompts.lock()[i]
+            .iter()
+            .filter_map(ModelMessage::parts)
+            .flatten()
+            .filter_map(|part| match part {
+                ContentPart::Image { data, .. } => Some((data.id(), data.read().unwrap())),
+                ContentPart::Text(_) | ContentPart::File { .. } | ContentPart::Audio { .. } => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(pictures(start + 4).is_empty());
+    for i in [start + 3, start + 5] {
+        if images {
+            assert_eq!(
+                pictures(i),
+                [(2, b"\x89PNG\r\n\x1a\n".to_vec())],
+                "{:?}",
+                models.prompt(i)
+            );
+            assert!(contains(start + 4, "call fetch_chat_asset to see it again"));
+        } else {
+            assert!(pictures(i).is_empty());
+            assert!(
+                tool(i).contains("this agent's model cannot be shown images"),
+                "{}",
+                tool(i)
+            );
+        }
+    }
 }

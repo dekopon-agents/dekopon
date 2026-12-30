@@ -488,10 +488,13 @@ fn a_newer_schema_or_an_unupgradable_record_fails_boot_listing_every_one() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     drop(acquire(&path));
-    raw(&path).pragma_update(None, "user_version", 8).unwrap();
+    let newer = SchemaVersion::CURRENT.number() + 1;
+    raw(&path)
+        .pragma_update(None, "user_version", newer)
+        .unwrap();
     assert!(matches!(
         DurableStore::acquire(&settings(&path)),
-        Err(StoreError::SchemaTooNew { found, known }) if found == SchemaVersion::new(8) && known == SchemaVersion::CURRENT
+        Err(StoreError::SchemaTooNew { found, known }) if found == SchemaVersion::new(newer) && known == SchemaVersion::CURRENT
     ));
     raw(&path)
         .pragma_update(None, "user_version", SchemaVersion::CURRENT.number())
@@ -561,6 +564,19 @@ fn fields_a_newer_release_added_anywhere_in_a_saved_row_are_ignored() {
             }}),
             json!({"type": "subscription", "target": {"repository": "example/project", "number": 7}}),
             json!({
+                "type": "subscription",
+                "target": [
+                    "https://github.com/example/project/pull/7",
+                    "https://github.com/example/other/issues/8",
+                    "https://github.com/example/project/actions/runs/9/attempts/2",
+                ],
+                "news": [{
+                    "type": "issueClosed",
+                    "links": ["https://github.com/example/other/issues/10"],
+                }],
+                "told": 1,
+            }),
+            json!({
                 "type": "watch", "script": "true", "prev": "", "everyMs": 1000, "untilMs": deadline_ms,
             }),
         ];
@@ -568,7 +584,7 @@ fn fields_a_newer_release_added_anywhere_in_a_saved_row_are_ignored() {
             let mut wake = wake.clone();
             wake["id"] = json!(100 + offset);
             wake["kind"] = kind;
-            wake["pending"] = json!({"text": "due", "notice": "due"});
+            wake["pending"] = json!({"text": "due", "notice": wake["note"]});
             snapshot["wakes"].as_array_mut().unwrap().push(wake);
         }
         known = snapshot.clone();
@@ -593,7 +609,20 @@ fn a_saved_row_whose_known_field_is_missing_or_mistyped_refuses_boot() {
     let mistyped: fn(&mut Value) = |snapshot| snapshot["wakes"][0]["note"] = json!(7);
     let unbounded: fn(&mut Value) =
         |snapshot| snapshot["wakes"][0]["anchor"]["conversation"]["id"] = json!("a/b");
-    for edit in [missing, mistyped, unbounded] {
+    let missing_number: fn(&mut Value) = |snapshot| {
+        snapshot["wakes"][0]["kind"] = json!({
+            "type": "subscription", "target": {"repository": "example/project"}
+        });
+    };
+    let invalid_link: fn(&mut Value) = |snapshot| {
+        snapshot["wakes"][0]["kind"] = json!({
+            "type": "subscription", "target": [
+                "https://github.com/example/project/pull/7",
+                "https://github.com/example/project/issues/0"
+            ]
+        });
+    };
+    for edit in [missing, mistyped, unbounded, missing_number, invalid_link] {
         let directory = temporary();
         let path = directory.path().join("state.sqlite");
         let now = SystemTime::now();
@@ -726,13 +755,10 @@ fn a_migration_writes_one_backup_per_old_schema_version() {
         .filter(|name| name.ends_with(".bak"))
         .collect();
     backups.sort();
-    assert_eq!(
-        backups,
-        [
-            format!("state.sqlite.schema-{first}.bak"),
-            format!("state.sqlite.schema-{}.bak", first + 1),
-        ]
-    );
+    let mut expected =
+        [first, first + 1].map(|version| format!("state.sqlite.schema-{version}.bak"));
+    expected.sort();
+    assert_eq!(backups, expected);
 }
 
 #[test]
@@ -863,12 +889,12 @@ fn a_recurring_wake_holds_at_most_one_pending_delivery() {
 fn surviving_jobs_after_shutdown(owner_stops_first: bool) -> usize {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
-    let now = SystemTime::now();
     {
-        let acquired = acquire(&path);
         let jobs = Arc::new(
-            crate::jobs::Jobs::new(1, crate::threads::Owner::new(4))
-                .with_durable(Some(Arc::clone(&acquired.store)), None),
+            crate::jobs::Jobs::new(1, crate::threads::Owner::new(4)).with_folder(
+                crate::session::Folder::new(Some(acquire(&path).store)),
+                None,
+            ),
         );
         let message = wakes::slack_message("anchor");
         let admitted = jobs
@@ -883,13 +909,6 @@ fn surviving_jobs_after_shutdown(owner_stops_first: bool) -> usize {
                 &dekopon_test_support::shell_threads(),
             )
             .expect("the job is admitted");
-        acquired
-            .store
-            .commit(vec![(
-                anchor().key(),
-                Change::JobStarted(job(&anchor(), 1, crate::store::millis(now) + 60_000)),
-            )])
-            .unwrap();
         if owner_stops_first {
             let request = crate::transport::CancelRequest {
                 transport: message.transport.clone(),
@@ -903,9 +922,7 @@ fn surviving_jobs_after_shutdown(owner_stops_first: bool) -> usize {
         jobs.seal();
         drop(admitted);
     }
-    let acquired = acquire(&path);
-    let (_store, replay) = restored(&acquired, now);
-    replay.jobs.len()
+    acquire(&path).store.names("job-*.jsonl").len()
 }
 
 #[test]
@@ -1235,7 +1252,10 @@ async fn boot_warnings_beside(store: &Path, directory: &Path) -> Vec<[String; 2]
     let (durable, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
     assert!(durable.is_some() && restored.wakes.is_empty());
     capture
-        .events_where("dekopon_gatewayd", &[("event", "gateway_old_wakes_unread")])
+        .events_where(
+            "dekopon_gatewayd",
+            &[("message", "gateway.old.wakes.unread")],
+        )
         .iter()
         .map(|event| ["path", "remedy"].map(|name| event.field(name).unwrap().to_owned()))
         .collect()
@@ -1294,7 +1314,7 @@ async fn a_durable_off_gateway_keeps_waits_in_memory_and_warns_they_are_lost_on_
             .events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_store_memory"),
+                    ("message", "gateway.store.memory"),
                     ("warning", "waits-lost-on-restart")
                 ]
             )
@@ -1338,6 +1358,53 @@ fn first_served_is_recorded_once_after_a_migration() {
     let unmigrated = acquire_with(&settings(&path), &steps).unwrap();
     unmigrated.store.first_served(SystemTime::now()).unwrap();
     assert_eq!(unmigrated.store.meta_for_test("first-served").len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_step_rolls_back_the_whole_write_and_ends_service() {
+    use crate::store::Write;
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let mut acquired = acquire(&path);
+    let log = acquired.store.running("turn-1.jsonl".into());
+    assert_eq!(
+        log.write(Write::Step, |rows| {
+            rows.start(&1)?;
+            rows.start(&2)
+        }),
+        Err(StoreFailed)
+    );
+    assert!(matches!(
+        acquired.fatal.failed().await,
+        StoreError::Sqlite { .. }
+    ));
+    assert_eq!(
+        log.write(Write::Step, |rows| rows.start(&3)),
+        Err(StoreFailed)
+    );
+    drop(log);
+    drop(acquired);
+    assert!(acquire(&path).store.names("*").is_empty());
+}
+
+#[test]
+fn import_skips_an_unreadable_file_and_never_replaces_a_committed_record() {
+    let (logs, _guard) = capture_spans();
+    let directory = temporary();
+    let path = directory.path().join("state.sqlite");
+    let name = "turn-1.jsonl";
+    put_running(&acquire(&path).store, name, "1\n2\n");
+    let folder = directory.path().join("running");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join(name), "3\n").unwrap();
+    let unreadable = folder.join("job-2.jsonl");
+    symlink("missing", &unreadable).unwrap();
+    let acquired = acquire(&path);
+    assert!(unreadable.is_symlink());
+    assert!(logs.events_text().contains("job-2.jsonl"));
+    assert!(!folder.join(name).exists());
+    let log = acquired.store.running(name.into());
+    assert_eq!(log.read().unwrap().1, [b"1".to_vec(), b"2".to_vec()]);
 }
 
 #[tokio::test]
@@ -1433,7 +1500,7 @@ fn an_orphaned_or_rejected_wake_delivery_settles_by_its_disposition() {
 }
 
 #[test]
-fn an_interrupted_job_notice_replays_after_a_crash_before_its_acknowledgement() {
+fn legacy_running_and_ended_job_notices_replay_only_until_acknowledged() {
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     let now = SystemTime::now();
@@ -1441,23 +1508,36 @@ fn an_interrupted_job_notice_replays_after_a_crash_before_its_acknowledgement() 
         let acquired = acquire(&path);
         acquired
             .store
-            .commit(vec![(
-                anchor().key(),
-                Change::JobStarted(job(&anchor(), 2, crate::store::millis(now))),
-            )])
+            .commit(vec![
+                (
+                    anchor().key(),
+                    Change::JobStarted(job(&anchor(), 1, crate::store::millis(now))),
+                ),
+                (
+                    anchor().key(),
+                    Change::JobStarted(JobRow {
+                        phase: crate::store::JobPhase::Ended,
+                        owed: crate::wake::Owed::Post("result ready".into()),
+                        ..job(&anchor(), 2, crate::store::millis(now))
+                    }),
+                ),
+            ])
             .unwrap();
     }
     {
         let acquired = acquire(&path);
         let (store, replay) = restored(&acquired, now);
-        assert_eq!(replay.jobs.len(), 1);
+        assert_eq!(replay.jobs.len(), 2);
         assert_eq!(store.reserved_job_ids(), Some(JobId::new(2)));
         drop(replay);
     }
     {
         let acquired = acquire(&path);
         let (_store, replay) = restored(&acquired, now);
-        assert_eq!(replay.jobs.len(), 1);
+        assert_eq!(replay.jobs.len(), 2);
+        assert!(replay.jobs.iter().any(|notice| restored_row(notice).phase
+            == crate::store::JobPhase::Ended
+            && notice.owed == crate::wake::Owed::Post("result ready".into())));
         for notice in replay.jobs {
             notice.ticket.settle(DeliveryDisposition::Handled).unwrap();
         }
@@ -1791,11 +1871,8 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
     let directory = temporary();
     let path = directory.path().join("state.sqlite");
     let now = SystemTime::now();
-    let mut local = job(&anchor(), 31, crate::store::millis(now));
-    local.anchor.reply = ReplyTarget::Local {
-        connection: 0,
-        place: Default::default(),
-    };
+    let mut check = job(&anchor(), 31, crate::store::millis(now));
+    check.anchor.reply = ReplyTarget::Check;
     let key = anchor().key();
     let other = anchor_in("d0456abc");
     let other_key = other.key();
@@ -1803,7 +1880,7 @@ async fn an_interrupted_job_whose_anchor_cannot_be_restored_settles_as_orphaned(
         let acquired = acquire(&path);
         acquired
             .store
-            .commit(vec![(key.clone(), Change::JobStarted(local))])
+            .commit(vec![(key.clone(), Change::JobStarted(check))])
             .unwrap();
         let (store, _replay) = restored(&acquired, now);
         once(&store, other, "replayed", now);
@@ -1880,7 +1957,7 @@ async fn restored_follows_keep_only_rows_a_journal_recall_follow_route_keyed() {
         });
         let config = resolved(directory.path(), &input).await;
         let bound = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
-        let route = &bound.routes()[0];
+        let route = bound.first_route();
         let conversation = dekopon_broker_protocol::Conversation {
             kind: ConversationKind::Channel,
             container: None,
@@ -1937,7 +2014,7 @@ async fn a_restored_follow_survives_a_selector_edit_and_not_an_agent_change() {
     };
     let config = resolved(directory.path(), &input).await;
     let written = RoutingTable::bind(&config, &catalog).unwrap();
-    let row_key = written.routes()[0].follow_key(&conversation);
+    let row_key = written.first_route().follow_key(&conversation);
     {
         let acquired = acquire(&path);
         acquired
@@ -1956,7 +2033,7 @@ async fn a_restored_follow_survives_a_selector_edit_and_not_an_agent_change() {
         let (durable, _fatal, restored) = crate::acquire_store(&config, &routes).await.unwrap();
         let now = SystemTime::now();
         let table = FollowTable::restored(durable, restored.follows, now);
-        let ticket = table.ticket(&routes.routes()[0].follow_key(&conversation), now);
+        let ticket = table.ticket(&routes.first_route().follow_key(&conversation), now);
         assert_eq!(
             matches!(ticket, FollowTicket::Active { .. }),
             active,

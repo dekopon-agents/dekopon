@@ -82,7 +82,7 @@ pub(super) fn serve(
                         Err(error) => match classify_accept(&error) {
                             AcceptFailure::Connection => {
                                 tracing::debug!(
-                                    event = "gateway_whatsapp_accept_failed",
+                                    name: "gateway.whatsapp.accept.failed",
                                     transport = %name,
                                     kind = "connection",
                                     error = %error,
@@ -263,6 +263,10 @@ pub(crate) fn hmac_sha256(key: &[u8], body: &[u8]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "HMAC accepts any key length, hashing keys longer than its block size"
+)]
 fn valid_hmac_sha256(key: &[u8], body: &[u8], signature: &[u8]) -> bool {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts keys of every length");
     mac.update(body);
@@ -336,7 +340,7 @@ mod tests {
             assert_eq!(read.unwrap(), 0);
             let events = capture.events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_webhook_connection_refused")],
+                &[("message", "gateway.webhook.connection.refused")],
             );
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].field("transport"), Some("github"));

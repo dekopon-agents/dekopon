@@ -123,16 +123,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
-name = "dekopon-capability"
-version = "0.132.0"
-dependencies = [
- "dekopon-core",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "dekopon-cli-probe-provider"
 version = "0.1.0"
 dependencies = [
@@ -166,6 +156,7 @@ name = "dekopon-core"
 version = "0.132.0"
 dependencies = [
  "libc",
+ "percent-encoding",
  "rustix",
  "serde",
  "serde_json",
@@ -220,7 +211,6 @@ name = "dekopon-provider-sdk"
 version = "0.132.0"
 dependencies = [
  "clap",
- "dekopon-capability",
  "dekopon-core",
  "schemars",
  "serde",
@@ -377,6 +367,12 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "percent-encoding"
+version = "2.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "prettyplease"

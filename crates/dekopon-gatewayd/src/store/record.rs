@@ -149,6 +149,8 @@ impl Snapshot {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AnchorRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) comment: Option<Box<dekopon_broker_protocol::CommentOrigin>>,
     pub(crate) transport: TransportId,
     pub(crate) kind: ChatTransportKind,
     pub(crate) subject: Subject,
@@ -207,7 +209,7 @@ pub(crate) enum WakeRowKind {
     Watch(WatchRow),
     Repeat(RepeatRow),
     Digest(WatchRow),
-    Subscription(Subscription),
+    Subscription(Box<Subscription>),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -265,6 +267,10 @@ pub(crate) struct WatchRow {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PendingDelivery {
+    #[serde(skip)]
+    pub(crate) ended_subscription: Option<Box<crate::pr_subscription::Batch>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cut: Option<Vec<JobId>>,
     pub(crate) text: String,
     pub(crate) notice: String,
     #[serde(default, skip_serializing_if = "CheckState::is_ready")]

@@ -10,7 +10,7 @@ transports:
     kind: telegramLongPoll
     botTokenEnv: TELEGRAM_BOT_TOKEN
 models:
-  - name: openrouter
+  openrouter:
     kind: openrouter
     model: openai/gpt-4o-mini
     apiKeyEnv: OPENROUTER_API_KEY

@@ -99,7 +99,14 @@ impl Broker {
         let mut page =
             format!("Logins you hold for `{word}`. The broker sends them; you never see a key.\n");
         for (secret, login) in rows {
-            let use_it = login.describe(self.secrets.resolver.vm_sites(secret).as_deref());
+            let sites = self.secrets.resolver.vm_sites(secret);
+            if let Some(prefix) = secret.family_prefix() {
+                if let Some(sites) = sites {
+                    page.push_str(&format!("  {prefix}/ROLE  for {sites}\n"));
+                }
+                continue;
+            }
+            let use_it = login.describe(sites.as_deref());
             page.push_str(&format!("  {:<width$}  {use_it}\n", secret.as_str()));
         }
         Some(page)
@@ -122,15 +129,12 @@ impl Broker {
             .filter(|binding| binding.capabilities.contains(capability))
         {
             let vm = binding.sink == SecretSinkKind::VmPrecondition;
-            if !vm && !CommandKind::Http.sends(binding) {
+            if !vm && !CommandKind::Http.offers(binding) {
                 continue;
             }
-            let Some(selected) = self.select_binding(context.actor(), capability, binding) else {
+            let Some(selection) = self.open_selection(context, capability, set, binding) else {
                 continue;
             };
-            if !self.login_open(context, capability, set, binding, selected.selection) {
-                continue;
-            }
             let login = held.entry(&binding.secret).or_default();
             if vm {
                 login.vm = true;
@@ -138,7 +142,7 @@ impl Broker {
             }
             login.unnamed.insert(
                 capability.clone(),
-                goes_unnamed(&unnamed, binding, selected.selection),
+                goes_unnamed(&unnamed, binding, selection),
             );
             for host in &binding.allowed_hosts {
                 let host = host.strip_suffix(":443").unwrap_or(host).to_lowercase();
@@ -160,7 +164,7 @@ fn goes_unnamed(
     selection: SecretSelection,
 ) -> bool {
     match selection {
-        SecretSelection::Default => true,
+        SecretSelection::Default => CommandKind::Http.sends(binding),
         SecretSelection::Proposed | SecretSelection::Egress => match unnamed {
             CommandLogin::LonePick(lone) => *lone == binding,
             CommandLogin::Named

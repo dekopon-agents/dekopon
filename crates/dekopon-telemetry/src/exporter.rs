@@ -792,8 +792,23 @@ mod event_array_tests {
                 });
             });
         });
+        crate::event_with_arrays(
+            "gateway.message.summary",
+            Vec::new(),
+            [crate::EventStringArray {
+                name: "summary.models",
+                values: vec!["a".into(), "b".into()],
+            }],
+            || logger.emit(logger.create_log_record()),
+        );
         logger.emit(logger.create_log_record());
         let records = capture.0.lock();
+        assert!(records[1].attributes_iter().any(|(key, value)| {
+            key.as_str() == "summary.models"
+                && value
+                    == &AnyValue::ListAny(Box::new(vec![AnyValue::from("a"), AnyValue::from("b")]))
+        }));
+        assert_eq!(records[2].attributes_iter().count(), 0);
         let (_, value) = records[0]
             .attributes_iter()
             .find(|(key, _)| key.as_str() == "github.deliveries")

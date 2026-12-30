@@ -1,9 +1,8 @@
 use super::*;
 
-fn openrouter_model(name: &str, model: &str, timeout_ms: u64) -> Value {
+fn openrouter_model(model: &str, timeout_ms: u64) -> Value {
     json!({
         "kind": "openrouter",
-        "name": name,
         "model": model,
         "apiKeyEnv": PROBE_KEY_VARIABLE,
         "modalities": ["image"],
@@ -150,7 +149,7 @@ async fn check_reports_a_collision_an_unknown_agent_and_a_refused_model_together
             ),
             (
                 "vendor.yaml",
-                models_fragment(json!([openrouter_model("router", "vendor/refused", 5_000)])),
+                models_fragment(json!({"router": openrouter_model("vendor/refused", 5_000)})),
             ),
         ],
     );
@@ -215,15 +214,12 @@ async fn changed_model_is_compared_with_active_memory_not_the_overwritten_source
     };
     let root = catalog_root();
     let mut document = document(root.path());
-    document["models"]
-        .as_array_mut()
-        .unwrap()
-        .push(openrouter_model("router", "vendor/kept", 5_000));
+    document["models"]["router"] = openrouter_model("vendor/kept", 5_000);
     let path = write_config(root.path(), &document);
     let active = config::load(&path, crate::current_uid()).await.unwrap();
     let active_routes = active_routes(&active);
     let sources = gateway_sources(&active).await;
-    document["models"][1]["model"] = json!("vendor/refused");
+    document["models"]["router"]["model"] = json!("vendor/refused");
     write_config(root.path(), &document);
     let (candidate, report) = crate::load_candidate_against(
         &path,
@@ -258,10 +254,7 @@ async fn model_ca_only_changes_reprobe_otherwise_unchanged_models() {
     fs::write(&ca, generate_ca()).unwrap();
     let mut document = document(root.path());
     document["extraCABundles"] = json!([ca]);
-    document["models"]
-        .as_array_mut()
-        .unwrap()
-        .push(openrouter_model("router", "vendor/accepted", 5_000));
+    document["models"]["router"] = openrouter_model("vendor/accepted", 5_000);
     let path = write_config(root.path(), &document);
     let active = config::load(&path, crate::current_uid()).await.unwrap();
     let active_routes = active_routes(&active);
@@ -301,10 +294,7 @@ async fn changed_model_probe_refusal_or_outage_never_prepares_a_candidate_and_re
     let sources = gateway_sources(&active).await;
     let mut candidate = document(root.path());
     for (model, status) in [("vendor/refused", 400), ("vendor/outage", 503)] {
-        candidate["models"]
-            .as_array_mut()
-            .unwrap()
-            .push(openrouter_model("router", model, 5_000));
+        candidate["models"]["router"] = openrouter_model(model, 5_000);
         let path = write_config(root.path(), &candidate);
         let (prepared, report) = crate::load_candidate_against(
             &path,
@@ -320,15 +310,11 @@ async fn changed_model_probe_refusal_or_outage_never_prepares_a_candidate_and_re
                 if matches!(&problem.source, crate::ProbeError::Vendor(InferenceError::Provider(failure))
                     if failure.status == Some(status))
         )), "{report:?}");
-        candidate["models"].as_array_mut().unwrap().pop();
     }
-    candidate["models"]
-        .as_array_mut()
-        .unwrap()
-        .push(openrouter_model("router", "vendor/accepted", 5_000));
-    candidate["models"].as_array_mut().unwrap().push(json!({
-        "kind": "chatgptSubscription", "name": "subscription", "model": "gpt-test", "timeoutMs": 5_000
-    }));
+    candidate["models"]["router"] = openrouter_model("vendor/accepted", 5_000);
+    candidate["models"]["subscription"] = json!({
+        "kind": "chatgptSubscription", "model": "gpt-test", "timeoutMs": 5_000
+    });
     let path = write_config(root.path(), &candidate);
     let (prepared, report) = crate::load_candidate_against(
         &path,
@@ -366,11 +352,11 @@ async fn only_a_model_absent_from_or_different_in_the_live_config_is_probed() {
         "reviewer",
         &[(
             "vendor.yaml",
-            models_fragment(json!([
-                openrouter_model("kept", "vendor/kept", 5_000),
-                openrouter_model("retuned", "vendor/retuned", 5_000),
-                { "kind": "chatgptSubscription", "name": "astra", "model": "gpt-astra", "timeoutMs": 5_000 },
-            ])),
+            models_fragment(json!({
+                "kept": openrouter_model("vendor/kept", 5_000),
+                "retuned": openrouter_model("vendor/retuned", 5_000),
+                "astra": { "kind": "chatgptSubscription", "model": "gpt-astra", "timeoutMs": 5_000 },
+            })),
         )],
     );
     let candidate_root = temporary();
@@ -379,13 +365,13 @@ async fn only_a_model_absent_from_or_different_in_the_live_config_is_probed() {
         "reviewer",
         &[(
             "vendor.yaml",
-            models_fragment(json!([
-                openrouter_model("kept", "vendor/kept", 5_000),
-                openrouter_model("retuned", "vendor/retuned", 6_000),
-                openrouter_model("added", "vendor/added", 5_000),
-                { "kind": "chatgptSubscription", "name": "astra", "model": "gpt-astra", "timeoutMs": 5_000 },
-                { "kind": "chatgptSubscription", "name": "terra", "model": "gpt-terra", "timeoutMs": 5_000 },
-            ])),
+            models_fragment(json!({
+                "kept": openrouter_model("vendor/kept", 5_000),
+                "retuned": openrouter_model("vendor/retuned", 6_000),
+                "added": openrouter_model("vendor/added", 5_000),
+                "astra": { "kind": "chatgptSubscription", "model": "gpt-astra", "timeoutMs": 5_000 },
+                "terra": { "kind": "chatgptSubscription", "model": "gpt-terra", "timeoutMs": 5_000 },
+            })),
         )],
     );
 
@@ -434,8 +420,8 @@ async fn canary_result(model: &str, passes: bool) {
     let vendor = spawn_fake_vendor();
     let root = catalog_root();
     let mut document = document(root.path());
-    document["models"] = json!([openrouter_model("router", model, 5_000)]);
-    document["models"][0]["effort"] = json!("xhigh");
+    document["models"] = json!({"router": openrouter_model(model, 5_000)});
+    document["models"]["router"]["effort"] = json!("xhigh");
     document["routes"][0]["model"] = json!("router");
     document["probe"] = json!({});
     let path = write_config(root.path(), &document);
@@ -497,10 +483,10 @@ async fn probe_budget_change_reprobes_on_check_and_reload_without_changing_servi
     };
     let root = catalog_root();
     let mut document = document(root.path());
-    let mut model = openrouter_model("router", "vendor/accepted", 5_000);
+    let mut model = openrouter_model("vendor/accepted", 5_000);
     model["generation"] = json!({"maxOutputTokens": 4096});
     model["apiKeyEnv"] = json!("PATH");
-    document["models"] = json!([model]);
+    document["models"] = json!({"router": model});
     document["routes"][0]["model"] = json!("router");
     let path = write_config(root.path(), &document);
     let baseline = root.path().join("baseline.json");
@@ -563,11 +549,7 @@ async fn a_probe_fragment_supplies_the_budget_to_directory_check() {
         &[
             (
                 "vendor.yaml",
-                models_fragment(json!([openrouter_model(
-                    "router",
-                    "vendor/accepted",
-                    5_000
-                )])),
+                models_fragment(json!({"router": openrouter_model("vendor/accepted", 5_000)})),
             ),
             ("probe.yaml", json!({"probe": {"maxOutputTokens": 1536}})),
         ],
@@ -582,10 +564,10 @@ async fn rebinding_an_unchanged_model_is_probed_but_unchanged_bindings_are_not()
     let vendor = spawn_fake_vendor();
     let root = catalog_root();
     let mut document = document(root.path());
-    document["models"] = json!([
-        openrouter_model("first", "vendor/first", 5_000),
-        openrouter_model("second", "vendor/second", 5_000)
-    ]);
+    document["models"] = json!({
+        "first": openrouter_model("vendor/first", 5_000),
+        "second": openrouter_model("vendor/second", 5_000)
+    });
     document["routes"][0]["model"] = json!("first");
     let path = write_config(root.path(), &document);
     let live = root.path().join("live.json");
@@ -594,7 +576,7 @@ async fn rebinding_an_unchanged_model_is_probed_but_unchanged_bindings_are_not()
     let report = probed(&path, &scope, &vendor).await;
     assert!(report.problems.is_empty(), "{report:?}");
     assert!(vendor.requests.lock().is_empty());
-    document["models"][0]["description"] = json!("quick lookups");
+    document["models"]["first"]["description"] = json!("quick lookups");
     write_config(root.path(), &document);
     let report = probed(&path, &scope, &vendor).await;
     assert!(report.problems.is_empty(), "{report:?}");
@@ -620,17 +602,16 @@ async fn catalog_rebinding_uses_the_active_routes_and_refuses_the_reload() {
         openrouter_endpoint: Some(vendor.endpoint.clone()),
         environment: |variable| (variable == "PATH").then(|| PROBE_KEY.into()),
     };
-    let root = temporary();
+    let root = catalog_root();
     let catalog = root.path().join("dekopon.yaml");
-    fs::write(&catalog, catalog_text(true, Some("reasoning"))).unwrap();
     let mut document = document(root.path());
-    let mut first = openrouter_model("first", "vendor/first", 5_000);
+    let mut first = openrouter_model("vendor/first", 5_000);
     first["apiKeyEnv"] = json!("PATH");
     first["classes"] = json!(["reasoning"]);
-    let mut second = openrouter_model("second", "vendor/image-refused", 5_000);
+    let mut second = openrouter_model("vendor/image-refused", 5_000);
     second["apiKeyEnv"] = json!("PATH");
     second["classes"] = json!(["vision"]);
-    document["models"] = json!([first, second]);
+    document["models"] = json!({"first": first, "second": second});
     let path = write_config(root.path(), &document);
     let active = config::load(&path, crate::current_uid()).await.unwrap();
     let active_routes = active_routes(&active);
@@ -661,7 +642,7 @@ async fn a_canary_deadline_names_the_model_and_routes() {
     let vendor = spawn_fake_vendor();
     let root = catalog_root();
     let mut document = document(root.path());
-    document["models"] = json!([openrouter_model("router", "vendor/deadline", 100)]);
+    document["models"] = json!({"router": openrouter_model("vendor/deadline", 100)});
     document["routes"][0]["model"] = json!("router");
     let path = write_config(root.path(), &document);
     let report = probed(&path, &crate::ProbeScope::Every, &vendor).await;
@@ -688,9 +669,9 @@ async fn a_text_only_model_passes_the_tool_canary_without_an_image() {
     let vendor = spawn_fake_vendor();
     let root = catalog_root();
     let mut document = document(root.path());
-    let mut model = openrouter_model("router", "vendor/text-only", 5_000);
+    let mut model = openrouter_model("vendor/text-only", 5_000);
     model.as_object_mut().unwrap().remove("modalities");
-    document["models"] = json!([model]);
+    document["models"] = json!({"router": model});
     document["routes"][0]["model"] = json!("router");
     let path = write_config(root.path(), &document);
     let report = probed(&path, &crate::ProbeScope::Every, &vendor).await;
@@ -709,13 +690,13 @@ async fn a_candidate_catalog_override_does_not_rebind_the_against_baseline() {
     let vendor = spawn_fake_vendor();
     let root = catalog_root();
     let candidate_catalog = root.path().join("candidate-agents.yaml");
-    fs::write(&candidate_catalog, catalog_text(true, Some("vision"))).unwrap();
+    write_source(&candidate_catalog, catalog_text(true, Some("vision")));
     let mut document = document(root.path());
-    let mut first = openrouter_model("first", "vendor/first", 5_000);
+    let mut first = openrouter_model("vendor/first", 5_000);
     first["classes"] = json!(["reasoning"]);
-    let mut second = openrouter_model("second", "vendor/image-refused", 5_000);
+    let mut second = openrouter_model("vendor/image-refused", 5_000);
     second["classes"] = json!(["vision"]);
-    document["models"] = json!([first, second]);
+    document["models"] = json!({"first": first, "second": second});
     let path = write_config(root.path(), &document);
     let live = root.path().join("live.json");
     fs::copy(&path, &live).unwrap();
@@ -748,7 +729,7 @@ async fn an_unloadable_baseline_catalog_probes_even_when_candidate_routes_fail()
     let vendor = spawn_fake_vendor();
     let root = catalog_root();
     let mut document = document(root.path());
-    document["models"] = json!([openrouter_model("router", "vendor/refused", 5_000)]);
+    document["models"] = json!({"router": openrouter_model("vendor/refused", 5_000)});
     document["routes"][0]["model"] = json!("router");
     let path = write_config(root.path(), &document);
     document["catalogPath"] = json!(root.path().join("missing-catalog.yaml"));

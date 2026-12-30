@@ -6,8 +6,8 @@ use std::{
 
 use super::parse::{Binary, Expr, ExprKind, Function, Phase, Stmt, StmtKind, Unary};
 use super::{AwkError, Compiled, RunError, RuntimeError, RuntimeKind, compile_regex};
+use crate::builtins::text::Regex;
 use crate::{builtins::CommandFailure, limits::Budget};
-use regex_bites::Regex;
 
 #[derive(Clone, Debug)]
 pub(super) struct Text(Arc<String>);
@@ -396,8 +396,8 @@ impl<'a> Engine<'a> {
             .cache
             .iter()
             .position(|(key, _)| key.as_str() == source.as_str())
+            && let Some(entry) = self.cache.remove(index)
         {
-            let entry = self.cache.remove(index).expect("cache position exists");
             self.cache.push_back(entry);
         } else {
             if self.cache.len() == 16 {
@@ -406,9 +406,10 @@ impl<'a> Engine<'a> {
             self.budget.check_deadline()?;
             let regex = compile_regex(source.as_str()).map_err(|error| match error {
                 AwkError::Refused(refusal) => self.error(RuntimeKind::Refused(refusal)),
-                other @ (AwkError::Syntax { .. } | AwkError::Runtime(_) | AwkError::Limit(_)) => {
-                    other
-                }
+                other @ (AwkError::Syntax { .. }
+                | AwkError::Runtime(_)
+                | AwkError::NumberCapacity
+                | AwkError::Limit(_)) => other,
             })?;
             self.cache.push_back((source.clone(), regex));
         }
@@ -428,7 +429,7 @@ impl<'a> Engine<'a> {
             }
         };
         self.budget.check_deadline()?;
-        Ok(regex.find_at(text, at).map(|found| found.range()))
+        Ok(regex.find_at(text, at, self.budget)?)
     }
     fn pattern(&mut self, expression: &Expr) -> Result<Pattern, AwkError> {
         match &expression.kind {
@@ -856,7 +857,7 @@ impl Engine<'_> {
                 column,
                 expected,
             }),
-            other @ (AwkError::Runtime(_) | AwkError::Limit(_)) => other,
+            other @ (AwkError::Runtime(_) | AwkError::NumberCapacity | AwkError::Limit(_)) => other,
         }
     }
     fn printf(

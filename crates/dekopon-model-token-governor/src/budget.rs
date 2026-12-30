@@ -4,12 +4,19 @@ use dekopon_core::AgentId;
 
 use crate::meter::{Meter, MeterKind, MeterSpec, Opening, Tokens, UnixMillis, Verdict, grouped};
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BudgetOwner {
+    Agent(AgentId),
+    Model(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct Budget {
-    agent: AgentId,
+    pub(crate) owner: BudgetOwner,
     models: Option<BTreeSet<String>>,
     meters: Vec<Meter>,
     reserved: Tokens,
+    pub(crate) retained_since: UnixMillis,
 }
 
 #[must_use]
@@ -26,17 +33,39 @@ impl Budget {
         specs: &[MeterSpec],
         now: UnixMillis,
     ) -> Self {
-        Self {
-            agent,
-            models,
-            meters: specs.iter().map(|spec| Meter::new(*spec, now)).collect(),
-            reserved: Tokens(0),
-        }
+        Self::build(BudgetOwner::Agent(agent), models, specs, now)
     }
 
     #[must_use]
-    pub const fn agent(&self) -> &AgentId {
-        &self.agent
+    pub fn for_model(name: String, specs: &[MeterSpec], now: UnixMillis) -> Self {
+        Self::build(BudgetOwner::Model(name), None, specs, now)
+    }
+
+    fn build(
+        owner: BudgetOwner,
+        models: Option<BTreeSet<String>>,
+        specs: &[MeterSpec],
+        now: UnixMillis,
+    ) -> Self {
+        Self {
+            owner,
+            models,
+            meters: specs.iter().map(|spec| Meter::new(*spec, now)).collect(),
+            reserved: Tokens(0),
+            retained_since: UnixMillis(i64::MIN),
+        }
+    }
+
+    pub(crate) fn last_seen(&self) -> UnixMillis {
+        self.meters
+            .iter()
+            .map(Meter::last_seen)
+            .max()
+            .unwrap_or(UnixMillis(i64::MIN))
+    }
+
+    pub(crate) fn limit(&self) -> Option<Tokens> {
+        self.meters.iter().map(|meter| meter.spec().limit()).min()
     }
 
     #[must_use]
@@ -94,20 +123,14 @@ impl Budget {
                 Verdict::Never => Retry::Never,
                 Verdict::Wait(wait) => Retry::After(wait),
             };
-            let worse = match (&worst, retry) {
-                (None, _) => true,
-                (Some((_, Retry::Never)), _) => false,
-                (Some((_, Retry::After(_))), Retry::Never) => true,
-                (Some((_, Retry::After(current))), Retry::After(wait)) => wait > *current,
-            };
-            if worse {
+            if worst.is_none_or(|(_, current)| retry > current) {
                 worst = Some((meter, retry));
             }
         }
         worst.map(|(meter, retry)| {
             let status = meter.status(now);
             Refusal {
-                agent: self.agent.clone(),
+                owner: self.owner.clone(),
                 meter: meter.spec().kind(),
                 limit: status.limit,
                 remaining: status
@@ -152,9 +175,11 @@ impl Budget {
         openings: &[Opening],
         history: &[(UnixMillis, Tokens)],
     ) -> Vec<Opening> {
+        // A model can keep rows already folded into agent credit, including ties at the last millisecond.
+        let after = history.iter().map(|(at, _)| at.0.saturating_add(1)).max();
         self.replayed(now, openings, history)
             .iter()
-            .filter_map(Meter::opening)
+            .filter_map(|meter| meter.opening(after))
             .collect()
     }
 
@@ -191,7 +216,7 @@ impl Budget {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Retry {
     After(Duration),
     Never,
@@ -199,7 +224,7 @@ pub enum Retry {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Refusal {
-    pub agent: AgentId,
+    pub owner: BudgetOwner,
     pub meter: MeterKind,
     pub limit: Tokens,
     pub remaining: i64,
@@ -228,23 +253,26 @@ impl Refusal {
         WaitingRefusal(self)
     }
 
-    fn render(&self, formatter: &mut fmt::Formatter<'_>, voice: Voice<'_>) -> fmt::Result {
+    fn render(&self, formatter: &mut fmt::Formatter<'_>, voice: Voice) -> fmt::Result {
         let window = WindowName(self.meter);
-        let (subject, has, its, whole) = match voice {
-            Voice::First | Voice::Waiting => {
-                ("I'm".to_owned(), "I've".to_owned(), "my", "my".to_owned())
-            }
-            Voice::Third(agent) => (
-                format!("The agent {agent} is"),
-                format!("The agent {agent} has"),
+        let named = match (&self.owner, voice) {
+            (BudgetOwner::Agent(_), Voice::First | Voice::Waiting) => None,
+            (BudgetOwner::Agent(agent), Voice::Third) => Some(format!("agent {agent}")),
+            (BudgetOwner::Model(name), _) => Some(format!("model {name}")),
+        };
+        let (subject, has, its, whole) = match named {
+            None => ("I'm".to_owned(), "I've".to_owned(), "my", "my".to_owned()),
+            Some(name) => (
+                format!("The {name} is"),
+                format!("The {name} has"),
                 "its",
-                format!("the agent {agent}'s"),
+                format!("the {name}'s"),
             ),
         };
         let (item, again) = match voice {
             Voice::First => ("message", "Try again"),
             Voice::Waiting => ("work", "It has room again"),
-            Voice::Third(_) => ("request", "Try again"),
+            Voice::Third => ("request", "Try again"),
         };
         match self.retry {
             Retry::Never => write!(
@@ -279,10 +307,10 @@ impl Refusal {
 }
 
 #[derive(Clone, Copy)]
-enum Voice<'a> {
+enum Voice {
     First,
     Waiting,
-    Third(&'a AgentId),
+    Third,
 }
 
 impl fmt::Display for Refusal {
@@ -295,7 +323,7 @@ pub struct GuestRefusal<'a>(&'a Refusal);
 
 impl fmt::Display for GuestRefusal<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.render(formatter, Voice::Third(&self.0.agent))
+        self.0.render(formatter, Voice::Third)
     }
 }
 

@@ -2,42 +2,53 @@ use super::*;
 use crate::ListenerOwner;
 
 #[tokio::test]
-async fn slack_liveness_and_experience_are_explicit_and_strict() {
+async fn removed_progress_settings_refuse_startup() {
     let directory = temporary();
     let mut document = document(directory.path());
-    document["transports"][0] = json!({
-        "name": "workspace-slack",
-        "kind": "slackSocketMode",
-        "appTokenEnv": "DEKOPON_GATEWAYD_SLACK_APP_TOKEN",
-        "botTokenEnv": "DEKOPON_GATEWAYD_SLACK_BOT_TOKEN",
-        "experience": "agent",
-        "indicators": {"mode": "native", "reaction": {"working": "auto"}}
+    let slack = json!({
+        "name": "workspace-slack", "kind": "slackSocketMode",
+        "appTokenEnv": "APP", "botTokenEnv": "BOT"
     });
-    document["routes"][0]["transport"] = json!("workspace-slack");
-
-    let resolved = load(directory.path(), &document)
-        .await
-        .expect("the Agent profile resolves");
-    assert!(matches!(
-        resolved.transports.first(),
-        Some(config::TransportConfig::SlackSocketMode {
-            experience: SlackExperience::Agent,
-            liveness: LivenessConfig {
-                mode: Some(LivenessMode::Native),
-                ..
-            },
-            ..
-        })
-    ));
-
-    document["transports"][0]["indicators"]["unexpected"] = json!(true);
-    let error = load(directory.path(), &document)
-        .await
-        .expect_err("unknown cosmetic settings still fail strict decoding");
-    assert!(
-        matches!(error, ConfigError::Decode { .. }),
-        "an unknown field is a decode refusal, not a later check: {error:?}"
-    );
+    document["routes"][0]["transport"] = slack["name"].clone();
+    document["transports"][0] = slack.clone();
+    let config = load(directory.path(), &document).await.unwrap();
+    for resolved in config.routes[0].indicators.values() {
+        assert_eq!(resolved.settings, LivenessSettings::default());
+        assert_eq!(resolved.settings.progress, ProgressSurface::Off);
+        assert_eq!(resolved.settings.working, WorkingReaction::Off);
+    }
+    for (key, value) in [
+        ("experience", json!("agent")),
+        ("mode", json!("native")),
+        ("status", json!("auto")),
+        ("typing", json!("auto")),
+        ("statusText", json!(true)),
+        ("cancelButton", json!(false)),
+        ("keepAlive", json!({})),
+        ("templates", json!({})),
+        ("conversations", json!({})),
+        ("progress", json!("message")),
+        ("progress", json!("auto")),
+    ] {
+        let mut transport = slack.clone();
+        let reason = if key == "progress" {
+            format!("unknown variant `{}`", value.as_str().unwrap())
+        } else {
+            format!("unknown field `{key}`")
+        };
+        if key == "experience" {
+            transport[key] = value;
+        } else {
+            transport["indicators"] = json!({key:value});
+        }
+        document["transports"][0] = transport;
+        let error = load(directory.path(), &document).await.expect_err(&reason);
+        assert!(matches!(error, ConfigError::Decode { .. }), "{error:?}");
+        assert!(
+            dekopon_core::error_chain(&error).contains(&reason),
+            "{error:?}"
+        );
+    }
 }
 
 #[tokio::test]

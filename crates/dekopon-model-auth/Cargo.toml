@@ -2,6 +2,7 @@
 name = "dekopon-model-auth"
 description = "ChatGPT and Claude subscription logins for Dekopon, refreshed in place"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -24,10 +25,12 @@ getrandom = { workspace = true, features = ["std"] }
 futures-util.workspace = true
 httpdate.workspace = true
 reqwest.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

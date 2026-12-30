@@ -111,12 +111,32 @@ pub(crate) const STEPS: &[Step] = &[
             PRIMARY KEY (room, agent)
         ) STRICT;",
     },
+    Step {
+        to: SchemaVersion(8),
+        sql: "CREATE TABLE helper_histories (
+            id TEXT PRIMARY KEY NOT NULL,
+            updated_ms INTEGER NOT NULL,
+            identity TEXT NOT NULL,
+            request TEXT NOT NULL,
+            pending TEXT NOT NULL
+        ) STRICT;",
+    },
+    Step {
+        to: SchemaVersion(9),
+        sql: "CREATE TABLE running (
+            name TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            written_ms INTEGER NOT NULL,
+            line BLOB NOT NULL,
+            PRIMARY KEY (name, seq)
+        ) STRICT, WITHOUT ROWID;",
+    },
 ];
 
 const PRIVATE_PROMPT_FENCE: &str = "";
 
 impl SchemaVersion {
-    pub(crate) const CURRENT: Self = Self(7);
+    pub(crate) const CURRENT: Self = Self(9);
     pub(super) const EMPTY: Self = Self(0);
 
     pub(crate) fn read(connection: &rusqlite::Connection) -> Result<Self, StoreError> {

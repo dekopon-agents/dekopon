@@ -12,7 +12,7 @@ use tokio::{sync::watch, time};
 struct CancelledBeforeModel;
 
 impl ReplayModel for CancelledBeforeModel {
-    fn resolved_key(&self) -> ModelKey {
+    fn resolved_key(&self, _: &CompletionOptions) -> ModelKey {
         ModelKey::fixture()
     }
 
@@ -105,7 +105,7 @@ async fn held_text_ends_the_retry_before_model_verification() {
 struct MismatchAfterVerification(std::sync::atomic::AtomicUsize);
 
 impl ReplayModel for MismatchAfterVerification {
-    fn resolved_key(&self) -> ModelKey {
+    fn resolved_key(&self, _: &CompletionOptions) -> ModelKey {
         ModelKey::fixture()
     }
     async fn exchange<'a>(
@@ -216,9 +216,9 @@ async fn a_520_repeats_the_same_request_and_delivers_one_answer() {
     assert_eq!(body["prompt_cache_key"], "conversation");
     let trace = call.trace.text();
     for field in [
-        "http.status=520",
+        "http.response.status_code=520",
         "provider.request_id=\"first\"",
-        "http.status=200",
+        "http.response.status_code=200",
         "provider.request_id=\"second\"",
     ] {
         assert!(trace.contains(field), "{trace}");
@@ -320,13 +320,15 @@ async fn hidden_text_lost_past_the_retry_limit_ends_the_call_without_announcing_
 
 #[tokio::test(start_paused = true)]
 async fn a_content_filter_error_keeps_its_trace_and_overrides_retryable_statuses() {
-    for status in [429, 503] {
+    let body = json!({"error":{"code":"content_filter","message":"blocked"}});
+    for status in [200, 429, 503] {
+        let response = if status == 200 {
+            MockResponse::sse(&format!("data: {body}\n\n"))
+        } else {
+            MockResponse::failure(status, body.clone())
+        };
         let server = MockServer::start(vec![
-            MockResponse::failure(
-                status,
-                json!({"error":{"code":"content_filter","message":"blocked"}}),
-            )
-            .header("x-request-id", "filtered"),
+            response.header("x-request-id", "filtered"),
             MockResponse::sse(ANSWER),
         ]);
         let mut call = ModelCall::default();
@@ -335,8 +337,17 @@ async fn a_content_filter_error_keeps_its_trace_and_overrides_retryable_statuses
             .await
             .unwrap_err();
         assert_eq!(error.kind(), crate::error::InferenceErrorKind::Declined);
+        crate::trace_capture::assert_http_outcome(
+            &call.attempts[0],
+            status,
+            "refused_by_service",
+            opentelemetry::trace::Status::Unset,
+        );
         assert_eq!(server.connections(), 1);
-        assert_eq!(call.trace.field("http.status"), Some(status.to_string()));
+        assert_eq!(
+            call.trace.field("http.response.status_code"),
+            Some(status.to_string())
+        );
         assert_eq!(
             call.trace.field("provider.code").as_deref(),
             Some("\"content_filter\"")
@@ -736,5 +747,65 @@ async fn blank_reasoning_details_are_not_first_content() {
             content,
             "{chunk}"
         );
+    }
+}
+
+#[test]
+fn signing_retries_and_fails_over_only_on_temporary_failures() {
+    use crate::error::AwsAuthError;
+    use dekopon_broker_protocol::{
+        ClientError, ERROR_BROKER_STOPPING, ERROR_CAPACITY_EXHAUSTED, ERROR_UNAUTHENTICATED,
+        ExchangePhase, ProtocolError, aws::AwsRefusal,
+    };
+    let broker = |error| AwsAuthError::Broker(Box::new(error));
+    let remote = |code: &str| {
+        broker(ClientError::Remote {
+            code: code.into(),
+            message: String::new(),
+        })
+    };
+    let refused = AwsAuthError::Refused;
+    for (cause, retry) in [
+        (refused(AwsRefusal::Timeout), true),
+        (refused(AwsRefusal::Unavailable), true),
+        (broker(ClientError::ConnectTimeout), true),
+        (
+            broker(ClientError::SocketMetadata {
+                source: std::io::ErrorKind::NotFound.into(),
+            }),
+            true,
+        ),
+        (
+            broker(ClientError::Protocol {
+                phase: ExchangePhase::Response,
+                source: ProtocolError::Io {
+                    source: std::io::ErrorKind::UnexpectedEof.into(),
+                },
+            }),
+            true,
+        ),
+        (remote(ERROR_CAPACITY_EXHAUSTED), true),
+        (remote(ERROR_BROKER_STOPPING), true),
+        (remote(ERROR_UNAUTHENTICATED), false),
+        (broker(ClientError::UnsafeSocket), false),
+        (
+            broker(ClientError::ServerIdentity {
+                expected: 1,
+                actual: 2,
+            }),
+            false,
+        ),
+        (refused(AwsRefusal::Refused), false),
+        (refused(AwsRefusal::Invalid), false),
+        (refused(AwsRefusal::Agent), false),
+        (refused(AwsRefusal::Path), false),
+    ] {
+        let error = InferenceError::Authentication(AuthError::Aws(cause));
+        assert_eq!(
+            retry_delay(&error, StreamEnd::Read(None)),
+            retry.then_some(Duration::ZERO),
+            "{error}"
+        );
+        assert_eq!(error.allows_failover(), retry, "{error}");
     }
 }

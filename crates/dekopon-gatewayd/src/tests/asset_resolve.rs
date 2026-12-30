@@ -491,10 +491,7 @@ impl AssetFetcher for FencedFetcher {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_platform_refetch_uses_the_full_slack_uri_and_live_grant_once() {
-    use crate::{
-        config::SlackExperience,
-        transport::{ChatTransport, slack::SlackTransport},
-    };
+    use crate::transport::{ChatTransport, slack::SlackTransport};
     let peer = dekopon_test_support::LoopbackServer::once(
         b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\naaa",
     );
@@ -504,7 +501,6 @@ async fn a_platform_refetch_uses_the_full_slack_uri_and_live_grant_once() {
         format!("{}/prefix", peer.url()),
         "fixture-app".into(),
         "fixture-bot".into(),
-        SlackExperience::Classic,
     )
     .unwrap();
     let store = store(3);
@@ -709,6 +705,35 @@ async fn platform_refusal_codes_name_platform_gone_and_other_codes_stay_retryabl
     }
 }
 
+#[tokio::test]
+async fn a_helper_can_forward_only_selected_files_and_eviction_is_reported_by_number() {
+    use dekopon_agent::attachment::RunRefusal;
+    let store = store(3);
+    let access = access("helper");
+    let parent = Arc::new(session(&store, &access, &Gate::open(b"aaa")));
+    let (fd, metadata) = received(b"aaa", AssetEncoding::Identity);
+    let id = parent.register(fd, &metadata, "asset.draw", "one").unwrap();
+    let arg = |number: u64| dekopon_shell::Arg::Asset(number.try_into().unwrap());
+    let helper = Arc::new(parent.helper(&crate::tests::image_model(), CancelSignal::never()));
+    helper.accept(
+        parent.select(&[arg(id)]).await.unwrap(),
+        &mut SharedFiles::new(),
+    );
+    let pressure = register(&store, &access, Some(3));
+    assert!(helper.select(&[arg(id)]).await.is_ok());
+    assert!(matches!(
+        helper.select(&[arg(pressure)]).await,
+        Err(RunRefusal::File { id, reason: ChatAssetRefusal::UnknownAsset }) if id == pressure
+    ));
+    drop(store.admit(&access, pressure, b"bbb").unwrap());
+    for session in [parent, helper] {
+        assert!(matches!(
+            session.select(&[arg(id)]).await,
+            Err(RunRefusal::File { id: gone, reason: ChatAssetRefusal::Evicted }) if gone == id
+        ));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn generated_intake_is_silent_and_use_names_eviction_or_oversize() {
     let store = store(3);
@@ -812,6 +837,7 @@ impl dekopon_agent::prompt::ScriptRuntime for HistoryPressure {
             capability_calls: 0,
             steps: 1,
             whole: None,
+            failed_commands: Default::default(),
         }
     }
 }
@@ -1866,21 +1892,54 @@ async fn until_downloading(store: &AssetStore, count: usize) {
     }
 }
 
+tokio::task_local! {
+    static DOWNLOAD_POLLS: watch::Sender<Option<(tokio::time::Instant, std::task::Waker)>>;
+}
+
+pub(super) async fn observe_download<F: Future>(download: F) -> F::Output {
+    let Ok(polls) = DOWNLOAD_POLLS.try_with(Clone::clone) else {
+        return download.await;
+    };
+    let mut download = std::pin::pin!(download);
+    std::future::poll_fn(|cx| {
+        let result = download.as_mut().poll(cx);
+        if result.is_pending() {
+            polls.send_replace(Some((tokio::time::Instant::now(), cx.waker().clone())));
+        }
+        result
+    })
+    .await
+}
+
 #[tokio::test(start_paused = true)]
 async fn waiting_for_a_place_does_not_spend_a_history_files_download_time() {
     let store = store(1024);
     let _others = hold_both_places(&store, &Slow::taking(50)).await;
     let access = access("third");
     let id = evicted(&store, &access, b"aaa");
-    let slow = Slow::taking(20);
-    let session = slow_session(&store, &access, &slow);
+    let gate = Gate::stalled(b"aaa");
+    let session = session(&store, &access, &gate);
     let mut messages = history(&session, &[id]);
-    let prepare = tokio::task::spawn_blocking(move || session.prepare_request(&mut messages, 0));
+    let start = tokio::time::Instant::now();
+    let (polls, mut pending) = watch::channel(None);
+    let prepare = tokio::task::spawn_blocking(move || {
+        DOWNLOAD_POLLS.sync_scope(polls, || session.prepare_request(&mut messages, 0))
+    });
     until_downloading(&store, 3).await;
     tokio::time::advance(Duration::from_secs(50)).await;
-    slow.entered.notified().await;
+    pending.changed().await.expect("waiting for download");
+    gate.entered.notified().await;
+    let (started, waiter) = pending.borrow_and_update().clone().unwrap();
+    assert_eq!(started - start, Duration::from_secs(50));
     tokio::time::advance(Duration::from_secs(20)).await;
+    waiter.wake();
+    pending
+        .wait_for(|poll| poll.as_ref().is_some_and(|(at, _)| *at > started))
+        .await
+        .expect("download still has time left");
+    gate.release.add_permits(1);
     assert_eq!(prepare.await.unwrap().pins.len(), 1);
+    assert_eq!(start.elapsed(), Duration::from_secs(70));
 }
 
 #[tokio::test(start_paused = true)]

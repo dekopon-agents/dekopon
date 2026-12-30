@@ -349,7 +349,8 @@ impl Drop for ActiveFile {
         tracing::dispatcher::with_default(&self.dispatch, || {
             self.span.in_scope(|| {
                 tracing::info!(
-                    "asset.id" = self.part.id,
+                    name: "http.asset.streamed",
+                    { "asset.id" = self.part.id,
                     "asset.content_type" = self.part.content_type,
                     "asset.stored" = ?self.part.stored,
                     "asset.wire" = ?self.part.wire,
@@ -365,7 +366,7 @@ impl Drop for ActiveFile {
                     "asset.sha256" = digest,
                     "error.kind" = self.failure.map(tracing::field::debug),
                     "error.offset" = self.failure.map(|_| self.cursor),
-                    outcome,
+                    outcome },
                     "http.asset.streamed"
                 );
             })
@@ -457,8 +458,6 @@ impl BufferedHttpClient {
         request: StreamedRequest,
         directory: &AssetDirectory,
     ) -> Result<StreamedResponse, HttpError> {
-        self.attempted = true;
-        self.asset_spool_failed = false;
         let index = self.evidence.len();
         let mut head = Request {
             method: request.method,
@@ -522,7 +521,7 @@ impl BufferedHttpClient {
             .await
             .map_err(|error| self.asset_error(error))?;
         let remaining = self.remaining()?;
-        let client = self.pinned_client(&prepared.host, &prepared.addresses, remaining)?;
+        let client = self.pinned_client(&prepared, remaining)?;
         let response = timeout(
             remaining,
             client
@@ -547,8 +546,7 @@ impl BufferedHttpClient {
             index,
             super::ResponseMetadata::Ordinary,
         )?;
-        let overlap = self.sent_secrets().overlap();
-        let mut window = Vec::with_capacity(CHUNK_BYTES + overlap);
+        let mut window = Vec::with_capacity(CHUNK_BYTES + self.sent_secrets().overlap());
         while let Some(chunk) = body.next().await? {
             response_bytes = response_bytes
                 .checked_add(chunk.len() as u64)
@@ -563,11 +561,9 @@ impl BufferedHttpClient {
                 ));
             }
             for bytes in chunk.chunks(CHUNK_BYTES) {
-                let clean = self
-                    .sent_secrets()
-                    .scan_stream_chunk(&mut window, bytes, overlap)
-                    .ok_or_else(echoed)?;
-                window.drain(..clean);
+                if self.sent_secrets().scan_stream_chunk(&mut window, bytes) {
+                    return Err(echoed());
+                }
                 spool = spool
                     .write(bytes.to_vec())
                     .await
@@ -724,6 +720,18 @@ impl BufferedHttpClient {
         index: usize,
         metadata: super::ResponseMetadata,
     ) -> Result<Head, HttpError> {
+        if response.status() == StatusCode::UNAUTHORIZED
+            && let Some(super::BearerIssuer::Control {
+                exchange: Some(exchange),
+                ..
+            }) = self
+                .credential
+                .as_ref()
+                .and_then(|credential| credential.assertion.as_ref())
+                .map(|assertion| &assertion.issuer)
+        {
+            exchange.unauthorized();
+        }
         let mut codings = response
             .headers()
             .get_all(reqwest::header::CONTENT_ENCODING)
@@ -763,17 +771,6 @@ impl BufferedHttpClient {
             &self.ceilings,
             grant.max_response_bytes,
         )?;
-        if self
-            .credential
-            .as_ref()
-            .is_some_and(super::BoundCredential::pushes_egress)
-            && let Some(value) = response.headers().get(super::EGRESS_RETURN_HEADER)
-        {
-            self.egress_returns.push(super::EgressReturnCapture {
-                call: index,
-                value: dekopon_core::SecretBytes::new(value.as_bytes().to_vec()),
-            });
-        }
         let mut headers = Vec::with_capacity(response.headers().len());
         for (name, value) in response.headers() {
             if !is_forbidden_response_header(name)
@@ -854,26 +851,33 @@ impl BufferedHttpClient {
     }
 
     pub(super) fn asset_error(&mut self, error: AssetIoError) -> HttpError {
-        self.asset_spool_failed = true;
-        if matches!(error, AssetIoError::OverBudget) {
-            self.asset_over_budget = true;
-        }
-        match error {
-            AssetIoError::OverBudget => http_error(
-                ErrorCode::Internal,
-                "over-budget: broker asset disk capacity exhausted",
-            ),
-            failure @ AssetIoError::TooManySpools { .. } => {
-                http_error(ErrorCode::Internal, failure.to_string())
+        use dekopon_core::SpanOutcome;
+        let internal = |message: &str| http_error(ErrorCode::Internal, message);
+        let (outcome, failure) = match error {
+            AssetIoError::OverBudget => {
+                self.asset_over_budget = true;
+                (
+                    SpanOutcome::OverLimit,
+                    internal("over-budget: broker asset disk capacity exhausted"),
+                )
+            }
+            AssetIoError::TooManySpools { .. } => {
+                (SpanOutcome::OverLimit, internal(&error.to_string()))
             }
             AssetIoError::Io { kind } => {
                 dekopon_core::error_event!(event: "http_spool_failed", class: kind);
-                http_error(ErrorCode::Internal, "broker asset spool I/O failed")
+                (
+                    SpanOutcome::Failed,
+                    internal("broker asset spool I/O failed"),
+                )
             }
-            AssetIoError::Worker => {
-                http_error(ErrorCode::Internal, "broker asset spool worker failed")
-            }
-        }
+            AssetIoError::Worker => (
+                SpanOutcome::Failed,
+                internal("broker asset spool worker failed"),
+            ),
+        };
+        self.spool_failure = Some(outcome);
+        failure
     }
 }
 
@@ -1186,20 +1190,15 @@ mod tests {
         };
         for split in 1..secret.len() {
             let mut window = Vec::new();
-            assert!(
-                sent.scan_stream_chunk(&mut window, &secret.as_bytes()[..split], secret.len() - 1)
-                    .is_some()
-            );
-            assert!(
-                sent.scan_stream_chunk(&mut window, &secret.as_bytes()[split..], secret.len() - 1)
-                    .is_none()
-            );
+            assert!(!sent.scan_stream_chunk(&mut window, &secret.as_bytes()[..split]));
+            assert!(sent.scan_stream_chunk(&mut window, &secret.as_bytes()[split..]));
         }
     }
 
     #[tokio::test]
     async fn encoded_responses_and_exhausted_spool_budgets_fail_without_leaving_files() {
         for encoding in [false, true] {
+            let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
             let root = tempfile::tempdir().unwrap();
             let response = if encoding {
                 b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_slice()
@@ -1223,6 +1222,10 @@ mod tests {
                 } else {
                     ErrorCode::Internal
                 }
+            );
+            spans.assert_outcome(
+                "http.request",
+                if encoding { "failed" } else { "over_limit" },
             );
             assert_eq!(client.asset_over_budget(), !encoding);
             assert_eq!(client.asset_spool_failed(), !encoding);
@@ -2152,7 +2155,7 @@ mod tests {
 
     fn encoded(encoding: &str, body: &[u8]) -> Vec<u8> {
         let mut response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Encoding: {encoding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Encoding: {encoding}\r\nContent-Length: {}\r\nLink: </next>; rel=next\r\nConnection: close\r\n\r\n",
             body.len()
         )
         .into_bytes();
@@ -2235,6 +2238,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_streamed_response_reports_the_answer_even_when_the_body_is_empty() {
+        for (status, word) in [
+            (200, "succeeded"),
+            (403, "refused_by_service"),
+            (404, "not_found"),
+            (429, "over_limit"),
+            (502, "failed"),
+        ] {
+            let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
+            let wire =
+                format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            fetch(Path::Stream, "POST", wire.as_bytes(), 1024, None)
+                .await
+                .unwrap();
+            spans.assert_outcome("http.request", word);
+        }
+    }
+
+    #[tokio::test]
     async fn every_delivered_body_is_decoded_or_refused_on_send_and_stream() {
         let plain = b"plain response text";
         for path in [Path::Send, Path::Stream] {
@@ -2255,6 +2277,9 @@ mod tests {
             ] {
                 let result = fetch(path, "POST", &response, 1024, None).await;
                 if let Ok((headers, _)) = &result {
+                    assert!(headers.iter().any(|header| {
+                        header.name == "link" && header.value == b"</next>; rel=next"
+                    }));
                     let codings = headers
                         .iter()
                         .filter(|header| header.name == "content-encoding")

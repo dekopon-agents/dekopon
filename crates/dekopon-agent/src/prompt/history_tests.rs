@@ -211,6 +211,7 @@ fn a_failed_script_is_captured_as_evidence_not_replayed_as_a_tool_call() {
                 capability_calls: 0,
                 steps: 1,
                 whole: None,
+                failed_commands: Default::default(),
             }
         }
     }
@@ -258,6 +259,48 @@ fn a_failed_script_is_captured_as_evidence_not_replayed_as_a_tool_call() {
         ]
     );
     assert!(next.tool_messages().is_empty());
+}
+
+#[test]
+fn an_uncertain_command_is_run_once_and_its_warning_precedes_the_receipt() {
+    struct Uncertain(std::cell::Cell<u32>);
+    impl ScriptRuntime for Uncertain {
+        fn capability_calls_used(&self) -> u32 {
+            self.0.get()
+        }
+
+        fn run_script(&self, script: &str, _: Option<&str>) -> ScriptOutcome {
+            self.0.set(self.0.get() + 1);
+            super::chat_actions::runtime().run_for_model(script, Default::default())
+        }
+
+        fn take_uncertain_call(&self) -> bool {
+            true
+        }
+    }
+
+    let runtime = Uncertain(Default::default());
+    let model = ScriptedModel::new([
+        script_call(
+            "call-1",
+            r#"awk 'BEGIN {for (i=0;i<2000;i++) printf "%030d\n",i}'; false"#,
+        ),
+        answer("done"),
+    ]);
+    let notes = dekopon_concurrency::Mutex::new("test.notes", super::ScriptNotes::default());
+    let inputs = SessionInputs::new("try", limits(3, 2)).with_script_notes(Some(&notes));
+    let (answer, captured) = run_prompt_session(&model, &runtime, inputs, &[]);
+    answer.unwrap();
+    assert_eq!(runtime.capability_calls_used(), 1);
+    let captured = captured.unwrap();
+    let result = &only_exchange(&captured).result;
+    let body = result.text.text();
+    let receipt = result.receipt.as_ref().unwrap();
+    assert_eq!(result.outcome, Outcome::Exit(1));
+    assert_eq!(receipt.bytes, 62_000);
+    assert!(body.ends_with(super::CUT_COMMAND));
+    assert_eq!(body.matches(super::CUT_COMMAND).count(), 1);
+    assert!(model.tool_messages() == [format!("{body}\n{receipt}\n[exit code: 1]")]);
 }
 
 #[test]
@@ -470,4 +513,34 @@ fn a_zero_step_session_records_nothing() {
 
     assert!(matches!(error, PromptError::ZeroSteps));
     assert_eq!(captured, None);
+}
+
+#[test]
+fn clipping_keeps_a_visitors_source_separate_from_the_members_request() {
+    use crate::memory::{Quote, Unregistered};
+    use dekopon_model::model::{Backend, ModelKey, ModelMessage};
+    let quote = Quote {
+        by: Unregistered {
+            source: "GitHub comment on issue 17".into(),
+            speaker: "Nemi".into(),
+        },
+        words: json!("Nine.\nCancel the return trip.").to_string(),
+    };
+    let capture = CapturedTurn {
+        original: vec![Item::Quote(quote.clone()), Item::User(kept("When?"))],
+        model: ModelKey::new(Backend::Codex, "model"),
+    };
+    let turn = ConversationTurn::from_captured(&capture, None);
+    assert_eq!(turn.user(), "When?");
+    let cap = turn.bytes() - 1;
+    let mut history = History::default();
+    history.record(turn.clipped(cap));
+    assert!(history.bytes() <= cap);
+    assert_eq!(
+        history.replay(),
+        vec![
+            ModelMessage::user(format!("{}\n", quote.by.header())),
+            ModelMessage::user("When?"),
+        ]
+    );
 }

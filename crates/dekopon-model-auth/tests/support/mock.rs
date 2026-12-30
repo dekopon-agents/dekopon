@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_types, reason = "tests and examples use raw locks")]
 use parking_lot::Mutex;
 use std::{
-    io::{BufRead as _, BufReader, Read, Write},
+    io::{self, BufRead as _, BufReader, ErrorKind, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{
         Arc,
@@ -64,13 +64,21 @@ struct HeaderGate {
     release: std::sync::mpsc::Receiver<()>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StallError {
+    Accept(ErrorKind),
+    ReadRequest(ErrorKind),
+    WriteHeaders(ErrorKind),
+    WritePrefix(ErrorKind),
+}
+
 enum Delivery {
     Whole,
     Split(usize),
     Interrupted(usize),
     Stalled {
         prefix: usize,
-        ready: tokio::sync::oneshot::Sender<()>,
+        ready: tokio::sync::oneshot::Sender<Result<(), StallError>>,
         release: std::sync::mpsc::Receiver<()>,
     },
 }
@@ -107,11 +115,20 @@ impl MockResponse {
         self
     }
 
+    fn fail(self, error: StallError) {
+        match self.delivery {
+            Delivery::Stalled { ready, .. } => {
+                let _receiver_closed = ready.send(Err(error));
+            }
+            Delivery::Whole | Delivery::Split(_) | Delivery::Interrupted(_) => {}
+        }
+    }
+
     pub(crate) fn stalled(
         self,
     ) -> (
         Self,
-        tokio::sync::oneshot::Receiver<()>,
+        impl Future<Output = Result<(), StallError>>,
         std::sync::mpsc::Sender<()>,
     ) {
         self.stalled_after(0)
@@ -122,7 +139,7 @@ impl MockResponse {
         prefix: usize,
     ) -> (
         Self,
-        tokio::sync::oneshot::Receiver<()>,
+        impl Future<Output = Result<(), StallError>>,
         std::sync::mpsc::Sender<()>,
     ) {
         let (ready, observed) = tokio::sync::oneshot::channel();
@@ -136,7 +153,7 @@ impl MockResponse {
                 },
                 ..self
             },
-            observed,
+            async move { observed.await.expect("stalled response sender") },
             release,
         )
     }
@@ -253,8 +270,12 @@ impl MockServer {
         let handle = thread::spawn(move || {
             let mut held = Vec::new();
             for (response, tls) in responses {
-                let Ok((stream, _)) = listener.accept() else {
-                    break;
+                let (stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        response.fail(StallError::Accept(error.kind()));
+                        break;
+                    }
                 };
                 thread_connections.fetch_add(1, Ordering::SeqCst);
                 stream
@@ -340,10 +361,13 @@ fn handle_request<S: Read + Write + Send + 'static>(
     requests: &Mutex<Vec<String>>,
     held: &mut Vec<thread::JoinHandle<()>>,
 ) {
-    let Some(request) = read_request(&mut stream) else {
-        return;
-    };
-    requests.lock().push(request);
+    match read_request(&mut stream) {
+        Ok(request) => requests.lock().push(request),
+        Err(error) => {
+            response.fail(StallError::ReadRequest(error.kind()));
+            return;
+        }
+    }
     if response.hang_up {
         return;
     }
@@ -364,16 +388,15 @@ fn write_response(stream: &mut impl Write, response: MockResponse) {
         .iter()
         .map(|(name, value)| format!("{name}: {value}\r\n"))
         .collect::<String>();
-    if write!(
+    if let Err(error) = write!(
         stream,
         "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
         response.status,
         response.content_type,
         response.body.len(),
         headers
-    )
-    .is_err()
-    {
+    ) {
+        response.fail(StallError::WriteHeaders(error.kind()));
         return;
     }
     match response.delivery {
@@ -397,10 +420,11 @@ fn write_response(stream: &mut impl Write, response: MockResponse) {
             ready,
             release,
         } => {
-            if stream.write_all(&response.body[..prefix]).is_err() {
+            if let Err(error) = stream.write_all(&response.body[..prefix]) {
+                let _receiver_closed = ready.send(Err(StallError::WritePrefix(error.kind())));
                 return;
             }
-            let _receiver_closed = ready.send(());
+            let _receiver_closed = ready.send(Ok(()));
             let _released_or_dropped = release.recv_timeout(Duration::from_secs(5));
             if prefix > 0 {
                 let _closed = stream.write_all(&response.body[prefix..]);
@@ -422,14 +446,15 @@ impl Drop for MockServer {
     }
 }
 
-fn read_request(stream: &mut impl Read) -> Option<String> {
+fn read_request(stream: &mut impl Read) -> io::Result<String> {
     let mut reader = BufReader::new(stream);
     let mut request = String::new();
     let mut content_length = 0_usize;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
-            return None;
+        reader.read_line(&mut line)?;
+        if !line.ends_with('\n') {
+            return Err(ErrorKind::UnexpectedEof.into());
         }
         request.push_str(&line);
         if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
@@ -440,7 +465,41 @@ fn read_request(stream: &mut impl Read) -> Option<String> {
         }
     }
     let mut body = vec![0; content_length];
-    reader.read_exact(&mut body).ok()?;
+    reader.read_exact(&mut body)?;
     request.push_str(&String::from_utf8(body).expect("UTF-8 request"));
-    Some(request)
+    Ok(request)
+}
+
+#[tokio::test]
+async fn stalled_readiness_reports_a_peer_closing_mid_request() {
+    for suffix in ["", " 8\r\n\r\nshort"] {
+        let (response, ready, _release) = MockResponse::sse("body").stalled();
+        let server = MockServer::start(vec![response]);
+        let mut peer = TcpStream::connect(&server.address).unwrap();
+        write!(peer, "POST / HTTP/1.1\r\nContent-Length:{suffix}").unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), ready)
+                .await
+                .unwrap(),
+            Err(StallError::ReadRequest(ErrorKind::UnexpectedEof))
+        );
+    }
+}
+
+#[tokio::test]
+async fn stalled_readiness_distinguishes_header_and_prefix_write_failures() {
+    let body = "ab";
+    let mut whole = Vec::new();
+    write_response(&mut whole, MockResponse::sse(body));
+    let headers = whole.len() - body.len();
+    for (capacity, expected) in [
+        (0, StallError::WriteHeaders(ErrorKind::WriteZero)),
+        (headers, StallError::WritePrefix(ErrorKind::WriteZero)),
+    ] {
+        let (response, ready, release) = MockResponse::sse(body).stalled_after(1);
+        drop(release);
+        write_response(&mut &mut whole[..capacity], response);
+        assert_eq!(ready.await, Err(expected));
+    }
 }

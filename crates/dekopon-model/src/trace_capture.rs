@@ -32,7 +32,10 @@ impl TraceCapture {
         assert_eq!(self.field("model.backend"), Some(format!("{backend:?}")));
         assert_eq!(self.field("model.dialect"), Some(format!("{dialect:?}")));
         assert_eq!(self.field("outcome").as_deref(), Some("\"succeeded\""));
-        assert_eq!(self.field("http.status").as_deref(), Some("200"));
+        assert_eq!(
+            self.field("http.response.status_code").as_deref(),
+            Some("200")
+        );
         for field in [
             "timing.total_ms",
             "timing.headers_ms",
@@ -102,31 +105,127 @@ impl opentelemetry_sdk::trace::SpanExporter for Exported {
     }
 }
 
+pub(crate) fn exported(span: &opentelemetry_sdk::trace::SpanData, key: &str) -> Vec<String> {
+    span.attributes
+        .iter()
+        .filter(|attribute| attribute.key.as_str() == key)
+        .map(|attribute| attribute.value.to_string())
+        .collect()
+}
+
+#[track_caller]
+pub(crate) fn assert_http_outcome(
+    span: &opentelemetry_sdk::trace::SpanData,
+    http_status: u16,
+    outcome: &str,
+    status: opentelemetry::trace::Status,
+) {
+    assert_eq!(exported(span, "outcome"), [outcome]);
+    assert_eq!(span.status, status);
+    assert_eq!(
+        exported(span, "http.response.status_code"),
+        [http_status.to_string()]
+    );
+}
+
 pub(crate) async fn exported_model_span<F: std::future::Future>(
     operation: F,
 ) -> (F::Output, opentelemetry_sdk::trace::SpanData) {
-    use opentelemetry::trace::TracerProvider as _;
-    use tracing::instrument::WithSubscriber as _;
-    let exported = Exported::default();
-    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
-        .with_simple_exporter(exported.clone())
-        .build();
-    let subscriber = tracing_subscriber::registry().with(
-        tracing_opentelemetry::layer()
-            .with_error_events_to_status(false)
-            .with_tracer(provider.tracer("model-test")),
-    );
-    let output = operation.with_subscriber(subscriber).await;
-    provider.force_flush().unwrap();
-    let mut spans = exported.0.lock();
-    let position = spans
-        .iter()
-        .position(|span| span.name == "model.complete")
-        .expect("model.complete exported");
-    let span = spans.swap_remove(position);
-    drop(spans);
-    provider.shutdown().unwrap();
-    (output, span)
+    TraceCapture::default().export(operation).await
+}
+
+impl TraceCapture {
+    pub(crate) async fn export<F: std::future::Future>(
+        &self,
+        operation: F,
+    ) -> (F::Output, opentelemetry_sdk::trace::SpanData) {
+        let (output, attempts) = self.export_attempts(operation).await;
+        (
+            output,
+            attempts
+                .into_iter()
+                .next()
+                .expect("model.complete exported"),
+        )
+    }
+
+    pub(crate) async fn export_attempts<F: std::future::Future>(
+        &self,
+        operation: F,
+    ) -> (F::Output, Vec<opentelemetry_sdk::trace::SpanData>) {
+        use opentelemetry::trace::TracerProvider as _;
+        use tracing::instrument::WithSubscriber as _;
+        let exported = Exported::default();
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_simple_exporter(exported.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry().with(self.clone()).with(
+            tracing_opentelemetry::layer()
+                .with_error_events_to_status(false)
+                .with_tracer(provider.tracer("model-test")),
+        );
+        let output = operation.with_subscriber(subscriber).await;
+        provider.force_flush().unwrap();
+        provider.shutdown().unwrap();
+        let mut spans = std::mem::take(&mut *exported.0.lock());
+        spans.retain(|span| span.name == "model.complete");
+        (output, spans)
+    }
+}
+
+pub(crate) fn assert_answer(
+    span: &opentelemetry_sdk::trace::SpanData,
+    backend: &str,
+    provider: &str,
+    (name, model): (&str, &str),
+    tokens: &[(&str, i64)],
+) {
+    use opentelemetry::Value;
+    let field = |key| {
+        span.attributes
+            .iter()
+            .find(|attribute| attribute.key.as_str() == key)
+            .map(|attribute| &attribute.value)
+    };
+    assert_eq!(span.span_kind, opentelemetry::trace::SpanKind::Client);
+    for (key, value) in [
+        ("model.name", name),
+        ("model.backend", backend),
+        ("gen_ai.provider.name", provider),
+        ("gen_ai.operation.name", "chat"),
+        ("gen_ai.request.model", model),
+    ] {
+        assert_eq!(
+            field(key),
+            Some(&Value::String(value.to_owned().into())),
+            "{key}"
+        );
+    }
+    assert_eq!(field("http.response.status_code"), Some(&Value::I64(200)));
+    for key in [
+        "model",
+        "model.returned",
+        "model.effort",
+        "generation.max_output_tokens",
+        "generation.temperature",
+        "generation.top_p",
+        "usage.input_tokens",
+        "usage.output_tokens",
+        "usage.cached_input_tokens",
+        "usage.cache_write_tokens",
+        "usage.reasoning_output_tokens",
+        "http.status",
+    ] {
+        assert_eq!(field(key), None, "{key}");
+    }
+    for (key, expected) in tokens {
+        assert_eq!(field(key), Some(&Value::I64(*expected)), "{key}");
+    }
+    let counts = span.attributes.iter().filter(|attribute| {
+        let key = attribute.key.as_str();
+        key.starts_with("gen_ai.usage.") || key == "usage.total_tokens"
+    });
+    assert_eq!(counts.count(), tokens.len());
 }
 
 pub(crate) fn assert_tool_options(

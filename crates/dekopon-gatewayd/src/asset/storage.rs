@@ -26,7 +26,7 @@ impl Refill {
             | AssetSourceRef::Discord { .. }
             | AssetSourceRef::Telegram { .. }
             | AssetSourceRef::WhatsApp { .. } => Self::Platform,
-            AssetSourceRef::Generated { .. } | AssetSourceRef::Local { .. } => Self::None,
+            AssetSourceRef::Generated { .. } => Self::None,
         }
     }
 }
@@ -78,6 +78,10 @@ pub(crate) struct ChatFile {
 }
 
 impl ChatFile {
+    pub(crate) fn bytes(&self) -> usize {
+        size_of::<Self>() + self.stem.len()
+    }
+
     pub(crate) fn new(stem: String, id: u64, arrived: Duration) -> Self {
         Self {
             stem,
@@ -112,6 +116,10 @@ impl Sought {
             },
             continuity: key.continuity,
         }
+    }
+
+    pub(super) fn file(self) -> ChatFile {
+        self.key.file
     }
 
     fn finds(&self, stored: &StoredKey) -> bool {
@@ -295,7 +303,7 @@ impl Retention {
     pub(super) fn report_startup(&self) -> Result<(), BlobError> {
         if let Some(dir) = &self.dir {
             let stats = rustix::fs::statvfs(dir).map_err(io::Error::from)?;
-            tracing::info!(target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.store_started",
+            tracing::info!(name: "gateway.asset.store_started", target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.store_started",
                 asset.store.path = %dir.display(), asset.store.free_bytes = stats.f_bavail.saturating_mul(stats.f_frsize),
                 asset.store.budget_bytes = self.budget }, "gateway.asset.store_started");
         }
@@ -332,7 +340,7 @@ impl Retention {
     }
 
     pub(super) fn miss(&self, id: u64, bytes: usize, reason: &'static str) {
-        tracing::info!(target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.retention_miss",
+        tracing::info!(name: "gateway.asset.retention_miss", target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.retention_miss",
             asset.id = id, asset.bytes = bytes, asset.budget = self.budget, reason }, "gateway.asset.retention_miss");
     }
 
@@ -408,7 +416,7 @@ impl Retention {
             | BlobError::Unknown
             | BlobError::Reclaimed
             | BlobError::Unauthorized => {
-                tracing::info!(target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.retention_miss",
+                tracing::info!(name: "gateway.asset.retention_miss", target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.retention_miss",
                     asset.id = asset.id, asset.bytes = asset.size.unwrap_or_default(), asset.budget = self.budget,
                     reason = "storage", error = %error }, "gateway.asset.retention_miss");
             }
@@ -426,7 +434,7 @@ impl Retention {
             BlobError::TooLarge | BlobError::Disabled | BlobError::Capacity => (),
         }
         let reason = self.failure(asset.size.unwrap_or_default() as usize, error);
-        tracing::info!(target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.store_failed",
+        tracing::info!(name: "gateway.asset.store_failed", target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.store_failed",
             reason = reason.label(), asset.bytes = asset.size.unwrap_or_default(),
             asset.store.bytes = self.bytes, asset.store.budget_bytes = self.budget }, "gateway.asset.store_failed");
         let sought = Sought::of(key, asset);
@@ -501,7 +509,7 @@ impl Retention {
     }
 
     pub(super) fn refetch(&self, outcome: RefetchOutcome) {
-        tracing::info!(target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.refetch",
+        tracing::info!(name: "gateway.asset.refetch", target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.refetch",
             outcome = outcome.label(), asset.store.bytes = self.bytes,
             asset.store.budget_bytes = self.budget }, "gateway.asset.refetch");
     }
@@ -547,7 +555,7 @@ impl Retention {
                 Refill::Platform => "inbound",
                 Refill::None => "generated",
             };
-            tracing::info!(target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.evicted",
+            tracing::info!(name: "gateway.asset.evicted", target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.evicted",
                 asset.origin = origin, asset.bytes = bytes, asset.store.bytes = self.bytes,
                 asset.store.budget_bytes = self.budget }, "gateway.asset.evicted");
         }

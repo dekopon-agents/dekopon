@@ -18,6 +18,7 @@ use dekopon_shell::{
     JobControl, JobRefusal, JobSeed, JobWait, ProbeRun, RunCall, RunResult, ScriptOutcome,
     StartedSeed, Streams,
 };
+use dekopon_test_support::ExportedSpans;
 use parking_lot::Mutex;
 use tracing::{field::Visit, span};
 use tracing_subscriber::{
@@ -39,6 +40,7 @@ struct Provider {
     sizes: Mutex<Vec<usize>>,
     dropped: Mutex<Vec<u64>>,
     waiting: Option<WaitingJob>,
+    start_during_call: Option<&'static str>,
     endless: Option<EndlessJob>,
 }
 
@@ -112,6 +114,9 @@ impl CapabilityInvoker for Provider {
 
     fn command_words(&self) -> Vec<String> {
         [
+            "gh",
+            "git",
+            "rg",
             "upper",
             "hold",
             "late",
@@ -120,6 +125,7 @@ impl CapabilityInvoker for Provider {
             "nested-call",
             "nested-steps",
             "own-script",
+            "wait-note",
         ]
         .map(str::to_owned)
         .into()
@@ -141,7 +147,42 @@ impl CapabilityInvoker for Provider {
             .lock()
             .push(call.argv.iter().map(|arg| arg.to_string().len()).sum());
         let _effect = tracing::info_span!("provider.effect", word = call.word).entered();
+        if let Some(script) = self.start_during_call {
+            assert_eq!(tree.calls().used(), 1);
+            let started =
+                interpreter(*tree.limits()).run_with_tree(&format!("{script} &"), self, tree);
+            assert_eq!(started.output, "[1]");
+        }
         let result = match call.word.as_str() {
+            "gh" | "git" | "rg" => match call.argv.first().map(ToString::to_string).as_deref() {
+                Some("denied") => CapabilityCallResult::Denied {
+                    reason: "policy".into(),
+                },
+                Some("failed") => CapabilityCallResult::Failed {
+                    error: "trap".into(),
+                    detail: None,
+                },
+                Some("pipe") => {
+                    return dekopon_shell::render_command(
+                        streams,
+                        "first\nsecond\n",
+                        "closed".into(),
+                        141,
+                    );
+                }
+                Some("nomatch") => {
+                    return dekopon_shell::render_command(streams, "", String::new(), 1);
+                }
+                Some("ok") => CapabilityCallResult::SucceededWithStderr("warning".into()),
+                arg => CapabilityCallResult::Exited {
+                    status: match arg {
+                        Some("X") | None => 3.try_into().unwrap(),
+                        Some(code) => code.parse().unwrap(),
+                    },
+                    stderr: "error\n".into(),
+                },
+            },
+            "usage" => return dekopon_shell::render_command(streams, "", "usage error".into(), 2),
             "upper" => {
                 let mut text = call
                     .argv
@@ -184,6 +225,11 @@ impl CapabilityInvoker for Provider {
                 writeln!(stdout, "{taken} taken").unwrap();
                 CapabilityCallResult::Succeeded
             }
+            "wait-note" => {
+                let expected = call.argv[0].to_string();
+                within(|| self.notes.lock().iter().any(|(note, _)| note == &expected));
+                CapabilityCallResult::Succeeded
+            }
             "own-script" => {
                 let script = call.argv[0].to_string();
                 let child = Interpreter::new(*tree.limits(), tree.shell_threads().clone())
@@ -197,12 +243,17 @@ impl CapabilityInvoker for Provider {
                 let path = call.argv.last().unwrap().to_string();
                 if path == "busy.md" {
                     return RunResult::NotRun(CapabilityCallResult::Exited {
-                        status: std::num::NonZeroU8::MIN,
+                        status: std::num::NonZeroU8::new(75).unwrap(),
                         stderr: "out of memory".to_owned(),
                     });
                 }
-                if path == "held.md" || path == "lost.md" {
-                    while path == "held.md" && tree.check_active().is_ok() {
+                if path == "lost.md" {
+                    return RunResult::Uncertain(CapabilityCallResult::Unanswered {
+                        reason: "it may have completed".to_owned(),
+                    });
+                }
+                if path == "held.md" {
+                    while tree.check_active().is_ok() {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     return RunResult::Uncertain(CapabilityCallResult::Denied {
@@ -361,6 +412,97 @@ fn a_script_its_commands_and_a_providers_own_script_are_one_trace() {
     );
 }
 
+fn assert_command_times(spans: &ExportedSpans, outcome: &str, commands: &[(&str, Option<&str>)]) {
+    let script = spans.find("shell.script", &[]).unwrap();
+    let command = |name: &str| {
+        spans
+            .find(
+                "shell.command",
+                &[("shell.command.name", name), ("outcome", outcome)],
+            )
+            .unwrap_or_else(|| panic!("missing {outcome} command {name}"))
+    };
+    for &(name, parent) in commands {
+        let child = command(name);
+        let enclosing = parent.map(command);
+        let enclosing = enclosing.as_ref().unwrap_or(&script);
+        assert_eq!(
+            child.parent_span_id,
+            enclosing.span_context.span_id(),
+            "{name}"
+        );
+        assert!(enclosing.start_time <= child.start_time, "{name}");
+        assert!(
+            child.end_time <= enclosing.end_time,
+            "{name} outlasted {}",
+            parent.unwrap_or("shell.script")
+        );
+    }
+}
+
+#[test]
+fn a_search_without_matches_is_an_ordinary_nonzero_exit() {
+    let (spans, _guard) = ExportedSpans::install();
+    assert_eq!(check("rg nomatch notes.md").exit_code, ExitCode::FAILURE);
+    spans.assert_outcome("shell.command", "exited_nonzero");
+    spans.assert_outcome("shell.script", "exited_nonzero");
+    assert_command_times(&spans, "exited_nonzero", &[("rg", None)]);
+}
+
+#[test]
+fn a_script_span_lasts_for_its_sleep_command() {
+    let (spans, _guard) = ExportedSpans::install();
+    assert_eq!(check("sleep 2").exit_code, ExitCode::SUCCESS);
+    let script = spans.find("shell.script", &[]).unwrap();
+    let duration = script.end_time.duration_since(script.start_time).unwrap();
+    assert!(duration >= Duration::from_secs(2), "{duration:?}");
+    assert_command_times(&spans, "succeeded", &[("sleep", None)]);
+}
+
+#[test]
+fn a_function_span_lasts_through_its_child() {
+    let (spans, _guard) = ExportedSpans::install();
+    assert_eq!(check("f() { sleep 1; }; f").exit_code, ExitCode::SUCCESS);
+    assert_command_times(&spans, "succeeded", &[("sleep", Some("f")), ("f", None)]);
+}
+
+#[test]
+fn a_loop_span_lasts_through_its_child() {
+    let (spans, _guard) = ExportedSpans::install();
+    assert_eq!(
+        check("for x in 1; do sleep 1; done | cat").exit_code,
+        ExitCode::SUCCESS
+    );
+    assert_command_times(
+        &spans,
+        "succeeded",
+        &[
+            ("sleep", Some("{ ...; }")),
+            ("{ ...; }", None),
+            ("cat", None),
+        ],
+    );
+}
+
+#[test]
+fn a_deadline_closes_command_spans_before_their_parents() {
+    let (spans, _guard) = ExportedSpans::install();
+    let limits = Limits {
+        timeout: Duration::from_millis(700),
+        ..Limits::default()
+    };
+    let outcome = check_with(
+        "echo ready; f() { jq -n 'def f: f; f'; }; f",
+        limits,
+        &Provider::default(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::TIMEOUT, "{outcome:?}");
+    spans.assert_outcome("shell.script", "timed_out");
+    spans.assert_outcome("shell.command", "timed_out");
+    assert_command_times(&spans, "succeeded", &[("echo", None)]);
+    assert_command_times(&spans, "timed_out", &[("jq", Some("f")), ("f", None)]);
+}
+
 #[test]
 fn a_check_past_its_time_limit_leaves_nothing_running_and_closes_its_spans() {
     let limits = Limits {
@@ -394,7 +536,7 @@ fn a_check_past_its_time_limit_leaves_nothing_running_and_closes_its_spans() {
                 .iter()
                 .find(|(path, _)| path.last().is_some_and(|last| last == name))
                 .unwrap_or_else(|| panic!("{script}: no {name} in {spans:?}"));
-            assert_eq!(fields["outcome"], "timed-out", "{script}: {name}");
+            assert_eq!(fields["outcome"], "timed_out", "{script}: {name}");
         }
     }
     let listed = std::process::Command::new("ps")
@@ -423,24 +565,24 @@ fn a_check_past_its_time_limit_leaves_nothing_running_and_closes_its_spans() {
 
 #[test]
 fn a_stop_ends_the_check_and_names_the_command_it_cut_off() {
-    let (stop, signal) = CancelSignal::pair();
-    let provider = Provider {
-        cancelled: vec![signal],
-        ..Provider::default()
-    };
-    let outcome = std::thread::scope(|scope| {
-        let check = scope.spawn(|| check_with("echo said; hold", Limits::default(), &provider));
-        while provider.sizes.lock().is_empty() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        stop.cancel();
-        check.join().unwrap()
-    });
-    assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
-    assert_eq!(
-        outcome.output,
-        "said\nprobe.upper: denied: stopped while running; it may have completed\ndekopon-shell: script cancelled"
-    );
+    for script in ["echo said; hold", "echo said; x=$(hold); echo no"] {
+        let (stop, signal) = CancelSignal::pair();
+        let provider = Provider {
+            cancelled: vec![signal],
+            ..Provider::default()
+        };
+        let outcome = std::thread::scope(|scope| {
+            let check = scope.spawn(|| check_with(script, Limits::default(), &provider));
+            within(|| !provider.sizes.lock().is_empty());
+            stop.cancel();
+            check.join().unwrap()
+        });
+        assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
+        assert_eq!(
+            outcome.output,
+            "said\nprobe.upper: stopped while running; it may have completed\ndekopon-shell: script cancelled"
+        );
+    }
 }
 
 #[test]
@@ -463,13 +605,15 @@ fn a_file_read_cut_off_while_running_is_traced_as_stopped_and_not_as_denied() {
     let whole = Limits::default().timeout;
     let read = |outcome: &str| (outcome.to_owned(), "126".to_owned());
 
-    assert_eq!(
-        traced_read("held.md", Duration::from_millis(700), &Provider::default()),
-        read("timed-out")
-    );
+    for operand in ["held.md", "< held.md"] {
+        assert_eq!(
+            traced_read(operand, Duration::from_millis(700), &Provider::default()),
+            read("timed_out")
+        );
+    }
     assert_eq!(
         traced_read("lost.md", whole, &Provider::default()),
-        read("denied")
+        ("outcome_unknown".to_owned(), "5".to_owned())
     );
 
     let (stop, signal) = CancelSignal::pair();
@@ -499,10 +643,13 @@ fn text_over_the_message_limit_still_goes_through_a_pipe() {
 #[test]
 fn an_answer_over_the_message_limit_says_the_command_ran() {
     let outcome = check("huge");
-    assert_eq!(outcome.exit_code, ExitCode::DENIED);
-    assert!(
-        outcome.output.contains("it ran, but its answer is over"),
-        "{outcome:?}"
+    assert_eq!(outcome.exit_code, ExitCode::UNCERTAIN);
+    assert_eq!(
+        outcome.output,
+        format!(
+            "probe.upper: it ran, but its answer is over the {}-byte limit for one message; do not run it again to see it",
+            dekopon_broker_protocol::DEFAULT_MAX_FRAME_BYTES
+        )
     );
     assert_eq!(outcome.capability_calls, 1);
 }
@@ -592,7 +739,7 @@ fn a_command_the_gateway_cannot_start_stops_the_check_before_a_later_stage_answe
             &Provider::default(),
         );
         drop(held);
-        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{outcome:?}");
+        assert_eq!(outcome.exit_code, ExitCode::TEMPORARY, "{outcome:?}");
         assert!(
             outcome.output.starts_with("said\ndekopon-shell: all "),
             "{outcome:?}"
@@ -613,6 +760,77 @@ fn a_command_the_gateway_cannot_start_stops_the_check_before_a_later_stage_answe
             ),
             "{refused}"
         );
+    }
+}
+
+#[test]
+fn a_later_call_refusal_preserves_filtered_answers() {
+    let limits = Limits::default();
+    let shell = interpreter(limits);
+    let lines = "for i in 3 1 2; do upper $i; echo; done";
+    let partial = "for i in 3 1 2; do upper $i; done";
+    for (producer, filter, expected) in [
+        (lines, "sort", "1\n3\n"),
+        (lines, "tail -n 20", "3\n1\n"),
+        (lines, "jq -s -c .", "[3,1]\n"),
+        (partial, "sed 's/^/got:/'", "got:31"),
+        (partial, "{ read -r line; echo got:$line; }", "got:31\n"),
+    ] {
+        let script = format!("{producer} | {filter}");
+        let provider = Provider::default();
+        let tree = TreeContext::new(limits, CallBudget::new(2), shell_threads());
+        let outcome = shell.run_with_tree(&script, &provider, &tree);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
+        assert_eq!(provider.sizes.lock().len(), 2, "{script}");
+        assert_eq!(tree.calls().used(), 2, "{script}");
+        assert_eq!(
+            outcome.output,
+            format!("{expected}dekopon-shell: the turn's capability-call budget of 2 is spent"),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn a_pipeline_stage_collecting_a_finished_job_at_its_limit_keeps_the_failure() {
+    let limits = Limits {
+        max_capability_calls: 1,
+        ..Limits::default()
+    };
+    let outcome = interpreter(limits).run(
+        "{ { gh X 2>/dev/null | jq .; echo done; } & upper more; } | cat",
+        &Provider::default(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{outcome:?}");
+    assert_eq!(
+        outcome.failed_commands.line().as_deref(),
+        Some("[failed, script continued: job 1: gh exit 3]"),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_refused_file_read_preserves_finished_job_output_through_the_pipeline() {
+    let limits = Limits {
+        max_capability_calls: 1,
+        ..Limits::default()
+    };
+    for (producer, expected) in [
+        ("upper first > out; { echo done & cat notes.md; }", "done\n"),
+        ("{ upper first & cat notes.md; }", "FIRST"),
+    ] {
+        let provider = Provider::default();
+        let script = format!("{producer} | cat | sed 's/^/got:/'");
+        let outcome = check_with(&script, limits, &provider);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
+        assert_eq!(
+            outcome.output,
+            format!(
+                "got:{expected}no background slots here, so this job runs in the foreground\n[1]\ndekopon-shell: the turn's capability-call budget of 1 is spent"
+            ),
+            "{script}"
+        );
+        assert_eq!(provider.sizes.lock().len(), 1, "{script}");
     }
 }
 
@@ -812,7 +1030,7 @@ fn a_process_that_ignores_a_stop_is_killed_and_the_gateway_says_the_script_ended
         });
         assert_eq!(
             outcome.output,
-            "said\nprobe.upper: denied: stopped while running; it may have completed\ndekopon-shell: script cancelled"
+            "said\nprobe.upper: stopped while running; it may have completed\ndekopon-shell: script cancelled"
         );
         assert_eq!(outcome.exit_code, ExitCode::CANCELLED);
         assert!(took >= Duration::from_secs(1), "{took:?}");
@@ -877,6 +1095,54 @@ fn job_of(script: &str) -> (Provider, StartedSeed, TreeContext) {
     (provider, job, tree)
 }
 
+fn check_last_call(script: &'static str, expected: &str) {
+    for (first, exit, used) in [
+        ("upper first", ExitCode::SUCCESS, 1),
+        ("cat lost.md", ExitCode::UNCERTAIN, 1),
+        ("usage", ExitCode::SYNTAX, 0),
+        ("cat busy.md", ExitCode::TEMPORARY, 0),
+    ] {
+        let limits = Limits::default();
+        let tree = TreeContext::new(limits, CallBudget::new(1), shell_threads());
+        let holder = Provider {
+            waiting: Some(WaitingJob::default()),
+            start_during_call: Some(script),
+            ..Provider::default()
+        };
+        let outcome = interpreter(limits).run_with_tree(first, &holder, &tree);
+        assert_eq!(outcome.exit_code, exit, "{first}: {outcome:?}");
+        assert_eq!(tree.calls().used(), used, "{first}");
+
+        let job = holder.waiting.unwrap().0.into_inner().unwrap();
+        let provider = Provider::default();
+        let outcome = job.run(&provider, &tree);
+        let output = outcome.output.render();
+        if used == 0 {
+            assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{first}: {output}");
+            assert_eq!(output, expected);
+            assert_eq!(provider.sizes.lock().len(), 1);
+        } else {
+            assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{first}: {output}");
+            assert_eq!(
+                output,
+                "dekopon-shell: the turn's capability-call budget of 1 is spent"
+            );
+            assert!(provider.sizes.lock().is_empty());
+        }
+        assert_eq!(tree.calls().used(), 1, "{first}");
+    }
+}
+
+#[test]
+fn a_jobs_command_can_use_the_last_call_returned_after_it_started() {
+    check_last_call("upper second", "SECOND");
+}
+
+#[test]
+fn a_jobs_file_operand_can_use_the_last_call_returned_after_it_started() {
+    check_last_call("cat notes.md", "old");
+}
+
 #[test]
 fn a_job_and_its_providers_script_are_one_process_killed_if_it_ignores_a_stop() {
     let name = "a_job_and_its_providers_script_are_one_process_killed_if_it_ignores_a_stop";
@@ -904,6 +1170,14 @@ fn a_job_and_its_providers_script_are_one_process_killed_if_it_ignores_a_stop() 
         );
         assert!(took >= Duration::from_secs(1), "{took:?}");
     });
+}
+
+#[test]
+fn a_job_reports_an_unanswered_command_and_its_status() {
+    let (provider, job, tree) = job_of("cat lost.md");
+    let outcome = job.run(&provider, &tree);
+    assert_eq!(outcome.exit_code.get(), 5);
+    assert_eq!(outcome.output.render(), "cat: fs: it may have completed");
 }
 
 #[test]
@@ -969,9 +1243,22 @@ fn an_append_in_a_scripts_own_process_stops_when_its_read_never_ran() {
     );
     assert_eq!(
         outcome.output,
-        "`>> busy.md` did not run: out of memory; a name that isn't in the workspace starts empty\n1\ncat: out of memory"
+        "`>> busy.md` did not run: out of memory; a name that isn't in the workspace starts empty\n75\ncat: out of memory"
     );
     assert_eq!(outcome.capability_calls, 0, "{outcome:?}");
+}
+
+#[test]
+fn the_model_sees_both_streams_in_order_but_a_providers_pipe_reads_only_child_stdout() {
+    let script = "echo first; echo warning >&2; echo last";
+    let shell = interpreter(Limits::default());
+    let model = shell.run(script, &Provider::default());
+    assert_eq!(model.output, "first\nwarning\nlast");
+
+    let (provider, job, tree) = job_of(&format!("own-script '{script}' | cat"));
+    let outcome = job.run(&provider, &tree);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(outcome.output.render(), "first\nlast");
 }
 
 #[test]
@@ -1018,4 +1305,352 @@ fn a_script_that_ends_as_it_is_killed_says_so_once() {
         );
         assert_eq!(outcome.exit_code, ExitCode::TIMEOUT);
     }
+}
+
+#[test]
+fn xargs_continues_after_provider_failures_and_preserves_their_diagnostics() {
+    for (script, output) in [
+        ("echo 127 ok | xargs gh", "error\nwarning"),
+        (
+            "echo denied ok | xargs gh",
+            "probe.upper: denied: policy\nwarning",
+        ),
+        ("echo busy.md notes.md | xargs fs", "old\nout of memory"),
+    ] {
+        let provider = Provider::default();
+        let outcome = check_with(script, Limits::default(), &provider);
+        assert_eq!(outcome.exit_code.get(), 123, "{script}: {outcome:?}");
+        assert_eq!(outcome.output, output, "{script}");
+        assert_eq!(provider.sizes.lock().len(), 2, "{script}");
+    }
+}
+
+#[test]
+fn xargs_stopping_on_255_is_a_failure_in_the_command_group_and_script() {
+    let (outcome, spans) = traced(|| check("echo 255 ok | { xargs gh; }"));
+    assert_eq!(outcome.exit_code, ExitCode::XargsStopped);
+    assert_eq!(outcome.output, "error");
+    assert_eq!(outcome.capability_calls, 1);
+    for name in [
+        "shell.command:xargs",
+        "shell.command:{ ...; }",
+        "shell.script:",
+    ] {
+        let (_, fields) = spans
+            .iter()
+            .find(|(path, _)| path.last().is_some_and(|last| last == name))
+            .unwrap_or_else(|| panic!("no {name} in {spans:?}"));
+        assert_eq!(fields["outcome"], "exited_nonzero", "{name}");
+    }
+}
+
+#[test]
+fn only_noisy_provider_failures_neither_tested_nor_returned_are_named() {
+    let gh = Some("[failed, script continued: gh exit 3]");
+    for (script, exit, output, line) in [
+        ("gh X | jq .", 0, "error", gh),
+        ("gh X; echo done", 0, "error\ndone", gh),
+        ("gh X 2>/dev/null | head", 0, "", gh),
+        ("gh X 2>err; cat err", 0, "error", gh),
+        ("gh X; s=$?; echo $s", 0, "error\n3", gh),
+        (r#"x=$(gh X); echo "$x""#, 0, "error\n", gh),
+        (r#"echo "<$(gh X 2>&1)>""#, 0, "<error>", gh),
+        ("true && gh X; echo done", 0, "error\ndone", gh),
+        ("f() { gh X; echo; }; f || true", 0, "error\n", gh),
+        ("gh X | jq . || true", 0, "error", gh),
+        ("gh X || true", 0, "error", None),
+        ("gh X && echo ok", 3, "error", None),
+        ("gh X && echo ok; true", 0, "error", None),
+        ("if gh X; then :; fi", 0, "error", None),
+        ("while ! gh X; do break; done", 0, "error", None),
+        ("while gh X; do break; done", 0, "error", None),
+        ("until gh X; do break; done", 0, "error", None),
+        ("! gh X", 0, "error", None),
+        ("x=$(gh X) || echo none", 0, "error\nnone", None),
+        ("f() { gh X; }; f || true", 0, "error", None),
+        ("gh X", 3, "error", None),
+        ("gh X; exit", 3, "error", None),
+        ("gh X; exit 3", 3, "error", gh),
+        ("f() { gh X; return; }; f || true", 0, "error", None),
+        ("gh X; true && exit", 0, "error", gh),
+        ("i=0; while ((i++ < 1)); do gh X; done", 3, "error", None),
+        (
+            "set -e; gh X; echo",
+            3,
+            "error\ndekopon-shell: command failed with status 3 and `set -e` is on",
+            None,
+        ),
+        ("set -o pipefail; gh X | jq .", 3, "error", None),
+        ("rg nomatch notes.md; echo", 0, "", None),
+        ("gh pipe | head -n 1", 0, "first\nclosed", None),
+        ("gh ok; true", 0, "warning", None),
+        ("gone 2>/dev/null; grep 2>/dev/null; true", 0, "", None),
+        (
+            "gh denied; true",
+            0,
+            "probe.upper: denied: policy",
+            Some("[failed, script continued: gh exit 126]"),
+        ),
+        (
+            "gh failed; true",
+            0,
+            "probe.upper: failed: trap",
+            Some("[failed, script continued: gh exit 1]"),
+        ),
+        ("gh X; gh X", 3, "error\nerror", gh),
+        ("gh X; gh X || true", 0, "error\nerror", gh),
+        ("x=$(gh X; git X) || true", 0, "error\nerror", gh),
+        ("if gh X | cat; then :; fi", 0, "error", gh),
+        ("! gh X | cat", 1, "error", gh),
+        ("gh X; false", 1, "error", gh),
+        ("gh X | git X || true", 0, "error\nerror", gh),
+        (
+            "set -o pipefail; gh X | git X | true || true",
+            0,
+            "error\nerror",
+            gh,
+        ),
+        (
+            r#"gh X | cat; echo "$? ${PIPESTATUS[*]}""#,
+            0,
+            "error\n0 3 0",
+            gh,
+        ),
+        ("echo 'gh X; true' >file; bash file || true", 0, "error", gh),
+        ("echo 'gh X' >file; source file || true", 0, "error", None),
+        ("echo X | xargs gh || true", 0, "error", None),
+        ("echo X | xargs gh; true", 0, "error", gh),
+        (
+            "echo X 4 ok | xargs gh || true",
+            0,
+            "error\nerror\nwarning",
+            gh,
+        ),
+        ("own-script 'gh X; true'", 0, "", None),
+    ] {
+        let outcome = interpreter(Limits::default()).run(script, &Provider::default());
+        assert_eq!(
+            outcome.exit_code.get(),
+            exit,
+            "{script}: {}",
+            outcome.output
+        );
+        assert_eq!(outcome.output, output, "{script}");
+        assert_eq!(outcome.failed_commands.line().as_deref(), line, "{script}");
+    }
+}
+
+#[test]
+fn a_providers_checked_commands_count_without_warning_the_caller() {
+    let outcome = interpreter(Limits::default()).run(
+        "own-script 'gh X || true; rg nomatch || true'",
+        &Provider::default(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(outcome.output, "");
+    assert_eq!(outcome.failed_commands.line(), None);
+    let commands = outcome.failed_commands.commands;
+    assert_eq!(commands.failed, 1);
+    assert_eq!(commands.exited_nonzero, 1);
+    assert_eq!(commands.first.len(), 1);
+    assert_eq!(commands.first[0].command, "gh X");
+    assert_eq!(commands.first[0].reason, "exit 3: error");
+}
+
+#[test]
+fn nested_failures_are_sampled_when_commands_end_even_while_the_child_still_runs() {
+    let (spans, _guard) = ExportedSpans::install();
+    let outcome = interpreter(Limits::default()).run(
+        r#"gh 2 || true;
+           own-script 'own-script "gh X || true; progress child; wait-note root";
+                       gh 130 || true; gh pipe >/dev/null || true' |
+             { wait-note child; git 4 || true; progress root; };
+           gh 5 || true"#,
+        &Provider::default(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    let commands = outcome.failed_commands.commands;
+    assert_eq!(commands.failed, 4, "{commands:?}");
+    assert_eq!(commands.exited_nonzero, 0);
+    assert_eq!(commands.first.len(), 3);
+    let expected = [("gh", "2", 2), ("gh", "X", 3), ("git", "4", 4)];
+    for (failure, (word, arg, status)) in commands.first.iter().zip(expected) {
+        let arguments = serde_json::json!([arg]).to_string();
+        let reason = format!("exit {status}: error");
+        let span = spans
+            .find(
+                "shell.command",
+                &[
+                    ("shell.command.name", word),
+                    ("shell.command.arguments", &arguments),
+                    ("shell.command.error", &reason),
+                ],
+            )
+            .unwrap();
+        assert_eq!(failure.command, format!("{word} {arg}"));
+        assert_eq!(failure.reason, reason);
+        assert_eq!(
+            failure.span_id,
+            Some(span.span_context.span_id().to_bytes())
+        );
+    }
+}
+
+#[test]
+fn a_check_reads_only_the_previous_scripts_output() {
+    let first = check("gh X 2>/dev/null; echo ready");
+    assert_eq!(first.output, "ready");
+    assert_eq!(
+        first.failed_commands.line().as_deref(),
+        Some("[failed, script continued: gh exit 3]")
+    );
+    let next = interpreter(Limits::default()).run_probe(
+        "echo \"$PREV\"",
+        ProbeRun::Tick(&first.output),
+        &Provider::default(),
+    );
+    assert_eq!(next.output, "ready");
+    assert_eq!(next.exit_code, ExitCode::SUCCESS);
+}
+
+#[test]
+fn failures_count_repeats_and_list_eight_distinct_exits_in_completion_order() {
+    for (script, expected) in [
+        (
+            "gh X; gh X; gh X; gh X; git 1; true",
+            "gh exit 3 ×4, git exit 1",
+        ),
+        (
+            "for s in 1 2 3 4 5 6 7 8 9 10 1; do gh $s; done; true",
+            "gh exit 1 ×2, gh exit 2, gh exit 3, gh exit 4, gh exit 5, gh exit 6, gh exit 7, gh exit 8, and 2 more",
+        ),
+        (
+            "{ gh X; echo go; } | { read x; git 1; }; true",
+            "gh exit 3, git exit 1",
+        ),
+        (
+            r#"{ awk 'BEGIN { for (i=0;i<100;i++) printf "%01023d\n",i }'; gh X; } | { true | git 1; cat >/dev/null; }"#,
+            "git exit 1, gh exit 3",
+        ),
+    ] {
+        let outcome = interpreter(Limits::default()).run(script, &Provider::default());
+        assert_eq!(
+            outcome.failed_commands.line(),
+            Some(format!("[failed, script continued: {expected}]")),
+            "{script}: {}",
+            outcome.output
+        );
+    }
+}
+
+#[test]
+fn a_helpers_eight_entries_count_repeats_across_scripts_and_jobs_before_truncation() {
+    let mut counts = dekopon_shell::CommandCounts::default();
+    for script in [
+        "gh 9",
+        "{ for s in 1 2 3 4 5 6 7 8 9 10 1; do gh $s; done; true; } & wait 1; jobs --result 1",
+        "{ gh X | jq . & wait; } & wait",
+    ] {
+        let mut result = interpreter(Limits::default()).run(script, &Provider::default());
+        counts.collect(&mut result.failed_commands);
+    }
+    assert_eq!(
+        counts.summary().as_deref(),
+        Some(
+            "gh exit 9 ×2, gh exit 1 ×2, gh exit 2, gh exit 3, gh exit 4, gh exit 5, gh exit 6, gh exit 7, and 2 more"
+        )
+    );
+}
+
+#[test]
+fn a_started_job_reports_its_own_failures_without_importing_foreground_jobs() {
+    let (_, job, tree) = job_of("{ git 4 & wait; gh 3; true; }");
+    let mut outcome = job.run(&Provider::default(), &tree);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(tree.calls().used(), 2);
+    let mut counts = dekopon_shell::CommandCounts::default();
+    counts.collect(&mut outcome.failed_commands);
+    assert_eq!(counts.summary().as_deref(), Some("gh exit 3"));
+}
+
+#[test]
+fn wait_names_only_the_job_exits_the_script_did_not_test_or_return() {
+    for (script, exit, failures) in [
+        ("gh X & wait $!", 3, None),
+        ("gh X & wait $! || echo failed", 0, None),
+        ("gh X & wait 1 1", 3, None),
+        ("gh X & wait 1; wait 1 || true", 0, None),
+        ("gh X & git 4 & wait 1 2", 4, Some("job 1 exit 3")),
+        ("gh X & git 4 & wait", 0, Some("job 1 exit 3, job 2 exit 4")),
+        ("false & wait && echo done", 0, Some("job 1 exit 1")),
+        (
+            "gh X & git 4 & wait; echo",
+            0,
+            Some("job 1 exit 3, job 2 exit 4"),
+        ),
+        ("gh X & git 4 & wait 2 1 || true", 0, Some("job 2 exit 4")),
+        ("gh X & wait 1 4 || true", 0, Some("job 1 exit 3")),
+        ("gh X & wait 1 | cat", 0, Some("job 1 exit 3")),
+        (
+            "set -o pipefail; { gh X & git 4; } | cat",
+            4,
+            Some("job 1 exit 3"),
+        ),
+        ("gh X & x=$(wait $!) || true", 0, None),
+        (
+            "{ gh X; exit 4; } & wait || true",
+            0,
+            Some("job 1: gh exit 3, job 1 exit 4"),
+        ),
+        (
+            "{ gh X; exit 4; } & wait; true",
+            0,
+            Some("job 1: gh exit 3, job 1 exit 4"),
+        ),
+        ("{ gh X | jq . & wait; } & wait", 0, None),
+    ] {
+        let outcome = interpreter(Limits::default()).run(script, &Provider::default());
+        assert_eq!(outcome.exit_code.get(), exit, "{script}: {outcome:?}");
+        assert_eq!(
+            outcome.failed_commands.line(),
+            failures.map(|items| format!("[failed, script continued: {items}]")),
+            "{script}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn a_jobs_failures_stay_out_of_wait_output_substitutions_and_result_pipes() {
+    let line = "[failed, script continued: job 1: gh exit 3]";
+    let start = "no background slots here, so this job runs in the foreground";
+    for (script, output) in [
+        (
+            "gh X | jq . & echo ok & wait",
+            format!("{start}\n[1]\n{start}\n[2]\nerror\nok"),
+        ),
+        (
+            r#"gh X | jq . & x=$(wait $!); echo "<$x>""#,
+            format!("{start}\n[1]\nerror\n<>"),
+        ),
+        (
+            "gh X | jq . & wait; jobs --result 1 | jq -r .output",
+            format!("{start}\n[1]\nerror\nerror"),
+        ),
+    ] {
+        let outcome = interpreter(Limits::default()).run(script, &Provider::default());
+        assert_eq!(outcome.output, output, "{script}");
+        assert_eq!(
+            outcome.failed_commands.line().as_deref(),
+            Some(line),
+            "{script}"
+        );
+    }
+    let outcome = interpreter(Limits::default())
+        .run("gh X | jq . & jobs --result 1 | cat", &Provider::default());
+    let json: serde_json::Value =
+        serde_json::from_str(outcome.output.lines().last().unwrap()).unwrap();
+    assert_eq!(json["output"], "error");
+    assert!(!outcome.output.contains("failed_commands"));
+    assert!(!outcome.output.contains(line));
+    assert_eq!(outcome.failed_commands.line().as_deref(), Some(line));
 }

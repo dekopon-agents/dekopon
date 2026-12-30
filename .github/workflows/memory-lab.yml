@@ -37,7 +37,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  LAB_HARNESS_SHA: 5467bbd6c390517a16286dcee30c9ffb19cd2b89
+  LAB_HARNESS_SHA: b1ca949baf529eb2a2866c42f6c9979bb8d0ac72
   CARGO_INCREMENTAL: '0'
   CARGO_TERM_COLOR: always
 
@@ -109,15 +109,24 @@ jobs:
           test "$(git rev-parse HEAD)" = "$LAB_HARNESS_SHA"
           git fetch --no-tags origin "$CANDIDATE"
           test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE"
-          if git grep -q 'allowed_subjects:' "$CANDIDATE" -- crates/dekopon-gatewayd/src/config.rs; then
-            sed -i 's/"kind": "local",/& "allowedSubjects": [SUBJECT],/' lab/memory/lab.py
-          fi
+          sed -i \
+            -e 's/return row\.get("event").*/return row.get("message") or fields.get("message")/' \
+            -e 's/gateway_memory_startup/gateway.memory.startup/g' \
+            -e 's/gateway_memory_deviation/gateway.memory.deviation/g' \
+            -e 's/gateway_journal_append_failed/gateway.journal.append.failed/g' \
+            -e 's/gateway_memory_retention_failed/gateway.memory.retention.failed/g' \
+            lab/memory/report.py
           if git grep -Fq 'sessions.memory.path' "$CANDIDATE" -- crates/dekopon-gatewayd/src/config.rs; then
             sed -i \
               -e 's/"sessions": {"journal":/"sessions": {"memory":/' \
               -e 's/"recall": "journal", //g' \
               -e 's/"mode": "persistent", "recall": "none"/"mode": "oneShot"/' \
               lab/memory/lab.py
+          fi
+          if git grep -Fq 'deserialize_with = "registered_models"' "$CANDIDATE" -- crates/dekopon-gatewayd/src/config.rs; then
+            sed -i '/"models": \[self.chat_model(model),/,+1c\
+                      "models": {entry.pop("name"): entry for entry in (\
+                          self.chat_model(model), self.summarizer_model(model))},' lab/memory/lab.py
           fi
           sudo git config --global --add safe.directory "$GITHUB_WORKSPACE"
           mkdir -p lab/memory/runs "$RUNNER_TEMP/memory-lab-results"

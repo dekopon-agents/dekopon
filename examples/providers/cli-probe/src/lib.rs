@@ -1,10 +1,11 @@
+use dekopon_provider_sdk::Reuse;
 use dekopon_provider_sdk::clap::{self, Args, Parser, Subcommand};
 use dekopon_provider_sdk::provider::{
-    Bounded, Capability, Code, Failure, Proposal, Provider, Stdout, Usage, stdin,
+    Bounded, Code, Failure, Proposal, Provider, Row, Rows, SdkFailure, Stdout, Table, Usage, stdin,
 };
-use dekopon_provider_sdk::{EffectKind, RiskLevel};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::io::{Read, Write};
 
 struct CliProbe;
@@ -50,93 +51,82 @@ struct TextInput {
     piped: bool,
 }
 
-#[derive(Serialize)]
-struct TextOutput {
-    text: String,
-}
-#[derive(Serialize)]
-struct CountOutput {
-    characters: usize,
-}
-
 #[derive(Debug)]
-struct Never;
-impl std::fmt::Display for Never {
+enum ProbeError {
+    PipedInput,
+    Io(std::io::Error),
+    UnknownCapability,
+}
+impl std::fmt::Display for ProbeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("probe: piped input is empty, too large or unavailable")
+        match self {
+            Self::PipedInput => {
+                f.write_str("probe: piped input is empty, too large or unavailable")
+            }
+            Self::Io(error) => error.fmt(f),
+            Self::UnknownCapability => SdkFailure::UnknownCapability.fmt(f),
+        }
     }
 }
-impl Failure for Never {
+impl Failure for ProbeError {
     fn code(&self) -> Code {
-        Code::USAGE
+        match self {
+            Self::PipedInput | Self::Io(_) => Code::USAGE,
+            Self::UnknownCapability => Code::UNKNOWN_CAPABILITY,
+        }
     }
 }
 
-struct Upper;
-struct Count;
-struct Reverse;
+struct Transforms;
 
-macro_rules! capability {
-    ($kind:ident, $name:literal, $desc:literal, $output:ty, $body:expr) => {
-        impl Capability for $kind {
-            type Provider = CliProbe;
-            const NAME: &'static str = $name;
-            const DESCRIPTION: &'static str = $desc;
-            const EFFECT: EffectKind = EffectKind::ReadOnly;
-            const RISK: RiskLevel = RiskLevel::Low;
-            type Input = TextInput;
-            type Needs = ();
-            type Error = Never;
-            fn run(input: TextInput, (): (), out: &mut Stdout) -> Result<(), Self::Error> {
-                let mut text = input.text.as_str().to_owned();
-                if input.piped {
-                    let reader = stdin().ok_or(Never)?;
-                    reader
-                        .take((MAX_TEXT_BYTES + 1) as u64)
-                        .read_to_string(&mut text)
-                        .map_err(|_| Never)?;
-                    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
-                        return Err(Never);
-                    }
-                }
-                let value: $output = ($body)(&text);
-                writeln!(
-                    out,
-                    "{}",
-                    serde_json::to_string(&value).expect("serializable probe output")
-                )
-                .map_err(|_| Never)
+const fn row(name: &'static str, description: &'static str) -> Row {
+    Row {
+        name,
+        description,
+        reuse: Reuse::Never,
+    }
+}
+
+const UPPER: Row = row("upper", "Upper-case the text");
+const COUNT: Row = row("count", "Count the characters in the text");
+const REVERSE: Row = row("reverse", "Reverse the text");
+
+impl Rows for Transforms {
+    type Provider = CliProbe;
+    type Input = TextInput;
+    type Needs = ();
+    type Error = ProbeError;
+
+    fn rows() -> &'static [Row] {
+        &[UPPER, COUNT, REVERSE]
+    }
+
+    fn run(
+        row: &'static Row,
+        input: TextInput,
+        (): (),
+        out: &mut Stdout,
+    ) -> Result<(), Self::Error> {
+        let mut text = input.text.as_str().to_owned();
+        if input.piped {
+            let reader = stdin().ok_or(ProbeError::PipedInput)?;
+            reader
+                .take((MAX_TEXT_BYTES + 1) as u64)
+                .read_to_string(&mut text)
+                .map_err(ProbeError::Io)?;
+            if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+                return Err(ProbeError::PipedInput);
             }
         }
-    };
+        let value = match row.name {
+            name if name == UPPER.name => json!({"text": text.to_uppercase()}),
+            name if name == COUNT.name => json!({"characters": text.chars().count()}),
+            name if name == REVERSE.name => json!({"text": text.chars().rev().collect::<String>()}),
+            _ => return Err(ProbeError::UnknownCapability),
+        };
+        writeln!(out, "{value}").map_err(ProbeError::Io)
+    }
 }
-capability!(
-    Upper,
-    "upper",
-    "Upper-case the text",
-    TextOutput,
-    |text: &str| TextOutput {
-        text: text.to_uppercase()
-    }
-);
-capability!(
-    Count,
-    "count",
-    "Count the characters in the text",
-    CountOutput,
-    |text: &str| CountOutput {
-        characters: text.chars().count()
-    }
-);
-capability!(
-    Reverse,
-    "reverse",
-    "Reverse the text",
-    TextOutput,
-    |text: &str| TextOutput {
-        text: text.chars().rev().collect()
-    }
-);
 
 impl Provider for CliProbe {
     const ID: &'static str = "cli-probe";
@@ -144,38 +134,32 @@ impl Provider for CliProbe {
         "Command-line provider fixture: help, usage errors, stdin, proposals";
     const COMMAND_WORDS: &'static [&'static str] = &["probe"];
     type Args = Probe;
-    type Capabilities = (Upper, Count, Reverse);
+    type Capabilities = Table<Transforms>;
 
     fn propose(args: Probe, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
-        match args.transform {
-            Transform::Upper(source) => propose_text::<Upper>(source, stdin_piped, "upper"),
-            Transform::Count(source) => propose_text::<Count>(source, stdin_piped, "count"),
-            Transform::Reverse(source) => propose_text::<Reverse>(source, stdin_piped, "reverse"),
-        }
-    }
-}
-
-fn propose_text<C: Capability<Provider = CliProbe, Input = TextInput>>(
-    source: TextSource,
-    stdin_piped: bool,
-    name: &str,
-) -> Result<Proposal<CliProbe>, Usage> {
-    let text = match (source.text, source.piped) {
-        (Some(text), _) => text,
-        (None, Some(_)) if stdin_piped => {
-            return Ok(Proposal::to::<C>(TextInput {
-                text: Bounded::new("").expect("empty text is bounded"),
+        let (row, source) = match args.transform {
+            Transform::Upper(source) => (&UPPER, source),
+            Transform::Count(source) => (&COUNT, source),
+            Transform::Reverse(source) => (&REVERSE, source),
+        };
+        let name = row.name;
+        let input = match (source.text, source.piped) {
+            (Some(text), _) => TextInput { text, piped: false },
+            (None, Some(_)) if stdin_piped => TextInput {
+                text: Bounded::new("").map_err(|error| Usage::new(error.to_string()))?,
                 piped: true,
-            }));
-        }
-        (None, Some(_)) => return Err(Usage::new(format!("probe {name} -: nothing was piped in"))),
-        (None, None) => {
-            return Err(Usage::new(format!(
-                "probe {name} takes `--text <TEXT>` or `-`"
-            )));
-        }
-    };
-    Ok(Proposal::to::<C>(TextInput { text, piped: false }))
+            },
+            (None, Some(_)) => {
+                return Err(Usage::new(format!("probe {name} -: nothing was piped in")));
+            }
+            (None, None) => {
+                return Err(Usage::new(format!(
+                    "probe {name} takes `--text <TEXT>` or `-`"
+                )));
+            }
+        };
+        Ok(Proposal::row::<Transforms>(row, input))
+    }
 }
 
 dekopon_provider_sdk::export!(CliProbe);
@@ -186,7 +170,6 @@ mod tests {
     use super::*;
     use dekopon_provider_sdk::CommandRunOutcome;
     use dekopon_provider_sdk::provider;
-    use serde_json::json;
 
     #[derive(Clone, Default)]
     struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);

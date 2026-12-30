@@ -23,6 +23,7 @@ const WEBP: &str = "image/webp";
 const PDF: &str = "application/pdf";
 const HEIC: &str = "image/heic";
 const HEIF: &str = "image/heif";
+const OGG: &str = "audio/ogg";
 const DOWNLOAD_HOST: &str = "lookaside.fbsbx.com";
 const DOWNLOAD_PATH: &str = "/whatsapp_business/attachments/";
 
@@ -71,14 +72,18 @@ fn document_format(mime: &str) -> Option<(&'static str, &'static str)> {
         .find(|(allowed, _)| *allowed == mime)
 }
 
-pub(super) fn declared_mime(media: &Value) -> &'static str {
-    match mime_type(media).as_deref() {
+pub(super) fn declared_mime<'a>(media: &'a Value, admission: &Admission<'_>) -> &'a str {
+    let mime = match &admission.asset {
+        Ok(asset) => asset.as_ref().map(|asset| asset.mime.as_str()),
+        Err(_) => return media["mime_type"].as_str().map_or(UNKNOWN, trace_token),
+    };
+    match mime {
         Some(PNG) => PNG,
         Some(JPEG) => JPEG,
         Some(WEBP) => WEBP,
         Some(HEIC) => HEIC,
         Some(HEIF) => HEIF,
-        Some("audio/ogg") => "audio/ogg",
+        Some(OGG) => OGG,
         Some("audio/mpeg") => "audio/mpeg",
         Some("audio/mp4") => "audio/mp4",
         Some("audio/aac") => "audio/aac",
@@ -431,6 +436,29 @@ async fn json_response(response: reqwest::Response) -> Result<Value, TransportEr
     })
 }
 
+fn is_mono_ogg_opus(bytes: &[u8]) -> bool {
+    let Some((header, rest)) = bytes.split_first_chunk::<27>() else {
+        return false;
+    };
+    if !header.starts_with(b"OggS\0\x02") {
+        return false;
+    }
+    let Some((segments, data)) = rest.split_at_checked(usize::from(header[26])) else {
+        return false;
+    };
+    let Some((&last, full)) = segments.split_last() else {
+        return false;
+    };
+    // RFC 7845 §3 requires the identification packet to finish alone on the first page.
+    let len = full.len() * 255 + usize::from(last);
+    full.iter().all(|&size| size == 255)
+        && last < 255
+        && len >= 19
+        && data.len() >= len
+        && data.starts_with(b"OpusHead")
+        && data.get(9) == Some(&1)
+}
+
 #[derive(Clone, Copy)]
 enum UploadKind {
     Image,
@@ -442,7 +470,7 @@ impl UploadKind {
     const TYPES: [(&'static str, Self); 8] = [
         (PNG, Self::Image),
         (JPEG, Self::Image),
-        ("audio/ogg", Self::Audio),
+        (OGG, Self::Audio),
         ("audio/mpeg", Self::Audio),
         ("audio/mp4", Self::Audio),
         ("audio/aac", Self::Audio),
@@ -552,28 +580,17 @@ impl WhatsappDriver {
         Ok(url)
     }
 
-    pub(super) fn reply_failure(
-        &self,
-        error: TransportError,
-        accepted: usize,
-        confirmed: usize,
-        unsent: std::ops::Range<usize>,
-    ) -> TransportError {
+    pub(super) fn reply_failure(&self, error: &TransportError, accepted: usize) {
         if accepted == 0 {
-            return error;
+            return;
         }
         dekopon_core::warn_event!(
             event: "gateway_whatsapp_reply_partial",
             class: error.category(),
-            error: &error,
+            error: error,
             transport = %self.transport,
             delivered = accepted
         );
-        TransportError::PartialDelivery {
-            confirmed,
-            failed_attachments: unsent.collect(),
-            source: Box::new(error),
-        }
     }
 
     pub(super) async fn send_media(
@@ -582,9 +599,16 @@ impl WhatsappDriver {
         caption: Option<&str>,
         image: HydratedImage,
         upload_plan: Upload,
+        mut sending: Sending<'_>,
     ) -> Result<(), TransportError> {
         let bytes = image.bytes.len();
         let kind = upload_plan.kind.field();
+        let voice = image.media_type == OGG && is_mono_ogg_opus(&image.bytes);
+        let mime = if voice {
+            "audio/ogg; codecs=opus"
+        } else {
+            &image.media_type
+        };
         let upload = tracing::info_span!(
             "whatsapp.image_upload",
             media = kind,
@@ -597,13 +621,13 @@ impl WhatsappDriver {
         let result = async {
             let bytes = axum::body::Bytes::from(image.bytes);
             let uploaded = self
-                .post(RateLimitRetry::Once, || {
+                .post(RateLimitRetry::Once, None, || {
                     let part = reqwest::multipart::Part::stream_with_length(
                         bytes.clone(),
                         bytes.len() as u64,
                     )
                     .file_name(image.filename.clone())
-                    .mime_str(&image.media_type)?;
+                    .mime_str(mime)?;
                     let form = reqwest::multipart::Form::new()
                         .text("messaging_product", "whatsapp")
                         .part("file", part);
@@ -642,15 +666,18 @@ impl WhatsappDriver {
                 "type": kind,
             });
             payload[kind] = json!({"id": id});
+            if voice {
+                payload[kind]["voice"] = json!(true);
+            }
             if let Some(caption) = caption {
                 payload[kind]["caption"] = json!(caption);
             }
-            self.send_message(&payload, RateLimitRetry::Once).await
+            self.send_message(&payload, Some(&mut sending)).await
         }
         .instrument(send.clone())
         .await;
         record_media_result(&send, started, &result);
-        result
+        sending.finish(result)
     }
 }
 

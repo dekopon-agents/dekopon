@@ -1,7 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    hash::{BuildHasher as _, RandomState},
-    ops::Range,
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -15,7 +13,7 @@ use dekopon_agent::{BrokerLeg, IdSequence, current_trace_parent};
 use dekopon_broker_protocol::{DeliveryIdentity, TraceParent, Trigger};
 use dekopon_concurrency::{Mutex, Permit, Refuse, Semaphore, Sender, TryAcquireError};
 use dekopon_core::{
-    AgentId,
+    AgentId, SpanOutcome,
     spool::{CopyStatus, Receipt},
 };
 use dekopon_process::{
@@ -31,11 +29,13 @@ use tokio::sync::oneshot;
 use crate::{
     asset::{AssetAccess, SessionAssets},
     calls::{Caller, TurnCalls},
-    children::{Refused, Subagent},
+    children::{HelperId, HelperTurn, Refused, Subagent},
     config::ResolvedBroker,
-    conversation::ConversationKey,
-    gateway::quiet::Activity,
-    left_work::{LeftWork, WorkScope},
+    conversation::{ConversationKey, StateOwner},
+    gateway::{
+        quiet::Activity,
+        stop::{StoppedChildren, prefix},
+    },
     routes::BoundRoute,
     transport::{
         CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId, OwnerStop, floor_boundary,
@@ -43,27 +43,32 @@ use crate::{
     wake::{Anchor, JobReport},
 };
 
+mod files;
+pub(crate) use files::JobFile;
+
 const WAIT_SLICE: Duration = Duration::from_millis(250);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct JobOwner {
     transport: String,
     conversation: String,
-    subject: String,
+    pub(crate) subject: StateOwner,
     keeper: Keeper,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 struct RunId(u64);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Keeper {
     Conversation,
     Run(RunId),
 }
 
 impl Keeper {
-    // A watch's check keeps its jobs under a run; the next start checks again, so a stop needn't wait.
     fn holds_a_stop(self) -> bool {
         match self {
             Self::Conversation => true,
@@ -71,20 +76,37 @@ impl Keeper {
         }
     }
 
-    fn has_ended(self, runs: &BTreeSet<RunId>) -> bool {
+    fn has_ended(self, runs: &BTreeMap<RunId, Option<HelperId>>) -> bool {
         match self {
             Self::Conversation => false,
-            Self::Run(run) => !runs.contains(&run),
+            Self::Run(run) => !runs.contains_key(&run),
         }
     }
 }
 
 impl JobOwner {
+    pub(crate) fn from_claim(claim: &dekopon_broker_protocol::Attestation) -> Option<Self> {
+        let scope = claim.scope.as_ref()?;
+        Some(Self {
+            transport: scope.transport.to_string(),
+            conversation: scope.conversation.key(),
+            subject: StateOwner::new(
+                crate::wake::state_subject(&claim.subjects),
+                claim.comment.as_ref().map(|origin| &origin.principal),
+            ),
+            keeper: Keeper::Conversation,
+        })
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.transport.len() + self.conversation.len() + self.subject.bytes()
+    }
+
     pub(crate) fn of(message: &InboundMessage) -> Self {
         Self {
             transport: message.transport.clone(),
             conversation: message.conversation.key(),
-            subject: message.subject.name().canonical(),
+            subject: message.state_owner(),
             keeper: Keeper::Conversation,
         }
     }
@@ -113,6 +135,7 @@ impl MayAsk {
 }
 
 struct Attached {
+    note: Arc<Mutex<dekopon_process::SubagentSummary>>,
     id: Option<SubagentId>,
     child: Weak<Subagent>,
     may_ask: MayAsk,
@@ -147,7 +170,10 @@ pub(crate) struct Starter<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Report {
     NotOwed,
+    Foreground,
     Owed,
+    WithScript,
+    WithModel,
     // That turn can still be refused, and then the report is owed again.
     WithTurn,
 }
@@ -156,9 +182,26 @@ impl Report {
     const fn is_owed(self) -> bool {
         match self {
             Self::Owed => true,
-            Self::NotOwed | Self::WithTurn => false,
+            Self::NotOwed
+            | Self::Foreground
+            | Self::WithScript
+            | Self::WithModel
+            | Self::WithTurn => false,
         }
     }
+
+    const fn awaiting_collection(self) -> bool {
+        match self {
+            Self::Owed | Self::Foreground => true,
+            Self::NotOwed | Self::WithScript | Self::WithModel | Self::WithTurn => false,
+        }
+    }
+}
+
+pub(crate) enum ScriptDelivery {
+    Admitted,
+    Refused,
+    Done,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -168,7 +211,9 @@ enum Caught {
 }
 
 pub(crate) struct StoppedJob {
-    id: JobId,
+    pub(crate) id: JobId,
+    pub(crate) script: String,
+    pub(crate) children: StoppedChildren,
     pub(crate) was_ending: bool,
     anchor: Anchor,
 }
@@ -195,7 +240,33 @@ struct Untold {
 }
 
 #[derive(Default)]
-pub(crate) struct UntoldStops(BTreeMap<JobId, Untold>);
+pub(crate) struct UntoldStops {
+    jobs: BTreeMap<JobId, Untold>,
+    retired: Retire,
+}
+
+#[derive(Default)]
+pub(crate) struct Retire {
+    files: BTreeMap<JobId, Arc<JobFile>>,
+}
+
+impl Retire {
+    pub(crate) fn append(&mut self, mut other: Self) {
+        self.files.append(&mut other.files);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+impl Drop for Retire {
+    fn drop(&mut self) {
+        for file in self.files.values() {
+            file.remove();
+        }
+    }
+}
 
 impl UntoldStops {
     // The conversation's key outlives a change of speaker or grants, so a job's script goes only to
@@ -206,7 +277,7 @@ impl UntoldStops {
         speaker: &JobOwner,
     ) -> impl Iterator<Item = Opening> {
         let (mut stopped, mut readable, mut kept) = (Vec::new(), Vec::new(), Vec::new());
-        for (&id, job) in &self.0 {
+        for (&id, job) in &self.jobs {
             let named = match job.caught {
                 Caught::Running => &mut stopped,
                 Caught::Unreported if job.owner == *speaker => &mut readable,
@@ -242,20 +313,19 @@ struct Row {
     started: Instant,
     turn_received_at: Instant,
     invitation: Option<crate::follow::RunningInvitation>,
-    ended_by_invitation: bool,
-    unstopped_work: Option<Arc<WorkScope>>,
+    ended_by_invitation: Option<Retire>,
     cancel: Option<CancelHandle>,
-    numbered: Range<u64>,
     stop: Option<Stop>,
-    stopped_by_owner: bool,
     waiters: usize,
     report: Report,
+    file: Option<Arc<JobFile>>,
+    recovered: Option<Duration>,
 }
 
 impl Row {
     fn is_stopped_by(&self, request: &CancelRequest) -> bool {
         self.owner.transport == request.transport
-            && self.owner.subject == request.subject
+            && self.owner.subject.drn() == request.subject
             && request.place.is(self.anchor.conversation())
     }
 
@@ -273,25 +343,51 @@ impl Row {
         Some((self.id, untold))
     }
 
-    fn caught_by_stop(&mut self, by_owner: bool) -> Option<Caught> {
-        if self.stop_running(Stop::Cancelled, by_owner) {
+    fn is_running(&self) -> bool {
+        match self.state {
+            RowState::Running { .. } => true,
+            RowState::Finished { .. } => false,
+        }
+    }
+
+    fn caught_by_stop(
+        &mut self,
+        children: Option<&mut StoppedChildren>,
+        retired: &mut Retire,
+    ) -> Option<Caught> {
+        if self.stop_running(Stop::Cancelled, children, retired) {
             return Some(Caught::Running);
         }
         // The store may not hold this job's notice yet, so `announce` reads the stop here.
         self.report.is_owed().then(|| {
             self.report = Report::NotOwed;
+            if let Some(file) = self.file.take() {
+                retired.files.insert(file.id, file);
+            }
             Caught::Unreported
         })
     }
 
-    fn stop_running(&mut self, stop: Stop, by_owner: bool) -> bool {
+    fn stop_running(
+        &mut self,
+        stop: Stop,
+        children: Option<&mut StoppedChildren>,
+        retired: &mut Retire,
+    ) -> bool {
         match self.state {
             RowState::Running { .. } => {
-                for child in self.live() {
-                    child.stop();
+                if let Some(children) = children {
+                    children.stop(self.live());
+                } else {
+                    for child in self.live() {
+                        child.stop();
+                    }
                 }
-                self.stopped_by_owner |= by_owner;
-                self.stop.get_or_insert(stop);
+                if *self.stop.get_or_insert(stop) != Stop::Shutdown
+                    && let Some(file) = self.file.take()
+                {
+                    retired.files.insert(file.id, file);
+                }
                 if let Some(handle) = &self.cancel {
                     handle.cancel();
                 }
@@ -301,7 +397,7 @@ impl Row {
         }
     }
 
-    fn attached(&self) -> impl Iterator<Item = (Arc<Subagent>, &Attached)> {
+    fn attached(&self) -> impl DoubleEndedIterator<Item = (Arc<Subagent>, &Attached)> {
         let children = match &self.state {
             RowState::Running { subagents, .. } => subagents.as_slice(),
             RowState::Finished { .. } => &[],
@@ -311,7 +407,7 @@ impl Row {
             .filter_map(|entry| Some((entry.child.upgrade()?, entry)))
     }
 
-    fn live(&self) -> impl Iterator<Item = Arc<Subagent>> {
+    fn live(&self) -> impl DoubleEndedIterator<Item = Arc<Subagent>> {
         self.attached().map(|(child, _)| child)
     }
 
@@ -322,6 +418,9 @@ impl Row {
     }
 
     fn takes_questions(&self) -> Result<(), MessageRefusal> {
+        if let Keeper::Run(_) = self.owner.keeper {
+            return Err(MessageRefusal::ParentBusy);
+        }
         if self.invitation_ended() {
             return Err(MessageRefusal::InvitationEnded);
         }
@@ -344,10 +443,30 @@ impl Row {
         }
     }
 
+    fn subagents(
+        &self,
+        now: Instant,
+        include: impl Fn(&Attached) -> bool,
+    ) -> Vec<dekopon_process::SubagentSummary> {
+        match &self.state {
+            RowState::Running { subagents, .. } => {
+                let mut notes = dekopon_process::SubagentNotes::default();
+                for entry in subagents.iter().filter(|entry| include(entry)) {
+                    let mut summary = entry.note.lock().clone();
+                    summary.details.remaining =
+                        entry.child.upgrade().and_then(|child| child.remaining(now));
+                    notes.update(summary);
+                }
+                notes.snapshot()
+            }
+            RowState::Finished { result, .. } => result.subagents.clone(),
+        }
+    }
+
     fn summary(&self, now: Instant) -> JobSummary {
         JobSummary {
             id: self.id,
-            subagents: self.live().filter_map(|child| child.summary(now)).collect(),
+            subagents: self.subagents(now, |_| true),
             state: match &self.state {
                 RowState::Running { .. } => JobState::Running {
                     elapsed: now.saturating_duration_since(self.started),
@@ -355,7 +474,9 @@ impl Row {
                 RowState::Finished { result, ended, .. } => JobState::Finished {
                     outcome: result.outcome,
                     exit: result.exit,
-                    after: ended.saturating_duration_since(self.started),
+                    after: self
+                        .recovered
+                        .unwrap_or_else(|| ended.saturating_duration_since(self.started)),
                 },
             },
             text: Arc::clone(&self.text),
@@ -366,24 +487,27 @@ impl Row {
 struct Table {
     rows: VecDeque<Row>,
     next: u64,
-    first_subagent: u64,
-    runs: BTreeSet<RunId>,
+    runs: BTreeMap<RunId, Option<HelperId>>,
     next_run: u64,
     sealed: bool,
     last_ended: Option<tokio::time::Instant>,
 }
 
 impl Table {
+    fn allocate(&mut self) -> Result<JobId, JobRefusal> {
+        let id = JobId::new(self.next);
+        self.next = self.next.checked_add(1).ok_or(JobRefusal::Unserved)?;
+        Ok(id)
+    }
+
     fn insert(
         &mut self,
+        (id, text): (JobId, Arc<str>),
         (owner, turn_received_at): (JobOwner, Instant),
         anchor: &Anchor,
-        text: Arc<str>,
         started: Instant,
         state: RowState,
     ) -> &mut Row {
-        let id = JobId::new(self.next);
-        self.next += 1;
         self.rows.push_back_mut(Row {
             id,
             starter: None,
@@ -395,22 +519,22 @@ impl Table {
             started,
             turn_received_at,
             invitation: None,
-            ended_by_invitation: false,
-            unstopped_work: None,
+            ended_by_invitation: None,
             cancel: None,
-            numbered: self.first_subagent..self.first_subagent,
             stop: None,
-            stopped_by_owner: false,
             waiters: 0,
             report: Report::NotOwed,
+            file: None,
+            recovered: None,
         })
     }
 
     fn trim_results(&mut self) {
         let runs = &self.runs;
+        let held = |row: &Row| row.waiters > 0 || row.ended_by_invitation.is_some();
         self.rows.retain(|row| match row.state {
             RowState::Running { .. } => true,
-            RowState::Finished { .. } => row.waiters > 0 || !row.owner.keeper.has_ended(runs),
+            RowState::Finished { .. } => held(row) || !row.owner.keeper.has_ended(runs),
         });
         while self.rows.len() > FINISHED_JOBS {
             let finished =
@@ -419,13 +543,13 @@ impl Table {
                     .enumerate()
                     .filter_map(|(index, row)| match row.state {
                         RowState::Running { .. } => None,
-                        RowState::Finished { ended, .. } => Some((index, ended, row.waiters)),
+                        RowState::Finished { ended, .. } => Some((index, ended, held(row))),
                     });
             if finished.clone().count() <= FINISHED_JOBS {
                 break;
             }
             let Some((index, ..)) = finished
-                .filter(|(_, _, waiters)| *waiters == 0)
+                .filter(|(_, _, held)| !held)
                 .min_by_key(|(_, ended, _)| *ended)
             else {
                 break;
@@ -460,9 +584,8 @@ pub(crate) struct Jobs {
     pub(crate) thread_owner: Arc<crate::threads::Owner>,
     notices: Sender<Arrived, Refuse>,
     notice_receiver: Mutex<Option<dekopon_concurrency::Receiver<Arrived>>>,
-    durable: Option<Arc<crate::store::DurableStore>>,
+    folder: Arc<crate::session::Folder>,
     ended_jobs: Option<Arc<crate::wake::WakeStore>>,
-    pub(crate) left_work: Arc<LeftWork>,
     untold_stops: Mutex<BTreeMap<JobId, Untold>>,
 }
 
@@ -507,9 +630,7 @@ impl Jobs {
             table: parking_lot::Mutex::new(Table {
                 rows: VecDeque::with_capacity(maximum),
                 next: 1,
-                // Job numbers can start over at a restart, so a random start keeps an old answer from a new subagent.
-                first_subagent: 100_000 + RandomState::new().hash_one(()) % 900_000,
-                runs: BTreeSet::new(),
+                runs: BTreeMap::new(),
                 next_run: 0,
                 sealed: false,
                 last_ended: None,
@@ -520,22 +641,20 @@ impl Jobs {
             thread_owner,
             notices,
             notice_receiver: Mutex::new("jobs.notice_receiver", Some(receiver)),
-            durable: None,
+            folder: crate::session::Folder::new(None),
             ended_jobs: None,
-            left_work: Arc::default(),
             untold_stops: Mutex::new("jobs.untold_stops", BTreeMap::new()),
         }
     }
 
-    pub(crate) fn with_durable(
+    pub(crate) fn with_folder(
         mut self,
-        durable: Option<Arc<crate::store::DurableStore>>,
+        folder: Arc<crate::session::Folder>,
         after: Option<JobId>,
     ) -> Self {
-        self.durable = durable;
-        if let Some(after) = after {
-            self.table.get_mut().next = after.get().saturating_add(1);
-        }
+        let reserved = folder.store.as_ref().map_or(0, |store| store.reserved_job);
+        self.table.get_mut().next = reserved.max(after.map_or(0, JobId::get)).saturating_add(1);
+        self.folder = folder;
         self
     }
 
@@ -548,18 +667,10 @@ impl Jobs {
         self.ended_jobs.as_ref()
     }
 
-    fn record(&self, anchor: &Anchor, change: impl FnOnce() -> crate::store::Change) {
-        let durable = match anchor.durability() {
-            crate::store::Durability::Durable => self.durable.as_ref(),
-            crate::store::Durability::Memory => None,
-        };
-        if let Some(store) = durable
-            && let Err(crate::store::StoreFailed) = store.commit(vec![(anchor.key(), change())])
-        {
-            dekopon_core::warn_event!(event: "gateway_job_record_failed", class: "store-failed");
-        }
-    }
-
+    #[expect(
+        clippy::expect_used,
+        reason = "the only consumer is serve, which consumes the gateway and takes this receiver once"
+    )]
     pub(crate) fn take_arrivals(&self) -> dekopon_concurrency::Receiver<Arrived> {
         self.notice_receiver
             .lock()
@@ -639,24 +750,40 @@ impl Jobs {
         printed: (Arc<str>, JobProgress),
     ) -> Result<Admitted, JobRefusal> {
         let slot = self.reserve(&starter, &owner.0)?;
-        self.admit_to(slot, starter, owner, anchor, printed)
+        self.admit_to(
+            (slot, starter.tree.remaining()),
+            (starter, Arc::default()),
+            owner,
+            anchor,
+            printed,
+        )
     }
 
     fn admit_to(
         self: &Arc<Self>,
-        Slot {
-            permit,
-            thread,
-            started,
-        }: Slot,
-        starter: Starter<'_>,
+        (
+            Slot {
+                permit,
+                thread,
+                started,
+            },
+            limit,
+        ): (Slot, Duration),
+        (starter, tally): (Starter<'_>, Arc<crate::progress::Tally>),
         (owner, turn_received_at): (JobOwner, Instant),
         anchor: Anchor,
         (text, progress): (Arc<str>, JobProgress),
     ) -> Result<Admitted, JobRefusal> {
+        let id = self.table.lock().allocate()?;
+        let (handle, signal) = CancelSignal::pair();
+        let file = JobFile::start(&self.folder, id, &anchor, (&text, &progress), limit)?;
         let mut table = self.table.lock();
         // A stop cancels the starter before it takes this lock, so a job it doesn't find is refused here.
         if let Some(refusal) = Self::refusal(&table, &starter, &owner) {
+            drop(table);
+            if let Some(file) = file {
+                file.remove();
+            }
             return Err(refusal);
         }
         let Starter {
@@ -666,74 +793,96 @@ impl Jobs {
             invitation,
             history,
         } = starter;
-        let (handle, signal) = CancelSignal::pair();
         let keeper = owner.keeper;
         let row = table.insert(
+            (id, text),
             (owner, turn_received_at),
             &anchor,
-            text,
             started,
             RowState::Running {
                 subagents: Vec::new(),
                 progress,
             },
         );
+        row.file.clone_from(&file);
         row.starter = job;
         row.history = history;
         row.invitation = invitation.cloned();
         row.cancel = Some(handle);
-        let id = row.id;
         drop(table);
         Ok(Admitted {
             run: JobRun {
+                tally,
                 jobs: Arc::clone(self),
                 id,
-                _owed: anchor.owe(),
                 keeper,
                 anchor,
-                starter: trace,
+                file,
                 completion: None,
                 permit: Some(permit),
-                completed_trace: None,
-                completed_span: None,
-                left_work: None,
+                trace: None,
+                span: tracing::Span::none(),
             },
+            starter: trace,
             signal,
             thread,
         })
     }
 
     fn finish(&self, run: &JobRun, ended: Ended, permit: Permit) {
+        let activity = run.tally.summary();
         let id = run.id;
         let mut table = self.table.lock();
-        let finished = table.rows.iter_mut().find(|row| row.id == id).map(|row| {
+        let finished = (|| {
+            let row = table.rows.iter_mut().find(|row| row.id == id)?;
             if row.stop.is_none() && row.invitation_ended() {
-                row.stop = Some(Stop::Cancelled);
-                row.ended_by_invitation = true;
-                // Who ended the invitation, and where, arrives with `cancel_invitation`.
-                row.unstopped_work.clone_from(&run.left_work);
+                // The Stop must own the removal even if the job sees the suspension before cancel_invitation.
+                let mut retired = Retire::default();
+                row.stop_running(Stop::Cancelled, None, &mut retired);
+                row.ended_by_invitation = Some(retired);
             }
-            let outcome = match (row.stop, ended.ending) {
+            let outcome = |row: &Row| match (row.stop, ended.ending) {
                 (Some(Stop::Killed), _) => JobOutcome::Killed,
-                (Some(Stop::Cancelled | Stop::Shutdown), _) => JobOutcome::Cancelled,
+                (Some(Stop::Cancelled), _) => JobOutcome::Cancelled,
+                (Some(Stop::Shutdown), _) if row.file.is_none() => JobOutcome::Cancelled,
+                (Some(Stop::Shutdown), Ending::Abandoned) => JobOutcome::Interrupted,
+                (Some(Stop::Shutdown), Ending::Ran { .. }) if ended.exit == ExitCode::CANCELLED => {
+                    JobOutcome::Interrupted
+                }
                 (None, Ending::Abandoned) => JobOutcome::Failed,
-                (None, Ending::Ran { .. }) if ended.exit == ExitCode::SUCCESS => {
+                (None | Some(Stop::Shutdown), Ending::Ran { .. })
+                    if ended.exit == ExitCode::SUCCESS =>
+                {
                     JobOutcome::Succeeded
                 }
-                (None, Ending::Ran { expired: true }) if ended.exit == ExitCode::TIMEOUT => {
+                (None | Some(Stop::Shutdown), Ending::Ran { expired: true, .. })
+                    if ended.exit == ExitCode::TIMEOUT =>
+                {
                     JobOutcome::Deadline
                 }
-                (None, Ending::Ran { .. }) => JobOutcome::Failed,
+                (None | Some(Stop::Shutdown), Ending::Ran { .. }) => JobOutcome::Failed,
             };
             let now = Instant::now();
             let (scope, assets) = ended.assets.unzip();
-            let result = Arc::new(JobResult {
-                outcome,
+            let mut subagents = dekopon_process::SubagentNotes::default();
+            subagents.collect(&row.subagents(now, |entry| entry.id.is_some()));
+            subagents.collect(&ended.subagents);
+            let mut result = JobResult {
+                failed_commands: ended.failed_commands,
+                subagents: subagents.snapshot(),
+                outcome: outcome(row),
                 exit: ended.exit,
                 output: ended.output,
                 assets: assets.unwrap_or_default(),
                 asset_errors: Vec::new(),
-            });
+            };
+            let after = now.saturating_duration_since(row.started);
+            if let Some(file) = &run.file {
+                parking_lot::MutexGuard::unlocked(&mut table, || file.end(&result, after));
+            }
+            let row = table.rows.iter_mut().find(|row| row.id == id)?;
+            result.outcome = outcome(row);
+            let result = Arc::new(result);
             if let Some(completion) = &run.completion {
                 completion.publish(&result);
             }
@@ -744,65 +893,57 @@ impl Jobs {
             };
             row.cancel = None;
             let waited = row.waiters > 0;
-            row.report = match (run.keeper, outcome) {
+            row.report = match (run.keeper, result.outcome) {
                 (
                     Keeper::Conversation,
                     JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Deadline,
-                ) if !waited => Report::Owed,
+                ) => {
+                    if waited {
+                        row.report
+                    } else {
+                        Report::Owed
+                    }
+                }
                 (
                     Keeper::Conversation,
-                    JobOutcome::Succeeded
-                    | JobOutcome::Failed
-                    | JobOutcome::Deadline
-                    | JobOutcome::Cancelled
-                    | JobOutcome::Killed,
+                    JobOutcome::Cancelled | JobOutcome::Killed | JobOutcome::Interrupted,
                 )
                 | (Keeper::Run(_), _) => Report::NotOwed,
             };
-            (
-                (row.stop == Some(Stop::Shutdown), row.stopped_by_owner),
+            Some((
                 result,
                 (waited, row.report.is_owed()),
                 Arc::clone(&row.text),
-                now.saturating_duration_since(row.started),
+                after,
                 (row.turn_received_at, row.invitation.clone()),
-            )
-        });
+            ))
+        })();
         if run.keeper.holds_a_stop() {
             table.last_ended = Some(tokio::time::Instant::now());
         }
         table.trim_results();
         drop(permit);
         drop(table);
-        let (shutdown, by_owner) = finished.as_ref().map_or((false, false), |(stop, ..)| *stop);
-        if by_owner && let Some(scope) = &run.left_work {
-            scope.stop();
-        }
         let noticed = finished
             .as_ref()
-            .is_some_and(|(_, _, (_, noticed), ..)| *noticed);
-        if !shutdown && !(noticed && self.ended_jobs.is_some()) {
-            self.record(&run.anchor, || crate::store::Change::JobEnded(id));
-        }
+            .is_some_and(|(_, (_, noticed), ..)| *noticed);
         self.ended.notify_all();
-        if let Some((_, result, (waited, _), text, after, (turn_received_at, invitation))) =
-            finished
-        {
+        if let Some((result, (waited, _), text, after, (turn_received_at, invitation))) = finished {
             let outcome = result.outcome;
-            let record = || record_finish(&run.anchor, id, &result, after, Execution::Background);
-            if let Some(span) = &run.completed_span {
-                span.in_scope(record);
-            } else {
-                record();
-            }
+            let ending = ended.ending.span_outcome(outcome);
+            ending.record(&run.span);
+            run.span.in_scope(|| {
+                record_finish(&run.anchor, id, &result, after, Execution::Background);
+                crate::summary::job(&text, result.output.last_line(), ending, activity);
+            });
             tracing::debug!(
-                event = "gateway_job_finished",
-                job.id = id.get(),
+                name: "gateway.job.finished",
+                { job.id = id.get(),
                 agent = %run.anchor.agent(),
                 job.outcome = outcome.as_str(),
                 job.exit_code = result.exit.get(),
                 job.waited = waited,
-                job.output.bytes = result.output.receipt.bytes,
+                job.output.bytes = result.output.receipt.bytes },
                 "gateway.job.finished"
             );
             if noticed {
@@ -811,14 +952,17 @@ impl Jobs {
                 self.announce(FinishedJob {
                     id,
                     anchor: run.anchor.clone(),
-                    body,
-                    trace: run.completed_trace,
-                    receipt: JobNotice { result, metadata },
+                    announcement: Announcement::Live {
+                        script: prefix(&text),
+                        body,
+                        receipt: JobNotice { result, metadata },
+                    },
+                    trace: run.trace,
                     ended: std::time::SystemTime::now(),
                     withdrawal: Withdrawal::default(),
                     turn_received_at,
                     invitation,
-                    script_head: dekopon_core::bounded_display(&text).text().to_owned(),
+                    files: run.file.iter().cloned().collect(),
                 });
             }
         }
@@ -827,10 +971,7 @@ impl Jobs {
     fn announce(&self, job: FinishedJob) {
         let message = job.message("");
         let id = job.id;
-        let ticket = self.ended_jobs.as_ref().map(|store| {
-            self.record(&job.anchor, || crate::store::Change::JobStarted(job.row()));
-            store.hold_job(job)
-        });
+        let ticket = self.ended_jobs.as_ref().map(|store| store.hold_job(job));
         // A wait or a stop can come after the row finished and before the store held its notice.
         if self.table.lock().no_longer_owes(id) {
             self.collected(&[id]);
@@ -839,7 +980,7 @@ impl Jobs {
         if let Err(error) = self.notices.try_send(Arrived::Finished(message, ticket))
             && let Some(notice) = notice
         {
-            tracing::debug!(%error, job.id = %id, "gateway.job.notice.unsent");
+            tracing::debug!(name: "gateway.job.notice.unsent", %error, job.id = %id, "gateway.job.notice.unsent");
             notice.record(self.unheard());
         }
     }
@@ -872,10 +1013,7 @@ impl Jobs {
         let running = table
             .rows
             .iter()
-            .filter(|row| match row.state {
-                RowState::Running { .. } => row.owner.keeper.holds_a_stop(),
-                RowState::Finished { .. } => false,
-            })
+            .filter(|row| row.is_running() && row.owner.keeper.holds_a_stop())
             .count();
         Activity {
             running,
@@ -901,7 +1039,9 @@ impl Jobs {
         reader: Option<&SessionAssets>,
     ) -> Result<JobRead, JobRefusal> {
         let mut table = self.table.lock();
-        let (mut result, scope) = match &table.owned(owner, id)?.state {
+        let row = table.owned(owner, id)?;
+        let script = row.recovered.map(|_| Arc::clone(&row.text));
+        let (mut result, scope) = match &row.state {
             RowState::Running { progress, .. } => {
                 let progress = progress.clone();
                 drop(table);
@@ -930,14 +1070,28 @@ impl Jobs {
                 }
             });
         }
-        Ok(JobRead::Finished(result))
+        Ok(match script {
+            Some(script) => JobRead::Recovered { script, result },
+            None => JobRead::Finished(result),
+        })
     }
 
+    #[cfg(test)]
     pub(crate) fn wait(
         &self,
         owner: &JobOwner,
         ids: &[JobId],
         keep_waiting: &dyn Fn() -> bool,
+    ) -> Vec<Result<JobWait, JobRefusal>> {
+        self.wait_in(owner, ids, keep_waiting, &Recording::None)
+    }
+
+    fn wait_in(
+        &self,
+        owner: &JobOwner,
+        ids: &[JobId],
+        keep_waiting: &dyn Fn() -> bool,
+        recording: &Recording,
     ) -> Vec<Result<JobWait, JobRefusal>> {
         let mut answers = Vec::with_capacity(ids.len());
         let mut held = Vec::with_capacity(ids.len());
@@ -946,6 +1100,13 @@ impl Jobs {
             match table.owned(owner, id) {
                 Ok(row) => {
                     row.waiters += 1;
+                    // Stop can see the finished row while the waiter has the table unlocked.
+                    if let Recording::Turn(turn) = recording
+                        && (row.is_running() || row.report.awaiting_collection())
+                        && turn.waiting_for(id)
+                    {
+                        row.report = Report::WithScript;
+                    }
                     held.push(id);
                     answers.push(None);
                 }
@@ -958,6 +1119,8 @@ impl Jobs {
             ids: held,
         };
         let mut interrupted = false;
+        let mut collected = Vec::new();
+        let mut files = Vec::new();
         loop {
             let mut pending = false;
             for (answer, &id) in answers.iter_mut().zip(ids) {
@@ -967,13 +1130,31 @@ impl Jobs {
                 match waiters.table.owned(owner, id) {
                     Ok(row) => match &row.state {
                         RowState::Finished { result, .. } => {
-                            row.report = Report::NotOwed;
+                            if row.report != Report::WithTurn
+                                && let Some(file) = row.file.take()
+                            {
+                                files.push(file);
+                            }
+                            if row.report != Report::WithTurn {
+                                collected.push(id);
+                                if row.report.awaiting_collection() {
+                                    row.report = Report::NotOwed;
+                                }
+                            }
                             *answer = Some(Ok(JobWait::Exited(Arc::clone(result))));
                         }
                         RowState::Running { .. } => pending = true,
                     },
                     Err(refusal) => *answer = Some(Err(refusal)),
                 }
+            }
+            if !files.is_empty() {
+                parking_lot::MutexGuard::unlocked(&mut waiters.table, || match recording {
+                    Recording::Turn(turn) => turn.told_jobs(&files),
+                    Recording::Job(parent) => files.iter().for_each(|file| parent.waited_for(file)),
+                    Recording::None => files.iter().for_each(|file| file.remove()),
+                });
+                files.clear();
             }
             if !pending || interrupted {
                 break;
@@ -986,14 +1167,6 @@ impl Jobs {
             }
         }
         drop(waiters);
-        let collected: Vec<_> = answers
-            .iter()
-            .zip(ids)
-            .filter_map(|(answer, id)| match answer {
-                Some(Ok(JobWait::Exited(_))) => Some(*id),
-                Some(Ok(JobWait::Interrupted) | Err(_)) | None => None,
-            })
-            .collect();
         self.collected(&collected);
         answers
             .into_iter()
@@ -1019,26 +1192,21 @@ impl Jobs {
                 continue;
             }
             invited.insert(row.id);
-            let by_owner = row.is_stopped_by(stop);
-            if let Some(scope) = row.unstopped_work.take()
-                && by_owner
-            {
-                scope.stop();
-            }
-            let ended_by_invitation = std::mem::take(&mut row.ended_by_invitation);
-            let Some(caught) = row
-                .caught_by_stop(by_owner)
-                .or(ended_by_invitation.then_some(Caught::Running))
-            else {
+            let caught = if let Some(retired) = row.ended_by_invitation.take() {
+                untold.retired.append(retired);
+                Caught::Running
+            } else if let Some(caught) = row.caught_by_stop(None, &mut untold.retired) {
+                caught
+            } else {
                 continue;
             };
             match caught {
                 Caught::Running => {
-                    tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stop.subject, turn.owner = %row.owner.subject, invitation, job.id = %row.id, "gateway.follow");
+                    tracing::info!(name: "gateway.follow", { audit.event = "gateway.follow", operation = "job-stopped", stopper = %stop.subject, turn.owner = %row.owner.subject.drn(), invitation, job.id = %row.id }, "gateway.follow");
                 }
                 Caught::Unreported => {}
             }
-            untold.0.extend(row.untold(caught, Some(key)));
+            untold.jobs.extend(row.untold(caught, Some(key)));
         }
         drop(table);
         // The person's own stop runs first and names a finished job to their next turn only.
@@ -1048,7 +1216,7 @@ impl Jobs {
             }
         }
         if let Some(store) = &self.ended_jobs {
-            store.withdraw_jobs(|report| match report {
+            store.withdraw_jobs(&mut untold.retired.files, |report| match report {
                 JobReport::Finished(job) => job
                     .invitation
                     .as_ref()
@@ -1074,23 +1242,35 @@ impl Jobs {
                 continue;
             }
             let was_ending = row.stop.is_some();
-            let Some(caught) = row.caught_by_stop(true) else {
+            let mut children = StoppedChildren::default();
+            let show = !was_ending && request.via == dekopon_agent::CancelVia::MainBox;
+            let caught = row
+                .caught_by_stop(show.then_some(&mut children), &mut untold.retired)
+                .or_else(|| {
+                    (row.report == Report::WithScript).then(|| {
+                        row.report = Report::NotOwed;
+                        Caught::Unreported
+                    })
+                });
+            let Some(caught) = caught else {
                 continue;
             };
             match caught {
                 Caught::Running => stopped.push(StoppedJob {
                     id: row.id,
+                    script: prefix(&row.text),
+                    children,
                     was_ending,
                     anchor: row.anchor.clone(),
                 }),
                 // The person's line counts it only if the store holds its notice.
                 Caught::Unreported => {}
             }
-            untold.0.extend(row.untold(caught, None));
+            untold.jobs.extend(row.untold(caught, None));
         }
         drop(table);
         if let Some(store) = &self.ended_jobs {
-            let withdrawn = store.withdraw_jobs(|report| {
+            let withdrawn = store.withdraw_jobs(&mut untold.retired.files, |report| {
                 let in_scope = match report {
                     JobReport::Finished(job) => {
                         scope.includes(job.turn_received_at, job.invitation.is_some())
@@ -1100,15 +1280,53 @@ impl Jobs {
                 };
                 in_scope && report.is_stopped_by(request)
             });
-            stopped.extend(withdrawn.into_iter().filter_map(|report| {
-                Some(StoppedJob {
-                    id: report.id(),
-                    was_ending: false,
-                    anchor: report.anchor()?.clone(),
-                })
-            }));
+            for report in withdrawn {
+                let Some(anchor) = report.anchor() else {
+                    continue;
+                };
+                let mut record = |id, script| {
+                    stopped.push(StoppedJob {
+                        id,
+                        script,
+                        children: StoppedChildren::default(),
+                        was_ending: false,
+                        anchor: anchor.clone(),
+                    })
+                };
+                match &report {
+                    JobReport::Finished(job) => {
+                        for (id, script) in job.scripts() {
+                            record(id, script.to_owned());
+                            if request.via != dekopon_agent::CancelVia::MainBox {
+                                break;
+                            }
+                        }
+                    }
+                    JobReport::Restored(job) => record(job.row.id, prefix(&job.row.script_head)),
+                }
+            }
         }
         (stopped, untold)
+    }
+
+    pub(crate) fn script_delivery(&self, ids: &BTreeSet<JobId>, delivery: ScriptDelivery) {
+        if ids.is_empty() {
+            return;
+        }
+        for row in &mut self.table.lock().rows {
+            if ids.contains(&row.id) {
+                match row.report {
+                    Report::WithScript | Report::WithModel => {
+                        row.report = match delivery {
+                            ScriptDelivery::Admitted => Report::WithModel,
+                            ScriptDelivery::Refused => Report::WithScript,
+                            ScriptDelivery::Done => Report::NotOwed,
+                        };
+                    }
+                    Report::NotOwed | Report::Foreground | Report::Owed | Report::WithTurn => {}
+                }
+            }
+        }
     }
 
     pub(crate) fn report_taken(&self, id: JobId) {
@@ -1141,24 +1359,33 @@ impl Jobs {
                 TellTo::Chat(told) => told == chat,
             })
             .collect();
-        (!stops.is_empty()).then_some(UntoldStops(stops))
+        (!stops.is_empty()).then_some(UntoldStops {
+            jobs: stops,
+            ..Default::default()
+        })
     }
 
-    pub(crate) fn keep_untold_stops(&self, stops: UntoldStops) {
-        self.untold_stops.lock().extend(stops.0);
+    pub(crate) fn keep_untold_stops(&self, stops: UntoldStops) -> Retire {
+        self.untold_stops.lock().extend(stops.jobs);
+        stops.retired
     }
 
     pub(crate) fn seal(&self) {
+        let mut retired = Retire::default();
         let mut table = self.table.lock();
         table.sealed = true;
         for row in &mut table.rows {
-            row.stop_running(Stop::Shutdown, false);
+            row.stop_running(Stop::Shutdown, None, &mut retired);
         }
     }
 
     pub(crate) fn kill(&self, owner: &JobOwner, id: JobId) -> Result<(), JobRefusal> {
+        let mut retired = Retire::default();
         let mut table = self.table.lock();
-        if !table.owned(owner, id)?.stop_running(Stop::Killed, false) {
+        if !table
+            .owned(owner, id)?
+            .stop_running(Stop::Killed, None, &mut retired)
+        {
             return Err(JobRefusal::Finished(id));
         }
         let mut group = BTreeSet::from([id]);
@@ -1166,27 +1393,67 @@ impl Jobs {
         for row in &mut table.rows {
             if row.starter.is_some_and(|starter| group.contains(&starter)) {
                 group.insert(row.id);
-                row.stop_running(Stop::Killed, false);
+                row.stop_running(Stop::Killed, None, &mut retired);
             }
         }
         Ok(())
     }
 
-    pub(crate) fn number_subagent(&self, job: JobId) -> Option<SubagentId> {
-        let mut table = self.table.lock();
-        let row = table.rows.iter_mut().find(|row| row.id == job)?;
-        let number = row.numbered.end;
-        row.numbered.end += 1;
-        Some(SubagentId::new(job, number))
+    fn kill_subagent(&self, owner: &JobOwner, id: HelperId) -> Result<(), JobRefusal> {
+        let table = self.table.lock();
+        let mut refusal = JobRefusal::NotYourSubagent(id);
+        let address = id.to_string();
+        for row in table.rows.iter().rev().filter(|row| row.owner == *owner) {
+            match &row.state {
+                RowState::Running { subagents, .. } => {
+                    for entry in subagents.iter().rev() {
+                        if entry.note.lock().details.id != address {
+                            continue;
+                        }
+                        if entry.child.upgrade().is_some_and(|child| child.stop()) {
+                            return Ok(());
+                        }
+                        refusal = JobRefusal::SubagentEnded(id);
+                    }
+                }
+                RowState::Finished { result, .. } => {
+                    if result
+                        .subagents
+                        .iter()
+                        .any(|child| child.details.id == address)
+                    {
+                        refusal = JobRefusal::SubagentEnded(id);
+                    }
+                }
+            }
+        }
+        Err(refusal)
+    }
+
+    pub(crate) fn answers(&self, job: Option<JobId>, child: &Arc<Subagent>) -> AnswerBy {
+        let Some(id) = job else {
+            return AnswerBy::FinalAnswer;
+        };
+        let table = self.table.lock();
+        let Some(row) = table.rows.iter().find(|row| row.id == id) else {
+            return AnswerBy::FinalAnswer;
+        };
+        row.attached()
+            .find(|(live, _)| Arc::ptr_eq(child, live))
+            .map_or(AnswerBy::FinalAnswer, |(_, entry)| {
+                row.answers(&entry.may_ask)
+            })
     }
 
     pub(crate) fn attach(
         &self,
         caller: Caller,
+        turn: &HelperTurn,
         child: &Arc<Subagent>,
         may_ask: &MayAsk,
     ) -> AnswerBy {
         let Some(id) = caller.job() else {
+            turn.foreground.attach(child);
             return AnswerBy::FinalAnswer;
         };
         let mut table = self.table.lock();
@@ -1200,25 +1467,27 @@ impl Jobs {
                 stop: None,
                 ..
             } => {
-                subagents.retain(|entry| entry.child.strong_count() != 0);
                 subagents.push(Attached {
+                    note: Arc::clone(&child.note),
                     id: caller.subagent(),
                     child: Arc::downgrade(child),
                     may_ask: may_ask.clone(),
                 });
             }
-            Row { .. } => child.stop(),
+            Row { .. } => {
+                child.stop();
+            }
         }
         row.answers(may_ask)
     }
 
-    pub(crate) fn only_the_parent(&self, id: JobId, calls: &CallBudget) -> MessageRefusal {
-        let table = self.table.lock();
-        let row = table.rows.iter().find(|row| row.id == id);
-        match row.map(Row::takes_questions) {
-            Some(Ok(())) if !calls.is_spent() => MessageRefusal::ParentOnly,
-            Some(Ok(()) | Err(_)) | None => MessageRefusal::NoJobs,
-        }
+    #[cfg(test)]
+    pub(crate) fn waiting_for(&self, id: JobId) -> bool {
+        self.table
+            .lock()
+            .rows
+            .iter()
+            .any(|row| row.id == id && row.waiters > 0)
     }
 
     pub(crate) fn ask(
@@ -1254,105 +1523,43 @@ impl Jobs {
         self.notices
             .try_send(Arrived::Asked(question))
             .map_err(|error| {
-                tracing::debug!(%error, job.id = %id, "gateway.question.unsent");
+                tracing::debug!(name: "gateway.question.unsent", %error, job.id = %id, "gateway.question.unsent");
                 MessageRefusal::ParentBusy
             })?;
         Ok(answer)
     }
 
-    pub(crate) fn message(
+    pub(crate) fn job_hint(
         &self,
-        scope: &dekopon_broker_protocol::gateway_control::Scope,
-        to: To,
-        text: &str,
-        when: crate::session::When,
-        sent: Option<&Sent>,
-    ) -> Result<Reached, MessageRefusal> {
-        if text.trim().is_empty() {
-            return Err(MessageRefusal::MissingText);
-        }
-        let id = to.job();
-        let owner = JobOwner {
-            transport: scope.transport.to_string(),
-            conversation: scope.conversation.key(),
-            subject: scope.subject.canonical(),
-            keeper: Keeper::Conversation,
-        };
-        let children: Vec<_> = {
-            let mut table = self.table.lock();
-            let Ok(row) = table.owned(&owner, id) else {
-                let now = Instant::now();
-                let mut ids: Vec<_> = table
-                    .rows
-                    .iter()
-                    .filter(|row| {
-                        row.owner == owner && row.live().any(|child| child.summary(now).is_some())
-                    })
-                    .map(|row| row.id.to_string())
-                    .collect();
-                let hint = match ids.pop() {
-                    None => "no subagents are running; check jobs".to_owned(),
-                    Some(last) if ids.is_empty() => format!("a subagent is running in job {last}"),
-                    Some(last) => format!(
-                        "subagents are running in jobs {} and {last}",
-                        ids.join(", ")
-                    ),
+        mut owner: JobOwner,
+        parent: Option<HelperId>,
+        id: JobId,
+    ) -> String {
+        let children = {
+            let table = self.table.lock();
+            table.rows.iter().find(|row| row.id == id).and_then(|row| {
+                let helper = match row.owner.keeper {
+                    Keeper::Conversation => None,
+                    Keeper::Run(run) => Some((*table.runs.get(&run)?)?),
                 };
-                return Err(MessageRefusal::NotYours(id, hint));
-            };
-            if let To::One(one) = to
-                && !row.numbered.contains(&one.number())
-            {
-                return Err(MessageRefusal::NoSubagent(one));
-            }
-            match &row.state {
-                RowState::Finished { .. } => return Err(MessageRefusal::JobEnded(id)),
-                RowState::Running { subagents, .. } if subagents.is_empty() => {
-                    return Err(MessageRefusal::NotStarted(id));
+                if helper != parent {
+                    return None;
                 }
-                RowState::Running { .. } => row
-                    .attached()
-                    .filter(|(_, entry)| match to {
-                        To::All(_) => true,
-                        To::One(one) => entry.id == Some(one),
-                    })
-                    .map(|(child, entry)| (child, row.answers(&entry.may_ask)))
-                    .collect(),
-            }
+                owner.keeper = row.owner.keeper;
+                (row.owner == owner)
+                    .then(|| row.subagents(Instant::now(), |entry| entry.id.is_some()))
+            })
         };
-        let who = RunsAs {
-            person: scope.subject.clone(),
-            agent: scope.agent.clone(),
-            cause: Cause::Asked,
+        let describe = |child: &dekopon_process::SubagentSummary| {
+            format!("{} {:?}", child.details.id, child.details.task)
         };
-        let mut accepted = 0;
-        let mut full = 0;
-        for (child, answers) in children {
-            let message = crate::session::FromParent {
-                who: who.clone(),
-                text: text.to_owned(),
-                when,
-                answers,
-            };
-            let lands = message.lands();
-            let shown = message
-                .words()
-                .at_arrival()
-                .ok_or(MessageRefusal::MissingText)?;
-            match child.arrive(&lands, &Shown::new(shown), sent) {
-                Ok(()) => {
-                    child.answered();
-                    accepted += 1;
-                }
-                Err(Refused::Full) => full += 1,
-                Err(Refused::Finished) => {}
-            }
-        }
-        match (accepted, full) {
-            (0, 0) => Err(MessageRefusal::SubagentEnded(to)),
-            (0, _) => Err(MessageRefusal::Full(to)),
-            _ => Ok(Reached { accepted, full }),
-        }
+        let choices = match children.as_deref() {
+            Some([one]) => describe(one),
+            Some([one, two]) => format!("{} and {}", describe(one), describe(two)),
+            Some([one, two, more @ ..]) => format!("{}, {} and {} more in `jobs`", describe(one), describe(two), more.len()),
+            Some([]) | None => return "use `dekopon agent message s7 \"...\"` with a subagent ID from `jobs` or the question".to_owned(),
+        };
+        format!("job {id} has {choices}; message one by its ID")
     }
 
     fn asker(&self, id: SubagentId) -> Option<(Arc<Subagent>, RunsAs)> {
@@ -1427,59 +1634,14 @@ impl TurnQuestions {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum To {
-    All(JobId),
-    One(SubagentId),
-}
-
-impl To {
-    const fn job(self) -> JobId {
-        match self {
-            Self::All(job) => job,
-            Self::One(id) => id.job(),
-        }
-    }
-}
-
-impl std::fmt::Display for To {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::All(job) => write!(formatter, "the subagent in job {job}"),
-            Self::One(id) => write!(formatter, "subagent {id}"),
-        }
-    }
-}
-
-pub(crate) struct Reached {
-    pub(crate) accepted: usize,
-    pub(crate) full: usize,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MessageRefusal {
-    #[error("job {0} is not one of this conversation's jobs; {1}")]
-    NotYours(JobId, String),
-    #[error("job {0} has finished; read it with jobs --result {0}")]
-    JobEnded(JobId),
-    #[error("job {0} has not started a subagent yet; send this again in a moment")]
-    NotStarted(JobId),
-    #[error("job {job} has no subagent {0}; if a question showed that number, the subagent that asked has ended, and `jobs` lists what runs now", job = .0.job())]
-    NoSubagent(SubagentId),
-    #[error("{0} has finished or is writing its last reply; job {job} is still running", job = .0.job())]
-    SubagentEnded(To),
-    #[error("{0} has too many messages waiting; send this again in a moment")]
-    Full(To),
-    #[error("the message is empty; include text after the job number")]
+    #[error("the message is empty; include text after the target")]
     MissingText,
-    #[error("no agent started you, so 0 reaches nobody; use a job number from jobs")]
+    #[error("no agent started you; use a subagent ID from jobs")]
     NoParent,
-    #[error("--steer reaches only a subagent; send this to 0 without it")]
+    #[error("--steer reaches only a subagent; send this to parent without it")]
     SteeredParent,
-    #[error("a subagent has no jobs of its own; put this in your final answer")]
-    NoJobs,
-    #[error("a subagent has no jobs of its own; send this to 0, the agent that started you")]
-    ParentOnly,
     #[error(
         "the script that started you is waiting for you to finish; put this in your final answer"
     )]
@@ -1495,17 +1657,9 @@ pub(crate) enum MessageRefusal {
 impl MessageRefusal {
     pub(crate) const fn name(&self) -> &'static str {
         match self {
-            Self::NotYours(..) => "not-yours",
-            Self::JobEnded(_) => "job-ended",
-            Self::NotStarted(_) => "not-started",
-            Self::NoSubagent(_) => "no-subagent",
-            Self::SubagentEnded(_) => "subagent-ended",
-            Self::Full(_) => "full",
             Self::MissingText => "missing-text",
             Self::NoParent => "no-parent",
             Self::SteeredParent => "steered-parent",
-            Self::NoJobs => "no-jobs",
-            Self::ParentOnly => "parent-only",
             Self::ParentWaiting => "parent-waiting",
             Self::ParentBusy => "parent-busy",
             Self::InvitationEnded => "invitation-ended",
@@ -1534,9 +1688,11 @@ impl Landed {
     pub(crate) const fn report(self) -> &'static str {
         match self {
             Self::NextStep => {
-                "your parent agent reads this when any script it is running ends; if no answer comes, put this in your final answer"
+                "question queued for your parent agent's next step (after any running script ends). If you finish before your parent reads it, the question is withdrawn. Put anything unresolved in your final answer."
             }
-            Self::NextTurn => "your parent agent reads this in its next turn",
+            Self::NextTurn => {
+                "question queued for your parent agent's next turn. If you finish before your parent reads it, the question is withdrawn. Put anything unresolved in your final answer."
+            }
             Self::NewTurn => "your parent agent is starting a turn with this",
         }
     }
@@ -1558,6 +1714,7 @@ struct Slot {
 
 pub(crate) struct Admitted {
     pub(crate) run: JobRun,
+    starter: Option<TraceParent>,
     pub(crate) signal: CancelSignal,
     pub(crate) thread: crate::threads::Ticket,
 }
@@ -1598,17 +1755,26 @@ impl Withdrawal {
 }
 
 #[derive(Clone)]
+enum Announcement {
+    Live {
+        body: String,
+        receipt: JobNotice,
+        script: String,
+    },
+    Restart(std::time::SystemTime, crate::children::Histories),
+}
+
+#[derive(Clone)]
 pub(crate) struct FinishedJob {
     id: JobId,
     anchor: Anchor,
-    body: String,
+    announcement: Announcement,
     trace: Option<TraceParent>,
-    receipt: JobNotice,
     ended: std::time::SystemTime,
     withdrawal: Withdrawal,
     turn_received_at: Instant,
     invitation: Option<crate::follow::RunningInvitation>,
-    script_head: String,
+    files: Vec<Arc<JobFile>>,
 }
 
 impl FinishedJob {
@@ -1620,15 +1786,18 @@ impl FinishedJob {
         self.anchor.key()
     }
 
-    pub(crate) const fn durable(&self) -> bool {
-        match self.anchor.durability() {
-            crate::store::Durability::Durable => true,
-            crate::store::Durability::Memory => false,
-        }
+    pub(crate) fn files(&self) -> &[Arc<JobFile>] {
+        &self.files
     }
 
     pub(crate) const fn withdrawal(&self) -> &Withdrawal {
         &self.withdrawal
+    }
+
+    pub(crate) fn invitation_ended(&self) -> bool {
+        self.invitation
+            .as_ref()
+            .is_some_and(|invitation| invitation.signal.is_cancelled())
     }
 
     pub(crate) const fn anchor(&self) -> &Anchor {
@@ -1639,29 +1808,51 @@ impl FinishedJob {
         self.ended
     }
 
-    pub(crate) fn row(&self) -> crate::store::JobRow {
-        crate::store::JobRow {
-            id: self.id,
-            anchor: self.anchor.row(),
-            script_head: self.script_head.clone(),
-            deadline_ms: crate::store::millis(self.ended),
-            phase: crate::store::JobPhase::Ended,
-            due: None,
-            owed: crate::store::Owed::Turn,
+    pub(crate) fn collect(&mut self, id: JobId) {
+        self.files.retain(|file| file.id != id);
+    }
+
+    pub(crate) fn next_report(&mut self) {
+        if let Some(first) = self.files.first() {
+            self.id = first.id;
         }
     }
 
+    fn scripts(&self) -> impl Iterator<Item = (JobId, &str)> {
+        let (live, files) = match &self.announcement {
+            Announcement::Live { script, .. } => (Some((self.id, script.as_str())), &[][..]),
+            Announcement::Restart(..) => (None, self.files()),
+        };
+        live.into_iter().chain(
+            files
+                .iter()
+                .map(|file| (file.id, file.script_head.as_str())),
+        )
+    }
+
     pub(crate) fn message(&self, late: &str) -> InboundMessage {
-        let mut notice = self.receipt.clone();
-        let mut body = self.body.clone();
+        let (mut body, mut notice) = match &self.announcement {
+            Announcement::Live { body, receipt, .. } => (body.clone(), Some(receipt.clone())),
+            Announcement::Restart(at, histories) => {
+                (files::notice(*at, &self.files, histories), None)
+            }
+        };
         if !late.is_empty() {
-            body.truncate(notice.metadata);
-            body.insert_str(0, late);
-            notice.metadata = fit_notice(&mut body, &notice.result.output);
+            if let Some(notice) = &mut notice {
+                body.truncate(notice.metadata);
+                body.insert_str(0, late);
+                notice.metadata = fit_notice(&mut body, &notice.result);
+            } else {
+                body.insert_str(0, late);
+            }
         }
         let mut message = self.anchor.job_inbound(self.id, body, self.trace);
+        message.request_name = self
+            .scripts()
+            .next()
+            .map(|(id, script)| crate::gateway::stop::job_name(id, script));
         if let MessageId::Job { receipt, ended, .. } = &mut message.message_id {
-            *receipt = Some(notice);
+            *receipt = notice;
             // A room knows a notice offered again by this time.
             *ended = self.ended;
         }
@@ -1690,20 +1881,70 @@ pub(crate) fn notice_text_room() -> usize {
 fn notice_body(mut body: String, source: &str, result: &JobResult) -> (String, usize) {
     body.push_str(&source[..floor_boundary(source, MAX_INBOUND_TEXT_BYTES)]);
     body.push('\n');
-    let metadata = fit_notice(&mut body, &result.output);
+    let metadata = fit_notice(&mut body, result);
     (body, metadata)
 }
 
-pub(crate) fn fit_notice(body: &mut String, output: &JobOutput) -> usize {
-    let window = match output.fit(|text| body.len() + text.len() <= MAX_INBOUND_TEXT_BYTES) {
+pub(crate) fn fit_notice(body: &mut String, result: &JobResult) -> usize {
+    fit_notice_for(body, result, None, None)
+}
+
+pub(crate) fn fit_notice_for(
+    body: &mut String,
+    result: &JobResult,
+    notes: Option<&Mutex<dekopon_agent::prompt::ScriptNotes>>,
+    limit: Option<dekopon_process::SubagentLimit>,
+) -> usize {
+    let (turn, warning) = notes.map_or((None, ""), |notes| {
+        let mut notes = notes.lock();
+        (Some(notes.turn), notes.take_call_warning(limit))
+    });
+    let mut reports = String::new();
+    let mut omitted = false;
+    for run in &result.subagents {
+        let line = run.for_parent(turn, limit).to_string();
+        if reports.len() + line.len() + 1 >= MAX_INBOUND_TEXT_BYTES {
+            omitted = true;
+            break;
+        }
+        reports.push('\n');
+        reports.push_str(&line);
+    }
+    let mut window = String::new();
+    if let Some(line) = result.failed_commands.line() {
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        window = line;
+        window.push('\n');
+    }
+    let header = body.lines().next().map_or(0, str::len);
+    let room = MAX_INBOUND_TEXT_BYTES.saturating_sub(header + 1 + window.len() + warning.len());
+    let output = match result.output.fit(|text| {
+        body.len() + window.len() + text.len() + warning.len() + reports.len()
+            <= MAX_INBOUND_TEXT_BYTES
+    }) {
         Ok((text, _)) => text,
-        Err(error) if error.minimum.len() < MAX_INBOUND_TEXT_BYTES => error.minimum,
+        Err(error) if error.minimum.len() <= room => error.minimum,
         Err(error) => {
             dekopon_core::warn_event!(event: "gateway_job_notice_too_large", class: "size", error: &error, job.notice.bytes = error.minimum.len());
             "[gateway: job result cannot fit in this notice. Use jobs --result to read it.]"
                 .to_owned()
         }
     };
+    window.push_str(&output);
+    window.push_str(warning);
+    let room = room.saturating_sub(output.len());
+    if omitted || reports.len() > room {
+        const HINT: &str =
+            "\n[gateway: more subagent results omitted. Use wait with this job ID to read them.]";
+        let end = reports.floor_char_boundary(room.saturating_sub(HINT.len()));
+        reports.truncate(reports[..end].rfind('\n').unwrap_or(0));
+        if HINT.len() <= room {
+            reports.push_str(HINT);
+        }
+    }
+    window.push_str(&reports);
     push_window(body, &window, MAX_INBOUND_TEXT_BYTES)
 }
 
@@ -1750,7 +1991,7 @@ impl Notice {
             job.notice.delivery = delivery,
             agent = %self.agent,
             conversation.id = %self.owner.conversation,
-            subject = %self.owner.subject,
+            subject = %self.owner.subject.drn(),
         }, "job.notice");
     }
 }
@@ -1766,6 +2007,9 @@ impl Drop for Waiters<'_> {
         for &id in &self.ids {
             if let Ok(row) = self.table.owned(self.owner, id) {
                 row.waiters -= 1;
+                if row.waiters == 0 && row.is_running() {
+                    row.report = Report::NotOwed;
+                }
             }
         }
         self.table.trim_results();
@@ -1774,11 +2018,29 @@ impl Drop for Waiters<'_> {
 
 #[derive(Clone, Copy, Debug)]
 enum Ending {
-    Ran { expired: bool },
+    Ran { expired: bool, script: SpanOutcome },
     Abandoned,
 }
 
+impl Ending {
+    fn span_outcome(self, outcome: JobOutcome) -> SpanOutcome {
+        match outcome {
+            JobOutcome::Succeeded => SpanOutcome::Succeeded,
+            JobOutcome::Cancelled | JobOutcome::Interrupted | JobOutcome::Killed => {
+                SpanOutcome::Cancelled
+            }
+            JobOutcome::Deadline => SpanOutcome::TimedOut,
+            JobOutcome::Failed => match self {
+                Self::Ran { script, .. } => script,
+                Self::Abandoned => SpanOutcome::Failed,
+            },
+        }
+    }
+}
+
 struct Ended {
+    failed_commands: dekopon_shell::FailedCommands,
+    subagents: Vec<dekopon_process::SubagentSummary>,
     exit: ExitCode,
     output: JobOutput,
     assets: Option<(Arc<AssetAccess>, Vec<u64>)>,
@@ -1788,6 +2050,8 @@ struct Ended {
 impl Ended {
     fn abandoned(message: &str) -> Self {
         Self {
+            failed_commands: Default::default(),
+            subagents: Vec::new(),
             exit: ExitCode::FAILURE,
             output: JobOutput::inline(
                 message.to_owned(),
@@ -1807,24 +2071,20 @@ impl Ended {
 }
 
 pub(crate) struct JobRun {
+    tally: Arc<crate::progress::Tally>,
     jobs: Arc<Jobs>,
     id: JobId,
     keeper: Keeper,
     anchor: Anchor,
-    starter: Option<TraceParent>,
+    file: Option<Arc<JobFile>>,
     completion: Option<dekopon_shell::JobCompletion>,
     permit: Option<Permit>,
-    completed_trace: Option<TraceParent>,
-    completed_span: Option<tracing::Span>,
-    left_work: Option<Arc<WorkScope>>,
-    // Held until the notice, which holds its own, has been sent.
-    _owed: Option<crate::transport::local::Owed>,
+    trace: Option<TraceParent>,
+    span: tracing::Span,
 }
 
 impl JobRun {
-    fn finish_with_trace(mut self, ended: Ended, trace: Option<TraceParent>, span: tracing::Span) {
-        self.completed_trace = trace;
-        self.completed_span = Some(span);
+    fn finish(mut self, ended: Ended) {
         if let Some(permit) = self.permit.take() {
             self.jobs.finish(&self, ended, permit);
         }
@@ -1844,17 +2104,21 @@ impl Drop for JobRun {
 }
 
 #[must_use = "dropping it stops the jobs its run started"]
-pub(crate) struct ReadOnlyRun {
+pub(crate) struct ScopedRun {
     jobs: Arc<Jobs>,
     id: RunId,
 }
 
-impl ReadOnlyRun {
+impl ScopedRun {
     pub(crate) fn begin(jobs: Arc<Jobs>) -> Self {
+        Self::new(jobs, None)
+    }
+
+    pub(crate) fn new(jobs: Arc<Jobs>, helper: Option<HelperId>) -> Self {
         let mut table = jobs.table.lock();
         let id = RunId(table.next_run);
         table.next_run += 1;
-        table.runs.insert(id);
+        table.runs.insert(id, helper);
         drop(table);
         Self { jobs, id }
     }
@@ -1867,13 +2131,14 @@ impl ReadOnlyRun {
     }
 }
 
-impl Drop for ReadOnlyRun {
+impl Drop for ScopedRun {
     fn drop(&mut self) {
+        let mut retired = Retire::default();
         let mut table = self.jobs.table.lock();
         table.runs.remove(&self.id);
         for row in &mut table.rows {
             if row.owner.keeper == Keeper::Run(self.id) {
-                row.stop_running(Stop::Cancelled, false);
+                row.stop_running(Stop::Cancelled, None, &mut retired);
             }
         }
         table.trim_results();
@@ -1887,9 +2152,24 @@ enum Origin {
 }
 
 #[derive(Clone)]
+enum Recording {
+    None,
+    Turn(Arc<crate::session::TurnFile>),
+    Job(Arc<JobFile>),
+}
+
+struct Helper {
+    claim: dekopon_broker_protocol::Attestation,
+    stop: CancelSignal,
+    notes: Arc<Mutex<dekopon_agent::prompt::ScriptNotes>>,
+}
+
+#[derive(Clone)]
 pub(crate) struct JobContext {
+    tally: Arc<crate::progress::Tally>,
     turn_received_at: Instant,
     job: Option<JobId>,
+    recording: Recording,
     history: Option<History>,
     jobs: Arc<Jobs>,
     owner: JobOwner,
@@ -1898,12 +2178,14 @@ pub(crate) struct JobContext {
     runtime: tokio::runtime::Handle,
     limits: ShellLimits,
     origin: Origin,
+    helper: Option<Arc<Helper>>,
     participant: Option<String>,
     participant_delivery: Option<DeliveryIdentity>,
     assets: Option<Arc<SessionAssets>>,
     thread_asset_import: Option<Arc<dyn dekopon_agent::attachment::ThreadAssetImport>>,
     invitation: Option<crate::follow::RunningInvitation>,
     calls: Option<(TurnCalls, BoundRoute)>,
+    required: Option<crate::memory::record::GrantDigest>,
 }
 
 impl JobContext {
@@ -1917,22 +2199,48 @@ impl JobContext {
         let participant_delivery = message.message_id.native_id().map(DeliveryIdentity::new);
         Self {
             jobs,
+            tally: crate::summary::tally(),
             owner: JobOwner::of(message),
             turn_received_at: message.asked_at().into_std(),
             job: None,
+            recording: Recording::None,
             history: None,
             anchor,
             broker,
             runtime: tokio::runtime::Handle::current(),
             limits,
             origin: Origin::Turn(Trigger::Job),
+            helper: None,
             participant: None,
             participant_delivery,
             assets: None,
             thread_asset_import: None,
             invitation: None,
             calls: None,
+            required: None,
         }
+    }
+
+    pub(crate) fn bind(mut self, leg: BrokerLeg) -> BrokerLeg {
+        self.required = crate::children::required_grant(&leg);
+        leg.with_job_control(Arc::new(self))
+    }
+
+    fn viewer(&self) -> Option<(&crate::children::Histories, crate::children::Viewer<'_>)> {
+        let (calls, route) = self.calls.as_ref()?;
+        if let Keeper::Run(_) = self.owner.keeper {
+            return None;
+        }
+        Some((
+            &calls.live.histories,
+            crate::children::Viewer {
+                owner: std::borrow::Cow::Borrowed(&self.owner),
+                turn: &calls.turn,
+                agent: &route.agent,
+                memory: route.memory,
+                parent: None,
+            },
+        ))
     }
 
     pub(crate) fn with_assets(
@@ -1945,7 +2253,12 @@ impl JobContext {
         self
     }
 
-    pub(crate) fn with_history(mut self, history: History) -> Self {
+    pub(crate) fn with_history(
+        mut self,
+        history: History,
+        turn: Arc<crate::session::TurnFile>,
+    ) -> Self {
+        self.recording = Recording::Turn(turn);
         self.history = Some(history);
         self
     }
@@ -1964,11 +2277,14 @@ impl JobContext {
     }
 
     pub(crate) fn with_calls(mut self, calls: Option<(TurnCalls, BoundRoute)>) -> Self {
+        if let Some((calls, _)) = &calls {
+            self.tally = calls.tally();
+        }
         self.calls = calls;
         self
     }
 
-    pub(crate) fn within(mut self, run: Option<&ReadOnlyRun>) -> Self {
+    pub(crate) fn within(mut self, run: Option<&ScopedRun>) -> Self {
         if let Some(run) = run {
             self.owner.keeper = Keeper::Run(run.id);
             self.anchor = self.anchor.unstored();
@@ -1979,7 +2295,7 @@ impl JobContext {
     }
 
     pub(crate) fn from_probe(
-        run: &ReadOnlyRun,
+        run: &ScopedRun,
         anchor: Anchor,
         broker: ResolvedBroker,
         runtime: tokio::runtime::Handle,
@@ -1989,27 +2305,65 @@ impl JobContext {
         let owner = JobOwner {
             transport: anchor.transport().to_string(),
             conversation: anchor.conversation().key(),
-            subject: anchor.subject().canonical(),
+            subject: anchor.state_owner(),
             keeper: Keeper::Run(run.id),
         };
         Self {
             jobs: Arc::clone(&run.jobs),
+            tally: Arc::default(),
             owner,
             turn_received_at,
             job: None,
+            recording: Recording::None,
             history: None,
             anchor: anchor.unstored(),
             broker,
             runtime,
             limits,
             origin: Origin::Tree(Trigger::Probe),
+            helper: None,
             participant: None,
             participant_delivery: None,
             assets: None,
             thread_asset_import: None,
             invitation: None,
             calls: None,
+            required: None,
         }
+    }
+
+    pub(crate) fn for_helper(
+        run: &ScopedRun,
+        parent: &crate::calls::ParentCall,
+        broker: ResolvedBroker,
+        calls: TurnCalls,
+        stop: CancelSignal,
+    ) -> Option<Self> {
+        let route = &parent.origin.route;
+        let mut claim = parent.claim.clone()?;
+        let anchor = Anchor::for_helper(&claim)?;
+        let scope = claim.scope.as_mut()?;
+        let mut context = Self::from_probe(
+            run,
+            anchor,
+            broker,
+            tokio::runtime::Handle::current(),
+            route.job_limits(),
+            Instant::now(),
+        );
+        scope.trigger = match scope.trigger {
+            Trigger::Probe => Trigger::Probe,
+            Trigger::Message | Trigger::Wake | Trigger::Job => Trigger::Job,
+        };
+        context.origin = Origin::Turn(scope.trigger);
+        context.helper = Some(Arc::new(Helper {
+            claim,
+            stop,
+            notes: Arc::clone(&calls.notes),
+        }));
+        context.job = parent.origin.caller.job();
+        context.assets.clone_from(&calls.assets);
+        Some(context.with_calls(Some((calls, route.clone()))))
     }
 
     const fn trigger(&self) -> Trigger {
@@ -2018,22 +2372,7 @@ impl JobContext {
         }
     }
 
-    fn left_work(&self, identifiers: &IdSequence) -> Arc<WorkScope> {
-        WorkScope::new(
-            Arc::clone(&self.jobs.left_work),
-            Some(&self.anchor.claim(self.trigger())),
-            self.broker.clone(),
-            identifiers.clone(),
-            self.runtime.clone(),
-        )
-    }
-
-    fn connect(
-        &self,
-        signal: CancelSignal,
-        identifiers: IdSequence,
-        work: &Arc<WorkScope>,
-    ) -> Option<BrokerLeg> {
+    fn connect(&self, signal: CancelSignal, identifiers: IdSequence) -> Option<BrokerLeg> {
         let client = self
             .broker
             .leg_client()
@@ -2045,13 +2384,19 @@ impl JobContext {
                 );
             })
             .ok()?;
-        let mut claim = self.anchor.claim(self.trigger());
-        if let Some(scope) = &mut claim.scope {
-            scope.participant = self.participant.clone();
-            if self.participant.is_some() {
-                scope.delivery = self.participant_delivery.clone();
+        let claim = match &self.helper {
+            Some(helper) => helper.claim.clone(),
+            None => {
+                let mut claim = self.anchor.claim(self.trigger());
+                if let Some(scope) = &mut claim.scope {
+                    scope.participant = self.participant.clone();
+                    if self.participant.is_some() {
+                        scope.delivery = self.participant_delivery.clone();
+                    }
+                }
+                claim
             }
-        }
+        };
         let leg = self
             .runtime
             .block_on(BrokerLeg::connect(client, Some(claim)))
@@ -2072,11 +2417,12 @@ impl JobContext {
             ..self.clone()
         };
         Some(
-            leg.with_identifiers(identifiers)
-                .with_work_sink(work.sink())
-                .with_cancel_signal(signal)
-                .with_thread_asset_import(self.thread_asset_import.clone())
-                .with_job_control(Arc::new(nested)),
+            nested.bind(
+                leg.with_identifiers(identifiers)
+                    .with_role(dekopon_agent::AgentRole::Job)
+                    .with_cancel_signal(signal)
+                    .with_thread_asset_import(self.thread_asset_import.clone()),
+            ),
         )
     }
 
@@ -2090,6 +2436,7 @@ impl JobContext {
                 )
                 .with_usage(seed.tree().usage().clone());
                 tree.tool_output = seed.tree().tool_output.clone();
+                tree.records = seed.tree().records.clone();
                 tree
             }
             Origin::Tree(_) => seed.tree().clone(),
@@ -2109,12 +2456,12 @@ impl JobContext {
         tree: &TreeContext,
         signal: CancelSignal,
         identifiers: IdSequence,
-        work: &Arc<WorkScope>,
     ) -> Ended {
-        let tree = if self.trigger() == Trigger::Probe {
+        let tree = if self.trigger() == Trigger::Probe && self.helper.is_none() {
             tree.clone().with_parent_cancel(signal.clone())
         } else {
             let mut signals = vec![signal.clone()];
+            signals.extend(self.helper.iter().map(|helper| helper.stop.clone()));
             signals.extend(
                 self.invitation
                     .iter()
@@ -2125,7 +2472,7 @@ impl JobContext {
         if tree.is_cancelled() {
             return Ended::abandoned("[gateway: the job was cancelled before it started]");
         }
-        let Some(mut leg) = self.connect(signal, identifiers, work) else {
+        let Some(mut leg) = self.connect(signal, identifiers) else {
             return Ended::abandoned("[gateway: the broker could not be reached to run the job]");
         };
         if let Some(assets) = &self.assets {
@@ -2138,9 +2485,24 @@ impl JobContext {
                 .with_provider_attachments(slot)
                 .with_chat_asset_inputs(ChatAssetInputs::new(Arc::<SessionAssets>::clone(assets)));
         }
-        let outcome = seed.run(&leg, &tree);
+        let mut outcome = seed.run(&leg, &tree);
+        if let Some(helper) = &self.helper {
+            helper
+                .notes
+                .lock()
+                .failures
+                .collect(&mut outcome.failed_commands);
+        }
         let expired = tree.expired();
+        let script = outcome.span_outcome();
+        self.tally
+            .update(|activity| activity.commands.append(outcome.failed_commands.commands));
         Ended {
+            failed_commands: outcome.failed_commands.continued,
+            subagents: self
+                .calls
+                .as_ref()
+                .map_or_else(Vec::new, |(calls, _)| calls.notes.lock().runs.snapshot()),
             exit: outcome.exit_code,
             output: outcome
                 .output
@@ -2148,7 +2510,7 @@ impl JobContext {
             assets: self
                 .asset_scope(&outcome.assets)
                 .map(|scope| (scope, outcome.assets)),
-            ending: Ending::Ran { expired },
+            ending: Ending::Ran { expired, script },
         }
     }
 }
@@ -2165,49 +2527,26 @@ impl Started {
     fn run(self) {
         let Self {
             context,
-            mut run,
+            run,
             seed,
             tree,
             signal,
         } = self;
-        let span = tracing::info_span!(
-            target: "job",
-            parent: None,
-            "gateway.job",
-            job.id = run.id.get(),
-        );
-        if let Some(parent) = run.starter {
-            dekopon_telemetry::link_remote(
-                &span,
-                dekopon_telemetry::TraceContextParts {
-                    trace_id: parent.trace_id(),
-                    span_id: parent.parent_id(),
-                    flags: parent.flags(),
-                },
-            );
-        }
-        let parent = span.in_scope(current_trace_parent);
-        let identifiers = span.in_scope(IdSequence::for_session);
-        let work = span.in_scope(|| context.left_work(&identifiers));
-        run.left_work = Some(Arc::clone(&work));
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            span.in_scope(|| context.run(seed, &tree, signal, identifiers, &work))
-        }));
-        match result {
-            Ok(ended) => run.finish_with_trace(ended, parent, span),
-            Err(panic) => {
-                run.finish_with_trace(
-                    Ended::abandoned("[gateway: the job stopped before it could finish]"),
-                    parent,
-                    span,
-                );
-                std::panic::resume_unwind(panic);
-            }
-        }
+        let ended = run
+            .span
+            .in_scope(|| context.run(seed, &tree, signal, IdSequence::for_session()));
+        run.finish(ended);
     }
 }
 
 impl JobControl for JobContext {
+    fn printed(&self, print: dekopon_shell::limits::JobPrint) {
+        match &self.recording {
+            Recording::Job(file) => file.print(print),
+            Recording::None | Recording::Turn(_) => {}
+        }
+    }
+
     fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal> {
         let starter_tree = seed.tree().clone();
         let starter = Starter {
@@ -2221,44 +2560,71 @@ impl JobControl for JobContext {
         let tree = self.tree(&seed);
         let started =
             Interpreter::new(self.limits, tree.shell_threads().clone()).start_seed(seed, &tree)?;
-        let text = &Arc::clone(started.seed().text());
+        let text = started.seed().text();
         let Admitted {
             mut run,
+            starter,
             signal,
             thread,
         } = self.jobs.admit_to(
-            slot,
-            starter,
+            (slot, tree.remaining()),
+            (starter, self.tally.job()),
             (self.owner.clone(), self.turn_received_at),
             self.anchor.clone(),
             (Arc::clone(text), started.seed().progress()),
         )?;
         run.completion = Some(started.seed().completion.clone());
         let id = run.id;
-        self.jobs.record(&self.anchor, || {
-            crate::store::Change::JobStarted(crate::store::JobRow {
-                id,
-                anchor: self.anchor.row(),
-                script_head: dekopon_core::bounded_display(text).text().to_owned(),
-                deadline_ms: crate::store::millis(std::time::SystemTime::now() + tree.remaining()),
-                phase: crate::store::JobPhase::Running,
-                due: None,
-                owed: crate::store::Owed::Turn,
-            })
-        });
+        let head = dekopon_core::bounded_attribute(text);
+        let agent = run.anchor.agent();
+        let conversation = run.anchor.conversation().key();
+        let subject = run.anchor.subject().canonical();
+        run.span = tracing::info_span!(
+            target: "job",
+            parent: None,
+            "gateway.job",
+            outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+            job.id = id.get(),
+            parent.trace_id = starter.map(|parent| tracing::field::display(parent.trace())),
+            gen_ai.agent.name = %agent,
+            conversation.id = %conversation,
+            subject = %subject,
+            job.script.head = head.as_ref(),
+        );
+        if let Some(parent) = starter {
+            dekopon_telemetry::link_remote(
+                &run.span,
+                dekopon_telemetry::TraceContextParts {
+                    trace_id: parent.trace_id(),
+                    span_id: parent.parent_id(),
+                    flags: parent.flags(),
+                },
+            );
+        }
+        if !run.span.is_disabled() {
+            run.trace = run.span.in_scope(current_trace_parent);
+        }
         tracing::info!(name: "job.started", target: "job", {
             job.id = %id,
+            job.trace_id = run.trace.map(|job| tracing::field::display(job.trace())),
             job.deadline_ms = tree.remaining().as_millis() as u64,
-            job.script.head = %dekopon_core::bounded_display(text).text(),
+            job.script.head = head.as_ref(),
             job.script.bytes = text.len(),
-            agent = %self.anchor.agent(),
-            conversation.id = %self.anchor.conversation().key(),
-            subject = %self.anchor.subject().canonical(),
+            agent = %agent,
+            conversation.id = %conversation,
+            subject = %subject,
         }, "job.started");
         let mut context = self.clone();
+        if let Some(job) = run.trace {
+            self.tally
+                .update(|activity| activity.child_traces.push(job.trace().to_string()));
+        }
+        context.tally = Arc::clone(&run.tally);
         context.job = Some(id);
+        context.recording = run.file.clone().map_or(Recording::None, Recording::Job);
         if let Some((calls, _)) = &mut context.calls {
-            calls.freeze_for_job(id);
+            calls.freeze_for_job(id, Arc::clone(&run.tally));
         }
         let started = Started {
             context,
@@ -2268,10 +2634,7 @@ impl JobControl for JobContext {
             signal,
         };
         let _runtime = self.runtime.enter();
-        let subscriber = tracing::dispatcher::get_default(Clone::clone);
-        match thread.spawn(crate::threads::Work::Job, move || {
-            tracing::dispatcher::with_default(&subscriber, || started.run());
-        }) {
+        match thread.spawn(crate::threads::Work::Job, move || started.run()) {
             Ok(result) => drop(result),
             Err(error) => dekopon_core::error_event!(
                 event: "gateway_job_thread_failed",
@@ -2290,7 +2653,7 @@ impl JobControl for JobContext {
     ) -> dekopon_shell::Kept {
         match self.trigger() {
             Trigger::Probe => dekopon_shell::Kept::Failed {
-                reason: "checks and digests are read-only".into(),
+                reason: "checks and digests don't keep full output".into(),
             },
             Trigger::Message | Trigger::Wake | Trigger::Job => {
                 crate::spools::Live::default().keep(invoker, whole)
@@ -2306,19 +2669,21 @@ impl JobControl for JobContext {
     ) -> Result<JobId, JobRefusal> {
         let mut table = self.jobs.table.lock();
         let ended = Instant::now();
-        let id = table
-            .insert(
-                (self.owner.clone(), self.turn_received_at),
-                &self.anchor,
-                text,
-                started,
-                RowState::Finished {
-                    result: Arc::clone(&result),
-                    scope: self.asset_scope(&result.assets),
-                    ended,
-                },
-            )
-            .id;
+        let id = table.allocate()?;
+        let row = table.insert(
+            (id, text),
+            (self.owner.clone(), self.turn_received_at),
+            &self.anchor,
+            started,
+            RowState::Finished {
+                result: Arc::clone(&result),
+                scope: self.asset_scope(&result.assets),
+                ended,
+            },
+        );
+        row.history.clone_from(&self.history);
+        row.starter = self.job;
+        row.report = Report::Foreground;
         table.trim_results();
         drop(table);
         record_finish(
@@ -2345,7 +2710,37 @@ impl JobControl for JobContext {
             }
             Origin::Turn(_) | Origin::Tree(_) => tree.remaining(),
         };
+        let mut helpers = self
+            .viewer()
+            .filter(|(_, viewer)| viewer.turn.shared)
+            .map(|(histories, viewer)| histories.summaries(&viewer, self.required.as_ref()))
+            .unwrap_or_default();
+        let table = self.jobs.table.lock();
+        let mut visible = BTreeSet::new();
+        for row in &table.rows {
+            if row.owner == self.owner {
+                visible.insert(row.id);
+            } else if let Keeper::Run(run) = row.owner.keeper
+                && row.starter.is_some_and(|id| visible.contains(&id))
+                && let Some(Some(helper)) = table.runs.get(&run)
+            {
+                visible.insert(row.id);
+                if !helpers.is_empty() {
+                    helpers.push('\n');
+                }
+                helpers.push_str(&format!(
+                    "  {helper} · job {} · {} · {}",
+                    row.id,
+                    match &row.state {
+                        RowState::Running { .. } => "running",
+                        RowState::Finished { result, .. } => result.outcome.as_str(),
+                    },
+                    prefix(&row.text)
+                ));
+            }
+        }
         JobRoom {
+            helpers,
             free,
             maximum: self.jobs.maximum,
             runtime,
@@ -2362,11 +2757,36 @@ impl JobControl for JobContext {
         ids: &[JobId],
         keep_waiting: &dyn Fn() -> bool,
     ) -> Vec<Result<JobWait, JobRefusal>> {
-        self.jobs.wait(&self.owner, ids, keep_waiting)
+        let results = self
+            .jobs
+            .wait_in(&self.owner, ids, keep_waiting, &self.recording);
+        if let Some((calls, _)) = &self.calls {
+            for result in &results {
+                if let Ok(JobWait::Exited(result)) = result {
+                    calls.notes.lock().runs.collect(&result.subagents);
+                }
+            }
+        }
+        results
     }
 
     fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
-        self.jobs.result(&self.owner, id, self.assets.as_deref())
+        let read = self.jobs.result(&self.owner, id, self.assets.as_deref())?;
+        if let JobRead::Recovered { result, .. } = &read
+            && let Some((calls, _)) = &self.calls
+        {
+            calls.notes.lock().runs.collect(&result.subagents);
+        }
+        Ok(read)
+    }
+
+    fn kill_subagent(&self, id: HelperId) -> Result<(), JobRefusal> {
+        if let Some((histories, viewer)) = self.viewer()
+            && let Some(result) = histories.stop(id, &viewer, self.required.as_ref())
+        {
+            return result;
+        }
+        self.jobs.kill_subagent(&self.owner, id)
     }
 
     fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
@@ -2395,6 +2815,96 @@ pub(crate) mod tests {
 
     const WAIT: Duration = Duration::from_secs(10);
 
+    pub(super) fn failed_search() -> dekopon_shell::FailedCommands {
+        serde_json::from_value(serde_json::json!({
+            "entries": [{"word":"gh","status":3,"count":1}], "more":0
+        }))
+        .unwrap()
+    }
+
+    fn crowded_result() -> JobResult {
+        JobResult {
+            failed_commands: Default::default(),
+            output: JobOutput::inline(
+                "result".repeat(4000),
+                Receipt {
+                    bytes: 24000,
+                    lines: 1,
+                    copy: CopyStatus::NotKept {
+                        reason: "no workspace".into(),
+                    },
+                },
+                Some(Arc::default()),
+            ),
+            outcome: JobOutcome::Succeeded,
+            exit: ExitCode::SUCCESS,
+            assets: Vec::new(),
+            asset_errors: Vec::new(),
+            subagents: (1..=500)
+                .map(|id| dekopon_process::SubagentSummary {
+                    details: dekopon_process::SubagentDetails {
+                        id: format!("s{id}"),
+                        model: "reviewer".into(),
+                        task: "review".into(),
+                        remaining: None,
+                        unread: 0,
+                        unavailable: None,
+                    },
+                    run: 1,
+                    one_shot: None,
+                    report: Some(dekopon_process::SubagentReport::Completed(
+                        "completed · reviewer high · 20 s · 10 tokens".into(),
+                    )),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn fitting_a_full_notice_twice_keeps_the_failure_line_once_even_with_reports() {
+        let mut result = crowded_result();
+        result.failed_commands = failed_search();
+        for reports in [500, 0] {
+            result.subagents.truncate(reports);
+            let header = notice_header(JobId::new(3), ExitCode::SUCCESS, 12);
+            let (mut body, metadata) = notice_body(header, "gh search | jq .", &result);
+            let first = body.clone();
+            body.truncate(metadata);
+            let notes = Mutex::new("test.notes", Default::default());
+            fit_notice_for(&mut body, &result, Some(&notes), None);
+            for text in [first, body] {
+                assert!(text.len() <= MAX_INBOUND_TEXT_BYTES);
+                assert!(text.starts_with("[gateway: job 3 finished, exit 0, after 12s]\n"));
+                assert_eq!(
+                    text.lines()
+                        .filter(|line| *line == "[failed, script continued: gh exit 3]")
+                        .count(),
+                    1
+                );
+                assert!(text.contains(&result.output.receipt.to_string()));
+                assert_eq!(text.contains("Use wait with this job ID"), reports > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_crowded_notice_keeps_whole_reports_and_points_to_wait_for_the_rest() {
+        let mut body = notice_header(JobId::new(1), ExitCode::SUCCESS, 1);
+        let result = crowded_result();
+        fit_notice(&mut body, &result);
+        assert!(body.len() <= MAX_INBOUND_TEXT_BYTES);
+        assert!(body.starts_with("[gateway: job 1 finished, exit 0, after 1s]\n"));
+        assert!(body.contains(&result.output.receipt.to_string()));
+        assert!(body.contains("[s1 completed"));
+        assert!(!body.contains("[s500 completed"));
+        assert!(
+            body.lines()
+                .filter(|line| line.starts_with("[s"))
+                .all(|line| line.ends_with("10 tokens]"))
+        );
+        assert!(body.ends_with("Use wait with this job ID to read them.]"));
+    }
+
     #[test]
     fn a_notice_preserves_the_receipt_or_reports_an_impossible_fit() {
         for reason in [
@@ -2412,10 +2922,19 @@ pub(crate) mod tests {
             );
             let mut body = notice_header(JobId::new(1), ExitCode::SUCCESS, 1);
             body.push_str(&"🌱".repeat(5000));
-            let metadata = fit_notice(&mut body, &output);
+            let result = JobResult {
+                failed_commands: Default::default(),
+                subagents: Vec::new(),
+                output,
+                outcome: JobOutcome::Succeeded,
+                exit: ExitCode::SUCCESS,
+                assets: Vec::new(),
+                asset_errors: Vec::new(),
+            };
+            let metadata = fit_notice(&mut body, &result);
             assert!(body.starts_with("[gateway: job 1 finished, exit 0, after 1s]\n"));
             assert!(body.len() <= MAX_INBOUND_TEXT_BYTES);
-            let receipt = output.receipt.to_string();
+            let receipt = result.output.receipt.to_string();
             if receipt.len() < MAX_INBOUND_TEXT_BYTES {
                 assert!(body[metadata..].ends_with(&receipt));
                 assert!(body[metadata..].starts_with("Warning: truncated output"));
@@ -2436,6 +2955,7 @@ pub(crate) mod tests {
 
     pub(crate) fn asked(subject: &str) -> (Anchor, InboundMessage) {
         let anchor = Anchor::restored(crate::store::AnchorRow {
+            comment: None,
             transport: "dev".parse().unwrap(),
             kind: ChatTransportKind::Slack,
             subject: subject.parse().unwrap(),
@@ -2511,7 +3031,20 @@ pub(crate) mod tests {
 
     impl Job {
         pub(crate) async fn with_call() -> (Self, dekopon_broker_protocol::gateway_control::Scope) {
-            let job = Self::start(quiet(), |context| context).await;
+            Self::with_slots(8).await
+        }
+
+        pub(crate) async fn with_slots(
+            maximum: usize,
+        ) -> (Self, dekopon_broker_protocol::gateway_control::Scope) {
+            let job = Self::with_budget(
+                quiet(),
+                |context| context,
+                crate::session::Folder::new(None),
+                Vec::new(),
+                maximum,
+            )
+            .await;
             let (claim, invocation) = job.run();
             (job, scope_of(&claim, "alice", &invocation))
         }
@@ -2562,7 +3095,44 @@ pub(crate) mod tests {
             dispatch: tracing::Dispatch,
             context: impl FnOnce(JobContext) -> JobContext,
         ) -> Self {
-            let fixture = Fixture::new(false, Vec::new(), 2).await;
+            Self::start_in(dispatch, context, crate::session::Folder::new(None)).await
+        }
+
+        async fn start_in(
+            dispatch: tracing::Dispatch,
+            context: impl FnOnce(JobContext) -> JobContext,
+            folder: Arc<crate::session::Folder>,
+        ) -> Self {
+            Self::with_budget(dispatch, context, folder, Vec::new(), 8).await
+        }
+
+        pub(crate) async fn budgeted(
+            budget: dekopon_model_token_governor::Budget,
+        ) -> (Self, dekopon_broker_protocol::gateway_control::Scope) {
+            let job = Self::with_budget(
+                quiet(),
+                |context| context,
+                crate::session::Folder::new(None),
+                vec![budget],
+                8,
+            )
+            .await;
+            let (claim, invocation) = job.run();
+            (job, scope_of(&claim, "alice", &invocation))
+        }
+
+        async fn with_budget(
+            dispatch: tracing::Dispatch,
+            context: impl FnOnce(JobContext) -> JobContext,
+            folder: Arc<crate::session::Folder>,
+            budgets: Vec<dekopon_model_token_governor::Budget>,
+            maximum: usize,
+        ) -> Self {
+            let mut fixture = Fixture::new(false, budgets, 2).await;
+            let children = Arc::get_mut(&mut fixture.children).unwrap();
+            children.jobs = Arc::new(
+                Jobs::new(maximum, crate::threads::Owner::new(8)).with_folder(folder, None),
+            );
             let directory = crate::tests::temporary();
             let broker = Broker::serve(directory.path(), true);
             let jobs = Arc::clone(&fixture.children.jobs);
@@ -2648,6 +3218,85 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_cut_helpers_steps_are_readable_only_by_its_job_owner() {
+        let directory = crate::tests::temporary();
+        let folder =
+            crate::session::Folder::new(Some(crate::tests::durable_store(directory.path())));
+        let job = Job::start_in(quiet(), |context| context, Arc::clone(&folder)).await;
+        let (claim, invocation) = job.run();
+        let parent = job.parent(&claim, &invocation);
+        let children = Arc::clone(&job.fixture.children);
+        let child = tokio::spawn(async move {
+            children
+                .run(parent, "local-qwen", task("[two steps] [wait]"))
+                .await
+        });
+        job.fixture.script.entered().await;
+        job.jobs.seal();
+        assert!(matches!(child.await.unwrap(), Err(ChildRefusal::Cancelled)));
+        job.fixture.drain().await;
+        job.jobs.thread_owner.shutdown().await;
+
+        let mut document = crate::tests::document(directory.path());
+        document["routes"][0]["agent"] = serde_json::json!("writer");
+        document["routes"][0]["memory"] =
+            serde_json::json!({"mode": "persistent", "summaries": "off"});
+        document["sessions"] = serde_json::json!({"memory":{"path":directory.path().join("journal")},"assets":{"path":directory.path().join("assets")}});
+        let config = crate::tests::resolved(directory.path(), &document).await;
+        let catalog = crate::tests::catalog_text(true, Some("reasoning"))
+            .replace("name: reviewer", "name: writer");
+        let catalog =
+            dekopon_config::LocalCatalog::from_str(std::path::Path::new("catalog.yaml"), &catalog)
+                .unwrap();
+        let routes = crate::routes::RoutingTable::bind(&config, &catalog).unwrap();
+        let jobs = Jobs::new(1, crate::threads::Owner::new(1))
+            .with_folder(folder, None)
+            .with_ended_jobs(crate::wake::WakeStore::in_memory(
+                crate::config::WakeBounds::default(),
+            ));
+        let reports = jobs.read_files(
+            &routes,
+            std::time::SystemTime::now(),
+            &BTreeMap::new(),
+            &crate::children::Histories::default(),
+        );
+        assert_eq!(reports.len(), 1);
+        let id = JobId::new(1);
+        let JobRead::Recovered { result, .. } = jobs.result(&job.owner, id, None).unwrap() else {
+            panic!("missing helper")
+        };
+        assert_eq!(result.outcome, JobOutcome::Interrupted);
+        let (text, _) = result.output.fit(|_| true).unwrap();
+        let mut remaining = text.as_str();
+        for part in [
+            "checking part 1",
+            "echo part-$((1 + 40))",
+            "part-41",
+            "checking part 2",
+            "echo part-$((2 + 40))",
+            "part-42",
+        ] {
+            remaining = remaining
+                .split_once(part)
+                .unwrap_or_else(|| panic!("{part} missing in {text}"))
+                .1;
+        }
+        for other in [
+            JobOwner {
+                subject: StateOwner::Subject("another".into()),
+                ..job.owner.clone()
+            },
+            JobOwner {
+                conversation: "another".into(),
+                ..job.owner.clone()
+            },
+        ] {
+            assert!(jobs.list(&other).is_empty());
+            assert_eq!(jobs.result(&other, id, None), Err(JobRefusal::NotYours(id)));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_jobs_call_registers_the_jobs_claim() {
         let job = Job::start(quiet(), |context| context.with_participant(Some("p2"))).await;
         let (attestation, invocation) = job.run();
@@ -2703,12 +3352,16 @@ pub(crate) mod tests {
         });
         job.fixture.script.entered().await;
         let id = job.jobs.list(&job.owner)[0].id;
-        let steer = crate::session::When::Interrupt;
-        let reached = job
-            .jobs
-            .message(&scope, To::All(id), "redirect", steer, None)
-            .unwrap();
-        assert_eq!(reached.accepted, 1);
+        let live = job.jobs.table.lock().rows[0].live().next().unwrap();
+        let steer = dekopon_agent::arrival::Lands::Interrupt(RunsAs {
+            person: scope.subject,
+            agent: scope.agent,
+            cause: Cause::Asked,
+        });
+        assert!(
+            live.arrive(&steer, &Shown::new("redirect".into()), None)
+                .is_ok()
+        );
         assert!(settled(|| job.fixture.script.stopped()).await);
         job.jobs.kill(&job.owner, id).unwrap();
         job.fixture.script.release.notify_one();

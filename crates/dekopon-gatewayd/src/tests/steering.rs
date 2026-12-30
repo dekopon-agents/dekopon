@@ -177,12 +177,11 @@ fn a_followup_gets_fresh_cancellation_and_is_stopped_as_its_own_subject() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() {
-    for (seen, master_off, subject, connection) in [
-        (true, false, SUBJECT, Some(2)),
-        (true, false, "drn:tel:number::999", Some(3)),
-        (true, false, SUBJECT, None),
-        (false, false, SUBJECT, Some(2)),
-        (true, true, SUBJECT, Some(2)),
+    for (seen, subject, post) in [
+        (true, SUBJECT, Some(2)),
+        (true, "drn:tel:number::999", Some(3)),
+        (true, SUBJECT, None),
+        (false, SUBJECT, Some(2)),
     ] {
         let directory = temporary();
         let listings = if subject == SUBJECT { 1 } else { 2 };
@@ -201,15 +200,18 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
         .await;
         let model = BlockedModel::new("finished");
         let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
-        let driver = Arc::new(if seen && !master_off {
+        let driver = Arc::new(if seen {
             RecordingDriver::default().with_steer_ack()
         } else {
             RecordingDriver::default().with_steer_ack().with_reaction()
         });
-        let mut route = route(model_config());
-        route.steering = Steering::Boundary;
-        if !seen {
-            let config = load(directory.path(), &document(directory.path()))
+        let mut route;
+        {
+            let mut config = document(directory.path());
+            if seen {
+                config["routes"][0]["indicators"] = json!({"reaction": {"seen": "on"}});
+            }
+            let config = load(directory.path(), &config)
                 .await
                 .expect("default gateway config resolves");
             let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning")))
@@ -220,24 +222,13 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
                 .clone();
             route.steering = Steering::Boundary;
             let defaults = &route.indicators[&ConversationKind::DirectMessage].settings;
-            assert_eq!(defaults.mode, LivenessMode::Off);
-            assert_eq!(defaults.working, WorkingReaction::Off);
-            assert_eq!(defaults.seen, SeenReaction::Off);
-        }
-        if master_off {
-            let indicators = route
-                .indicators
-                .get_mut(&ConversationKind::DirectMessage)
-                .expect("native fixture");
-            let mut settings = indicators.settings;
-            settings.mode = LivenessMode::Off;
-            *indicators = Arc::new(ResolvedLiveness {
-                settings,
-                ..ResolvedLiveness::default()
-            });
+            if !seen {
+                assert_eq!(defaults.working, WorkingReaction::Off);
+                assert_eq!(defaults.seen, SeenReaction::Off);
+            }
         }
         let mut first = message("first");
-        first.liveness = Some(LivenessTarget::Local { connection: 1 });
+        first.liveness = Some(pretend_target(1));
         let held = tokio::spawn(run_session(
             Arc::clone(&runner),
             route.clone(),
@@ -246,7 +237,7 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
         ));
         model.wait_until_entered().await;
         let mut next = message_from(subject, "next");
-        next.liveness = connection.map(|connection| LivenessTarget::Local { connection });
+        next.liveness = post.map(pretend_target);
         run_session(
             runner,
             route,
@@ -254,10 +245,10 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
             Arc::clone(&driver) as Arc<dyn ChatDriver>,
         )
         .await;
-        let expected = connection
-            .filter(|_| seen && !master_off)
-            .map(|connection| DriverCall::Seen {
-                target: format!("local:{connection}"),
+        let expected = post
+            .filter(|_| seen)
+            .map(|post| DriverCall::Seen {
+                target: format!("fauxlack:acme:dev:None:m{post}"),
             })
             .into_iter()
             .collect::<Vec<_>>();
@@ -361,7 +352,7 @@ fn a_deleted_queued_route_disposes_its_receipt_without_starting_a_turn() {
             .events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_input_disposition"),
+                    ("message", "gateway.input.disposition"),
                     ("outcome", "route-lost")
                 ]
             )
@@ -808,7 +799,7 @@ fn a_question_joins_its_persons_turn_or_waits_behind_a_scheduled_one() {
     assert_eq!(gate.take_steers(&key).len(), 1);
     assert!(active.next_or_release().is_none());
 
-    let opened = "[message from your subagent in job 3; answer with `dekopon agent message 3.1 \"...\"`]\nwhich release?";
+    let opened = "[message from your subagent s1; answer with `dekopon agent message s1 \"...\"`]\nwhich release?";
     let mut check = message("scheduled");
     check.message_id = MessageId::Wake {
         due: std::time::SystemTime::now(),
@@ -880,7 +871,7 @@ async fn a_stopped_jobs_question_reaches_no_turn() {
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_input_disposition")],
+                &[("message", "gateway.input.disposition")],
             )
             .iter()
             .filter_map(|event| event.field("outcome").map(str::to_owned))

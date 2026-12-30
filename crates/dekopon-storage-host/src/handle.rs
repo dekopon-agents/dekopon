@@ -1,5 +1,5 @@
 use crate::{
-    StorageBounds, StorageEvidence, StorageGrant, StorageHostError, StorageLimits,
+    StorageBounds, StorageEvidence, StorageGrant, StorageHostError, StorageLimit, StorageLimits,
     key::logical_path_token,
     layout::{ENTRY_CHARGE, EntryKind, Usage, scan_usage, usage_with_directory_entry},
     namespace::{Namespace, lease_error, logical_file},
@@ -80,6 +80,7 @@ pub struct StorageHandle {
     lease: Option<FileLockGuard>,
     finalized: bool,
     failed: bool,
+    saved: bool,
     _writer_lock: Arc<dekopon_concurrency::FileLockGuard>,
 }
 
@@ -105,7 +106,9 @@ impl StorageHandle {
                 error.in_namespace(&namespace.base_token, Some(&namespace.generation_token))
             })?;
         if usage.bytes > limits.max_namespace_bytes {
-            return Err(StorageHostError::QuotaExceeded);
+            return Err(StorageHostError::Limit(StorageLimit::NamespaceBytes(
+                limits.max_namespace_bytes,
+            )));
         }
         Ok(Self {
             _writer_lock: writer_lock,
@@ -125,6 +128,7 @@ impl StorageHandle {
             lease: Some(lease),
             finalized: false,
             failed: false,
+            saved: false,
         })
     }
 
@@ -145,7 +149,9 @@ impl StorageHandle {
         let data = &namespace.data_directory;
         for token in data.entries_bounded(limits.max_entries())? {
             if logical_file(data, &token)?.len > limits.max_file_bytes {
-                return Err(StorageHostError::QuotaExceeded);
+                return Err(StorageHostError::Limit(StorageLimit::FileBytes(
+                    limits.max_file_bytes,
+                )));
             }
         }
         Ok((lease, usage))
@@ -164,6 +170,11 @@ impl StorageHandle {
         self.handles.len()
     }
 
+    #[must_use]
+    pub const fn has_saved(&self) -> bool {
+        self.saved
+    }
+
     pub(crate) fn note_call(&mut self) -> Result<(), StorageHostError> {
         if self.failed {
             return Err(StorageHostError::Io);
@@ -178,7 +189,9 @@ impl StorageHandle {
 
     pub(crate) fn charge_read(&mut self, bytes: u64) -> Result<(), StorageHostError> {
         if bytes > self.bounds.read_bytes_per_call {
-            return Err(StorageHostError::QuotaExceeded);
+            return Err(StorageHostError::Limit(StorageLimit::ReadBytes(
+                self.bounds.read_bytes_per_call,
+            )));
         }
         self.evidence.read_bytes = self
             .evidence
@@ -193,7 +206,9 @@ impl StorageHandle {
             return Err(StorageHostError::PermissionDenied);
         }
         if bytes > self.bounds.write_bytes_per_call {
-            return Err(StorageHostError::QuotaExceeded);
+            return Err(StorageHostError::Limit(StorageLimit::WriteBytes(
+                self.bounds.write_bytes_per_call,
+            )));
         }
         self.evidence.write_bytes = self
             .evidence
@@ -289,7 +304,9 @@ impl StorageHandle {
         let mut planned = Vec::with_capacity(changes.len());
         for (token, after) in changes {
             if after.is_some_and(|length| length > self.limits.max_file_bytes) {
-                return Err(StorageHostError::QuotaExceeded);
+                return Err(StorageHostError::Limit(StorageLimit::FileBytes(
+                    self.limits.max_file_bytes,
+                )));
             }
             let before = self
                 .namespace
@@ -307,7 +324,7 @@ impl StorageHandle {
         let grown = self
             .ledger
             .grow(counted_bytes, counted_bytes - self.usage.bytes);
-        if matches!(grown, Err(StorageHostError::QuotaExceeded)) {
+        if matches!(grown, Err(StorageHostError::Limit(_))) {
             self.note_quota_denial();
         }
         grown?;
@@ -377,7 +394,10 @@ impl StorageHandle {
         planned: PlannedMutation,
     ) -> Result<(), StorageHostError> {
         let measured = match &result {
-            Ok(()) => Ok(planned.usage),
+            Ok(()) => {
+                self.saved = true;
+                Ok(planned.usage)
+            }
             Err(_) => self
                 .observed_usage(&planned)
                 .inspect_err(StorageHostError::trace_io_failure),
@@ -530,23 +550,127 @@ mod tests {
         (temporary, host)
     }
 
+    fn vfs_request(invocation: &str, access: StorageAccess) -> StorageGrantRequest {
+        StorageGrantRequest::new(
+            invocation.parse().expect("invocation"),
+            "probe.vfs".parse().expect("capability"),
+            "storage-probe".parse().expect("provider"),
+            StorageInterface::DurableFiles,
+            access,
+            StorageScope::SharedConversation,
+            "reviewer".parse().expect("agent"),
+            "slack",
+            "test-slack",
+            "c0123abc",
+            "c0123abc:1712345678.000100",
+        )
+    }
+
     fn vfs_transaction(host: &StorageHost, invocation: &str) -> StorageHandle {
         let grant = host
-            .grant(StorageGrantRequest::new(
-                invocation.parse().expect("invocation"),
-                "probe.vfs".parse().expect("capability"),
-                "storage-probe".parse().expect("provider"),
-                StorageInterface::DurableFiles,
-                StorageAccess::ReadWrite,
-                StorageScope::SharedConversation,
-                "reviewer".parse().expect("agent"),
-                "slack",
-                "scientist-slack",
-                "c0123abc",
-                "c0123abc:1712345678.000100",
-            ))
+            .grant(vfs_request(invocation, StorageAccess::ReadWrite))
             .expect("grant");
         host.begin(grant).expect("transaction")
+    }
+
+    #[test]
+    fn every_contender_for_a_held_namespace_times_out_within_one_lock_timeout() {
+        use crate::{
+            StorageBounds,
+            namespace::{GRANT_DEADLINE, LEASE_DEADLINE},
+        };
+        use std::{sync::Barrier, thread, time::Duration};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let host = StorageHost::open_with_bounds(
+            temporary.path().canonicalize().unwrap().join("storage"),
+            StorageLimits::default(),
+            StorageBounds {
+                lock_timeout: Duration::from_millis(200),
+                ..StorageBounds::default()
+            },
+        )
+        .unwrap();
+        let grant = host
+            .grant(vfs_request("lease-held", StorageAccess::ReadOnly))
+            .unwrap();
+        let held = host.begin(grant).unwrap();
+
+        const CONTENDERS: usize = 3;
+        let barrier = Barrier::new(CONTENDERS);
+        thread::scope(|scope| {
+            let workers = (0..CONTENDERS)
+                .map(|index| {
+                    let request =
+                        vfs_request(&format!("lease-contender-{index}"), StorageAccess::ReadOnly);
+                    let host = &host;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let result = host.grant(request).map(|_| ());
+                        assert!(
+                            matches!(result, Err(StorageHostError::Timeout)),
+                            "{result:?}"
+                        );
+                        (GRANT_DEADLINE.get().unwrap(), LEASE_DEADLINE.get())
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut leases = 0;
+            for worker in workers {
+                let (deadline, lease) = worker.join().unwrap();
+                if let Some(lease) = lease {
+                    assert_eq!(lease, deadline);
+                    leases += 1;
+                }
+            }
+            assert!(leases > 0, "no contender reached the file lock");
+        });
+        held.finish_read().unwrap();
+    }
+
+    #[test]
+    fn only_a_new_or_unfinished_generation_syncs_its_lease_and_directory() {
+        use crate::layout::SYNCED_INODES;
+        use std::{fs, os::unix::fs::MetadataExt as _};
+
+        let (temporary, host) = probe_host(StorageLimits::default());
+        let check_creation = |host: &StorageHost, invocation: &str| {
+            let handle = vfs_transaction(host, invocation);
+            let directory = handle.namespace.directory.path();
+            let lease = directory.join("lease.lock");
+            let expected = [
+                fs::metadata(&lease).unwrap().ino(),
+                fs::metadata(directory).unwrap().ino(),
+            ];
+            assert!(SYNCED_INODES.take().windows(2).any(|pair| pair == expected));
+            lease
+        };
+        let lease = check_creation(&host, "first");
+        drop(vfs_transaction(&host, "second"));
+        assert!(SYNCED_INODES.take().is_empty());
+        drop(host);
+
+        let root = temporary.path().canonicalize().unwrap().join("storage");
+        let host = StorageHost::open(root, StorageLimits::default()).unwrap();
+        SYNCED_INODES.take();
+        drop(vfs_transaction(&host, "reopened"));
+        assert!(SYNCED_INODES.take().is_empty());
+        fs::remove_file(lease).unwrap();
+        check_creation(&host, "unfinished");
+    }
+
+    #[test]
+    fn a_missing_vfs_entry_reports_handle_corruption() {
+        let (_temporary, host) = probe_host(StorageLimits::default());
+        let mut invocation = vfs_transaction(&host, "missing");
+        assert!(matches!(
+            invocation.vfs_entry("missing"),
+            Err(StorageHostError::Corrupt {
+                scope: "handle-entry",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -709,7 +833,7 @@ mod tests {
         let free = MAX - used.bytes - GROWTH;
         assert!(matches!(
             host.inner.ledger.grow(0, free + 1),
-            Err(StorageHostError::QuotaExceeded)
+            Err(StorageHostError::Limit(crate::StorageLimit::RootBytes))
         ));
         host.inner
             .ledger

@@ -1,6 +1,139 @@
 use super::*;
 
 #[tokio::test]
+async fn model_fragments_keep_their_sources_and_report_every_overlap() {
+    use dekopon_core::fragments::FragmentError;
+
+    let root = temporary();
+    let model = document(root.path())["models"]["local-qwen"].take();
+    let directory = check_fixture(
+        root.path(),
+        "reviewer",
+        &[("extra.yaml", json!({"models": {"spare": model}}))],
+    );
+    let config = config::load(&directory, crate::current_uid())
+        .await
+        .unwrap();
+    assert_eq!(
+        config.model_files["local-qwen"],
+        directory.join("host.yaml")
+    );
+    assert_eq!(config.model_files["spare"], directory.join("extra.yaml"));
+    assert_eq!(config.models.len(), 2);
+
+    let third = directory.join("third.yaml");
+    write_source(
+        &third,
+        json!({"models": {"local-qwen": model, "spare": model}}).to_string(),
+    );
+    let Err(ConfigError::Fragments(FragmentError::Conflicts { conflicts })) =
+        config::load(&directory, crate::current_uid()).await
+    else {
+        panic!("duplicate models must prevent startup");
+    };
+    assert_eq!(conflicts.len(), 2);
+    for (conflict, (key, file)) in conflicts.iter().zip([
+        ("models.local-qwen", "host.yaml"),
+        ("models.spare", "extra.yaml"),
+    ]) {
+        assert_eq!(conflict.key, key);
+        assert_eq!(conflict.files, [directory.join(file), third.clone()]);
+    }
+}
+
+#[tokio::test]
+async fn a_duplicate_model_key_names_the_file_and_model() {
+    let root = temporary();
+    let path = root.path().join("gateway.yaml");
+    let mut doc = document(root.path());
+    let models = doc.as_object_mut().unwrap().remove("models").unwrap();
+    let model = &models["local-qwen"];
+    write_source(
+        &path,
+        format!(
+            "{}models:\n  local: {model}\n  'local': {model}\n",
+            serde_yaml::to_string(&doc).unwrap()
+        ),
+    );
+    for source in [&path, root.path()] {
+        let error = config::load(source, crate::current_uid())
+            .await
+            .unwrap_err();
+        let (ConfigError::Decode {
+            path: Some(file),
+            source: cause,
+        }
+        | ConfigError::DecodeFragment {
+            path: file,
+            source: cause,
+        }) = &error
+        else {
+            panic!("expected duplicate key refusal, got {error:?}");
+        };
+        assert_eq!(file, &path);
+        assert!(
+            cause
+                .to_string()
+                .contains("duplicate entry with key \"local\""),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn model_decode_errors_identify_every_invalid_entry() {
+    let root = temporary();
+    let mut doc = document(root.path());
+    doc["models"]["local-qwen"]["name"] = json!("local-qwen");
+    doc["models"]["spare"] = doc["models"]["local-qwen"].clone();
+    doc["models"]["incomplete"] = json!({"model": "qwen"});
+    let Err(ConfigError::Decode { source, .. }) = load(root.path(), &doc).await else {
+        panic!("invalid model settings must not decode");
+    };
+    let message = source.to_string();
+    for detail in [
+        "model \"local-qwen\": remove the name field",
+        "model \"spare\": remove the name field",
+        "model \"incomplete\": missing field `kind`",
+    ] {
+        assert!(message.contains(detail), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn model_lists_are_refused_with_a_working_map_example() {
+    let root = temporary();
+    let mut doc = document(root.path());
+    let mut model = doc["models"]["local-qwen"].take();
+    model["name"] = json!("local");
+    let mut other = model.clone();
+    other["name"] = json!("other");
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let fragment = directory.join("more.yaml");
+    for list in [json!([model]), json!([model, other])] {
+        doc["models"] = list;
+        let Err(ConfigError::Decode { source, .. }) = load(root.path(), &doc).await else {
+            panic!("a model list must not decode");
+        };
+        let message = source.to_string();
+        let (_, example) = message.split_once("e.g. ").expect("migration example");
+        let example = example.split(" at line ").next().unwrap();
+        write_source(&fragment, json!({"models":doc["models"]}).to_string());
+        let Err(ConfigError::DecodeFragment { path, source }) =
+            config::load(&directory, crate::current_uid()).await
+        else {
+            panic!("a list mixed with a model map must not decode");
+        };
+        assert_eq!(path, fragment);
+        assert!(source.to_string().contains(example));
+        let replacement: Value = serde_yaml::from_str(example).unwrap();
+        doc["models"] = replacement["models"].clone();
+        let config = resolved(root.path(), &doc).await;
+        assert_eq!(config.models[0].name(), "local");
+    }
+}
+
+#[tokio::test]
 async fn a_configuration_directory_keeps_each_route_with_its_transport() {
     let root = temporary();
     let fragments = root.path().join("gatewayd.d");
@@ -85,41 +218,31 @@ async fn run_refuses_with_exactly_the_problem_check_reports() {
 }
 
 #[tokio::test]
-async fn invalid_indicators_have_the_same_check_and_boot_refusal() {
+async fn unused_indicators_warn_in_merged_fragments() {
     let root = temporary();
     let directory = check_fixture(root.path(), "reviewer", &[]);
     let path = directory.join("chat.yaml");
     let mut chat: Value =
         serde_json::from_slice(&fs::read(&path).expect("chat fragment")).expect("json fragment");
-    chat["routes"][0]["indicators"] = json!({"mode": "native", "statusText": true});
+    chat["routes"][0]["indicators"] = json!({"progress":"card"});
+    chat["transports"][0]["botTokenEnv"] = json!("PATH");
     fs::write(
         &path,
         serde_json::to_vec(&chat).expect("serialize fragment"),
     )
     .expect("write fragment");
     let report = crate::check(&directory, None, None).await;
-    let boot = crate::run(
-        &directory,
-        futures_util::stream::pending(),
-        Duration::ZERO,
-        32,
-    )
-    .await
-    .expect_err("invalid surface refuses boot");
-    let [problem] = report.problems.as_slice() else {
-        panic!("one check problem: {:?}", report.problems);
-    };
-    assert!(
-        matches!(problem, crate::GatewaydError::Config(ConfigError::Invalid { problems, .. }) if problems.iter().any(|p| matches!(p, ConfigProblem::UnsupportedRouteIndicator { route: 0, surface: "statusText", .. })))
-    );
-    assert!(matches!(
-        &boot,
-        crate::GatewaydError::Config(ConfigError::Invalid { .. })
-    ));
-    assert_eq!(
-        dekopon_core::error_chain(&boot),
-        dekopon_core::error_chain(problem)
-    );
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert!(report.warnings.iter().any(|w| matches!(
+        w,
+        crate::CheckWarning::Route(crate::Warning::Unused {
+            route: 0,
+            key: "indicators.progress",
+            ..
+        })
+    )));
+    let (boot, _) = crate::boot_candidate(&directory).await.unwrap();
+    assert_eq!(boot.config.warnings.len(), 1);
 }
 
 #[tokio::test]
@@ -224,7 +347,7 @@ async fn check_reports_an_unknown_route_agent_beside_a_fragment_collision() {
 async fn malformed_single_file_names_the_file_without_model_or_route_diagnostics() {
     let root = temporary();
     let path = root.path().join("gateway.yaml");
-    fs::write(&path, "models: [\n").unwrap();
+    write_source(&path, "models: [\n");
     let report = crate::check(&path, None, Some(&crate::ProbeScope::Every)).await;
     assert!(
         matches!(report.problems.as_slice(), [crate::GatewaydError::Config(
@@ -247,7 +370,7 @@ async fn a_fragment_conflict_and_resolve_refusal_are_both_reported() {
         "reviewer",
         &[(
             "collision.yaml",
-            json!({"apiVersion": config::CONFIG_API_VERSION, "catalogPath": "/elsewhere.yaml", "models": [{"name": "", "kind": "openaiCompatible", "endpoint": "http://127.0.0.1:11434/v1", "model": "qwen3", "timeoutMs": 120_000}]}),
+            json!({"apiVersion": config::CONFIG_API_VERSION, "catalogPath": "/elsewhere.yaml", "models": {"": {"kind": "openaiCompatible", "endpoint": "http://127.0.0.1:11434/v1", "model": "qwen3", "timeoutMs": 120_000}}}),
         )],
     );
     let report = crate::check(&directory, None, None).await;
@@ -269,7 +392,7 @@ async fn malformed_fragment_reports_only_its_file_without_inventing_model_or_rou
     let root = temporary();
     let directory = check_fixture(root.path(), "reviewer", &[]);
     let path = directory.join("broken.yaml");
-    fs::write(&path, "models: [\n").expect("malformed fragment");
+    write_source(&path, "models: [\n");
     let report = crate::check(&directory, None, Some(&crate::ProbeScope::Every)).await;
     assert!(
         matches!(report.problems.as_slice(), [crate::GatewaydError::Config(
@@ -296,12 +419,7 @@ async fn malformed_fragment_reports_only_its_file_without_inventing_model_or_rou
 
 #[tokio::test]
 async fn check_takes_a_declared_fauxlack_world_and_reports_every_fault_in_one() {
-    let directory = temporary();
-    fs::write(
-        directory.path().join("dekopon.yaml"),
-        catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
+    let directory = catalog_root();
     let mut config = document(directory.path());
     let socket = directory.path().join("fauxlack.sock");
     config["fauxlack"] = json!({"socketPath": socket, "servers": [{
@@ -372,4 +490,16 @@ async fn fauxlack_config_parses_but_check_refuses_it_without_a_service_in_every_
         serde_json::from_value(json!({"kind": "fauxlack", "server": "acme", "file": "f1"}))
             .unwrap();
     assert_eq!(serde_json::to_value(asset).unwrap()["kind"], "fauxlack");
+}
+
+#[tokio::test]
+async fn the_retired_socket_transport_is_an_unknown_kind() {
+    let root = temporary();
+    let mut config = document(root.path());
+    config["transports"][0] = json!({"kind":"local","name":"dev","socketPath":"dev.sock"});
+    let report = crate::check(&write_config(root.path(), &config), None, None).await;
+    assert!(matches!(
+        report.problems.as_slice(),
+        [crate::GatewaydError::Config(ConfigError::Decode { .. })]
+    ));
 }

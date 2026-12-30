@@ -79,7 +79,7 @@ async fn active_reload_ignores_unset_transport_token_but_still_checks_model_cred
             .any(|problem| matches!(problem, crate::GatewaydError::Startup { .. }))
     );
 
-    config["models"][0]["apiKeyEnv"] = json!(MODEL_KEY);
+    config["models"]["local-qwen"]["apiKeyEnv"] = json!(MODEL_KEY);
     write_config(root.path(), &config);
     let (candidate, report) = crate::load_candidate_against(
         &path,
@@ -108,8 +108,9 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
     };
     let mut edited = document(root.path());
     edited["broker"]["serverUid"] = json!(502);
-    edited["sessions"] = json!({"maxConcurrent": 7, "indicators": {"mode": "off"}});
-    edited["models"][0]["model"] = json!("changed-qwen");
+    edited["sessions"] = json!({"maxConcurrent": 7});
+    edited["transports"][0]["indicators"] = json!({"reaction":{"working":"on"}});
+    edited["models"]["local-qwen"]["model"] = json!("changed-qwen");
     edited["telemetry"] = serde_json::Value::Null;
     write_config(root.path(), &edited);
     let after = config::GatewaySources {
@@ -157,7 +158,7 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
         Err(ConfigError::UnclassifiedSource)
     ));
     edited = document(root.path());
-    edited["transports"][0]["indicators"] = json!({"mode": "off"});
+    edited["transports"][0]["indicators"] = json!({"reaction":{"working":"on"}});
     write_config(root.path(), &edited);
     config::load(&path, crate::current_uid())
         .await
@@ -176,16 +177,15 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
 async fn instruction_source_change_is_part_of_the_prepared_catalog_snapshot() {
     let root = temporary();
     let catalog_path = root.path().join("dekopon.yaml");
-    fs::write(
+    write_source(
         &catalog_path,
         catalog_text(true, Some("reasoning")).replace(
             "instructions: Answer briefly and never claim authority.",
             "instructionsFile: instructions.txt",
         ),
-    )
-    .unwrap();
+    );
     let instructions = root.path().join("instructions.txt");
-    fs::write(&instructions, "use current evidence").unwrap();
+    write_source(&instructions, "use current evidence");
     let path = write_config(root.path(), &document(root.path()));
     let active = config::load(&path, crate::current_uid()).await.unwrap();
     let snapshot = gateway_sources(&active).await;
@@ -203,14 +203,13 @@ async fn catalog_snapshot_includes_skill_resource_membership() {
     let root = temporary();
     let skill = mounted_skill(&root.path().join("skills"), "counting");
     let catalog_path = root.path().join("dekopon.yaml");
-    fs::write(
+    write_source(
         &catalog_path,
         format!(
             "{}  skills:\n    - skills/counting\n",
             catalog_text(true, Some("reasoning"))
         ),
-    )
-    .unwrap();
+    );
     let path = write_config(root.path(), &document(root.path()));
     let active = config::load(&path, crate::current_uid()).await.unwrap();
     let old = gateway_sources(&active).await;
@@ -220,7 +219,7 @@ async fn catalog_snapshot_includes_skill_resource_membership() {
         Some(b"one two three\n".as_slice())
     );
     let added = skill.source().join("references/more.md");
-    fs::write(&added, "new reference").unwrap();
+    write_source(&added, "new reference");
     let new = gateway_sources(&active).await;
     assert!(new.catalog.0.contains_key(&added));
     assert_eq!(old.changes(&new).unwrap().swap, ["catalog"]);
@@ -241,7 +240,7 @@ async fn gateway_source_snapshot_changes_for_bytes_and_directory_membership() {
     let second = settings_sources(&directory).unwrap();
     assert_ne!(first, second);
     let added = directory.join("more.yaml");
-    fs::write(&added, b"apiVersion: dekopon/v1\n").unwrap();
+    write_source(&added, b"apiVersion: dekopon/v1\n");
     let third = settings_sources(&directory).unwrap();
     assert_ne!(second, third);
     fs::remove_file(added).unwrap();
@@ -312,16 +311,15 @@ fn untrusted_file(problem: &crate::GatewaydError) -> &dekopon_core::FileHygieneE
 
 fn catalog_with_instructions_and_skill(root: &Path) -> PathBuf {
     mounted_skill(&root.join("skills"), "counting");
-    fs::write(root.join("instructions.txt"), "use current evidence").unwrap();
+    write_source(root.join("instructions.txt"), "use current evidence");
     let text = catalog_text(true, Some("reasoning")).replace(
         "instructions: Answer briefly and never claim authority.",
         "instructionsFile: instructions.txt",
     );
-    fs::write(
+    write_source(
         root.join("dekopon.yaml"),
         format!("{text}  skills:\n    - skills/counting\n"),
-    )
-    .unwrap();
+    );
     write_config(root, &document(root))
 }
 
@@ -399,7 +397,7 @@ async fn a_catalog_or_skill_folder_another_user_can_write_is_refused_by_name() {
     ] {
         let root = temporary();
         let catalog = root.path().join("catalog");
-        fs::create_dir(&catalog).unwrap();
+        create_source_dir(&catalog);
         fs::rename(
             catalog_with_instructions_and_skill(&catalog),
             root.path().join("moved.json"),
@@ -467,8 +465,8 @@ async fn one_reload_reads_each_source_once_even_when_two_agents_share_it() {
 fn publish_version(mount: &Path, version: &str, files: &[(&str, &str)]) {
     for (name, text) in files {
         let file = mount.join(version).join(name);
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(file, text).unwrap();
+        create_source_dir(file.parent().unwrap());
+        write_source(file, text);
         let top = Path::new(name).components().next().unwrap();
         let link = mount.join(top);
         if fs::symlink_metadata(&link).is_err() {
@@ -608,11 +606,10 @@ async fn files_below_a_linked_folder_of_a_mount_come_from_one_version() {
     let mount = root.path().join("shared");
     let catalog = root.path().join("outside.yaml");
     let agent = agent_reading_instructions("reviewer", "shared/prompts/instructions.txt");
-    fs::write(
+    write_source(
         &catalog,
         format!("{agent}  skills:\n    - shared/skills/counting\n"),
-    )
-    .unwrap();
+    );
     for second in [
         "skills/counting/references/table.md",
         "prompts/instructions.txt",
@@ -639,18 +636,17 @@ async fn files_below_a_linked_folder_of_a_mount_come_from_one_version() {
 async fn a_path_that_leaves_a_mounted_folder_through_its_parent_loads_the_file_it_names() {
     let root = temporary();
     let beside = root.path().join("prompts/instructions.txt");
-    fs::create_dir(beside.parent().unwrap()).unwrap();
-    fs::write(&beside, "use current evidence").unwrap();
+    create_source_dir(beside.parent().unwrap());
+    write_source(&beside, "use current evidence");
     mounted_skill(&root.path().join("skills"), "counting");
     let agent = |instructions: &str, skill: &str| {
         let agent = agent_reading_instructions("reviewer", instructions);
         format!("{agent}  skills:\n    - {skill}\n")
     };
-    fs::write(
+    write_source(
         root.path().join("dekopon.yaml"),
         agent("prompts/instructions.txt", "skills/counting"),
-    )
-    .unwrap();
+    );
     let mount = root.path().join("mount.d");
     let mut settings = document(root.path());
     settings["catalogPath"] = json!("../dekopon.yaml");
@@ -764,8 +760,8 @@ fn a_projection_switch_during_read_is_a_changed_candidate() {
     let root = temporary();
     for generation in ["..old", "..new"] {
         let directory = root.path().join(generation);
-        fs::create_dir(&directory).unwrap();
-        fs::write(directory.join("gateway.yaml"), b"valid bytes").unwrap();
+        create_source_dir(&directory);
+        write_source(directory.join("gateway.yaml"), b"valid bytes");
     }
     let data = root.path().join("..data");
     let path = root.path().join("gateway.yaml");
@@ -790,8 +786,8 @@ fn a_read_only_projection_follows_the_replaced_data_generation() {
         ("..new", b"second".as_slice()),
     ] {
         let directory = root.path().join(generation);
-        fs::create_dir(&directory).unwrap();
-        fs::write(directory.join("gateway.yaml"), contents).unwrap();
+        create_source_dir(&directory);
+        write_source(directory.join("gateway.yaml"), contents);
     }
     let data = root.path().join("..data");
     let key = root.path().join("gateway.yaml");
@@ -816,12 +812,11 @@ fn a_read_only_projection_follows_the_replaced_data_generation() {
 async fn a_writable_projection_is_refused_even_when_its_target_is_valid() {
     let root = temporary();
     let generation = root.path().join("..2026_10_15");
-    fs::create_dir(&generation).expect("generation");
-    fs::write(
+    create_source_dir(&generation);
+    write_source(
         generation.join("gateway.yaml"),
         serde_json::to_vec(&document(root.path())).unwrap(),
-    )
-    .expect("projection contents");
+    );
     std::os::unix::fs::symlink("..2026_10_15", root.path().join("..data")).expect("data link");
     std::os::unix::fs::symlink("..data/gateway.yaml", root.path().join("gateway.yaml"))
         .expect("key link");

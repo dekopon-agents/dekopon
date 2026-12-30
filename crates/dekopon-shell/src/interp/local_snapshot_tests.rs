@@ -1,4 +1,4 @@
-use dekopon_process::{CallBudget, Limits, TreeContext};
+use dekopon_process::{CallBudget, ExitCode, Limits, TreeContext};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -70,9 +70,10 @@ fn local_assignment_and_restore_keep_snapshot_globals_shared() {
         stderr_capture: Vec::new(),
         counters: telemetry::ScriptCounters::default(),
         last_status: dekopon_process::ExitCode::SUCCESS,
-        last_substitution_status: dekopon_process::ExitCode::SUCCESS,
+        last_substitution_status: (dekopon_process::ExitCode::SUCCESS, None),
         jobs: crate::job::ScriptJobs::default(),
         stopped_calls: Vec::new(),
+        failures: Default::default(),
     };
     let (writer, _reader) = pipe::pipe(
         None,
@@ -92,13 +93,18 @@ fn local_assignment_and_restore_keep_snapshot_globals_shared() {
 }
 
 #[test]
-fn an_unknown_word_with_no_thread_permit_still_runs_its_fallback() {
-    let result = crate::in_place::Interpreter::new(Limits::default(), crate::test_threads_up_to(0))
-        .run(
-            "nosuchword || { echo status=$?; echo fallback; }; echo after",
-            &NoCalls,
-        );
-    assert_eq!(result.exit_code, dekopon_process::ExitCode::SUCCESS);
+fn an_unknown_word_runs_its_fallback_only_when_a_thread_can_check_it() {
+    let threads = crate::test_threads_up_to(1);
+    let held = threads.reserve::<1>().unwrap();
+    let shell = crate::in_place::Interpreter::new(Limits::default(), threads);
+    let script = "nosuchword || { echo status=$?; echo fallback; }; echo after";
+    let busy = shell.run(script, &NoCalls);
+    assert_eq!(busy.exit_code, ExitCode::TEMPORARY);
+    assert_eq!(busy.capability_calls, 0);
+
+    drop(held);
+    let result = shell.run(script, &NoCalls);
+    assert_eq!(result.exit_code, ExitCode::SUCCESS);
     assert_eq!(
         result.output,
         "dekopon-shell: nosuchword: command not found\nstatus=127\nfallback\nafter"

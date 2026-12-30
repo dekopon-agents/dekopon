@@ -3,7 +3,7 @@ use std::{
     fmt,
 };
 
-use dekopon_capability::EffectKind;
+use dekopon_capability::is_destination_scope;
 use dekopon_core::{
     Actor, AgentId, CapabilityId, ProviderId, SecretDrn, SecretSinkKind, SecretUse, SecretUseForm,
 };
@@ -44,8 +44,19 @@ impl ProviderCredentials {
 #[serde(default, deny_unknown_fields)]
 struct Roles {
     default: BTreeSet<SecretDrn>,
-    pick: BTreeSet<SecretDrn>,
+    pick: BTreeSet<Pick>,
     egress: BTreeSet<SecretDrn>,
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct Pick(SecretDrn);
+
+impl<'de> Deserialize<'de> for Pick {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        SecretDrn::parse_entry(String::deserialize(input)?)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl<'de> Deserialize<'de> for ProviderCredentials {
@@ -64,7 +75,7 @@ impl<'de> Deserialize<'de> for ProviderCredentials {
             ) -> Result<Self::Value, A::Error> {
                 let mut credentials = ProviderCredentials::default();
                 credentials.default.extend(list.next_element()?);
-                while let Some(secret) = list.next_element()? {
+                while let Some(Pick(secret)) = list.next_element()? {
                     credentials.pick.insert(secret);
                 }
                 Ok(credentials)
@@ -81,7 +92,7 @@ impl<'de> Deserialize<'de> for ProviderCredentials {
                 } = Roles::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
                 Ok(ProviderCredentials {
                     default,
-                    pick,
+                    pick: pick.into_iter().map(|Pick(secret)| secret).collect(),
                     egress,
                 })
             }
@@ -143,6 +154,14 @@ pub enum CredentialProblem {
         "capabilities.{provider}.capabilities.{capability}.egressProfile names {secret}, which no agent lists under credentials.{provider}.egress"
     )]
     UnlistedEgressProfile {
+        provider: ProviderId,
+        capability: CapabilityId,
+        secret: SecretDrn,
+    },
+    #[error(
+        "capabilities.{provider}.capabilities.{capability}.egressProfile requires exact allowedHosts on the httpBearer binding for {secret}"
+    )]
+    WildcardEgressBearer {
         provider: ProviderId,
         capability: CapabilityId,
         secret: SecretDrn,
@@ -259,7 +278,7 @@ pub struct CredentialRow {
 #[serde(rename_all = "camelCase")]
 pub struct BoundCapability {
     pub capability: CapabilityId,
-    pub effect: EffectKind,
+    pub methods: Vec<String>,
     pub sink: SecretSinkKind,
     pub hosts: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -306,12 +325,7 @@ impl CredentialRow {
     fn details(&self, formatter: &mut fmt::Formatter<'_>, indent: &str) -> fmt::Result {
         for bound in &self.capabilities {
             write!(formatter, "\n{indent}capability\t{}", bound.capability)?;
-            match bound.effect {
-                EffectKind::ReadOnly => {}
-                EffectKind::LocalWrite | EffectKind::ExternalWrite => {
-                    formatter.write_str("\twrite")?;
-                }
-            }
+            write!(formatter, "\t{}", bound.methods.join(", "))?;
             write!(formatter, "\t{}", bound.sink)?;
             if let Some(header) = &bound.header {
                 write!(formatter, " {header}")?;
@@ -471,8 +485,14 @@ impl SecretCatalog {
         capability: &CapabilityId,
         set: &ConstraintSet,
     ) -> CommandLogin<'a> {
-        let defaults = self.default_bindings(list, capability);
+        let mut defaults = self.default_bindings(list, capability);
+        let bound = !defaults.is_empty();
+        defaults.retain(|binding| binding.sink != SecretSinkKind::AwsSigV4);
         match defaults.as_slice() {
+            [] if bound => CommandLogin::NeedsName {
+                listed: &list.default,
+                open: Vec::new(),
+            },
             [] if set.constraints.http.is_none() => CommandLogin::Anonymous,
             [] if !list.default.is_empty() => CommandLogin::Unbound(&list.default),
             [] if !list.pick.is_empty() => CommandLogin::NeedsName {
@@ -594,16 +614,32 @@ impl SecretCatalog {
             }));
         }
         for (capability, set) in constraints.iter() {
-            if let Some(profile) = &set.egress_profile
-                && !constraints.lists().any(|(_, provider, list)| {
-                    provider == &set.provider && list.egress.contains(&profile.drn)
-                })
-            {
+            let Some(profile) = &set.egress_profile else {
+                continue;
+            };
+            if !constraints.lists().any(|(_, provider, list)| {
+                provider == &set.provider && list.egress.contains(&profile.drn)
+            }) {
                 problems.push(CredentialProblem::UnlistedEgressProfile {
                     provider: set.provider.clone(),
                     capability: capability.clone(),
                     secret: profile.drn.clone(),
                 });
+            }
+            for binding in &self.bindings {
+                if binding.sink == SecretSinkKind::HttpBearer
+                    && binding.capabilities.contains(capability)
+                    && !binding
+                        .allowed_hosts
+                        .iter()
+                        .all(|host| is_destination_scope(host))
+                {
+                    problems.push(CredentialProblem::WildcardEgressBearer {
+                        provider: set.provider.clone(),
+                        capability: capability.clone(),
+                        secret: binding.secret.clone(),
+                    });
+                }
             }
         }
         problems
@@ -617,6 +653,7 @@ impl SecretUseBinding {
             | SecretSinkKind::HttpBasic
             | SecretSinkKind::HttpBot
             | SecretSinkKind::HttpHeader
+            | SecretSinkKind::AwsSigV4
             | SecretSinkKind::Nothing => true,
             SecretSinkKind::VmPrecondition | SecretSinkKind::VmEgressProfile => false,
         }
@@ -687,10 +724,18 @@ impl CommandKind {
                     SecretUseForm::HttpBearer
                     | SecretUseForm::HttpBasic { .. }
                     | SecretUseForm::HttpBot
-                    | SecretUseForm::HttpHeader,
+                    | SecretUseForm::HttpHeader
+                    | SecretUseForm::AwsSigV4 { .. },
                 ..
             })
             | None => Self::Http,
+        }
+    }
+
+    pub(crate) fn offers(self, binding: &SecretUseBinding) -> bool {
+        match self {
+            Self::Http => binding.serves_http() && !binding.sends_nothing(),
+            Self::Vm => self.sends(binding),
         }
     }
 
@@ -704,6 +749,7 @@ impl CommandKind {
                 }
             }
             SecretSinkKind::Nothing
+            | SecretSinkKind::AwsSigV4
             | SecretSinkKind::VmPrecondition
             | SecretSinkKind::VmEgressProfile => false,
         }
@@ -745,11 +791,13 @@ impl Broker {
         capability: &CapabilityId,
         secret_use: &SecretUse,
     ) -> Option<SelectedSecret<'_>> {
-        let binding = self
-            .secrets
-            .bindings
-            .iter()
-            .find(|binding| binding.matches(capability, secret_use))?;
+        let entry = self.secrets.entry(&secret_use.secret)?;
+        let binding = self.secrets.bindings.iter().find(|binding| {
+            &binding.secret == entry
+                && binding.capabilities.contains(capability)
+                && binding.sink == secret_use.sink()
+                && binding.basic_username.as_deref() == secret_use.username()
+        })?;
         self.select_binding(actor, capability, binding)
     }
 
@@ -810,6 +858,15 @@ impl Broker {
                 let (call, gap) = match self.secrets.unnamed_login(list, capability, set) {
                     CommandLogin::Named | CommandLogin::Anonymous => {
                         (Some(UnnamedCall::Anonymous), None)
+                    }
+                    CommandLogin::NeedsName { listed, .. }
+                        if listed.iter().any(|secret| {
+                            self.secrets
+                                .http_binding(capability, secret)
+                                .is_some_and(|binding| binding.sink == SecretSinkKind::AwsSigV4)
+                        }) =>
+                    {
+                        (Some(UnnamedCall::NeedsName), None)
                     }
                     CommandLogin::NeedsName { .. }
                         if !self
@@ -911,21 +968,22 @@ impl Broker {
                         capability,
                         binding.sink,
                         &binding.allowed_hosts,
+                        &binding.allowed_methods,
                         binding.header.as_ref(),
                     )
                 })
             })
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .filter_map(|(capability, sink, hosts, header)| {
-                Some(BoundCapability {
+            .map(
+                |(capability, sink, hosts, methods, header)| BoundCapability {
                     capability: capability.clone(),
-                    effect: self.constraints.get(capability)?.effect,
+                    methods: methods.clone(),
                     sink,
                     hosts: hosts.clone(),
                     header: header.cloned(),
-                })
-            })
+                },
+            )
             .collect();
         let egress_profiles = self
             .constraints

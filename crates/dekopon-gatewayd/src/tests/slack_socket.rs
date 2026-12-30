@@ -226,7 +226,7 @@ fn assert_slack_lookup_drops(
 
     let unresolved = capture.events_where(
         "dekopon_gatewayd::transport::slack",
-        &[("event", "gateway_conversation_unresolved")],
+        &[("message", "gateway.conversation.unresolved")],
     );
     let [first, second, chatter] = unresolved.as_slice() else {
         panic!("expected one drop per unresolved message: {unresolved:?}");
@@ -329,7 +329,7 @@ async fn a_slack_envelope_is_acknowledged_before_its_session_posts_a_markdown_an
     assert_eq!(body["blocks"][1]["type"], "table");
     assert_eq!(body["text"], answer_text);
     assert_eq!(body["channel"], "d0123abc");
-    assert!(body.get("thread_ts").is_none(), "{body}");
+    assert_eq!(body["thread_ts"], "1700000000.000001", "{body}");
 }
 
 fn spawn_mute_socket_mock() -> String {

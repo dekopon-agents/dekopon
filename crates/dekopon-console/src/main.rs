@@ -56,7 +56,7 @@ impl Cli {
     fn session(&self) -> &SessionArgs {
         match &self.command {
             Some(Command::Run(run)) => &run.session,
-            Some(Command::Access(_)) | None => &self.session,
+            Some(Command::Access(_) | Command::Check(_)) | None => &self.session,
         }
     }
 }
@@ -152,6 +152,8 @@ enum Command {
     /// Exits 1 for such a call. A call that none of the agent's logins is listed for is a warning.
     /// Reminders and jobs are not covered.
     Access(access::Args),
+    /// Check gateway model logins against broker scopes offline.
+    Check(access::CheckArgs),
 }
 
 const RUN_HELP: &str = "\
@@ -244,7 +246,8 @@ fn main() -> ExitCode {
         Some(Command::Run(args)) => {
             run_console(&args.session, builder, |runtime| run_script(args, runtime))
         }
-        Some(Command::Access(args)) => check_access(args, builder).map(|()| ExitCode::SUCCESS),
+        Some(Command::Access(args)) => check_access(access::run(args), builder),
+        Some(Command::Check(args)) => check_access(access::check(args), builder),
         None if cli.idle => idle(builder).map(|()| ExitCode::SUCCESS),
         None => run_console(&cli.session, builder, |runtime| {
             full_screen(&cli.session, runtime).map(|()| ExitCode::SUCCESS)
@@ -444,9 +447,10 @@ fn full_screen(
     // then has to quit out of.
     let (client, socket) = runtime.block_on(connect(&options))?;
     tracing::debug!(
+        name: "console.opening",
         component = "dekopon-console",
         socket_tier = socket.tier().label(),
-        "opening the console",
+        "console.opening",
     );
 
     let mut app = App::new(
@@ -459,7 +463,7 @@ fn full_screen(
             .agents
             .iter()
             .position(|candidate| candidate.metadata.name == agent.as_str())
-            .expect("validated catalog agent");
+            .ok_or_else(|| unknown_agent(agent, &selection.catalog))?;
     }
     app.profile = selection.profile.map(|profile| profile.name);
     runtime.block_on(dekopon_tui::run(app, client, options))?;
@@ -486,22 +490,30 @@ mod mode_tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            runtime.block_on(async {
-                let (started, ready) = tokio::sync::oneshot::channel();
-                tokio::task::spawn_blocking(move || {
-                    assert!(started.send(()).is_ok());
-                    std::thread::sleep(Duration::from_secs(2)); // deliberately ignores cancel
-                });
-                ready.await.unwrap();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let worker = runtime.spawn_blocking(move || {
+                assert!(started.send(()).is_ok());
+                std::thread::sleep(Duration::from_secs(2)); // deliberately ignores cancel
             });
+            ready.blocking_recv().unwrap();
+            let start = Instant::now();
             shutdown_console_runtime(runtime, Duration::from_millis(20));
+            assert!(
+                start.elapsed() < Duration::from_millis(700),
+                "shutdown took {:?}",
+                start.elapsed()
+            );
+            assert!(
+                !worker.is_finished(),
+                "shutdown waited for the blocking worker"
+            );
             return;
         }
-        let start = Instant::now();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "mode_tests::a_stuck_blocking_worker_cannot_hold_the_process_open",
+                "--nocapture",
             ])
             .env(CHILD, "1")
             .output()
@@ -510,11 +522,6 @@ mod mode_tests {
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            start.elapsed() < Duration::from_millis(700),
-            "blocking worker held process open: {:?}",
-            start.elapsed()
         );
     }
 
@@ -588,11 +595,12 @@ fn runtime_threads(cli: &Cli) -> RuntimeThreads {
 }
 
 fn check_access(
-    args: &access::Args,
+    check: impl Future<Output = Result<(), access::AccessError>>,
     mut builder: tokio::runtime::Builder,
-) -> Result<(), ConsoleError> {
+) -> Result<ExitCode, ConsoleError> {
     let runtime = builder.build().map_err(ConsoleError::Runtime)?;
-    Ok(runtime.block_on(access::run(args))?)
+    runtime.block_on(check)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn idle(mut builder: tokio::runtime::Builder) -> Result<(), ConsoleError> {

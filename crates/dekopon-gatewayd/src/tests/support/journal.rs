@@ -94,17 +94,10 @@ pub(crate) fn journal_records(path: &Path) -> Vec<(Value, Value)> {
 }
 
 pub(crate) fn read_record(id: &str, record: u64) -> AssistantTurn {
-    AssistantTurn::new(
-        None,
-        vec![ModelToolCall {
-            id: id.into(),
-            kind: "function".to_owned(),
-            function: ModelFunctionCall {
-                name: "read_memory_record".to_owned(),
-                arguments: json!({"recordId": record, "representationId": "native"}).to_string(),
-            },
-        }],
-        None,
+    tool_call(
+        id,
+        "bash",
+        json!({"command":format!("record read {record} native")}),
     )
 }
 
@@ -166,4 +159,73 @@ pub(crate) fn only_saved_turn(journal: &Path, route: &crate::routes::BoundRoute)
         panic!("expected one saved turn, found {}", records.len());
     };
     turn.to_string()
+}
+
+pub(crate) fn store_copy(dir: &Path) -> (tempfile::TempDir, rusqlite::Connection) {
+    // The gateway owns an exclusive connection, sometimes in a child process.
+    let copy = temporary();
+    for file in ["state.sqlite", "state.sqlite-wal"] {
+        match fs::copy(dir.join(file), copy.path().join(file)) {
+            Err(error)
+                if file.ends_with("-wal") && error.kind() == std::io::ErrorKind::NotFound => {}
+            result => {
+                result.unwrap();
+            }
+        }
+    }
+    let db = rusqlite::Connection::open(copy.path().join("state.sqlite")).unwrap();
+    (copy, db)
+}
+
+pub(crate) fn running_rows(dir: &Path) -> BTreeMap<String, String> {
+    let (_copy, db) = store_copy(dir);
+    let mut query = db
+        .prepare("SELECT name, CAST(line AS TEXT) FROM running ORDER BY name, seq")
+        .unwrap();
+    let mut rows = query.query([]).unwrap();
+    let mut found = BTreeMap::<String, String>::new();
+    while let Some(row) = rows.next().unwrap() {
+        let lines = found.entry(row.get(0).unwrap()).or_default();
+        lines.push_str(&row.get::<_, String>(1).unwrap());
+        lines.push('\n');
+    }
+    found
+}
+
+pub(crate) fn put_running(store: &crate::store::DurableStore, name: &str, lines: &str) {
+    let db = store.hold_for_test();
+    db.execute("DELETE FROM running WHERE name=?1", [name])
+        .unwrap();
+    for (seq, line) in (0_i64..).zip(lines.lines()) {
+        db.execute(
+            "INSERT INTO running VALUES (?1,?2,?3,?4)",
+            rusqlite::params![
+                name,
+                seq,
+                i64::try_from(crate::store::millis(SystemTime::now())).unwrap(),
+                line.as_bytes()
+            ],
+        )
+        .unwrap();
+    }
+}
+
+pub(crate) async fn while_locked<T: Send + Sync + 'static, U: 'static, R>(
+    owner: &Arc<T>,
+    lock: fn(&T) -> dekopon_concurrency::MutexGuard<'_, U>,
+    check: impl Future<Output = R>,
+) -> R {
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::sync_channel(1);
+    let owner = Arc::clone(owner);
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _guard = lock(&owner);
+        locked.send(()).unwrap();
+        held.recv_timeout(Duration::from_secs(10)).unwrap();
+    });
+    ready.await.unwrap();
+    let result = check.await;
+    release.send(()).unwrap();
+    blocker.await.unwrap();
+    result
 }

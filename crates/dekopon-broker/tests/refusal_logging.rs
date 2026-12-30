@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use dekopon_broker::{
@@ -6,10 +7,8 @@ use dekopon_broker::{
     IdentityDirectory, InvocationRequest, PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
-use dekopon_capability::{EffectKind, ExecutionConstraints, InvocationOutcome};
-use dekopon_core::{
-    Actor, AgentId, CapabilityId, PrincipalId, ProviderId, RiskLevel, Subject, TransportId,
-};
+use dekopon_capability::{ExecutionConstraints, InvocationOutcome};
+use dekopon_core::{Actor, AgentId, CapabilityId, PrincipalId, ProviderId, Subject, TransportId};
 use dekopon_test_support::{CaptureLayer, Record, provider_fixture};
 use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -66,8 +65,6 @@ fn constraint_set() -> (CapabilityId, ConstraintSet) {
             provider: "cli-probe"
                 .parse::<ProviderId>()
                 .expect("valid provider fixture"),
-            effect: EffectKind::ReadOnly,
-            risk: RiskLevel::Low,
             constraints: ExecutionConstraints::default(),
         },
     )
@@ -177,7 +174,7 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
             .is_err()
     );
     let command = captured.take_events();
-    assert!(command.contains("broker_capabilities_refused"), "{command}");
+    assert!(command.contains("broker.capabilities.refused"), "{command}");
     assert!(command.contains("unmapped-subject"), "{command}");
     assert!(command.contains(UNMAPPED_SUBJECT), "{command}");
 
@@ -247,7 +244,7 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
         }
         let inspection = captured.take_events();
         for expected in [
-            "broker_capabilities_refused",
+            "broker.capabilities.refused",
             reason,
             canonical,
             "gateway",
@@ -310,7 +307,7 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
 
     assert!(
         broker
-            .capability_surface(
+            .session_surface(
                 &gateway(),
                 Some(&grant()),
                 Some(&Attestation::for_subject(
@@ -319,11 +316,12 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
                     agent("some-agent")
                 )),
             )
+            .ok()
             .is_some()
     );
     let allowed = captured.take_events();
     assert!(
-        !allowed.contains("broker_capabilities_refused"),
+        !allowed.contains("broker.capabilities.refused"),
         "{allowed}"
     );
 }
@@ -388,7 +386,7 @@ fn refusal_levels(captured: &CaptureLayer, canonical: &str) -> Vec<&'static str>
         .events_where(
             "dekopon_broker",
             &[
-                ("event", "broker_capabilities_refused"),
+                ("message", "broker.capabilities.refused"),
                 ("subject", canonical),
             ],
         )
@@ -430,7 +428,7 @@ async fn an_unmapped_subject_warns_once_whichever_call_met_it() {
     let refusals = captured.events_where(
         "dekopon_broker",
         &[
-            ("event", "broker_capabilities_refused"),
+            ("message", "broker.capabilities.refused"),
             ("subject", UNMAPPED_SUBJECT),
         ],
     );

@@ -1,6 +1,56 @@
 use super::*;
 
 #[tokio::test]
+async fn reload_publishes_model_additions_edits_and_removals_but_ignores_key_order() {
+    use dekopon_broker_protocol::{BrokerResponse, GenerationOutcome, ProtocolVersion};
+    use dekopon_test_support::BrokerFixture;
+
+    let root = catalog_root();
+    let mut doc = document(root.path());
+    doc["broker"]["serverUid"] = json!(crate::current_uid());
+    let path = write_config(root.path(), &doc);
+    let (candidate, _) = crate::boot_candidate(&path).await.unwrap();
+    let mut broker = BrokerFixture::answering(
+        root.path(),
+        (0..4).map(|_| ResponseEnvelope {
+            api_version: ProtocolVersion::V1Alpha2,
+            response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
+        }),
+    );
+    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
+    let mut gateway = reloading_gateway(runner, path.clone(), candidate, BTreeMap::new());
+    let original = gateway.digest_for_test();
+    let models = doc.as_object_mut().unwrap().remove("models").unwrap();
+    let primary = format!("  local-qwen: {}\n", models["local-qwen"]);
+    let mut spare = models["local-qwen"].clone();
+    spare["classes"] = json!([]);
+    let extra = format!("  spare: {spare}\n");
+    let base = serde_yaml::to_string(&doc).unwrap();
+    for (entries, expected, changed) in [
+        (format!("{primary}{extra}"), Some("qwen3"), true),
+        (format!("{extra}{primary}"), Some("qwen3"), false),
+        (
+            format!("{primary}{}", extra.replace("qwen3", "next")),
+            Some("next"),
+            true,
+        ),
+        (primary, None, true),
+    ] {
+        let before = gateway.digest_for_test();
+        write_source(&path, format!("{base}models:\n{entries}"));
+        reconcile_to_observe(&mut gateway, &mut broker).await;
+        assert_eq!(gateway.digest_for_test() != before, changed);
+        let generation = gateway.generation_for_test();
+        let models = &generation.routes_for_test().models;
+        assert_eq!(
+            models.get("spare").map(|model| model.vendor_model()),
+            expected
+        );
+    }
+    assert_eq!(gateway.digest_for_test(), original);
+}
+
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "one reload fixture carries two generations and all resident owners"
@@ -13,13 +63,12 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     let root = temporary();
     let other = catalog_text(true, Some("reasoning")).replace("name: reviewer", "name: other");
     let catalog = root.path().join("catalog");
-    fs::create_dir(&catalog).unwrap();
-    fs::write(
+    create_source_dir(&catalog);
+    write_source(
         catalog.join("reviewer.yaml"),
         catalog_text(true, Some("reasoning")),
-    )
-    .unwrap();
-    fs::write(catalog.join("other.yaml"), other).unwrap();
+    );
+    write_source(catalog.join("other.yaml"), other);
     let mut document = document(root.path());
     document["catalogPath"] = json!(catalog);
     document["broker"]["serverUid"] = json!(crate::current_uid());
@@ -100,12 +149,13 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
             &old_model,
             tokio::runtime::Handle::current(),
             tokio::sync::watch::channel(false).1,
+            None,
         )
         .unwrap();
     let old_client = configured.bound_client_for_test(&old_model).unwrap();
     let (capture, _guard) = capture_spans();
     for (index, version) in ["next", "newer"].into_iter().enumerate() {
-        document["models"][0]["model"] = json!(version);
+        document["models"]["local-qwen"]["model"] = json!(version);
         write_config(root.path(), &document);
         reconcile_to_observe(&mut gateway, &mut broker).await;
         let selected = gateway.route_for_test(&message("after")).unwrap();
@@ -116,6 +166,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
                 &selected.model,
                 tokio::runtime::Handle::current(),
                 tokio::sync::watch::channel(false).1,
+                None,
             )
             .unwrap();
         assert!(!Arc::ptr_eq(
@@ -123,7 +174,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
             &old_client
         ));
         let applied =
-            capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")]);
+            capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.applied")]);
         assert_eq!(applied.len(), index + 1);
         assert_eq!(applied[index].field("generation.digest").unwrap().len(), 64);
         assert!(Arc::ptr_eq(gateway.runner_for_test(), &runner));
@@ -183,7 +234,7 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
     }
     let mut document = document(root.path());
     document["broker"]["serverUid"] = json!(crate::current_uid());
-    document["models"][0] = json!({"name":"codex","kind":"chatgptSubscription","model":"first","authFile":first_path,"timeoutMs":2000,"classes":["reasoning"]});
+    document["models"] = json!({"codex":{"kind":"chatgptSubscription","model":"first","authFile":first_path,"timeoutMs":2000,"classes":["reasoning"]}});
     let path = write_config(root.path(), &document);
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
     let response = || ResponseEnvelope {
@@ -216,7 +267,7 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
     .unwrap();
     let first = configured.chatgpt_credential(Some(&first_path)).unwrap();
     let old = Arc::downgrade(&first);
-    document["models"][0]["model"] = json!("second");
+    document["models"]["codex"]["model"] = json!("second");
     write_config(root.path(), &document);
     reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(Arc::ptr_eq(
@@ -230,7 +281,7 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
         &first,
         &configured.chatgpt_credential(Some(&first_path)).unwrap()
     ));
-    document["models"][0]["authFile"] = json!(next_path);
+    document["models"]["codex"]["authFile"] = json!(next_path);
     write_config(root.path(), &document);
     reconcile_to_observe(&mut gateway, &mut broker).await;
     let next = configured.chatgpt_credential(Some(&next_path)).unwrap();
@@ -277,8 +328,153 @@ async fn a_message_waiting_when_its_route_is_removed_never_runs() {
     assert_eq!(models.requests(), 1);
     assert_eq!(capability_listings(&mut observed), 1);
     let lost = [
-        ("event", "gateway_input_disposition"),
+        ("message", "gateway.input.disposition"),
         ("outcome", "route-lost"),
     ];
     assert_eq!(capture.events_where("dekopon_gatewayd", &lost).len(), 1);
+}
+
+async fn assert_warning_per_generation(root: &Path, mut doc: Value, expected: crate::Warning) {
+    use dekopon_broker_protocol::{BrokerResponse, GenerationOutcome, ProtocolVersion};
+    use dekopon_test_support::BrokerFixture;
+    let socket = temporary();
+    doc["broker"]["socketPath"] = json!(socket.path().join("broker.sock"));
+    doc["broker"]["serverUid"] = json!(crate::current_uid());
+    let path = write_config(root, &doc);
+    let (capture, _guard) = capture_spans();
+    let report = crate::check(&path, None, None).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    let lines: Vec<_> = report
+        .warnings
+        .iter()
+        .filter(|w| matches!(w, crate::CheckWarning::Route(_)))
+        .map(|w| dekopon_core::error_chain(w))
+        .collect();
+    assert_eq!(lines, [expected.to_string()]);
+    assert_eq!(lines[0].lines().count(), 1);
+    let (candidate, _) = crate::boot_candidate(&path).await.unwrap();
+    let mut broker = BrokerFixture::answering(
+        socket.path(),
+        (0..4).map(|_| ResponseEnvelope {
+            api_version: ProtocolVersion::V1Alpha2,
+            response: BrokerResponse::Generation(broker_generation(GenerationOutcome::Active)),
+        }),
+    );
+    let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
+    let mut gateway = reloading_gateway(runner, path, candidate, BTreeMap::new());
+    let assert_records = |count| {
+        let records =
+            capture.events_where("dekopon_gatewayd", &[("message", "gateway.route.doubtful")]);
+        assert_eq!(records.len(), count, "{expected}");
+        for record in records {
+            assert_eq!(record.field("error"), Some(lines[0].as_str()));
+        }
+    };
+    assert_records(1);
+    for _ in 0..3 {
+        reconcile_to_observe(&mut gateway, &mut broker).await;
+        assert_records(1);
+    }
+    doc["systemInstructions"] = json!("Be brief.");
+    write_config(root, &doc);
+    reconcile_to_observe(&mut gateway, &mut broker).await;
+    assert_records(2);
+}
+
+#[tokio::test]
+async fn check_and_applied_generations_agree_on_route_warnings() {
+    use crate::Warning;
+    let root = catalog_root();
+    let root = root.path();
+    for key in ["limits.maxSteps", "memory.maxBytes"] {
+        let (section, field) = key.split_once('.').unwrap();
+        let mut doc = document(root);
+        doc["routes"][0][section][field] = json!(0);
+        assert_warning_per_generation(root, doc, Warning::Zero { route: 0, key }).await;
+    }
+    let mut slack = document(root);
+    slack["transports"][0] =
+        json!({"kind":"slackSocketMode","name":"dev","appTokenEnv":"PATH","botTokenEnv":"PATH"});
+    slack["routes"][0]["conversation"]["kind"] = json!(["channel"]);
+    slack["routes"][0]["trigger"] = json!({"match":".*"});
+    assert_warning_per_generation(root, slack, Warning::LooseTrigger { route: 0 }).await;
+    let mut github = document(root);
+    github["transports"][0] =
+        json!({"kind":"githubWebhook","name":"dev","bind":"127.0.0.1:9080","secretEnv":"PATH"});
+    github["routes"][0]["conversation"] =
+        json!({"kind":["channel"],"container":"owner","ids":["owner.repo"]});
+    assert_warning_per_generation(root, github.clone(), Warning::NoEvents { route: 0 }).await;
+    github["routes"][0]["githubEvents"] = json!(["pull_request"]);
+    github["routes"][0]["memory"] = json!({"mode":"persistent"});
+    assert_warning_per_generation(
+        root,
+        github,
+        Warning::Unused {
+            route: 0,
+            key: "memory.mode",
+            because: "GitHub always runs one-shot turns",
+        },
+    )
+    .await;
+    let mut limited = document(root);
+    limited["sessions"] = json!({"memory":{"path":"journal"},"assets":{"path":"assets"}});
+    for (kind, queue, key, because) in [
+        (
+            "images",
+            2,
+            "memory.summaries.attachments.images",
+            "the summary model cannot see images",
+        ),
+        (
+            "documents",
+            1,
+            "memory.summaries.attachments",
+            "sessions.memory.summaries.queue leaves no room for attachments",
+        ),
+    ] {
+        let mut doc = limited.clone();
+        doc["sessions"]["memory"]["summaries"]["queue"] = json!(queue);
+        doc["routes"][0]["memory"]["summaries"]["attachments"][kind] = json!("summarize");
+        assert_warning_per_generation(
+            root,
+            doc,
+            Warning::Unused {
+                route: 0,
+                key,
+                because,
+            },
+        )
+        .await;
+    }
+    limited["routes"][0]["memory"] = json!({"summaries":{}});
+    limited["metering"]["models"] =
+        json!({"local-qwen":{"meters":[{"kind":"fixed","period":"1d","limit":1000}]}});
+    assert_warning_per_generation(
+        root,
+        limited,
+        Warning::UncountedSummaries {
+            route: 0,
+            model: "local-qwen".into(),
+        },
+    )
+    .await;
+    let mut empty = document(root);
+    empty.as_object_mut().unwrap().remove("routes");
+    assert_warning_per_generation(root, empty, Warning::NobodyAnswered).await;
+    let agent = "reviewer".parse::<dekopon_core::AgentId>().unwrap();
+    write_source(
+        root.join("dekopon.yaml"),
+        catalog_text(false, Some("reasoning")),
+    );
+    assert_warning_per_generation(
+        root,
+        document(root),
+        Warning::DisabledAgent {
+            route: 0,
+            agent: agent.clone(),
+        },
+    )
+    .await;
+    write_source(root.join("dekopon.yaml"), catalog_text(true, None));
+    assert_warning_per_generation(root, document(root), Warning::NoModel { route: 0, agent }).await;
 }

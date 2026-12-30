@@ -435,13 +435,49 @@ async fn a_proxied_call_records_subject_session_model_and_outcome() {
         ("vm.session", SESSION),
         ("agent", "gylmar"),
         ("model.name", "glm-flash"),
-        ("http.status", "200"),
-        ("usage.input_tokens", "5"),
-        ("usage.output_tokens", "2"),
+        ("http.response.status_code", "200"),
+        ("gen_ai.usage.input_tokens", "5"),
+        ("gen_ai.usage.output_tokens", "2"),
         ("outcome", "succeeded"),
     ]
     .map(|(name, value)| (name.to_owned(), value.to_owned()));
     assert_eq!(spans.only(), Fields::from(expected));
+}
+
+#[tokio::test]
+async fn proxy_spans_distinguish_reported_zero_from_missing_usage() {
+    for (answer, known, missing) in [
+        (
+            r#"{"usage":{"prompt_tokens":0}}"#,
+            "gen_ai.usage.input_tokens",
+            "gen_ai.usage.output_tokens",
+        ),
+        (
+            r#"{"usage":{"completion_tokens":0}}"#,
+            "gen_ai.usage.output_tokens",
+            "gen_ai.usage.input_tokens",
+        ),
+    ] {
+        let (exported, _guard) = dekopon_test_support::ExportedSpans::install();
+        let upstream = FakeUpstream::start(vec![json("200 OK", answer)]).await;
+        let running = proxy(&upstream.url, 100_000).await;
+        let response = running
+            .post("/v1/chat/completions", CHAT_CALL)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), answer);
+        let span = exported.find("model.proxy.call", &[]).unwrap();
+        assert_eq!(span.span_kind, opentelemetry::trace::SpanKind::Internal);
+        let field = |key| {
+            span.attributes
+                .iter()
+                .find(|attr| attr.key.as_str() == key)
+                .map(|attr| &attr.value)
+        };
+        assert_eq!(field(known), Some(&opentelemetry::Value::I64(0)));
+        assert_eq!(field(missing), None);
+    }
 }
 
 #[tokio::test]
@@ -581,8 +617,6 @@ async fn a_refused_call_records_its_outcome_on_the_span() {
         ("vm.subject", SUBJECT),
         ("vm.session", SESSION),
         ("agent", "gylmar"),
-        ("usage.input_tokens", "0"),
-        ("usage.output_tokens", "0"),
         ("outcome", "refused"),
     ]
     .map(|(name, value)| (name.to_owned(), value.to_owned()));
@@ -603,7 +637,7 @@ async fn a_failed_upstream_request_is_found_by_its_event_with_its_cause() {
         .await
         .unwrap();
     assert!(response.status().is_server_error());
-    let failed = capture.events_where("model", &[("event", "proxy_upstream_failed")]);
+    let failed = capture.events_where("model", &[("message", "proxy.upstream.failed")]);
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].field("message"), Some("proxy.upstream.failed"));
     assert_eq!(failed[0].field("error.type"), Some("request"));
@@ -814,6 +848,54 @@ async fn a_refusal_is_each_dialects_throttling_error_with_retry_after() {
 }
 
 #[tokio::test]
+async fn a_guest_shares_the_model_limit_with_other_agents() {
+    use dekopon_model_token_governor::{Call, Estimate, Outcome, Via};
+    let budget = Budget::for_model(
+        "glm-flash".into(),
+        &[MeterSpec::Rolling {
+            limit: Tokens(2_000),
+            period: Duration::from_secs(5 * 3600),
+        }],
+        UnixMillis::now(),
+    );
+    let metering = Arc::new(Metering::new(vec![budget], Metering::system_clock()));
+    metering
+        .admit(
+            Call {
+                agent: "reviewer".parse().unwrap(),
+                model: "glm-flash".into(),
+                backend: "openrouter",
+                effort: None,
+                via: Via::Agent,
+            },
+            Estimate {
+                input: Tokens(2_000),
+                output_reserve: Tokens(0),
+            },
+        )
+        .unwrap()
+        .settle(Outcome::Succeeded);
+    let running = serve_metered(
+        models("http://127.0.0.1:9", None),
+        Granted::Listed(["glm-flash".to_owned()].into()),
+        metering,
+        Duration::from_secs(20),
+    )
+    .await;
+    let path = "/v1/chat/completions";
+    let response = running
+        .post(path, r#"{"model":"glm-flash","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    let message = sandbox_refusal(response, path, 429, "rate_limit_exceeded").await;
+    assert!(
+        message.starts_with("dekopon sandbox: The model glm-flash is at 100% of its token budget"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
 async fn a_call_whose_budget_row_cannot_be_saved_is_not_sent_and_does_not_read_as_a_spent_budget() {
     let unsaved = Arc::into_inner(metering(100_000)).unwrap().with_ledger(
         dekopon_model_token_governor::Ledger {
@@ -840,7 +922,7 @@ async fn a_call_whose_budget_row_cannot_be_saved_is_not_sent_and_does_not_read_a
         let response = running.post(path, body).send().await.unwrap();
         assert_eq!(
             sandbox_refusal(response, path, 502, kind).await,
-            "dekopon sandbox: the gateway could not save this call against its agent's token budget, so the call was not sent. Try it again in a minute."
+            "dekopon sandbox: the gateway could not save this call against its token budget, so the call was not sent. Try it again in a minute."
         );
     }
     assert_eq!(used(&running.metering), 0);
@@ -1066,8 +1148,8 @@ async fn an_upstream_error_status_is_charged_nothing() {
     assert_eq!(used(&running.metering), 0);
     let span = spans.only();
     assert_eq!(span["outcome"], "failed");
-    assert_eq!(span["usage.input_tokens"], "0");
-    assert_eq!(span["usage.output_tokens"], "0");
+    assert!(!span.contains_key("gen_ai.usage.input_tokens"));
+    assert!(!span.contains_key("gen_ai.usage.output_tokens"));
     let records = records.0.lock().clone();
     assert_eq!(records.len(), 1, "{records:?}");
     for (field, value) in [
@@ -1177,8 +1259,8 @@ async fn a_silent_upstream_stream_carries_pings() {
         OPENAI_CHAT_COMPLETIONS_TWO_DELTAS
     );
     let span = spans.only();
-    assert_eq!(span["usage.input_tokens"], "120");
-    assert_eq!(span["usage.output_tokens"], "30");
+    assert_eq!(span["gen_ai.usage.input_tokens"], "120");
+    assert_eq!(span["gen_ai.usage.output_tokens"], "30");
     assert_eq!(span["outcome"], "succeeded");
 }
 
@@ -1421,10 +1503,13 @@ async fn inherited_effort_follows_the_api_and_listed_effort_stays_the_callers() 
             assert_eq!(body[key], request[key]);
             let span = spans.only();
             assert_eq!(span["model.name"], model);
-            assert_eq!(span["http.status"], "400");
-            for fields in [&span, &meter.0.lock()[0]] {
+            assert_eq!(span["http.response.status_code"], "400");
+            for (fields, key) in [
+                (&span, "gen_ai.request.reasoning.level"),
+                (&meter.0.lock()[0], "model.effort"),
+            ] {
                 assert_eq!(
-                    fields.get("model.effort").map(String::as_str),
+                    fields.get(key).map(String::as_str),
                     inherited.then_some("high")
                 );
             }

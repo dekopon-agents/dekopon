@@ -38,7 +38,7 @@ fn reply() -> Vec<u8> {
 }
 
 fn config() -> Value {
-    json!({"name":"direct","kind":"anthropic","model":"claude-sonnet-4-5","apiKeyEnv":"TEST_CLAUDE_KEY"})
+    json!({"kind":"anthropic","model":"claude-sonnet-4-5","apiKeyEnv":"TEST_CLAUDE_KEY"})
 }
 
 struct Models {
@@ -123,7 +123,7 @@ async fn tool_turn() {
     let journal = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let mut settings = document(directory.path());
-    settings["models"] = json!([config()]);
+    settings["models"] = json!({"direct": config()});
     settings["routes"][0]["model"] = json!("direct");
     let mut route = failover::chain(settings);
     assert!(route.model.accepts_images());
@@ -227,7 +227,9 @@ async fn anthropic_keeps_the_cached_prefix_when_the_journal_notice_changes() {
     let (broker, _) = stub_broker(directory.path(), listings(TURNS, &["cli-probe.upper"])).await;
     let mut window = window();
     window.limits.max_turns = 2;
-    let route = persistent_route(serde_json::from_value(config()).unwrap(), window);
+    let mut model = config();
+    model["name"] = json!("direct");
+    let route = persistent_route(serde_json::from_value(model).unwrap(), window);
     let models = Models::new(&route.model, &server, |_| Some("fixture-anthropic".into()));
     let runner = journaled_runner(broker, models, journal.path());
     let driver = Arc::new(RecordingDriver::default());
@@ -286,9 +288,9 @@ async fn anthropic_low_credit_continues_the_same_turn_on_the_next_model() {
     ));
     let directory = temporary();
     let mut settings = document(directory.path());
-    settings["models"][0]["endpoint"] = json!(format!("{}/v1", second.url()));
-    settings["models"][0]["stream"] = json!(false);
-    settings["models"].as_array_mut().unwrap().push(config());
+    settings["models"]["local-qwen"]["endpoint"] = json!(format!("{}/v1", second.url()));
+    settings["models"]["local-qwen"]["stream"] = json!(false);
+    settings["models"]["direct"] = config();
     settings["routes"][0]["failover"] = json!([{"model":"direct"},{"model":"local-qwen"}]);
     settings["routes"][0]["failoverSticky"] = json!("conversation");
     let route = failover::chain(settings);
@@ -319,8 +321,8 @@ async fn anthropic_as_a_fallback_receives_journaled_tool_arguments_as_objects() 
     let directory = temporary();
     let journal = temporary();
     let mut settings = document(directory.path());
-    settings["models"][0]["endpoint"] = json!(format!("{}/v1", first.url()));
-    settings["models"].as_array_mut().unwrap().push(config());
+    settings["models"]["local-qwen"]["endpoint"] = json!(format!("{}/v1", first.url()));
+    settings["models"]["direct"] = config();
     settings["routes"][0]["failover"] = json!([{"model":"local-qwen"},{"model":"direct"}]);
     settings["routes"][0]["failoverSticky"] = json!("conversation");
     let mut route = failover::chain(settings);

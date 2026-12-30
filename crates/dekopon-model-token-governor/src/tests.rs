@@ -406,7 +406,7 @@ fn a_call_settled_after_the_clock_goes_back_is_recorded_when_it_was_charged() {
 
 fn refusal(meter: MeterKind, limit: u64, remaining: i64, requested: u64, retry: Retry) -> Refusal {
     Refusal {
-        agent: agent(),
+        owner: crate::BudgetOwner::Agent(agent()),
         meter,
         limit: Tokens(limit),
         remaining,
@@ -563,7 +563,7 @@ fn metering(limit: u64) -> (Arc<Metering>, Arc<AtomicI64>) {
     (Arc::new(metering), clock)
 }
 
-fn call(model: &str) -> Call {
+pub(super) fn call(model: &str) -> Call {
     Call {
         agent: agent(),
         model: model.to_owned(),
@@ -573,7 +573,7 @@ fn call(model: &str) -> Call {
     }
 }
 
-fn estimate(input: u64) -> Estimate {
+pub(super) fn estimate(input: u64) -> Estimate {
     Estimate {
         input: Tokens(input),
         output_reserve: Tokens(10),
@@ -668,7 +668,7 @@ fn a_dropped_admission_has_no_returned_error_kind() {
         .set_default();
     let (metering, _) = metering(1_000);
     drop(metering.admit(call("astra"), estimate(100)).unwrap());
-    let charges = capture.events_where("meter", &[("message", "model call charged")]);
+    let charges = capture.events_where("meter", &[("message", "model.call.charged")]);
     assert_eq!(charges.len(), 1);
     assert_eq!(charges[0].field("error.kind"), None);
     assert_eq!(charges[0].field("outcome"), Some("cancelled"));
@@ -799,7 +799,7 @@ fn restore_applies_only_matching_rows_beneath_the_live_calls() {
     });
     metering.restore(&Openings::new(), &rows);
     assert_eq!(records.len(), 1);
-    assert_eq!(records.field(0, "event"), "meter.restore");
+    assert_eq!(records.field(0, "message"), "meter.restore");
     assert_eq!(records.field(0, "agent"), "gylmar");
     assert_eq!(records.field(0, "rows"), "1");
     assert_eq!(records.field(0, "used_tokens"), "i64:300");
@@ -810,8 +810,8 @@ fn restore_applies_only_matching_rows_beneath_the_live_calls() {
     assert_eq!(used(&metering), 400);
     clock.store(2 * HOUR, Ordering::Relaxed);
     assert_eq!(
-        metering.lookback(at(2 * HOUR)),
-        hours(5) + Duration::from_secs(300)
+        metering.advance_windows(at(2 * HOUR)),
+        [at(i64::MIN)..at(2 * HOUR).saturating_sub(hours(5) + Duration::from_secs(300))]
     );
 }
 
@@ -840,11 +840,25 @@ enum Saved {
     Settled(i64, u64),
 }
 
+pub(super) fn rolling(limit: u64) -> MeterSpec {
+    MeterSpec::Rolling {
+        limit: Tokens(limit),
+        period: hours(5),
+    }
+}
+
 fn with_ledger(limit: u64, refuse: bool) -> (Arc<Metering>, Arc<Mutex<Vec<Saved>>>) {
-    let (metering, _) = metering(limit);
+    let meter = rolling(limit);
+    let metering = Metering::new(
+        vec![
+            Budget::new(agent(), Some(["astra".to_owned()].into()), &[meter], at(0)),
+            Budget::for_model("astra".into(), &[meter], at(0)),
+        ],
+        Arc::new(|| at(HOUR)),
+    );
     let saved = Arc::new(Mutex::new(Vec::new()));
     let (admitted, settled) = (Arc::clone(&saved), Arc::clone(&saved));
-    let metering = Arc::into_inner(metering).unwrap().with_ledger(Ledger {
+    let metering = metering.with_ledger(Ledger {
         admitted: Box::new(move |call| {
             if refuse {
                 return Err(Unsaved);
@@ -861,6 +875,55 @@ fn with_ledger(limit: u64, refuse: bool) -> (Arc<Metering>, Arc<Mutex<Vec<Saved>
 }
 
 #[test]
+fn reload_keeps_spend_and_settles_a_held_call_once_on_both_budgets() {
+    use std::collections::BTreeMap;
+
+    let (metering, saved) = with_ledger(100, false);
+    metering
+        .admit(call("astra"), estimate(20))
+        .unwrap()
+        .settle(Outcome::Succeeded);
+    let held = metering.admit(call("astra"), estimate(60)).unwrap();
+    metering.reload_limits(
+        BTreeMap::from([(&agent(), [rolling(120)].as_slice())]),
+        &BTreeMap::from([("astra".into(), vec![rolling(150)])]),
+    );
+    let balances = || {
+        let guest = Call {
+            agent: "other".parse().unwrap(),
+            via: Via::Proxy { session: None },
+            ..call("astra")
+        };
+        [call("astra"), guest].map(|call| match metering.admit(call, estimate(140)) {
+            Err(NotAdmitted::OverBudget(refusal)) => (refusal.limit.0, refusal.remaining),
+            Err(NotAdmitted::Unsaved(error)) => panic!("{error}"),
+            Ok(_) => panic!("unexpected admission"),
+        })
+    };
+    assert_eq!(balances(), [(120, 30), (150, 60)]);
+    held.observe_usage(ModelUsage {
+        input_tokens: Some(35),
+        output_tokens: Some(5),
+        ..Default::default()
+    });
+    held.settle(Outcome::Succeeded);
+    assert_eq!(balances(), [(120, 60), (150, 90)]);
+    assert_eq!(
+        *saved.lock(),
+        [
+            Saved::Admitted("astra".into(), 30),
+            Saved::Settled(1, 20),
+            Saved::Admitted("astra".into(), 70),
+            Saved::Settled(3, 40),
+        ]
+    );
+    metering
+        .admit(call("astra"), estimate(50))
+        .unwrap()
+        .settle(Outcome::NotSent);
+}
+
+#[test]
 fn only_a_call_that_holds_a_reservation_is_saved_and_it_settles_once() {
     let (metering, saved) = with_ledger(100, false);
     let admission = metering.admit(call("astra"), estimate(50)).unwrap();
@@ -868,7 +931,7 @@ fn only_a_call_that_holds_a_reservation_is_saved_and_it_settles_once() {
     drop(metering.admit(call("terra"), estimate(50)).unwrap());
     let stranger = Call {
         agent: "other".parse().unwrap(),
-        ..call("astra")
+        ..call("terra")
     };
     drop(metering.admit(stranger, estimate(50)).unwrap());
     admission.settle(Outcome::NotSent);

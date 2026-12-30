@@ -58,6 +58,8 @@ pub(crate) struct Header {
 pub(crate) struct Span {
     pub item: u32,
     pub field: Field,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_bytes: Option<u64>,
     pub kind: Kind,
     pub rel_offset: u64,
     pub len: u64,
@@ -65,6 +67,7 @@ pub(crate) struct Span {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Field {
+    Quote(dekopon_agent::memory::Unregistered),
     Instruction {
         original_bytes: u64,
     },
@@ -270,7 +273,49 @@ fn decode_line<T: serde::de::DeserializeOwned>(line: &[u8]) -> Result<T, Journal
         DECODED_BYTES.with(|bytes| bytes.set(bytes.get() + line.len()));
         DECODED_HEADERS.with_borrow_mut(|kinds| kinds.push(line.starts_with(b"{\"h\":")));
     }
-    serde_json::from_slice(line).map_err(corrupt)
+    serde_json::from_slice(line).map_err(|error| {
+        if error.is_data()
+            && let Ok(value) = serde_json::from_slice::<serde_value::Value>(line)
+            && let Err(serde_value::DeserializerError::UnknownVariant(kind, _)) =
+                value.deserialize_into::<T>()
+            && kind.starts_with(|c: char| c.is_ascii_alphabetic())
+            && kind.len() <= 64
+            && kind
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return JournalError::Corrupt(super::ResetReason::NewerFormat(kind));
+        }
+        corrupt(error)
+    })
+}
+
+#[derive(PartialEq, Eq)]
+enum LineTag {
+    Body,
+    Header,
+    Slot,
+    Pin,
+    Choice,
+}
+
+impl LineTag {
+    fn parse(line: &[u8]) -> Result<Self, JournalError> {
+        let [b'{', b'"', tag, b'"', b':', ..] = line else {
+            return Err(JournalError::DAMAGED);
+        };
+        match *tag {
+            b'b' => Ok(Self::Body),
+            b'h' => Ok(Self::Header),
+            b's' => Ok(Self::Slot),
+            b'p' => Ok(Self::Pin),
+            b'c' => Ok(Self::Choice),
+            letter if letter.is_ascii_alphabetic() => Err(JournalError::Corrupt(
+                super::ResetReason::NewerFormat(char::from(letter).to_string()),
+            )),
+            _ => Err(JournalError::DAMAGED),
+        }
+    }
 }
 
 enum Side {
@@ -280,14 +325,11 @@ enum Side {
 }
 impl Side {
     fn decode(line: &[u8]) -> Result<Self, JournalError> {
-        if line.starts_with(b"{\"s\":") {
-            Ok(Self::Slot(decode_line::<SummaryLine>(line)?.s))
-        } else if line.starts_with(b"{\"p\":") {
-            Ok(Self::Pin(decode_line::<PinEnvelope>(line)?.p))
-        } else if line.starts_with(b"{\"c\":") {
-            Ok(Self::Choice(decode_line::<ChoiceEnvelope>(line)?.c))
-        } else {
-            Err(JournalError::Corrupt)
+        match LineTag::parse(line)? {
+            LineTag::Slot => Ok(Self::Slot(decode_line::<SummaryLine>(line)?.s)),
+            LineTag::Pin => Ok(Self::Pin(decode_line::<PinEnvelope>(line)?.p)),
+            LineTag::Choice => Ok(Self::Choice(decode_line::<ChoiceEnvelope>(line)?.c)),
+            LineTag::Body | LineTag::Header => Err(JournalError::DAMAGED),
         }
     }
     fn record(&self) -> RecordId {
@@ -305,7 +347,7 @@ impl Side {
                         .header
                         .summaries
                         .get_mut(usize::from(line.part.get() - 1))
-                        .ok_or(JournalError::Corrupt)? = line.slot
+                        .ok_or(JournalError::DAMAGED)? = line.slot
                 }
                 Subject::Asset(_) => {
                     head.asset_lines.push(AssetSideLine::Slot(line));
@@ -328,11 +370,12 @@ impl Side {
 fn corrupt(error: serde_json::Error) -> JournalError {
     error
         .io_error_kind()
-        .map_or(JournalError::Corrupt, |kind| JournalError::Io { kind })
+        .map_or(JournalError::DAMAGED, |kind| JournalError::Io { kind })
 }
 
 struct BodyWriter<W> {
     out: W,
+    room: bool,
     offset: u64,
     spans: Vec<Span>,
 }
@@ -350,17 +393,29 @@ impl<W: Write> Write for BodyWriter<W> {
 
 impl<W: Write> BodyWriter<W> {
     fn json(&mut self, value: &(impl Serialize + ?Sized)) -> Result<(), JournalError> {
-        serde_json::to_writer(self, value).map_err(|error| {
-            error
-                .io_error_kind()
-                .map_or(JournalError::Corrupt, |kind| JournalError::Io { kind })
-        })
+        serde_json::to_writer(self, value).map_err(corrupt)
     }
     fn text(&mut self, item: u32, field: Field, value: &str) -> Result<(), JournalError> {
         let start = self.offset;
         self.json(value)?;
+        let quote_bytes = match &field {
+            Field::Quote(by) => Some((by.header().len() + 1 + value.len()) as u64),
+            Field::User { .. } | Field::Steer { .. } => {
+                (self.room && RoomMessage::quoted(value)).then_some(value.len() as u64)
+            }
+            Field::Instruction { .. }
+            | Field::Assistant { .. }
+            | Field::Plain { .. }
+            | Field::Opaque { .. }
+            | Field::CallId
+            | Field::RejectedTool
+            | Field::Step
+            | Field::Arguments { .. }
+            | Field::Result { .. } => None,
+        };
         self.spans.push(Span {
             item,
+            quote_bytes,
             field,
             kind: Kind::Escaped,
             rel_offset: start + 1,
@@ -387,6 +442,13 @@ impl<W: Write> BodyWriter<W> {
                     },
                     text,
                 )?;
+            }
+            Item::Quote(quote) => {
+                self.write_all(b"{\"quote\":{\"by\":")?;
+                self.json(&quote.by)?;
+                self.write_all(b",\"words\":")?;
+                self.text(index, Field::Quote(quote.by.clone()), &quote.words)?;
+                self.write_all(b"}")?;
             }
             Item::User(text) => {
                 self.write_all(b"{\"user\":")?;
@@ -441,6 +503,7 @@ impl<W: Write> BodyWriter<W> {
                         model: model.clone(),
                         prefix: bytes.prefix(),
                     },
+                    quote_bytes: None,
                     kind: Kind::Raw,
                     rel_offset: start,
                     len: self.offset - start,
@@ -494,6 +557,7 @@ impl<W: Write> BodyWriter<W> {
                 self.spans.push(Span {
                     item: index,
                     field: Field::Step,
+                    quote_bytes: None,
                     kind: Kind::Raw,
                     rel_offset: self.offset,
                     len: 0,
@@ -529,12 +593,13 @@ pub(super) fn encode_record(
             .0
             .get()
             .checked_add(1)
-            .ok_or(JournalError::Corrupt)?,
+            .ok_or(JournalError::DAMAGED)?,
     )
-    .ok_or(JournalError::Corrupt)?;
-    u32::try_from(record.original.len()).map_err(|_invalid| JournalError::Corrupt)?;
+    .ok_or(JournalError::DAMAGED)?;
+    u32::try_from(record.original.len()).map_err(|_invalid| JournalError::DAMAGED)?;
     let mut body = BodyWriter {
         out: &mut *out,
+        room: record.room_message.is_some(),
         offset: 0,
         spans: Vec::new(),
     };
@@ -544,7 +609,7 @@ pub(super) fn encode_record(
             body.write_all(b",")?;
         }
         body.item(
-            u32::try_from(index).map_err(|_invalid| JournalError::Corrupt)?,
+            u32::try_from(index).map_err(|_invalid| JournalError::DAMAGED)?,
             item,
         )?;
     }
@@ -589,7 +654,7 @@ impl Journal {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(path.parent().ok_or(JournalError::Corrupt)?)?;
+            .create(path.parent().ok_or(JournalError::DAMAGED)?)?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -802,7 +867,7 @@ fn order_room_rows(rows: &mut [(&Arc<File>, &Head)]) -> Result<u64, JournalError
         .iter()
         .any(|(_, head)| head.arrived_raw.is_some() || !head.raw_asset_lines.is_empty())
     {
-        return Err(JournalError::Corrupt);
+        return Err(JournalError::DAMAGED);
     }
     let next_asset_id = rows
         .iter()
@@ -838,9 +903,9 @@ impl Journal {
         };
         let path = self.path(into);
         let held = match self.record_snapshot(into, false) {
-            Err(JournalError::Corrupt) => {
+            Err(JournalError::Corrupt(reason)) => {
                 assets.changed.insert(into.to_owned());
-                super::reset_file(&path);
+                super::reset_file(&path, reason);
                 None
             }
             held => held?,
@@ -902,10 +967,10 @@ impl Journal {
             for (index, (file, head)) in rows.iter().enumerate() {
                 let id = first
                     .checked_add(index as u64)
-                    .ok_or(JournalError::Corrupt)?;
+                    .ok_or(JournalError::DAMAGED)?;
                 let mut header = head.header.clone();
                 header.id = RecordId(id);
-                header.next_record_id = id.checked_add(1).ok_or(JournalError::Corrupt)?;
+                header.next_record_id = id.checked_add(1).ok_or(JournalError::DAMAGED)?;
                 let carried = std::ptr::eq(*file, &source.file);
                 // A copied turn can mention old numbers, but its inventory belongs to another room.
                 if carried {
@@ -1067,7 +1132,7 @@ pub(super) fn rewrite_path(
                     continue;
                 }
                 newer -= 1;
-                let id = NonZeroU64::new(last.get() - newer).ok_or(JournalError::Corrupt)?;
+                let id = NonZeroU64::new(last.get() - newer).ok_or(JournalError::DAMAGED)?;
                 if id != head.header.id.0 {
                     rewritten.moved.push(head.header.id);
                     renumber(&mut head, RecordId(id), &mut rewritten.requeued)?;
@@ -1114,14 +1179,14 @@ fn renumber(
     requeued: &mut Vec<(RecordId, TurnId, NonZeroU8)>,
 ) -> Result<(), JournalError> {
     head.header.id = id;
-    head.header.next_record_id = id.0.checked_add(1).ok_or(JournalError::Corrupt)?;
+    head.header.next_record_id = id.0.checked_add(1).ok_or(JournalError::DAMAGED)?;
     head.header.summaries.iter_mut().for_each(Slot::requeue);
     if let Some(part) = head.header.summaries.iter().position(Slot::is_pending) {
         requeued.push((
             id,
             head.header.turn,
-            NonZeroU8::new(u8::try_from(part + 1).map_err(|_invalid| JournalError::Corrupt)?)
-                .ok_or(JournalError::Corrupt)?,
+            NonZeroU8::new(u8::try_from(part + 1).map_err(|_invalid| JournalError::DAMAGED)?)
+                .ok_or(JournalError::DAMAGED)?,
         ));
     }
     head.raw_asset_lines = head
@@ -1175,7 +1240,7 @@ fn validate_header(header: &Header, body_len: u64) -> Result<(), JournalError> {
             .iter()
             .any(|asset| asset.summaries.len() > usize::from(u8::MAX))
     {
-        return Err(JournalError::Corrupt);
+        return Err(JournalError::DAMAGED);
     }
     Ok(())
 }
@@ -1209,7 +1274,7 @@ fn scan(file: File, strict: bool, wanted: Option<RecordId>) -> Result<Snapshot, 
     while offset < end {
         let at = offset;
         line.clear();
-        let mut is_body = false;
+        let mut tag = None;
         loop {
             let buffer = reader.fill_buf()?;
             if buffer.is_empty() {
@@ -1225,18 +1290,11 @@ fn scan(file: File, strict: bool, wanted: Option<RecordId>) -> Result<Snapshot, 
                 .map_or(buffer.len(), |n| n + 1);
             if line.len() < 5 {
                 line.extend_from_slice(&buffer[..count.min(5 - line.len())]);
-            }
-            if line.len() == 5 {
-                if line == b"{\"b\":" {
-                    is_body = true;
-                } else if !matches!(
-                    line.as_slice(),
-                    b"{\"h\":" | b"{\"s\":" | b"{\"c\":" | b"{\"p\":"
-                ) {
-                    return Err(JournalError::Corrupt);
+                if line.len() == 5 {
+                    tag = Some(LineTag::parse(&line)?);
                 }
             }
-            if !is_body {
+            if tag != Some(LineTag::Body) {
                 let already = usize::try_from(offset - at).unwrap_or(usize::MAX);
                 let skip = line.len().saturating_sub(already).min(count);
                 line.extend_from_slice(&buffer[skip..count]);
@@ -1250,28 +1308,28 @@ fn scan(file: File, strict: bool, wanted: Option<RecordId>) -> Result<Snapshot, 
         }
         let mut last = [0];
         if offset == at {
-            return Err(JournalError::Corrupt);
+            return Err(JournalError::DAMAGED);
         }
         file.read_exact_at(&mut last, offset - 1)?;
         if last[0] != b'\n' {
             if strict {
-                return Err(JournalError::Corrupt);
+                return Err(JournalError::DAMAGED);
             }
             offset = at;
             break;
         }
-        if is_body {
+        if tag == Some(LineTag::Body) {
             if body.replace((at, offset - at)).is_some() {
-                return Err(JournalError::Corrupt);
+                return Err(JournalError::DAMAGED);
             }
             continue;
         }
-        if line.starts_with(b"{\"h\":") {
+        if tag == Some(LineTag::Header) {
             let header = decode_line::<HeaderLine>(&line)?.h;
-            let (body_at, body_len) = body.take().ok_or(JournalError::Corrupt)?;
+            let (body_at, body_len) = body.take().ok_or(JournalError::DAMAGED)?;
             validate_header(&header, body_len)?;
             if next_id.is_some_and(|next| next != header.id.0) {
-                return Err(JournalError::Corrupt);
+                return Err(JournalError::DAMAGED);
             }
             first_id.get_or_insert(header.id);
             next_id = Some(header.next_record_id);
@@ -1288,31 +1346,31 @@ fn scan(file: File, strict: bool, wanted: Option<RecordId>) -> Result<Snapshot, 
             });
         } else {
             if body.is_some() {
-                return Err(JournalError::Corrupt);
+                return Err(JournalError::DAMAGED);
             }
             let side = Side::decode(&line)?;
             let record = side.record();
             if first_id.is_none_or(|first| record < first)
                 || next_id.is_none_or(|next| record.0 >= next)
             {
-                return Err(JournalError::Corrupt);
+                return Err(JournalError::DAMAGED);
             }
             if wanted.is_some_and(|wanted| wanted != record) {
                 continue;
             }
-            let first = records.first().ok_or(JournalError::Corrupt)?.header.id;
+            let first = records.first().ok_or(JournalError::DAMAGED)?.header.id;
             let index = record
                 .0
                 .get()
                 .checked_sub(first.0.get())
                 .and_then(|index| usize::try_from(index).ok())
-                .ok_or(JournalError::Corrupt)?;
-            let head = records.get_mut(index).ok_or(JournalError::Corrupt)?;
+                .ok_or(JournalError::DAMAGED)?;
+            let head = records.get_mut(index).ok_or(JournalError::DAMAGED)?;
             side.apply(head, &line)?;
         }
     }
     if strict && body.is_some() {
-        return Err(JournalError::Corrupt);
+        return Err(JournalError::DAMAGED);
     }
     Ok(Snapshot {
         file,
@@ -1359,18 +1417,43 @@ impl Audience {
     }
 }
 
+pub(crate) enum Quotes {
+    None,
+    Whole,
+    Split { start: u64, end: u64 },
+}
+
 pub(crate) struct RecordText {
     pub total: u64,
     pub selected: Vec<u8>,
-}
-
-struct Window {
-    total: u64,
+    pub quotes: Quotes,
     range: Option<(u64, u64)>,
-    selected: Vec<u8>,
 }
 
-impl Window {
+pub(super) trait TextSink {
+    fn push(&mut self, bytes: &[u8]);
+    fn quote(&mut self, _bytes: u64) {}
+}
+
+impl TextSink for RecordText {
+    fn quote(&mut self, bytes: u64) {
+        if let Some((start, end)) = self.range {
+            let from = self.total;
+            let to = from.saturating_add(bytes);
+            if start < to && end > from {
+                self.quotes = if start > from || end < to {
+                    self.range = None;
+                    Quotes::Split {
+                        start: from,
+                        end: to,
+                    }
+                } else {
+                    Quotes::Whole
+                };
+            }
+        }
+    }
+
     fn push(&mut self, bytes: &[u8]) {
         let from = self.total;
         self.total += bytes.len() as u64;
@@ -1392,22 +1475,20 @@ pub(crate) fn record_text(
     head: &Head,
     range: Option<(u64, u64)>,
 ) -> Result<RecordText, JournalError> {
-    let mut window = Window {
+    let mut window = RecordText {
         total: 0,
+        quotes: Quotes::None,
         range,
         selected: Vec::new(),
     };
-    visit_text(file, head, &mut |bytes| window.push(bytes))?;
-    Ok(RecordText {
-        total: window.total,
-        selected: window.selected,
-    })
+    visit_text(file, head, &mut window)?;
+    Ok(window)
 }
 
-pub(crate) fn visit_text(
+pub(super) fn visit_text(
     file: &File,
     head: &Head,
-    sink: &mut dyn FnMut(&[u8]),
+    sink: &mut impl TextSink,
 ) -> Result<(), JournalError> {
     let mut buffer = vec![0; BUFFER];
     let mut first = true;
@@ -1416,7 +1497,7 @@ pub(crate) fn visit_text(
         let offset = head
             .body_at
             .checked_add(span.rel_offset)
-            .ok_or(JournalError::Corrupt)?;
+            .ok_or(JournalError::DAMAGED)?;
         match &span.field {
             Field::Instruction { .. } | Field::Opaque { .. } | Field::CallId | Field::Step => {
                 continue;
@@ -1429,17 +1510,18 @@ pub(crate) fn visit_text(
                 tool = Some(String::from_utf8_lossy(&name).into_owned());
                 continue;
             }
-            Field::User { .. }
+            Field::Quote(_)
+            | Field::User { .. }
             | Field::Steer { .. }
             | Field::Assistant { .. }
             | Field::Plain { .. } => {
                 if !first {
-                    sink(b"\n");
+                    sink.push(b"\n");
                 }
             }
             Field::Arguments { tool: named, .. } => {
                 if !first {
-                    sink(b"\n");
+                    sink.push(b"\n");
                 }
                 let name = match named {
                     NamedTool::Rejected => tool.take().unwrap_or_default(),
@@ -1462,6 +1544,7 @@ pub(crate) fn visit_text(
                     .find_map(|other| match other.field {
                         Field::Result { outcome, .. } if other.item == span.item => Some(outcome),
                         Field::Instruction { .. }
+                        | Field::Quote(_)
                         | Field::User { .. }
                         | Field::Steer { .. }
                         | Field::Assistant { .. }
@@ -1478,18 +1561,27 @@ pub(crate) fn visit_text(
                     Some(Outcome::Refused) => "refused".to_owned(),
                     Some(Outcome::Failed) | None => "failed".to_owned(),
                 };
-                sink(format!("[tool: {name}, outcome: {outcome}]\n[request] ").as_bytes());
+                sink.push(format!("[tool: {name}, outcome: {outcome}]\n[request] ").as_bytes());
             }
-            Field::Result { .. } => sink(b"\n[result] "),
+            Field::Result { .. } => sink.push(b"\n[result] "),
         }
         first = false;
-        decode_escaped(file, offset, span.len, &mut buffer, sink)?;
+        if let Some(bytes) = span.quote_bytes {
+            sink.quote(bytes);
+        }
+        if let Field::Quote(by) = &span.field {
+            sink.push(by.header().as_bytes());
+            sink.push(b"\n");
+        }
+        decode_escaped(file, offset, span.len, &mut buffer, &mut |bytes| {
+            sink.push(bytes)
+        })?;
         if let Field::Result {
             receipt: Some(receipt),
             ..
         } = &span.field
         {
-            sink(format!("\n{receipt}").as_bytes());
+            sink.push(format!("\n{receipt}").as_bytes());
         }
     }
     Ok(())
@@ -1557,7 +1649,7 @@ impl Unescaper {
                     let code = std::str::from_utf8(&pending[2..6])
                         .ok()
                         .and_then(|hex| u16::from_str_radix(hex, 16).ok())
-                        .ok_or(JournalError::Corrupt)?;
+                        .ok_or(JournalError::DAMAGED)?;
                     match (high.take(), code) {
                         (None, 0xd800..=0xdbff) => {
                             *high = Some(code);
@@ -1569,20 +1661,20 @@ impl Unescaper {
                                 + (u32::from(code) - 0xdc00),
                         ),
                         (None, code) => char::from_u32(u32::from(code)),
-                        (Some(_), _) => return Err(JournalError::Corrupt),
+                        (Some(_), _) => return Err(JournalError::DAMAGED),
                     }
                     .map_or_else(
                         || {
                             if high.is_some() {
                                 Ok(None)
                             } else {
-                                Err(JournalError::Corrupt)
+                                Err(JournalError::DAMAGED)
                             }
                         },
                         |character| Ok(Some(character)),
                     )?
                 }
-                _ => return Err(JournalError::Corrupt),
+                _ => return Err(JournalError::DAMAGED),
             };
             pending.clear();
             if let Some(character) = decoded {
@@ -1598,7 +1690,7 @@ impl Unescaper {
 
     fn finish(self) -> Result<(), JournalError> {
         if !self.pending.is_empty() || self.high.is_some() {
-            return Err(JournalError::Corrupt);
+            return Err(JournalError::DAMAGED);
         }
         Ok(())
     }
@@ -1704,10 +1796,10 @@ pub(crate) fn escaped_text(
                     }
                     let code = u16::from_str_radix(
                         std::str::from_utf8(&atom[3..7])
-                            .map_err(|_invalid| JournalError::Corrupt)?,
+                            .map_err(|_invalid| JournalError::DAMAGED)?,
                         16,
                     )
-                    .map_err(|_invalid| JournalError::Corrupt)?;
+                    .map_err(|_invalid| JournalError::DAMAGED)?;
                     if (0xd800..=0xdbff).contains(&code) {
                         for byte in &mut atom[7..13] {
                             read_atom_byte(&mut reader, &mut left, byte)?;
@@ -1737,7 +1829,7 @@ pub(crate) fn escaped_text(
                 }
                 5
             }
-            0x80..=0xc1 | 0xf5..=0xff => return Err(JournalError::Corrupt),
+            0x80..=0xc1 | 0xf5..=0xff => return Err(JournalError::DAMAGED),
         };
         atom[n] = b'"';
         let value: String = serde_json::from_slice(&atom[..=n]).map_err(corrupt)?;
@@ -1755,7 +1847,7 @@ fn read_atom_byte(
     out: &mut u8,
 ) -> Result<(), JournalError> {
     if *left == 0 {
-        return Err(JournalError::Corrupt);
+        return Err(JournalError::DAMAGED);
     }
     reader.read_exact(std::slice::from_mut(out))?;
     *left -= 1;
@@ -1852,8 +1944,8 @@ impl Journal {
                 match self.record_snapshot(&stem, false) {
                     Ok(Some(snapshot)) => boot_file(&path, &stem, &snapshot, queue, boot)?,
                     Ok(None) => {}
-                    Err(JournalError::Corrupt) => {
-                        fs::remove_file(&path)?;
+                    Err(JournalError::Corrupt(reason)) => {
+                        super::try_reset_file(&path, reason, None)?;
                         boot.reset = boot.reset.saturating_add(1);
                     }
                     Err(error) => return Err(error),
@@ -1910,8 +2002,8 @@ fn boot_record(
     let at_ms = super::millis(std::time::SystemTime::now());
     for (index, slot) in head.header.summaries.iter().enumerate() {
         let part =
-            NonZeroU8::new(u8::try_from(index + 1).map_err(|_invalid| JournalError::Corrupt)?)
-                .ok_or(JournalError::Corrupt)?;
+            NonZeroU8::new(u8::try_from(index + 1).map_err(|_invalid| JournalError::DAMAGED)?)
+                .ok_or(JournalError::DAMAGED)?;
         match slot {
             Slot::Running => {
                 append_boot_slot(
@@ -1939,9 +2031,9 @@ fn boot_record(
             match slot {
                 Slot::Running => {
                     let part = NonZeroU8::new(
-                        u8::try_from(index + 1).map_err(|_invalid| JournalError::Corrupt)?,
+                        u8::try_from(index + 1).map_err(|_invalid| JournalError::DAMAGED)?,
                     )
-                    .ok_or(JournalError::Corrupt)?;
+                    .ok_or(JournalError::DAMAGED)?;
                     append_boot_slot(
                         append,
                         SlotLine {
@@ -1974,9 +2066,9 @@ fn boot_record(
                     continue;
                 }
                 let part = NonZeroU8::new(
-                    u8::try_from(index + 1).map_err(|_invalid| JournalError::Corrupt)?,
+                    u8::try_from(index + 1).map_err(|_invalid| JournalError::DAMAGED)?,
                 )
-                .ok_or(JournalError::Corrupt)?;
+                .ok_or(JournalError::DAMAGED)?;
                 append_boot_slot(
                     append,
                     SlotLine {

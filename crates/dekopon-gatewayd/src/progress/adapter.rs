@@ -21,6 +21,15 @@ const NO_TURN: u32 = 0;
 const MAX_NOTES_PER_SESSION: u32 = 24;
 
 #[derive(Debug, Default)]
+pub(super) enum Notes {
+    #[default]
+    Hidden,
+    Line,
+    Plan(watch::Sender<Option<Plan>>),
+    Card(watch::Sender<Steps>),
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct ProgressCounters {
     pub session_renewal: Option<std::time::Duration>,
     pub accepted: tokio::sync::Notify,
@@ -29,11 +38,8 @@ pub(crate) struct ProgressCounters {
     pub notes_dropped: AtomicU32,
     pub deltas: AtomicU32,
     pub answered: AtomicBool,
-    pub cooldown_skips: AtomicU32,
     pub note_generation: AtomicU64,
-    pub steps: Option<watch::Sender<Steps>>,
-    // Set where a checklist shows in a message of its own; a card keeps its own in `steps`.
-    pub plan: Option<watch::Sender<Option<Plan>>>,
+    pub(super) notes: Notes,
     pub live_answer: bool,
 }
 
@@ -44,6 +50,7 @@ pub(crate) struct QueuedEvent {
 
 #[derive(Default)]
 struct Models {
+    steps: usize,
     meter: Option<Meter>,
     switched: Option<Switch>,
     children: Vec<String>,
@@ -61,6 +68,7 @@ pub(super) struct CallLines {
 }
 
 pub(crate) struct ProgressAdapter {
+    pub(crate) tally: Arc<super::Tally>,
     transport: String,
     calls: CallLines,
     events: Sender<QueuedEvent, Refuse>,
@@ -89,18 +97,31 @@ impl ProgressAdapter {
             notes: AtomicU32::new(0),
             counters,
             footer: Mutex::new("progress.footer", None),
+            tally: crate::summary::tally(),
             models: Mutex::new("progress.models", Default::default()),
         }
     }
 }
 
 impl ProgressAdapter {
-    fn update_card(&self, event: &ProgressEvent) {
-        if let Some(steps) = &self.counters.steps {
-            steps.send_if_modified(|steps| steps.observe(event));
+    pub(crate) fn tracks_steps(&self) -> bool {
+        match self.counters.notes {
+            Notes::Card(_) => true,
+            Notes::Hidden | Notes::Line | Notes::Plan(_) => false,
         }
-        if let Some(plan) = &self.counters.plan {
-            plan.send_if_modified(|plan| Plan::observe(plan, event));
+    }
+
+    fn update_card(&self, event: &ProgressEvent, count: usize) {
+        match &self.counters.notes {
+            Notes::Card(steps) => {
+                steps.send_if_modified(|steps| {
+                    steps.observe(event, count, self.counters.live_answer)
+                });
+            }
+            Notes::Plan(plan) => {
+                plan.send_if_modified(|plan| Plan::observe(plan, event));
+            }
+            Notes::Hidden | Notes::Line => {}
         }
         if let ProgressEvent::Started { .. } = event {
             self.text.send_if_modified(|stream| stream.card.is_some());
@@ -124,6 +145,18 @@ impl ProgressAdapter {
         self.models.lock().meter = Some(Meter::new(footer));
     }
 
+    pub(crate) fn admitted(&self) {
+        if let Notes::Card(steps) = &self.counters.notes {
+            let switch = self
+                .models
+                .lock()
+                .switched
+                .as_ref()
+                .map(|change| super::switch(&change.to, &change.from));
+            steps.send_modify(|steps| steps.admitted(switch));
+        }
+    }
+
     pub(crate) fn attempt(
         &self,
         outcome: dekopon_model::inference::AttemptOutcome,
@@ -131,8 +164,13 @@ impl ProgressAdapter {
         wait: Option<std::time::Duration>,
         effort: Option<dekopon_core::Effort>,
     ) {
+        if let Notes::Card(steps) = &self.counters.notes {
+            steps.send_if_modified(Steps::end_attempt);
+        }
         if let Some(meter) = &mut self.models.lock().meter {
             meter.attempt(outcome, timing, wait, effort);
+        } else {
+            self.tally.call(outcome, timing);
         }
     }
 
@@ -143,6 +181,18 @@ impl ProgressAdapter {
     ) {
         if let Some(meter) = &mut self.models.lock().meter {
             meter.listened(outcome, timing);
+        } else {
+            self.tally.call(outcome, timing);
+        }
+    }
+
+    pub(crate) fn helper(
+        &self,
+        helper: (crate::children::HelperId, u64),
+        progress: super::HelperProgress,
+    ) {
+        if let Notes::Card(steps) = &self.counters.notes {
+            steps.send_if_modified(|steps| steps.helper(helper, progress));
         }
     }
 
@@ -159,15 +209,38 @@ impl ProgressAdapter {
 }
 
 impl ProgressSink for ProgressAdapter {
-    fn unmoved_checklist(&self, note: &ProgressNote) -> Option<String> {
-        if let Some(steps) = &self.counters.steps {
-            return steps.borrow().unmoved(note);
+    fn note(&self, text: ProgressNote, eta: Option<std::time::Duration>) -> Option<String> {
+        if text.checklist().is_none()
+            && self
+                .notes
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    (count < MAX_NOTES_PER_SESSION).then_some(count + 1)
+                })
+                .is_err()
+        {
+            self.counters.notes_dropped.fetch_add(1, Ordering::Relaxed);
+            return Some(format!(
+                "not shown: this turn has already shown {MAX_NOTES_PER_SESSION} notes"
+            ));
         }
-        let shown = self.counters.plan.as_ref()?.borrow();
-        Plan::unmoved(shown.as_ref(), note)
+        let feedback = match &self.counters.notes {
+            Notes::Plan(plan) if text.checklist().is_some() => {
+                Plan::unmoved(plan.borrow().as_ref(), &text)
+            }
+            Notes::Plan(_) | Notes::Line if self.calls.driver.status_text().is_some() => None,
+            Notes::Hidden | Notes::Plan(_) | Notes::Line => {
+                Some("not shown: this turn shows no progress in the chat".to_owned())
+            }
+            Notes::Card(steps) => steps.borrow().unmoved(&text),
+        };
+        self.emit(ProgressEvent::Note { text, eta });
+        feedback
     }
 
     fn text_overflow(&self, turn: u32, delta: &ModelText, text: &ModelText) {
+        if let Notes::Card(steps) = &self.counters.notes {
+            steps.send_if_modified(Steps::model_activity);
+        }
         self.text.send_if_modified(|stream| {
             let live_answer = self.counters.live_answer;
             if stream.card.is_none() && !live_answer {
@@ -191,13 +264,10 @@ impl ProgressSink for ProgressAdapter {
     }
 
     fn child_started(&self, model: &str) {
-        if self.counters.session_renewal.is_some() || self.counters.steps.is_some() {
+        if self.counters.session_renewal.is_some() || self.tracks_steps() {
             self.work_started();
         } else {
-            self.emit(ProgressEvent::Note {
-                text: dekopon_agent::ProgressNote::working(model),
-                eta: None,
-            });
+            self.note(ProgressNote::working(model), None);
         }
     }
 
@@ -211,6 +281,18 @@ impl ProgressSink for ProgressAdapter {
         }
     }
 
+    fn tool_ended(&self, outcome: dekopon_core::SpanOutcome) {
+        self.tally.update(|activity| {
+            activity.tools += 1;
+            activity.failed_tools += u64::from(outcome != dekopon_core::SpanOutcome::Succeeded);
+        });
+    }
+
+    fn commands(&self, commands: dekopon_shell::CommandSummary) {
+        self.tally
+            .update(|activity| activity.commands.append(commands));
+    }
+
     fn tools_done(&self) {
         if let Some(meter) = &mut self.models.lock().meter {
             meter.tools_done();
@@ -218,6 +300,9 @@ impl ProgressSink for ProgressAdapter {
     }
 
     fn emit(&self, mut event: ProgressEvent) {
+        if let ProgressEvent::ModelTurn { turn, .. } = &event {
+            self.tally.update(|activity| activity.steps = *turn);
+        }
         if let Some(call) = CallLine::of(&event) {
             let CallLines {
                 driver,
@@ -226,9 +311,16 @@ impl ProgressSink for ProgressAdapter {
             } = &self.calls;
             driver.call_line(reply, &call, *trace);
         }
-        if let Some(meter) = &mut self.models.lock().meter {
-            meter.observe(&event);
-        }
+        let count = {
+            let mut models = self.models.lock();
+            if let ProgressEvent::StepStarted { .. } = event {
+                models.steps = models.steps.saturating_add(1);
+            }
+            if let Some(meter) = &mut models.meter {
+                meter.observe(&event);
+            }
+            models.steps
+        };
         if matches!(
             event,
             ProgressEvent::Answered { .. } | ProgressEvent::TextDelta { .. }
@@ -248,12 +340,13 @@ impl ProgressSink for ProgressAdapter {
         if let ProgressEvent::Finished {
             models,
             outcome,
-            turns,
             elapsed,
+            turns,
             ..
         } = &mut event
         {
             let Models {
+                steps,
                 switched,
                 children,
                 meter,
@@ -275,30 +368,24 @@ impl ProgressSink for ProgressAdapter {
                     models.push(child);
                 }
             }
+            self.tally.update(|activity| {
+                activity.steps = *turns;
+                for model in models.iter() {
+                    activity.model(model);
+                }
+            });
             *self.footer.lock() = match outcome {
                 SessionOutcome::Answered => {
                     let names = labels.as_deref().unwrap_or(models);
                     match meter {
-                        Some(meter) => meter.finish(names, *turns, *elapsed),
-                        None => Some(Footer::new(names, *turns, *elapsed)),
+                        Some(meter) => meter.finish(names, steps, *elapsed),
+                        None => Some(Footer::new(names, steps, *elapsed)),
                     }
                 }
                 SessionOutcome::Declined => None,
             };
         }
-        if let ProgressEvent::Note { text, .. } = &event
-            && text.checklist().is_none()
-            && self
-                .notes
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                    (count < MAX_NOTES_PER_SESSION).then_some(count + 1)
-                })
-                .is_err()
-        {
-            self.counters.notes_dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        self.update_card(&event);
+        self.update_card(&event, count);
         if let ProgressEvent::TextDelta { turn, text, .. } = &event {
             self.counters.deltas.fetch_add(1, Ordering::Relaxed);
             let restart = self.turn.swap(*turn, Ordering::Relaxed) != *turn;
@@ -339,20 +426,17 @@ impl ProgressSink for ProgressAdapter {
         {
             self.text.send_modify(StreamedText::restart);
         }
+        super::trace::audit(&event, self.tracks_steps());
         if let ProgressEvent::StepStarted { .. } | ProgressEvent::StepFinished { .. } = event {
-            if self.counters.steps.is_some() {
-                record(&event);
-            }
             return;
         }
-        record(&event);
         if let Err(error) = self.events.try_send(QueuedEvent {
             event,
             note_generation,
         }) {
             let dropped = self.counters.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::debug!(
-                event = "gateway_progress_dropped",
+                name: "gateway.progress.dropped",
                 transport = %self.transport,
                 count = dropped,
                 reason = match error {
@@ -362,156 +446,5 @@ impl ProgressSink for ProgressAdapter {
                 "gateway.progress.dropped"
             );
         }
-    }
-}
-
-pub(crate) fn record(event: &ProgressEvent) {
-    match event {
-        ProgressEvent::Started { agent, max_steps } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "started", agent = agent.as_str(), max_steps = *max_steps },
-            "gateway.progress"
-        ),
-        ProgressEvent::ModelTurn { turn, of } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "model_turn", turn = *turn, of = *of },
-            "gateway.progress"
-        ),
-        ProgressEvent::Retrying { deadline } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "retrying", remaining_ms = deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64 },
-            "gateway.progress"
-        ),
-        ProgressEvent::Steered { turn } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "steered", turn = *turn },
-            "gateway.progress"
-        ),
-        ProgressEvent::Note { text, eta } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "note", note = text.as_str(), note.eta_s = eta.map(|eta| eta.as_secs()) },
-            "gateway.progress"
-        ),
-        ProgressEvent::RetryAnswered | ProgressEvent::TextDelta { .. } => {}
-        ProgressEvent::Answered {
-            turn,
-            tool_calls,
-            duration,
-            first_delta,
-        } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            {
-                audit.event = "gateway.progress",
-                kind = "answered",
-                turn = *turn,
-                tool_calls = *tool_calls,
-                elapsed_ms = duration.as_millis() as u64,
-                first_delta_ms = first_delta.map(|delta| delta.as_millis() as u64),
-            },
-            "gateway.progress"
-        ),
-        ProgressEvent::ToolStarted {
-            word,
-            argument_count,
-            calls_used,
-            calls_max,
-            ..
-        } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            {
-                audit.event = "gateway.progress",
-                kind = "tool_started",
-                word = word.as_str(),
-                argument_count = *argument_count,
-                calls_used = *calls_used,
-                calls_max = *calls_max,
-            },
-            "gateway.progress"
-        ),
-        ProgressEvent::ToolFinished {
-            word,
-            outcome,
-            duration,
-            ..
-        } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            {
-                audit.event = "gateway.progress",
-                kind = "tool_finished",
-                word = word.as_str(),
-                outcome = outcome.label(),
-                elapsed_ms = duration.as_millis() as u64,
-            },
-            "gateway.progress"
-        ),
-        ProgressEvent::StepStarted { doing, .. } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "step_started", doing = doing.as_ref().map(ProgressNote::as_str) },
-            "gateway.progress"
-        ),
-        ProgressEvent::StepFinished { outcome } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "step_finished", outcome = outcome.label() },
-            "gateway.progress"
-        ),
-        ProgressEvent::Attachment {
-            index,
-            media_type,
-            bytes,
-        } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            {
-                audit.event = "gateway.progress",
-                kind = "attachment",
-                index = *index,
-                media_type = media_type.as_str(),
-                bytes = *bytes,
-            },
-            "gateway.progress"
-        ),
-        ProgressEvent::KeepAlive { elapsed, count } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            {
-                audit.event = "gateway.progress",
-                kind = "keep_alive",
-                elapsed_ms = elapsed.as_millis() as u64,
-                count = *count,
-            },
-            "gateway.progress"
-        ),
-        ProgressEvent::Cancelled { by } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "cancelled", by = super::cancel_label(*by) },
-            "gateway.progress"
-        ),
-        ProgressEvent::Failed { class } => tracing::info!(
-            target: "dekopon_gatewayd::audit",
-            { audit.event = "gateway.progress", kind = "failed", class = class.label() },
-            "gateway.progress"
-        ),
-        ProgressEvent::Finished {
-            models,
-            outcome,
-            elapsed,
-            turns,
-            tool_calls,
-        } => dekopon_telemetry::with_event_string_array(
-            "models",
-            &models.iter().map(String::as_str).collect::<Vec<_>>(),
-            || {
-                tracing::info!(
-                    target: "dekopon_gatewayd::audit",
-                    {
-                        audit.event = "gateway.progress",
-                        kind = "finished",
-                        outcome = outcome.label(),
-                        elapsed_ms = elapsed.as_millis() as u64,
-                        turns = *turns,
-                        tool_calls = *tool_calls,
-                    },
-                    "gateway.progress"
-                )
-            },
-        ),
     }
 }

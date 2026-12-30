@@ -8,12 +8,23 @@ fn vendored_asset_contract_matches_the_canonical_package() {
 #[test]
 fn asset_dependency_mirrors_match_the_canonical_package() {
     for mirror in [
+        include_str!("../../../wit/asset-send/deps/asset.wit"),
         include_str!("../../../wit/http/deps/asset.wit"),
         include_str!("../../dekopon-broker-host/wit/deps/asset.wit"),
         include_str!("../wit/deps/asset.wit"),
     ] {
         assert_eq!(ASSET_WIT, mirror);
     }
+}
+
+#[test]
+fn named_send_mirrors_match_the_canonical_package() {
+    let canonical = include_str!("../../../wit/asset-send/asset-send.wit");
+    assert_eq!(canonical, include_str!("../wit/deps/asset-send.wit"));
+    assert_eq!(
+        canonical,
+        include_str!("../../dekopon-broker-host/wit/deps/asset-send.wit")
+    );
 }
 
 #[test]
@@ -46,10 +57,6 @@ fn sdk_import_packages_match_broker_host_byte_for_byte() {
         (
             include_str!("../wit/deps/storage.wit"),
             include_str!("../../dekopon-broker-host/wit/deps/storage.wit"),
-        ),
-        (
-            include_str!("../wit/deps/stop.wit"),
-            include_str!("../../dekopon-broker-host/wit/deps/stop.wit"),
         ),
     ] {
         assert_eq!(sdk, broker);

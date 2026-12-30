@@ -33,18 +33,27 @@ pub enum WriteOutcome {
 
 #[derive(Debug)]
 pub struct PipeWriter<C = ()> {
-    sender: SyncSender<Vec<u8>>,
+    sender: SyncSender<Result<Vec<u8>, LimitExceeded>>,
+    sent_bytes: bool,
     context: C,
     observe: fn(usize, bool, &C),
 }
 
 impl<C> PipeWriter<C> {
+    // Filters need EOF to flush completed output, but EOF on a refused empty pipe would let wc report zero.
+    pub fn fail_if_empty(self, limit: LimitExceeded) {
+        if !self.sent_bytes && self.sender.send(Err(limit)).is_err() {
+            (self.observe)(0, false, &self.context);
+        }
+    }
+
     pub fn write(&mut self, bytes: &[u8]) -> WriteOutcome {
         for chunk in bytes.chunks(CHUNK_BYTES) {
-            if self.sender.send(chunk.to_vec()).is_err() {
+            if self.sender.send(Ok(chunk.to_vec())).is_err() {
                 (self.observe)(0, false, &self.context);
                 return WriteOutcome::ReaderGone;
             }
+            self.sent_bytes = true;
             (self.observe)(chunk.len(), true, &self.context);
         }
         WriteOutcome::Accepted
@@ -53,7 +62,7 @@ impl<C> PipeWriter<C> {
 
 #[derive(Debug)]
 enum Source {
-    Channel(Receiver<Vec<u8>>),
+    Channel(Receiver<Result<Vec<u8>, LimitExceeded>>),
     Socket(UnixStream),
     Fixed,
 }
@@ -168,7 +177,7 @@ impl<C> PipeReader<C> {
                 Source::Fixed => continue,
                 Source::Channel(receiver) => {
                     match receiver.recv_timeout(budget.remaining().min(POLL)) {
-                        Ok(bytes) => bytes,
+                        Ok(bytes) => bytes?,
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => {
                             self.ended.store(true, atomic::Ordering::Relaxed);
@@ -245,6 +254,7 @@ pub fn pipe<R, W>(
     (
         PipeWriter {
             sender,
+            sent_bytes: false,
             context: writer_context,
             observe: write,
         },

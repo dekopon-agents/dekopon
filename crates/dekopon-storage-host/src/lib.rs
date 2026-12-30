@@ -445,8 +445,8 @@ impl StorageHost {
             return Err(StorageHostError::QuotaExceeded);
         }
         tracing::info!(
-            event = "storage_namespace_capacity",
-            storage.namespace.count = namespace_count,
+            name: "storage.namespace.capacity",
+            { storage.namespace.count = namespace_count },
             "storage.namespace.capacity"
         );
         let workspace = workspace::Workspace::boot_with_bounds(
@@ -529,6 +529,8 @@ impl StorageHost {
         // One deadline covers all of a grant's waits; per-wait timeouts would let the k-th
         // contender behind the lease wait k times as long.
         let deadline = deadline_after(self.inner.bounds.lock_timeout)?;
+        #[cfg(test)]
+        namespace::GRANT_DEADLINE.set(Some(deadline));
         let _namespace = self
             .inner
             .namespace_locks
@@ -673,8 +675,15 @@ impl StorageHost {
         self.inner.workspace.used_bytes()
     }
 
-    pub fn flush_workspace(&self) {
-        self.inner.workspace.flush();
+    pub fn flush_workspace(&self) -> std::io::Result<()> {
+        self.inner.workspace.flush()
+    }
+
+    pub fn save_workspace_counts(mut self) -> std::io::Result<()> {
+        Arc::get_mut(&mut self.inner)
+            .and_then(|host| Arc::get_mut(&mut host.workspace))
+            .ok_or(std::io::ErrorKind::ResourceBusy)?
+            .save_counts()
     }
 
     pub fn validate_layout_capacity(
@@ -711,9 +720,9 @@ pub fn resolve_storage_root_path(path: &Path) -> Result<PathBuf, StorageHostErro
             Component::ParentDir | Component::Prefix(_) => return Err(unsafe_path(&absolute)),
         }
     }
-    if components.is_empty() {
+    let Some((last, parents)) = components.split_last() else {
         return Err(unsafe_path(&absolute));
-    }
+    };
 
     let root_fd = rustix::fs::open(
         "/",
@@ -726,7 +735,7 @@ pub fn resolve_storage_root_path(path: &Path) -> Result<PathBuf, StorageHostErro
     .map_err(|source| io_error(Path::new("/"), std::io::Error::from(source)))?;
     let mut directory = File::from(root_fd);
     let mut traversed = PathBuf::from("/");
-    for component in &components[..components.len() - 1] {
+    for component in parents {
         traversed.push(component);
         let fd = rustix::fs::openat(
             &directory,
@@ -740,7 +749,7 @@ pub fn resolve_storage_root_path(path: &Path) -> Result<PathBuf, StorageHostErro
         .map_err(|source| io_error(&traversed, std::io::Error::from(source)))?;
         directory = File::from(fd);
     }
-    traversed.push(components.last().expect("non-empty path components"));
+    traversed.push(last);
     Ok(traversed)
 }
 
@@ -804,6 +813,16 @@ impl std::fmt::Display for StorageFailureClass {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageLimit {
+    FileBytes(u64),
+    NamespaceBytes(u64),
+    RootBytes,
+    ReadBytes(u64),
+    WriteBytes(u64),
+    OpenFiles,
+}
+
 #[derive(Debug, Error)]
 pub enum StorageHostError {
     #[error(transparent)]
@@ -827,6 +846,8 @@ pub enum StorageHostError {
     },
     #[error("storage quota exceeded")]
     QuotaExceeded,
+    #[error("storage quota exceeded: {0:?}")]
+    Limit(StorageLimit),
     #[error("storage resource is busy")]
     Busy,
     #[error("storage operation timed out")]
@@ -895,8 +916,9 @@ impl fmt::Display for SiteSuffix<'_> {
 
 fn trace_io_failure(source: &std::io::Error) {
     tracing::info!(
-        error.kind = ?source.kind(),
-        error.errno = source.raw_os_error(),
+        name: "storage.io.failed",
+        { error.kind = ?source.kind(),
+        error.errno = source.raw_os_error() },
         "storage.io.failed"
     );
 }
@@ -953,7 +975,7 @@ impl StorageHostError {
     )]
     pub const fn class(&self) -> StorageFailureClass {
         match self {
-            Self::QuotaExceeded | Self::Arithmetic => StorageFailureClass::Quota,
+            Self::Limit(_) | Self::QuotaExceeded | Self::Arithmetic => StorageFailureClass::Quota,
             Self::Timeout => StorageFailureClass::Timeout,
             Self::Corrupt { .. } | Self::CorruptLayout { .. } => StorageFailureClass::Corrupt,
             Self::PermissionDenied | Self::GrantHostMismatch => StorageFailureClass::Denied,

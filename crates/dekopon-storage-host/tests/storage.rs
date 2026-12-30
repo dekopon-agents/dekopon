@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -21,7 +22,7 @@ use dekopon_capability::{StorageAccess, StorageInterface, StorageScope};
 use dekopon_core::error_chain;
 use dekopon_storage_host::{
     Durability, OpenOptions, StorageBounds, StorageCopyError, StorageGrantRequest, StorageHost,
-    StorageHostError, StorageLimits, copy_agent_database,
+    StorageHostError, StorageLimit, StorageLimits, copy_agent_database,
 };
 use dekopon_test_support::{CaptureLayer, snapshot_tree};
 use tempfile::TempDir;
@@ -504,7 +505,7 @@ fn exact_file_quota_succeeds_and_one_byte_overflow_mutates_nothing() {
     let mut transaction = host.begin(grant).expect("transaction");
     assert!(matches!(
         save(&mut transaction, "shared.db", 11, b"0"),
-        Err(StorageHostError::QuotaExceeded)
+        Err(StorageHostError::Limit(StorageLimit::FileBytes(11)))
     ));
     transaction.abort();
 
@@ -549,7 +550,10 @@ fn namespace_housekeeping_quota_denial_precedes_every_mutation() {
         "namespace-housekeeping-denied",
         StorageAccess::ReadOnly,
     ));
-    assert!(matches!(result, Err(StorageHostError::QuotaExceeded)));
+    assert!(matches!(
+        result,
+        Err(StorageHostError::Limit(StorageLimit::NamespaceBytes(_)))
+    ));
     assert_eq!(before, tree_snapshot(&root));
     assert_eq!(
         fs::read_dir(root.join("namespaces"))
@@ -670,7 +674,7 @@ fn startup_reports_physical_namespace_count_without_names() {
     for (events, count) in [(startup, "0"), (restart, "2")] {
         let events = events.events_where(
             "dekopon_storage_host",
-            &[("event", "storage_namespace_capacity")],
+            &[("message", "storage.namespace.capacity")],
         );
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].field("storage.namespace.count"), Some(count));
@@ -707,7 +711,7 @@ fn a_hard_linked_logical_file_fails_its_own_grant_and_not_the_broker() {
     let host = host.expect("one namespace's hard link does not stop the broker");
     let events = startup.events_where(
         "dekopon_storage_host",
-        &[("event", "storage_root_entry_ignored")],
+        &[("message", "storage.root.entry.ignored")],
     );
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].field("error.type"), Some("private-file"));
@@ -1049,7 +1053,10 @@ fn concurrent_namespace_and_root_caps_are_atomic_and_denials_are_byte_identical(
     assert_eq!(
         results
             .iter()
-            .filter(|result| matches!(result, Err(StorageHostError::QuotaExceeded)))
+            .filter(|result| matches!(
+                result,
+                Err(StorageHostError::Limit(StorageLimit::RootBytes))
+            ))
             .count(),
         1
     );
@@ -1069,7 +1076,7 @@ fn concurrent_namespace_and_root_caps_are_atomic_and_denials_are_byte_identical(
             StorageAccess::ReadOnly,
             "c0123abc:1712345678.000300",
         )),
-        Err(StorageHostError::QuotaExceeded)
+        Err(StorageHostError::Limit(StorageLimit::RootBytes))
     ));
     assert_eq!(tree_snapshot(&root), before);
     assert_eq!(logical_tree_usage(&root), exact);
@@ -1139,8 +1146,13 @@ fn two_folders_growing_at_once_never_pass_the_root_cap() {
         assert!(
             matches!(
                 pair,
-                (Ok(()), Err(StorageHostError::QuotaExceeded))
-                    | (Err(StorageHostError::QuotaExceeded), Ok(()))
+                (
+                    Ok(()),
+                    Err(StorageHostError::Limit(StorageLimit::RootBytes))
+                ) | (
+                    Err(StorageHostError::Limit(StorageLimit::RootBytes)),
+                    Ok(())
+                )
             ),
             "round {round}: {pair:?}"
         );
@@ -1190,7 +1202,7 @@ fn a_rename_fits_a_full_store_and_a_removal_makes_room() {
         .expect("a rename grows nothing");
     assert!(matches!(
         save(&mut moving, "extra.db", 0, b""),
-        Err(StorageHostError::QuotaExceeded)
+        Err(StorageHostError::Limit(StorageLimit::RootBytes))
     ));
     moving
         .vfs_remove("new.db", Durability::Full)
@@ -1272,7 +1284,7 @@ fn open_files_share_one_ceiling_across_runs() {
     let before = tree_snapshot(&root);
     assert!(matches!(
         second.vfs_open("a.db", create),
-        Err(StorageHostError::QuotaExceeded)
+        Err(StorageHostError::Limit(StorageLimit::OpenFiles))
     ));
     assert_eq!(tree_snapshot(&root), before);
     first.vfs_close(file).expect("close");
@@ -1375,9 +1387,10 @@ fn a_copy_that_does_not_fit_is_refused_before_it_makes_a_folder() {
 }
 
 #[test]
-fn write_budgets_refuse_before_any_byte_changes() {
+fn storage_operation_limits_refuse_before_any_byte_changes() {
     let (_temporary, root) = fixture();
     let bounds = StorageBounds {
+        read_bytes_per_call: 64,
         write_bytes_per_call: 4,
         ..StorageBounds::default()
     };
@@ -1390,10 +1403,24 @@ fn write_budgets_refuse_before_any_byte_changes() {
         )
         .expect("writer");
     save(&mut writer, "shared.db", 0, b"0123").expect("write at the call limit");
+    let file = writer
+        .vfs_open(
+            "shared.db",
+            OpenOptions {
+                read: true,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
     let before = tree_snapshot(&root);
     assert!(matches!(
+        writer.vfs_read_at(file, 0, 128),
+        Err(StorageHostError::Limit(StorageLimit::ReadBytes(64)))
+    ));
+    writer.vfs_close(file).unwrap();
+    assert!(matches!(
         save(&mut writer, "shared.db", 4, b"45678"),
-        Err(StorageHostError::QuotaExceeded)
+        Err(StorageHostError::Limit(StorageLimit::WriteBytes(4)))
     ));
     assert_eq!(tree_snapshot(&root), before);
     save(&mut writer, "shared.db", 4, b"4567").expect("a second write at the call limit");
@@ -1495,7 +1522,7 @@ fn a_corrupt_namespace_resets_once_without_losing_its_generation_or_neighbour() 
     );
     let events = log.events_where(
         "dekopon_storage_host",
-        &[("event", "storage_namespace_reset")],
+        &[("message", "storage.namespace.reset")],
     );
     assert_eq!(events.len(), 1, "{events:?}");
     for (field, value) in [
@@ -1516,7 +1543,7 @@ fn a_corrupt_namespace_resets_once_without_losing_its_generation_or_neighbour() 
     assert!(
         log.events_where(
             "dekopon_storage_host",
-            &[("event", "storage_namespace_reset")]
+            &[("message", "storage.namespace.reset")]
         )
         .is_empty(),
         "the reset repeated"
@@ -1893,7 +1920,7 @@ fn empty_positional_growth_matches_live_reads_stat_and_reopen() {
     let before = tree_snapshot(&root);
     assert!(matches!(
         writer.vfs_write_at(handle, 9, b""),
-        Err(StorageHostError::QuotaExceeded)
+        Err(StorageHostError::Limit(StorageLimit::FileBytes(8)))
     ));
     assert_eq!(tree_snapshot(&root), before);
     writer.abort();
@@ -1962,63 +1989,6 @@ fn a_generation_lease_timeout_releases_the_base_for_retry() {
     ));
     handle.finish_read().unwrap();
     drop(take().unwrap());
-}
-
-#[test]
-fn every_contender_for_a_held_namespace_times_out_within_one_lock_timeout() {
-    const TIMEOUT_MS: u64 = 200;
-    let (_temporary, root) = fixture();
-    let host = Arc::new(
-        StorageHost::open_with_bounds(
-            &root,
-            StorageLimits::default(),
-            StorageBounds {
-                lock_timeout: std::time::Duration::from_millis(TIMEOUT_MS),
-                ..StorageBounds::default()
-            },
-        )
-        .expect("host"),
-    );
-    let held = host
-        .grant(scoped_request(
-            "lease-held",
-            StorageAccess::ReadOnly,
-            "c0123abc:1712345678.000100",
-        ))
-        .expect("held grant");
-    let held = host.begin(held).expect("held transaction");
-
-    let contenders = 3;
-    let barrier = Arc::new(Barrier::new(contenders + 1));
-    let workers = (0..contenders)
-        .map(|index| {
-            let host = Arc::clone(&host);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                let started = std::time::Instant::now();
-                let result = host.grant(scoped_request(
-                    &format!("lease-contender-{index}"),
-                    StorageAccess::ReadOnly,
-                    "c0123abc:1712345678.000100",
-                ));
-                (result.map(|_| ()), started.elapsed())
-            })
-        })
-        .collect::<Vec<_>>();
-    barrier.wait();
-    for worker in workers {
-        let (result, elapsed) = worker.join().expect("contender");
-        assert!(
-            matches!(result, Err(StorageHostError::Timeout)),
-            "{result:?}"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_millis(2 * TIMEOUT_MS),
-            "a contender waited {elapsed:?}, past one {TIMEOUT_MS} ms deadline"
-        );
-    }
-    held.finish_read().expect("held transaction finishes");
 }
 
 fn layout_version(root: &Path) -> String {

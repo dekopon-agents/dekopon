@@ -363,11 +363,11 @@ impl Listener {
                 let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
                     Ok(Ok(tls)) => tls,
                     Ok(Err(error)) => {
-                        tracing::info!(target: "model", event = "proxy.handshake_failed", error = %error, "proxy.handshake_failed");
+                        tracing::info!(name: "proxy.handshake_failed", target: "model", error = %error, "proxy.handshake_failed");
                         return;
                     }
                     Err(_elapsed) => {
-                        tracing::info!(target: "model", event = "proxy.handshake_failed", error = "timeout", "proxy.handshake_failed");
+                        tracing::info!(name: "proxy.handshake_failed", target: "model", error = "timeout", "proxy.handshake_failed");
                         return;
                     }
                 };
@@ -376,7 +376,7 @@ impl Listener {
                     .serve_connection(TokioIo::new(tls), service)
                     .await
                 {
-                    tracing::debug!(target: "model", error = %error, "proxy.connection.ended");
+                    tracing::debug!(name: "proxy.connection.ended", target: "model", error = %error, "proxy.connection.ended");
                 }
             });
         }

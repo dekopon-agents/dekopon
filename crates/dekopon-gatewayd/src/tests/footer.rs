@@ -1,11 +1,30 @@
 use super::*;
 use dekopon_broker_protocol::ChatTransportKind;
 
+pub(super) fn three_scripts() -> AssistantTurn {
+    let mut batch = script_call("printf one; printf two");
+    for id in ["second", "third"] {
+        batch
+            .tool_calls
+            .extend(tool_call(id, "bash", json!({"command": "printf done"})).tool_calls);
+    }
+    batch
+}
+
+const REPLIES: [(&str, &str); 2] = [
+    ("First answer.", "portable"),
+    ("Second answer.", "portable · 3 steps"),
+];
+
 async fn exchange(driver: Arc<dyn ChatDriver>, target: ReplyTarget) {
     let directory = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([answer("First answer."), answer("Second answer.")]);
+    let models = ModelScript::new([
+        answer("First answer."),
+        three_scripts(),
+        answer("Second answer."),
+    ]);
     let runner = runner(broker, Arc::clone(&models), 4);
     let route = persistent_route(model_config(), window());
     for (index, text) in ["first question", "second question"]
@@ -23,6 +42,7 @@ async fn exchange(driver: Arc<dyn ChatDriver>, target: ReplyTarget) {
         )
         .await;
     }
+    assert_eq!(models.requests(), 3);
     let prompt = models.prompt(1);
     assert_eq!(
         prompt
@@ -35,15 +55,15 @@ async fn exchange(driver: Arc<dyn ChatDriver>, target: ReplyTarget) {
     assert!(prompt.iter().all(|(_, text)| !text.contains(" · ")));
 }
 
-fn assert_footer(line: &str) {
+fn assert_footer(line: &str, prefix: &str) {
     let seconds = line
-        .strip_prefix("portable · 1 step · ")
+        .strip_prefix(&format!("{prefix} · "))
         .unwrap()
         .strip_suffix(" s")
         .unwrap()
         .parse::<u64>()
         .unwrap();
-    assert_eq!(line, format!("portable · 1 step · {seconds} s"));
+    assert_eq!(line, format!("{prefix} · {seconds} s"));
 }
 
 fn assert_slack_footer_block(block: &Value, line: &str) {
@@ -82,7 +102,7 @@ async fn slack_posts_the_exact_footer_and_the_next_prompt_has_none() {
         .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(posts.len(), 2);
-    for (post, answer) in posts.iter().zip(["First answer.", "Second answer."]) {
+    for (post, (answer, prefix)) in posts.iter().zip(REPLIES) {
         assert_eq!(post["text"], answer);
         assert_eq!(post["blocks"][0]["text"], answer);
         assert_eq!(post["blocks"].as_array().unwrap().len(), 2);
@@ -91,7 +111,7 @@ async fn slack_posts_the_exact_footer_and_the_next_prompt_has_none() {
             .unwrap()
             .strip_prefix("\u{203a} ")
             .unwrap();
-        assert_footer(line);
+        assert_footer(line, prefix);
         assert_slack_footer_block(&post["blocks"][1], line);
     }
 }
@@ -116,11 +136,11 @@ async fn telegram_posts_the_exact_italic_footer_and_the_next_prompt_has_none() {
         .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(posts.len(), 2);
-    for (post, answer) in posts.iter().zip(["First answer.", "Second answer."]) {
+    for (post, (answer, prefix)) in posts.iter().zip(REPLIES) {
         let content = post["text"].as_str().unwrap();
         let (body, line) = content.rsplit_once("\n\n").unwrap();
         assert_eq!(body, answer);
-        assert_footer(line);
+        assert_footer(line, prefix);
         assert_eq!(content, format!("{answer}\n\n{line}"));
         assert_eq!(
             post["entities"],
@@ -140,7 +160,6 @@ async fn whatsapp_posts_the_exact_italic_footer_and_the_next_prompt_has_none() {
         "127.0.0.1:0".parse().unwrap(),
         &http.base,
         "app-fixture",
-        LivenessSettings::default(),
     );
     exchange(
         transport.driver(),
@@ -155,31 +174,25 @@ async fn whatsapp_posts_the_exact_italic_footer_and_the_next_prompt_has_none() {
         .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(posts.len(), 2);
-    for (post, answer) in posts.iter().zip(["First answer.", "Second answer."]) {
+    for (post, (answer, prefix)) in posts.iter().zip(REPLIES) {
         let content = post["text"]["body"].as_str().unwrap();
         let (body, line) = content.rsplit_once("\n\n_").unwrap();
         let line = line.strip_suffix('_').unwrap();
         assert_eq!(body, answer);
-        assert_footer(line);
+        assert_footer(line, prefix);
         assert_eq!(content, format!("{answer}\n\n_{line}_"));
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn github_webhook_and_local_answers_carry_no_footer() {
+async fn github_and_check_webhook_answers_carry_no_footer() {
     let directory = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
-    let models = ModelScript::new([answer("Webhook answer."), answer("Local answer.")]);
+    let models = ModelScript::new([answer("Webhook answer."), answer("Check answer.")]);
     let runner = runner(broker, models, 4);
     let driver = Arc::new(RecordingDriver::default());
-    for target in [
-        ReplyTarget::GithubTrace,
-        ReplyTarget::Local {
-            connection: 1,
-            place: Default::default(),
-        },
-    ] {
+    for target in [ReplyTarget::GithubTrace, ReplyTarget::Check] {
         let mut incoming = message("answer");
         incoming.reply = target;
         run_session(
@@ -190,7 +203,7 @@ async fn github_webhook_and_local_answers_carry_no_footer() {
         )
         .await;
     }
-    assert_eq!(driver.replies(), ["Webhook answer.", "Local answer."]);
+    assert_eq!(driver.replies(), ["Webhook answer.", "Check answer."]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -238,26 +251,25 @@ async fn a_short_slack_image_answer_is_one_file_share_ending_with_its_footer() {
         }),
         "/upload" => json!({"uploaded":true}),
         "/api/files.completeUploadExternal" => json!({"ok":true,"files":[{"id":"f-generated"}]}),
+        "/api/files.info?file=f-generated" => {
+            json!({"ok":true,"file":{"shares":{"private":{"d0123abc":[{"thread_ts":"1712345678.000100","ts":"1712345678.000101"}]}}}})
+        }
         _ => json!({"ok":true,"channel":"d0123abc","ts":"1712345678.000101"}),
     });
     *base.lock() = http.base.clone();
-    slack(&http.base)
-        .driver()
-        .reply(
-            &ReplyTarget::Slack {
-                channel: "d0123abc".into(),
-                thread_ts: Some("1712345678.000100".into()),
-            },
-            OutboundReply::with_images("Here is your kitty.", generated_images(1)).with_footer(
-                Some(crate::progress::Footer::new(
-                    &["model-a".into()],
-                    1,
-                    Duration::from_secs(7),
-                )),
-            ),
-        )
-        .await
-        .unwrap();
+    let delivery = crate::progress::Delivery::send(
+        slack(&http.base).driver().as_ref(),
+        &ReplyTarget::Slack {
+            channel: "d0123abc".into(),
+            thread_ts: Some("1712345678.000100".into()),
+        },
+        OutboundReply::with_images("Here is your kitty.", generated_images(1)).with_footer(Some(
+            crate::progress::Footer::new(&["model-a".into()], 1, Duration::from_secs(7)),
+        )),
+    )
+    .await;
+    assert!(delivery.accepted());
+    assert_eq!(delivery.reply_id.as_deref(), Some("1712345678.000101"));
     let calls = http.calls();
     assert_eq!(
         calls.len(),
@@ -354,7 +366,6 @@ async fn a_short_whatsapp_image_answer_is_one_captioned_message_ending_with_its_
         "127.0.0.1:0".parse().unwrap(),
         &http.base,
         "app-fixture",
-        LivenessSettings::default(),
     );
     transport
         .driver()
@@ -427,6 +438,231 @@ async fn a_telegram_footer_that_outgrows_the_caption_leaves_the_answer_on_the_im
     );
 }
 
+const PRIVATE_FOOTER: &str = "private-footer";
+
+fn refuse_after_first_message() -> HttpMock {
+    let messages = AtomicUsize::new(0);
+    spawn_http_mock(move |path, body| {
+        if path.ends_with("/media") {
+            return json!({"id":"987"});
+        }
+        let refused = messages.fetch_add(1, Ordering::SeqCst) > 0;
+        if path.ends_with("/messages") {
+            if refused {
+                return json!({"error":{"code":130429,"retry_after":0,"message":format!("private-body {body}")}});
+            }
+            return json!({"messaging_product":"whatsapp","messages":[{"id":"wamid.reply"}]});
+        }
+        if refused {
+            return json!({"ok":false,"error_code":429,"parameters":{"retry_after":0},
+                "description":format!("private-body {body}")});
+        }
+        json!({"ok":true,"result":{"message_id":12,"chat":{"id":42},"photo":[{"file_id":"photo"}]}})
+    })
+}
+
+fn footer_chat(kind: ChatTransportKind, base: &str) -> (Arc<dyn ChatDriver>, ReplyTarget) {
+    match kind {
+        ChatTransportKind::Telegram => (
+            telegram(base).driver(),
+            ReplyTarget::Telegram {
+                chat_id: 42,
+                reply_to: None,
+                message_thread_id: None,
+            },
+        ),
+        ChatTransportKind::Whatsapp => (
+            whatsapp_transport("wa", "127.0.0.1:0".parse().unwrap(), base, "app-fixture").driver(),
+            ReplyTarget::WhatsApp {
+                recipient: "15555550123".into(),
+            },
+        ),
+        ChatTransportKind::Slack
+        | ChatTransportKind::Fauxlack
+        | ChatTransportKind::Discord
+        | ChatTransportKind::Github
+        | ChatTransportKind::Local => panic!("unexpected footer transport {kind:?}"),
+    }
+}
+
+async fn deliver_with_failed_footer(
+    kind: ChatTransportKind,
+    answer: OutboundReply,
+    http: HttpMock,
+) -> dekopon_test_support::Record {
+    use crate::progress::{Footer, ProgressInputs, ProgressPolicy, Terminal, Visibility};
+
+    let (driver, reply) = footer_chat(kind, &http.base);
+    let (capture, _guard) = capture_spans();
+    let (mut policy, _sink) = ProgressPolicy::start(ProgressInputs {
+        turn: Arc::default(),
+        driver,
+        target: None,
+        reply,
+        transport: "chat".into(),
+        detail: ProgressDetail::Plain,
+        settings: LivenessSettings::default(),
+        cancellation: crate::session::SessionCancellation::new(),
+        max_duration: None,
+        visibility: Visibility::Normal,
+        sign: None,
+    });
+    let text = answer.text.clone();
+    let captioned = !answer.images.is_empty();
+    let answer = answer.with_footer(Some(Footer::Custom(PRIVATE_FOOTER.into())));
+    let delivery = policy.terminal(Terminal::Answered(answer)).await;
+    assert!(delivery.accepted());
+    let calls = http.calls();
+    let whatsapp = kind == ChatTransportKind::Whatsapp;
+    assert_eq!(calls.len(), 2 + usize::from(whatsapp && captioned));
+    let first = &calls[calls.len() - 2].1;
+    assert!(first.contains(&text));
+    assert!(!first.contains(PRIVATE_FOOTER));
+    assert_eq!(first.contains("caption"), captioned);
+    let last: Value = serde_json::from_str(&calls.last().unwrap().1).unwrap();
+    if whatsapp {
+        assert_eq!(last["text"]["body"], "_private-footer_");
+    } else {
+        assert_eq!(last["text"], PRIVATE_FOOTER);
+        assert_eq!(
+            last["entities"],
+            json!([{"type":"italic","offset":0,"length":PRIVATE_FOOTER.len()}])
+        );
+    }
+    footer_failure_event(&capture)
+}
+
+fn footer_failure_event(
+    capture: &dekopon_test_support::CaptureLayer,
+) -> dekopon_test_support::Record {
+    use dekopon_test_support::Record;
+
+    let mut events =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.footer.failed")]);
+    assert_eq!(events.len(), 1);
+    assert!(!capture.records().iter().any(|record| matches!(
+        record,
+        Record::Event {
+            level: "WARN" | "ERROR",
+            ..
+        }
+    )));
+    let log = capture.events_text();
+    assert!(!log.contains(TELEGRAM_BOT_TOKEN));
+    let (_, telegram_suffix) = TELEGRAM_BOT_TOKEN.split_once(':').unwrap();
+    assert!(!log.contains(telegram_suffix));
+    assert!(!log.contains(WHATSAPP_ACCESS_TOKEN));
+    for forbidden in [
+        "private-answer",
+        PRIVATE_FOOTER,
+        "private-body",
+        "http://",
+        "rate.limit.wait",
+        "gateway.reply.failed",
+        "gateway.reply.refused",
+        "gateway.whatsapp.reply.partial",
+        "gateway.whatsapp.media.refused",
+    ] {
+        assert!(!log.contains(forbidden), "logged {forbidden}");
+    }
+    events.pop().unwrap()
+}
+
+#[tokio::test]
+async fn refusing_a_separate_footer_keeps_the_text_and_caption_delivered() {
+    for (kind, code) in [
+        (ChatTransportKind::Telegram, "429"),
+        (ChatTransportKind::Whatsapp, "130429"),
+    ] {
+        for answer in [
+            OutboundReply::text("private-answer".repeat(292)),
+            OutboundReply::with_images("private-answer".repeat(73), generated_images(1)),
+        ] {
+            let event =
+                deliver_with_failed_footer(kind, answer, refuse_after_first_message()).await;
+            assert_eq!(event.field("error.type"), Some("service"));
+            assert_eq!(event.field("service_code"), Some(code));
+            assert_eq!(event.field("http.response.status_code"), Some("200"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_whatsapp_footer_acceptance_keeps_the_answer_delivered() {
+    let http = spawn_http_mock(|_, body| {
+        if body.contains(PRIVATE_FOOTER) {
+            json!({"messaging_product":"whatsapp","messages":[{"detail":"private-body"}]})
+        } else {
+            json!({"messaging_product":"whatsapp","messages":[{"id":"wamid.reply"}]})
+        }
+    });
+    let answer = OutboundReply::text("private-answer".repeat(292));
+    let event = deliver_with_failed_footer(ChatTransportKind::Whatsapp, answer, http).await;
+    assert_eq!(event.field("error.type"), Some("response"));
+}
+
+#[tokio::test]
+async fn losing_the_footer_response_after_multiple_chunks_keeps_the_answer_delivered() {
+    for kind in [ChatTransportKind::Telegram, ChatTransportKind::Whatsapp] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::clone(&calls);
+        let base = serve_http(move |path, _, _| {
+            if requests.fetch_add(1, Ordering::SeqCst) >= 2 {
+                return Vec::new();
+            }
+            let body = if path.ends_with("/messages") {
+                json!({"messaging_product":"whatsapp","messages":[{"id":"wamid.reply"}]})
+            } else {
+                json!({"ok":true,"result":{"message_id":12,"chat":{"id":42}}})
+            };
+            format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").into_bytes()
+        });
+        let (driver, target) = footer_chat(kind, &base);
+        let (capture, _guard) = capture_spans();
+        let reply = OutboundReply::text("x".repeat(8192))
+            .with_footer(Some(crate::progress::Footer::Custom(PRIVATE_FOOTER.into())));
+        driver.reply(&target, reply).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let event = footer_failure_event(&capture);
+        assert_eq!(event.field("error.type"), Some("request"));
+    }
+}
+
+#[tokio::test]
+async fn refusing_answer_text_with_an_inline_or_pending_footer_still_fails_delivery() {
+    for kind in [ChatTransportKind::Telegram, ChatTransportKind::Whatsapp] {
+        for tail in [PRIVATE_FOOTER.to_owned(), "x".repeat(4096)] {
+            let http = refuse_after_first_message();
+            let (driver, target) = footer_chat(kind, &http.base);
+            let text = format!("{}{tail}", "é".repeat(4096));
+            let answer = OutboundReply::text(text)
+                .with_footer(Some(crate::progress::Footer::Custom(PRIVATE_FOOTER.into())));
+            let mut receipt = crate::transport::receipt::Receipt::of(&answer);
+            let error = driver
+                .send(&target, answer, &mut receipt)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, TransportError::ReplyRefused { .. }));
+            assert_eq!(receipt.confirmed(), 8192);
+            assert!(receipt.files().is_empty());
+            let calls = http.calls();
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[1], calls[2]);
+            let sent: Value = serde_json::from_str(&calls[1].1).unwrap();
+            let (body, suffix) = if kind == ChatTransportKind::Whatsapp {
+                (&sent["text"]["body"], "_private-footer_")
+            } else {
+                (&sent["text"], PRIVATE_FOOTER)
+            };
+            if tail.len() == 4096 {
+                assert_eq!(body, &tail);
+            } else {
+                assert_eq!(body, &format!("{tail}\n\n{suffix}"));
+            }
+        }
+    }
+}
+
 fn footer_store(directory: &Path) -> Arc<crate::store::DurableStore> {
     crate::store::DurableStore::acquire(&crate::store::DurableSettings {
         path: directory.join("settings.sqlite"),
@@ -484,11 +720,15 @@ async fn steering_a_pending_call_does_not_count_as_a_failed_model_attempt() {
     assert_eq!(posts[0]["text"], "final");
     assert_eq!(
         posts[0]["blocks"][1]["elements"][0]["text"],
-        "› retries 0 · failed 0 · ? · ? tokens · 1 step"
+        "› retries 0 · failed 0 · ? · ? tokens"
     );
 }
 
-async fn serve_footer_turns(listener: tokio::net::TcpListener, kind: ChatTransportKind) {
+async fn serve_footer_turns(
+    listener: tokio::net::TcpListener,
+    kind: ChatTransportKind,
+    capture: &dekopon_test_support::CaptureLayer,
+) {
     use tokio::{io::AsyncWriteExt as _, time::advance};
     let mut requests = Vec::new();
     for (status, delay, text) in [
@@ -505,6 +745,7 @@ async fn serve_footer_turns(listener: tokio::net::TcpListener, kind: ChatTranspo
         let body = json!({"choices":[{"message":answer(text),"finish_reason":"stop"}],
                     "usage":{"prompt_tokens":40,"completion_tokens":5,"total_tokens":45,"prompt_tokens_details":{"cached_tokens":0}}});
         let body = if status == 503 {
+            capture.clear();
             "{}".to_owned()
         } else {
             body.to_string()
@@ -514,6 +755,19 @@ async fn serve_footer_turns(listener: tokio::net::TcpListener, kind: ChatTranspo
             body.len()
         );
         stream.write_all(response.as_bytes()).await.unwrap();
+        if status == 503 {
+            // The retry notification precedes the model thread taking its wait timestamp.
+            loop {
+                let waits =
+                    capture.events_where("dekopon_model", &[("message", "model.retry.wait")]);
+                if let Some(wait) = waits.first() {
+                    assert_eq!(wait.field("delay_ms"), Some("2000"));
+                    advance(Duration::from_millis(2001)).await;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
     }
     assert_eq!(requests[1], requests[2]);
     assert_eq!(
@@ -620,16 +874,18 @@ async fn slack_and_discord_show_admission_wait_work_and_the_retried_model_reques
                 .unwrap();
             run_session(runner, route, incoming("reset"), driver).await;
         };
-        let provider = serve_footer_turns(listener, kind);
+        let (capture, _guard) = capture_spans();
+        let provider = serve_footer_turns(listener, kind, &capture);
         let mut exchange = std::pin::pin!(async { tokio::join!(sessions, provider) });
-        let start = tokio::time::Instant::now();
+        let start = Instant::now();
         while futures_util::poll!(&mut exchange).is_pending() {
             assert!(
-                start.elapsed() < Duration::from_secs(205),
-                "{:?}",
+                start.elapsed() < Duration::from_secs(10),
+                "{kind:?} footer exchange stalled, retry waits {:?}, chat requests {:?}",
+                capture.events_where("dekopon_model", &[("message", "model.retry.wait")]),
                 http.calls()
             );
-            advance(Duration::from_micros(100)).await;
+            tokio::task::yield_now().await;
         }
         let posts = http
             .calls()
@@ -650,13 +906,13 @@ async fn slack_and_discord_show_admission_wait_work_and_the_retried_model_reques
                     .unwrap()
                     .starts_with("dekopon-footer:v2:")
             );
-            assert_slack_footer_block(&posts[2]["blocks"][1], "fixture · 1 step · 0 s");
+            assert_slack_footer_block(&posts[2]["blocks"][1], "fixture · 0 s");
         } else {
             assert_eq!(
                 posts[1]["content"],
                 format!("answer\n\n-# \u{2063}{line}\u{2063}")
             );
-            assert_eq!(posts[2]["content"], "reset\n\n-# fixture · 1 step · 0 s");
+            assert_eq!(posts[2]["content"], "reset\n\n-# fixture · 0 s");
         }
     }
 }

@@ -365,7 +365,7 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tracing_subscriber::prelude::*;
 
-    use super::{Downscope, GithubAppCredential, GithubAppKey, Installation};
+    use super::{GithubAppCredential, GithubAppKey, Installation};
 
     const KEY_PEM: &[u8] = include_bytes!("../tests/fixture/github-app-test-only.pem");
     const APP_ID: u64 = 1_000_001;
@@ -397,17 +397,17 @@ mod tests {
         .into_bytes()
     }
 
-    fn credential(server: &LoopbackServer, downscope: Option<Downscope>) -> GithubAppCredential {
-        credential_at(&server.url(), downscope)
+    fn credential(server: &LoopbackServer) -> GithubAppCredential {
+        credential_at(&server.url())
     }
 
-    fn credential_at(api_base: &str, downscope: Option<Downscope>) -> GithubAppCredential {
+    fn credential_at(api_base: &str) -> GithubAppCredential {
         GithubAppCredential::with_api_base(
             "github-app-fixture".to_owned(),
             Installation {
                 app_id: NonZeroU64::new(APP_ID).expect("non-zero"),
                 installation_id: NonZeroU64::new(INSTALLATION_ID).expect("non-zero"),
-                downscope,
+                downscope: None,
             },
             GithubAppKey::from_pem(KEY_PEM).expect("the fixture key parses"),
             api_base,
@@ -441,7 +441,7 @@ mod tests {
     #[tokio::test]
     async fn github_app_mints_once_per_cache_window() {
         let server = LoopbackServer::once(&token_response(TOKEN, time::Duration::hours(1)));
-        let cached = credential(&server, None);
+        let cached = credential(&server);
         cached.resolve().await.expect("first resolution");
         cached.resolve().await.expect("cached resolution");
 
@@ -458,7 +458,7 @@ mod tests {
             token_response(TOKEN, time::Duration::minutes(4)),
             token_response(TOKEN, time::Duration::hours(1)),
         ]);
-        let credential = credential(&renewing, None);
+        let credential = credential(&renewing);
         credential.resolve().await.expect("first mint");
         credential
             .resolve()
@@ -508,7 +508,7 @@ mod tests {
                 .await
                 .expect("answer the slow mint");
         });
-        let shared = Arc::new(credential_at(&format!("http://{address}"), None));
+        let shared = Arc::new(credential_at(&format!("http://{address}")));
 
         let slow = tokio::spawn({
             let credential = Arc::clone(&shared);
@@ -528,10 +528,7 @@ mod tests {
     async fn github_app_sends_a_verifiable_rs256_jwt() {
         let server = LoopbackServer::once(&token_response(TOKEN, time::Duration::hours(1)));
         let before = OffsetDateTime::now_utc().unix_timestamp();
-        credential(&server, None)
-            .resolve()
-            .await
-            .expect("resolution");
+        credential(&server).resolve().await.expect("resolution");
         let after = OffsetDateTime::now_utc().unix_timestamp();
         let request = server.request_text();
 
@@ -578,50 +575,81 @@ mod tests {
 
     #[tokio::test]
     async fn github_app_downscope_body_is_sent_only_when_configured() {
-        let server = LoopbackServer::once(&token_response(TOKEN, time::Duration::hours(1)));
-        credential(&server, None)
-            .resolve()
-            .await
-            .expect("resolution");
-        let request = server.request_text();
-        assert_eq!(body(&request), "");
-        assert_eq!(header(&request, "content-type"), None);
-        server.join();
+        use serde_json::{Value, json};
 
-        let server = LoopbackServer::once(&token_response(TOKEN, time::Duration::hours(1)));
-        let downscope = Downscope {
-            repositories: Some(vec!["dekopon".to_owned()]),
-            permissions: Some([("contents".to_owned(), "read".to_owned())].into()),
+        let values: Value =
+            serde_yaml::from_str(include_str!("../../../examples/github-app/values.yaml"))
+                .expect("GitHub App values");
+        let map: Value = serde_yaml::from_str(
+            values["broker"]["secretMap"]["inline"]
+                .as_str()
+                .expect("inline secret map"),
+        )
+        .expect("secret map");
+        let widgets = &map["secrets"][0];
+        let manual = &map["secrets"][1];
+        let without = |fields: &[&str]| {
+            let mut entry = widgets.clone();
+            let source = entry["source"].as_object_mut().expect("source");
+            for field in fields {
+                source.remove(*field);
+            }
+            entry
         };
-        credential(&server, Some(downscope))
-            .resolve()
-            .await
-            .expect("resolution");
-        let request = server.request_text();
-        assert_eq!(header(&request, "content-type"), Some("application/json"));
-        let sent: serde_json::Value = serde_json::from_str(body(&request)).expect("downscope JSON");
-        assert_eq!(
-            sent,
-            serde_json::json!({"repositories": ["dekopon"], "permissions": {"contents": "read"}})
+        let mut permissions = without(&["repositories"]);
+        permissions["source"]["permissions"] = json!({"issues": "write"});
+        let cases = [
+            (without(&["repositories", "permissions"]), 2_000_001, None),
+            (
+                without(&["permissions"]),
+                2_000_001,
+                Some(json!({"repositories": ["widgets"]})),
+            ),
+            (
+                permissions,
+                2_000_001,
+                Some(json!({"permissions": {"issues": "write"}})),
+            ),
+            (
+                widgets.clone(),
+                2_000_001,
+                Some(json!({"repositories": ["widgets"], "permissions": {"contents": "read"}})),
+            ),
+            (
+                manual.clone(),
+                2_000_002,
+                Some(json!({"repositories": ["manual"], "permissions": {"contents": "read"}})),
+            ),
+        ];
+        let server = LoopbackServer::serving(
+            &token_response(TOKEN, time::Duration::hours(1)),
+            cases.len(),
         );
+        let mut sent = Vec::new();
+        let mut expected = Vec::new();
+        for (entry, installation, scope) in cases {
+            let mut app = GithubAppCredential::from_test_map(KEY_PEM, entry).await;
+            assert_eq!(app.app_id.get(), 1_000_001);
+            let path = app
+                .endpoint
+                .strip_prefix(super::GITHUB_API_BASE)
+                .expect("GitHub API path");
+            app.endpoint = format!("{}{path}", server.url());
+            app.resolve().await.expect("resolution");
+            let request = server.request_text();
+            assert!(request.starts_with(&format!(
+                "POST /app/installations/{installation}/access_tokens HTTP/1.1\r\n"
+            )));
+            let content_type = header(&request, "content-type").map(str::to_owned);
+            let payload = match body(&request) {
+                "" => None,
+                text => Some(serde_json::from_str::<Value>(text).expect("downscope JSON")),
+            };
+            sent.push((content_type, payload));
+            expected.push((scope.as_ref().map(|_| "application/json".to_owned()), scope));
+        }
         server.join();
-
-        let server = LoopbackServer::once(&token_response(TOKEN, time::Duration::hours(1)));
-        let downscope = Downscope {
-            repositories: None,
-            permissions: Some([("issues".to_owned(), "write".to_owned())].into()),
-        };
-        credential(&server, Some(downscope))
-            .resolve()
-            .await
-            .expect("resolution");
-        let sent: serde_json::Value =
-            serde_json::from_str(body(&server.request_text())).expect("downscope JSON");
-        assert_eq!(
-            sent,
-            serde_json::json!({"permissions": {"issues": "write"}})
-        );
-        server.join();
+        assert_eq!(sent, expected);
     }
 
     #[tokio::test]
@@ -646,7 +674,7 @@ mod tests {
         .to_string();
         assert!(body.len() > 200 * 1024, "{} bytes", body.len());
         let server = LoopbackServer::once(&status_response("201 Created", &body));
-        credential(&server, None)
+        credential(&server)
             .resolve()
             .await
             .expect("a large repository listing mints");
@@ -659,7 +687,7 @@ mod tests {
             "401 Unauthorized",
             r#"{"message":"A JSON web token could not be decoded"}"#,
         ));
-        let error = credential(&server, None)
+        let error = credential(&server)
             .resolve()
             .await
             .expect_err("a refused JWT fails");
@@ -690,7 +718,7 @@ mod tests {
             ),
         ] {
             let server = LoopbackServer::once(&response);
-            let error = credential(&server, None)
+            let error = credential(&server)
                 .resolve()
                 .await
                 .expect_err("the mint fails");
@@ -710,7 +738,7 @@ mod tests {
                 status,
                 r#"{"message":"ambiguous upstream refusal"}"#,
             ));
-            let error = credential(&server, None)
+            let error = credential(&server)
                 .resolve()
                 .await
                 .expect_err("upstream refusal must not mint");
@@ -723,10 +751,7 @@ mod tests {
             ));
             let events = capture.events_where("dekopon_brokerd::github_app", &[]);
             assert_eq!(events.len(), 1);
-            assert_eq!(
-                events[0].field("event"),
-                Some("broker_github_app_credential_refresh_failed")
-            );
+            assert_eq!(events[0].field("event"), None);
             assert_eq!(
                 events[0].field("error.type"),
                 Some("token-endpoint-rejected")
@@ -781,7 +806,7 @@ mod tests {
                 &serde_json::json!({"token": TOKEN, "expires_at": 7}).to_string(),
             ),
         ]);
-        let credential = credential(&server, None);
+        let credential = credential(&server);
         let bound = credential.resolve().await.expect("resolution");
         let reauthorization = credential.resolve().await.expect_err("401");
         let malformed = credential.resolve().await.expect_err("malformed");
@@ -804,7 +829,7 @@ mod tests {
             String::from_utf8(logs.0.lock().clone()).expect("UTF-8 logs"),
         ];
         assert!(
-            rendered[4].contains("broker_github_app_credential_reauth_required"),
+            rendered[4].contains("broker.github.app.credential.reauth.required"),
             "the capture saw no events: {}",
             rendered[4]
         );

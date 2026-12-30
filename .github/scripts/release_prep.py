@@ -217,6 +217,10 @@ def previous_release(version, head):
     return nearest[0]
 
 
+class NoChangelogEntries(ValueError):
+    pass
+
+
 def prepare_changelog(version, chart_version, head, *, release_date=None, correction=None):
     previous, tagged, base = previous_release(version, head)
     previous_chart = git("show", f"{tagged}:{CHART}")
@@ -237,7 +241,7 @@ def prepare_changelog(version, chart_version, head, *, release_date=None, correc
             if f"## [{name}]" in changelog:
                 raise ValueError(f"changelog already contains [{name}]")
     if not any(entries.values()) and f"## [{version}] - " not in changelog:
-        raise ValueError(f"no Changelog trailers between {previous} and {head}")
+        raise NoChangelogEntries(f"no Changelog trailers between {previous} and {head}")
 
     chart = chart_entries(commit_range, version, chart_version)
     if correction:
@@ -418,9 +422,15 @@ def release_from_main(version, chart_version, sha, *, correction=None, expect_co
     timestamp = git("show", "-s", "--format=%ct", source).strip()
     date = datetime.datetime.fromtimestamp(int(timestamp), datetime.timezone.utc).date()
     with detached_checkout(source) as checkout, chdir(checkout):
-        changelog = prepare(
-            version, chart_version, release_date=date.isoformat(), correction=correction, fetch=fetch,
-        )
+        try:
+            changelog = prepare(
+                version, chart_version, release_date=date.isoformat(), correction=correction, fetch=fetch,
+            )
+        except NoChangelogEntries as error:
+            if expect_commit != "now":
+                raise
+            print(f"Nothing to release: {error}")
+            return None
         if changelog not in CHANGELOG.read_text(encoding="utf-8"):
             raise ValueError(f"{CHANGELOG} does not hold the expected release sections")
         verify_changelog(CHANGELOG, version)
@@ -438,7 +448,7 @@ def release_from_main(version, chart_version, sha, *, correction=None, expect_co
             env=env, text=True,
         ).strip()
     print(f"Release commit for {tag} and {chart_tag}: {commit}")
-    if expect_commit and expect_commit != commit:
+    if expect_commit not in ("", "now", commit):
         raise ValueError(f"release differs from preview {expect_commit}")
     if record is not None:
         values = {
@@ -458,7 +468,8 @@ def main():
     parser.add_argument("--from-main", metavar="SHA", help="preview in a disposable checkout of a main commit")
     parser.add_argument("--original", default="", help="exact new bullet text without the leading dash")
     parser.add_argument("--replacement", default="", help="corrected bullet text")
-    parser.add_argument("--expect-commit", default="", help="check the preview commit and refuse existing tags")
+    parser.add_argument("--expect-commit", default="", help="refuse existing tags and require the preview commit, "
+                        "or use 'now' to accept the computed commit and skip empty releases")
     parser.add_argument("--fetch", action="store_true", help="install Rust and fetch locked dependencies before prep")
     parser.add_argument(
         "--record", metavar="PATH",
@@ -468,10 +479,13 @@ def main():
     try:
         correction = (args.original, args.replacement) if args.original or args.replacement else None
         if args.from_main is not None:
-            release_from_main(
+            commit = release_from_main(
                 args.version, args.chart_version, args.from_main, correction=correction,
                 expect_commit=args.expect_commit, fetch=args.fetch, record=args.record,
             )
+            if commit and (output := os.environ.get("GITHUB_OUTPUT")):
+                with open(output, "a", encoding="utf-8") as stream:
+                    print(f"commit={commit}", file=stream)
         elif correction or args.expect_commit or args.fetch or args.record:
             parser.error("release preview options require --from-main")
         else:

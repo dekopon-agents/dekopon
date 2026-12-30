@@ -234,10 +234,10 @@ pub(crate) async fn sweep(
             if !marked.contains(&spool.id) && spool.modified < before {
                 let elapsed = now.duration_since(spool.modified).unwrap_or_default();
                 tracing::info!(
-                    event = "gateway_spool_stale",
-                    spool.id = spool.id,
+                    name: "gateway.spool.stale",
+                    { spool.id = spool.id,
                     spool.bytes = spool.bytes,
-                    spool.age_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    spool.age_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX) },
                     "gateway.spool.stale"
                 );
                 remove(client, &spool.id, spool.bytes, Reason::Sweep).await;

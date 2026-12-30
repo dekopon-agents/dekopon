@@ -20,10 +20,31 @@ pub struct GenerateRequest<'a> {
     pub options: &'a CompletionOptions,
 }
 
+impl GenerateRequest<'_> {
+    pub(crate) fn cache_messages(&self) -> [Option<usize>; 2] {
+        let newest = |limit| {
+            self.messages
+                .iter()
+                .take(limit)
+                .rposition(|message| match message {
+                    ModelMessage::User { .. } | ModelMessage::ToolResults { .. } => true,
+                    ModelMessage::Journal { message } => message.cacheable(),
+                    ModelMessage::Assistant { .. } | ModelMessage::System { .. } => false,
+                })
+        };
+        [
+            self.options.stable_prefix().and_then(newest),
+            newest(usize::MAX),
+        ]
+    }
+}
+
 pub struct CallBudget<'a> {
     pub metering: &'a Arc<Metering>,
     pub call: &'a Call,
     pub estimate: Estimate,
+    pub first: Option<Admission>,
+    pub admitted: &'a (dyn Fn() -> Result<(), InferenceError> + Sync),
     pub report: &'a (dyn Fn(AttemptOutcome, AttemptTiming, Option<Duration>) + Sync),
 }
 
@@ -42,16 +63,24 @@ pub enum AttemptOutcome {
 }
 
 impl CallBudget<'_> {
-    pub(crate) fn admit(&self, options: &CompletionOptions) -> Result<Admission, InferenceError> {
+    pub fn admit(&mut self, options: &CompletionOptions) -> Result<Admission, InferenceError> {
+        if let Some(admission) = self.first.take() {
+            return Ok(admission);
+        }
         let call = Call {
             effort: options.effort,
             ..self.call.clone()
         };
-        match options.spending {
+        let admission = match options.spending {
             Spending::WithinBudget => self.metering.admit(call, self.estimate),
             Spending::PastLimit => self.metering.admit_past_limit(call, self.estimate),
         }
-        .map_err(InferenceError::from)
+        .map_err(InferenceError::from)?;
+        if let Err(error) = (self.admitted)() {
+            admission.settle_with_kind(Outcome::NotSent, error.kind().as_str());
+            return Err(error);
+        }
+        Ok(admission)
     }
 }
 
@@ -76,6 +105,11 @@ pub(crate) fn settle(
                 admission.observe_usage(usage);
             }
             let outcome = match error {
+                InferenceError::RateLimited(_)
+                    if timing.first_content.is_some() || partial_usage.is_some() =>
+                {
+                    Outcome::Failed
+                }
                 InferenceError::InvalidRequest(_)
                 | InferenceError::Authentication(_)
                 | InferenceError::Attachment(_)
@@ -161,12 +195,13 @@ impl InferenceError {
             {
                 true
             }
-            Self::Provider(_) | Self::RateLimited(_) | Self::Transport(_) | Self::Protocol(_) => {
-                retry_delay(self, StreamEnd::Read(None)).is_some()
-            }
+            Self::Authentication(_)
+            | Self::Provider(_)
+            | Self::RateLimited(_)
+            | Self::Transport(_)
+            | Self::Protocol(_) => retry_delay(self, StreamEnd::Read(None)).is_some(),
             Self::InvalidRequest(_)
             | Self::Attachment(_)
-            | Self::Authentication(_)
             | Self::Cancelled
             | Self::OverBudget(_)
             | Self::Unsaved(_) => false,
@@ -189,6 +224,11 @@ fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
         StreamEnd::FailedAtEof(delay) => (delay, true),
     };
     let retry_after = match error {
+        InferenceError::Authentication(crate::error::AuthError::Aws(cause))
+            if cause.is_temporary() =>
+        {
+            None
+        }
         InferenceError::Transport(TransportFailure::Http { context, source })
             if context.status.is_none() =>
         {
@@ -310,7 +350,7 @@ impl ModelClient {
         request: GenerateRequest<'_>,
         observe: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         control: &TurnControl,
-        budget: Option<CallBudget<'_>>,
+        mut budget: Option<CallBudget<'_>>,
     ) -> Result<AssistantTurn, InferenceError> {
         let mut backoffs = [2, 5].into_iter().map(Duration::from_secs);
         let mut retry: Option<Retry> = None;
@@ -318,7 +358,7 @@ impl ModelClient {
         loop {
             let attempt_control = control.for_attempt(retry.as_ref().map(|retry| retry.deadline));
             let admission = budget
-                .as_ref()
+                .as_mut()
                 .map(|budget| budget.admit(options))
                 .transpose()?;
             let mut sent_chars = 0;
@@ -413,6 +453,12 @@ impl ModelClient {
                 return Err(InferenceError::Cancelled);
             }
             let waiting = Instant::now();
+            #[cfg(feature = "test-support")]
+            tracing::debug!(
+                name: "model.retry.wait",
+                delay_ms = (wake - now).as_millis() as u64,
+                "model.retry.wait"
+            );
             control.run(sleep_until(wake.min(deadline))).await?;
             if Instant::now() >= deadline {
                 return Err(error);
@@ -496,7 +542,7 @@ impl ReplayStream {
 }
 
 pub(crate) trait ReplayModel {
-    fn resolved_key(&self) -> crate::model::ModelKey;
+    fn resolved_key(&self, options: &CompletionOptions) -> crate::model::ModelKey;
     fn exchange<'a>(
         &'a self,
         request: GenerateRequest<'a>,
@@ -514,7 +560,7 @@ pub(crate) async fn retry_opaque(
     control: &TurnControl,
     progress: &mut crate::http::Progress,
 ) -> Result<AssistantTurn, InferenceError> {
-    let identity = model.resolved_key();
+    let identity = model.resolved_key(request.options);
     let admitted = request
         .messages
         .iter()

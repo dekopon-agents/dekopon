@@ -1,63 +1,58 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
-async fn an_image_summary_route_without_an_image_model_refuses_at_load() {
-    use crate::config::memory::{AttachmentSummaries, PolicyProblem, Toggle};
+async fn attachment_warnings_use_the_summary_model_and_queue_share() {
+    use crate::Warning;
+    use crate::config::memory::{AttachmentSummaries, Toggle};
     let directory = temporary();
     let mut input = document(directory.path());
     input["sessions"] = json!({"assets":{"path":"assets"},
         "memory":{"path":"journal","summaries":{"queue":1}}});
-    input["routes"][0]["model"] = json!("local-qwen");
     input["routes"][0]["memory"] = json!({"mode":"persistent",
         "summaries":{"attachments":{"images":"summarize"}}});
-    let error = load(directory.path(), &input)
-        .await
-        .expect_err("both attachment conflicts");
-    assert!(reports(&error, |problem| matches!(problem,
-        ConfigProblem::MemoryPolicy { problem: PolicyProblem::ImageSummariesNeedImageModel { model }, .. } if model == "local-qwen")));
-    assert!(reports(&error, |problem| matches!(
-        problem,
-        ConfigProblem::MemoryPolicy {
-            problem: PolicyProblem::AttachmentSummariesNeedQueue { queue: 1 },
-            ..
-        }
-    )));
-    input["routes"][0]["memory"]["summaries"]["attachments"] = json!({"documents":"summarize"});
-    let error = load(directory.path(), &input)
-        .await
-        .expect_err("documents need the queue share too");
-    assert!(reports(&error, |problem| matches!(
-        problem,
-        ConfigProblem::MemoryPolicy {
-            problem: PolicyProblem::AttachmentSummariesNeedQueue { queue: 1 },
-            ..
-        }
-    )));
-    input["sessions"]["memory"]["summaries"]["queue"] = json!(2);
-    load(directory.path(), &input)
-        .await
-        .expect("documents need no image model");
-    input["routes"][0]["memory"]["summaries"]["attachments"] = json!({"images":"summarize"});
-    input["routes"][0].as_object_mut().unwrap().remove("model");
     let config = load(directory.path(), &input).await.unwrap();
-    let error = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap_err();
-    assert!(error.problems.iter().any(|problem| matches!(problem,
-        crate::routes::RouteProblem::MemoryPolicy { problem: PolicyProblem::ImageSummariesNeedImageModel { model }, .. } if model == "local-qwen")));
-    input["models"].as_array_mut().unwrap().push(json!({
-        "name":"summary","kind":"openaiCompatible","endpoint":"http://127.0.0.1:9",
-        "model":"summary","timeoutMs":1000,"modalities":["image"]}));
+    let table = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+    let doubts: Vec<_> = config.route_warnings(&table).collect();
+    assert!(matches!(
+        doubts.as_slice(),
+        [
+            Warning::Unused {
+                key: "memory.summaries.attachments",
+                ..
+            },
+            Warning::Unused {
+                key: "memory.summaries.attachments.images",
+                ..
+            }
+        ]
+    ));
+    input["routes"][0]["memory"]["summaries"]["attachments"] = json!({"documents":"summarize"});
+    let config = load(directory.path(), &input).await.unwrap();
+    assert!(matches!(
+        config.warnings.first(),
+        Some(Warning::Unused {
+            key: "memory.summaries.attachments",
+            ..
+        })
+    ));
+    input["sessions"]["memory"]["summaries"]["queue"] = json!(2);
+    input["routes"][0]["memory"]["summaries"]["attachments"] = json!({"images":"summarize"});
+    input["models"]["summary"] = json!({"kind":"openaiCompatible","endpoint":"http://127.0.0.1:9",
+        "model":"summary","timeoutMs":1000,"modalities":["image"]});
     input["routes"][0]["memory"]["summaries"]["model"] = json!("summary");
-    let config = load(directory.path(), &input)
-        .await
-        .expect("only the summaries model needs images");
-    RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
-    input["models"][0]["modalities"] = json!(["image"]);
-    input["models"][1]["modalities"] = json!([]);
-    let error = load(directory.path(), &input)
-        .await
-        .expect_err("reply modality cannot substitute");
-    assert!(reports(&error, |problem| matches!(problem,
-        ConfigProblem::MemoryPolicy { problem: PolicyProblem::ImageSummariesNeedImageModel { model }, .. } if model == "summary")));
+    let config = load(directory.path(), &input).await.unwrap();
+    let table = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+    assert_eq!(config.route_warnings(&table).count(), 0);
+    input["models"]["local-qwen"]["modalities"] = json!(["image"]);
+    input["models"]["summary"]["modalities"] = json!([]);
+    let config = load(directory.path(), &input).await.unwrap();
+    assert!(matches!(
+        config.warnings.first(),
+        Some(Warning::Unused {
+            key: "memory.summaries.attachments.images",
+            ..
+        })
+    ));
     input["routes"][0]["memory"]["summaries"] = json!({});
     let config = load(directory.path(), &input).await.unwrap();
     assert_eq!(
@@ -93,13 +88,10 @@ async fn summaries_refuse_unknown_models_and_parts_past_a_rung() {
             ..
         }
     )));
-    input["models"]
-        .as_array_mut()
-        .expect("models fixture")
-        .push(json!({
-            "name": "direct-claude", "kind": "anthropic", "model": "claude-sonnet-4-5",
-            "apiKeyEnv": "ANTHROPIC_API_KEY"
-        }));
+    input["models"]["direct-claude"] = json!({
+        "kind": "anthropic", "model": "claude-sonnet-4-5",
+        "apiKeyEnv": "ANTHROPIC_API_KEY"
+    });
     input["routes"][0]["memory"]["summaries"]["model"] = json!("direct-claude");
     assert!(
         load(directory.path(), &input).await.is_ok(),
@@ -180,19 +172,9 @@ async fn deleted_and_invalid_memory_keys_refuse_at_config_load() {
         Err(ConfigError::Decode { .. })
     ));
     input["routes"][0]["memory"] = json!({"mode": "persistent", "maxTurns": 4, "hotTurns": 5});
-    let error = load(directory.path(), &input)
-        .await
-        .expect_err("hot window wider than the window");
-    assert!(reports(&error, |problem| matches!(
-        problem,
-        ConfigProblem::MemoryPolicy {
-            problem: crate::config::memory::PolicyProblem::HotTurns {
-                hot_turns: 5,
-                max_turns: 4
-            },
-            ..
-        }
-    )));
+    let loaded = load(directory.path(), &input).await.unwrap();
+    assert!(loaded.warnings.is_empty());
+    assert_eq!(loaded.routes[0].memory_knobs.as_ref().unwrap().hot_turns, 4);
     input["routes"][0]["memory"] = json!({"mode": "persistent", "selection": {"decider": {
         "capability": " ", "backend": "b", "model": "m", "requireProbabilities": true}}});
     let error = load(directory.path(), &input)
@@ -208,48 +190,44 @@ async fn deleted_and_invalid_memory_keys_refuse_at_config_load() {
 }
 
 #[tokio::test]
-async fn retired_asset_route_keys_refuse_even_explicit_empty_configuration() {
+async fn retired_route_and_session_keys_are_unknown_even_when_null() {
     let directory = temporary();
-    for (key, value, replacement) in [
+    for (parent, keys) in [
         (
-            "providerAttachments",
-            json!({"maxPerReply":2}),
-            "asset.send",
+            "/routes/0",
+            &[
+                "providerAttachments",
+                "chatAssetInputs",
+                "ambient",
+                "inspectAgentConfig",
+                "progressNotes",
+                "wakes",
+                "follow",
+            ][..],
         ),
-        ("providerAttachments", Value::Null, "asset.send"),
-        ("chatAssetInputs", json!([]), "automatically"),
+        ("/routes/0/memory", &["scope", "recall"]),
+        ("/routes/0/limits", &["jobTimeoutMs", "spoolOverBytes"]),
+        ("/sessions", &["indicators"]),
         (
-            "chatAssetInputs",
-            json!(["cli-probe.upper"]),
-            "automatically",
+            "/sessions/memory/agents/reviewer",
+            &["hotTurns", "summaries", "capture", "selection"],
         ),
     ] {
-        let mut document = document(directory.path());
-        document["routes"][0][key] = value;
-        let error = load(directory.path(), &document)
-            .await
-            .expect_err("retired key");
-        let ConfigError::Decode { source, .. } = error else {
-            panic!("decode refusal")
-        };
-        assert!(source.to_string().contains(key));
-        assert!(source.to_string().contains(replacement));
+        for key in keys {
+            let mut input = document(directory.path());
+            input["routes"][0]["memory"] = json!({});
+            input["routes"][0]["limits"] = json!({});
+            input["sessions"] = json!({"memory":{"agents":{"reviewer":{}}}});
+            input.pointer_mut(parent).unwrap()[key] = Value::Null;
+            let error = load(directory.path(), &input).await.unwrap_err();
+            assert!(
+                matches!(error, ConfigError::Decode {source, ..} if source.to_string().contains(&format!("unknown field `{key}`")))
+            );
+        }
     }
 }
 
 #[tokio::test]
-async fn the_retired_wake_flag_points_operators_to_cedar() {
-    let directory = temporary();
-    let mut config = document(directory.path());
-    config["routes"][0]["wakes"] = json!(false);
-    let error = load(directory.path(), &config).await.unwrap_err();
-    assert!(
-        dekopon_core::error_chain(&error).contains("gateway-actions wake capabilities in Cedar")
-    );
-}
-
-#[tokio::test]
-#[expect(clippy::too_many_lines, reason = "one long test scenario")]
 async fn invalid_configurations_fail_closed_at_startup() {
     let directory = temporary();
     let mutate = |patch: &Value| {
@@ -264,7 +242,8 @@ async fn invalid_configurations_fail_closed_at_startup() {
         json!({"/unexpected": true}),
         json!({"/transports/0/socketpath": "/tmp/typo.sock"}),
         json!({"/transports/0/kind": "carrierPigeon"}),
-        json!({"/models/0/temperature": 0.7}),
+        json!({"/models/local-qwen/temperature": 0.7}),
+        json!({"/models/local-qwen/name": "local-qwen"}),
         json!({"/routes/0/providerAttachments": {"maxPerReply": 1, "maxBytes": 8}}),
         json!({"/routes/0/providerAttachments": {"maxPerReply": 0}}),
         json!({"/routes/0/chatAssetInputs": ["Not A Capability"]}),
@@ -275,9 +254,7 @@ async fn invalid_configurations_fail_closed_at_startup() {
         json!({"/routes/0/conversation": {"kind": "channel"}}),
         json!({"/transports/0/liveness": {"conversations": {"channelish": {"stream": true}}}}),
         json!({"/routes/0/memory": {"mode": "amnesiac"}}),
-        json!({"/routes/0/memory": {"mode": "oneShot", "maxTurns": 12}}),
         json!({"/routes/0/memory": {"mode": "oneShot", "scope": "privateConversation"}}),
-        json!({"/routes/0/memory": {"mode": "oneShot", "idleTimeoutMs": 900_000}}),
     ] {
         let error = load(directory.path(), &mutate(&patch))
             .await
@@ -307,18 +284,11 @@ async fn invalid_configurations_fail_closed_at_startup() {
             json!({"/transports": [fixture["transports"][0], fixture["transports"][0]]}),
             |problem| matches!(problem, ConfigProblem::DuplicateTransport { .. }),
         ),
-        (
-            json!({"/models": [fixture["models"][0], fixture["models"][0]]}),
-            |problem| matches!(problem, ConfigProblem::DuplicateModel { .. }),
-        ),
         (json!({"/routes/0/transport": "nowhere"}), |problem| {
             matches!(problem, ConfigProblem::UnknownRouteTransport { .. })
         }),
         (json!({"/routes/0/model": "gpt-nonexistent"}), |problem| {
             matches!(problem, ConfigProblem::UnknownRouteModel { .. })
-        }),
-        (json!({"/routes/0/limits": {"maxSteps": 0}}), |problem| {
-            matches!(problem, ConfigProblem::InvalidRouteLimits { .. })
         }),
         (json!({"/sessions": {"maxConcurrent": 0}}), |problem| {
             matches!(problem, ConfigProblem::InvalidSessionLimits)
@@ -338,33 +308,8 @@ async fn invalid_configurations_fail_closed_at_startup() {
             |problem| matches!(problem, ConfigProblem::IdFormRouteSubject { .. }),
         ),
         (
-            json!({"/routes/0/memory": {"mode": "persistent", "forgetAfterMs": 60_000}}),
-            |problem| matches!(problem, ConfigProblem::ForgetAfterWithoutStorage { .. }),
-        ),
-        (
-            json!({"/routes/0/memory": {"mode": "persistent", "forgetting": "on"}}),
-            |problem| matches!(problem, ConfigProblem::ForgettingWithoutStorage { .. }),
-        ),
-        (
-            json!({"/sessions": {"memory": {"path": "journal"}, "assets": {"path": "assets"}},
-            "/routes/0/memory": {"mode": "persistent", "forgetAfterMs": 0}}),
-            |problem| matches!(problem, ConfigProblem::InvalidMemoryBounds { .. }),
-        ),
-        (
             json!({"/sessions": {"wakes": {"maxSubscriptionsPerAgent": 0, "subscriptionExpiryMs": 0}}}),
             |problem| matches!(problem, ConfigProblem::InvalidWakeBounds),
-        ),
-        (
-            json!({"/routes/0/memory": {"mode": "persistent", "idleTimeoutMs": 0}}),
-            |problem| matches!(problem, ConfigProblem::InvalidMemoryBounds { .. }),
-        ),
-        (
-            json!({"/routes/0/memory": {"mode": "persistent", "maxTurns": 0}}),
-            |problem| matches!(problem, ConfigProblem::InvalidMemoryBounds { .. }),
-        ),
-        (
-            json!({"/routes/0/memory": {"mode": "persistent", "maxBytes": 0}}),
-            |problem| matches!(problem, ConfigProblem::InvalidMemoryBounds { .. }),
         ),
         (json!({"/sessions": {"maxConversations": 0}}), |problem| {
             matches!(problem, ConfigProblem::InvalidMaxConversations)
@@ -380,34 +325,8 @@ async fn invalid_configurations_fail_closed_at_startup() {
             |problem| matches!(problem, ConfigProblem::InvalidEnvironmentName),
         ),
         (
-            json!({"/models/0/apiKeyEnv": "sk-live-not-a-variable"}),
+            json!({"/models/local-qwen/apiKeyEnv": "sk-live-not-a-variable"}),
             |problem| matches!(problem, ConfigProblem::InvalidEnvironmentName),
-        ),
-        (
-            json!({"/routes/0/indicators": {"mode": "native", "statusText": true}}),
-            |problem| {
-                matches!(
-                    problem,
-                    ConfigProblem::UnsupportedRouteIndicator {
-                        route: 0,
-                        surface: "statusText",
-                        ..
-                    }
-                )
-            },
-        ),
-        (
-            json!({"/routes/0/indicators": {"mode": "native", "progress": "off", "cancelButton": true}}),
-            |problem| {
-                matches!(
-                    problem,
-                    ConfigProblem::UnsupportedRouteIndicator {
-                        route: 0,
-                        surface: "cancelButton",
-                        ..
-                    }
-                )
-            },
         ),
         (
             json!({"/transports": [{"name": "dev", "kind": "slackSocketMode",
@@ -451,7 +370,7 @@ async fn invalid_configurations_fail_closed_at_startup() {
 }
 
 #[tokio::test]
-async fn job_bounds_that_end_every_job_or_cannot_be_represented_fail_boot_together() {
+async fn an_unrepresentable_job_timeout_and_invalid_session_limit_fail_together() {
     let directory = temporary();
     let mut document = document(directory.path());
     let mut second = document["routes"][0].clone();
@@ -466,18 +385,14 @@ async fn job_bounds_that_end_every_job_or_cannot_be_represented_fail_boot_togeth
 
     let error = load(directory.path(), &document)
         .await
-        .expect_err("three job mistakes");
+        .expect_err("two job mistakes");
     let ConfigError::Invalid { problems, .. } = &error else {
         panic!("an aggregated refusal: {error:?}");
     };
-    assert_eq!(problems.len(), 3, "{problems:?}");
+    assert_eq!(problems.len(), 2, "{problems:?}");
     assert!(reports(&error, |problem| matches!(
         problem,
         ConfigProblem::InvalidMaxJobs
-    )));
-    assert!(reports(&error, |problem| matches!(
-        problem,
-        ConfigProblem::InvalidJobTimeout { .. }
     )));
     assert!(reports(&error, |problem| matches!(
         problem,
@@ -508,7 +423,7 @@ async fn an_oversized_configuration_is_refused_before_it_is_parsed() {
     let mut document = document(directory.path());
     document["routes"][0]["agent"] = json!("reviewer");
     let padding = "p".repeat(crate::HARD_MAX_CONFIG_BYTES + 16);
-    document["models"][0]["model"] = json!(padding);
+    document["models"]["local-qwen"]["model"] = json!(padding);
     fs::write(
         &path,
         serde_json::to_vec(&document).expect("config serializes"),
@@ -567,15 +482,6 @@ fn an_exported_but_blank_credential_is_refused_by_name() {
 }
 
 #[tokio::test]
-async fn obsolete_progress_notes_points_to_cedar() {
-    let directory = temporary();
-    let mut doc = document(directory.path());
-    doc["routes"][0]["progressNotes"] = json!(true);
-    let error = load(directory.path(), &doc).await.unwrap_err();
-    assert!(dekopon_core::error_chain(&error).contains("grant gateway-actions.progress in Cedar"));
-}
-
-#[tokio::test]
 async fn a_leftover_improvement_suggestions_key_is_refused() {
     let directory = temporary();
     let mut document = document(directory.path());
@@ -601,4 +507,47 @@ async fn a_leftover_wake_limit_per_person_is_refused_by_name() {
         .expect_err("the retired wake key is now unknown");
     assert!(matches!(error, ConfigError::Decode { .. }), "{error:?}");
     assert!(dekopon_core::error_chain(&error).contains("unknown field `maxPerSubject`"));
+}
+
+#[tokio::test]
+async fn unused_memory_still_reports_every_bad_summary_and_decider_field() {
+    use crate::config::memory::PolicyProblem;
+    let root = temporary();
+    let mut doc = document(root.path());
+    doc["routes"][0]["memory"] = json!({"maxTurns":0,"summaries":{"parts":[],"model":"missing"},
+        "selection":{"decider":{"model":"","backend":" ","capability":"","requireProbabilities":false}}});
+    for sessions in [
+        json!({}),
+        json!({"memory":{"path":"journal"},"assets":{"path":"assets"}}),
+    ] {
+        doc["sessions"] = sessions;
+        let ConfigError::Invalid { problems, .. } = load(root.path(), &doc).await.unwrap_err()
+        else {
+            panic!("expected memory conflicts")
+        };
+        let problems: Vec<_> = problems
+            .iter()
+            .filter_map(|p| {
+                if let ConfigProblem::MemoryPolicy {
+                    route: Some(0),
+                    problem,
+                } = p
+                {
+                    Some(problem)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(matches!(
+            problems.as_slice(),
+            [
+                PolicyProblem::Parts,
+                PolicyProblem::UnknownModel,
+                PolicyProblem::Decider("capability"),
+                PolicyProblem::Decider("backend"),
+                PolicyProblem::Decider("model")
+            ]
+        ));
+    }
 }

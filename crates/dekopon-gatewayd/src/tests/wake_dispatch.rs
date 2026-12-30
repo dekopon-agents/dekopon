@@ -59,31 +59,32 @@ impl Serving {
     ) -> Self {
         let mut input = document(directory);
         input["routes"][0]["steering"] = json!("queue");
-        input["transports"][0]["indicators"] = json!({"templates": {"stopped": HALTED}});
         let mut runner = Arc::into_inner(runner_with(broker, models, 4)).unwrap();
         runner.wakes = Some(store);
-        Self::serve(directory, &input, Arc::new(runner), driver, (replay, asked)).await
+        let gateway = Self::gateway(directory, &input, Arc::new(runner), driver, replay).await;
+        Self::serve(gateway, asked)
     }
 
-    async fn serve(
+    async fn gateway(
         directory: &Path,
         input: &Value,
         runner: Arc<SessionRunner>,
         driver: Arc<dyn ChatDriver>,
-        (replay, asked): (Replay, impl Future<Output = ()> + Send + 'static),
-    ) -> Self {
+        replay: Replay,
+    ) -> Gateway {
         let config = resolved(directory, input).await;
         let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
-        let gate = runner.gate.clone();
         let cut = crate::session::Start {
+            histories: &crate::children::Histories::default(),
             folder: &runner.running,
             journal: runner.journal.as_deref(),
             follow: runner.follow.as_ref(),
             routes: &routes,
             now: SystemTime::now(),
         }
-        .recover();
-        let gateway = Gateway::new(
+        .recover(&BTreeMap::new())
+        .unwrap();
+        Gateway::new(
             runner,
             Arc::new(routes),
             Arc::default(),
@@ -91,7 +92,11 @@ impl Serving {
             Arc::default(),
         )
         .with_durable(None, None, Some(replay))
-        .with_cut_turns(cut);
+        .with_cut_turns(cut)
+    }
+
+    fn serve(gateway: Gateway, asked: impl Future<Output = ()> + Send + 'static) -> Self {
+        let gate = gateway.runner_for_test().gate.clone();
         let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
         let (shutdown, stopped) = oneshot::channel::<oneshot::Sender<()>>();
         let task = tokio::spawn(gateway.serve(
@@ -113,11 +118,15 @@ impl Serving {
     }
 
     async fn send(&self, inbound: InboundMessage) {
+        self.enqueue(inbound).await;
+        wait_until(|| self.sender.capacity() == 1).await;
+    }
+
+    async fn enqueue(&self, inbound: InboundMessage) {
         self.sender
             .send(TransportEvent::Message(Box::new(inbound)))
             .await
             .unwrap();
-        wait_until(|| self.sender.capacity() == 1).await;
     }
 
     // The loop reads the next due time again only after an event.
@@ -367,10 +376,7 @@ async fn shutdown_answers_the_active_and_queued_requests_once_without_a_second_t
     .await;
     let mut next = message("second");
     next.message_id = MessageId::Native("next".to_owned());
-    next.reply = ReplyTarget::Local {
-        connection: 2,
-        place: Default::default(),
-    };
+    next.reply = pretend_reply(2);
     serving.send(next).await;
     tokio::time::pause();
     let task = serving.drain().await;
@@ -382,14 +388,8 @@ async fn shutdown_answers_the_active_and_queued_requests_once_without_a_second_t
     assert_eq!(model.requests(), 1);
     let replies = driver.0.lock();
     assert_eq!(replies.len(), 2);
-    for (connection, told) in [(1, crate::session::PickUp::NothingKept.line()), (2, HALTED)] {
-        assert!(replies.contains(&(
-            ReplyTarget::Local {
-                connection,
-                place: Default::default()
-            },
-            told.to_owned()
-        )));
+    for (post, told) in [(1, crate::session::PickUp::NothingKept.line()), (2, HALTED)] {
+        assert!(replies.contains(&(pretend_reply(post), told.to_owned())));
     }
 }
 
@@ -802,10 +802,10 @@ fn room_document(directory: &Path) -> Value {
         "kind": "slackSocketMode",
         "appTokenEnv": "APP",
         "botTokenEnv": "BOT",
-        "indicators": {"mode": "native", "templates": {"stopped": HALTED}},
     });
     input["routes"][0]["conversation"] =
         json!({"kind": ["directMessage", "channel", "groupDirectMessage"]});
+    input["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
     input["sessions"] = json!({
         "memory": {"path": directory.join("journal")},
         "assets": {"path": directory.join("assets")},
@@ -837,7 +837,10 @@ fn broker_back(
     mut scripted: Vec<(&'static str, ResponseEnvelope)>,
 ) -> ResolvedBroker {
     use dekopon_broker_protocol::ERROR_STORAGE_ABSENT;
-    let broker = socket(directory);
+    let broker = ResolvedBroker {
+        connect_window: Duration::from_secs(5),
+        ..socket(directory)
+    };
     let listener = UnixListener::bind(&broker.socket_path).unwrap();
     fs::set_permissions(&broker.socket_path, fs::Permissions::from_mode(0o600)).unwrap();
     tokio::spawn(async move {
@@ -873,6 +876,8 @@ fn broker_back(
                 | BrokerRequest::Invoke { .. }
                 | BrokerRequest::CarryWorkspace { .. }
                 | BrokerRequest::UpcallResult { .. }
+                | BrokerRequest::ResolveWriter { .. }
+                | BrokerRequest::SignAwsPost { .. }
                 | BrokerRequest::WouldPass { .. }
                 | BrokerRequest::ObserveGeneration
                 | BrokerRequest::ManageSpools { .. } => {
@@ -979,7 +984,10 @@ impl Room {
         runner.wakes = Some(Arc::clone(&store));
         runner.jobs = Arc::new(
             crate::jobs::Jobs::new(4, Arc::clone(&runner.thread_owner))
-                .with_durable(Some(Arc::clone(&durable)), store.reserved_job_ids())
+                .with_folder(
+                    crate::session::Folder::new(Some(Arc::clone(&durable))),
+                    store.reserved_job_ids(),
+                )
                 .with_ended_jobs(Arc::clone(&store)),
         );
         Self {
@@ -1000,12 +1008,16 @@ impl Room {
     }
 
     async fn serve_with(&mut self, driver: Arc<dyn ChatDriver>) -> Serving {
-        Serving::serve(
+        Serving::serve(self.gateway(driver).await, std::future::pending())
+    }
+
+    async fn gateway(&mut self, driver: Arc<dyn ChatDriver>) -> Gateway {
+        Serving::gateway(
             self.directory.path(),
             &self.document,
             Arc::clone(&self.runner),
             driver,
-            (self.replay.take().unwrap(), std::future::pending()),
+            self.replay.take().unwrap(),
         )
         .await
     }
@@ -1105,12 +1117,45 @@ impl Room {
         drop(admitted);
     }
 
-    fn owed_jobs(&self) -> usize {
-        self.durable
-            .restore(SystemTime::now())
+    fn admit_build(
+        &self,
+        inbound: &InboundMessage,
+        invitation: Option<&crate::follow::RunningInvitation>,
+        history: crate::jobs::History,
+    ) -> crate::jobs::Admitted {
+        self.runner
+            .jobs
+            .admit_from(
+                crate::jobs::Starter {
+                    trace: None,
+                    tree: &dekopon_process::TreeContext::new(
+                        dekopon_process::Limits::default(),
+                        dekopon_process::CallBudget::new(1),
+                        self.runner.shell_threads.clone(),
+                    ),
+                    job: None,
+                    invitation,
+                    history: Some(history),
+                },
+                (
+                    crate::jobs::JobOwner::of(inbound),
+                    inbound.received_at.into_std(),
+                ),
+                Anchor::for_job(inbound, &journal_route()).unwrap(),
+                (Arc::from("make build"), Default::default()),
+            )
             .unwrap()
-            .interrupted_jobs
-            .len()
+    }
+
+    fn owed_jobs(&self) -> usize {
+        assert!(
+            self.durable
+                .restore(SystemTime::now())
+                .unwrap()
+                .interrupted_jobs
+                .is_empty()
+        );
+        self.durable.names("job-*.jsonl").len()
     }
 }
 
@@ -1390,11 +1435,7 @@ async fn a_reminder_that_reached_neither_model_nor_chat_is_answered_once_both_ar
 #[tokio::test(flavor = "multi_thread")]
 async fn a_channel_reminder_whose_work_went_unreported_says_so_under_its_note() {
     let directory = temporary();
-    let responses = vec![
-        writing_probe_listing(),
-        upper_proposal("maybe"),
-        ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
-    ];
+    let responses = vec![probe_listing(), ResponseEnvelope::error("internal", "lost")];
     let (broker, _requests) =
         host_action_responses(directory.path(), responses, FIXTURE_WAKE_ACTIONS).await;
     let models = ModelScript::new([script_call("probe upper --text maybe"), decline_reply()]);
@@ -1518,6 +1559,7 @@ async fn a_job_that_ends_while_the_gateway_is_full_is_announced_once_a_place_fre
     let broker = broker_back(directory.path(), Vec::new());
     let model = InterruptibleModel::new([answer("held"), answer("the build ended")]);
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&model)), (1, 16));
+    room.remembers();
     let serving = room.serve().await;
     serving.send(elsewhere("hold the only place")).await;
     model.wait_until_entered().await;
@@ -1530,64 +1572,7 @@ async fn a_job_that_ends_while_the_gateway_is_full_is_announced_once_a_place_fre
         .await;
     let (_, notice) = model.prompt(1).pop().unwrap();
     assert!(notice.contains("make build"), "{notice}");
-    assert_eq!(room.owed_jobs(), 0);
-    serving.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_listener_stays_until_a_job_turned_away_by_a_full_gateway_is_told_once() {
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-    let directory = temporary();
-    let socket_path = directory.path().join("dev.sock");
-    let mut transport = crate::transport::local::LocalTransport::new(
-        "dev".to_owned(),
-        socket_path.clone(),
-        [subject()].into(),
-        LivenessSettings::default(),
-    );
-    transport.connect().await.unwrap();
-    let mut client = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
-    let request = json!({"subject": SUBJECT, "text": "start it", "listen": true});
-    client
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .unwrap();
-    let started = next_message(&mut transport).await;
-
-    let broker = broker_back(directory.path(), Vec::new());
-    let model = InterruptibleModel::new([answer("held"), answer("the build ended")]);
-    let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&model)), (1, 16));
-    let serving = room.serve_with(transport.driver()).await;
-    let mut holding = elsewhere("hold the only place");
-    holding.reply = ReplyTarget::Local {
-        connection: 99,
-        place: Default::default(),
-    };
-    serving.send(holding).await;
-    model.wait_until_entered().await;
-    room.ends_for(&started, "make build");
-    started
-        .tracking
-        .finished(crate::session::MessageOutcome::Answered);
-    drop(started);
-    room.offered(2).await;
-
-    let mut lines = BufReader::new(client).lines();
-    let mut next = async || -> Value {
-        let line = tokio::time::timeout(GRACE, lines.next_line())
-            .await
-            .unwrap();
-        serde_json::from_str(&line.unwrap().unwrap()).unwrap()
-    };
-    assert_eq!(next().await["outcome"], "answered");
-    tokio::time::timeout(SOON * 3, next())
-        .await
-        .expect_err("the listener is told nothing while the job waits for a place");
-    model.release();
-    let told = next().await;
-    assert_eq!(told["reply"], "the build ended", "{told}");
-    assert_eq!(next().await["listen"], json!({"ended": true}));
-    assert_eq!(model.requests(), 2);
+    room.until(|| room.owed_jobs() == 0).await;
     serving.stop().await;
 }
 
@@ -1610,16 +1595,15 @@ async fn a_job_notice_still_waiting_at_shutdown_is_announced_after_the_restart()
     let models = ModelScript::new([answer("the build ended"), answer("twice")]);
     let broker = socket(directory.path());
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+    room.remembers();
     let serving = room.serve().await;
     room.posted_once_and_settled(&["the build ended"]).await;
     let (_, notice) = models.prompt(0).pop().unwrap();
     assert!(
-        notice.contains(
-            "[gateway: job 1 ended, but the gateway restarted before it could tell you; its output is gone]\nmake build"
-        ),
+        notice.contains("job 1, ended before that: `jobs --result 1`"),
         "{notice}"
     );
-    assert_eq!(room.owed_jobs(), 0);
+    room.until(|| room.owed_jobs() == 0).await;
     serving.stop().await;
 }
 
@@ -1636,31 +1620,35 @@ async fn a_waiting_job_notice_goes_once_a_wait_collects_the_job_or_its_person_st
     for stopped in [false, true] {
         let inbound = room.ends("make build");
         assert_eq!(room.owed_jobs(), 1);
+        let id = room.store.reserved_job_ids().expect("a pending job notice");
         if stopped {
             let (stopped, _) = room.runner.jobs.cancel_owner_work(
                 &crate::transport::CancelRequest::of(&inbound),
                 crate::transport::OwnerStop::All,
             );
             assert!(
-                matches!(stopped.as_slice(), [job] if !job.was_ending),
-                "a stop in the main box counts it"
+                matches!(stopped.as_slice(), [job] if job.id == id && !job.was_ending),
+                "a stop in the main box counts only job {id}"
             );
         } else {
             let owner = crate::jobs::JobOwner::of(&inbound);
-            let id = room.runner.jobs.list(&owner)[0].id;
             let jobs = Arc::clone(&room.runner.jobs);
-            let waited = tokio::task::spawn_blocking(move || jobs.wait(&owner, &[id], &|| true))
+            let waited = tokio::task::spawn_blocking(move || jobs.wait(&owner, &[id], &|| false))
                 .await
                 .unwrap();
-            assert_eq!(waited.len(), 1);
+            assert!(
+                matches!(waited.as_slice(), [Ok(dekopon_shell::JobWait::Exited(_))]),
+                "{waited:?}"
+            );
             assert_eq!(room.owed_jobs(), 0);
         }
     }
     let serving = room.serve().await;
-    room.until(|| room.owed_jobs() == 0).await;
+    room.until(|| room.store.reserved_job_ids().is_none()).await;
+    serving.stop().await;
+    assert_eq!(room.owed_jobs(), 0);
     assert!(room.store.next_at().is_none());
     assert!(room.chat.posted().is_empty());
-    serving.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1775,29 +1763,14 @@ async fn a_stop_between_a_jobs_end_and_its_notice_withdraws_the_notice_and_is_to
         );
         let access = crate::asset::AssetAccess::one_shot(key.clone(), String::new());
         let owner = crate::jobs::JobOwner::of(&inbound);
-        let admitted = room
-            .runner
-            .jobs
-            .admit_from(
-                crate::jobs::Starter {
-                    trace: None,
-                    tree: &dekopon_process::TreeContext::new(
-                        dekopon_process::Limits::default(),
-                        dekopon_process::CallBudget::new(1),
-                        room.runner.shell_threads.clone(),
-                    ),
-                    job: None,
-                    invitation: Some(&invitation),
-                    history: Some(crate::jobs::History {
-                        key: key.clone(),
-                        access: access.clone(),
-                    }),
-                },
-                (owner.clone(), inbound.received_at.into_std()),
-                Anchor::for_job(&inbound, &journal_route()).unwrap(),
-                (Arc::from("make build"), Default::default()),
-            )
-            .unwrap();
+        let admitted = room.admit_build(
+            &inbound,
+            Some(&invitation),
+            crate::jobs::History {
+                key: key.clone(),
+                access: access.clone(),
+            },
+        );
         let stops = StopsAtTheEnd {
             jobs: Arc::clone(&room.runner.jobs),
             stop,
@@ -1822,8 +1795,20 @@ async fn a_stop_between_a_jobs_end_and_its_notice_withdraws_the_notice_and_is_to
     }
 }
 
+async fn release_after_pending(
+    release: oneshot::Sender<()>,
+    observation: impl Future<Output = ()>,
+) {
+    let mut observation = std::pin::pin!(observation);
+    assert!(futures_util::poll!(observation.as_mut()).is_pending());
+    release.send(()).unwrap();
+    observation.await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_turn_hears_once_of_the_reports_a_stop_dropped() {
+    use dekopon_process::{JobOutcome, JobState};
+
     let directory = temporary();
     let broker = broker_back(directory.path(), Vec::new());
     let models = ModelScript::new([
@@ -1832,26 +1817,110 @@ async fn the_next_turn_hears_once_of_the_reports_a_stop_dropped() {
         answer("still on it"),
     ]);
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
-    let serving = room.serve().await;
+    let mut gateway = room
+        .gateway(Arc::clone(&room.chat) as Arc<dyn ChatDriver>)
+        .await;
+    let (deliver, delivery) = oneshot::channel();
+    let (retire, retirement) = oneshot::channel();
+    gateway.after_input.extend([delivery, retirement]);
+    let serving = Serving::serve(gateway, std::future::pending());
     let inbound = wakes::slack_message("start");
-    serving.send(inbound.clone()).await;
     let owner = crate::jobs::JobOwner::of(&inbound);
-    room.until(|| {
-        let listed = room.runner.jobs.list(&owner);
-        listed.len() == 3
-            && ended(&listed, 1)
-            && ended(&listed, 2)
-            && serving.gate.has_waiting(&inbound)
+    let jobs = || room.runner.jobs.list(&owner);
+    let waiting = || serving.gate.waiting_reports(&inbound);
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    let until = async |by: Instant, stage: &str, ready: &dyn Fn() -> bool| {
+        while !ready() {
+            assert!(
+                Instant::now() < by,
+                "waiting for {stage}, jobs: {:?}, queued reports: {:?}, pending in store: {:?}, replies: {:?}",
+                jobs(),
+                waiting().keys(),
+                room.store.pending_job_ids(),
+                room.chat.posted(),
+            );
+            tokio::task::yield_now().await;
+        }
+    };
+
+    let start = deadline();
+    serving.enqueue(inbound.clone()).await;
+    until(start, "jobs 1, 2 and 3 to start", &|| jobs().len() == 3).await;
+    until(start, "jobs 1 and 2 to finish", &|| {
+        let listed = jobs();
+        ended(&listed, 1) && ended(&listed, 2)
     })
     .await;
+    let report_ids = [JobId::new(1), JobId::new(2)];
+    until(start, "reports 1 and 2 to enter the store", &|| {
+        room.store.pending_job_ids() == report_ids
+    })
+    .await;
+    assert!(waiting().is_empty());
+    release_after_pending(
+        deliver,
+        until(start, "reports 1 and 2 to reach the mailbox", &|| {
+            waiting().keys().copied().eq(report_ids)
+        }),
+    )
+    .await;
+
+    let reports = waiting();
+    assert!(reports.keys().copied().eq(report_ids), "{reports:?}");
+    let listed = jobs();
+    assert!(
+        matches!(listed.as_slice(), [_, _, third] if third.id == JobId::new(3)
+        && matches!(third.state, JobState::Running { .. })),
+        "{listed:?}"
+    );
+    assert!(reports.values().all(|signal| !signal.is_cancelled()));
+    let stop = deadline();
     serving.stop_work_of(&inbound).await;
-    room.until(|| room.owed_jobs() == 0).await;
-    room.posted_once_and_settled(&[HALTED]).await;
-    serving.send(wakes::slack_message("go on")).await;
-    room.posted_once_and_settled(&[HALTED, "on it"]).await;
-    serving.send(wakes::slack_message("and then")).await;
-    room.posted_once_and_settled(&[HALTED, "on it", "still on it"])
+    until(stop, "Stop to cancel job 3", &|| ended(&jobs(), 3)).await;
+    assert_eq!(jobs_e2e::finished(&jobs()[2]).0, JobOutcome::Cancelled);
+    for (id, signal) in reports {
+        until(stop, &format!("Stop to withdraw report {id}"), &|| {
+            signal.is_cancelled()
+        })
         .await;
+    }
+    assert_eq!(room.owed_jobs(), 0);
+    assert_eq!(room.store.pending_job_ids(), report_ids);
+    release_after_pending(
+        retire,
+        until(stop, "the store to retire the reports", &|| {
+            room.store.reserved_job_ids().is_none()
+        }),
+    )
+    .await;
+
+    let expected = [HALTED, "on it", "still on it"];
+    for (index, turn) in [None, Some("go on"), Some("and then")]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(text) = turn {
+            serving.enqueue(wakes::slack_message(text)).await;
+        }
+        let by = deadline();
+        until(by, &format!("delivery of {:?}", expected[index]), &|| {
+            room.chat.posted.lock().len() > index
+        })
+        .await;
+        until(by, "the replying session to finish", &|| {
+            !serving.gate.has_session(&inbound)
+        })
+        .await;
+        assert_eq!(room.chat.posted(), expected[..=index]);
+    }
+    serving.stop().await;
+    assert_eq!(room.chat.posted(), expected);
+    assert!(room.store.next_at().is_none());
+    assert_stop_prompts(&models);
+}
+
+fn assert_stop_prompts(models: &ModelScript) {
+    assert_eq!(models.requests(), 3);
     let heard = models.prompt(1).pop().unwrap().1;
     for sentence in [
         "[gateway: the person stopped job 3 (\"sleep 600\"). A stopped job doesn't report back, and what it already did was not undone.]",
@@ -1861,49 +1930,305 @@ async fn the_next_turn_hears_once_of_the_reports_a_stop_dropped() {
     }
     let heard = models.prompt(2).pop().unwrap().1;
     assert!(!heard.contains(DROPPED), "{heard}");
-    serving.stop().await;
+    assert!(!heard.contains("the person stopped job"), "{heard}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stop_does_not_name_a_job_whose_result_a_turn_had_taken() {
-    let holds = || script_call("echo holding; sleep 600");
-    for (taken, turns) in [
-        (
-            "waited",
-            vec![script_call("true & wait; sleep 600 & sleep 600")],
-        ),
-        (
-            "joined the running turn",
-            vec![script_call("true & sleep 1"), holds()],
-        ),
-        (
-            "opened its own turn",
-            vec![script_call("sleep 1 &"), answer("started"), holds()],
-        ),
+async fn an_interrupted_wait_leaves_one_report_even_if_stop_cuts_the_script() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum History {
+        Memory,
+        OneShot,
+        Journal,
+    }
+    for (history, waited) in [
+        (History::Memory, false),
+        (History::OneShot, false),
+        (History::Journal, true),
+        (History::Memory, true),
+        (History::OneShot, true),
     ] {
         let directory = temporary();
         let broker = broker_back(directory.path(), Vec::new());
-        let before = turns.len();
-        // The second job shows that the wait has returned.
-        let jobs = if taken == "waited" { 2 } else { 1 };
-        let models = ModelScript::new(turns.into_iter().chain([answer("on it")]));
+        let script = if waited {
+            r"printf '%s%s\n' job report & wait; sleep 600 & sleep 600"
+        } else {
+            r"printf '%s%s\n' job report & sleep 600 & sleep 600"
+        };
+        let models =
+            ModelScript::new([script_call(script), answer("on it"), answer("still on it")]);
         let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+        match history {
+            History::Memory => {}
+            History::OneShot => room.document["routes"][0]["memory"] = json!({"mode": "oneShot"}),
+            History::Journal => room.remembers(),
+        }
         let serving = room.serve().await;
         let inbound = wakes::slack_message("start");
         let owner = crate::jobs::JobOwner::of(&inbound);
         serving.send(inbound.clone()).await;
         room.until(|| {
             let listed = room.runner.jobs.list(&owner);
-            models.requests() == before && listed.len() == jobs && ended(&listed, 1)
+            listed.len() == 2 && ended(&listed, 1) && (waited || serving.gate.has_waiting(&inbound))
         })
         .await;
-        if before > 1 {
-            let heard = models.prompt(before - 1).pop().unwrap().1;
-            assert!(
-                heard.contains("[gateway: job 1 finished"),
-                "{taken}: {heard}"
+        serving.stop_work_of(&inbound).await;
+        room.posted_once_and_settled(&[HALTED]).await;
+        assert_eq!(models.requests(), 1);
+        serving.send(wakes::slack_message("go on")).await;
+        room.posted_once_and_settled(&[HALTED, "on it"]).await;
+        let prompt = models.prompt(1);
+        let outputs: String = prompt
+            .iter()
+            .filter(|(role, _)| role == "tool")
+            .map(|(_, text)| text.as_str())
+            .collect();
+        let journal = history == History::Journal;
+        assert_eq!(
+            outputs.matches("jobreport").count(),
+            usize::from(journal),
+            "{prompt:?}"
+        );
+        let heard = &prompt.last().unwrap().1;
+        for part in [DROPPED, "jobs --result 1"] {
+            assert_eq!(
+                heard.matches(part).count(),
+                usize::from(!journal),
+                "{history:?} {waited}: {heard}"
             );
         }
+        match history {
+            History::OneShot => {
+                assert!(heard.contains(&format!("job 1 {DROPPED}")), "{heard}");
+                assert!(!heard.contains("printf"), "{heard}");
+            }
+            History::Memory => assert!(heard.contains("job 1 (\"printf"), "{heard}"),
+            History::Journal => {}
+        }
+        serving.send(wakes::slack_message("and then")).await;
+        room.posted_once_and_settled(&[HALTED, "on it", "still on it"])
+            .await;
+        assert!(!models.prompt(2).pop().unwrap().1.contains(DROPPED));
+        assert_eq!(models.requests(), 3);
+        serving.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_reports_a_waited_foreground_job_when_both_slots_are_full() {
+    let directory = temporary();
+    let broker = broker_back(directory.path(), Vec::new());
+    let models = ModelScript::new([
+        script_call("sleep 600 & sleep 600 & echo done & wait $!; echo after & sleep 600"),
+        answer("on it"),
+        answer("still on it"),
+    ]);
+    let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+    room.document["routes"][0]["memory"] = json!({"mode": "oneShot"});
+    let runner = Arc::get_mut(&mut room.runner).unwrap();
+    runner.jobs = Arc::new(
+        crate::jobs::Jobs::new(2, Arc::clone(&runner.thread_owner))
+            .with_ended_jobs(Arc::clone(&room.store)),
+    );
+    let serving = room.serve().await;
+    let inbound = wakes::slack_message("start");
+    let owner = crate::jobs::JobOwner::of(&inbound);
+    serving.send(inbound.clone()).await;
+    room.until(|| ended(&room.runner.jobs.list(&owner), 4))
+        .await;
+    assert_eq!(room.runner.jobs.free_permits(), 0);
+    assert!(room.store.reserved_job_ids().is_none());
+    serving.stop_work_of(&inbound).await;
+    room.posted_once_and_settled(&[HALTED]).await;
+    assert_eq!(models.requests(), 1);
+    serving.send(wakes::slack_message("go on")).await;
+    room.posted_once_and_settled(&[HALTED, "on it"]).await;
+    let heard = models.prompt(1).pop().unwrap().1;
+    for part in [&format!("job 3 {DROPPED}"), "jobs --result 3"] {
+        assert_eq!(heard.matches(part).count(), 1, "{heard}");
+    }
+    assert!(!heard.contains("echo"), "{heard}");
+    assert!(!heard.contains("jobs --result 4"), "{heard}");
+    serving.send(wakes::slack_message("and then")).await;
+    room.posted_once_and_settled(&[HALTED, "on it", "still on it"])
+        .await;
+    assert!(!models.prompt(2).pop().unwrap().1.contains(DROPPED));
+    serving.stop().await;
+}
+
+#[tokio::test]
+async fn stop_during_rate_limit_backoff_reports_the_waited_job_once() {
+    let (capture, _guard) = capture_spans();
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let observed = Arc::clone(&requests);
+    let base = serve_http(move |_, _, body| {
+        let mut requests = observed.lock();
+        requests.push(serde_json::from_str(body).unwrap());
+        match requests.len() {
+            1 => failover::response(200, json!({"choices":[{
+                "message":script_call(r"printf '%s%s\n' job report & wait"),
+                "finish_reason":"tool_calls"
+            }]})),
+            2 => b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            _ => failover::response(200, json!({"choices":[{
+                "message":answer("on it"),"finish_reason":"stop"
+            }]})),
+        }
+    });
+    let directory = temporary();
+    let broker = broker_back(directory.path(), Vec::new());
+    let mut room = Room::new(
+        directory,
+        broker,
+        Arc::new(crate::session::ConfiguredModels::default()),
+        (4, 16),
+    );
+    room.document["models"]["local-qwen"]["endpoint"] = json!(format!("{base}/v1"));
+    room.document["models"]["local-qwen"]["stream"] = json!(false);
+    let serving = room.serve().await;
+    let inbound = wakes::slack_message("start");
+    serving.send(inbound.clone()).await;
+    room.until(|| {
+        !capture
+            .events_where("dekopon_model", &[("message", "model.retry.wait")])
+            .is_empty()
+    })
+    .await;
+    serving.stop_work_of(&inbound).await;
+    room.posted_once_and_settled(&[HALTED]).await;
+    assert_eq!(requests.lock().len(), 2);
+    for (count, text) in [(2, "go on"), (3, "and then")] {
+        serving.send(wakes::slack_message(text)).await;
+        room.until(|| room.chat.posted().len() == count).await;
+    }
+    room.posted_once_and_settled(&[HALTED, "on it", "on it"])
+        .await;
+    serving.stop().await;
+    let requests = requests.lock();
+    assert_eq!(requests.len(), 4);
+    let last = |index: usize| {
+        requests[index]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+    };
+    assert!(last(1).contains("jobreport"));
+    for part in [DROPPED, "jobs --result 1"] {
+        assert_eq!(last(2).matches(part).count(), 1, "{}", last(2));
+        assert!(!last(3).contains(part));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_between_finish_and_the_waits_final_scan_reports_the_result_once() {
+    for already_finished in [false, true] {
+        let directory = temporary();
+        let broker = broker_back(directory.path(), Vec::new());
+        let models = ModelScript::new([answer("on it"), answer("still on it")]);
+        let room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+        let inbound = wakes::slack_message("start");
+        let route = route(model_config());
+        let key = crate::conversation::ConversationKey::of(
+            &route.agent,
+            &route.transport,
+            &inbound.conversation,
+            Some(inbound.state_owner()),
+        );
+        let jobs = &room.runner.jobs;
+        let history = crate::jobs::History {
+            key: key.clone(),
+            access: crate::asset::AssetAccess::one_shot(key, String::new()),
+        };
+        let running = std::cell::Cell::new(Some(room.admit_build(&inbound, None, history.clone())));
+        let turn = Arc::new(crate::session::TurnFile::default());
+        turn.track_waits();
+        let context = crate::jobs::JobContext::for_turn(
+            Arc::clone(jobs),
+            &inbound,
+            Anchor::for_job(&inbound, &route).unwrap(),
+            room.runner.broker.clone(),
+            route.job_limits(),
+        )
+        .with_history(history, turn);
+        let stop = || {
+            let (stopped, untold) = jobs.cancel_owner_work(
+                &crate::transport::CancelRequest::of(&inbound),
+                crate::transport::OwnerStop::All,
+            );
+            assert!(stopped.is_empty());
+            jobs.keep_untold_stops(untold);
+        };
+        let id = dekopon_process::JobId::new(1);
+        if already_finished {
+            drop(running.take().unwrap());
+            assert_eq!(room.store.reserved_job_ids(), Some(id));
+        }
+        let waited = dekopon_shell::JobControl::wait(&context, &[id], &|| {
+            drop(running.take().unwrap());
+            stop();
+            false
+        });
+        if already_finished {
+            stop();
+        }
+        assert!(matches!(
+            waited.as_slice(),
+            [Ok(dekopon_shell::JobWait::Exited(_))]
+        ));
+        assert!(room.store.reserved_job_ids().is_none());
+        for text in ["go on", "and then"] {
+            run_session(
+                Arc::clone(&room.runner),
+                route.clone(),
+                wakes::slack_message(text),
+                Arc::clone(&room.chat) as Arc<dyn ChatDriver>,
+            )
+            .await;
+        }
+        let heard = models.prompt(0).pop().unwrap().1;
+        for part in [&format!("job 1 {DROPPED}"), "jobs --result 1"] {
+            assert_eq!(heard.matches(part).count(), 1, "{heard}");
+        }
+        assert!(!heard.contains("make build"), "{heard}");
+        assert!(!models.prompt(1).pop().unwrap().1.contains(DROPPED));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_does_not_name_a_job_whose_result_a_turn_had_taken() {
+    let notice = "[gateway: job 1 finished";
+    for (taken, turns, expected) in [
+        (
+            "waited",
+            vec![script_call(r"printf '%s%s\n' job report & wait")],
+            "jobreport",
+        ),
+        (
+            "joined the running turn",
+            vec![script_call("true & sleep 1")],
+            notice,
+        ),
+        (
+            "opened its own turn",
+            vec![script_call("sleep 1 &"), answer("started")],
+            notice,
+        ),
+    ] {
+        let directory = temporary();
+        let broker = broker_back(directory.path(), Vec::new());
+        let before = turns.len() + 1;
+        let models =
+            InterruptibleModel::at_request(turns.into_iter().chain([answer("on it")]), before);
+        let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+        let serving = room.serve().await;
+        let inbound = wakes::slack_message("start");
+        serving.send(inbound.clone()).await;
+        models.wait_until_entered().await;
+        let heard = models.prompt(before - 1).pop().unwrap().1;
+        assert!(heard.contains(expected), "{taken}: {heard}");
         serving.stop_work_of(&inbound).await;
         room.until(|| room.chat.posted().last().is_some_and(|text| text == HALTED))
             .await;
@@ -2113,6 +2438,7 @@ async fn a_script_that_waits_for_both_jobs_shows_each_result_once() {
         answer("both done"),
     ]);
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+    room.remembers();
     let serving = room.serve().await;
     serving.send(wakes::slack_message("run both")).await;
     room.posted_once_and_settled(&["both done"]).await;
@@ -2161,5 +2487,114 @@ async fn a_followed_turn_at_work_when_the_gateway_stops_posts_nothing() {
         finished(task).await;
         tokio::time::resume();
         assert!(driver.replies().is_empty(), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn a_job_report_waits_for_attestation_but_a_terminal_denial_retires_it() {
+    use dekopon_broker_protocol::{ERROR_UNAUTHENTICATED, SessionRefusal};
+    for (response, retry) in [
+        (
+            ResponseEnvelope::session_refused(&SessionRefusal::AgentDenied {
+                principal: "alice".parse().unwrap(),
+            }),
+            false,
+        ),
+        (
+            ResponseEnvelope::session_refused(&SessionRefusal::Other),
+            true,
+        ),
+        (
+            ResponseEnvelope::error(ERROR_UNAUTHENTICATED, "refused"),
+            true,
+        ),
+    ] {
+        let directory = temporary();
+        let broker = socket(directory.path());
+        let room = Room::new(
+            directory,
+            broker,
+            Arc::new(ModelScript::forbidden()),
+            (4, 16),
+        );
+        room.ends("make build");
+        let directory = room.into_directory();
+        let mut replies = vec![response];
+        replies.extend(listings(1, &["cli-probe.upper"]));
+        let (broker, _requests) = stub_broker(directory.path(), replies).await;
+        let models = ModelScript::new([answer("build read")]);
+        let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
+        room.remembers();
+        let serving = room.serve().await;
+        room.until(|| !room.chat.posted().is_empty()).await;
+        room.until(|| room.owed_jobs() == 0).await;
+        assert_eq!(room.chat.posted().len(), 1);
+        assert_eq!(models.requests(), usize::from(retry));
+        if retry {
+            assert!(
+                models
+                    .prompt(0)
+                    .last()
+                    .unwrap()
+                    .1
+                    .contains("job 1, ended before that")
+            );
+            assert_eq!(room.chat.posted().last().unwrap(), "build read");
+        }
+        serving.stop().await;
+        assert_eq!(room.owed_jobs(), 0);
+    }
+}
+
+#[tokio::test]
+async fn waiting_for_one_recovered_job_withdraws_only_its_part_of_the_report() {
+    let directory = temporary();
+    let broker = socket(directory.path());
+    let room = Room::new(
+        directory,
+        broker,
+        Arc::new(ModelScript::forbidden()),
+        (4, 16),
+    );
+    let inbound = room.ends("make one");
+    room.ends("make two");
+    let directory = room.into_directory();
+    let broker = socket(directory.path());
+    let room = Room::new(
+        directory,
+        broker,
+        Arc::new(ModelScript::forbidden()),
+        (4, 16),
+    );
+    let config = resolved(room.directory.path(), &room.document).await;
+    let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
+    let reports = room
+        .runner
+        .jobs
+        .recover(Default::default(), Arc::new(routes), BTreeMap::new())
+        .await;
+    assert_eq!(reports.len(), 1);
+    drop(reports);
+    let owner = crate::jobs::JobOwner::of(&inbound);
+    for id in [1, 2] {
+        let waited = room
+            .runner
+            .jobs
+            .wait(&owner, &[dekopon_process::JobId::new(id)], &|| true);
+        assert!(waited[0].is_ok());
+        let mut due = room.store.take_due(SystemTime::now() + GRACE).unwrap().jobs;
+        if id == 1 {
+            assert_eq!(due.len(), 1);
+            let crate::wake::JobReport::Finished(job) = due.remove(0).report else {
+                panic!("expected a file-backed report");
+            };
+            let text = job.message("").text;
+            assert!(!text.contains("job 1,"), "{text}");
+            assert!(text.contains("job 2, ended before that"), "{text}");
+            assert!(text.contains("1 had ended"), "{text}");
+        } else {
+            assert!(due.is_empty());
+            assert!(room.store.next_at().is_none());
+        }
     }
 }

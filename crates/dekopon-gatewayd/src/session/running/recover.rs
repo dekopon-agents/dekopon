@@ -10,23 +10,42 @@ const KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Default)]
 pub(crate) struct CutTurns {
+    pub(crate) wakes: BTreeSet<WakeId>,
+    pub(crate) delivered: BTreeSet<WakeId>,
     pub(crate) going_on: Vec<GoesOn>,
     pub(crate) job_rooms: BTreeMap<dekopon_process::JobId, SlackRoom>,
     pub(crate) told: Vec<Telling>,
-    pub(crate) posts: Vec<(dekopon_core::TransportId, Post)>,
+    retiring: Vec<tokio::sync::oneshot::Receiver<Running>>,
     cut: usize,
     unread: usize,
     expired: usize,
 }
 
 impl CutTurns {
+    fn defer(&mut self, mut file: CutFile) -> CutFile {
+        let (retire, dropped) = tokio::sync::oneshot::channel();
+        file.retire = Some(retire);
+        self.retiring.push(dropped);
+        file
+    }
+
+    pub(crate) fn retire_dropped(&mut self, sessions: &mut tokio::task::JoinSet<()>) {
+        for dropped in self.retiring.drain(..) {
+            sessions.spawn(async move {
+                if let Ok(record) = dropped.await {
+                    in_file(move || record.remove()).await;
+                }
+            });
+        }
+    }
+
     pub(crate) fn report(&self) {
         tracing::info!(
-            event = "gateway_cut_turns",
-            turns.cut = self.cut,
+            name: "gateway.cut_turns",
+            { turns.cut = self.cut,
             turns.going_on = self.going_on.len(),
             lines.unread = self.unread,
-            files.expired = self.expired,
+            files.expired = self.expired },
             "gateway.cut_turns"
         );
     }
@@ -35,12 +54,24 @@ impl CutTurns {
 pub(crate) struct GoesOn {
     anchor: Anchor,
     resumed: Resumed,
+    request_name: Option<String>,
     trigger: Option<crate::transport::slack::SlackTrigger>,
 }
 
 impl GoesOn {
+    pub(crate) const fn anchor(&self) -> &Anchor {
+        &self.anchor
+    }
+
+    pub(crate) fn include_jobs(&mut self, note: String) {
+        self.resumed.jobs = Some(note);
+    }
+
     pub(crate) fn inbound(self) -> InboundMessage {
-        self.anchor.cut_inbound(self.resumed, self.trigger)
+        InboundMessage {
+            request_name: self.request_name,
+            ..self.anchor.cut_inbound(self.resumed, self.trigger)
+        }
     }
 }
 
@@ -60,6 +91,7 @@ pub(crate) async fn tell(driver: Arc<dyn ChatDriver>, telling: Telling) {
 }
 
 pub(crate) struct Start<'a> {
+    pub(crate) histories: &'a crate::children::Histories,
     pub(crate) folder: &'a Arc<Folder>,
     pub(crate) journal: Option<&'a Journal>,
     pub(crate) follow: Option<&'a Arc<FollowTable>>,
@@ -67,15 +99,25 @@ pub(crate) struct Start<'a> {
     pub(crate) now: SystemTime,
 }
 
+enum Follow {
+    Absent,
+    Active(String),
+    Ended,
+}
+
 struct Cut {
     opening: Opening,
     items: Vec<Item>,
     script: Option<Call>,
+    helpers: Vec<crate::children::HelperId>,
     script_cut: bool,
     forgot: bool,
+    reads: Vec<bool>,
     took: Vec<Took>,
+    previews: slack_history::Previews,
     files: Vec<AssetRow>,
-    follow: Option<String>,
+    jobs: Vec<dekopon_process::JobId>,
+    follow: Follow,
     leave: Option<String>,
     pins: Vec<(RecordTurn, PinLine)>,
     choice: Option<(RecordTurn, ChoiceLine)>,
@@ -87,12 +129,9 @@ struct Cut {
 }
 
 impl Cut {
-    fn read(bytes: &[u8], unread: &mut usize) -> Option<Self> {
+    fn read(lines: &[Vec<u8>], unread: &mut usize) -> Option<Self> {
         let mut cut: Option<Self> = None;
-        for line in bytes
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-        {
+        for line in lines.iter().filter(|line| !line.is_empty()) {
             match (serde_json::from_slice::<Line>(line), &mut cut) {
                 (Ok(Line::Turn(opening)), None) => cut = Some(Self::of(*opening)),
                 (Ok(line), Some(cut)) => cut.take(line),
@@ -107,11 +146,15 @@ impl Cut {
             opening,
             items: Vec::new(),
             script: None,
+            helpers: Vec::new(),
             script_cut: false,
             forgot: false,
+            reads: Vec::new(),
             took: Vec::new(),
+            previews: slack_history::Previews::default(),
             files: Vec::new(),
-            follow: None,
+            jobs: Vec::new(),
+            follow: Follow::Absent,
             leave: None,
             pins: Vec::new(),
             choice: None,
@@ -124,10 +167,14 @@ impl Cut {
     }
 
     fn take(&mut self, line: Line) {
+        let read = matches!(&line, Line::RecordRead(_));
         match line {
             Line::Turn(_) => {}
             Line::Model(model) => self.opening.model = model,
-            Line::Item(item) => {
+            Line::Item(item) | Line::RecordRead(item) => {
+                if matches!(item, Item::Exchange(_)) {
+                    self.reads.push(read);
+                }
                 if let Item::Exchange(exchange) = &item
                     && self
                         .script
@@ -136,7 +183,14 @@ impl Cut {
                 {
                     self.script = None;
                 }
-                self.items.push(item);
+                if matches!(item, Item::Quote(_)) {
+                    let at = self.items.partition_point(|item| {
+                        matches!(item, Item::Instruction(_) | Item::Quote(_))
+                    });
+                    self.items.insert(at, item);
+                } else {
+                    self.items.push(item);
+                }
             }
             Line::Instruction(text) => {
                 if let Some(Item::Instruction(kept)) = self.items.first_mut() {
@@ -146,15 +200,28 @@ impl Cut {
                     }
                 }
             }
-            Line::Script(call) => self.script = Some(call),
+            Line::Script(call) => {
+                self.helpers.clear();
+                self.script = Some(call);
+            }
+            Line::Helper(id) => self.helpers.push(id),
             Line::Interrupted => self.script_cut = true,
             Line::Forgot => self.forgot = true,
             Line::Took(took) => self.took.extend(took),
+            Line::PreviewsSent(ids) => self.previews.restore_sent(ids),
             Line::Posts(posts) => self.opening.posts.extend(posts),
             Line::Asked => self.opening.asked = true,
-            Line::MayFollow(may) => self.opening.may_follow = may,
+            Line::MayFollow(may) => {
+                self.opening.may_follow = may;
+                if may == MayFollow::Stopped
+                    && let Follow::Active(_) = self.follow
+                {
+                    self.follow = Follow::Ended;
+                }
+            }
             Line::File(file) => self.files.push(file),
-            Line::Follow(key) => self.follow = Some(key),
+            Line::Jobs(ids) => self.jobs.extend(ids),
+            Line::Follow(key) => self.follow = Follow::Active(key),
             Line::Leave(key) => self.leave = Some(key),
             Line::Pin(turn, pin) => self.pins.push((turn, pin)),
             Line::Choice(turn, choice) => self.choice = Some((turn, choice)),
@@ -167,6 +234,40 @@ impl Cut {
             Line::Told(line) => self.told = Some(line),
             Line::Saved => self.saved = true,
         }
+    }
+
+    fn request_name(&self) -> Option<String> {
+        let anchor = &self.opening.anchor;
+        if anchor.kind != ChatTransportKind::Slack
+            || anchor.conversation.kind != ConversationKind::DirectMessage
+        {
+            return None;
+        }
+        let history = self.opening.history.as_ref()?;
+        if let Some(name) = &history.request_name {
+            return Some(crate::gateway::stop::prefix(name));
+        }
+        let request = self
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::User(text) | Item::Steer(text) => Some(text.text()),
+                Item::Instruction(_)
+                | Item::Quote(_)
+                | Item::Assistant(_)
+                | Item::Exchange(_)
+                | Item::Reasoning(_)
+                | Item::Asset(_)
+                | Item::Step => None,
+            })
+            .nth(history.preceding)?;
+        // Older files kept only the attributed prompt, with gateway notes after the request.
+        let words = request
+            .strip_prefix("[gateway: ")
+            .and_then(|line| line.strip_prefix(AUTHENTICATED_PARTICIPANT))
+            .and_then(|line| line.split_once("]\n"))
+            .map_or(request, |(_, words)| words);
+        words.lines().next().map(crate::gateway::stop::prefix)
     }
 
     fn began(&self) -> SystemTime {
@@ -184,14 +285,19 @@ impl Cut {
             Shown::Part(_) | Shown::Unknown => " ",
         };
         format!(
-            "[gateway: this request began at {}. dekopon restarted at {} and cut it here{separator}{how} Nothing was run again, and your files are still there.]",
+            "[gateway: this request began at {}. dekopon restarted at {} and cut it here{separator}{how} Nothing was run again, and your files are still there. The previous reply's attachment queue is empty after restart. Queue a retained, unsent file again if still needed. An earlier upload may have succeeded.]",
             humantime::format_rfc3339_seconds(self.began()),
             humantime::format_rfc3339_seconds(now),
         )
     }
 
     // The turn as its items and steers stood when it was cut, before a chat's own shape is given to it.
-    fn captured(&mut self, history: &History, now: SystemTime) -> CapturedTurn {
+    fn captured(
+        &mut self,
+        history: &History,
+        now: SystemTime,
+        histories: &crate::children::Histories,
+    ) -> CapturedTurn {
         let cap = history.cap;
         let mut original = std::mem::take(&mut self.items);
         if let Some(Call {
@@ -201,10 +307,14 @@ impl Cut {
         }) = self.script.take()
         {
             self.script_cut = true;
-            let text = format!(
-                "[gateway: dekopon restarted at {} and cut this script. Any of its commands may have taken effect.]",
+            let mut text = format!(
+                "[gateway: dekopon restarted at {} and cut this script. Any of its commands may have taken effect. Subagents it waited for in the foreground stopped with it.]",
                 humantime::format_rfc3339_seconds(now)
             );
+            for id in self.helpers.drain(..) {
+                text.push('\n');
+                text.push_str(&histories.restart_note(id));
+            }
             original.push(Item::Exchange(Exchange {
                 call: Call {
                     id,
@@ -235,7 +345,7 @@ impl Cut {
             model: self.opening.model.clone(),
         };
         if self.forgot {
-            captured.withhold_reads(cap);
+            captured.withhold_reads(cap, &self.reads);
         }
         captured
     }
@@ -256,12 +366,13 @@ impl Cut {
         &self,
         mut captured: CapturedTurn,
         room: Option<Vec<Option<(String, String)>>>,
-        (history, now): (&History, SystemTime),
+        history: &History,
+        start: &Start<'_>,
     ) -> CapturedTurn {
         let cap = history.cap;
         let in_room = room.is_some();
         if let Some(opening) = room {
-            slack_history::Previews::default().retain_authored(
+            self.previews.retain_authored(
                 &mut captured,
                 opening,
                 cap,
@@ -280,9 +391,17 @@ impl Cut {
                 }
                 .filter(|shown| !shown.is_empty());
                 let mut captured = stopped_record(captured, shown, cap);
+                if self.script_cut {
+                    for id in &self.helpers {
+                        captured.original.push(Item::Steer(Kept::new(
+                            &start.histories.restart_note(*id),
+                            cap,
+                        )));
+                    }
+                }
                 captured
                     .original
-                    .push(Item::Steer(Kept::new(&self.note(now), cap)));
+                    .push(Item::Steer(Kept::new(&self.note(start.now), cap)));
                 captured
             }
         }
@@ -306,24 +425,59 @@ struct Saving<'a> {
 }
 
 impl Start<'_> {
-    pub(crate) fn recover(&self) -> CutTurns {
+    pub(crate) fn recover(
+        &self,
+        marks: &BTreeMap<String, Arc<crate::transport::marks::Marks>>,
+    ) -> Result<CutTurns, crate::GatewaydError> {
         let mut turns = CutTurns::default();
-        let Some(dir) = &self.folder.dir else {
-            return turns;
+        let Some(store) = &self.folder.store else {
+            return Ok(turns);
         };
-        let mut found = match self.read(dir, &mut turns) {
-            Ok(found) => found,
-            Err(error) => {
-                failed("read", &error);
-                return turns;
+        let mut found = self.read(store, &mut turns);
+        for (_, _, cut) in &mut found {
+            let anchor = &cut.opening.anchor;
+            if let Some(chat) = marks.get(anchor.transport.as_str()) {
+                for post in cut.opening.posts.drain(..) {
+                    chat.hold_cut(&anchor.conversation, post);
+                }
             }
-        };
+        }
+        for (transport, chat) in marks {
+            if let Err(crate::store::StoreFailed) = chat.flush() {
+                self.folder.leave_files();
+                return Err(crate::GatewaydError::CatchupMarks {
+                    transport: transport.clone(),
+                });
+            }
+        }
         let taken_up: BTreeSet<_> = found
             .iter()
             .filter_map(|(_, _, cut)| cut.opening.resumes.clone())
             .collect();
-        found.retain(|(file, _, _)| !taken_up.contains(&file.name));
+        found.retain(|(file, _, _)| !taken_up.contains(&file.record.name));
         found.sort_by_key(|(_, _, cut)| cut.opening.began_ms);
+        store
+            .recover_follow_stops(|stops| {
+                for (_, _, cut) in &mut found {
+                    let anchor = &cut.opening.anchor;
+                    let key = crate::routes::follow_key(
+                        anchor.transport.as_str(),
+                        &anchor.agent,
+                        &anchor.conversation,
+                    );
+                    let asked = cut.opening.received_at.unwrap_or_else(|| cut.began());
+                    if stops.covering(&key, asked).is_some() {
+                        cut.take(Line::MayFollow(MayFollow::Stopped));
+                    }
+                }
+                for (transport, chat) in marks {
+                    chat.restore_follow_stops(|conversation, asked| {
+                        let route = self.routes.follow_routes(transport, conversation).next()?;
+                        stops.covering(&route.follow_key(conversation), asked)
+                    });
+                }
+            })
+            .inspect_err(|_| self.folder.leave_files())?;
         turns.cut = found
             .iter()
             .filter(|(_, _, cut)| cut.over.is_none())
@@ -331,57 +485,33 @@ impl Start<'_> {
         for (file, written, cut) in found {
             self.settle(&mut turns, file, written, cut);
         }
-        turns
+        Ok(turns)
     }
 
     fn read(
         &self,
-        dir: &Path,
+        store: &Arc<DurableStore>,
         turns: &mut CutTurns,
-    ) -> io::Result<Vec<(CutFile, SystemTime, Cut)>> {
-        use std::os::unix::fs::DirBuilderExt as _;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+    ) -> Vec<(CutFile, SystemTime, Cut)> {
         let mut found = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    failed("read", &error);
-                    continue;
-                }
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with(PREFIX) || !name.ends_with(SUFFIX) {
-                continue;
-            }
-            let file = CutFile::new(self.folder, name);
-            let read = entry
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .and_then(|written| Ok((written, fs::read(entry.path())?)));
-            let (written, bytes) = match read {
+        for name in store.names("turn-*.jsonl") {
+            let file = CutFile::new(self.folder, store.running(name));
+            let (written, lines) = match file.record.read() {
                 Ok(read) => read,
-                Err(error) => {
-                    failed("read", &error);
-                    file.keep();
-                    continue;
-                }
+                Err(crate::store::StoreFailed) => break,
             };
             if self.since(written) > KEPT_FOR {
                 turns.expired += 1;
                 continue;
             }
-            match Cut::read(&bytes, &mut turns.unread) {
+            match Cut::read(&lines, &mut turns.unread) {
                 Some(cut) => found.push((file, written, cut)),
                 None => {
                     dekopon_core::warn_event!(event: "gateway_turn_file_dropped", class: "unreadable");
                 }
             }
         }
-        Ok(found)
+        found
     }
 
     fn since(&self, written: SystemTime) -> Duration {
@@ -390,32 +520,37 @@ impl Start<'_> {
 
     fn settle(&self, turns: &mut CutTurns, file: CutFile, written: SystemTime, mut cut: Cut) {
         let transport = cut.opening.anchor.transport.clone();
-        turns.posts.extend(
-            std::mem::take(&mut cut.opening.posts)
-                .into_iter()
-                .map(|post| (transport.clone(), post)),
-        );
+        let request_name = cut.request_name();
         let saved = if cut.saved {
             Saved::InItsChat
         } else {
             self.save(&mut cut)
         };
-        if cut.over.is_some() {
+        if let Some((delivered, _)) = cut.over {
+            if delivered && let Origin::Wake { id } = cut.opening.origin {
+                turns.delivered.insert(id);
+            }
+            if delivered && let Saved::InItsChat = saved {
+                for id in cut.jobs {
+                    crate::jobs::JobFile::retire(&file.record.store, id);
+                }
+            }
             return;
         }
         let (kept, carried) = match saved {
             Saved::InItsChat => (true, Vec::new()),
             Saved::Nowhere(items) => (false, items),
         };
-        if kept
-            && !cut.saved
-            && let Some(path) = self.folder.path(&file.name)
-        {
-            note(&path, &Line::Saved);
+        if kept && !cut.saved {
+            file.record.append(&Line::Saved);
         }
         let own_row = match &cut.opening.origin {
+            Origin::Subscription { id } => {
+                turns.wakes.insert(*id);
+                false
+            }
             Origin::Wake { id } => {
-                self.folder.cut_wakes.lock().insert(*id);
+                turns.wakes.insert(*id);
                 true
             }
             Origin::Job { id } => {
@@ -440,7 +575,8 @@ impl Start<'_> {
                         at: self.now,
                         asked: cut.opening.asked,
                         may_follow: cut.opening.may_follow,
-                        file: Arc::new(file),
+                        file: Arc::new(turns.defer(file)),
+                        jobs: None,
                         owes_line: cut.opening.asked && cut.told.is_none(),
                         carried,
                         cut_in: match cut.shown {
@@ -450,6 +586,7 @@ impl Start<'_> {
                         },
                     };
                     turns.going_on.push(GoesOn {
+                        request_name,
                         anchor,
                         resumed,
                         trigger: cut.opening.trigger,
@@ -467,6 +604,7 @@ impl Start<'_> {
             Some(PickUp::WhenTold | PickUp::NothingKept) => false,
         };
         if cut.opening.asked && owed && cut.opening.has_address() {
+            let file = turns.defer(file);
             turns.told.push(Telling {
                 transport,
                 reply: cut.opening.anchor.reply,
@@ -492,7 +630,10 @@ impl Start<'_> {
             origin @ (Origin::Message { .. } | Origin::Press { .. } | Origin::Event(_)) => {
                 origin.clone()
             }
-            Origin::Wake { .. } | Origin::Job { .. } | Origin::Subagent => return None,
+            Origin::Subscription { .. }
+            | Origin::Wake { .. }
+            | Origin::Job { .. }
+            | Origin::Subagent => return None,
         };
         Some((anchor, origin))
     }
@@ -501,9 +642,9 @@ impl Start<'_> {
         let Some(history) = cut.opening.history.clone() else {
             return Saved::Nowhere(Vec::new());
         };
-        let captured = cut.captured(&history, self.now);
+        let captured = cut.captured(&history, self.now, self.histories);
         let in_room = history.shared.as_ref().map(|shared| shared.opening.clone());
-        let record = cut.ended(captured.clone(), in_room, (&history, self.now));
+        let record = cut.ended(captured.clone(), in_room, &history, self);
         if self
             .route(cut)
             .is_some_and(|route| route.memory.window().is_none())
@@ -560,14 +701,17 @@ impl Start<'_> {
             return Saved::Nowhere(Vec::new());
         }
         self.follow_up(journal, cut, &history);
-        if let (Some(opens), Some(_)) = (&history.opens, &cut.follow) {
+        if let (Some(opens), Follow::Active(_) | Follow::Ended) = (&history.opens, &cut.follow) {
             let mut message = opens.message.clone();
             message.others.extend(cut.room_ids());
             let opening = std::iter::repeat_with(|| None)
                 .take(history.preceding)
                 .chain([Some((opens.message.message_id.clone(), opens.text.clone()))])
                 .collect();
-            let record = cut.ended(captured, Some(opening), (&history, self.now));
+            let mut record = cut.ended(captured, Some(opening), &history, self);
+            record
+                .original
+                .retain(|item| !matches!(item, Item::Quote(_)));
             self.append(
                 journal,
                 cut,
@@ -624,7 +768,7 @@ impl Start<'_> {
         };
         // A row of its own runs a reminder again under the same id.
         let once = match &cut.opening.origin {
-            Origin::Wake { .. } | Origin::Job { .. } => false,
+            Origin::Subscription { .. } | Origin::Wake { .. } | Origin::Job { .. } => false,
             Origin::Message { .. }
             | Origin::Press { .. }
             | Origin::Followed { .. }
@@ -666,7 +810,12 @@ impl Start<'_> {
                 grant: &saving.grant,
                 captured: saving.captured,
                 room_message: saving.room_message,
-                plan: route.and_then(crate::memory::generation::plan),
+                plan: route.and_then(|route| {
+                    crate::memory::generation::plan(
+                        route,
+                        cut.opening.history.as_ref().and_then(|h| h.claim.as_ref()),
+                    )
+                }),
                 attachments: route
                     .and_then(|route| route.memory_knobs.as_ref()?.summaries.as_ref())
                     .map_or_default(|summaries| summaries.attachments),
@@ -703,7 +852,7 @@ impl Start<'_> {
         ) else {
             return;
         };
-        if let Some(key) = &cut.follow {
+        if let Follow::Active(key) = &cut.follow {
             let home = if history.shared.is_some() {
                 FollowHome::Retained
             } else {

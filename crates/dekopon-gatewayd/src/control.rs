@@ -1,4 +1,5 @@
 mod mail;
+mod question;
 mod settings;
 mod subagents;
 
@@ -22,7 +23,7 @@ use axum::{
     routing::{get, post},
 };
 use dekopon_broker_protocol::gateway_control::{
-    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, MAIL_PATH, MAIL_READ_PATH,
+    AgentInspection, INSPECT_OPERATION, INSPECT_PATH, LOGS_PATH, MAIL_PATH, MAIL_READ_PATH,
     MAIL_SEND_ACROSS_PATH, MAIL_SEND_PATH, MAIL_WHO_PATH, MESSAGE_PATH, Refusal, RequestBody,
     SETTINGS_PATH, SUBAGENTS_PATH, VerifiedAssertion, Verifier,
     jwks::{Location, PublishedKeys, valid_issuer},
@@ -172,11 +173,13 @@ pub fn openapi() -> serde_json::Value {
             (format!("{MAIL_READ_PATH}/{{id}}")): mail::read_openapi(),
             (format!("{MAIL_SEND_PATH}/{{agent}}")): mail::send_openapi(),
             (format!("{MAIL_SEND_ACROSS_PATH}/{{agent}}@{{person}}")): mail::send_across_openapi(),
+            (LOGS_PATH): subagents::logs_openapi(),
             (format!("{MESSAGE_PATH}/{{job}}")): subagents::message_openapi(),
             (SUBAGENTS_PATH): {
                 "get": {
                     "operationId": "listSubagentModels",
-                    "summary": "List available subagent models for a live turn or job",
+                    "summary": "List the models a live turn or job could start a subagent on now",
+                    "description": "Each model the caller's budget covers is decided as a start of it would be; none is started.",
                     "security": [{"brokerAssertion": []}],
                     "responses": {
                         "200": {
@@ -186,6 +189,7 @@ pub fn openapi() -> serde_json::Value {
                         "400": {"description": "Unexpected request input"},
                         "401": {"description": "Missing, invalid, or mismatched broker assertion"},
                         "404": {"description": "No live call for the assertion's invocation"},
+                        "502": {"description": "The broker could not be asked"},
                         "503": {"description": "The verifier clock is unavailable"}
                     }
                 }
@@ -271,6 +275,7 @@ pub(crate) fn router(
     Router::new()
         .route(INSPECT_PATH, get(inspect))
         .route(&format!("{MESSAGE_PATH}/{{job}}"), post(subagents::message))
+        .route(LOGS_PATH, post(subagents::logs))
         .route(SUBAGENTS_PATH, get(subagents::models))
         .route(SETTINGS_PATH, get(settings::read).patch(settings::patch))
         .route(

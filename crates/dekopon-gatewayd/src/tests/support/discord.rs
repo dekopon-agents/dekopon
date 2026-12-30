@@ -14,6 +14,7 @@ pub(crate) struct DiscordSocketMock {
     pub(crate) url: String,
     pub(crate) sent: mpsc::UnboundedReceiver<Value>,
     pub(crate) opened: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    pub(crate) push: mpsc::UnboundedSender<Value>,
 }
 
 pub(crate) fn spawn_discord_socket_mock(
@@ -52,6 +53,7 @@ pub(crate) fn spawn_discord_connections_mock(
     let url = format!("ws://{address}");
     let ready_resume_url = resume_gateway_url.unwrap_or_else(|| url.clone());
     let (sent, receiver) = mpsc::unbounded_channel();
+    let (push, mut pushed) = mpsc::unbounded_channel();
     let opened = Arc::new(Mutex::new(Vec::new()));
     let accepted = Arc::clone(&opened);
     tokio::spawn(async move {
@@ -66,7 +68,7 @@ pub(crate) fn spawn_discord_connections_mock(
                 &ready_resume_url,
                 heartbeat_interval_ms,
                 acknowledge_heartbeats,
-                &sent,
+                (&sent, &mut pushed),
             )
             .await;
         }
@@ -75,6 +77,7 @@ pub(crate) fn spawn_discord_connections_mock(
         url,
         sent: receiver,
         opened,
+        push,
     }
 }
 
@@ -90,7 +93,10 @@ async fn serve_discord_connection(
     ready_resume_url: &str,
     heartbeat_interval_ms: u64,
     acknowledge_heartbeats: bool,
-    sent: &mpsc::UnboundedSender<Value>,
+    (sent, pushed): (
+        &mpsc::UnboundedSender<Value>,
+        &mut mpsc::UnboundedReceiver<Value>,
+    ),
 ) {
     let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
         return;
@@ -113,8 +119,18 @@ async fn serve_discord_connection(
         return;
     };
     let _ = sent.send(handshake.clone());
-    let established = if handshake["op"] == 6 {
-        json!({"op": 0, "s": 2, "t": "RESUMED", "d": {}})
+    let resuming = handshake["op"] == 6;
+    let established = if resuming {
+        for frame in &frames {
+            if socket.send(Message::text(frame.to_string())).await.is_err() {
+                return;
+            }
+        }
+        let sequence = frames
+            .last()
+            .and_then(|frame| frame["s"].as_u64())
+            .unwrap_or(2);
+        json!({"op": 0, "s": sequence, "t": "RESUMED", "d": {}})
     } else {
         json!({
             "op": 0,
@@ -134,12 +150,26 @@ async fn serve_discord_connection(
     {
         return;
     }
-    for frame in frames {
-        if socket.send(Message::text(frame.to_string())).await.is_err() {
-            return;
+    if !resuming {
+        for frame in frames {
+            if socket.send(Message::text(frame.to_string())).await.is_err() {
+                return;
+            }
         }
     }
-    while let Some(Ok(message)) = socket.next().await {
+    loop {
+        let message = tokio::select! {
+            result = socket.next() => match result {
+                Some(Ok(message)) => message,
+                Some(Err(_)) | None => return,
+            },
+            Some(frame) = pushed.recv() => {
+                if socket.send(Message::text(frame.to_string())).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
         let Message::Text(text) = message else {
             continue;
         };
@@ -226,24 +256,18 @@ pub(crate) fn discord_handler_with_logins_left(
 }
 
 pub(crate) fn discord(endpoint: &str) -> crate::transport::discord::DiscordTransport {
-    discord_with(
-        endpoint,
-        MessageContent::Withheld,
-        LivenessSettings::default(),
-    )
+    discord_with(endpoint, MessageContent::Withheld)
 }
 
 pub(crate) fn discord_with(
     endpoint: &str,
     content: MessageContent,
-    liveness: LivenessSettings,
 ) -> crate::transport::discord::DiscordTransport {
     crate::transport::discord::DiscordTransport::new(
         "community-discord".to_owned(),
         endpoint.to_owned(),
         "discord-test-bot-token".to_owned(),
         content,
-        liveness,
     )
     .expect("Discord transport builds")
 }

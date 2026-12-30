@@ -109,9 +109,8 @@ spec:
             - --store={{ $mount }}/store
             - --output=json
             - sync
-{{- with .Values.broker.providerSync.acceptAccessChange }}
-            - {{ printf "--accept-access-change=%v" . | quote }}
-{{- end }}
+          env:
+            {{- include "dekopon.podIdEnv" . | nindent 12 }}
           securityContext:
             {{- toYaml $runtimeSecurityContext | nindent 12 }}
           resources:

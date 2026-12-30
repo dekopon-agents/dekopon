@@ -155,7 +155,7 @@ pub(crate) fn document_webhook(document: Value) -> Value {
 }
 
 #[tokio::test]
-async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
+async fn signed_webhooks_trace_bounded_message_types_and_declared_mime_on_refusal() {
     use dekopon_test_support::{CaptureLayer, Record};
     use tracing_subscriber::prelude::*;
 
@@ -163,6 +163,7 @@ async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
     const FILENAME: &str = "synthetic.heic";
     const URL: &str = "https://media.invalid/download?sig=synthetic";
     const BODY: &str = "synthetic media body";
+    const ODS: &str = "application/vnd.oasis.opendocument.spreadsheet";
 
     let document = json!({
         "id":"789", "mime_type":"image/heic", "caption":CAPTION,
@@ -171,6 +172,7 @@ async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
     let heic = document_webhook(document.clone());
     let mut off_list = document.clone();
     off_list["mime_type"] = json!(URL);
+    let boundary = "A1_+./-xyz".repeat(10);
     let cases = [
         (
             photo_webhook("image/jpeg", Some(CAPTION)),
@@ -213,7 +215,27 @@ async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
         ),
         (
             message_webhook("future-type", document),
-            ["unknown", "unknown", "unsupported-message"],
+            ["future-type", "unknown", "unsupported-message"],
+        ),
+        (
+            message_webhook("order", json!({})),
+            ["order", "unknown", "unsupported-message"],
+        ),
+        (
+            message_webhook(&boundary, json!({})),
+            [boundary.as_str(), "unknown", "unsupported-message"],
+        ),
+        (
+            document_webhook(json!({"id":"789", "mime_type":ODS})),
+            ["document", ODS, "unsupported-mime"],
+        ),
+        (
+            photo_webhook("Application/PDF", None),
+            ["image", "Application/PDF", "unsupported-mime"],
+        ),
+        (
+            message_webhook("audio", json!({"id":"789", "mime_type":"audio/flac"})),
+            ["audio", "unknown", "admitted"],
         ),
         (
             document_webhook(off_list),
@@ -221,7 +243,12 @@ async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
         ),
     ];
 
-    for (body, expected) in cases {
+    let invalid_types = ["two words", "a:b", &"a".repeat(101), "café", ""].map(|kind| {
+        let mut webhook = message_webhook("order", json!({}));
+        webhook["entry"][0]["changes"][0]["value"]["messages"][0]["type"] = json!(kind);
+        (webhook, ["unknown", "unknown", "unsupported-message"])
+    });
+    for (body, expected) in cases.into_iter().chain(invalid_types) {
         let capture = CaptureLayer::workspace();
         let _subscriber = tracing_subscriber::registry()
             .with(capture.clone())
@@ -581,6 +608,22 @@ async fn whatsapp_retries_only_the_throttled_upload_message_or_text_part() {
 }
 
 #[tokio::test]
+async fn a_file_only_whatsapp_reply_names_missing_files_after_the_first_arrives() {
+    let peer = MediaPeer::new(|_, index| match index {
+        0 | 2 => json_reply(json!({"id":"987"})),
+        1 => accepted(),
+        3 => StatusCode::BAD_REQUEST.into_response(),
+        _ => panic!("no further posts"),
+    })
+    .await;
+    let reply = OutboundReply::with_images(String::new(), vec![png(), png()]);
+    let delivery = crate::progress::Delivery::send(&driver(&peer.origin), &target(), reply).await;
+    assert!(delivery.accepted(), "{delivery:?}");
+    assert_eq!(delivery.owed.as_deref(), Some("Not attached: asset-2.png"));
+    peer.finish().await;
+}
+
+#[tokio::test]
 async fn whatsapp_logs_the_last_refusal_and_does_not_retry_other_failures() {
     use tracing_subscriber::prelude::*;
 
@@ -612,7 +655,7 @@ async fn whatsapp_logs_the_last_refusal_and_does_not_retry_other_failures() {
         assert!(matches!(error, TransportError::ReplyRefused { .. }));
         assert_eq!(peer.requests.lock().len(), attempts);
         let refused =
-            capture.events_where("dekopon_gatewayd", &[("event", "gateway_reply_refused")]);
+            capture.events_where("dekopon_gatewayd", &[("message", "gateway.reply.refused")]);
         assert_eq!(refused.len(), 1);
         let code = code.to_string();
         assert_eq!(refused[0].field("service_code"), Some(code.as_str()));
@@ -638,18 +681,24 @@ async fn upload_success_is_not_delivery_and_later_failures_are_partial() {
             }
         })
         .await;
-        let text = "x".repeat(1025);
+        let reply = OutboundReply::with_images("x".repeat(1025), vec![png(), png()]);
+        let mut receipt = Receipt::of(&reply);
         let error = driver(&peer.origin)
-            .reply(
-                &target(),
-                OutboundReply::with_images(text, vec![png(), png()]),
-            )
+            .send(&target(), reply, &mut receipt)
             .await
             .expect_err("failure");
         assert_eq!(
-            matches!(error, TransportError::PartialDelivery { .. }),
+            receipt.has_confirmed(),
             fail_at >= 2,
             "failure at {fail_at}: {error}"
+        );
+        assert_eq!(
+            receipt
+                .files()
+                .iter()
+                .filter(|file| **file == Attempt::Confirmed)
+                .count(),
+            fail_at / 2
         );
         assert_eq!(peer.requests.lock().len(), fail_at + 1, "no retry");
         peer.finish().await;
@@ -724,10 +773,22 @@ fn attachment(label: &str, bytes: &[u8]) -> GeneratedImage {
 
 #[tokio::test]
 async fn whatsapp_audio_and_video_upload_and_send_with_their_message_kind() {
-    for (label, bytes, filename, kind) in [
-        ("audio/ogg", VOICE, "asset-1.ogg", "audio"),
-        ("audio/mp4", AUDIO, "asset-1.m4a", "audio"),
-        ("video/mp4", VIDEO, "asset-1.mp4", "video"),
+    let mut stereo = VOICE.to_vec();
+    stereo[28 + 9] = 2;
+    let mut vorbis = VOICE[..27].to_vec();
+    vorbis.extend_from_slice(b"\x1e\x01vorbis\0\0\0\0\x01\x80\xbb\0\0");
+    vorbis.extend_from_slice(&[0; 12]);
+    vorbis.extend_from_slice(&[0xb8, 1]);
+    for (label, bytes, filename, kind, voice) in [
+        ("audio/ogg", VOICE, "asset-1.ogg", "audio", true),
+        ("audio/ogg", &stereo, "asset-1.ogg", "audio", false),
+        ("audio/ogg", &vorbis, "asset-1.ogg", "audio", false),
+        ("audio/ogg", &VOICE[..46], "asset-1.ogg", "audio", false),
+        ("audio/mpeg", VOICE, "asset-1.mp3", "audio", false),
+        ("audio/mp4", AUDIO, "asset-1.m4a", "audio", false),
+        ("audio/aac", b"aac", "asset-1.aac", "audio", false),
+        ("audio/amr", b"#!AMR\n", "asset-1.amr", "audio", false),
+        ("video/mp4", VIDEO, "asset-1.mp4", "video", false),
     ] {
         let peer = MediaPeer::new(|_, index| match index {
             0 => json_reply(json!({"id":"987"})),
@@ -747,7 +808,12 @@ async fn whatsapp_audio_and_video_upload_and_send_with_their_message_kind() {
             assert_eq!(requests[0].path, "/v25.0/456/media");
             let upload = String::from_utf8_lossy(&requests[0].body);
             assert!(upload.contains(&format!("filename=\"{filename}\"")));
-            assert!(upload.contains(&format!("Content-Type: {label}")));
+            let mime = if voice {
+                "audio/ogg; codecs=opus"
+            } else {
+                label
+            };
+            assert!(upload.contains(&format!("Content-Type: {mime}\r\n")));
             assert!(
                 requests[0]
                     .body
@@ -758,6 +824,7 @@ async fn whatsapp_audio_and_video_upload_and_send_with_their_message_kind() {
             let sent: Value = serde_json::from_slice(&requests[1].body).unwrap();
             assert_eq!(sent["type"], kind);
             assert_eq!(sent[kind]["id"], "987");
+            assert_eq!(sent[kind].get("voice"), voice.then_some(&Value::Bool(true)));
             if kind == "audio" {
                 assert_eq!(requests.len(), 3);
                 assert!(sent[kind].get("caption").is_none());
@@ -929,7 +996,6 @@ pub(crate) async fn admitted(origin: &str, webhook: &Value) -> (WhatsappTranspor
         "secret".to_owned(),
         "verify".to_owned(),
         "TOKEN_SENTINEL".to_owned(),
-        LivenessSettings::default(),
     )
     .expect("transport");
     webhook::serve(
@@ -1015,12 +1081,19 @@ async fn malformed_upload_or_message_success_is_not_delivery() {
             _ => panic!("must not retry malformed acceptance"),
         })
         .await;
+        let reply = OutboundReply::with_images("", vec![png()]);
+        let mut receipt = Receipt::of(&reply);
         let error = driver(&peer.origin)
-            .reply(&target(), OutboundReply::with_images("", vec![png()]))
+            .send(&target(), reply, &mut receipt)
             .await
             .expect_err("not delivery");
         assert_eq!(error.fate(), fate, "{case}: {error}");
-        assert!(!matches!(error, TransportError::PartialDelivery { .. }));
+        let expected = if case.starts_with("upload") {
+            Attempt::Held
+        } else {
+            Attempt::Unconfirmed
+        };
+        assert_eq!(receipt.files(), [expected]);
         peer.finish().await;
     }
 }

@@ -10,7 +10,10 @@ use dekopon_process::{ExitCode, LimitExceeded, Limits};
 fn refused(source: &str) -> Refusal {
     match compile(source, &Budget::start(Limits::default())).unwrap_err() {
         AwkError::Refused(refusal) => refusal,
-        other @ (AwkError::Syntax { .. } | AwkError::Runtime(_) | AwkError::Limit(_)) => {
+        other @ (AwkError::Syntax { .. }
+        | AwkError::Runtime(_)
+        | AwkError::NumberCapacity
+        | AwkError::Limit(_)) => {
             panic!("expected a refusal for {source:?}, got {other:?}")
         }
     }
@@ -433,9 +436,10 @@ fn groups_compile_non_capturing() {
         assert_eq!(regex.captures_len(), 1);
         let original = crate::builtins::text::extended_pattern("awk", &source, false).unwrap();
         let input = "ab".repeat(400) + &"a".repeat(400);
+        let budget = Budget::start(Limits::default());
         assert_eq!(
-            regex.find(&input).map(|m| m.range()),
-            original.find(&input).map(|m| m.range())
+            regex.find_at(&input, 0, &budget).unwrap(),
+            original.find_at(&input, 0, &budget).unwrap()
         );
     }
     for source in ["[(]", "[^(]", "[])(]", "[[:alpha:](]", r"\(", r"[\](]"] {

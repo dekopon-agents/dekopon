@@ -10,11 +10,10 @@ pub use crate::http::{
     StreamedRequest, StreamedResponse, method,
 };
 pub use crate::spawn::{Child, ChildStdin, Exit, SpawnError};
-pub use crate::stop::WorkPhase;
 pub use crate::storage::{durable_files, workspace};
 pub use bounded::{Bounded, TooLong, Truncated};
 pub use handles::{
-    Assets, Clock, DurableFiles, Http, Monotonic, Random, Settings, Spawn, Stop, Storage, Workspace,
+    Assets, Clock, DurableFiles, Http, Monotonic, Random, Settings, Spawn, Storage, Workspace,
 };
 #[cfg(all(feature = "native-test", not(target_arch = "wasm32")))]
 pub(crate) use port::signed_download as native_signed_download;
@@ -33,7 +32,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroU8;
 
 use clap::{CommandFactory, FromArgMatches};
-use dekopon_core::IdentifierError;
+use dekopon_core::{IdentifierError, StorageInterface};
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
 use serde::Serialize;
@@ -41,9 +40,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    CapabilityId, CommandAlias, CommandRunOutcome, ComponentFailure, EffectKind, MemoryName,
-    ProviderApiVersion, ProviderCapability, ProviderId, ProviderManifest, Reuse, RiskLevel,
-    SecretUseProposal,
+    CapabilityId, CapabilityNeed, CommandAlias, CommandRunOutcome, ComponentFailure, MemoryName,
+    ProviderApiVersion, ProviderCapability, ProviderId, ProviderManifest, Reuse, SecretUseProposal,
 };
 
 pub trait Provider: Sized + 'static {
@@ -68,8 +66,6 @@ pub trait Capability: Sized + 'static {
     type Provider: Provider;
     const NAME: &'static str;
     const DESCRIPTION: &'static str;
-    const EFFECT: EffectKind;
-    const RISK: RiskLevel;
     const REUSE: Reuse = Reuse::Never;
     type Input: DeserializeOwned + Serialize + JsonSchema;
     type Needs: Needs;
@@ -84,6 +80,20 @@ pub trait Capability: Sized + 'static {
 /// ```
 pub trait Needs: sealed::Needs {
     const IMPORTS: ImportSet;
+    const REQUIRED: ImportSet = Self::IMPORTS;
+}
+
+pub struct Optional<T>(pub T);
+
+impl<T: Needs> sealed::Needs for Optional<T> {
+    fn grant() -> Result<Self, SdkFailure> {
+        T::grant().map(Self)
+    }
+}
+
+impl<T: Needs> Needs for Optional<T> {
+    const IMPORTS: ImportSet = T::IMPORTS;
+    const REQUIRED: ImportSet = ImportSet::EMPTY;
 }
 
 impl Needs for () {
@@ -104,7 +114,6 @@ impl ImportSet {
     pub const RANDOM: Self = Self(128);
     pub const SPAWN: Self = Self(256);
     pub const WORKSPACE: Self = Self(512);
-    pub const STOP: Self = Self(1024);
 
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
@@ -126,6 +135,7 @@ macro_rules! need_tuple {
         }
         impl<$($need: Needs),+> Needs for ($($need,)+) {
             const IMPORTS: ImportSet = ImportSet::EMPTY$(.union($need::IMPORTS))+;
+            const REQUIRED: ImportSet = ImportSet::EMPTY$(.union($need::REQUIRED))+;
         }
     };
 }
@@ -220,6 +230,8 @@ pub enum SdkFailure {
     UnknownCapability,
     InvalidInput,
     InvalidSettings,
+    #[cfg(not(target_arch = "wasm32"))]
+    NativePortRequired,
     ComponentHarnessRequired,
     SerializationFailed,
 }
@@ -230,6 +242,10 @@ impl fmt::Display for SdkFailure {
             Self::UnknownCapability => "the provider has no such capability",
             Self::InvalidInput => "the input does not match the capability's input schema",
             Self::InvalidSettings => "the provider settings do not match their schema",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::NativePortRequired => {
+                "install a native Port with with_port before invoking this capability"
+            }
             Self::ComponentHarnessRequired => {
                 "this capability needs the component harness (Harness<P>)"
             }
@@ -244,6 +260,8 @@ impl Failure for SdkFailure {
             Self::UnknownCapability => Code::UNKNOWN_CAPABILITY,
             Self::InvalidInput => Code::INVALID_INPUT,
             Self::InvalidSettings => Code::INVALID_SETTINGS,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::NativePortRequired => Code::new("native-port-required"),
             Self::ComponentHarnessRequired => Code::COMPONENT_HARNESS_REQUIRED,
             Self::SerializationFailed => Code::SERIALIZATION_FAILED,
         }
@@ -271,8 +289,17 @@ pub struct Proposal<P: Provider> {
 impl<P: Provider> Proposal<P> {
     #[must_use]
     pub fn to<C: Capability<Provider = P>>(input: C::Input) -> Self {
+        Self::new(C::NAME, input)
+    }
+
+    #[must_use]
+    pub fn row<T: Rows<Provider = P>>(row: &'static Row, input: T::Input) -> Self {
+        Self::new(row.name, input)
+    }
+
+    fn new(capability: &'static str, input: impl Serialize) -> Self {
         Self {
-            capability: C::NAME,
+            capability,
             input: serde_json::to_value(input),
             secret_use: None,
             memory: None,
@@ -301,8 +328,73 @@ pub trait Capabilities<P: Provider>: sealed::Capabilities<P> {
     const IMPORTS: ImportSet;
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Row {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub reuse: Reuse,
+}
+
+pub trait Rows: 'static {
+    type Provider: Provider;
+    type Input: DeserializeOwned + Serialize + JsonSchema;
+    type Needs: Needs;
+    type Error: Failure;
+
+    fn rows() -> &'static [Row];
+
+    fn run(
+        row: &'static Row,
+        input: Self::Input,
+        needs: Self::Needs,
+        out: &mut Stdout,
+    ) -> Result<(), Self::Error>;
+}
+
+pub struct Table<T>(PhantomData<fn() -> T>);
+
+impl<T: Rows> Table<T> {
+    fn find(name: &str) -> Option<&'static Row> {
+        T::rows().iter().find(|row| row.name == name)
+    }
+}
+
+impl<P: Provider, T: Rows<Provider = P>> Capabilities<P> for Table<T> {
+    const IMPORTS: ImportSet = T::Needs::IMPORTS;
+}
+
 mod sealed {
     use super::{Capability, ManifestError, Provider, ProviderCapability, Stdout, stdio::Exit};
+
+    impl<P: Provider, T: super::Rows<Provider = P>> Capabilities<P> for super::Table<T> {
+        fn describe(provider: &str) -> Result<Vec<ProviderCapability>, ManifestError> {
+            let schema = super::input_schema::<T::Input>();
+            T::rows()
+                .iter()
+                .map(|row| {
+                    super::described::<T::Needs>(
+                        provider,
+                        row.name,
+                        row.description,
+                        row.reuse,
+                        schema.clone(),
+                    )
+                })
+                .collect()
+        }
+
+        fn lists(name: &str) -> bool {
+            Self::find(name).is_some()
+        }
+
+        fn run(name: &str, input: &str, out: &mut Stdout) -> Option<Result<(), Exit>> {
+            let row = Self::find(name)?;
+            Some(super::granted::<T::Input, T::Needs, T::Error>(
+                input,
+                |input, needs| T::run(row, input, needs, out),
+            ))
+        }
+    }
 
     pub trait Needs: Sized {
         fn grant() -> Result<Self, super::SdkFailure>;
@@ -370,20 +462,47 @@ fn capability_id(provider: &str, name: &str) -> Result<CapabilityId, IdentifierE
 }
 
 fn describe<C: Capability>(provider: &str) -> Result<ProviderCapability, ManifestError> {
-    let input_schema = input_schema::<C::Input>();
+    described::<C::Needs>(
+        provider,
+        C::NAME,
+        C::DESCRIPTION,
+        C::REUSE,
+        input_schema::<C::Input>(),
+    )
+}
+
+fn described<N: Needs>(
+    provider: &str,
+    name: &'static str,
+    description: &str,
+    reuse: Reuse,
+    input_schema: Value,
+) -> Result<ProviderCapability, ManifestError> {
     if let Some(fault) = schema_fault(&input_schema) {
         return Err(ManifestError::Schema {
-            capability: C::NAME,
+            capability: name,
             fault,
         });
     }
     Ok(ProviderCapability {
-        id: capability_id(provider, C::NAME).map_err(ManifestError::Identifier)?,
-        description: C::DESCRIPTION.to_owned(),
-        effect: C::EFFECT,
-        risk: C::RISK,
+        id: capability_id(provider, name).map_err(ManifestError::Identifier)?,
+        description: description.to_owned(),
         input_schema,
-        reuse: C::REUSE,
+        reuse,
+        needs: [
+            (ImportSet::HTTP, CapabilityNeed::Http),
+            (
+                ImportSet::WORKSPACE,
+                CapabilityNeed::Storage(StorageInterface::Workspace),
+            ),
+            (
+                ImportSet::DURABLE_FILES,
+                CapabilityNeed::Storage(StorageInterface::DurableFiles),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(bit, need)| N::REQUIRED.contains(bit).then_some(need))
+        .collect(),
     })
 }
 
@@ -433,10 +552,17 @@ fn failure(failure: &impl Failure) -> ComponentFailure {
 }
 
 fn run<C: Capability>(input: &str, out: &mut Stdout) -> Result<(), stdio::Exit> {
-    let input = serde_json::from_str::<C::Input>(input)
-        .map_err(|_invalid| stdio::Exit::from(&input::refusal::<C::Input>(input)))?;
-    let needs = <C::Needs as sealed::Needs>::grant().map_err(|error| stdio::Exit::from(&error))?;
-    C::run(input, needs, out).map_err(|error| stdio::Exit::from(&error))
+    granted::<C::Input, C::Needs, C::Error>(input, |input, needs| C::run(input, needs, out))
+}
+
+fn granted<I: DeserializeOwned + JsonSchema, N: Needs, E: Failure>(
+    input: &str,
+    run: impl FnOnce(I, N) -> Result<(), E>,
+) -> Result<(), stdio::Exit> {
+    let input = serde_json::from_str::<I>(input)
+        .map_err(|_invalid| stdio::Exit::from(&input::refusal::<I>(input)))?;
+    let needs = <N as sealed::Needs>::grant().map_err(|error| stdio::Exit::from(&error))?;
+    run(input, needs).map_err(|error| stdio::Exit::from(&error))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

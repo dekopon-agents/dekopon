@@ -22,11 +22,7 @@ use super::{
     webhook::{self, VerifyFailure},
     whatsapp::WhatsappTransport,
 };
-use crate::{
-    config::{GithubEvent, GithubRunsWithoutPullRequest},
-    gateway::CurrentGeneration,
-    pr_subscription::PullRequestReport,
-};
+use crate::{config::GithubEvent, gateway::CurrentGeneration, pr_subscription::PullRequestReport};
 
 pub(crate) const CALLBACK: &str = "/webhooks/github";
 const RECENT_DELIVERIES: usize = 1024;
@@ -34,9 +30,10 @@ const QUEUE: usize = 64;
 
 mod facts;
 use dekopon_core::github::{
-    GithubBatch, GithubEvent as TypedGithubEvent, GithubThread, GithubWord, RepoFullName, Target,
+    GithubBatch, GithubEvent as TypedGithubEvent, GithubThread, GithubWord, RepoFullName,
 };
 use facts::parse;
+pub(crate) use facts::{Author, VerifiedComment};
 
 pub(crate) fn repository_conversation(
     repository: &RepoFullName,
@@ -69,7 +66,26 @@ pub(crate) struct AdmissionTicket {
     delivery: String,
     accepted: Option<Arc<Mutex<SeenIds>>>,
     reply: Option<oneshot::Sender<Acked>>,
-    pub(crate) report: Option<PullRequestReport>,
+    pub(crate) comment: Option<Box<facts::VerifiedComment>>,
+    pub(crate) report: Option<Box<PullRequestReport>>,
+    refused: Option<Ignored>,
+}
+
+#[derive(Clone, Copy)]
+enum Ignored {
+    NotListed,
+    Closed,
+    Filtered,
+}
+
+impl Ignored {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::NotListed => "not-listed",
+            Self::Closed => "pull-request-closed",
+            Self::Filtered => "action-filtered",
+        }
+    }
 }
 
 impl std::fmt::Debug for AdmissionTicket {
@@ -81,6 +97,10 @@ impl std::fmt::Debug for AdmissionTicket {
 }
 
 impl AdmissionTicket {
+    pub(crate) fn refused(&self) -> Option<&'static str> {
+        self.refused.map(Ignored::reason)
+    }
+
     pub(crate) fn answer(mut self, answer: Acked) {
         let commit = match answer {
             Acked::Admitted | Acked::Queued | Acked::Ignored => true,
@@ -92,7 +112,7 @@ impl AdmissionTicket {
         if let Some(reply) = self.reply.take() {
             reply.send(answer).unwrap_or_else(|_receiver_closed| {
                 tracing::debug!(
-                    event = "gateway_github_webhook_refused",
+                    name: "gateway.github.webhook.refused",
                     reason = "receiver-closed",
                     "gateway.github.webhook.refused"
                 )
@@ -109,7 +129,7 @@ impl Drop for AdmissionTicket {
             }
             reply.send(Acked::Busy).unwrap_or_else(|_receiver_closed| {
                 tracing::debug!(
-                    event = "gateway_github_webhook_refused",
+                    name: "gateway.github.webhook.refused",
                     reason = "receiver-closed",
                     "gateway.github.webhook.refused"
                 )
@@ -259,27 +279,28 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
     else {
         return refuse(state, Refusal::Malformed, StatusCode::BAD_REQUEST);
     };
-    let lists = |event| {
+    let comment = facts::verified_comment(&root, &entry);
+    let report = facts::report(&root, &entry).map(Box::new);
+    let listed =
         state
             .generation
-            .admits_github(&state.name, &conversation, subject.name(), event)
+            .admits_github(&state.name, &conversation, subject.name(), event_kind);
+    let refused = if !listed {
+        Some(Ignored::NotListed)
+    } else if !starts_a_turn(&entry) {
+        Some(without_a_turn(&entry))
+    } else {
+        None
     };
-    let report = facts::report(&root, &entry).filter(|_| lists(GithubEvent::WorkflowRun).is_some());
-    let refused = match lists(event_kind) {
-        None => Some("not-listed"),
-        Some(_) if !starts_a_turn(&entry) => Some(without_a_turn(&entry)),
-        Some(GithubRunsWithoutPullRequest::Failed) if passed_without_pull_request(&entry) => {
-            Some("passed-without-pull-request")
-        }
-        Some(GithubRunsWithoutPullRequest::All | GithubRunsWithoutPullRequest::Failed) => None,
-    };
-    if let (None, Some(reason)) = (&report, refused) {
-        ignored(state, &delivery, reason);
+    if let (None, None, Some(reason)) = (&report, &comment, refused) {
+        ignored(state, &delivery, reason.reason());
         return webhook::content_free(StatusCode::OK);
     }
     let receipt = received.in_scope(|| receive_span(ChatTransportKind::Github));
     let message = InboundMessage {
+        comment: None,
         control_text: None,
+        request_name: None,
         slack_private_follow: false,
         slack_room_text: None,
         trigger_instructions: None,
@@ -321,6 +342,8 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
             accepted: Some(Arc::clone(&state.accepted)),
             reply: Some(reply),
             report,
+            comment,
+            refused,
         };
         (permit, ticket, receiver)
     };
@@ -407,17 +430,17 @@ fn signed_event_family(root: &Value) -> Option<GithubEvent> {
 
 fn ignored(state: &StateData, delivery: &str, reason: &str) {
     tracing::debug!(
-        event = "gateway_github_ignored",
+        name: "gateway.github.ignored",
         reason,
         "gateway.github.ignored"
     );
     dekopon_telemetry::with_event_string_array("github.deliveries", &[delivery], || {
-        tracing::info!(target: "dekopon_gatewayd::audit", { audit.event = "gateway.admission",
+        tracing::info!(name: "gateway.admission", target: "dekopon_gatewayd::audit", { audit.event = "gateway.admission",
             outcome = "ignored", busy.cause = reason, transport = %state.name, queue.depth = 0 }, "gateway.admission");
     });
 }
 
-pub(crate) fn starts_a_turn(entry: &TypedGithubEvent) -> bool {
+fn starts_a_turn(entry: &TypedGithubEvent) -> bool {
     match entry.event {
         GithubEvent::PullRequest => matches!(
             entry.action.as_ref().map(GithubWord::as_str),
@@ -489,32 +512,14 @@ pub(crate) fn starts_a_turn(entry: &TypedGithubEvent) -> bool {
     }
 }
 
-pub(crate) fn without_a_turn(entry: &TypedGithubEvent) -> &'static str {
+fn without_a_turn(entry: &TypedGithubEvent) -> Ignored {
     if entry.event == GithubEvent::PullRequest
         && entry.action.as_ref().map(GithubWord::as_str) == Some("closed")
     {
-        "pull-request-closed"
+        Ignored::Closed
     } else {
-        "action-filtered"
+        Ignored::Filtered
     }
-}
-
-fn passed_without_pull_request(entry: &TypedGithubEvent) -> bool {
-    let Target::Run { run } = &entry.target else {
-        return false;
-    };
-    // GitHub sends an empty `pull_requests` for a pull request from a fork, so the trigger decides too.
-    let of_pull_request = run
-        .pull_requests
-        .as_ref()
-        .is_some_and(|numbers| !numbers.as_slice().is_empty())
-        || matches!(
-            run.trigger.as_ref().map(GithubWord::as_str),
-            Some("pull_request" | "pull_request_target")
-        );
-    entry.event == GithubEvent::WorkflowRun
-        && entry.author_set.conclusion.as_ref().map(GithubWord::as_str) != Some("failure")
-        && !of_pull_request
 }
 
 pub(crate) struct GithubTransport {
@@ -528,6 +533,11 @@ pub(crate) struct GithubTransport {
 }
 
 impl GithubTransport {
+    #[cfg(test)]
+    pub(crate) async fn shutdown_for_test(mut self) {
+        self.server.shutdown().await;
+    }
+
     #[cfg(test)]
     pub(crate) fn request_for_test(
         &self,
@@ -937,7 +947,7 @@ pub(crate) mod tests {
                 .events_where(
                     "dekopon_gatewayd",
                     &[
-                        ("event", "gateway_github_ignored"),
+                        ("message", "gateway.github.ignored"),
                         ("reason", "not-listed")
                     ]
                 )
@@ -968,7 +978,7 @@ pub(crate) mod tests {
             capture
                 .events_where(
                     "dekopon_gatewayd",
-                    &[("event", "gateway_github_webhook_refused")]
+                    &[("message", "gateway.github.webhook.refused")]
                 )
                 .is_empty()
         );
@@ -977,7 +987,7 @@ pub(crate) mod tests {
                 .events_where(
                     "dekopon_gatewayd",
                     &[
-                        ("event", "gateway_github_ignored"),
+                        ("message", "gateway.github.ignored"),
                         ("reason", "not-listed")
                     ]
                 )
@@ -1071,7 +1081,7 @@ pub(crate) mod tests {
                 .events_where(
                     "dekopon_gatewayd",
                     &[
-                        ("event", "gateway_github_webhook_refused"),
+                        ("message", "gateway.github.webhook.refused"),
                         ("error.type", "timeout")
                     ]
                 )
@@ -1274,7 +1284,7 @@ pub(crate) mod tests {
         let records = capture.events_where(
             "dekopon_gatewayd",
             &[
-                ("event", "gateway_github_webhook_refused"),
+                ("message", "gateway.github.webhook.refused"),
                 ("error.type", "signature"),
                 ("transport", "github"),
                 ("status", "401"),

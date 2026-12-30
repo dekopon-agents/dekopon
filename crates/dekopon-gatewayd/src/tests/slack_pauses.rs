@@ -33,7 +33,10 @@ impl Message {
             }
             Self::Question => {
                 let slack = driver.slack().expect("a Slack driver");
-                slack.ask(&target(channel), pending(channel)).await
+                slack
+                    .ask(&target(channel), pending(channel))
+                    .await
+                    .map(drop)
             }
         }
     }
@@ -51,11 +54,13 @@ fn pending(channel: &str) -> Box<Pending> {
     asked.conversation.id = channel.to_owned();
     Box::new(Pending {
         question: dekopon_agent::prompt::Question {
+            kind: dekopon_shell::QuestionKind::Ask,
             question: channel.to_owned(),
             choices: vec!["Text".to_owned(), "JSON".to_owned()],
             snippet: None,
             diff_url: None,
         },
+        request_name: None,
         request: "Format the result".to_owned(),
         agent: "reviewer".parse().unwrap(),
         received: std::time::Instant::now(),
@@ -68,15 +73,13 @@ fn pending(channel: &str) -> Box<Pending> {
 }
 
 fn line() -> ProgressText {
-    fixture_liveness()[&ConversationKind::DirectMessage]
-        .templates
-        .working(ProgressDetail::Plain, &Default::default())
+    ProgressText::for_test("Checking")
 }
 
 async fn post_card(driver: &Arc<dyn ChatDriver>, channel: &str) -> Result<(), TransportError> {
     let slack = driver.slack().expect("a Slack driver");
     slack
-        .post_card(&target(channel), &thread(channel), &line(), false)
+        .post_card(&target(channel), &thread(channel), &line())
         .await
         .map(|_| ())
 }
@@ -116,7 +119,7 @@ async fn one_chats_refused_answer_holds_back_new_messages_everywhere_and_edits_n
         driver
             .progress()
             .expect("Slack edits its progress")
-            .edit(&shown, &line(), false)
+            .edit(&shown, &line())
             .await
             .expect("an edit is another method");
         assert_eq!(channels(&slack_api), ["d0123abc"], "{second:?}: all wait");
@@ -129,6 +132,57 @@ async fn one_chats_refused_answer_holds_back_new_messages_everywhere_and_edits_n
         assert_eq!(sent, ["d0123abc", "d0123abc", "d0456def"], "{second:?}");
         assert_eq!(slack_api.thread().len(), 2, "{second:?}");
     }
+}
+
+pub(super) async fn delayed_posts(
+    driver: &Arc<dyn ChatDriver>,
+    prompt: &str,
+    calls: &[(&str, Value)],
+) -> String {
+    let slack = driver.slack().expect("a Slack driver");
+    // A native thread runs the post, so hold the clock through setup and I/O until it starts waiting.
+    native_join(async {
+        let session = reply_attachments::act(
+            driver,
+            owned_slack_message(prompt, false),
+            calls,
+            InvocationOutcome::Succeeded,
+        );
+        tokio::pin!(session);
+        loop {
+            tokio::select! {
+                tool = &mut session => return tool,
+                () = slack.waiting_on_pause() => {
+                    let until = slack.paused_until(POST).expect("post is paused");
+                    tokio::time::advance(until - tokio::time::Instant::now()).await;
+                }
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_agent_post_reports_only_its_share_of_another_calls_pause() {
+    let api = ScriptedSlack::start(|method, nth| match (method, nth) {
+        (POST, 1) => Reply::Throttled,
+        (POST, 2) => Reply::Refused("not_in_channel"),
+        _ => Reply::Taken,
+    });
+    let driver = slack(&api.base).driver();
+    native_join(post_card(&driver, "d0123abc"))
+        .await
+        .expect_err("throttled");
+    tokio::time::advance(PAUSE - Duration::from_secs(2)).await;
+    let tool = delayed_posts(&driver, "post", &[("post", json!({"text": "update"}))]).await;
+    assert_eq!(
+        tool.lines().collect::<Vec<_>>(),
+        [
+            "Slack refused the post (not_in_channel)",
+            "Slack delayed this post by 2 seconds. One longer message gets there sooner than several.",
+            "[exit code: 1]",
+        ]
+    );
 }
 
 #[tokio::test]
@@ -171,12 +225,15 @@ async fn an_answer_stopped_while_it_waits_out_anothers_pause_is_never_sent() {
     };
     let slack = driver.slack().expect("a Slack driver");
     let (thread, reply) = (thread("d0456def"), OutboundReply::text("never sent"));
-    let (answered, ()) = tokio::join!(slack.answer(&thread, reply, &cancellation), stopping);
+    let mut receipt = crate::transport::receipt::Receipt::of(&reply);
+    let mut sent = crate::transport::slack::Sent::new(&mut receipt);
+    let (answered, ()) = tokio::join!(
+        slack.answer(&thread, reply, &cancellation, &mut sent),
+        stopping
+    );
+    assert_eq!(receipt.confirmed(), 0);
     assert!(
-        matches!(
-            answered,
-            Err(TransportError::AnswerStopped { confirmed: 0 })
-        ),
+        matches!(answered, Err(TransportError::AnswerStopped)),
         "{answered:?}"
     );
     pass(PAUSE).await;

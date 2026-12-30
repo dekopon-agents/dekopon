@@ -6,6 +6,7 @@ use crate::{
     body::{BodyReserve, BufferedBody},
 };
 use dekopon_capability::{HttpConstraints, SignedDownload};
+use dekopon_core::SpanOutcome;
 use reqwest::{Method, Url};
 use tokio::time::timeout_at;
 use tracing::Instrument as _;
@@ -56,6 +57,16 @@ pub enum DownloadError {
 }
 
 impl DownloadError {
+    fn span_outcome(self, spool_failure: Option<SpanOutcome>) -> SpanOutcome {
+        match self {
+            Self::Timeout => SpanOutcome::TimedOut,
+            Self::Storage | Self::Incomplete => SpanOutcome::Failed,
+            Self::Internal => spool_failure.unwrap_or(SpanOutcome::Failed),
+            Self::Denied | Self::RedirectRefused => SpanOutcome::RefusedByPolicy,
+            Self::RequestLimit(_) | Self::ResponseTooLarge(_) => SpanOutcome::OverLimit,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Denied => "denied",
@@ -66,17 +77,6 @@ impl DownloadError {
             Self::Incomplete => "incomplete",
             Self::Storage => "storage",
             Self::Internal => "internal",
-        }
-    }
-
-    const fn unanswered(self) -> bool {
-        match self {
-            Self::Timeout | Self::Storage | Self::Internal => true,
-            Self::Denied
-            | Self::RedirectRefused
-            | Self::RequestLimit(_)
-            | Self::ResponseTooLarge(_)
-            | Self::Incomplete => false,
         }
     }
 
@@ -188,8 +188,7 @@ impl Destination {
         } else {
             validator
                 .pinned_client(
-                    &prepared.host,
-                    &prepared.addresses,
+                    &prepared,
                     validator.remaining().map_err(DownloadError::from)?,
                 )
                 .map_err(DownloadError::from)?
@@ -219,7 +218,7 @@ impl BufferedHttpClient {
             headers: vec![],
             body: vec![],
         };
-        self.attempted = true;
+        self.last_outcome = Some(SpanOutcome::RefusedByPolicy);
         let length = match window {
             Window::Tail(length) | Window::Offset { length, .. } => length,
         };
@@ -293,7 +292,12 @@ impl BufferedHttpClient {
         grant.allow_plaintext_loopback = false;
         let mut ceilings = self.ceilings.clone();
         ceilings.non_public_https = std::sync::Arc::new(Vec::new());
-        let mut destination = self.storage_destination(uri, grant, ceilings).await?;
+        let mut destination = self
+            .storage_destination(uri, grant, ceilings)
+            .await
+            .inspect_err(|error| {
+                self.last_outcome = Some(error.span_outcome(None));
+            })?;
         let probe = self
             .fetch_storage(
                 &mut destination,
@@ -446,6 +450,8 @@ impl BufferedHttpClient {
         scan: &mut DownloadScan,
         directory: &AssetDirectory,
     ) -> Result<FetchedRange, DownloadError> {
+        self.last_outcome = Some(SpanOutcome::OutcomeUnknown);
+        self.spool_failure = None;
         let index = self.evidence.len();
         let result = self
             .fetch_storage_checked(destination, expected, scan, directory)
@@ -488,7 +494,7 @@ impl BufferedHttpClient {
     }
 
     fn record_storage_request<T>(
-        &self,
+        &mut self,
         span: &tracing::Span,
         index: usize,
         result: &Result<T, DownloadError>,
@@ -496,7 +502,21 @@ impl BufferedHttpClient {
         let evidence = self.evidence.get(index);
         let failure = result.as_ref().err().copied();
         let outcome = failure.map_or("succeeded", DownloadError::label);
-        span.record("outcome", outcome);
+        self.last_outcome = Some(super::record_http_outcome(
+            span,
+            evidence,
+            failure.map(|error| {
+                // With a grant, only the request byte check denies a range before it is sent.
+                let step =
+                    if error == DownloadError::Denied && evidence.is_none() && self.grant.is_some()
+                    {
+                        SpanOutcome::OverLimit
+                    } else {
+                        error.span_outcome(self.spool_failure)
+                    };
+                (step, outcome)
+            }),
+        ));
         if let Some(evidence) = evidence {
             span.record(
                 "dekopon.http.response.accounted_bytes",
@@ -506,18 +526,13 @@ impl BufferedHttpClient {
         if let Some(error) = failure {
             span.record("error.code", error.label());
         }
-        if failure.is_some_and(DownloadError::unanswered)
-            || super::server_failed(evidence.and_then(|call| call.status))
-        {
-            span.record("otel.status_code", "error");
-        }
         let byte_limit = failure.and_then(DownloadError::byte_limit);
         if let Some(exceeded) = byte_limit {
             span.record("dekopon.http.byte_limit.key", exceeded.key.as_str());
             span.record("dekopon.http.byte_limit.bytes", exceeded.limit);
         }
         span.in_scope(|| {
-            tracing::info!(target: "dekopon_http_host::audit", {
+            tracing::info!(name: "accounting.http.request", target: "dekopon_http_host::audit", {
             audit.event = "accounting.http.request",
             "http.request.method" = evidence.map(|value| value.method.as_str()),
             "server.address" = evidence.map(|value| value.authority.as_str()),
@@ -541,6 +556,7 @@ impl BufferedHttpClient {
     ) -> Result<reqwest::Response, DownloadError> {
         let span = tracing::info_span!(
             "http.request",
+            otel.kind = "client",
             "server.address" = destination.uri.expose().host_str(),
             "http.request.method" = "GET",
             "http.response.status_code" = tracing::field::Empty,
@@ -548,6 +564,7 @@ impl BufferedHttpClient {
             "error.code" = tracing::field::Empty,
             "dekopon.http.byte_limit.key" = tracing::field::Empty,
             "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
+            error.type = tracing::field::Empty,
             outcome = tracing::field::Empty,
             otel.status_code = tracing::field::Empty
         );
@@ -781,11 +798,12 @@ impl BufferedHttpClient {
                 }
                 let clean = scan.location.len().saturating_sub(overlap);
                 scan.location.drain(..clean);
-                let sent = self.sent_secrets();
-                let clean = sent
-                    .scan_stream_chunk(&mut scan.credential, bytes, sent.overlap())
-                    .ok_or(DownloadError::Denied)?;
-                scan.credential.drain(..clean);
+                if self
+                    .sent_secrets()
+                    .scan_stream_chunk(&mut scan.credential, bytes)
+                {
+                    return Err(DownloadError::Denied);
+                }
                 spool = spool
                     .write(bytes.to_vec())
                     .await
@@ -1294,13 +1312,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_storage_range_that_starts_late_or_ends_early_is_incomplete() {
+        for (range, body) in [("1-3/4", "ata"), ("0-2/4", "dat")] {
+            let wire = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{body}"
+            );
+            let server = LoopbackServer::once(wire.as_bytes());
+            let mut parent = BufferedHttpClient::authorized(
+                grant(server.authority()),
+                HttpHostCeilings::default(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let mut target = destination(&server, &parent).await;
+            let root = tempfile::tempdir().unwrap();
+            let fetched = parent
+                .fetch_storage(
+                    &mut target,
+                    Coverage {
+                        start: 0,
+                        end_exclusive: 4,
+                        total: 4,
+                    },
+                    &mut DownloadScan::default(),
+                    &AssetDirectory::new(root.path().to_owned(), 65536),
+                )
+                .await;
+            assert_eq!(fetched.err(), Some(DownloadError::Incomplete), "{range}");
+            assert!(
+                server
+                    .request_text()
+                    .to_ascii_lowercase()
+                    .contains("\r\nrange: bytes=0-3\r\n")
+            );
+            server.join();
+        }
+    }
+
+    #[tokio::test]
     async fn a_storage_5xx_marks_its_request_and_a_404_does_not() {
-        use tracing::instrument::WithSubscriber as _;
-        use tracing_subscriber::layer::SubscriberExt as _;
-        for (status, marked) in [(503, true), (404, false)] {
-            let captured = dekopon_test_support::CaptureLayer::workspace();
-            let subscriber = tracing_subscriber::registry().with(captured.clone());
-            async {
+        for (status, word) in [
+            (503, "failed"),
+            (404, "not_found"),
+            (403, "refused_by_service"),
+            (429, "over_limit"),
+        ] {
+            let (exported, _guard) = dekopon_test_support::ExportedSpans::install();
+            {
                 let server = LoopbackServer::once(
                     format!(
                         "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1330,22 +1388,88 @@ mod tests {
                 assert!(matches!(fetched, Ok(FetchedRange::Status(actual)) if actual == status));
                 server.join();
             }
-            .with_subscriber(subscriber)
+            let span = exported
+                .find("http.request", &[])
+                .expect("HTTP request span");
+            assert_eq!(span.span_kind, opentelemetry::trace::SpanKind::Client);
+            exported.assert_outcome("http.request", word);
+            assert!(
+                exported
+                    .find("http.request", &[("error.type", &status.to_string())])
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_ranges_distinguish_local_limits_redirects_and_missing_answers() {
+        const RANGE: &str = "206 OK\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\n\r\ndata";
+        for (answer, request, response, budget, disk, word) in [
+            (Some(RANGE), 1024, 1024, 5000, 65536, "succeeded"),
+            (Some(RANGE), 1024, 1024, 5000, 1, "over_limit"),
+            (
+                Some("302 Found\r\nContent-Length: 0\r\n\r\n"),
+                1024,
+                1024,
+                5000,
+                65536,
+                "refused_by_policy",
+            ),
+            (Some(RANGE), 1024, 32, 5000, 65536, "over_limit"),
+            (None, 1, 1024, 5000, 65536, "over_limit"),
+            (None, 1024, 1024, 100, 65536, "timed_out"),
+            (None, 1024, 1024, 5000, 65536, "outcome_unknown"),
+        ] {
+            let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
+            let server = answer.map_or_else(LoopbackServer::stalled, |wire| {
+                LoopbackServer::once(format!("HTTP/1.1 {wire}").as_bytes())
+            });
+            let mut limits = grant(server.authority());
+            limits.max_request_bytes = request;
+            limits.max_response_bytes = response;
+            let mut parent = BufferedHttpClient::authorized(
+                limits,
+                HttpHostCeilings::default(),
+                Duration::from_millis(budget),
+            )
+            .unwrap();
+            let mut target = destination(&server, &parent).await;
+            let root = tempfile::tempdir().unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_millis(500),
+                parent.fetch_storage(
+                    &mut target,
+                    Coverage {
+                        start: 0,
+                        end_exclusive: 4,
+                        total: 4,
+                    },
+                    &mut DownloadScan::default(),
+                    &AssetDirectory::new(root.path().to_owned(), disk),
+                ),
+            )
             .await;
-            let marked_spans = captured
-                .records()
-                .into_iter()
-                .filter(|record| {
-                    matches!(
-                        record,
-                        dekopon_test_support::Record::Span {
-                            name: "http.request",
-                            ..
-                        }
-                    ) && record.field("otel.status_code") == Some("error")
-                })
-                .count();
-            assert_eq!(marked_spans > 0, marked, "{}", captured.spans_text());
+            drop(target);
+            match (answer, request, response, budget) {
+                _ if disk == 1 => {
+                    assert_eq!(result.unwrap().err(), Some(DownloadError::Internal));
+                    assert!(parent.asset_over_budget());
+                }
+                (None, 1, _, _) => assert_eq!(result.unwrap().err(), Some(DownloadError::Denied)),
+                (None, _, _, 100) => {
+                    assert_eq!(result.unwrap().err(), Some(DownloadError::Timeout))
+                }
+                (None, ..) => assert!(result.is_err()),
+                (_, _, 32, _) => assert!(matches!(
+                    result,
+                    Ok(Err(DownloadError::ResponseTooLarge(_)))
+                )),
+                (Some(RANGE), ..) => assert!(result.unwrap().is_ok()),
+                (Some(_), ..) => {
+                    assert_eq!(result.unwrap().err(), Some(DownloadError::RedirectRefused))
+                }
+            }
+            spans.assert_outcome("http.request", word);
         }
     }
 
@@ -1550,30 +1674,37 @@ mod tests {
 
     #[tokio::test]
     async fn native_signed_download_requires_its_separate_grant_before_api_egress() {
-        let mut constraints = grant("api.github.com");
-        constraints.signed_download = None;
-        let mut parent = BufferedHttpClient::authorized(
-            constraints,
-            HttpHostCeilings::default(),
-            Duration::from_secs(5),
-        )
-        .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let result = parent
-            .signed_download(
-                "https://api.github.com/repos/owner/repo/actions/jobs/1/logs".to_owned(),
-                Window::Tail(65536),
-                &AssetDirectory::new(root.path().to_owned(), 65536),
+        let directory = AssetDirectory::new(root.path().to_owned(), 65536);
+        for (grant, route) in [
+            (None, "jobs/1/logs"),
+            (Some(SignedDownload::GithubActionsLogsV1), "artifacts/1/zip"),
+        ] {
+            let (uri, ceilings, server) = tls_api(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
             )
             .await;
-        assert_eq!(result.err(), Some(DownloadError::Denied));
-        assert_eq!(parent.calls, 0);
-        assert!(parent.evidence.is_empty());
-        assert!(matches!(
-            parent.policy_violation(),
-            Some(crate::PolicyViolation::Denied(_))
-        ));
+            let mut parent = authenticated_api(&uri, ceilings);
+            parent.grant.as_mut().unwrap().signed_download = grant;
+            let result = parent
+                .signed_download(
+                    uri.replace("jobs/1/logs", route),
+                    Window::Tail(65536),
+                    &directory,
+                )
+                .await;
+            assert_eq!(result.err(), Some(DownloadError::Denied));
+            assert_eq!(parent.calls, 0);
+            assert!(parent.evidence.is_empty());
+            assert!(matches!(
+                parent.policy_violation(),
+                Some(crate::PolicyViolation::Denied(_))
+            ));
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+        }
     }
+
     fn authenticated_api(uri: &str, ceilings: HttpHostCeilings) -> BufferedHttpClient {
         let authority = Url::parse(uri).unwrap().authority().to_owned();
         let credential = BoundCredential::bearer(
@@ -1814,6 +1945,7 @@ mod tests {
         wire.extend_from_slice(&[b'x'; 2 * BUDGET]);
         let (uri, ceilings, _server) = tls_api(wire).await;
         let mut parent = authenticated_api(&uri, ceilings);
+        let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
         let (reserve, reserved) = budgeted(BUDGET);
         parent.set_body_reserve(reserve);
         let root = tempfile::tempdir().unwrap();
@@ -1826,6 +1958,7 @@ mod tests {
             .await;
         assert!(matches!(result, Err(DownloadError::Internal)));
         assert!(reserved.load(Ordering::Relaxed) <= BUDGET);
+        spans.assert_outcome("http.request", "over_limit");
     }
 
     async fn reflected_api(status: u16) -> (Response, Vec<HttpCallEvidence>) {

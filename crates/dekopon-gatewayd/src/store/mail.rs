@@ -215,9 +215,9 @@ impl DurableStore {
         let expired = self.serving(|connection| expire_absent_mail(connection, now, is_good))?;
         for Expired { mailbox, mails } in expired {
             tracing::info!(
-                event = "gateway_mail_expired",
-                mail.to = %mailbox,
-                mail.count = mails,
+                name: "gateway.mail.expired",
+                { mail.to = %mailbox,
+                mail.count = mails },
                 "gateway.mail.expired"
             );
         }

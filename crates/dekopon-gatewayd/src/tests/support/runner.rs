@@ -1,27 +1,22 @@
 use crate::tests::*;
 
-pub(crate) fn liveness_settings(mode: LivenessMode) -> LivenessSettings {
-    LivenessSettings {
-        mode,
-        ..LivenessSettings::default()
+tokio::task_local! {
+    pub(crate) static GATEWAY_STORE: Arc<std::sync::OnceLock<std::sync::Weak<crate::store::DurableStore>>>;
+}
+
+pub(crate) fn observe_store(store: &Arc<crate::store::DurableStore>) {
+    if let Ok(slot) = GATEWAY_STORE.try_with(Arc::clone) {
+        slot.set(Arc::downgrade(store)).unwrap();
     }
 }
 
 pub(crate) fn fixture_liveness() -> BTreeMap<ConversationKind, Arc<ResolvedLiveness>> {
     let liveness = Arc::new(ResolvedLiveness {
         settings: LivenessSettings {
-            mode: LivenessMode::Native,
             working: WorkingReaction::Auto,
             seen: SeenReaction::On,
-            progress: ProgressSurface::Message,
+            progress: ProgressSurface::Off,
             stream: true,
-            cancel_button: true,
-            ..LivenessSettings::default()
-        },
-        keep_alive: KeepAlive {
-            at: vec![Duration::from_secs(3_600)],
-            every: Duration::from_secs(3_600),
-            max: 10,
         },
         ..ResolvedLiveness::default()
     });
@@ -84,6 +79,21 @@ pub(crate) fn metered_runner(
         dekopon_model_token_governor::Metering::system_clock(),
     ));
     Arc::new(runner)
+}
+
+pub(crate) fn model_limit(name: &str, limit: u64) -> Arc<dekopon_model_token_governor::Metering> {
+    use dekopon_model_token_governor::{Budget, MeterSpec, Metering, Tokens, UnixMillis};
+    Arc::new(Metering::new(
+        vec![Budget::for_model(
+            name.into(),
+            &[MeterSpec::Rolling {
+                limit: Tokens(limit),
+                period: Duration::from_secs(5 * 3600),
+            }],
+            UnixMillis::now(),
+        )],
+        Metering::system_clock(),
+    ))
 }
 
 pub(crate) fn serving_threads() -> dekopon_process::ShellThreads {
@@ -155,4 +165,57 @@ pub(crate) async fn native_join<F: std::future::Future>(join: F) -> F::Output {
     drop(joined);
     drop(hold.await);
     output
+}
+
+pub(crate) struct GatewayChild(Option<std::process::Child>);
+
+impl GatewayChild {
+    pub(crate) fn start(path: PathBuf) -> Self {
+        Self::fixture("tests::support::runner::gateway_subprocess", path)
+    }
+
+    pub(crate) fn fixture(test: &str, path: PathBuf) -> Self {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        let child = command
+            .args(["--ignored", "--exact", test])
+            .env("DEKOPON_GATEWAY_TEST_CONFIG", path)
+            // The CI shard reads the parent's stdout as a single libtest run.
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("the fixture gateway subprocess starts");
+        Self(Some(child))
+    }
+
+    pub(crate) fn terminate(mut self) -> std::io::Result<std::process::ExitStatus> {
+        let child = self.0.as_mut().unwrap();
+        child.kill()?;
+        let result = child.wait()?;
+        self.0 = None;
+        Ok(result)
+    }
+}
+
+impl Drop for GatewayChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            if let Err(error) = child.kill() {
+                eprintln!("fixture gateway kill: {error}");
+            }
+            if let Err(error) = child.wait() {
+                eprintln!("fixture gateway wait: {error}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "started by GatewayChild"]
+async fn gateway_subprocess() {
+    let Some(path) = std::env::var_os("DEKOPON_GATEWAY_TEST_CONFIG") else {
+        return;
+    };
+    dekopon_test_support::supply_worker();
+    crate::run(path, futures_util::stream::pending(), Duration::ZERO, 32)
+        .await
+        .unwrap();
 }

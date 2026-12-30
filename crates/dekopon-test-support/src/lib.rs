@@ -1,4 +1,8 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
+#![expect(
+    clippy::expect_used,
+    reason = "this crate provides assertions and fixtures exclusively for tests"
+)]
 #![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,

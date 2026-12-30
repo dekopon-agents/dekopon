@@ -9,6 +9,7 @@ mod parse;
 #[cfg(test)]
 mod tests;
 
+use crate::builtins::text::Regex;
 use crate::interp::telemetry::StageObservation;
 use crate::{builtins::CommandFailure, limits::Budget};
 use dekopon_process::{
@@ -19,7 +20,6 @@ use dekopon_process::{LimitExceeded, ThreadName};
 use eval::{Engine, Flow, Text, Value};
 pub(crate) use lex::Bracket;
 use parse::{Program, Refusal};
-use regex_bites::Regex;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum AwkError {
@@ -30,6 +30,7 @@ pub(crate) enum AwkError {
         expected: String,
     },
     Runtime(RuntimeError),
+    NumberCapacity,
     Limit(LimitExceeded),
 }
 
@@ -97,6 +98,9 @@ impl From<AwkError> for CommandFailure {
             } => Self::usage(syntax_message(line, column, &expected)),
             AwkError::Runtime(RuntimeError { kind, record }) => {
                 Self::usage(format!("{} (record {record})", kind.message()))
+            }
+            AwkError::NumberCapacity => {
+                Self::usage("awk: number exceeds the formatting buffer; use a lower precision")
             }
             AwkError::Limit(limit) => limit.into(),
         }
@@ -266,6 +270,7 @@ pub(crate) fn parse(
                         other @ (AwkError::Refused(_)
                         | AwkError::Syntax { .. }
                         | AwkError::Runtime(_)
+                        | AwkError::NumberCapacity
                         | AwkError::Limit(_)) => other,
                     })?;
                     separators.push((value.clone(), regex));

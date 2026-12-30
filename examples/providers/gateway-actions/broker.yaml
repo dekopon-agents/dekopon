@@ -7,7 +7,7 @@ capabilities:
       gateway-actions.progress: {} # chat-progress TEXT [--eta SECONDS]
       gateway-actions.inspect-agent-config: {} # bounded effective settings for this turn
       gateway-actions.schedule-wake: {} # one-time wake
-      gateway-actions.watch: {} # recheck a read-only script
+      gateway-actions.watch: {}
       gateway-actions.repeat: {}
       gateway-actions.schedule-digest: {} # recurring mapped-space digest
       gateway-actions.check-watch: {} # authorize a saved probe as its owner
@@ -15,5 +15,7 @@ capabilities:
       gateway-actions.list-wakes: {} # list pending wakes in scope
       gateway-actions.cancel-wake: {} # cancel a pending wake in scope
       gateway-actions.subscribe: {} # wake when a pull request's workflow run finishes
-      gateway-actions.list-subscriptions: {} # list followed pull requests in scope
-      gateway-actions.cancel-subscription: {} # stop following a pull request in scope
+      gateway-actions.follow: {}
+      gateway-actions.follow-comments: {}
+      gateway-actions.list-subscriptions: {}
+      gateway-actions.cancel-subscription: {}

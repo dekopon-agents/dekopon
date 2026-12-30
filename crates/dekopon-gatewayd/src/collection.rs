@@ -25,8 +25,27 @@ impl Dispositions {
     }
 
     pub(crate) fn finish(mut self, outcome: MessageOutcome) {
+        let taking = match outcome {
+            MessageOutcome::Steered
+            | MessageOutcome::Answered
+            | MessageOutcome::ReplyFailed
+            | MessageOutcome::Failed
+            | MessageOutcome::Declined => dekopon_telemetry::current_trace_context(),
+            MessageOutcome::Refused
+            | MessageOutcome::Cancelled
+            | MessageOutcome::Unauthorized
+            | MessageOutcome::FollowInactive
+            | MessageOutcome::Queued
+            | MessageOutcome::Busy
+            | MessageOutcome::RouteLost
+            | MessageOutcome::Unrouted => None,
+        };
         for receipt in self.spans.drain(..) {
-            disposition(&receipt, outcome.label());
+            let other = taking.filter(|turn| {
+                dekopon_telemetry::span_trace_context(&receipt)
+                    .is_some_and(|input| input.trace_id != turn.trace_id)
+            });
+            record(&receipt, outcome.label(), other);
         }
     }
 }
@@ -41,6 +60,7 @@ impl Drop for Dispositions {
 
 pub(crate) fn record_received(message: &InboundMessage) {
     tracing::info!(
+        name: "gateway.message.received",
         target: "dekopon_gatewayd::audit",
         { audit.event = "gateway.message.received",
         subject = %message.subject,
@@ -51,10 +71,20 @@ pub(crate) fn record_received(message: &InboundMessage) {
 }
 
 pub(crate) fn disposition(receipt: &tracing::Span, outcome: &'static str) {
+    record(receipt, outcome, None);
+}
+
+fn record(
+    receipt: &tracing::Span,
+    outcome: &'static str,
+    taking: Option<dekopon_telemetry::TraceContextParts>,
+) {
     receipt.in_scope(|| {
         tracing::info!(
-            event = "gateway_input_disposition",
+            name: "gateway.input.disposition",
             outcome,
+            answered_by.trace_id =
+                taking.map(|parts| format!("{:032x}", u128::from_be_bytes(parts.trace_id))),
             "gateway.input.disposition"
         )
     });

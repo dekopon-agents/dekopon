@@ -23,32 +23,39 @@ impl fmt::Display for JobId {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct SubagentHandle(pub u64);
+
+impl fmt::Display for SubagentHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "s{}", self.0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct SubagentId {
     job: JobId,
-    number: u64,
+    handle: SubagentHandle,
 }
 
 impl SubagentId {
     #[must_use]
     pub const fn new(job: JobId, number: u64) -> Self {
-        Self { job, number }
+        Self {
+            job,
+            handle: SubagentHandle(number),
+        }
     }
 
     #[must_use]
     pub const fn job(self) -> JobId {
         self.job
     }
-
-    #[must_use]
-    pub const fn number(self) -> u64 {
-        self.number
-    }
 }
 
 impl fmt::Display for SubagentId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}.{}", self.job, self.number)
+        self.handle.fmt(formatter)
     }
 }
 
@@ -59,6 +66,7 @@ pub enum JobOutcome {
     Cancelled,
     Deadline,
     Killed,
+    Interrupted,
 }
 
 impl JobOutcome {
@@ -70,6 +78,7 @@ impl JobOutcome {
             Self::Cancelled => "cancelled",
             Self::Deadline => "deadline",
             Self::Killed => "killed",
+            Self::Interrupted => "interrupted",
         }
     }
 }
@@ -92,10 +101,189 @@ pub enum JobState {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SubagentTurn(u64);
+
+impl Default for SubagentTurn {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum SubagentLimit {
+    Time,
+    Calls,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SubagentSummary {
+    #[serde(flatten)]
+    pub details: SubagentDetails,
+    #[serde(default)]
+    pub run: u64,
+    pub report: Option<SubagentReport>,
+    pub one_shot: Option<SubagentTurn>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum SubagentReport {
+    Completed(String),
+    Interrupted(String),
+    Unavailable { text: String, reason: String },
+}
+
+impl SubagentSummary {
+    fn key(&self) -> (String, u64) {
+        (self.details.id.clone(), self.run)
+    }
+
+    pub fn for_parent(
+        &self,
+        turn: Option<SubagentTurn>,
+        limit: Option<SubagentLimit>,
+    ) -> impl fmt::Display {
+        fmt::from_fn(move |f| self.write_line(f, turn, limit))
+    }
+
+    fn write_line(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        turn: Option<SubagentTurn>,
+        limit: Option<SubagentLimit>,
+    ) -> fmt::Result {
+        use fmt::Display as _;
+        let Some(report) = &self.report else {
+            return self.details.fmt(f);
+        };
+        let text = match report {
+            SubagentReport::Completed(text)
+            | SubagentReport::Interrupted(text)
+            | SubagentReport::Unavailable { text, .. } => text,
+        };
+        let id = &self.details.id;
+        write!(f, "[{id} {text}")?;
+        self.details.write_unread(f)?;
+        let unavailable = self.details.unavailable.as_deref().or_else(|| {
+            if self.one_shot.is_some() && self.one_shot != turn {
+                return Some("the turn that started this helper ended");
+            }
+            match report {
+                SubagentReport::Unavailable { reason, .. } => Some(reason.as_str()),
+                SubagentReport::Completed(_) | SubagentReport::Interrupted(_) => None,
+            }
+        });
+        match (report, unavailable, limit) {
+            (_, Some(reason), _) => write!(f, " · cannot continue: {reason}")?,
+            (SubagentReport::Interrupted(_), None, None) => write!(
+                f,
+                r#" · dekopon agent message {id} "..." goes on from here"#
+            )?,
+            (SubagentReport::Interrupted(_), None, Some(_))
+            | (SubagentReport::Completed(_) | SubagentReport::Unavailable { .. }, None, _) => {}
+        }
+        f.write_str("]")
+    }
+}
+
+impl fmt::Display for SubagentSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_line(f, self.one_shot, None)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SubagentDetails {
+    pub id: String,
     pub model: String,
-    pub remaining: Duration,
+    pub task: String,
+    pub remaining: Option<Duration>,
+    pub unread: usize,
+    pub unavailable: Option<String>,
+}
+
+#[derive(Debug)]
+enum Note {
+    Live(Arc<dekopon_concurrency::Mutex<SubagentSummary>>),
+    Finished(SubagentSummary),
+}
+
+#[derive(Debug, Default)]
+pub struct SubagentNotes {
+    entries: Vec<Note>,
+    positions: std::collections::BTreeMap<(String, u64), usize>,
+}
+
+impl SubagentNotes {
+    pub fn record(&mut self, note: Arc<dekopon_concurrency::Mutex<SubagentSummary>>) {
+        let id = note.lock().key();
+        self.put(id, Note::Live(note));
+    }
+
+    pub fn update(&mut self, summary: SubagentSummary) {
+        self.put(summary.key(), Note::Finished(summary));
+    }
+
+    fn put(&mut self, id: (String, u64), note: Note) {
+        let position = *self.positions.entry(id).or_insert(self.entries.len());
+        if position == self.entries.len() {
+            self.entries.push(note);
+        } else {
+            self.entries[position] = note;
+        }
+    }
+
+    pub fn collect(&mut self, summaries: &[SubagentSummary]) {
+        for summary in summaries {
+            if !self.positions.contains_key(&summary.key()) {
+                self.update(summary.clone());
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<SubagentSummary> {
+        self.entries
+            .iter()
+            .map(|note| match note {
+                Note::Live(current) => current.lock().clone(),
+                Note::Finished(summary) => summary.clone(),
+            })
+            .collect()
+    }
+}
+
+impl SubagentDetails {
+    fn write_unread(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.unread > 0 {
+            let noun = if self.unread == 1 {
+                "message"
+            } else {
+                "messages"
+            };
+            write!(f, " · {} {noun} unread", self.unread)?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for SubagentDetails {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{} {}", self.id, self.model)?;
+        if let Some(time) = self.remaining {
+            write!(f, " {}s left", time.as_secs())?;
+        }
+        write!(f, " {:?}", self.task)?;
+        self.write_unread(f)?;
+        if let Some(reason) = &self.unavailable {
+            write!(
+                f,
+                " · cannot continue: {reason}. Check its work before starting again."
+            )?;
+        }
+        f.write_str("]")
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

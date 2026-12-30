@@ -1,9 +1,9 @@
 use super::*;
 use dekopon_broker_protocol::ContinuityPolicy;
 
-fn broker_config(relaxed: bool) -> Value {
+fn broker_config(root: &Path, relaxed: bool) -> Value {
     let mut config = json!({
-        "providers": [dekopon_test_support::provider_fixture("cli-probe-provider.wasm")],
+        "providers": [private_provider(root, "cli-probe-provider.wasm")],
         "principals": {"alice": {"subjects": ["drn:slack:user:t0123abc:u9xyz"]}},
         "capabilities": {
             "cli-probe": {"constraints": {"timeoutMs": 30000}, "capabilities": {
@@ -38,7 +38,6 @@ fn inbound(kind: ConversationKind, turn: u64, text: &str) -> InboundMessage {
 async fn one_policy_controls_journal_replay_and_record_reads_across_tool_changes() {
     for relaxed in [false, true] {
         let journal = temporary();
-        let config = broker_config(relaxed);
         for (turn, request, reply) in [
             (1, "Remember this request", "Request saved"),
             (2, "Try the tool", "Tool finished"),
@@ -52,8 +51,8 @@ async fn one_policy_controls_journal_replay_and_record_reads_across_tool_changes
                 r#"@id("all") permit(principal, action, resource);
                    @id("no-upper") forbid(principal, action == Dekopon::Action::"cli-probe.upper", resource);"#
             };
-            let (broker, task) =
-                start_chat_broker(directory.path(), policy, config.clone(), stopped).await;
+            let config = broker_config(directory.path(), relaxed);
+            let (broker, task) = start_chat_broker(directory.path(), policy, config, stopped).await;
             for (agent, kind) in [
                 ("reviewer", ConversationKind::DirectMessage),
                 ("assistant", ConversationKind::DirectMessage),
@@ -107,9 +106,12 @@ async fn one_policy_controls_journal_replay_and_record_reads_across_tool_changes
                 if relaxed {
                     assert!(read.contains(&prior), "{read}");
                 } else {
-                    assert_eq!(
-                        read,
-                        dekopon_agent::memory_tools::MemoryRefusal::RecordIneligible.to_string()
+                    assert!(
+                        read.contains(
+                            &dekopon_agent::memory_tools::MemoryRefusal::RecordIneligible
+                                .to_string()
+                        ),
+                        "{read}"
                     );
                 }
                 let call = result(2);

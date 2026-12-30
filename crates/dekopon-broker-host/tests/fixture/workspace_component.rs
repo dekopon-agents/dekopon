@@ -27,8 +27,6 @@ pub fn wat(writes: Writes) -> String {
         "capabilities": [{
             "id": CAPABILITY,
             "description": "Stages, writes and commits one file",
-            "effect": "local-write",
-            "risk": "Low",
             "inputSchema": {"type": "object"}
         }]
     })

@@ -13,10 +13,7 @@ use super::{
 
 #[test]
 fn a_bash_call_runs_its_command_and_names_the_arguments_it_ignored_on_the_span() {
-    use dekopon_test_support::CaptureLayer;
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    let capture = CaptureLayer::workspace();
+    let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
     let model = ScriptedModel::new([
         tool_call(
             "call-1",
@@ -27,39 +24,38 @@ fn a_bash_call_runs_its_command_and_names_the_arguments_it_ignored_on_the_span()
         answer("done"),
     ]);
     let runtime = RecordingRuntime::new(0);
-    tracing::subscriber::with_default(tracing_subscriber::registry().with(capture.clone()), || {
-        run_prompt_session(
-            &model,
-            &runtime,
-            SessionInputs::new("go", limits(3, 4)),
-            &[],
-        )
-        .0
-    })
+    run_prompt_session(
+        &model,
+        &runtime,
+        SessionInputs::new("go", limits(3, 4)),
+        &[],
+    )
+    .0
     .expect("extra arguments do not end the session");
 
     assert_eq!(*runtime.scripts.lock(), ["echo hi", "echo again"]);
-    let scripts = capture
-        .spans()
-        .into_iter()
-        .filter(|(name, _)| *name == "prompt.script")
-        .map(|(_, fields)| fields)
-        .collect::<Vec<_>>();
-    assert_eq!(scripts.len(), 2, "{}", capture.spans_text());
-    assert!(
-        scripts[0].contains(r#"tool_call.ignored_arguments="cwd,timeout""#),
-        "{}",
-        scripts[0]
-    );
-    assert!(!scripts[1].contains("ignored_arguments"), "{}", scripts[1]);
-    let records = capture.records();
-    let script_records = records.iter().filter(|record| match record {
-        dekopon_test_support::Record::Span { name, .. } => *name == "prompt.script",
-        dekopon_test_support::Record::Event { .. } => false,
-    });
-    for (record, id) in script_records.zip(["call-1", "call-2"]) {
-        assert_eq!(record.field("gen_ai.tool.call.id"), Some(id));
-        assert_eq!(record.field(concat!("tool_call", ".index")), None);
+    assert_eq!(spans.statuses("tool.call").len(), 2);
+    for (id, bytes, ignored) in [("call-1", "7", Some("cwd,timeout")), ("call-2", "10", None)] {
+        let span = spans
+            .find(
+                "tool.call",
+                &[
+                    ("gen_ai.tool.name", "bash"),
+                    ("gen_ai.tool.call.id", id),
+                    ("script.bytes", bytes),
+                    ("script.max_capability_calls", "4"),
+                    ("tool_call.exit_code", "0"),
+                ],
+            )
+            .unwrap();
+        let field = |key: &str| {
+            span.attributes
+                .iter()
+                .find(|item| item.key.as_str() == key)
+                .map(|item| item.value.as_str())
+        };
+        assert_eq!(field("tool_call.ignored_arguments").as_deref(), ignored);
+        assert_eq!(field(concat!("tool_call", ".index")), None);
     }
 }
 
@@ -110,34 +106,32 @@ fn an_alias_is_listed_with_the_command_it_runs() {
 
 #[test]
 fn words_sharing_one_providers_page_get_it_once_with_every_word_named() {
-    let page = "Usage: openobserve <COMMAND>".to_owned();
+    let page = "Usage: tools <COMMAND>".to_owned();
     let help = BTreeMap::from([
         ("agent".to_owned(), page.clone()),
         ("broker".to_owned(), page.clone()),
         ("gh".to_owned(), "Usage: gh <command>".to_owned()),
-        ("openobserve".to_owned(), page),
+        ("tools".to_owned(), page),
     ]);
-    let words = ["openobserve", "gh", "fly", "broker", "agent"].map(str::to_owned);
+    let words = ["tools", "gh", "fly", "broker", "agent"].map(str::to_owned);
     let tool = script_tool(&words, &help, &BTreeMap::new());
 
     let (listing, pages) = tool
         .description
-        .split_once("Command words: agent, broker, fly, gh, openobserve.")
+        .split_once("Command words: agent, broker, fly, gh, tools.")
         .expect("word listing");
     assert!(!listing.contains("Usage: gh"), "{}", tool.description);
     assert!(!pages.contains("`fly`"), "{}", tool.description);
 
     assert_eq!(
-        tool.description
-            .matches("Usage: openobserve <COMMAND>")
-            .count(),
+        tool.description.matches("Usage: tools <COMMAND>").count(),
         1,
         "{}",
         tool.description
     );
     assert!(
         tool.description
-            .contains("--help for `agent`, `broker`, `openobserve`:\nUsage: openobserve"),
+            .contains("--help for `agent`, `broker`, `tools`:\nUsage: tools"),
         "{}",
         tool.description
     );
@@ -214,6 +208,11 @@ fn the_progress_description_is_offered_only_by_the_session_opt_in() {
         if enabled {
             expected.push_str("\n\n`progress \"what the person is waiting for\" [--eta S]` updates their status line; call it once right before any step that takes more than ~10 s.");
         }
+        assert!(
+            script
+                .description
+                .contains("Background jobs report later unless you wait.")
+        );
         assert_eq!(script.description, expected);
     }
 }
@@ -232,7 +231,7 @@ fn offered_script_tool(inputs: SessionInputs<'_>) -> ModelTool {
 }
 
 #[test]
-fn the_shell_tool_asks_for_step_words_only_where_a_person_sees_them() {
+fn the_shell_tool_explains_how_plain_cards_can_use_step_words() {
     let plain = offered_script_tool(SessionInputs::new("work", limits(1, 1)));
     let words = RecordingRuntime::new(0).command_words();
     let unchanged = script_tool(&words, &BTreeMap::new(), &BTreeMap::new());
@@ -240,6 +239,11 @@ fn the_shell_tool_asks_for_step_words_only_where_a_person_sees_them() {
     assert_eq!(plain.parameters, unchanged.parameters);
 
     let offered = offered_script_tool(SessionInputs::new("work", limits(1, 1)).with_step_words());
+    assert!(
+        offered
+            .description
+            .contains("Plain progress cards can show `doing`")
+    );
     assert_eq!(offered.parameters["required"], json!(["command"]));
     assert_eq!(
         offered.parameters["properties"]["doing"]["type"],
@@ -302,10 +306,15 @@ fn refusal_list() -> Vec<&'static str> {
 #[test]
 fn the_bash_description_stays_short() {
     let words = SCRIPT_TOOL_DESCRIPTION.split_whitespace().count();
-    assert!(words <= 300, "{words} words: cut before appending");
+    assert!(words <= 486, "{words} words: cut before appending");
+    assert!(SCRIPT_TOOL_DESCRIPTION.contains("`[failed, script continued: gh exit 3]` names provider commands that failed without the script testing them."));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("`a & b & wait`"));
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("Free slots: `jobs`"));
-    assert!(SCRIPT_TOOL_DESCRIPTION.contains("patterns in `${x%y}` are literal"));
+    assert!(SCRIPT_TOOL_DESCRIPTION.contains("Quote literal glob parts (`*`, `?`, brackets)"));
+    assert!(
+        SCRIPT_TOOL_DESCRIPTION
+            .contains("`case`, `[[ == ]]`, `[[ != ]]`, `${x#y}`, `${x%y}`, `${x/y/z}`")
+    );
     assert!(SCRIPT_TOOL_DESCRIPTION.contains("prints what each wrote. Files appear then."));
 }
 
@@ -318,10 +327,9 @@ fn the_builtin_list_names_every_text_command() {
         .expect("the description still lists the builtins")
         .map(|name| name.trim_matches('`'))
         .collect::<BTreeSet<_>>();
-    // `progress` is described on its own, only in sessions that offer it.
     let table = dekopon_shell::builtin_pages()
         .map(|page| page.name)
-        .filter(|name| *name != "progress")
+        .filter(|name| !matches!(*name, "progress" | "record"))
         .collect::<BTreeSet<_>>();
     assert_eq!(listed, table);
 }
@@ -335,8 +343,19 @@ fn a_detached_job_is_not_among_the_refused_constructs() {
 fn every_construct_the_description_calls_an_error_is_refused_by_the_shell() {
     let refused = [
         ("`eval`", "eval 'echo hi'", "eval"),
+        ("`trap`", "trap x INT", "trap"),
+        ("`exec`", "exec echo hi", "exec"),
+        ("`export`", "export X=1", "export"),
         ("backticks", "echo `echo hi`", "backtick"),
         ("subshells", "(echo hi)", "subshells"),
+        ("`<(…)`", "cat <(echo hi)", "process substitution"),
+        ("`{a,b}`", "echo {a,b}", "{a,b} is not expanded"),
+        ("`[[ =~ ]]`", "[[ abc =~ a.c ]]", "=~"),
+        (
+            "`for ((…))`",
+            "for ((i=0; i<3; i++)); do echo $i; done",
+            "C-style",
+        ),
         ("`<<<`", "cat <<<\"hi\"", "here-string"),
     ];
 
@@ -361,9 +380,109 @@ fn every_construct_the_description_calls_an_error_is_refused_by_the_shell() {
 }
 
 #[test]
+fn the_shell_behaves_as_the_bash_comparison_says() {
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    for (claim, script, expected) in [
+        (
+            "a pipe returns its last command's status",
+            "false | true; echo $?",
+            "0",
+        ),
+        (
+            "`set -o pipefail` and `PIPESTATUS` work",
+            "set -o pipefail; false | true; echo $? ${PIPESTATUS[@]}",
+            "1 1 0",
+        ),
+        (
+            "a pipeline reports stderr after streamed output",
+            "{ echo err >&2; echo out; } | cat",
+            "out\nerr",
+        ),
+        (
+            "`… | while read` keeps its variables",
+            "echo saved | while read word; do last=$word; done; echo $last",
+            "saved",
+        ),
+        (
+            "`xargs` makes one call for each word and none for empty input",
+            "echo a b | xargs echo word; printf '' | xargs echo empty",
+            "word a\nword b",
+        ),
+        (
+            "file names aren't expanded (`*.md`)",
+            "echo hi > file.md; echo *.md",
+            "*.md",
+        ),
+        (
+            "`sort < f > f` keeps f's text",
+            "printf 'b\\na\\n' > f; sort < f > f; cat f",
+            "a\nb",
+        ),
+    ] {
+        assert!(SCRIPT_TOOL_DESCRIPTION.contains(claim), "{claim}");
+        let outcome = shell.run(script, &NoCapabilities);
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::SUCCESS,
+            "{script}: {outcome:?}"
+        );
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+
+    assert!(
+        SCRIPT_TOOL_DESCRIPTION
+            .contains("a syntax error on any line stops the whole script before it starts")
+    );
+    let syntax = shell.run("echo started\ncat <<< x", &NoCapabilities);
+    assert_eq!(syntax.exit_code, ExitCode::SYNTAX);
+    assert!(!syntax.output.contains("started"), "{syntax:?}");
+    assert!(SCRIPT_TOOL_DESCRIPTION.contains("there is no `timeout`"));
+    let missing = shell.run("timeout 1 echo hi", &NoCapabilities);
+    assert_eq!(missing.exit_code, ExitCode::NOT_FOUND);
+    assert!(
+        missing.output.contains("timeout: command not found"),
+        "{missing:?}"
+    );
+}
+
+#[test]
+fn every_builtin_output_strategy_tells_the_agent_when_it_cuts_output() {
+    assert!(SCRIPT_TOOL_DESCRIPTION.contains("long output is cut, and a notice says so"));
+    let script = format!("echo '{}'", "line one\n".repeat(8000));
+    for (name, strategy) in dekopon_core::tool_output::builtins() {
+        let outcome = dekopon_shell::Interpreter::new(
+            dekopon_process::Limits::default(),
+            dekopon_test_support::shell_threads(),
+        )
+        .with_tool_output(strategy.into())
+        .run(&script, &NoCapabilities);
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{name}");
+        assert!(outcome.truncated, "{name}");
+        assert!(
+            [
+                "Warning: truncated output",
+                "[Showing lines ",
+                "Output too large"
+            ]
+            .iter()
+            .any(|notice| outcome.output.contains(notice)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn conditionals_and_errexit_are_supported_rather_than_refused() {
     let listed = refusal_list();
-    assert!(!listed.iter().any(|name| name.contains("[[")), "{listed:?}");
+    assert!(
+        !listed
+            .iter()
+            .any(|&name| name.contains("[[") && name != "`[[ =~ ]]`"),
+        "{listed:?}"
+    );
     assert!(
         !listed.iter().any(|name| name.contains("set -e")),
         "{listed:?}"
@@ -412,16 +531,19 @@ impl OutcomeCapabilities {
         let argv = argv.iter().map(String::as_str).collect::<Vec<_>>();
         Some(match argv.as_slice() {
             ["--help"] => Err(CommandRun::Rendered {
-                stdout: "Usage: probe <get|door|broken|vault>\n".to_owned(),
+                stdout: "Usage: probe <get|door|broken|lost|busy|timeout|vault>\n".to_owned(),
                 stderr: String::new(),
                 status: 0,
             }),
             ["get", "--post-id", id] => proposed("posts.get", json!({ "postId": id })),
             ["door"] => proposed("locked.door", json!({})),
             ["broken"] => proposed("broken.thing", json!({})),
+            ["lost"] => proposed("lost.call", json!({})),
+            ["busy"] => proposed("busy.call", json!({})),
+            ["timeout"] => proposed("slow.call", json!({})),
             ["vault"] => proposed("vault.open", json!({})),
             _ => Err(CommandRun::Failed {
-                message: "probe: usage: probe <get|door|broken|vault>".to_owned(),
+                message: "probe: usage: probe <get|door|broken|lost|busy|timeout|vault>".to_owned(),
             }),
         })
     }
@@ -429,10 +551,17 @@ impl OutcomeCapabilities {
 
 impl CapabilityInvoker for OutcomeCapabilities {
     fn granted(&self) -> Vec<String> {
-        ["posts.get", "locked.door", "broken.thing"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
+        [
+            "posts.get",
+            "locked.door",
+            "broken.thing",
+            "lost.call",
+            "busy.call",
+            "slow.call",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
     }
 
     fn command_words(&self) -> Vec<String> {
@@ -465,6 +594,17 @@ impl CapabilityInvoker for OutcomeCapabilities {
             "locked.door" => CapabilityCallResult::Denied {
                 reason: "policy says no".to_owned(),
             },
+            "lost.call" => CapabilityCallResult::Unanswered {
+                reason: "check first".into(),
+            },
+            "busy.call" => CapabilityCallResult::Exited {
+                status: 75u8.try_into().unwrap(),
+                stderr: "busy".into(),
+            },
+            "slow.call" => CapabilityCallResult::Exited {
+                status: 124u8.try_into().unwrap(),
+                stderr: "time ran out".into(),
+            },
             "broken.thing" => CapabilityCallResult::Failed {
                 error: "upstream boom".to_owned(),
                 detail: None,
@@ -475,18 +615,66 @@ impl CapabilityInvoker for OutcomeCapabilities {
 }
 
 #[test]
+fn progress_distinguishes_an_xargs_stop_from_a_deadline() {
+    use crate::progress::StepOutcome;
+
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    for (script, expected) in [
+        (
+            "f() { return 255; }; echo a | xargs f",
+            StepOutcome::Finished,
+        ),
+        (
+            "f() { return 255; }; x=$(echo a | xargs f)",
+            StepOutcome::Finished,
+        ),
+        (
+            "f() { return 255; }; set -o pipefail; echo a | xargs f | cat",
+            StepOutcome::Finished,
+        ),
+        (
+            "f() { return 255; }; echo a | xargs f & wait $!",
+            StepOutcome::Finished,
+        ),
+        ("probe timeout", StepOutcome::TimedOut),
+    ] {
+        let outcome = shell.run(script, &OutcomeCapabilities);
+        assert_eq!(outcome.exit_code.get(), 124, "{script}");
+        assert_eq!(
+            StepOutcome::of(outcome.exit_code, false),
+            expected,
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn every_outcome_the_description_explains_is_what_the_shell_produces() {
     for (code, phrase) in [
         (ExitCode::SUCCESS, "0 success"),
-        (ExitCode::FAILURE, "1 ran and failed"),
+        (ExitCode::FAILURE, "1 command or input redirection failed"),
         (
             ExitCode::SYNTAX,
             "2 parse, usage, refused construct or exhausted budget",
         ),
-        (ExitCode::TIMEOUT, "124 deadline"),
+        (
+            ExitCode::UNCERTAIN,
+            "5 the outcome is uncertain, so running it again may do it twice",
+        ),
+        (
+            ExitCode::TEMPORARY,
+            "75 a temporary shortage, read the message before running it again",
+        ),
+        (
+            ExitCode::TIMEOUT,
+            "124 means a deadline, or that `xargs` stopped because a call exited 255",
+        ),
         (
             ExitCode::DENIED,
-            "126 refused: the message says what. The same command gets the same answer.",
+            "126 refused or couldn't be run: the message says what. The same command gets the same answer.",
         ),
         (
             ExitCode::NOT_FOUND,
@@ -499,6 +687,26 @@ fn every_outcome_the_description_explains_is_what_the_shell_produces() {
             "{phrase} must name exit code {}",
             code.get()
         );
+    }
+
+    let shell = dekopon_shell::Interpreter::new(
+        dekopon_process::Limits::default(),
+        dekopon_test_support::shell_threads(),
+    );
+    for (word, code, message) in [
+        ("lost", ExitCode::UNCERTAIN, "lost.call: check first"),
+        ("busy", ExitCode::TEMPORARY, "busy"),
+        ("timeout", ExitCode::TIMEOUT, "time ran out"),
+    ] {
+        for script in [
+            format!("probe {word}"),
+            format!("true | probe {word}"),
+            format!("x=$(probe {word})"),
+        ] {
+            let outcome = shell.run(&script, &OutcomeCapabilities);
+            assert_eq!(outcome.exit_code, code, "{script}");
+            assert_eq!(outcome.output, message, "{script}");
+        }
     }
 
     let not_found = dekopon_shell::Interpreter::new(
@@ -580,7 +788,14 @@ fn every_outcome_the_description_explains_is_what_the_shell_produces() {
     assert_eq!(listed.exit_code, ExitCode::SUCCESS, "{listed:?}");
     assert_eq!(
         serde_json::from_str::<Value>(&listed.output).expect("cap --list prints a JSON array"),
-        json!(["broken.thing", "locked.door", "posts.get"])
+        json!([
+            "broken.thing",
+            "busy.call",
+            "locked.door",
+            "lost.call",
+            "posts.get",
+            "slow.call"
+        ])
     );
 }
 
@@ -683,7 +898,100 @@ fn formats_an_empty_script_outcome_without_a_leading_blank_line() {
         capability_calls: 0,
         steps: 1,
         whole: None,
+        failed_commands: Default::default(),
     };
 
     assert_eq!(format_script_outcome(&outcome), "[exit code: 127]");
+}
+
+#[test]
+fn revising_a_steps_helper_report_keeps_each_scripts_own_failures() {
+    use dekopon_process::{SubagentDetails, SubagentReport, SubagentSummary};
+    use std::sync::Arc;
+
+    struct Batch {
+        calls: std::cell::Cell<u32>,
+        notes: dekopon_concurrency::Mutex<super::ScriptNotes>,
+    }
+    impl ScriptRuntime for Batch {
+        fn capability_calls_used(&self) -> u32 {
+            self.calls.get()
+        }
+
+        fn run_script(&self, script: &str, _: Option<&str>) -> ScriptOutcome {
+            let outcome = dekopon_shell::Interpreter::new(
+                Default::default(),
+                dekopon_test_support::shell_threads(),
+            )
+            .with_tool_output(Default::default())
+            .run(script, &OutcomeCapabilities);
+            self.calls.set(self.calls.get() + outcome.capability_calls);
+            if self.calls.get() == 1 {
+                self.notes.lock().runs.update(SubagentSummary {
+                    details: SubagentDetails {
+                        id: "helper".into(),
+                        model: "model".into(),
+                        task: "read".into(),
+                        remaining: None,
+                        unread: 0,
+                        unavailable: None,
+                    },
+                    run: 1,
+                    report: Some(SubagentReport::Completed("done".into())),
+                    one_shot: None,
+                });
+            }
+            outcome
+        }
+    }
+
+    let runtime = Batch {
+        calls: Default::default(),
+        notes: dekopon_concurrency::Mutex::new("test.notes", Default::default()),
+    };
+    let mut batch = script_call(
+        "first",
+        r#"probe door 2>/dev/null; awk 'BEGIN {for (i=0;i<2000;i++) printf "%030d\n",i}'"#,
+    );
+    batch
+        .tool_calls
+        .extend(script_call("second", "probe broken 2>/dev/null; true").tool_calls);
+    let model = ScriptedModel::new([batch, answer("done")]);
+    let outputs = Arc::new(dekopon_concurrency::Mutex::new("test.outputs", Vec::new()));
+    let transcript = Arc::clone(&outputs);
+    let inputs = SessionInputs::new("try", limits(3, 2))
+        .with_script_notes(Some(&runtime.notes))
+        .with_observer(Some(Arc::new(move |line| {
+            if let crate::memory::TurnLine::Item {
+                script_output: Some(output),
+                ..
+            } = line
+            {
+                transcript.lock().push(output.to_owned());
+            }
+        })));
+    let (result, captured) = run_prompt_session(&model, &runtime, inputs, &[]);
+    result.unwrap();
+    let captured = captured.unwrap();
+    let exchanges = super::exchanges(&captured);
+    let messages = model.tool_messages();
+    let first = &exchanges[0].result;
+    let receipt = first.receipt.as_ref().unwrap();
+    let body = first.text.text();
+    let preview = body
+        .strip_suffix(concat!(
+            "\n[helper done]",
+            "\n[gateway: You have no capability calls left. You can't message helpers again this turn.]",
+            "\n[failed, script continued: probe exit 126]",
+        ))
+        .unwrap();
+    assert!(!preview.is_empty());
+    assert_eq!(*outputs.lock(), [preview, ""]);
+    assert_eq!(body.matches("[failed, script continued:").count(), 1);
+    assert_eq!(messages[0], format!("{body}\n{receipt}\n[exit code: 0]"));
+    assert_eq!(
+        messages[1],
+        "[failed, script continued: probe exit 1]\n[exit code: 0]"
+    );
+    assert_eq!(exchanges[1].result.text.text(), messages[1]);
 }

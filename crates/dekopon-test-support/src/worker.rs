@@ -45,7 +45,11 @@ fn worker_program() -> PathBuf {
         std::fs::set_permissions(worker.path(), std::fs::Permissions::from_mode(0o700))
             .expect("the worker is executable");
         let path = program.with_extension("worker");
-        worker.persist(&path).expect("the worker is in place");
+        // Linux refuses exec while the publisher still has the renamed file open for writing.
+        worker
+            .into_temp_path()
+            .persist(&path)
+            .expect("the worker is in place");
         path
     });
     WORKER.clone()

@@ -9,7 +9,10 @@
     )
 )]
 pub mod asset;
+mod aws;
 mod body;
+mod exchange;
+pub use exchange::{ExchangeLogin, TokenExchange};
 mod login;
 mod signed_download;
 mod stream;
@@ -43,11 +46,12 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use body::BufferedBody;
 use dekopon_capability::{
-    ChatSlotValues, HttpConstraints, HttpConstraintsError, HttpPathRule, PathSegment,
-    SecretUseGrant,
+    ChatSlotValues, HostScope, HttpConstraints, HttpConstraintsError, PathSegment, SecretUseGrant,
+    is_destination_scope, is_dns_hostname,
 };
 use dekopon_core::{
     MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail, Redacted, SecretBytes, SecretSinkKind,
+    SpanOutcome,
 };
 use reqwest::{
     Method, Url,
@@ -288,9 +292,15 @@ fn traced_destination(uri: &str) -> (Option<String>, String) {
 pub enum PolicyViolation {
     Denied(Box<RequestDenial>),
     RedirectRefused,
-    HostCallLimit { max_requests: Option<u32> },
+    HostCallLimit {
+        max_requests: Option<u32>,
+    },
     InvalidHttpRequest,
     ByteLimit(Option<ByteLimitExceeded>),
+    WriteResponseTooLarge {
+        exceeded: ByteLimitExceeded,
+        target: String,
+    },
     Login(Box<UnusableLogin>),
 }
 
@@ -343,13 +353,26 @@ impl fmt::Display for ByteLimitExceeded {
 }
 
 impl PolicyViolation {
+    #[must_use]
+    pub const fn span_outcome(&self) -> SpanOutcome {
+        match self {
+            Self::Login(_) => SpanOutcome::Failed,
+            Self::ByteLimit(_)
+            | Self::WriteResponseTooLarge { .. }
+            | Self::HostCallLimit { .. } => SpanOutcome::OverLimit,
+            Self::Denied(_) | Self::RedirectRefused | Self::InvalidHttpRequest => {
+                SpanOutcome::RefusedByPolicy
+            }
+        }
+    }
+
     pub const fn label(&self) -> &'static str {
         match self {
             Self::Denied(denial) => denial.label(),
             Self::RedirectRefused => "redirect-refused",
             Self::HostCallLimit { .. } => "host-call-limit",
             Self::InvalidHttpRequest => "invalid-http-request",
-            Self::ByteLimit(_) => "byte-limit",
+            Self::ByteLimit(_) | Self::WriteResponseTooLarge { .. } => "byte-limit",
             Self::Login(failure) => failure.code,
         }
     }
@@ -408,6 +431,7 @@ pub struct HttpError {
     pub code: ErrorCode,
     pub message: String,
     pub byte_limit: Option<ByteLimitExceeded>,
+    body_refused: Option<BodyRefused>,
     request_limit: Option<u32>,
     transport_cause: Option<String>,
     refusal: Option<RequestRefusal>,
@@ -535,6 +559,8 @@ impl NonPublicHttpsAuthority {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoopbackHttpsPin {
+    #[cfg(feature = "native-test")]
+    pub dns_names: Vec<String>,
     authority: String,
     address: SocketAddr,
     ca_pem: Vec<u8>,
@@ -554,6 +580,8 @@ impl LoopbackHttpsPin {
             return Err("test pin requires an exact loopback HTTPS authority and CA");
         }
         Ok(Self {
+            #[cfg(feature = "native-test")]
+            dns_names: Vec::new(),
             authority: target.authority,
             address,
             ca_pem,
@@ -570,8 +598,33 @@ pub struct HttpHostCeilings {
     pub max_header_bytes: usize,
     pub plaintext_hosts: PlaintextHosts,
     pub extra_ca_bundles: Arc<Vec<Vec<u8>>>,
+    pub host_ca_bundles: Arc<BTreeMap<String, Vec<u8>>>,
     pub non_public_https: Arc<Vec<NonPublicHttpsAuthority>>,
     pub loopback_https_pin: Option<LoopbackHttpsPin>,
+}
+
+impl HttpHostCeilings {
+    fn with_roots(
+        &self,
+        mut builder: reqwest::ClientBuilder,
+        authority: &str,
+        pinned_ca: Option<&[u8]>,
+    ) -> Result<reqwest::ClientBuilder, HttpError> {
+        for pem in self
+            .extra_ca_bundles
+            .iter()
+            .chain(self.host_ca_bundles.get(authority))
+            .map(Vec::as_slice)
+            .chain(pinned_ca)
+        {
+            for cert in reqwest::Certificate::from_pem_bundle(pem)
+                .map_err(|_error| http_error(ErrorCode::Denied, "invalid configured CA bundle"))?
+            {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        Ok(builder)
+    }
 }
 
 impl Default for HttpHostCeilings {
@@ -584,6 +637,7 @@ impl Default for HttpHostCeilings {
             max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
             plaintext_hosts: PlaintextHosts::default(),
             extra_ca_bundles: Arc::new(Vec::new()),
+            host_ca_bundles: Arc::default(),
             non_public_https: Arc::new(Vec::new()),
             loopback_https_pin: None,
         }
@@ -592,6 +646,10 @@ impl Default for HttpHostCeilings {
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum ConfigurationError {
+    #[error("expected an exact HTTPS host or host:port")]
+    InvalidAuthority,
+    #[error("could not parse HTTPS authority: {reason}")]
+    AuthorityParse { reason: String },
     #[error("HTTP host ceiling {field} must be greater than zero")]
     ZeroCeiling { field: &'static str },
     #[error("HTTP authorization is not exact: {source}")]
@@ -667,69 +725,50 @@ pub type AssertionIssuer = Arc<
     dyn Fn(&str, std::ops::Range<u64>, Option<[u8; 32]>) -> Option<Redacted<String>> + Send + Sync,
 >;
 
+pub type SiteIssuer = Arc<
+    dyn Fn(String) -> futures_util::future::BoxFuture<'static, Result<SecretBytes, UnusableLogin>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+enum BearerIssuer {
+    Control {
+        issue: AssertionIssuer,
+        exchange: Option<ExchangeLogin>,
+    },
+    Site(SiteIssuer),
+}
+
 #[derive(Clone)]
 struct HttpAssertion {
     scope: AssertionScope,
-    issue: AssertionIssuer,
+    issuer: BearerIssuer,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AssertionScope {
-    method: Method,
-    path: HttpPathRule,
-}
-
-impl AssertionScope {
-    fn carries_body(&self) -> bool {
-        self.method != Method::GET
-    }
-
-    fn permits(&self, request: &PreparedRequest, streamed: bool) -> bool {
-        request.method == self.method
-            && request.url.scheme() == "https"
-            && self.path.matches(request.url.path())
-            && request.url.query().is_none()
-            && !streamed
-            && (self.carries_body() || request.body.is_empty())
-    }
+    aws: Option<aws::Scope>,
+    may_write: bool,
 }
 
 impl TryFrom<&SecretUseGrant> for AssertionScope {
     type Error = ConfigurationError;
 
     fn try_from(grant: &SecretUseGrant) -> Result<Self, ConfigurationError> {
-        let Some((method, path)) = attested_scope(&grant.allowed_methods, &grant.allowed_paths)
-        else {
+        if grant.sink != SecretSinkKind::HttpBearer {
             return Err(ConfigurationError::InvalidCredential {
-                reason: "an attested bearer requires one exact GET or PATCH, or one segment-prefix POST",
-            });
-        };
-        if grant.sink != SecretSinkKind::HttpBearer || grant.allow_query {
-            return Err(ConfigurationError::InvalidCredential {
-                reason: "an attested bearer requires an httpBearer sink without a query",
+                reason: "an attested bearer requires an httpBearer sink",
             });
         }
         Ok(Self {
-            method,
-            path: path.clone(),
+            aws: None,
+            may_write: grant
+                .allowed_methods
+                .iter()
+                .any(|method| !matches!(method.as_str(), "GET" | "HEAD")),
         })
     }
-}
-
-fn attested_scope<'a>(
-    methods: &[String],
-    paths: &'a [HttpPathRule],
-) -> Option<(Method, &'a HttpPathRule)> {
-    let ([method], [path]) = (methods, paths) else {
-        return None;
-    };
-    let method = match (method.as_str(), path) {
-        ("GET", HttpPathRule::Exact { .. }) => Method::GET,
-        ("PATCH", HttpPathRule::Exact { .. }) => Method::PATCH,
-        ("POST", HttpPathRule::SegmentPrefix { .. }) => Method::POST,
-        _ => return None,
-    };
-    Some((method, path))
 }
 
 #[derive(Clone)]
@@ -791,9 +830,10 @@ impl BoundCredential {
         if destinations.is_empty() {
             return Err(invalid("at least one destination is required"));
         }
-        if !destinations
-            .iter()
-            .all(|destination| is_destination_scope(destination))
+        if HostScope::Exact
+            .invalid_destinations(&destinations)
+            .next()
+            .is_some()
         {
             return Err(invalid(
                 "destinations must be host or host:port authorities",
@@ -818,11 +858,27 @@ impl BoundCredential {
         grant: &SecretUseGrant,
         scope: AssertionScope,
         issue: AssertionIssuer,
+        exchange: Option<ExchangeLogin>,
     ) -> Self {
+        Self::signed_bearer(grant, scope, BearerIssuer::Control { issue, exchange })
+    }
+
+    pub fn site_bearer(
+        grant: &SecretUseGrant,
+        issue: SiteIssuer,
+    ) -> Result<Self, ConfigurationError> {
+        Ok(Self::signed_bearer(
+            grant,
+            AssertionScope::try_from(grant)?,
+            BearerIssuer::Site(issue),
+        ))
+    }
+
+    fn signed_bearer(grant: &SecretUseGrant, scope: AssertionScope, issuer: BearerIssuer) -> Self {
         Self {
             header_name: AUTHORIZATION,
             header_value: Redacted::new(String::new()),
-            assertion: Some(HttpAssertion { scope, issue }),
+            assertion: Some(HttpAssertion { scope, issuer }),
             companion_header: None,
             destinations: grant.allowed_hosts.clone(),
             secret_binding: Some(SecretBindingIdentity {
@@ -834,30 +890,83 @@ impl BoundCredential {
         }
     }
 
-    fn sign_assertion(
+    async fn authorize(
         &mut self,
-        request: &PreparedRequest,
+        request: &mut PreparedRequest,
         remaining: Duration,
+        ceilings: &HttpHostCeilings,
     ) -> Result<(), HttpError> {
-        let Some(assertion) = &self.assertion else {
+        let Some(assertion) = &mut self.assertion else {
+            let (name, value) = self.render()?;
+            request.headers.insert(name, value);
             return Ok(());
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_error| http_error(ErrorCode::Internal, "assertion clock is unavailable"))?;
-        let body_sha256 = assertion
-            .scope
-            .carries_body()
-            .then(|| Sha256::digest(&request.body).into());
-        let token = (assertion.issue)(
-            &request.url.origin().ascii_serialization(),
-            now.as_secs()..now.saturating_add(remaining).as_secs(),
-            body_sha256,
-        )
-        .ok_or_else(|| http_error(ErrorCode::Denied, "could not issue an attested bearer"))?;
-        self.header_value = Redacted::new(format!("Bearer {}", token.expose()));
-        self.echo_values
-            .push(SecretBytes::new(token.into_inner().into_bytes()));
+        let token = match &mut assertion.issuer {
+            BearerIssuer::Site(issue) => {
+                let origin = request.url.origin().ascii_serialization();
+                timeout(
+                    remaining,
+                    dekopon_concurrency::wait("http.site_login", issue(origin)),
+                )
+                .await
+                .map_err(|_elapsed| http_error(ErrorCode::Timeout, "site login timed out"))?
+                .map_err(|failure| {
+                    login::refused(LoginRefusal::Failed(failure), AskedScope::new(request))
+                })?
+            }
+            BearerIssuer::Control { issue, exchange } => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_error| {
+                        http_error(ErrorCode::Internal, "assertion clock is unavailable")
+                    })?;
+                let body_sha256 = (assertion.scope.aws.is_none() && !request.body.is_empty())
+                    .then(|| Sha256::digest(&request.body).into());
+                let audience = exchange.as_ref().map_or_else(
+                    || request.url.origin().ascii_serialization(),
+                    ExchangeLogin::audience,
+                );
+                let token = issue(
+                    &audience,
+                    now.as_secs()..now.saturating_add(remaining).as_secs(),
+                    body_sha256,
+                )
+                .ok_or_else(|| {
+                    http_error(ErrorCode::Denied, "could not issue an attested bearer")
+                })?;
+                let token = match exchange {
+                    Some(exchange) => exchange.token(&token, request, ceilings, remaining).await?,
+                    None => exchange::Login::Bearer(token),
+                };
+                match (&assertion.scope.aws, token) {
+                    (Some(scope), exchange::Login::Role(credentials)) => {
+                        return scope.inject(
+                            request,
+                            credentials.into_inner(),
+                            &mut self.echo_values,
+                            SystemTime::now(),
+                        );
+                    }
+                    (None, exchange::Login::Bearer(token)) => {
+                        SecretBytes::new(token.into_inner().into_bytes())
+                    }
+                    (Some(_), exchange::Login::Bearer(_)) | (None, exchange::Login::Role(_)) => {
+                        return Err(http_error(
+                            ErrorCode::Denied,
+                            "credential exchange does not match the login sink",
+                        ));
+                    }
+                }
+            }
+        };
+        let text = std::str::from_utf8(token.expose()).map_err(|error| {
+            tracing::debug!(name: "signed.bearer.invalid", %error, "signed.bearer.invalid");
+            http_error(ErrorCode::Internal, "could not render a signed bearer")
+        })?;
+        self.header_value = Redacted::new(format!("Bearer {text}"));
+        self.echo_values.push(token);
+        let (name, value) = self.render()?;
+        request.headers.insert(name, value);
         Ok(())
     }
 
@@ -985,20 +1094,16 @@ impl BoundCredential {
         })
     }
 
-    #[must_use]
-    pub fn destinations(&self) -> &[String] {
-        &self.destinations
-    }
-
-    #[must_use]
-    pub fn covers(&self, allowed_host: &str) -> bool {
-        destinations_cover(&self.destinations, allowed_host)
-    }
-
     fn matches(&self, host: &str, port: u16, scheme: &str) -> bool {
+        let matches = match self.assertion.as_ref().map(|assertion| &assertion.issuer) {
+            Some(BearerIssuer::Site(_)) if !self.pushes_egress() => authority_matches,
+            Some(BearerIssuer::Site(_) | BearerIssuer::Control { .. }) | None => {
+                exact_authority_matches
+            }
+        };
         self.destinations
             .iter()
-            .any(|destination| authority_matches(destination, host, port, scheme))
+            .any(|destination| matches(destination, host, port, scheme))
     }
 
     pub fn with_egress_push(
@@ -1118,14 +1223,13 @@ impl<'a> SentSecrets<'a> {
             .any(|secret| contains_bytes(bytes, secret.expose()))
     }
 
-    fn scan_stream_chunk(
-        self,
-        window: &mut Vec<u8>,
-        bytes: &[u8],
-        overlap: usize,
-    ) -> Option<usize> {
+    fn scan_stream_chunk(self, window: &mut Vec<u8>, bytes: &[u8]) -> bool {
         window.extend_from_slice(bytes);
-        (!self.within(window)).then(|| window.len() - window.len().min(overlap))
+        if self.within(window) {
+            return true;
+        }
+        window.drain(..window.len().saturating_sub(self.overlap()));
+        false
     }
 
     fn overlap(self) -> usize {
@@ -1152,21 +1256,6 @@ pub fn destinations_cover(destinations: &[String], allowed_host: &str) -> bool {
         .any(|destination| destination.trim().to_ascii_lowercase() == allowed)
 }
 
-fn is_destination_scope(value: &str) -> bool {
-    !value.is_empty()
-        && value.trim() == value
-        && !value
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-        && !value.contains(['/', '?', '#', '@', '*'])
-}
-
-#[derive(Clone, Debug)]
-pub struct EgressReturnCapture {
-    pub call: usize,
-    pub value: SecretBytes,
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct HttpCallEvidence {
@@ -1186,6 +1275,24 @@ pub struct HttpCallEvidence {
     pub usage: Option<HttpUsage>,
 }
 
+impl HttpCallEvidence {
+    #[must_use]
+    pub fn is_write(&self) -> bool {
+        !matches!(self.method.as_str(), "GET" | "HEAD")
+    }
+
+    #[must_use]
+    pub fn write_target(&self) -> Option<String> {
+        self.is_write().then(|| {
+            let host = self
+                .authority
+                .strip_suffix(":443")
+                .unwrap_or(&self.authority);
+            format!("{} to {host}", self.method)
+        })
+    }
+}
+
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_false(value: &bool) -> bool {
     !*value
@@ -1195,7 +1302,7 @@ fn contains_bytes(bytes: &[u8], value: &[u8]) -> bool {
     !value.is_empty() && bytes.windows(value.len()).any(|window| window == value)
 }
 
-fn secret_raw_path_is_ambiguous(uri: &str) -> bool {
+fn secret_raw_path_is_ambiguous(uri: &str, assertion: Option<&AssertionScope>) -> bool {
     let Some((_, authority_and_path)) = uri.split_once("://") else {
         return true;
     };
@@ -1207,7 +1314,11 @@ fn secret_raw_path_is_ambiguous(uri: &str) -> bool {
         .map_or("/", |index| &authority_and_path[index..]);
     let raw_path = raw_path.split_once('?').map_or(raw_path, |(path, _)| path);
     let raw_path = raw_path.split_once('#').map_or(raw_path, |(path, _)| path);
-    raw_path.contains('%')
+    let aws = assertion.is_some_and(|scope| scope.aws.is_some());
+    raw_path
+        .split('%')
+        .skip(1)
+        .any(|rest| !aws || !rest.starts_with("20"))
         || raw_path.contains("//")
         || raw_path
             .split('/')
@@ -1244,15 +1355,14 @@ pub struct BufferedHttpClient {
     deadline: Instant,
     calls: u32,
     secret_injections: BTreeMap<String, u32>,
-    attempted: bool,
+    last_outcome: Option<SpanOutcome>,
     policy_violation: Option<PolicyViolation>,
     asset_over_budget: bool,
-    asset_spool_failed: bool,
+    spool_failure: Option<SpanOutcome>,
     evidence: Vec<HttpCallEvidence>,
     // The address a templated request asked for, until its span records that or the rebuilt one.
     asked_url: Option<String>,
     usage_format: Option<UsageFormat>,
-    egress_returns: Vec<EgressReturnCapture>,
     resolved: HashMap<String, Vec<SocketAddr>>,
     pinned_client: Option<PinnedClient>,
     #[cfg(feature = "native-test")]
@@ -1271,7 +1381,7 @@ impl std::fmt::Debug for BufferedHttpClient {
 
 #[derive(Debug)]
 struct PinnedClient {
-    host: String,
+    authority: String,
     addresses: Vec<SocketAddr>,
     client: reqwest::Client,
 }
@@ -1361,14 +1471,13 @@ impl BufferedHttpClient {
             deadline,
             calls: 0,
             secret_injections: BTreeMap::new(),
-            attempted: false,
+            last_outcome: None,
             policy_violation: None,
             asset_over_budget: false,
-            asset_spool_failed: false,
+            spool_failure: None,
             evidence: Vec::new(),
             asked_url: None,
             usage_format: None,
-            egress_returns: Vec::new(),
             resolved: HashMap::new(),
             pinned_client: None,
             #[cfg(feature = "native-test")]
@@ -1410,11 +1519,11 @@ impl BufferedHttpClient {
     }
 
     pub fn asset_spool_failed(&self) -> bool {
-        self.asset_spool_failed
+        self.spool_failure.is_some()
     }
 
-    pub fn attempted(&self) -> bool {
-        self.attempted
+    pub fn last_outcome(&self) -> Option<SpanOutcome> {
+        self.last_outcome
     }
 
     pub fn policy_violation(&self) -> Option<&PolicyViolation> {
@@ -1429,10 +1538,6 @@ impl BufferedHttpClient {
         Some(violation)
     }
 
-    pub fn take_egress_returns(&mut self) -> Vec<EgressReturnCapture> {
-        std::mem::take(&mut self.egress_returns)
-    }
-
     pub fn into_evidence(self) -> Vec<HttpCallEvidence> {
         self.evidence
     }
@@ -1440,7 +1545,6 @@ impl BufferedHttpClient {
     pub async fn send(&mut self, mut request: Request) -> Result<Response, HttpError> {
         let span = self.open_request_span(&request);
         let evidence_index = self.evidence.len();
-        self.attempted = true;
         // This must use instrument, not enter: holding an entered guard across these awaits would
         // leave the span current on whatever thread happens to poll unrelated tasks.
         let mut in_flight = InFlight::armed(&span);
@@ -1455,8 +1559,11 @@ impl BufferedHttpClient {
     }
 
     fn open_request_span(&mut self, request: &Request) -> tracing::Span {
+        self.last_outcome = Some(SpanOutcome::OutcomeUnknown);
+        self.spool_failure = None;
         let span = tracing::info_span!(
             "http.request",
+            otel.kind = "client",
             "http.request.method" = tracing::field::Empty,
             "server.address" = tracing::field::Empty,
             "http.response.status_code" = tracing::field::Empty,
@@ -1467,6 +1574,7 @@ impl BufferedHttpClient {
             "dekopon.http.byte_limit.key" = tracing::field::Empty,
             "dekopon.http.byte_limit.bytes" = tracing::field::Empty,
             "url.full" = tracing::field::Empty,
+            error.type = tracing::field::Empty,
             outcome = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
@@ -1542,15 +1650,19 @@ impl BufferedHttpClient {
                 span.record("dekopon.http.byte_limit.key", exceeded.key.as_str());
                 span.record("dekopon.http.byte_limit.bytes", exceeded.limit);
             }
-            span.record("outcome", outcome);
-            let status = evidence.and_then(|call| call.status);
-            if (failure.is_some() && violation.is_none())
-                || server_failed(status)
-            {
-                span.record("otel.status_code", "error");
-            }
+            let stopped = failure.map(|error| {
+                let step = match &violation {
+                    Some(violation) => violation.span_outcome(),
+                    None if error.code == ErrorCode::Timeout => SpanOutcome::TimedOut,
+                    None if error.body_refused.is_some() => SpanOutcome::OverLimit,
+                    None => self.spool_failure.unwrap_or(SpanOutcome::Failed),
+                };
+                (step, if step == SpanOutcome::TimedOut { "timeout" } else { outcome })
+            });
+            self.last_outcome = Some(record_http_outcome(span, evidence, stopped));
 
             tracing::info!(
+                name: "accounting.http.request",
                 target: "dekopon_http_host::audit",
                 {
                     audit.event = "accounting.http.request",
@@ -1571,8 +1683,20 @@ impl BufferedHttpClient {
             );
         });
 
-        if violation.is_some() {
-            self.policy_violation = violation;
+        if let Some(violation) = violation {
+            self.policy_violation = Some(
+                if let PolicyViolation::ByteLimit(Some(exceeded)) = violation
+                    && exceeded.key == ByteLimitKey::MaxResponseBytes
+                    && let Some(target) = self
+                        .evidence
+                        .get(evidence_index)
+                        .and_then(HttpCallEvidence::write_target)
+                {
+                    PolicyViolation::WriteResponseTooLarge { exceeded, target }
+                } else {
+                    violation
+                },
+            );
         }
     }
 
@@ -1624,28 +1748,6 @@ impl BufferedHttpClient {
                 "the authorized secret injection limit is exhausted",
             ));
         }
-        if let Some(credential) = self.credential.as_mut() {
-            credential.sign_assertion(
-                &prepared,
-                self.deadline.saturating_duration_since(Instant::now()),
-            )?;
-        }
-
-        let credential_header = self.credential.as_ref().map(|credential| {
-            let port = prepared
-                .url
-                .port_or_known_default()
-                .unwrap_or(DEFAULT_HTTPS_PORT);
-            if credential.matches(&prepared.host, port, prepared.url.scheme()) {
-                credential.render()
-            } else {
-                Err(http_error(
-                    ErrorCode::Denied,
-                    "destination is outside this credential's binding",
-                ))
-            }
-        });
-
         // Evidence is pushed before the credential decision so a binding refusal still leaves an
         // accounted, status-less record rather than a silent gap.
         let evidence_index = self.evidence.len();
@@ -1660,41 +1762,6 @@ impl BufferedHttpClient {
             credential_injected: false,
             usage: None,
         });
-        if let Some(header) = credential_header {
-            let (name, value) = header?;
-            prepared.headers.insert(name, value);
-            // The companion header is inserted only after accounting, alongside the bearer token,
-            // so it never counts against the guest's byte grant.
-            if let Some(companion) = self
-                .credential
-                .as_ref()
-                .and_then(BoundCredential::render_companion)
-            {
-                let (name, value) = companion?;
-                prepared.headers.insert(name, value);
-            }
-            if let Some(push) = self
-                .credential
-                .as_ref()
-                .and_then(|credential| credential.render_egress_push(&prepared))
-            {
-                prepared
-                    .headers
-                    .insert(HeaderName::from_static(EGRESS_PUSH_HEADER), push?);
-            }
-            if let Some(credential) = self.credential.as_mut() {
-                credential.inject_preconditions(&mut prepared)?;
-            }
-            self.evidence[evidence_index].credential_injected = true;
-            if let Some(grant) = &self.secret_grant {
-                let spent = self
-                    .secret_injections
-                    .entry(grant.binding_id.clone())
-                    .or_default();
-                *spent = spent.saturating_add(1);
-            }
-        }
-
         if grant.propagate_trace
             && let Some(context) = dekopon_telemetry::current_trace_context()
         {
@@ -1708,6 +1775,44 @@ impl BufferedHttpClient {
                 http_error(ErrorCode::Internal, "trace context could not be rendered")
             })?;
             prepared.headers.insert("traceparent", header);
+        }
+
+        if let Some(credential) = self.credential.as_mut() {
+            let port = prepared
+                .url
+                .port_or_known_default()
+                .unwrap_or(DEFAULT_HTTPS_PORT);
+            if !credential.matches(&prepared.host, port, prepared.url.scheme()) {
+                return Err(http_error(
+                    ErrorCode::Denied,
+                    "destination is outside this credential's binding",
+                ));
+            }
+            if let Some(companion) = credential.render_companion() {
+                let (name, value) = companion?;
+                prepared.headers.insert(name, value);
+            }
+            if let Some(push) = credential.render_egress_push(&prepared) {
+                prepared
+                    .headers
+                    .insert(HeaderName::from_static(EGRESS_PUSH_HEADER), push?);
+            }
+            credential.inject_preconditions(&mut prepared)?;
+            credential
+                .authorize(
+                    &mut prepared,
+                    self.deadline.saturating_duration_since(Instant::now()),
+                    &self.ceilings,
+                )
+                .await?;
+            self.evidence[evidence_index].credential_injected = true;
+            if let Some(grant) = &self.secret_grant {
+                let spent = self
+                    .secret_injections
+                    .entry(grant.binding_id.clone())
+                    .or_default();
+                *spent = spent.saturating_add(1);
+            }
         }
 
         Ok((prepared, grant, evidence_index))
@@ -1888,7 +1993,7 @@ impl BufferedHttpClient {
         let response = match scripted {
             Some(response) => response?,
             None => {
-                let client = self.pinned_client(&request.host, &request.addresses, remaining)?;
+                let client = self.pinned_client(&request, remaining)?;
 
                 #[allow(
                     clippy::map_err_ignore,
@@ -1986,6 +2091,13 @@ impl BufferedHttpClient {
         if let Some(answer) = self.resolver_answer.clone() {
             return resolve_destination(std::future::ready(Ok(answer.into_iter()))).await;
         }
+        #[cfg(feature = "native-test")]
+        if port == DEFAULT_HTTPS_PORT
+            && let Some(pin) = &self.ceilings.loopback_https_pin
+            && pin.dns_names.iter().any(|name| name == host)
+        {
+            return Ok(vec![pin.address]);
+        }
         resolve_destination(tokio::net::lookup_host((host, port))).await
     }
 
@@ -2003,12 +2115,13 @@ impl BufferedHttpClient {
 
     fn pinned_client(
         &mut self,
-        host: &str,
-        addresses: &[SocketAddr],
+        request: &PreparedRequest,
         budget: Duration,
     ) -> Result<reqwest::Client, HttpError> {
+        let authority = &request.authority;
+        let addresses = request.addresses.as_slice();
         if let Some(pinned) = &self.pinned_client
-            && pinned.host == host
+            && pinned.authority == *authority
             && pinned.addresses == addresses
         {
             return Ok(pinned.client.clone());
@@ -2021,38 +2134,20 @@ impl BufferedHttpClient {
                 HeaderValue::from_static("gzip, deflate"),
             )]))
             .connect_timeout(budget)
-            .resolve_to_addrs(host, addresses);
-        if self
-            .assertion_scope()
-            .is_some_and(AssertionScope::carries_body)
-        {
+            .resolve_to_addrs(&request.host, addresses);
+        if self.assertion_scope().is_some_and(|scope| scope.may_write) {
             builder = builder.retry(reqwest::retry::never());
         }
         let pinned_ca = self
             .ceilings
             .loopback_https_pin
             .as_ref()
-            .filter(|pin| {
-                pin.authority == canonical_authority(host, addresses[0].port())
-                    && addresses == [pin.address]
-            })
+            .filter(|pin| pin.authority == *authority && addresses == [pin.address])
             .map(|pin| pin.ca_pem.as_slice());
-        for pem in self
-            .ceilings
-            .extra_ca_bundles
-            .iter()
-            .map(Vec::as_slice)
-            .chain(pinned_ca)
-        {
-            for cert in reqwest::Certificate::from_pem_bundle(pem)
-                .map_err(|_error| http_error(ErrorCode::Denied, "invalid configured CA bundle"))?
-            {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
+        let builder = self.ceilings.with_roots(builder, authority, pinned_ca)?;
         let client = builder.build().map_err(map_reqwest_error)?;
         self.pinned_client = Some(PinnedClient {
-            host: host.to_owned(),
+            authority: authority.clone(),
             addresses: addresses.to_vec(),
             client: client.clone(),
         });
@@ -2093,7 +2188,7 @@ impl RequestRules<'_> {
         asked_url: &mut Option<String>,
     ) -> Result<PreparedRequest, HttpError> {
         let grant = self.grant;
-        if self.secret.is_some() && secret_raw_path_is_ambiguous(&request.uri) {
+        if self.secret.is_some() && secret_raw_path_is_ambiguous(&request.uri, self.assertion) {
             return Err(login::ambiguous_path());
         }
         #[allow(
@@ -2219,17 +2314,17 @@ impl RequestRules<'_> {
                 "request has too many headers",
             ));
         }
-        let login_header = self
-            .secret
-            .or_else(|| {
-                self.logins.iter().find(|login| {
-                    login
-                        .allowed_hosts
-                        .iter()
-                        .any(|allowed| authority_matches(allowed, &host, port, url.scheme()))
-                })
-            })
-            .and_then(|login| login.header.as_deref());
+        let login = self.secret.or_else(|| {
+            login::select(
+                self.logins,
+                |login| &login.allowed_hosts,
+                &host,
+                port,
+                url.scheme(),
+            )
+        });
+        let aws = login.is_some_and(|grant| grant.sink == SecretSinkKind::AwsSigV4);
+        let login_header = login.and_then(|login| login.header.as_deref());
         let mut headers = HeaderMap::new();
         let mut guest_headers = Vec::with_capacity(request.headers.len());
         let mut header_bytes = 0_u64;
@@ -2256,6 +2351,7 @@ impl RequestRules<'_> {
                 http_error(ErrorCode::InvalidHeader, "request header name is invalid")
             })?;
             if is_forbidden_request_header(&name)
+                || (aws && aws::signing_header(&name))
                 || login_header.is_some_and(|header| name == *header)
             {
                 return Err(http_error(
@@ -2277,7 +2373,15 @@ impl RequestRules<'_> {
         let agent = user_agent(&headers)?;
         headers
             .try_insert(USER_AGENT, agent)
-            .and_then(|_previous| headers.try_reserve(LATER_HEADERS))
+            .and_then(|_previous| {
+                // The signer sizes its canonical map by the number of values, including duplicates.
+                let extra = if aws {
+                    aws::EXTRA_HEADERS.len() + headers.len() - headers.keys_len()
+                } else {
+                    0
+                };
+                headers.try_reserve(LATER_HEADERS + extra)
+            })
             .map_err(|cause| {
                 http_error(
                     ErrorCode::RequestTooLarge,
@@ -2287,9 +2391,13 @@ impl RequestRules<'_> {
                 )
             })?;
 
+        let wire_url = self
+            .assertion
+            .and_then(|scope| scope.aws.as_ref())
+            .and_then(|scope| scope.wire_url(&url));
         let request_bytes = encoded_request_bytes(
             method.as_str(),
-            url.as_str(),
+            wire_url.as_ref().unwrap_or(&url).as_str(),
             header_bytes,
             bounded_body_bytes,
         )
@@ -2306,6 +2414,7 @@ impl RequestRules<'_> {
         let content_type = single_content_type(&headers);
         login::check_attested_body(
             self.assertion,
+            &method,
             streamed.is_some(),
             content_type,
             &request.body,
@@ -2328,7 +2437,7 @@ impl RequestRules<'_> {
             }
         }
 
-        let prepared = PreparedRequest {
+        let mut prepared = PreparedRequest {
             method,
             url,
             headers,
@@ -2339,6 +2448,9 @@ impl RequestRules<'_> {
             request_bytes: streamed.map_or(request_bytes, |lengths| lengths.total),
         };
         login::check_scope(self.secret, self.assertion, &prepared, streamed.is_some())?;
+        if let Some(wire) = wire_url {
+            prepared.url = wire;
+        }
         Ok(prepared)
     }
 }
@@ -2489,7 +2601,7 @@ async fn resolve_destination(
     lookup: impl Future<Output = std::io::Result<impl Iterator<Item = SocketAddr>>>,
 ) -> Result<Vec<SocketAddr>, HttpError> {
     lookup.await.map(Iterator::collect).map_err(|error| {
-        tracing::debug!(error = %error, "http.destination.unresolved");
+        tracing::debug!(name: "http.destination.unresolved", error = %error, "http.destination.unresolved");
         http_error(ErrorCode::Dns, "destination could not be resolved")
     })
 }
@@ -2542,12 +2654,44 @@ fn plaintext_permitted(
         || allowed.contains(host)
 }
 
+pub fn https_authority(entry: &str) -> Result<String, ConfigurationError> {
+    if entry.len() > dekopon_capability::MAX_HTTP_HOST_BYTES || !is_destination_scope(entry) {
+        return Err(ConfigurationError::InvalidAuthority);
+    }
+    let url = Url::parse(&format!("https://{entry}")).map_err(|source| {
+        ConfigurationError::AuthorityParse {
+            reason: source.to_string(),
+        }
+    })?;
+    let host = unbracketed_host(url.host_str().ok_or(ConfigurationError::InvalidAuthority)?);
+    let port = url.port().unwrap_or(DEFAULT_HTTPS_PORT);
+    if !exact_authority_matches(entry, host, port, "https") || port == 0 {
+        return Err(ConfigurationError::InvalidAuthority);
+    }
+    Ok(canonical_authority(host, port))
+}
+
 fn authority_matches(allowed: &str, host: &str, port: u16, scheme: &str) -> bool {
-    let allowed = allowed.trim().to_ascii_lowercase();
-    allowed == canonical_authority(host, port)
+    if let Some(suffix) = allowed.strip_prefix("*.") {
+        return scheme == "https"
+            && port == DEFAULT_HTTPS_PORT
+            && host.len() > suffix.len()
+            && is_dns_hostname(host)
+            && host
+                .split_at_checked(host.len() - suffix.len())
+                .is_some_and(|(prefix, tail)| {
+                    prefix.ends_with('.') && tail.eq_ignore_ascii_case(suffix)
+                });
+    }
+    exact_authority_matches(allowed, host, port, scheme)
+}
+
+fn exact_authority_matches(allowed: &str, host: &str, port: u16, scheme: &str) -> bool {
+    let allowed = allowed.trim();
+    allowed.eq_ignore_ascii_case(&canonical_authority(host, port))
         || (scheme == "https"
-            && allowed == canonical_host(host).as_ref()
-            && port == DEFAULT_HTTPS_PORT)
+            && port == DEFAULT_HTTPS_PORT
+            && allowed.eq_ignore_ascii_case(&canonical_host(host)))
 }
 
 const LATER_HEADERS: usize = [
@@ -2709,10 +2853,8 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         return is_forbidden_ipv4(ipv4);
     }
     let segments = ip.segments();
-    ip.is_unspecified()
-        || ip.is_loopback()
-        // Permit only global-unicast 2000::/3, then remove IETF special-purpose 2001::/23.
-        || (segments[0] & 0xe000) != 0x2000
+    // Permit only global-unicast 2000::/3, then remove IETF special-purpose 2001::/23.
+    (segments[0] & 0xe000) != 0x2000
         || (segments[0] == 0x2001 && (segments[1] & 0xfe00) == 0)
         || (segments[0] == 0x2001 && segments[1] == 0x0db8)
         || segments[0] == 0x2002
@@ -2772,6 +2914,7 @@ pub(crate) fn http_error(code: ErrorCode, message: impl AsRef<str>) -> HttpError
         code,
         message: bounded_message(message.as_ref()),
         byte_limit: None,
+        body_refused: None,
         request_limit: None,
         transport_cause: None,
         refusal: None,
@@ -2794,18 +2937,12 @@ pub(crate) fn byte_limit_error(
     message: &str,
 ) -> HttpError {
     HttpError {
-        code: key.code(),
-        message: bounded_message(message),
-        request_limit: None,
-        transport_cause: None,
-        refusal: None,
-        login: None,
-        console_message: None,
         byte_limit: Some(ByteLimitExceeded {
             key,
             limit,
             observed,
         }),
+        ..http_error(key.code(), message)
     }
 }
 
@@ -2868,8 +3005,24 @@ fn head_within(bytes: u64, ceilings: &HttpHostCeilings, maximum: u64) -> Result<
     Ok(())
 }
 
-fn server_failed(status: Option<u16>) -> bool {
-    status.is_some_and(|status| (500..600).contains(&status))
+fn record_http_outcome(
+    span: &tracing::Span,
+    evidence: Option<&HttpCallEvidence>,
+    failure: Option<(SpanOutcome, &str)>,
+) -> SpanOutcome {
+    let outcome = if let Some((outcome, reason)) = failure {
+        span.record("error.type", reason);
+        outcome
+    } else if let Some(status) = evidence.and_then(|call| call.status)
+        && let Some(outcome) = SpanOutcome::http_error(status)
+    {
+        span.record("error.type", tracing::field::display(status));
+        outcome
+    } else {
+        SpanOutcome::Succeeded
+    };
+    outcome.record(span);
+    outcome
 }
 
 /// Marks an `http.request` span red if the request's future is dropped before it records an
@@ -2891,7 +3044,7 @@ impl InFlight {
 impl Drop for InFlight {
     fn drop(&mut self) {
         if let Some(span) = self.0.take() {
-            span.record("otel.status_code", "error");
+            SpanOutcome::OutcomeUnknown.record(&span);
         }
     }
 }

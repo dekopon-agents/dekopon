@@ -1,10 +1,22 @@
 # Follow authorization and operator setup: follow.md. Optional message triggers: message-trigger.md.
-# Slack app manifest for the dekopon-gatewayd gateway: the Agent profile, and the default.
+# Slack app manifest for the dekopon-gatewayd gateway.
 #
-# Create the app at https://api.slack.com/apps → "Create New App" → "From a manifest", pick the
-# workspace, and paste this file. To update an existing app, paste it under "App Manifest", keeping
-# your own `display_information` and `bot_user` names, then Save and Reinstall; the tokens stay the
-# same. It pairs with the transport's default, `experience: agent`.
+# For basic Socket Mode DMs, omit the optional entries below from your copy and leave the
+# other scopes and subscriptions intact. At https://api.slack.com/apps choose Create New App →
+# From a manifest, select the workspace and paste your copy. Workspace policy may require approval.
+# For an existing app, edit App Manifest in place to preserve its names and other features.
+# Save and reinstall after scope changes.
+#
+# Optional bot scopes (oauth_config.scopes.bot) and events (settings.event_subscriptions.bot_events)
+# - To stop Follow with a thumbs-down on the bot's reply, keep the reaction_added event,
+#   reactions:read for delivery and message lookup, and users:read to exclude bot reactors.
+#   Heart/fire ratings and thumbs-up wake also need all three. If you use none of these,
+#   omit reaction_added and reactions:read. Omit users:read only if nothing else looks up users.
+# - Omit reactions:write only with both working and seen reactions off. Automatic fallback
+#   still needs it.
+# - For canvas reads keep canvases:read. To edit, also add canvases:write. Give the bot
+#   matching access to the canvas. If the gateway and broker share a bot token, both get
+#   all its Slack scopes. The provider's canvas pin limits provider calls alone.
 #
 # Agent DMs are thread-scoped and `agents.sessions.setStatus(processing)` creates Slack's native
 # Working/Stop UI. After one explicitly addressed message is freshly authorized, the same
@@ -15,17 +27,11 @@
 #
 # Slack's Agent features depend on the workspace plan and admin policy. Without them, Agent status
 # returns `feature_disabled` and dekopon-gatewayd uses the fixed `:tangerine:` reaction when
-# `indicators.reaction.working: auto` opts in, then nothing if reactions are unavailable. There is
-# no Stop control then: Slack's is plan-gated and `indicators.cancelButton` needs
-# `experience: classic`; stop words still cancel. For a Stop button on such a workspace, use
-# manifest-legacy.yaml with `experience: classic`. Final replies are independent of all of these.
+# `indicators.reaction.working: auto` opts in. Stop words still cancel.
 #
 # The bot scope split is:
 # - `assistant:write`: declares the installed app as an Agent.
-# - `canvases:read`: lets provider-slack's `slack.canvas.read` read the one canvas pinned in its
-#   provider settings.
 # - `chat:write`: posts replies and manages Agent session status.
-# - `reactions:write`: optional working/seen reactions; leave both off when removing it.
 # - `message.im`/`im:history`: direct-message prompts.
 # - `app_mention`/`app_mentions:read`: explicitly addressed channel prompts.
 # - `channels:read`, `groups:read`, `im:read`, `mpim:read` let the gateway look up a
@@ -38,7 +44,7 @@
 # - `files:write`: shares the one bounded PNG an explicitly image-enabled route generated.
 #
 # An xapp token with app-level `connections:write` is still generated manually; app manifests do
-# not declare app-level tokens. Reinstall the app whenever bot scopes change.
+# not declare app-level tokens.
 display_information:
   name: dekopon
   description: Your fresh and zesty agent
@@ -74,7 +80,6 @@ oauth_config:
       - im:read
       - mpim:history
       - mpim:read
-      # Follow leaves on human thumbs-down; user lookup distinguishes bot reactors.
       - reactions:read
       - users:read
       - reactions:write

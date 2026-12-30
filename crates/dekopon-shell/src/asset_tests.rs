@@ -127,6 +127,8 @@ fn concurrent_stages_cannot_overrun_the_call_budget() {
             let job = self.job.lock().take().unwrap();
             let outcome = job.join().unwrap();
             vec![Ok(JobWait::Exited(Arc::new(JobResult {
+                failed_commands: outcome.failed_commands.continued,
+                subagents: Vec::new(),
                 outcome: dekopon_process::JobOutcome::Succeeded,
                 exit: outcome.exit_code,
                 output: outcome.output.settle_job(|_| Kept::Nowhere),
@@ -243,7 +245,27 @@ fn a_render_failure_records_its_io_cause_once() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["fields"]["event"], "shell_command_stdout_failed");
+    assert_eq!(
+        events[0]["fields"]["message"],
+        "shell.command.stdout.failed"
+    );
     assert_eq!(events[0]["fields"]["error.type"], "broken pipe");
     assert_eq!(events[0]["fields"]["errno"], 32);
+}
+
+#[test]
+fn command_skips_the_function_and_keeps_provider_arguments_typed() {
+    let commands = Commands::default();
+    let outcome = Interpreter::new(Limits::default(), crate::test_threads()).run(
+        "asset() { echo mine; }; command asset chat-asset:3 'chat-asset:3'",
+        &commands,
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+    assert_eq!(
+        *commands.0.lock(),
+        [vec![
+            Arg::Asset(dekopon_core::AssetNumber::parse("chat-asset:3").unwrap()),
+            Arg::Text("chat-asset:3".to_owned()),
+        ]]
+    );
 }

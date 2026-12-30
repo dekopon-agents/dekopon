@@ -1495,13 +1495,15 @@ mod tests {
             trace,
             provider,
         } = ids_under(&super::ConsoleFilter::Directive(console.into()), &output);
-        let parts =
-            tracing::subscriber::with_default(registry().with(vec![console, trace]), || {
+        let parts = tracing::subscriber::with_default(
+            registry().with(vec![console, trace]),
+            || {
                 let span = hidden();
                 let _entered = span.enter();
-                tracing::warn!(target: "dekopon_gatewayd", "gateway.session.failed");
+                tracing::warn!(name: "gateway.session.failed", target: "dekopon_gatewayd", "gateway.session.failed");
                 crate::current_trace_context()
-            });
+            },
+        );
         provider.shutdown().expect("shutdown");
         let (trace_id, span_id) = hex_ids(parts.expect("the hidden span still has ids"));
         let lines = json_lines(&output);
@@ -1581,7 +1583,7 @@ mod tests {
         let parts = tracing::subscriber::with_default(subscriber, || {
             let span = tracing::debug_span!(target: "h2", "Connection");
             let _entered = span.enter();
-            tracing::debug!(target: "h2", "connection.state");
+            tracing::debug!(name: "connection.state", target: "h2", "connection.state");
             crate::current_trace_context()
         });
         provider.shutdown().expect("shutdown");
@@ -1599,6 +1601,38 @@ mod tests {
         );
         assert_warning_has_ids("info", || tracing::debug_span!(target: "h2", "Connection"));
         assert_warning_has_ids("info", || tracing::trace_span!(target: "h2", "poll"));
+    }
+
+    #[test]
+    fn the_console_omits_provider_and_http_span_fields_from_nested_events() {
+        let output = Output::default();
+        let (trace, provider) = trace_layer_for(None).unwrap();
+        let subscriber = registry().with(vec![output_console(&output), trace]);
+        tracing::subscriber::with_default(subscriber, || {
+            let _invoke = tracing::info_span!("provider.invoke", input = "private-input").entered();
+            tracing::info!("invoking");
+            let _request = tracing::info_span!(
+                "http.request",
+                otel.kind = "client",
+                url.full = "https://example.internal/private-path"
+            )
+            .entered();
+            tracing::info!("sending");
+        });
+        provider.shutdown().unwrap();
+        let lines = json_lines(&output);
+        assert_eq!(lines.len(), 2);
+        for line in lines {
+            let text = line.to_string();
+            for hidden in [
+                "provider.invoke",
+                "http.request",
+                "private-input",
+                "private-path",
+            ] {
+                assert!(!text.contains(hidden), "{line}");
+            }
+        }
     }
 
     #[test]
@@ -1637,7 +1671,7 @@ mod tests {
                 let span = tracing::info_span!(target: "dekopon_brokerd", "broker.invocation");
                 crate::parent_remote(&span, parts).expect("the parent context is well formed");
                 let _entered = span.enter();
-                tracing::info!(target: "dekopon_brokerd", "broker.decision");
+                tracing::info!(name: "broker.decision", target: "dekopon_brokerd", "broker.decision");
             },
         );
         sender_provider.shutdown().expect("shutdown");

@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -19,8 +20,8 @@ use dekopon_broker_protocol::{
     BrokerResponse, ERROR_INVALID_REQUEST, FrameLimits, ResponseEnvelope, read_frame,
 };
 use dekopon_brokerd::{BrokerServer, MappedPeer, ServerLimits, current_uid};
-use dekopon_capability::{EffectKind, ExecutionConstraints};
-use dekopon_core::{Actor, AgentId, CapabilityId, PrincipalId, ProviderId, RiskLevel, Subject};
+use dekopon_capability::ExecutionConstraints;
+use dekopon_core::{Actor, AgentId, CapabilityId, PrincipalId, ProviderId, Subject};
 use dekopon_test_support::{CaptureLayer, Record, provider_fixture, shutdown_on};
 use tokio::{
     io::AsyncWriteExt as _,
@@ -46,7 +47,7 @@ when { context.agent == "chat-agent" };
 
 async fn events_after(captured: &CaptureLayer, marker: &str) -> Vec<Record> {
     for _ in 0..200 {
-        let events = captured.events_where("dekopon_brokerd", &[("event", marker)]);
+        let events = captured.events_where("dekopon_brokerd", &[("message", marker)]);
         if !events.is_empty() {
             return events;
         }
@@ -117,8 +118,6 @@ async fn broker() -> Arc<Broker> {
         ConstraintSet {
             egress_profile: None,
             provider: "cli-probe".parse::<ProviderId>().expect("provider"),
-            effect: EffectKind::ReadOnly,
-            risk: RiskLevel::Low,
             constraints: ExecutionConstraints::default(),
         },
     )])
@@ -193,7 +192,7 @@ async fn framing_and_unmapped_peer_failures_name_their_cause() {
     )
     .await;
     assert_eq!(code, ERROR_INVALID_REQUEST);
-    let unreadable = events_after(&captured, "broker_request_frame_invalid").await;
+    let unreadable = events_after(&captured, "broker.request.frame.invalid").await;
     assert_eq!(unreadable.len(), 1, "{unreadable:?}");
     assert_eq!(unreadable[0].field("error.type"), Some("deserialize"));
     let logged = captured.events_text();
@@ -202,7 +201,7 @@ async fn framing_and_unmapped_peer_failures_name_their_cause() {
 
     let oversized_code = write_raw(&socket_path, 128 * 1024, b"", limits().frame).await;
     assert_eq!(oversized_code, ERROR_INVALID_REQUEST);
-    let oversized = events_after(&captured, "broker_request_frame_invalid").await;
+    let oversized = events_after(&captured, "broker.request.frame.invalid").await;
     assert_eq!(oversized.len(), 1, "{oversized:?}");
     assert_eq!(oversized[0].field("error.type"), Some("frame-too-large"));
     assert_eq!(
@@ -221,7 +220,7 @@ async fn framing_and_unmapped_peer_failures_name_their_cause() {
     let _unmapped_peer = UnixStream::connect(&unmapped_path)
         .await
         .expect("connect as an unmapped peer");
-    let unmapped = events_after(&captured, "broker_peer_unmapped").await;
+    let unmapped = events_after(&captured, "broker.peer.unmapped").await;
     assert_eq!(unmapped.len(), 1, "{unmapped:?}");
     assert_eq!(
         unmapped[0].field("peer.uid"),

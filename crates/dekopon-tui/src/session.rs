@@ -38,7 +38,7 @@ pub enum SessionError {
     #[error("could not open a broker session for this subject and agent")]
     Leg(#[from] BrokerLegError),
     #[error(
-        "the broker refused agent {agent} for {subject}; its log says why under event=broker_capabilities_refused"
+        "the broker refused agent {agent} for {subject}; its log says why under message=broker.capabilities.refused"
     )]
     Refused {
         subject: Subject,

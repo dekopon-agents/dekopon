@@ -11,7 +11,7 @@ use std::{
 
 use dekopon_agent::{
     memory::Kept,
-    memory_tools::{MemoryRefusal, MemoryTools as _, Rung},
+    memory_tools::{MemoryRead, MemoryRefusal, MemoryTools as _, Rung},
     prompt::HistoryLimits,
 };
 use dekopon_model::{
@@ -58,6 +58,7 @@ fn open(dir: &Path) -> Journal {
 
 fn plan(parts: usize) -> SummaryPlan {
     SummaryPlan {
+        claim: None,
         model: "summary".to_owned(),
         parts: vec![NonZeroU32::new(8).unwrap(); parts],
         max_input_bytes: NonZeroU32::new(128 * 1024).unwrap(),
@@ -114,7 +115,7 @@ fn pin(record: RecordId, rung: Option<Rung>) -> PinLine {
     }
 }
 
-fn tools_for<'a>(journal: &'a Journal, grant: GrantDigest) -> JournalMemoryTools<'a> {
+fn tools_for(journal: &Arc<Journal>, grant: GrantDigest) -> JournalMemoryTools {
     JournalMemoryTools::new(
         journal,
         STEM.to_owned(),
@@ -125,8 +126,8 @@ fn tools_for<'a>(journal: &'a Journal, grant: GrantDigest) -> JournalMemoryTools
     )
 }
 
-fn persist_pins(journal: &Journal, tools: JournalMemoryTools<'_>) {
-    for (turn, line) in tools.into_pins() {
+fn persist_pins(journal: &Journal, tools: JournalMemoryTools) {
+    for (turn, line) in tools.take_pins() {
         assert!(journal.write_pin_for(STEM, line, turn).unwrap());
     }
 }
@@ -206,9 +207,14 @@ fn boot_keeps_complete_turns_and_pins_before_an_interrupted_write() {
         )
         .unwrap();
         assert_eq!(boot.reset, 0, "{tail:?}");
+        assert!(
+            capture
+                .events_where("dekopon_gatewayd", &[("message", "gateway.journal.reset")])
+                .is_empty()
+        );
         let warnings = capture.events_where(
             "dekopon_gatewayd",
-            &[("event", "gateway_journal_tail_truncated")],
+            &[("message", "gateway.journal.tail.truncated")],
         );
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].field("error.type"), Some("incomplete-record"));
@@ -403,6 +409,232 @@ fn boot_resets_a_damaged_middle_even_with_a_torn_tail() {
     assert!(!path.exists());
 }
 
+fn assert_reset(
+    capture: &dekopon_test_support::CaptureLayer,
+    path: &Path,
+    bytes: u64,
+    reason: &str,
+    kind: Option<&str>,
+) {
+    let events = capture.events_where("dekopon_gatewayd", &[("message", "gateway.journal.reset")]);
+    let [
+        dekopon_test_support::Record::Event {
+            level: "WARN",
+            fields,
+            ..
+        },
+    ] = events.as_slice()
+    else {
+        panic!("expected one reset warning, got {events:?}");
+    };
+    assert_eq!(fields.get("agent"), Some("reviewer"));
+    assert_eq!(fields.get("file.name"), path.file_name().unwrap().to_str());
+    assert_eq!(fields.get("file.size"), Some(bytes.to_string().as_str()));
+    assert_eq!(fields.get("error.type"), Some(reason));
+    assert_eq!(fields.get("memory.unknown_kind"), kind);
+    assert_eq!(fields.values().count(), 5 + usize::from(kind.is_some()));
+    assert!(!capture.events_text().contains("private chat text"));
+}
+
+fn replace_field(path: &Path, field: serde_json::Value) -> u64 {
+    let data = fs::read_to_string(path).unwrap();
+    let (body, header) = data.split_once('\n').unwrap();
+    let mut line: serde_json::Value = serde_json::from_str(header).unwrap();
+    line["h"]["spans"][0]["field"] = field;
+    let changed = format!("{body}\n{line}\n");
+    fs::write(path, &changed).unwrap();
+    changed.len() as u64
+}
+
+#[tokio::test]
+async fn boot_names_the_unknown_field_and_the_chat_can_start_again() {
+    use crate::tests::{
+        ModelScript, RecordingDriver, answer, capture_spans, journal_route, journaled_runner,
+        listings, message, run_settled, stub_broker, temporary,
+    };
+    let dir = temporary();
+    let journal = open(dir.path());
+    let route = journal_route();
+    let inbound = message("new question");
+    let stem = ConversationKey::of(
+        &route.agent,
+        &route.transport,
+        &inbound.conversation,
+        Some(inbound.state_owner()),
+    )
+    .journal_stem();
+    let now = SystemTime::now();
+    append_user(&journal, &stem, now, "private chat text");
+    append_user(&journal, STEM, now, "untouched");
+    let path = journal.path(&stem);
+    let other = journal.path(STEM);
+    let before = fs::read(&other).unwrap();
+    drop(journal);
+    let bytes = replace_field(&path, json!({"Hologram": {}}));
+    let broker_dir = temporary();
+    let (broker, _) = stub_broker(broker_dir.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("new answer")]);
+    let (capture, _guard) = capture_spans();
+    let runner = journaled_runner(broker, Arc::new(models), dir.path());
+    assert!(!path.exists());
+    assert_eq!(fs::read(&other).unwrap(), before);
+    assert_reset(&capture, &path, bytes, "newer_format", Some("Hologram"));
+
+    let driver = Arc::new(RecordingDriver::default());
+    run_settled(
+        runner,
+        route,
+        inbound,
+        Arc::clone(&driver) as Arc<dyn crate::transport::ChatDriver>,
+    )
+    .await;
+    assert_eq!(driver.replies(), ["new answer"]);
+    let records = journal_records(&path);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].0["id"], 1);
+    let body = records[0].1.as_array().unwrap();
+    assert!(
+        body.iter().any(|item| item["user"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("new question"))),
+        "{body:?}"
+    );
+    assert_eq!(body.last().unwrap()["assistant"]["text"], "new answer");
+}
+
+#[test]
+fn boot_names_an_unknown_line_tag_even_when_the_file_has_expired() {
+    for age in [Duration::ZERO, RETENTION + Duration::from_secs(1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = open(dir.path());
+        append_user(&journal, STEM, SystemTime::now(), "private chat text");
+        let path = journal.path(STEM);
+        leave_tail(&path, b"{\"x\":{\"record\":1}}\n");
+        let bytes = fs::metadata(&path).unwrap().len();
+        drop(journal);
+        let (capture, _guard) = crate::tests::capture_spans();
+        let (_, boot) = Journal::boot(
+            dir.path(),
+            Limits::of_age(RETENTION),
+            RETENTION,
+            NonZeroUsize::MIN,
+            SystemTime::now() + age,
+        )
+        .unwrap();
+        assert!(!path.exists());
+        assert_reset(&capture, &path, bytes, "newer_format", Some("x"));
+        assert_eq!(boot.reset, 1);
+    }
+}
+
+#[test]
+fn recall_names_an_unknown_line_tag_when_the_history_is_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    append_user(&journal, STEM, now, "private chat text");
+    let path = journal.path(STEM);
+    leave_tail(&path, b"{\"x\":{\"record\":1}}\n");
+    let bytes = fs::metadata(&path).unwrap().len();
+    let (capture, _guard) = crate::tests::capture_spans();
+    let Err(RecallFailure::Corrupt(corrupt)) =
+        journal.recall(STEM, &Audience::Grant(grant()), window(), now)
+    else {
+        panic!("expected an unreadable journal");
+    };
+    journal.reset(corrupt);
+    assert!(!path.exists());
+    assert_reset(&capture, &path, bytes, "newer_format", Some("x"));
+}
+
+#[test]
+fn the_agent_cap_reports_only_the_unreadable_room_it_removes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = open(dir.path());
+    let now = SystemTime::now();
+    let room = format!("reviewer/room-{}", "b".repeat(64));
+    append_user(&journal, STEM, now, "retained");
+    append_user(&journal, &room, now, "private chat text");
+    let path = journal.path(&room);
+    let bytes = replace_field(&path, json!({"Hologram": {}}));
+    journal.max_bytes_per_agent = fs::metadata(journal.path(STEM)).unwrap().len();
+    let (capture, _guard) = crate::tests::capture_spans();
+    journal.maintain(STEM, now, 1, &mut |_| {});
+    assert!(!path.exists());
+    assert_eq!(users(&journal.path(STEM)), ["retained"]);
+    assert_reset(&capture, &path, bytes, "newer_format", Some("Hologram"));
+}
+
+#[test]
+fn readers_and_writers_report_the_same_reset_only_when_they_delete() {
+    let resets: &[fn(&Journal)] = &[
+        |journal| {
+            assert_eq!(
+                journal.load_summary_tasks(NonZeroUsize::MIN).unwrap().reset,
+                1
+            );
+        },
+        |journal| journal.maintain(STEM, SystemTime::now(), 1, &mut |_| {}),
+        |journal| {
+            journal
+                .expire(SystemTime::now() + RETENTION + Duration::from_secs(1))
+                .unwrap();
+        },
+        |journal| {
+            append_user(journal, STEM, SystemTime::now(), "replacement");
+            assert_eq!(users(&journal.path(STEM)), ["replacement"]);
+        },
+        |journal| {
+            let from = format!("reviewer/room-{}", "c".repeat(64));
+            append_user(journal, &from, SystemTime::now(), "source");
+            journal.adopt(&from, STEM, |_| true, &mut |_| {}).unwrap();
+        },
+        |journal| {
+            let read = || match journal.recall(
+                STEM,
+                &Audience::Grant(grant()),
+                window(),
+                SystemTime::now(),
+            ) {
+                Err(RecallFailure::Corrupt(corrupt)) => corrupt,
+                _ => panic!("expected an unreadable journal"),
+            };
+            let first = read();
+            let second = read();
+            journal.reset(first);
+            journal.reset(second);
+        },
+    ];
+    for reset in resets {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = open(dir.path());
+        append_user(&journal, STEM, SystemTime::now(), "private chat text");
+        let path = journal.path(STEM);
+        let bytes = replace_field(&path, json!({"Hologram": {"text": "private chat text"}}));
+        let (capture, _guard) = crate::tests::capture_spans();
+        reset(&journal);
+        assert_reset(&capture, &path, bytes, "newer_format", Some("Hologram"));
+    }
+}
+
+#[test]
+fn a_damaged_field_never_supplies_chat_text_as_a_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let path = journal.path(STEM);
+    for field in [
+        json!({"private chat text": {}}),
+        json!({"User": {"original_bytes": "private chat text"}}),
+    ] {
+        append_user(&journal, STEM, SystemTime::now(), "private chat text");
+        let bytes = replace_field(&path, field);
+        let (capture, _guard) = crate::tests::capture_spans();
+        journal.load_summary_tasks(NonZeroUsize::MIN).unwrap();
+        assert!(!path.exists());
+        assert_reset(&capture, &path, bytes, "damaged", None);
+    }
+}
+
 #[test]
 fn boot_resets_only_the_damaged_chat_with_or_without_a_leftover_loading_marker() {
     let other = "reviewer/".to_owned() + &"e".repeat(64);
@@ -410,11 +642,13 @@ fn boot_resets_only_the_damaged_chat_with_or_without_a_leftover_loading_marker()
         let dir = tempfile::tempdir().unwrap();
         let journal = open(dir.path());
         let now = SystemTime::now();
-        append_user(&journal, STEM, now, "damaged");
+        append_user(&journal, STEM, now, "private chat text");
         append_user(&journal, &other, now, "good");
         let (damaged, good) = (journal.path(STEM), journal.path(&other));
         drop(journal);
-        fs::write(&damaged, b"{\"b\":[]}\n{broken\n").unwrap();
+        leave_tail(&damaged, b"{\"b\":[]}\n{\"h\":{\n");
+        let bytes = fs::metadata(&damaged).unwrap().len();
+        let (capture, _guard) = crate::tests::capture_spans();
         if marked {
             fs::write(dir.path().join("loading.marker"), STEM).unwrap();
         }
@@ -428,6 +662,7 @@ fn boot_resets_only_the_damaged_chat_with_or_without_a_leftover_loading_marker()
         .unwrap();
         assert_eq!(boot.reset, 1, "marked: {marked}");
         assert!(!damaged.exists(), "marked: {marked}");
+        assert_reset(&capture, &damaged, bytes, "damaged", None);
         assert_eq!(users(&good), ["good"], "marked: {marked}");
     }
 }
@@ -472,7 +707,7 @@ fn an_unlocked_reader_never_resets_a_journal() {
 #[test]
 fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
     let dir = tempfile::tempdir().unwrap();
-    let mut journal = open(dir.path());
+    let mut journal = Arc::new(open(dir.path()));
     let now = SystemTime::now();
     append_user(&journal, STEM, now - Duration::from_secs(1), "evicted turn");
     let kept = append_user(&journal, STEM, now, "kept turn");
@@ -520,10 +755,13 @@ fn an_unlocked_reader_keeps_its_snapshot_across_maintain() {
         worker.join().unwrap();
         let (recalled, headers, read) = result.expect("readers never wait on the writer lock");
         assert!(recalled && headers);
-        assert!(read.unwrap().contains("kept turn"));
+        assert!(matches!(read.unwrap(), MemoryRead::Replay(text) if text.contains("kept turn")));
     });
     let len = fs::metadata(&path).unwrap().len();
-    journal.agent_bytes.insert("reviewer".to_owned(), len - 1);
+    Arc::get_mut(&mut journal)
+        .unwrap()
+        .agent_bytes
+        .insert("reviewer".to_owned(), len - 1);
     journal.maintain(STEM, now, 1, &mut |_| {});
     assert_ne!(fs::metadata(&path).unwrap().ino(), inode);
     let after: Vec<_> = projected.messages.iter().map(message_text).collect();
@@ -682,7 +920,7 @@ fn no_reader_decodes_a_body() {
     let capped = bodies(&journal);
     assert_eq!(capped.as_slice(), &swept[1..]);
     drop(journal);
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     let recalled = journal
         .recall(STEM, &Audience::Grant(grant()), window(), now)
         .unwrap()
@@ -729,7 +967,7 @@ fn no_reader_decodes_a_body() {
 #[test]
 fn pin_ids_map_to_rungs() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     let now = SystemTime::now();
     let other = append_user(&journal, STEM, now - Duration::from_secs(1), "other");
     let record = append_turn(
@@ -756,7 +994,7 @@ fn pin_ids_map_to_rungs() {
                 None
             )
             .unwrap(),
-        "part two text"
+        MemoryRead::Replay("part two text".into())
     );
     assert!(matches!(
         tools.read(dekopon_agent::memory_tools::Target::Record(id), "summary two", None),
@@ -802,9 +1040,142 @@ fn pin_ids_map_to_rungs() {
 }
 
 #[test]
+fn a_full_summary_read_reserves_room_for_attribution_and_guidance() {
+    use crate::asset::{MemoryAssets, NativeInputs};
+    use crate::memory::engine::tests::assets::World;
+    use crate::session::quotes::REMINDER;
+    use dekopon_agent::memory::{Item, Quote, Unregistered};
+    use dekopon_agent::memory_tools::Target;
+
+    let world = World::new();
+    let mut record = records::tests::fixture();
+    let by = Unregistered {
+        source: "GitHub comment on issue 17".into(),
+        speaker: "Nemi".into(),
+    };
+    let number = AssetNumber::try_from(1).unwrap();
+    record.original.push(Item::Quote(Quote {
+        by: by.clone(),
+        words: json!("Nine").to_string(),
+    }));
+    record.original.push(Item::Asset(number));
+    let summary = format!("skipHEAD{}TAILstop", "🛳".repeat(4092));
+    let caption = summary.replace("HEAD", "FILE");
+    record.summaries[0] = Slot::Generated(summary.clone());
+    let asset = ArrivedAsset {
+        item: 2,
+        number,
+        kind: AssetKind::Image,
+        bytes: Some(12),
+        summaries: vec![Slot::Generated(caption.clone())],
+    };
+    world
+        .journal
+        .append_record(STEM, &record, vec![asset])
+        .unwrap();
+
+    let id = Target::Record(record.id.0.get());
+    for (target, part, range) in [
+        (id, &summary, Some((0, 16384))),
+        (id, &summary, Some((4, 16380))),
+        (id, &summary, None),
+        (Target::Asset(number), &caption, None),
+    ] {
+        let tools = tools_for(&world.journal, record.grant.clone()).with_assets(MemoryAssets {
+            store: Arc::clone(&world.store),
+            access: world.access.clone(),
+            native_inputs: NativeInputs::ALL,
+        });
+        let read = |range| {
+            let MemoryRead::Quoted(page) = tools.read(target, "summary-1", range).unwrap() else {
+                panic!("missing attribution")
+            };
+            assert!(page.len() <= 16384);
+            assert!(page.contains("Generated account of mixed material"));
+            assert!(page.contains(&by.header()));
+            page
+        };
+        let first = read(range);
+        assert!(first.starts_with(REMINDER));
+        let (header, prefix) = first.split_once(&format!("{}\n", by.header())).unwrap();
+        let next = header
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(&format!(
+                    "[gateway: To continue, run record read {target} summary-1 --range "
+                ))
+                .and_then(|range| range.strip_suffix(".]"))
+            })
+            .expect("missing continuation");
+        let (from, to) = next.split_once(' ').unwrap();
+        let (from, to) = (from.parse::<u64>().unwrap(), to.parse::<u64>().unwrap());
+        let (start, end) = range.unwrap_or((0, part.len() as u64));
+        assert_eq!((from, to), (start + prefix.len() as u64, end));
+        assert!(prefix.ends_with('🛳'));
+        let last = read(Some((from, to)));
+        assert!(!last.contains(REMINDER));
+        assert!(!last.contains("record read"));
+        let (_, suffix) = last.split_once(&format!("{}\n", by.header())).unwrap();
+        assert_eq!(
+            format!("{prefix}{suffix}"),
+            part[start as usize..end as usize]
+        );
+    }
+}
+
+#[test]
+fn a_summary_read_refuses_to_drop_attribution_when_no_character_fits() {
+    use dekopon_agent::memory::{Quote, Unregistered};
+    use dekopon_agent::memory_tools::Target;
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal = Arc::new(open(dir.path()));
+    let tools = tools_for(&journal, grant());
+    let add = |speaker: String| {
+        let mut turn = captured("question", None);
+        turn.original.push(Item::Quote(Quote {
+            by: Unregistered {
+                source: "issue 17".into(),
+                speaker,
+            },
+            words: json!("Nine").to_string(),
+        }));
+        let record = append_turn(&journal, STEM, SystemTime::now(), &turn, Some(plan(1)));
+        assert!(
+            journal
+                .write_slot(STEM, slot(record, 1, Slot::Generated("🛳".into())))
+                .unwrap()
+        );
+        record.0.get()
+    };
+    let short = Target::Record(add("Nemi".into()));
+    let MemoryRead::Quoted(page) = tools_for(&journal, grant())
+        .read(short, "summary-1", None)
+        .unwrap()
+    else {
+        panic!("missing short summary")
+    };
+    assert!(page.starts_with(crate::session::quotes::REMINDER));
+    assert!(page.ends_with("\n🛳"));
+    assert!(!page.contains("record read"));
+
+    let exact = 16384 - page.len() + "Nemi".len();
+    for width in [exact + 1, 16384] {
+        assert!(matches!(
+            tools.read(Target::Record(add("x".repeat(width))), "summary-1", None),
+            Err(dekopon_agent::memory_tools::MemoryRefusal::SummaryAttributionTooLarge)
+        ));
+    }
+    assert_eq!(
+        tools.read(short, "summary-1", None).unwrap(),
+        MemoryRead::Quoted(page)
+    );
+}
+
+#[test]
 fn a_summary_that_is_not_generated_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     let now = SystemTime::now();
     let record = append_turn(
         &journal,
@@ -845,7 +1216,7 @@ fn a_summary_that_is_not_generated_is_refused() {
             ));
         }
     }
-    assert!(tools.into_pins().is_empty());
+    assert!(tools.take_pins().is_empty());
     let tools = tools_for(&journal, grant());
     assert!(matches!(
         tools.read(
@@ -893,7 +1264,7 @@ fn a_summary_that_is_not_generated_is_refused() {
 #[test]
 fn reading_metadata_returns_the_envelope() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = open(dir.path());
+    let journal = Arc::new(open(dir.path()));
     let record = append_user(&journal, STEM, SystemTime::now(), "user canary");
     let (header, _) = journal_records(&journal.path(STEM)).remove(0);
     let at = UNIX_EPOCH + Duration::from_millis(header["atMs"].as_u64().unwrap());
@@ -912,7 +1283,7 @@ fn reading_metadata_returns_the_envelope() {
                 None
             )
             .unwrap(),
-        expected
+        MemoryRead::Replay(expected)
     );
     assert_eq!(
         tools
@@ -922,7 +1293,7 @@ fn reading_metadata_returns_the_envelope() {
                 Some((0, 7))
             )
             .unwrap(),
-        "[memory"
+        MemoryRead::Replay("[memory".into())
     );
 }
 
@@ -953,6 +1324,67 @@ fn only_relaxed_replay_keeps_another_grants_transcript_and_files() {
         assert_eq!(recalled.next_asset_id, kept as u64 + 1);
         assert_eq!(recalled.grant_boundary, kept == 0);
     }
+}
+
+#[test]
+fn boot_keeps_both_turns_when_a_retired_upload_is_in_the_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let now = SystemTime::now();
+    let source = AssetSourceRef::Telegram {
+        file_id: "upload".into(),
+    };
+    let inventory = [PendingAsset {
+        name: "notes.txt".into(),
+        mime: "text/plain".into(),
+        size: Some(12),
+        source: Some(source.clone()),
+    }
+    .registered(1, now)];
+    for (user, arrivals) in [("upload", vec![vec![1]]), ("later", vec![])] {
+        journal
+            .append(
+                STEM,
+                &Entry {
+                    at: now,
+                    grant: &grant(),
+                    captured: &captured(user, Some("answer")),
+                    room_message: None,
+                    plan: None,
+                    attachments: Default::default(),
+                    arrivals: &arrivals,
+                    inventory: &inventory,
+                    next_asset_id: 2,
+                },
+            )
+            .unwrap()
+            .unwrap();
+    }
+    let path = journal.path(STEM);
+    drop(journal);
+    let data = fs::read_to_string(&path).unwrap();
+    let marker = serde_json::to_string(&source).unwrap();
+    assert_eq!(data.matches(&marker).count(), 2);
+    fs::write(&path, data.replace(&marker, r#"{"kind":"local"}"#)).unwrap();
+
+    let (journal, boot) = Journal::boot(
+        dir.path(),
+        Limits::of_age(RETENTION),
+        RETENTION,
+        NonZeroUsize::MIN,
+        now,
+    )
+    .unwrap();
+    assert_eq!(boot.reset, 0);
+    assert_eq!(users(&path), ["upload", "later"]);
+    let recalled = journal
+        .recall(STEM, &Audience::Grant(grant()), window(), now)
+        .unwrap();
+    assert_eq!(recalled.snapshot.unwrap().records.len(), 2);
+    assert_eq!(recalled.assets.len(), 1);
+    assert_eq!(recalled.assets[0].name, "notes.txt");
+    assert_eq!(recalled.assets[0].source, None);
+    assert_eq!(recalled.next_asset_id, 2);
 }
 
 #[test]
@@ -1136,7 +1568,7 @@ fn a_turn_larger_than_the_agent_cap_is_refused_without_evicting_older_turns() {
     let failures = capture.events_where(
         "dekopon_gatewayd",
         &[
-            ("event", "gateway_memory_retention_failed"),
+            ("message", "gateway.memory.retention.failed"),
             ("error.type", "agent-byte-cap"),
         ],
     );
@@ -1196,7 +1628,7 @@ fn a_file_untouched_past_the_retention_is_deleted() {
     let expired = capture.events_where(
         "dekopon_gatewayd",
         &[
-            ("event", "gateway_journal_expired"),
+            ("message", "gateway.journal.expired"),
             ("memory.expiry.reason", "file-age"),
         ],
     );
@@ -1700,7 +2132,7 @@ async fn the_age_sweep_keeps_live_and_stored_spools_and_cleans_up_misses_without
             .events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_spool_remove_failed"),
+                    ("message", "gateway.spool.remove.failed"),
                     ("spool.id", "missed")
                 ]
             )
@@ -1709,7 +2141,10 @@ async fn the_age_sweep_keeps_live_and_stored_spools_and_cleans_up_misses_without
     );
     append_turn(&journal, STEM, now, &spool_turn("reset"), None);
     fs::write(journal.path(STEM), b"broken\n").unwrap();
-    journal.reset(CorruptStem(STEM.into()));
+    journal.reset(CorruptStem {
+        stem: STEM.into(),
+        reason: ResetReason::Damaged,
+    });
     journal.fail_next_append();
     assert!(
         journal
@@ -1743,7 +2178,7 @@ async fn the_age_sweep_keeps_live_and_stored_spools_and_cleans_up_misses_without
                 .events_where(
                     "dekopon_gatewayd",
                     &[
-                        ("event", "gateway_spool_stale"),
+                        ("message", "gateway.spool.stale"),
                         ("spool.id", id),
                         ("spool.age_ms", "10000"),
                         ("spool.bytes", "4096")
@@ -1796,4 +2231,72 @@ fn historical_wake_exchanges_still_replay_after_reopening_the_journal() {
         ModelMessage::Journal {message: ReplayMessage::Assistant {calls, ..}}
         if calls.iter().any(|call| call.name == "wake")
     )));
+}
+
+#[test]
+fn historical_memory_exchanges_and_pins_survive_reopening_the_journal() {
+    use dekopon_agent::memory::Tool;
+    use dekopon_model::replay::ReplayMessage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(dir.path());
+    let calls = [
+        (
+            Tool::ReadMemoryRecord,
+            "read_memory_record",
+            json!({"recordId":1,"representationId":"native"}),
+        ),
+        (
+            Tool::SetMemoryPin,
+            "set_memory_pin",
+            json!({"recordId":1,"representationId":"native"}),
+        ),
+        (
+            Tool::ClearMemoryPin,
+            "clear_memory_pin",
+            json!({"recordId":2}),
+        ),
+        (
+            Tool::FindMemoryRecords,
+            "find_memory_records",
+            json!({"terms":["invoice"]}),
+        ),
+        (
+            Tool::ForgetMemoryRecords,
+            "forget_memory_records",
+            json!({"topic":"invoice","recordIds":[2]}),
+        ),
+    ];
+    let root = append_user(&journal, STEM, SystemTime::now(), "keep this");
+    for (tool, name, args) in &calls {
+        let mut turn = spool_turn("example");
+        let Item::Exchange(exchange) = &mut turn.original[1] else {
+            panic!("missing tool exchange");
+        };
+        exchange.call.tool = tool.clone();
+        exchange.call.id = (*name).into();
+        exchange.call.arguments = Kept::new(&args.to_string(), 256);
+        exchange.result.receipt = None;
+        exchange.result.text = Kept::new("done", 64);
+        append_turn(&journal, STEM, SystemTime::now(), &turn, None);
+    }
+    assert!(
+        journal
+            .write_pin(STEM, pin(root, Some(Rung::Native)))
+            .unwrap()
+    );
+    drop(journal);
+
+    let reopened = open(dir.path());
+    let messages = project_native(&reopened);
+    for (_, name, _) in calls {
+        assert!(
+            messages.iter().any(|message| matches!(message,
+                ModelMessage::Journal {message: ReplayMessage::Assistant {calls, ..}}
+                if calls.iter().any(|call| call.name == name)
+            )),
+            "{name}"
+        );
+    }
+    assert_eq!(recalled_pins(&reopened)[0], Some(Rung::Native));
 }

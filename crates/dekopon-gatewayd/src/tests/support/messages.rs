@@ -59,9 +59,29 @@ pub(crate) fn message_text(message: &ModelMessage) -> (String, String) {
     }
 }
 
+pub(crate) fn pretend_reply(post: u64) -> ReplyTarget {
+    ReplyTarget::Fauxlack {
+        server: "acme".into(),
+        container: "dev".into(),
+        thread: None,
+        asked: format!("m{post}"),
+    }
+}
+
+pub(crate) fn pretend_target(post: u64) -> LivenessTarget {
+    LivenessTarget::Fauxlack {
+        server: "acme".into(),
+        container: "dev".into(),
+        thread: None,
+        asked: format!("m{post}"),
+    }
+}
+
 pub(crate) fn message(text: &str) -> InboundMessage {
     InboundMessage {
+        comment: None,
         control_text: None,
+        request_name: None,
         slack_private_follow: false,
         slack_room_text: None,
         trigger_instructions: None,
@@ -80,10 +100,7 @@ pub(crate) fn message(text: &str) -> InboundMessage {
         addressed: None,
         mentions_only_others: false,
         thread_continuation: None,
-        reply: ReplyTarget::Local {
-            connection: 1,
-            place: Default::default(),
-        },
+        reply: pretend_reply(1),
         liveness: None,
         receive_span: tracing::Span::none(),
         received_at: tokio::time::Instant::now(),
@@ -108,7 +125,9 @@ pub(crate) fn slack_thread_continuation(inherited: bool) -> ThreadContinuation {
 
 pub(crate) fn owned_slack_message(text: &str, inherited: bool) -> InboundMessage {
     InboundMessage {
+        comment: None,
         control_text: None,
+        request_name: None,
         slack_private_follow: false,
         slack_room_text: None,
         trigger_instructions: None,

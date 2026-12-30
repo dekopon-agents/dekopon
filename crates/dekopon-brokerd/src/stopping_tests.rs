@@ -160,6 +160,7 @@ fn outcomes(capture: &CaptureLayer, id: &str) -> Vec<Option<String>> {
 
 fn assert_ended(capture: &CaptureLayer, id: &str, result: &InvocationResult) {
     assert_eq!(result.outcome, InvocationOutcome::Failed);
+    assert_eq!(result.exit_status.map(std::num::NonZeroU8::get), Some(5));
     assert_eq!(result.error.as_deref(), Some("broker-stopping"));
     assert_eq!(
         result.detail.as_ref().unwrap().message,
@@ -265,7 +266,7 @@ async fn a_changed_lock_ends_a_long_call_while_new_calls_get_an_answer_and_a_who
     let (open, _held) = fetch(&broker, &server, "open").await;
 
     broker.publish_lock('2');
-    logged(&capture, "broker_provider_lock_changed").await;
+    logged(&capture, "broker.provider.lock.changed").await;
     answered(connect(&broker).await).await;
     assert!(!open.is_finished(), "the open call has allowance left");
     tokio::time::sleep(ALLOWANCE / 4).await;
@@ -279,7 +280,7 @@ async fn a_changed_lock_ends_a_long_call_while_new_calls_get_an_answer_and_a_who
         "a later call counts from its own start"
     );
     stopped_within(task).await.expect("an idle broker stops");
-    let stop = logged(&capture, "broker_provider_lock_stop").await;
+    let stop = logged(&capture, "broker.provider.lock.stop").await;
     assert_eq!(stop.field("idle"), Some("true"));
 }
 
@@ -329,7 +330,7 @@ async fn a_call_with_allowance_left_finishes_after_a_stop_signal_or_a_changed_lo
 
         if lock_changed {
             broker.publish_lock('2');
-            logged(&capture, "broker_provider_lock_changed").await;
+            logged(&capture, "broker.provider.lock.changed").await;
         } else {
             stop.send(()).unwrap();
         }

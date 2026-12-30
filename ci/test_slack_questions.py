@@ -68,15 +68,13 @@ def configure(root, slack_endpoint, port):
         "broker": {"socketPath": socket_path, "serverUid": os.getuid()},
         "transports": [{
             "name": "slack", "kind": "slackSocketMode", "endpoint": slack_endpoint,
-            "experience": "agent", "appTokenEnv": "FIXTURE_SLACK_APP_TOKEN",
+            "appTokenEnv": "FIXTURE_SLACK_APP_TOKEN",
             "botTokenEnv": "FIXTURE_SLACK_BOT_TOKEN",
-            "indicators": {"mode": "native", "progress": "auto"},
         }],
-        "models": [{
-            "name": "stub", "kind": "openaiCompatible", "model": "stub",
+        "models": {"stub": {"kind": "openaiCompatible", "model": "stub",
             "endpoint": f"http://{host}/v1", "apiKeyEnv": "FIXTURE_MODEL_KEY",
             "timeoutMs": 10000, "classes": ["general"], "stream": False,
-        }],
+        }},
         "routes": [{
             "transport": "slack",
             "conversation": {"kind": "any", "container": TEAM, "ids": [CHANNEL.lower()]},
@@ -280,7 +278,7 @@ when { context.via == "dekopon-gatewayd" && context.agent == "fixture" };
             policy.write_text(prompt_only.replace("permit(", "forbid(", 1))
             log = start_broker("revoked")
             slack.press(USER, revoked, 1)
-            wait_for(lambda: any(event.get("event") == "broker_capabilities_refused"
+            wait_for(lambda: any(event.get("message") == "broker.capabilities.refused"
                                  and event.get("error.type") == "agent-denied"
                                  and event.get("subject") == SUBJECT
                                  for event in events(log)), "revoked prompt refusal", 15)

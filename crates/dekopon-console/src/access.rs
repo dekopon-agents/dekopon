@@ -16,11 +16,11 @@ use dekopon_core::{
     AgentId, AttestedSubject, CapabilityId, Namespace, PrincipalKind, SecretDrn, Subject,
     github::GithubEventName,
 };
-use dekopon_gatewayd::{CheckedRoutes, ResolvedRoute, SlackExperience, TransportConfig};
+use dekopon_gatewayd::{CheckedRoutes, ResolvedRoute, TransportConfig};
 use thiserror::Error;
 
 #[derive(Clone, Debug, clap::Args)]
-pub(super) struct Args {
+pub(super) struct CheckArgs {
     /// Gateway configuration file or directory.
     gateway: PathBuf,
     /// Broker configuration file or directory.
@@ -28,6 +28,12 @@ pub(super) struct Args {
     /// Agent catalog, in place of the one the gateway configuration names.
     #[arg(long, value_name = "PATH")]
     catalog: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, clap::Args)]
+pub(super) struct Args {
+    #[command(flatten)]
+    paths: CheckArgs,
     /// Directory `dekopon-brokerd check --store` filled. Without it, the providers come from the
     /// lock and store the broker configuration names. Nothing is downloaded; a provider that folder has
     /// no compiled copy of is compiled into it.
@@ -57,9 +63,15 @@ pub(super) enum AccessError {
     ClosedLogins,
 }
 
-pub(super) async fn run(args: &Args) -> Result<(), AccessError> {
+pub(super) async fn check(args: &CheckArgs) -> Result<(), AccessError> {
     let routes = CheckedRoutes::load(&args.gateway, args.catalog.as_deref()).await?;
-    let snapshot = dekopon_brokerd::check_access(&args.broker, args.store.as_deref()).await?;
+    dekopon_brokerd::check_gateway_logins(&args.broker, &routes.aws_logins()).await?;
+    Ok(())
+}
+
+pub(super) async fn run(args: &Args) -> Result<(), AccessError> {
+    let routes = CheckedRoutes::load(&args.paths.gateway, args.paths.catalog.as_deref()).await?;
+    let snapshot = dekopon_brokerd::check_access(&args.paths.broker, args.store.as_deref()).await?;
     let out = &mut io::stdout().lock();
     let gaps = report(&routes, &snapshot, out)?;
     gaps.write(out)?;
@@ -304,6 +316,7 @@ impl Listing<'_> {
                             continue;
                         }
                         let claim = Attestation {
+                            comment: None,
                             subjects: subjects.clone(),
                             agent: route.agent.clone(),
                             scope: Some(ChatScopeClaim {
@@ -383,6 +396,7 @@ fn condition(unknown: &BTreeSet<Unknown>) -> String {
             Unknown::Subject => "repository name",
             Unknown::Github => "GitHub event",
             Unknown::Request => "request",
+            Unknown::WatchTarget => "watch target",
         })
         .collect::<Vec<_>>()
         .join("/")
@@ -485,13 +499,6 @@ impl Case {
         let mut conversation = sample_conversation(chat, kind, subject);
         let mut unknown = Vec::new();
         match transport {
-            TransportConfig::SlackSocketMode { experience, .. } => {
-                if kind == ConversationKind::DirectMessage
-                    && *experience == SlackExperience::Classic
-                {
-                    conversation.thread = None;
-                }
-            }
             TransportConfig::Fauxlack { server, .. } => {
                 conversation.container = Some(server.clone())
             }
@@ -516,9 +523,9 @@ impl Case {
                 "check".clone_into(&mut conversation.id);
                 conversation.thread = None;
             }
-            TransportConfig::DiscordGateway { .. }
-            | TransportConfig::TelegramLongPoll { .. }
-            | TransportConfig::Local { .. } => {}
+            TransportConfig::SlackSocketMode { .. }
+            | TransportConfig::DiscordGateway { .. }
+            | TransportConfig::TelegramLongPoll { .. } => {}
         }
         if conversation.thread.is_some() {
             unknown.push(Unknown::Thread);

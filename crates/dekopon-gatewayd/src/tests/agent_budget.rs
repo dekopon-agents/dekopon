@@ -38,8 +38,8 @@ async fn an_agent_over_its_budget_replies_with_the_refusal_sentence() {
         "a refused call never reaches the model"
     );
     let text = capture.text();
-    assert!(!text.contains("gateway_session_failed"), "{text}");
-    assert!(text.contains("gateway_session_refused"), "{text}");
+    assert!(!text.contains("gateway.session.failed"), "{text}");
+    assert!(text.contains("gateway.session.refused"), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -100,11 +100,26 @@ async fn asks(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_that_runs_out_of_tokens_answers_and_only_the_next_message_is_refused() {
+    for shared in [false, true] {
+        job_runs_out(shared).await;
+    }
+}
+
+async fn job_runs_out(shared: bool) {
     let directory = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let last = Ok(spending(20_000, answer("Two bugs found. Tests not read.")));
     let models = ModelScript::results(job_that_runs_out().into_iter().chain([last]));
-    let runner = metered_runner(broker, Arc::new(Arc::clone(&models)), "reviewer", ROOM);
+    let mut runner = metered_runner(broker, Arc::new(Arc::clone(&models)), "reviewer", ROOM);
+    let (near, over) = if shared {
+        Arc::get_mut(&mut runner).unwrap().metering = model_limit("local-qwen", ROOM);
+        (
+            "The model local-qwen is at 99% of its",
+            "The model local-qwen has used up its",
+        )
+    } else {
+        ("I'm at 99% of my", "I've used up my")
+    };
     let route = persistent_route(model_config(), window());
     let driver = Arc::new(RecordingDriver::default());
 
@@ -112,9 +127,9 @@ async fn a_job_that_runs_out_of_tokens_answers_and_only_the_next_message_is_refu
     let replies = driver.replies();
     assert_eq!(replies.len(), 1);
     assert!(
-        replies[0].starts_with(
-            "Two bugs found. Tests not read.\n\nI'm at 99% of my token budget (5-hour rolling window): "
-        ) && replies[0].contains("Try again in "),
+        replies[0].starts_with(&format!(
+            "Two bugs found. Tests not read.\n\n{near} token budget (5-hour rolling window): "
+        )) && replies[0].contains("Try again in "),
         "{replies:?}"
     );
     assert_eq!(models.requests(), 3);
@@ -122,7 +137,7 @@ async fn a_job_that_runs_out_of_tokens_answers_and_only_the_next_message_is_refu
     asks(&runner, &route, &driver, "and now?").await;
     let replies = driver.replies();
     assert!(
-        replies[1].starts_with("I've used up my token budget"),
+        replies[1].starts_with(&format!("{over} token budget")),
         "{replies:?}"
     );
     assert_eq!(models.requests(), 3, "a refused message reaches no model");
@@ -189,12 +204,13 @@ async fn a_refused_message_does_not_use_up_the_notices_of_a_failed_last_call_and
     asks(&runner, &route, &driver, "too soon").await;
     assert_eq!(models.requests(), 3);
 
+    let meters = [dekopon_model_token_governor::MeterSpec::Rolling {
+        limit: dekopon_model_token_governor::Tokens(ROOM * 10),
+        period: Duration::from_secs(5 * 3_600),
+    }];
     runner.metering.reload_limits(
-        &"reviewer".parse().unwrap(),
-        &[dekopon_model_token_governor::MeterSpec::Rolling {
-            limit: dekopon_model_token_governor::Tokens(ROOM * 10),
-            period: Duration::from_secs(5 * 3_600),
-        }],
+        BTreeMap::from([(&"reviewer".parse().unwrap(), meters.as_slice())]),
+        &BTreeMap::new(),
     );
     asks(&runner, &route, &driver, "carry on").await;
     assert_eq!(driver.replies()[2], "resumed");

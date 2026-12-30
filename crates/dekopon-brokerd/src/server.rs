@@ -11,18 +11,18 @@ use dekopon_broker::{
     AttestorGrant, AuthenticatedContext, Broker, BrokerError, CarryError, OutputSpool, SpoolError,
     WorkspaceCarry,
 };
-use dekopon_broker_host::{BrokerHostError, CallAllowance, OpenCall, ScriptRequest, UpcallRequest};
+use dekopon_broker_host::{BrokerHostError, CallAllowance, OpenCall, ScriptRequest};
 use dekopon_broker_protocol::{
     Attestation, BrokerRequest, CommandRunOutcome, DescriptorStream, ERROR_BROKER_UNAVAILABLE,
     ERROR_CAPACITY_EXHAUSTED, ERROR_FOREIGN_CAPABILITY, ERROR_INVALID_REQUEST,
     ERROR_STORAGE_ABSENT, ERROR_STORAGE_CORRUPT, ERROR_STORAGE_IO, ERROR_STORAGE_QUOTA,
     ERROR_TOOL_LIST_TOO_LONG, ERROR_UNAUTHENTICATED, FrameLimits, Generation, GenerationOutcome,
-    InvocationRequest, ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams,
-    TraceParent, UpcallExit, WorkLogin, write_frame,
+    ProtocolError, ProtocolVersion, RequestEnvelope, ResponseEnvelope, Streams, TraceParent,
+    UpcallExit, write_frame,
 };
 use dekopon_concurrency::{Refuse, Semaphore};
 use dekopon_core::{
-    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, ProviderFailureDetail,
+    ACCEPT_BACKOFF_MS, Backoff, InvocationId, MAX_ACCEPT_BACKOFF_MS, SpanOutcome,
     retryable_accept_error,
 };
 use dekopon_storage_host::{PoolIsolation, RetiredWorkspace};
@@ -396,6 +396,15 @@ const fn protocol_error_kind(error: &ProtocolError) -> &'static str {
     }
 }
 
+const fn carry_error_code(error: &CarryError) -> &'static str {
+    match error {
+        CarryError::Refused(_) => ERROR_UNAUTHENTICATED,
+        CarryError::Quota(_) => ERROR_STORAGE_QUOTA,
+        failed if failed.may_pass() => ERROR_STORAGE_IO,
+        CarryError::Task(_) | CarryError::Failed(_) => ERROR_STORAGE_CORRUPT,
+    }
+}
+
 fn report_command_run_failure(word: &str, error: &dekopon_broker_host::BrokerHostError) {
     dekopon_core::warn_event!(
         target: "dekopon_brokerd::audit",
@@ -432,33 +441,23 @@ async fn refuse_invalid_claim(
 }
 
 fn invocation_span(
-    request: &InvocationRequest,
+    id: &InvocationId,
+    trace_parent: TraceParent,
     attestation: Option<&Attestation>,
 ) -> tracing::Span {
-    match attestation {
-        Some(claim) => tracing::info_span!(
-            "broker.invocation",
-            invocation = %request.id,
-            capability = %request.capability,
-            trace = %request.trace_parent.trace(),
-            subject = %claim.subjects,
-            agent = %claim.agent,
-        ),
-        None => tracing::info_span!(
-            "broker.invocation",
-            invocation = %request.id,
-            capability = %request.capability,
-            trace = %request.trace_parent.trace(),
-        ),
-    }
-}
-
-const fn command_run_outcome(outcome: &CommandRunOutcome) -> &'static str {
-    match outcome {
-        CommandRunOutcome::Proposed { .. } => "proposed",
-        CommandRunOutcome::Rendered { .. } => "rendered",
-        CommandRunOutcome::Failed { .. } => "failed",
-    }
+    let span = tracing::info_span!(
+        "broker.invocation",
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        invocation = %id,
+        capability = tracing::field::Empty,
+        broker.refusal = tracing::field::Empty,
+        trace = %trace_parent.trace(),
+        subject = attestation.map(|claim| tracing::field::display(&claim.subjects)),
+        agent = attestation.map(|claim| tracing::field::display(&claim.agent)),
+    );
+    adopt_trace_parent(&span, trace_parent);
+    span
 }
 
 fn adopt_trace_parent(span: &tracing::Span, parent: TraceParent) {
@@ -468,7 +467,7 @@ fn adopt_trace_parent(span: &tracing::Span, parent: TraceParent) {
         flags: parent.flags(),
     })) {
         tracing::debug!(
-            event = "broker_trace_parent_ignored",
+            name: "broker.trace.parent.ignored",
             error = %error,
             "broker.trace.parent.ignored"
         );
@@ -574,7 +573,10 @@ async fn handle(
             .await
             .map_err(ConnectionError::Write);
     }
-    if matches!(request.request, BrokerRequest::WouldPass { .. }) && !peer.is_reconciliation_owner()
+    if matches!(
+        request.request,
+        BrokerRequest::WouldPass { .. } | BrokerRequest::SignAwsPost { .. }
+    ) && !peer.is_reconciliation_owner()
     {
         dekopon_core::warn_event!(
             event: "broker_question_refused",
@@ -611,7 +613,7 @@ async fn handle(
                 Ok((capabilities, command_words, command_word_help)) => {
                     if let (Some(_), Some(claim)) = (trace_parent, &attestation) {
                         tracing::info!(
-                            event = "broker_capabilities_listed",
+                            name: "broker.capabilities.listed",
                             subject = %claim.subjects.name(),
                             agent = %claim.agent,
                             via = %context.principal(),
@@ -729,26 +731,15 @@ async fn handle(
             if !claim_is_valid(attestation.as_ref(), Some(&invocation)) {
                 return refuse_invalid_claim(&mut stream, limits).await;
             }
-            let span = match attestation.as_ref() {
-                Some(claim) => tracing::info_span!(
-                    "broker.invocation",
-                    invocation = %invocation,
-                    capability = tracing::field::Empty,
-                    trace = %trace_parent.trace(),
-                    subject = %claim.subjects,
-                    agent = %claim.agent,
-                ),
-                None => tracing::info_span!(
-                    "broker.invocation",
-                    invocation = %invocation,
-                    capability = tracing::field::Empty,
-                    trace = %trace_parent.trace(),
-                ),
-            };
-            adopt_trace_parent(&span, trace_parent);
+            let span = invocation_span(&invocation, trace_parent, attestation.as_ref());
             // An alias is recorded, refused and reported as the command it runs.
             let resolved = broker.command_word(&word).unwrap_or(&word);
-            let command_span = tracing::info_span!(parent: &span, "broker.command_run", word = %resolved, outcome = tracing::field::Empty, otel.status_code = tracing::field::Empty);
+            let command_span = tracing::info_span!(
+                parent: &span, "broker.command_run", word = %resolved,
+                error.type = tracing::field::Empty,
+                outcome = tracing::field::Empty,
+                otel.status_code = tracing::field::Empty
+            );
             let argv = argv
                 .into_iter()
                 .map(|argument| match argument {
@@ -759,30 +750,38 @@ async fn handle(
                 })
                 .collect::<Vec<_>>();
             let parsing = broker
-                .run_command(
+                .resolve_command(
                     context,
                     peer.attestor.as_ref(),
                     attestation.as_ref(),
-                    &word,
-                    &argv,
-                    streams
-                        .as_ref()
-                        .is_some_and(|streams| streams.stdin.is_some()),
+                    dekopon_broker::CommandLine {
+                        word: &word,
+                        argv: &argv,
+                        stdin_piped: streams
+                            .as_ref()
+                            .is_some_and(|streams| streams.stdin.is_some()),
+                    },
                 )
                 .instrument(command_span.clone());
-            let parsed = tokio::select! {
+            let (parsed, outcome) = tokio::select! {
                 biased;
                 parsed = parsing => parsed,
-                () = call.spent() => Err(BrokerHostError::BrokerStopping),
+                () = call.spent() => (Err(BrokerHostError::BrokerStopping), SpanOutcome::OutcomeUnknown),
             };
-            match &parsed {
-                Ok(outcome) => {
-                    command_span.record("outcome", command_run_outcome(outcome));
+            let reason = match &parsed {
+                Ok(CommandRunOutcome::Proposed { .. }) => None,
+                Ok(CommandRunOutcome::Rendered { status, .. }) => {
+                    (*status != 0).then_some("rendered")
                 }
-                Err(_) => {
-                    command_span.record("outcome", "error");
-                    command_span.record("otel.status_code", "error");
-                }
+                Ok(CommandRunOutcome::Failed { .. }) => Some("failed"),
+                Err(_) => Some("error"),
+            };
+            if let Some(reason) = reason {
+                command_span.record("error.type", reason);
+            }
+            outcome.record(&command_span);
+            if !matches!(&parsed, Ok(CommandRunOutcome::Proposed { .. })) {
+                outcome.record(&span);
             }
             let (capability, input, secret_use, memory) = match parsed {
                 Ok(CommandRunOutcome::Proposed {
@@ -812,8 +811,11 @@ async fn handle(
                 }
                 Err(error @ BrokerHostError::BrokerStopping) => {
                     command_span.in_scope(|| report_command_run_failure(resolved, &error));
-                    let ProviderFailureDetail { code, message } = dekopon_broker::broker_stopping();
-                    let error = dekopon_broker_protocol::ComponentFailure { code, message };
+                    let error = dekopon_broker_protocol::ComponentFailure {
+                        code: dekopon_broker_protocol::ERROR_BROKER_STOPPING.to_owned(),
+                        message: "The broker is restarting. Nothing ran. Run it again in a moment."
+                            .to_owned(),
+                    };
                     return answer_run(&mut stream, limits, RunOutcome::Refused { error }).await;
                 }
                 Err(error @ BrokerHostError::UnknownCommandWord { .. }) => {
@@ -827,7 +829,7 @@ async fn handle(
                         limits,
                         RunOutcome::Refused {
                             error: dekopon_broker_protocol::ComponentFailure {
-                                code: "host-memory-budget".to_owned(),
+                                code: dekopon_broker_protocol::ERROR_HOST_MEMORY.to_owned(),
                                 // The agent is shown the message and never the code.
                                 message: "host-memory-budget: The broker is out of memory right now. Nothing ran. Try again in a moment.".to_owned(),
                             },
@@ -842,7 +844,7 @@ async fn handle(
                         limits,
                         RunOutcome::Refused {
                             error: dekopon_broker_protocol::ComponentFailure {
-                                code: "command-failed".to_owned(),
+                                code: dekopon_broker_protocol::ERROR_COMMAND_FAILED.to_owned(),
                                 message: "command word could not be run".to_owned(),
                             },
                         },
@@ -850,12 +852,8 @@ async fn handle(
                     .await;
                 }
             };
-            let refusal = tracing::info_span!(
-                parent: &span,
-                "broker.command_grant",
-                capability = %capability
-            )
-            .in_scope(|| {
+            span.record("capability", capability.as_str());
+            let refusal = span.in_scope(|| {
                 broker.proposal_refusal(
                     context,
                     peer.attestor.as_ref(),
@@ -865,6 +863,11 @@ async fn handle(
                 )
             });
             if let Some(stderr) = refusal {
+                SpanOutcome::RefusedByPolicy.record(&span);
+                span.record(
+                    "broker.refusal",
+                    dekopon_core::bounded_attribute(&stderr).as_ref(),
+                );
                 return answer_run(
                     &mut stream,
                     limits,
@@ -876,7 +879,6 @@ async fn handle(
                 )
                 .await;
             }
-            span.record("capability", capability.as_str());
             let reported = (capability.clone(), input.clone(), secret_use.clone());
             let invocation = dekopon_broker_protocol::InvocationRequest {
                 id: invocation,
@@ -910,7 +912,6 @@ async fn handle(
                 )
                 .instrument(span.clone());
             let upcaller = Upcaller {
-                broker,
                 parent: &parent,
                 span: &span,
                 limits,
@@ -919,6 +920,10 @@ async fn handle(
             let outcome = upcaller
                 .converse(&mut stream, operation, requests, &cancel)
                 .await;
+            outcome
+                .as_ref()
+                .map_or_else(|error| error.span_outcome(), |invoked| invoked.span_outcome)
+                .record(&span);
             match outcome {
                 Ok(outcome) => {
                     outputs = outcome.assets;
@@ -950,8 +955,12 @@ async fn handle(
             if !claim_is_valid(attestation.as_ref(), Some(&invocation.id)) {
                 return refuse_invalid_claim(&mut stream, limits).await;
             }
-            let span = invocation_span(&invocation, attestation.as_ref());
-            adopt_trace_parent(&span, invocation.trace_parent);
+            let span = invocation_span(
+                &invocation.id,
+                invocation.trace_parent,
+                attestation.as_ref(),
+            );
+            span.record("capability", invocation.capability.as_str());
             let parent = invocation.id.clone();
             let (cancel, signal) = watch::channel(false);
             let (upcalls, requests) = dekopon_concurrency::Queue::backpressure("broker.upcalls", 1);
@@ -973,7 +982,6 @@ async fn handle(
                 )
                 .instrument(span.clone());
             let upcaller = Upcaller {
-                broker,
                 parent: &parent,
                 span: &span,
                 limits,
@@ -982,6 +990,10 @@ async fn handle(
             let outcome = upcaller
                 .converse(&mut stream, operation, requests, &cancel)
                 .await;
+            outcome
+                .as_ref()
+                .map_or_else(|error| error.span_outcome(), |invoked| invoked.span_outcome)
+                .record(&span);
             match outcome {
                 Ok(outcome) => {
                     outputs = outcome.assets;
@@ -1002,6 +1014,21 @@ async fn handle(
             },
             Err(error) => ResponseEnvelope::error(ERROR_STORAGE_IO, error.to_string()),
         },
+        BrokerRequest::ResolveWriter {
+            writer,
+            trace_parent,
+        } => {
+            let span = tracing::info_span!("broker.resolve_writer", subject = %writer);
+            if let Some(parent) = trace_parent {
+                adopt_trace_parent(&span, parent);
+            }
+            let resolution =
+                span.in_scope(|| broker.resolve_writer(peer.attestor.as_ref(), &writer));
+            ResponseEnvelope {
+                api_version: ProtocolVersion::V1Alpha2,
+                response: dekopon_broker_protocol::BrokerResponse::Writer { resolution },
+            }
+        }
         BrokerRequest::ObserveGeneration => ResponseEnvelope {
             api_version: ProtocolVersion::V1Alpha3,
             response: dekopon_broker_protocol::BrokerResponse::Generation(match coordination {
@@ -1057,15 +1084,39 @@ async fn handle(
                 .await
             {
                 Ok(_carried) => ResponseEnvelope::carried(),
-                Err(error) => {
-                    let code = match error {
-                        CarryError::Refused(_) => ERROR_UNAUTHENTICATED,
-                        CarryError::Quota(_) => ERROR_STORAGE_QUOTA,
-                        ref failed if failed.may_pass() => ERROR_STORAGE_IO,
-                        CarryError::Task(_) | CarryError::Failed(_) => ERROR_STORAGE_CORRUPT,
-                    };
-                    ResponseEnvelope::error(code, error.to_string())
-                }
+                Err(error) => ResponseEnvelope::error(carry_error_code(&error), error.to_string()),
+            }
+        }
+        BrokerRequest::SignAwsPost {
+            attestation,
+            trace_parent,
+            target,
+            sha256,
+        } => {
+            if !claim_is_valid(Some(&attestation), None) {
+                return refuse_invalid_claim(&mut stream, limits).await;
+            }
+            let span = tracing::info_span!("broker.aws.sign", subject = %attestation.subjects, agent = %attestation.agent, secret = %target.login, server.address = %target.host, url.path = %target.path, otel.status_code = tracing::field::Empty, error.cause = tracing::field::Empty);
+            adopt_trace_parent(&span, trace_parent);
+            let signing = broker.sign_aws_post(
+                (context, peer.attestor.as_ref()),
+                &attestation,
+                trace_parent,
+                (&target, sha256),
+                limits.io_timeout,
+            );
+            let result = tokio::select! {
+                () = stream.peer_disconnected() => return Ok(()),
+                () = call.spent() => return Ok(()),
+                result = signing.instrument(span.clone()) => result,
+            };
+            if let Err(error) = &result {
+                span.record("error.cause", tracing::field::display(error));
+                SpanOutcome::Failed.record(&span);
+            }
+            ResponseEnvelope {
+                api_version: ProtocolVersion::V1Alpha2,
+                response: dekopon_broker_protocol::BrokerResponse::AwsPost(result),
             }
         }
         BrokerRequest::WouldPass {
@@ -1079,7 +1130,7 @@ async fn handle(
             }
             let span = tracing::info_span!(
                 "broker.question",
-                invocation = %invocation,
+                question.asked_by = %invocation,
                 capability = %question.capability,
                 trace = %trace_parent.trace(),
                 subject = %attestation.subjects,
@@ -1192,7 +1243,6 @@ async fn handle(
 }
 
 struct Upcaller<'a> {
-    broker: &'a Broker,
     parent: &'a InvocationId,
     span: &'a tracing::Span,
     limits: FrameLimits,
@@ -1206,7 +1256,7 @@ impl Upcaller<'_> {
         &self,
         stream: &mut DescriptorStream,
         operation: F,
-        mut requests: dekopon_concurrency::Receiver<UpcallRequest>,
+        mut requests: dekopon_concurrency::Receiver<ScriptRequest>,
         cancel: &watch::Sender<bool>,
     ) -> F::Output {
         tokio::pin!(operation);
@@ -1248,38 +1298,14 @@ impl Upcaller<'_> {
         stream: &mut DescriptorStream,
         operation: &mut Pin<&mut F>,
         finished: &mut Option<F::Output>,
-        request: UpcallRequest,
+        request: ScriptRequest,
     ) -> Result<(), UpcallError> {
         let ScriptRequest {
             script,
             stdin,
             streams,
             reply,
-        } = match request {
-            UpcallRequest::Script(request) => request,
-            UpcallRequest::LeftWork {
-                work,
-                login,
-                delivered,
-            } => {
-                let frame = ResponseEnvelope {
-                    api_version: ProtocolVersion::V1Alpha2,
-                    response: dekopon_broker_protocol::BrokerResponse::LeftWork {
-                        login: login.map(|secret| {
-                            WorkLogin::Named(self.broker.stop_login(&work.capability, secret))
-                        }),
-                        work,
-                    },
-                };
-                stream
-                    .write_frame(&frame, &[], self.limits)
-                    .await
-                    .map_err(UpcallError::Frame)?;
-                // The guest may already be gone; the gateway still holds what it declared.
-                delivered.send(()).ok();
-                return Ok(());
-            }
-        };
+        } = request;
         let trace_parent = self
             .span
             .in_scope(dekopon_telemetry::current_trace_context)
@@ -1335,6 +1361,8 @@ impl Upcaller<'_> {
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
+            | BrokerRequest::ResolveWriter { .. }
+            | BrokerRequest::SignAwsPost { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::ObserveGeneration => Err(UpcallError::UnexpectedRequest),
         }
@@ -1497,6 +1525,8 @@ impl ReceivedRequest {
             BrokerRequest::Capabilities { .. }
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
+            | BrokerRequest::ResolveWriter { .. }
+            | BrokerRequest::SignAwsPost { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::ObserveGeneration => {
@@ -1511,6 +1541,22 @@ impl ReceivedRequest {
             descriptors,
             streams,
         })
+    }
+}
+
+#[test]
+fn only_transient_carry_failures_report_storage_io() {
+    use dekopon_storage_host::Failure;
+
+    for (error, code) in [
+        (CarryError::Failed(Failure::Io), ERROR_STORAGE_IO),
+        (
+            CarryError::Failed(Failure::InvalidPath),
+            ERROR_STORAGE_CORRUPT,
+        ),
+        (CarryError::Refused("not a group DM"), ERROR_UNAUTHENTICATED),
+    ] {
+        assert_eq!(carry_error_code(&error), code, "{error:?}");
     }
 }
 
@@ -1802,7 +1848,7 @@ mod generation_tests {
         }.with_subscriber(tracing_subscriber::registry().with(capture.clone())).await;
         let refused = capture.events_where(
             "dekopon_brokerd::server",
-            &[("event", "broker_generation_refused")],
+            &[("message", "broker.generation.refused")],
         );
         assert_eq!(refused.len(), 6);
         for record in refused {
@@ -1830,11 +1876,12 @@ mod generation_tests {
                 .unwrap(),
             "chat-agent".parse::<dekopon_core::AgentId>().unwrap(),
         );
+        let parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            .parse::<TraceParent>()
+            .unwrap();
         let question = |attestation: &Attestation, provider: &str| BrokerRequest::WouldPass {
             attestation: attestation.clone(),
-            trace_parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-                .parse()
-                .unwrap(),
+            trace_parent: parent,
             invocation: invocation.clone(),
             question: dekopon_broker_protocol::SendQuestion {
                 provider: provider.parse().unwrap(),
@@ -1854,11 +1901,27 @@ mod generation_tests {
         for stranger in [&console, &peer("caller", None)] {
             unauthenticated(ask(stranger, question(&bound, "cli-probe")).await);
         }
+        let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
         assert_eq!(
             ask(&gateway, question(&bound, "cli-probe")).await,
             BrokerResponse::WouldPass {
                 passes: vec![false]
             }
+        );
+        assert!(spans.statuses("broker.invocation").is_empty());
+        let asked = spans
+            .find(
+                "broker.question",
+                &[("question.asked_by", invocation.as_str())],
+            )
+            .expect("question names the caller");
+        assert_eq!(asked.span_context.trace_id().to_bytes(), parent.trace_id());
+        assert_eq!(asked.parent_span_id.to_bytes(), parent.parent_id());
+        assert!(
+            !asked
+                .attributes
+                .iter()
+                .any(|a| a.key.as_str() == "invocation")
         );
         for (request, refusal) in [
             (question(&claim, "cli-probe"), ERROR_INVALID_REQUEST),
@@ -1931,7 +1994,7 @@ mod generation_tests {
         .await;
         let refused = capture.events_where(
             "dekopon_brokerd::server",
-            &[("event", "broker_generation_refused")],
+            &[("message", "broker.generation.refused")],
         );
         assert_eq!(refused.len(), 1);
         for record in refused {

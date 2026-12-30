@@ -1,0 +1,8 @@
+package dekopon:asset-send@0.1.0;
+
+interface named {
+    use dekopon:asset/asset@0.1.0.{handle, error};
+
+    /// Same grant and allowance as asset.send. The name applies only to this delivery.
+    send-as: func(h: borrow<handle>, name: string) -> result<_, error>;
+}

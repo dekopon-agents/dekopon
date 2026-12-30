@@ -1,10 +1,12 @@
 use std::{sync::Arc, time::SystemTime};
 
+use crate::transport::marks;
+
 use dekopon_agent::CancelSource;
 use dekopon_concurrency::Mutex;
 use tokio::sync::oneshot;
 
-use crate::{session::MessageOutcome, transport::local::Owed};
+use crate::session::MessageOutcome;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TurnEnd {
@@ -33,7 +35,7 @@ impl TurnWatch {
         let Self { answer, held } = self;
         if answer.send(end).is_err() {
             tracing::debug!(
-                event = "gateway_turn_watch_closed",
+                name: "gateway.turn_watch.closed",
                 outcome = end.outcome.label(),
                 "gateway.turn_watch.closed"
             );
@@ -45,10 +47,10 @@ impl TurnWatch {
 #[derive(Default)]
 struct Watchers {
     turn: Option<TurnWatch>,
-    owed: Vec<Owed>,
-    slack: Option<Arc<crate::transport::slack::marks::Line>>,
-    joined: Vec<Arc<crate::transport::slack::marks::Line>>,
-    missed: Option<SystemTime>,
+    posts: Vec<Arc<()>>,
+    line: Option<Arc<marks::Line>>,
+    joined: Vec<Arc<marks::Line>>,
+    missed: Option<marks::Missed>,
 }
 
 #[derive(Clone)]
@@ -71,28 +73,20 @@ impl Tracking {
         Self(Arc::new(Mutex::new("status.watchers", watchers)))
     }
 
-    pub(crate) fn watched(turn: TurnWatch, owed: Option<Owed>) -> Self {
+    pub(crate) fn watched(turn: TurnWatch, post: Option<Arc<()>>) -> Self {
         Self::new(Watchers {
             turn: Some(turn),
-            owed: owed.into_iter().collect(),
+            posts: post.into_iter().collect(),
             ..Watchers::default()
         })
     }
 
-    pub(crate) fn owing(owed: Option<Owed>) -> Self {
-        Self::new(Watchers {
-            turn: None,
-            owed: owed.into_iter().collect(),
-            ..Watchers::default()
-        })
+    pub(crate) fn mark_line(&self, line: Arc<marks::Line>) {
+        self.0.lock().line = Some(line);
     }
 
-    pub(crate) fn slack_line(&self, line: Arc<crate::transport::slack::marks::Line>) {
-        self.0.lock().slack = Some(line);
-    }
-
-    pub(crate) fn line(&self) -> Option<Arc<crate::transport::slack::marks::Line>> {
-        self.0.lock().slack.clone()
+    pub(crate) fn line(&self) -> Option<Arc<marks::Line>> {
+        self.0.lock().line.clone()
     }
 
     pub(crate) fn waits_for_catchup(&self) -> bool {
@@ -112,17 +106,17 @@ impl Tracking {
         }
     }
 
-    fn lines(&self) -> Vec<Arc<crate::transport::slack::marks::Line>> {
+    fn lines(&self) -> Vec<Arc<marks::Line>> {
         let watchers = self.0.lock();
         watchers
-            .slack
+            .line
             .iter()
             .chain(&watchers.joined)
             .cloned()
             .collect()
     }
 
-    pub(crate) fn posts(&self) -> Vec<crate::transport::slack::marks::Post> {
+    pub(crate) fn posts(&self) -> Vec<marks::Post> {
         self.lines().iter().map(|line| line.post()).collect()
     }
 
@@ -134,11 +128,11 @@ impl Tracking {
         Ok(())
     }
 
-    pub(crate) fn missed_at(&self, opened: SystemTime) {
-        self.0.lock().missed = Some(opened);
+    pub(crate) fn missed_at(&self, service: marks::Service, opened: SystemTime) {
+        self.0.lock().missed = Some(marks::Missed::new(service, opened));
     }
 
-    pub(crate) fn missed(&self) -> Option<SystemTime> {
+    pub(crate) fn missed(&self) -> Option<marks::Missed> {
         self.0.lock().missed
     }
 
@@ -152,8 +146,8 @@ impl Tracking {
     pub(crate) fn absorb(&self, other: Self) {
         let incoming = std::mem::take(&mut *other.0.lock());
         let mut watchers = self.0.lock();
-        watchers.owed.extend(incoming.owed);
-        watchers.joined.extend(incoming.slack);
+        watchers.posts.extend(incoming.posts);
+        watchers.joined.extend(incoming.line);
         watchers.joined.extend(incoming.joined);
         let joined = if watchers.turn.is_none() {
             watchers.turn = incoming.turn;
@@ -170,13 +164,13 @@ impl Tracking {
     pub(crate) fn finished(&self, end: impl Into<TurnEnd>) {
         self.taken();
         let end = end.into();
-        let (turn, owed) = {
+        let (turn, posts) = {
             let mut watchers = self.0.lock();
-            (watchers.turn.take(), std::mem::take(&mut watchers.owed))
+            (watchers.turn.take(), std::mem::take(&mut watchers.posts))
         };
         if let Some(turn) = turn {
             turn.end(end);
         }
-        drop(owed);
+        drop(posts);
     }
 }

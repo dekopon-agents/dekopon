@@ -162,7 +162,7 @@ impl PublishedKeys {
                 self.current.send_replace(Some(Arc::clone(&keys)));
                 if outage.take().is_some() {
                     tracing::info!(
-                        event = "gateway_control_jwks_recovered",
+                        name: "gateway.control.jwks.recovered",
                         "gateway.control.jwks.recovered"
                     );
                 }
@@ -244,7 +244,13 @@ async fn http_errors_and_slow_retries_leave_the_last_list_immediately_available(
             .unwrap();
         let mut request = [0; 1024];
         assert_ne!(stream.read(&mut request).await.unwrap(), 0);
-        let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n{{\"keys\":[]}}");
+        let keys = ["a", "b", "c", "d", "e"].map(|value| {
+            let n = value.repeat(342);
+            let kid = super::thumbprint(&n, "AQAB");
+            serde_json::json!({"kty": "RSA", "kid": kid, "n": n, "e": "AQAB"})
+        });
+        let body = serde_json::json!({"keys": keys});
+        let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n{body}");
         stream.write_all(response.as_bytes()).await.unwrap();
     };
     let (first, ()) = tokio::join!(fetch(), respond("200 OK"));

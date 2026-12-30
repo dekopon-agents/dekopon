@@ -1,3 +1,4 @@
+use crate::{error::InferenceError, inference::ModelClient, model::AssistantTurn};
 use std::time::Duration;
 
 #[path = "../../dekopon-model-auth/tests/support/mock.rs"]
@@ -13,6 +14,7 @@ pub(crate) struct ModelCall {
     pub(crate) answered_retries: usize,
     pub(crate) retries: Vec<tokio::time::Instant>,
     pub(crate) trace: crate::trace_capture::TraceCapture,
+    pub(crate) attempts: Vec<opentelemetry_sdk::trace::SpanData>,
 }
 
 impl ModelCall {
@@ -49,29 +51,33 @@ impl ModelCall {
             inference::{GenerateRequest, InferenceModel as _},
             model::{CompletionOptions, ModelMessage},
         };
-        use tracing::instrument::WithSubscriber as _;
-
-        client
-            .generate(
-                GenerateRequest {
-                    messages: &[ModelMessage::user("hello")],
-                    tools: &[],
-                    options: &CompletionOptions::default()
-                        .with_prompt_cache_key("conversation")
-                        .with_live_text(self.live_text),
-                },
-                &mut |event| {
-                    match event {
-                        TurnEvent::TextDelta(delta) => self.text.push(delta.as_str().to_owned()),
-                        TurnEvent::RetryAnswered => self.answered_retries += 1,
-                        TurnEvent::Retrying { deadline } => self.retries.push(deadline),
-                    }
-                    std::ops::ControlFlow::Continue(())
-                },
-                control,
+        let (result, attempts) = self
+            .trace
+            .export_attempts(
+                client.generate(
+                    GenerateRequest {
+                        messages: &[ModelMessage::user("hello")],
+                        tools: &[],
+                        options: &CompletionOptions::default()
+                            .with_prompt_cache_key("conversation")
+                            .with_live_text(self.live_text),
+                    },
+                    &mut |event| {
+                        match event {
+                            TurnEvent::TextDelta(delta) => {
+                                self.text.push(delta.as_str().to_owned())
+                            }
+                            TurnEvent::RetryAnswered => self.answered_retries += 1,
+                            TurnEvent::Retrying { deadline } => self.retries.push(deadline),
+                        }
+                        std::ops::ControlFlow::Continue(())
+                    },
+                    control,
+                ),
             )
-            .with_subscriber(self.trace.subscriber())
-            .await
+            .await;
+        self.attempts = attempts;
+        result
     }
 
     pub(crate) async fn run(
@@ -90,7 +96,7 @@ impl ModelCall {
                 assert_eq!(attempts(), finished + 1);
                 return result;
             }
-            if trace.text().matches("outcome=\"failed\"").count() > finished {
+            if trace.text().matches("timing.total_ms=").count() > finished {
                 let wait = Duration::from_secs(*waits.get(finished).expect("unexpected retry"));
                 finished += 1;
                 tokio::time::advance(wait - Duration::from_millis(50)).await;
@@ -103,6 +109,100 @@ impl ModelCall {
             tokio::task::yield_now().await;
         }
     }
+}
+
+#[derive(Debug)]
+enum CancellationFailure {
+    Fixture(server::StallError),
+    Client(InferenceError),
+    Completed,
+}
+
+async fn cancel_at_stall(
+    call: impl Future<Output = Result<AssistantTurn, InferenceError>>,
+    ready: impl Future<Output = Result<(), server::StallError>>,
+    cancel: tokio::sync::watch::Sender<bool>,
+) -> Result<(), CancellationFailure> {
+    let mut call = std::pin::pin!(call);
+    tokio::select! {
+        biased;
+        status = ready => status.map_err(CancellationFailure::Fixture)?,
+        result = &mut call => return Err(match result {
+            Ok(_) => CancellationFailure::Completed,
+            Err(error) => CancellationFailure::Client(error),
+        }),
+    }
+    cancel.send(true).unwrap();
+    match call.await {
+        Err(InferenceError::Cancelled) => Ok(()),
+        Err(error) => Err(CancellationFailure::Client(error)),
+        Ok(_) => Err(CancellationFailure::Completed),
+    }
+}
+
+pub(crate) async fn assert_stream_cancelled(
+    response: MockResponse,
+    client: fn(&MockServer) -> ModelClient,
+) {
+    let (response, ready, release) = response.stalled();
+    let server = MockServer::start(vec![response]);
+    let (cancel, watch) = tokio::sync::watch::channel(false);
+    let control = crate::control::TurnControl::new(watch, Duration::from_secs(10)).unwrap();
+    let mut call = ModelCall::default();
+    let result = cancel_at_stall(call.generate(&client(&server), &control), ready, cancel).await;
+    let released = release.send(());
+    drop(server);
+    result.expect("expected cancellation of a stalled stream");
+    released.expect("response still stalled at cancellation");
+    assert!(call.text.is_empty());
+}
+
+#[tokio::test]
+async fn a_client_finishing_before_readiness_fails_without_waiting_for_a_connection() {
+    for result in [
+        Err(InferenceError::DeadlineExceeded),
+        Ok(AssistantTurn::new(None, vec![], None)),
+    ] {
+        let (response, ready, _release) = MockResponse::sse("body").stalled();
+        let server = MockServer::start(vec![response]);
+        let (cancel, watch) = tokio::sync::watch::channel(false);
+        let succeeded = result.is_ok();
+        let failure = tokio::time::timeout(
+            Duration::from_secs(5),
+            cancel_at_stall(std::future::ready(result), ready, cancel),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        drop(server);
+        assert!(!*watch.borrow());
+        assert!(matches!(
+            (succeeded, failure),
+            (
+                false,
+                CancellationFailure::Client(InferenceError::DeadlineExceeded)
+            ) | (true, CancellationFailure::Completed)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_reported_fixture_failure_precedes_a_simultaneous_client_exit() {
+    use server::StallError;
+    use std::{future::ready, io::ErrorKind};
+    let (cancel, watch) = tokio::sync::watch::channel(false);
+    let failure = cancel_at_stall(
+        ready(Err(InferenceError::DeadlineExceeded)),
+        ready(Err(StallError::ReadRequest(ErrorKind::UnexpectedEof))),
+        cancel,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        failure,
+        CancellationFailure::Fixture(StallError::ReadRequest(ErrorKind::UnexpectedEof))
+    ));
+    assert!(!*watch.borrow());
 }
 
 pub(crate) async fn assert_turn_instructions(

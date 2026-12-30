@@ -234,3 +234,67 @@ mod reserved {
         );
     }
 }
+
+#[test]
+fn command_v_branches_on_the_sessions_words_without_invoking_them() {
+    let script = "if command -v probe >/dev/null 2>&1; then echo yes; else echo no; fi";
+    for (words, expected) in [(Words(&["probe"]), "yes"), (Words(&[]), "no")] {
+        let outcome =
+            Interpreter::new(Limits::default(), crate::test_threads()).run(script, &words);
+        assert_eq!(outcome.output, expected);
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+        assert_eq!(outcome.capability_calls, 0);
+    }
+}
+
+#[test]
+fn discovery_reports_runnable_words_without_spending_calls() {
+    let session = Session::default();
+    for (script, expected, status) in [
+        ("command -v probe", "probe", 0),
+        ("command -v nosuch", "", 1),
+        ("command -v echo nosuch", "echo", 0),
+        ("command -v trap", "", 1),
+        (
+            "type -t '!' '{' '}' '[[' ']]'",
+            "keyword\nkeyword\nkeyword\nkeyword\nkeyword",
+            0,
+        ),
+        (
+            "command -v eval exec export bg fg select function cli-probe.upper",
+            "",
+            1,
+        ),
+        (
+            "f() { :; }; command -v if read set f tr nl command type",
+            "if\nread\nset\nf\ntr\nnl\ncommand\ntype",
+            0,
+        ),
+        (
+            "echo() { :; }; type echo set if probe",
+            "echo is a function\nset is a shell builtin\nif is a shell keyword\nprobe is a command granted here",
+            0,
+        ),
+        (
+            "echo() { :; }; type -t echo read if probe",
+            "function\nbuiltin\nkeyword\nfile",
+            0,
+        ),
+        (
+            "type -t trap eval exec export bg fg select function nosuch",
+            "",
+            1,
+        ),
+        ("type -t echo nosuch", "builtin", 1),
+        ("type echo nosuch 2>/dev/null", "echo is a shell builtin", 1),
+        ("type nosuch >/dev/null", "type: nosuch: not found", 1),
+        ("type trap 2>/dev/null", "", 1),
+    ] {
+        let outcome =
+            Interpreter::new(Limits::default(), crate::test_threads()).run(script, &session);
+        assert_eq!(outcome.output, expected, "{script}");
+        assert_eq!(outcome.exit_code.get(), status, "{script}");
+        assert_eq!(outcome.capability_calls, 0, "{script}");
+    }
+    assert!(session.invoked.lock().is_empty());
+}

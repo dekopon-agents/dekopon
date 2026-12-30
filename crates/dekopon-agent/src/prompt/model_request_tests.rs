@@ -137,15 +137,17 @@ fn the_turn_notice_precedes_the_optional_reply_instruction_on_wire_and_in_memory
         &RecordingRuntime::new(0),
         SessionInputs::new("msg", limits(1, 1))
             .with_system(Some("rules"))
+            .with_stable_instruction_prefix(Some("this turn only".into()))
             .with_turn_notice(Some(notice))
             .with_optional_reply(),
-        &[],
+        &[ModelMessage::user("earlier")],
     );
     result.expect("answered");
 
     let request = model.first_request();
-    assert_eq!(request[1].role(), "system");
-    assert_eq!(request[1].content(), Some(expected.as_str()));
+    assert_eq!(model.observed_options.lock()[0].stable_prefix(), Some(2));
+    assert_eq!(request[2], ModelMessage::system("this turn only"));
+    assert_eq!(request[3], ModelMessage::system(&expected));
     assert!(expected.contains("chat slack get last 20"));
     assert_eq!(
         captured.expect("the turn was captured").original[0],
@@ -321,4 +323,123 @@ fn accounting_model_turn_carries_the_calling_agent_when_the_embedder_supplied_on
     );
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].field("agent"), None);
+}
+
+#[test]
+fn pickup_refreshes_instructions_and_tools_but_refuses_a_different_model() {
+    use crate::prompt::PromptError;
+    use dekopon_model::model::{Backend, ModelKey};
+
+    let runtime = RecordingRuntime::new(0);
+    let model = ScriptedModel::new([script_call("a", "true")]);
+    let mut checkpoint = None;
+    for (index, direction) in ["work", "check", "finish"].into_iter().enumerate() {
+        let (outcome, _) = run_prompt_session(
+            &model,
+            &runtime,
+            SessionInputs::new(direction, limits(4, 4))
+                .with_system(Some("old"))
+                .with_checkpoint(&mut checkpoint),
+            &[],
+        );
+        assert!(matches!(outcome, Err(PromptError::Model(_))));
+        let seen = model.observed_messages.lock();
+        if index > 0 {
+            let mut expected = seen[index].clone();
+            expected.push(ModelMessage::user(direction));
+            assert_eq!(seen[index + 1], expected);
+        }
+    }
+    let previous = model.observed_messages.lock().len();
+    let mut changed = ScriptedModel::new([answer("unexpected")]);
+    changed.models = vec![ModelKey::new(Backend::OpenAiCompatible, "other")];
+    let (result, _) = run_prompt_session(
+        &changed,
+        &runtime,
+        SessionInputs::new("finish", limits(4, 4)).with_checkpoint(&mut checkpoint),
+        &[],
+    );
+    assert!(matches!(result, Err(PromptError::IncompatibleHistory)));
+    assert!(changed.observed_messages.lock().is_empty());
+    let (failed, _) = run_prompt_session(
+        &model,
+        &runtime,
+        SessionInputs::new("work", limits(4, 4)).with_checkpoint(&mut checkpoint),
+        &[],
+    );
+    assert!(matches!(failed, Err(PromptError::Model(_))));
+    let (result, _) = run_prompt_session(
+        &model,
+        &runtime,
+        SessionInputs::new("finish", limits(4, 4))
+            .with_step_words()
+            .with_system(Some("new"))
+            .with_checkpoint(&mut checkpoint),
+        &[],
+    );
+    assert!(matches!(result, Err(PromptError::Model(_))));
+    let seen = model.observed_messages.lock();
+    assert_eq!(seen.len(), previous + 2);
+    assert_eq!(seen[previous + 1][0], ModelMessage::system("new"));
+    assert_eq!(
+        &seen[previous + 1][1..=seen[previous].len()],
+        &seen[previous]
+    );
+}
+
+#[test]
+fn pickup_starts_with_a_fresh_step_limit() {
+    use super::PromptError;
+    let runtime = RecordingRuntime::new(0);
+    for maximum in [1, 2] {
+        let model = ScriptedModel::new([answer("  "), answer("done")]);
+        let mut checkpoint = None;
+        let (failed, _) = run_prompt_session(
+            &model,
+            &runtime,
+            SessionInputs::new("work", limits(maximum, 1)).with_checkpoint(&mut checkpoint),
+            &[],
+        );
+        assert!(matches!(failed, Err(PromptError::EmptyAnswer)));
+        assert!(checkpoint.is_some());
+        let (resumed, _) = run_prompt_session(
+            &model,
+            &runtime,
+            SessionInputs::new("finish", limits(maximum, 1)).with_checkpoint(&mut checkpoint),
+            &[],
+        );
+        assert_eq!(resumed.unwrap().model_turns, 1);
+        let seen = model.observed_messages.lock();
+        let mut expected = seen[0].clone();
+        expected.push(ModelMessage::user("finish"));
+        assert_eq!(seen[1], expected);
+    }
+}
+
+#[test]
+fn a_step_limited_answer_can_use_all_its_steps_again_without_repeating_the_script() {
+    let runtime = RecordingRuntime::new(0);
+    let model = ScriptedModel::new([
+        script_call("a", "echo once"),
+        answer("partial"),
+        answer("done"),
+    ]);
+    let mut checkpoint = None;
+    for (direction, expected) in [("work", "partial"), ("finish", "done")] {
+        let (result, _) = run_prompt_session(
+            &model,
+            &runtime,
+            SessionInputs::new(direction, limits(1, 4)).with_checkpoint(&mut checkpoint),
+            &[],
+        );
+        let answer = result.unwrap();
+        assert_eq!(answer.answer, expected);
+        assert_eq!(answer.limit.is_some(), expected == "partial");
+    }
+    let seen = model.observed_messages.lock();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(runtime.scripts.lock().as_slice(), ["echo once"]);
+    assert_eq!(seen[2][..seen[1].len()], seen[1]);
+    assert_eq!(seen[2][seen[1].len()].content(), Some("partial"));
+    assert_eq!(seen[2].last(), Some(&ModelMessage::user("finish")));
 }

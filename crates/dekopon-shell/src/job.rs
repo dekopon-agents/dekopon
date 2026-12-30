@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 use dekopon_process::{
-    ExitCode, JobId, JobOutcome, JobState, JobSummary, LimitExceeded, TreeContext,
+    ExitCode, JobId, JobOutcome, JobState, JobSummary, LimitExceeded, SubagentHandle, TreeContext,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Error, PartialEq, Serialize)]
@@ -25,6 +25,14 @@ pub enum JobRefusal {
     NotYours(JobId),
     #[error("job {0} already finished. `jobs --result {0}` has its output.")]
     Finished(JobId),
+    #[error("no subagent {0} of yours in this chat. `jobs` lists them.")]
+    NotYourSubagent(SubagentHandle),
+    #[error("{0} is running for somebody else in this chat. You can go on with it when it ends")]
+    RunningForOther(SubagentHandle),
+    #[error(
+        "subagent {0} already stopped. If its history is available, try `dekopon agent message {0} \"...\"`. If it cannot continue, check its work before starting again."
+    )]
+    SubagentEnded(SubagentHandle),
     #[error("background jobs are unavailable")]
     Off,
     #[error("the gateway could not take this job request; run the command without `&`")]
@@ -47,7 +55,13 @@ impl JobRefusal {
             Self::Full { .. } | Self::Uncopied => Some(self.to_string()),
             Self::Limit(LimitExceeded::ShellThreads { .. }) => Some("no thread is free".to_owned()),
             Self::Off => Some("the gateway is shutting down".to_owned()),
-            Self::Limit(_) | Self::NotYours(_) | Self::Finished(_) | Self::Unserved => None,
+            Self::Limit(_)
+            | Self::NotYours(_)
+            | Self::Finished(_)
+            | Self::NotYourSubagent(_)
+            | Self::RunningForOther(_)
+            | Self::SubagentEnded(_)
+            | Self::Unserved => None,
         }
     }
 }
@@ -56,6 +70,7 @@ pub const FINISHED_JOBS: usize = 256;
 
 #[derive(Deserialize, Serialize)]
 pub struct JobRoom {
+    pub helpers: String,
     pub free: usize,
     pub maximum: usize,
     pub runtime: Duration,
@@ -65,6 +80,7 @@ pub struct JobRoom {
 impl JobRoom {
     pub(crate) fn none(tree: &TreeContext) -> Self {
         Self {
+            helpers: String::new(),
             free: 0,
             maximum: 0,
             runtime: tree.remaining(),
@@ -101,6 +117,16 @@ enum JobText {
 }
 
 impl JobOutput {
+    #[must_use]
+    pub fn last_line(&self) -> Option<&str> {
+        match &self.text {
+            JobText::Inline(text, _) => text,
+            JobText::Cut(window) => window.tail(),
+        }
+        .lines()
+        .next_back()
+    }
+
     pub fn inline(
         text: String,
         receipt: dekopon_core::spool::Receipt,
@@ -218,6 +244,10 @@ impl JobOutput {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JobResult {
+    #[serde(default, skip_serializing_if = "crate::FailedCommands::is_empty")]
+    pub failed_commands: crate::FailedCommands,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<dekopon_process::SubagentSummary>,
     pub outcome: JobOutcome,
     pub exit: ExitCode,
     pub output: JobOutput,
@@ -229,13 +259,17 @@ pub struct JobResult {
 pub enum JobRead {
     Running(Box<JobOutput>),
     Finished(Arc<JobResult>),
+    Recovered {
+        script: Arc<str>,
+        result: Arc<JobResult>,
+    },
 }
 
 impl JobRead {
     pub(crate) fn output(&self) -> &JobOutput {
         match self {
             Self::Running(output) => output,
-            Self::Finished(result) => &result.output,
+            Self::Finished(result) | Self::Recovered { result, .. } => &result.output,
         }
     }
 }
@@ -248,6 +282,8 @@ pub enum JobWait {
 
 pub trait JobControl: Send + Sync {
     fn start(&self, seed: JobSeed) -> Result<JobId, JobRefusal>;
+
+    fn printed(&self, _print: crate::limits::JobPrint) {}
 
     fn refresh(&self, _ids: &[JobId]) {}
 
@@ -285,6 +321,10 @@ pub trait JobControl: Send + Sync {
     }
 
     fn kill(&self, id: JobId) -> Result<(), JobRefusal>;
+
+    fn kill_subagent(&self, id: SubagentHandle) -> Result<(), JobRefusal> {
+        Err(JobRefusal::NotYourSubagent(id))
+    }
 }
 
 pub(crate) struct LocalJobs {
@@ -328,7 +368,7 @@ impl JobControl for LocalJobs {
                     id,
                     text,
                     state,
-                    subagents: Vec::new(),
+                    subagents: result.subagents.clone(),
                 },
                 Arc::clone(&result),
             ),

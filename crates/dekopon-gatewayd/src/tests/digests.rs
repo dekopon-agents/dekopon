@@ -306,7 +306,7 @@ fn personal_subscription_space_watch_and_digest_rows_restore_distinctly() {
 #[tokio::test]
 async fn a_digest_decline_sends_no_slack_http_requests() {
     let directory = temporary();
-    let (broker, _observed) = host_stub_broker(
+    let (broker, mut observed) = host_stub_broker(
         directory.path(),
         vec![ResponseEnvelope::chat_capabilities(
             vec![capability("cli-probe.upper")],
@@ -319,11 +319,7 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
     let models = ModelScript::new([decline_reply()]);
     let running = runner(broker, Arc::clone(&models), 4);
     let http = spawn_http_mock(slack_handler(Vec::new()));
-    let transport = slack_with(
-        &http.base,
-        SlackExperience::Classic,
-        LivenessConfig::default(),
-    );
+    let transport = slack(&http.base);
     let mut message = subscriptions::subscription_wake();
     message.message_id = MessageId::Wake {
         due: std::time::SystemTime::now(),
@@ -337,6 +333,14 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
     bound.transport = message.transport.clone();
     run_session(running, bound, message, transport.driver()).await;
     assert_eq!(models.requests(), 1);
+    let BrokerRequest::Capabilities {
+        attestation: Some(caller),
+        ..
+    } = observed.try_recv().unwrap().request
+    else {
+        panic!("expected caller")
+    };
+    assert_eq!(*models.callers.lock(), [caller]);
     assert!(http.calls().is_empty());
 }
 
@@ -360,11 +364,7 @@ async fn a_digest_is_one_bounded_threaded_slack_post_without_native_mentions() {
     let models = ModelScript::new([script_call("true"), answer(&text)]);
     let running = runner(broker, models, 4);
     let http = spawn_http_mock(slack_handler(Vec::new()));
-    let transport = slack_with(
-        &http.base,
-        SlackExperience::Classic,
-        LivenessConfig::default(),
-    );
+    let transport = slack(&http.base);
     let mut message = subscriptions::subscription_wake();
     let thread = message.conversation.thread.clone().unwrap();
     message.message_id = MessageId::Wake {
@@ -416,11 +416,7 @@ async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
         answer("Nothing changed today."),
     ]);
     let http = spawn_http_mock(slack_handler(Vec::new()));
-    let transport = slack_with(
-        &http.base,
-        SlackExperience::Classic,
-        LivenessConfig::default(),
-    );
+    let transport = slack(&http.base);
     let mut message = subscriptions::subscription_wake();
     message.message_id = MessageId::Wake {
         due: std::time::SystemTime::now(),
@@ -443,7 +439,7 @@ async fn a_digest_turn_refuses_asset_sends_and_records_no_dispatch() {
     let tool = tool_message(&models, 2);
     assert!(
         tool.lines().any(|line| line
-            == "[gateway: chat-asset:1 was not queued: this reply already carries its limit of 0 attachments]"),
+            == "[gateway: chat-asset:1 was not added to the reply: this reply already carries its limit of 0 attachments]"),
         "{tool}"
     );
     assert!(
@@ -558,7 +554,7 @@ async fn a_digest_skips_a_broker_that_is_down_and_a_failed_check_reports_once_it
     assert_eq!(
         wakes::triggers(&mut observed),
         [dekopon_broker_protocol::Trigger::Probe],
-        "the note has the digest's read-only authority"
+        "the note has the digest's probe authority"
     );
     let rows = wakes::stored_wakes(&digests);
     assert_eq!(rows[0]["kind"]["untilMs"], until);

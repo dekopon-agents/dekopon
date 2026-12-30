@@ -1,0 +1,45 @@
+image:
+  repository: registry.example.com/dekopon-with-backstage
+
+serviceAccount:
+  create: true
+  name: broker-bootstrap
+
+broker:
+  config:
+    inline: ""
+    existingSecret: broker-config
+  policies:
+    existingSecret: broker-config
+  secretMap:
+    existingSecret: broker-config
+
+  secretSourceVolumes:
+    - name: bootstrap
+      mountPath: /var/run/dekopon-secrets/bootstrap
+      volume:
+        projected:
+          sources:
+            - serviceAccountToken:
+                path: token
+                expirationSeconds: 3600
+            - configMap:
+                name: kube-root-ca.crt
+                items: [{key: ca.crt, path: ca.crt}]
+  privateFiles:
+    - file: backstage.pem
+      existingSecret: backstage-signing
+      existingSecretKey: private-key
+  secretBootstrapFiles:
+    - file: reports-seed
+      existingSecret: reports-login
+      existingSecretKey: refresh-token
+  oauth2Records:
+    subdir: broker-oauth2-records
+    mountPath: /var/lib/dekopon/oauth2-records
+  chatgpt:
+    enabled: true
+    existingSecret: broker-chatgpt
+    subdir: broker-chatgpt
+    fileName: chatgpt-auth.json
+    reseed: false

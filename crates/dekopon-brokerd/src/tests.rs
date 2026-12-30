@@ -613,6 +613,212 @@ async fn attestor_grants_and_subject_mappings_are_strictly_validated() {
     }
 }
 
+#[test]
+fn host_ca_bundles_require_a_nonempty_mapping_of_distinct_hosts_to_paths() {
+    for value in [
+        "null",
+        "[]",
+        "{}",
+        "{api.example: 1}",
+        "{api.example: null}",
+        "{api.example: [/ca.pem]}",
+        "{api.example: /a, api.example: /b}",
+    ] {
+        assert!(
+            serde_yaml::from_str::<config::HttpConfig>(&format!("hostCABundles: {value}")).is_err(),
+            "{value}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejected_ca_paths_are_identified_without_echoing_their_values() {
+    use config::LoadMode;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("broker.yaml");
+    let ca = root.path().join("ca.pem");
+    write_owner_only(&root.path().join("cli-probe.wasm"), b"fixture");
+    write_owner_only(&ca, crate::test_tls::TestTls::new().ca_pem.as_bytes());
+    let document = provider_config(current_uid(), json!(["cli-probe.wasm"]));
+    let config = format!(
+        "{}\nhttp:
+  extraCABundles: [{ca}, relative-sentinel.pem]
+  hostCABundles:
+    other.example: https://files.example/ca?signature=url-sentinel
+    api.example: {ca}
+",
+        serde_yaml::to_string(&document).unwrap(),
+        ca = ca.display(),
+    );
+    write_owner_only(&path, config.as_bytes());
+    for mode in [
+        LoadMode::Check,
+        LoadMode::Diff,
+        LoadMode::Boot,
+        LoadMode::Reload {
+            locked_providers: None,
+            provider_lock: None,
+        },
+    ] {
+        let error = config::load_in(&path, current_uid(), mode)
+            .await
+            .unwrap_err();
+        assert!(!format!("{error:?}").contains("sentinel"));
+        let expected = "http.extraCABundles entry #2: use an absolute path; http.hostCABundles entry #1: use an absolute path";
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(
+            super::reload_entries(&super::BrokerdError::Config(error)),
+            [format!("broker configuration is invalid: {expected}")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn ca_file_errors_name_ordinary_files_and_hide_url_like_paths() {
+    use config::LoadMode;
+
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("broker.d");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("broker.yaml");
+    let provider = root.path().join("cli-probe.wasm");
+    write_owner_only(&provider, b"fixture");
+    let mut document = provider_config(current_uid(), json!([provider]));
+    let query = "/ca.pem?signature=MARK";
+    let network = "//files.example/MARK.pem";
+    let missing = root.path().join("missing.pem");
+    document["http"] = json!({
+        "extraCABundles": [query, network, missing],
+        "hostCABundles": {"a.example": query, "b.example": network, "c.example": missing}
+    });
+    write_config(&path, &document);
+    let cause = std::io::Error::from_raw_os_error(libc::ENOENT);
+    let expected = |setting| {
+        format!(
+            "http.{setting} entry #1: {cause}; http.{setting} entry #2: {cause}; http.{setting} file {}: {cause}",
+            missing.display()
+        )
+    };
+    let host = expected("hostCABundles");
+    let both = format!("{}; {host}", expected("extraCABundles"));
+    let reload = LoadMode::Reload {
+        locked_providers: None,
+        provider_lock: None,
+    };
+    for source in [&path, &directory] {
+        for (mode, expected) in [
+            (LoadMode::Boot, &both),
+            (reload, &both),
+            (LoadMode::Check, &host),
+            (LoadMode::Diff, &host),
+        ] {
+            let error = config::load_in(source, current_uid(), mode)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), *expected);
+            assert!(!format!("{error:?}").contains("MARK"));
+            assert_eq!(
+                super::reload_entries(&super::BrokerdError::Config(error)),
+                [format!("broker configuration is invalid: {expected}")]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ca_pem_errors_report_the_cause_without_the_line_or_label() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("broker.yaml");
+    let ca = root.path().join("roots.pem");
+    write_owner_only(&root.path().join("cli-probe.wasm"), b"fixture");
+    let mut document = provider_config(current_uid(), json!(["cli-probe.wasm"]));
+    document["http"] = json!({
+        "extraCABundles": [ca],
+        "hostCABundles": {"api.example": ca}
+    });
+    write_config(&path, &document);
+    let certificate = crate::test_tls::TestTls::new().ca_pem;
+    let marker = "M".repeat(64);
+    for (block, cause) in [
+        (
+            format!("-----BEGIN PRIVATE KEY----- {marker} -----END PRIVATE KEY-----"),
+            "missing PEM section end",
+        ),
+        (
+            format!(r"-----BEGIN PRIVATE KEY-----\n{marker}\n-----END PRIVATE KEY-----\n"),
+            "invalid PEM section start",
+        ),
+        (
+            format!("-----BEGIN PRIVATE KEY-----\n{marker}!\n-----END PRIVATE KEY-----"),
+            "invalid PEM base64",
+        ),
+    ] {
+        write_owner_only(&ca, format!("{certificate}\n{block}").as_bytes());
+        let mode = config::LoadMode::Reload {
+            locked_providers: None,
+            provider_lock: None,
+        };
+        let error = config::load_in(&path, current_uid(), mode)
+            .await
+            .unwrap_err();
+        let expected = format!(
+            "http.extraCABundles file {ca}: {cause}; http.hostCABundles file {ca}: {cause}",
+            ca = ca.display(),
+        );
+        let debug = format!("{error:?}");
+        assert!(!debug.contains(&marker) && !debug.contains("77, 77, 77, 77"));
+        assert_eq!(error.to_string(), expected);
+        let entries = super::reload_entries(&super::BrokerdError::Config(error));
+        assert_eq!(
+            dekopon_core::bounded_problems(entries.into_iter()),
+            format!("broker configuration is invalid: {expected}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn host_ca_problems_are_named_together_at_check_and_boot() {
+    use config::{CaFileError, CaProblem, ConfigError};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("broker.yaml");
+    let missing = root.path().join("missing.pem");
+    let invalid = root.path().join("bad.pem");
+    write_owner_only(&root.path().join("cli-probe.wasm"), b"fixture");
+    write_owner_only(
+        &invalid,
+        b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    );
+    let mut document = provider_config(current_uid(), json!(["cli-probe.wasm"]));
+    document["http"] = json!({"hostCABundles": {
+        "*.example": "", "API.EXAMPLE": missing, "api.example:443": invalid
+    }});
+    write_config(&path, &document);
+    for report in [
+        super::check(&path, None, None).await,
+        candidate_or_refusal(&path, super::Mode::Boot).await.1,
+    ] {
+        let [super::BrokerdError::Config(ConfigError::InvalidHttpsConfiguration { problems })] =
+            report.problems.as_slice()
+        else {
+            panic!("{report:?}");
+        };
+        assert!(
+            matches!(problems.as_slice(), [
+            CaProblem::Authority { .. },
+            CaProblem::Entry { setting: "hostCABundles", entry: 1, source: CaFileError::Relative },
+            CaProblem::File { path: first, source: CaFileError::Read(error), .. },
+            CaProblem::Duplicate { authority },
+            CaProblem::File { path: second, source: CaFileError::Certificate(_), .. },
+        ] if first == &missing && error.kind() == std::io::ErrorKind::NotFound
+            && authority == "api.example:443" && second == &invalid),
+            "{problems:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn ca_bundles_refuse_malformed_der_at_boot_and_reload() {
     let uid = current_uid();
@@ -648,7 +854,7 @@ async fn ca_bundles_refuse_malformed_der_at_boot_and_reload() {
         ] {
             assert!(matches!(
                 config::load_in(&path, uid, mode).await,
-                Err(config::ConfigError::InvalidHttpsConfiguration)
+                Err(config::ConfigError::InvalidHttpsConfiguration { .. })
             ));
         }
     }
@@ -831,7 +1037,7 @@ async fn plaintext_hosts_are_validated_at_startup() {
     write_config(&path, &private);
     assert!(matches!(
         config::load(&path, uid).await,
-        Err(config::ConfigError::InvalidHttpsConfiguration)
+        Err(config::ConfigError::InvalidHttpsConfiguration { .. })
     ));
 
     for entry in [
@@ -2139,22 +2345,24 @@ fn activation_digest_excludes_arbitrary_provider_setting_values() {
 #[tokio::test]
 async fn changed_ca_bytes_require_restart_even_with_the_same_http_path() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("cli-probe.wasm");
-    write_owner_only(&path, b"fixture");
-    let mapping = serde_yaml::from_str::<serde_yaml::Mapping>(
-        "http: {extraCABundles: [/same/path]}\nproviders: [cli-probe.wasm]\n",
-    )
-    .unwrap();
-    let mut active = config::ConfigSnapshot::from_mapping(&mapping);
-    let mut next = active.clone();
-    active
-        .record_sources("", std::slice::from_ref(&path), 0, &[b"first CA".to_vec()])
-        .await
-        .unwrap();
-    next.record_sources("", std::slice::from_ref(&path), 0, &[b"second CA".to_vec()])
-        .await
-        .unwrap();
-    assert_eq!(active.restart_required(&next), ["http"]);
+    let path = root.path().join("broker.yaml");
+    let ca = root.path().join("root.pem");
+    write_owner_only(&root.path().join("cli-probe.wasm"), b"fixture");
+    let mut document = provider_config(current_uid(), json!(["cli-probe.wasm"]));
+    for http in [
+        json!({"extraCABundles": [ca]}),
+        json!({"hostCABundles": {"api.example": ca}}),
+    ] {
+        document["http"] = http;
+        write_config(&path, &document);
+        let load = async || {
+            write_owner_only(&ca, crate::test_tls::TestTls::new().ca_pem.as_bytes());
+            config::load(&path, current_uid()).await.unwrap()
+        };
+        let active = load().await;
+        let next = load().await;
+        assert_eq!(active.snapshot.restart_required(&next.snapshot), ["http"]);
+    }
 }
 
 #[tokio::test]
@@ -2363,7 +2571,7 @@ async fn a_policy_edit_swaps_in_one_step_and_records_what_it_loaded() {
         loaded[0].field("identity.digest"),
         Some(owner.active().ready.identity_digest.as_str())
     );
-    let applied = capture.events_where("dekopon_brokerd", &[("event", "broker_reload_applied")]);
+    let applied = capture.events_where("dekopon_brokerd", &[("message", "broker.reload.applied")]);
     assert_eq!(applied.len(), 1);
     assert_eq!(
         applied[0].field("generation.digest"),
@@ -2402,7 +2610,7 @@ async fn unreadable_reload_source_reports_monitor_failure_not_activation() {
     assert_eq!(owner.active().digest, old_digest);
     let failed = capture.events_where(
         "dekopon_brokerd",
-        &[("event", "broker_reload_monitor_failed")],
+        &[("message", "broker.reload.monitor.failed")],
     );
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].field("applied"), Some("false"));
@@ -2423,7 +2631,7 @@ async fn unreadable_reload_source_reports_monitor_failure_not_activation() {
     );
     assert!(
         capture
-            .events_where("dekopon_brokerd", &[("event", "broker_reload_applied")])
+            .events_where("dekopon_brokerd", &[("message", "broker.reload.applied")])
             .is_empty()
     );
 }
@@ -2481,7 +2689,7 @@ async fn broker_refusal_repeats_only_after_a_distinct_edit_or_repair() {
             assert_eq!(reloaded(&owner).await, (old.clone(), Reload::Refused));
         }
         let refused =
-            || capture.events_where("dekopon_brokerd", &[("event", "broker_reload_refused")]);
+            || capture.events_where("dekopon_brokerd", &[("message", "broker.reload.refused")]);
         assert_eq!(refused().len(), 1);
         write_owner_only(&fixture.cedar, format!("{invalid}\n").as_bytes());
         assert_eq!(reloaded(&owner).await, (old.clone(), Reload::Refused));
@@ -2546,7 +2754,7 @@ async fn unchanged_private_inputs_emit_no_broker_activation() {
     .await;
     assert!(
         capture
-            .events_where("dekopon_brokerd", &[("event", "broker_reload_applied")])
+            .events_where("dekopon_brokerd", &[("message", "broker.reload.applied")])
             .is_empty()
     );
 }
@@ -2570,7 +2778,7 @@ async fn rotating_only_a_github_app_key_applies_once_and_reads_it_once_per_poll(
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
     .await;
     assert_eq!(reads.count(), 3, "one key read per poll");
-    let applied = capture.events_where("dekopon_brokerd", &[("event", "broker_reload_applied")]);
+    let applied = capture.events_where("dekopon_brokerd", &[("message", "broker.reload.applied")]);
     assert_eq!(applied.len(), 1);
 }
 
@@ -2647,7 +2855,7 @@ async fn a_refused_reload_is_reported_once_until_a_repair_commits() {
     let digest = owner.active().digest.clone();
     let capture = dekopon_test_support::CaptureLayer::new();
     let recovered =
-        || capture.events_where("dekopon_brokerd", &[("event", "broker_reload_recovered")]);
+        || capture.events_where("dekopon_brokerd", &[("message", "broker.reload.recovered")]);
     async {
         for _ in 0..3 {
             assert_eq!(reloaded(&owner).await, (digest.clone(), Reload::Refused));
@@ -2660,7 +2868,7 @@ async fn a_refused_reload_is_reported_once_until_a_repair_commits() {
     }
     .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
     .await;
-    let refused = capture.events_where("dekopon_brokerd", &[("event", "broker_reload_refused")]);
+    let refused = capture.events_where("dekopon_brokerd", &[("message", "broker.reload.refused")]);
     assert_eq!(refused.len(), 1);
     assert_eq!(
         refused[0].field("active_generation.digest"),
@@ -2736,14 +2944,14 @@ async fn a_malformed_oauth_record_is_reported_at_boot_and_per_real_change_not_pe
         capture
             .events_where(
                 "dekopon_brokerd",
-                &[("event", "broker_credential_record_invalid")],
+                &[("message", "broker.credential.record.invalid")],
             )
             .len()
     };
     let recoveries = || {
         capture.events_where(
             "dekopon_brokerd",
-            &[("event", "broker_credential_record_recovered")],
+            &[("message", "broker.credential.record.recovered")],
         )
     };
     async {
@@ -3246,7 +3454,7 @@ async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_las
     };
     let refused_for = |reason: &str| {
         capture
-            .events_where("dekopon_brokerd", &[("event", "broker_reload_refused")])
+            .events_where("dekopon_brokerd", &[("message", "broker.reload.refused")])
             .iter()
             .any(|event| event.field("error") == Some(reason))
     };
@@ -3360,7 +3568,7 @@ async fn a_refused_live_edit_names_what_boot_names_and_the_old_settings_keep_ser
     let active = client.observe_generation().await.unwrap().digest;
     let refused_for = |reason: &str| {
         capture
-            .events_where("dekopon_brokerd", &[("event", "broker_reload_refused")])
+            .events_where("dekopon_brokerd", &[("message", "broker.reload.refused")])
             .iter()
             .any(|event| event.field("error") == Some(reason))
     };
@@ -4055,8 +4263,8 @@ async fn provider_set_check_prunes_stale_cache_entries_and_keeps_the_current_obj
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
             .expect("private store directory");
     }
-    let component = fs::read(example_path("examples/providers/cli-probe-provider.wasm"))
-        .expect("checked cli-probe component");
+    let component = fs::read(example_path("examples/providers/http-probe-provider.wasm"))
+        .expect("checked http-probe component");
     let digest = Sha256::digest(&component)
         .iter()
         .fold(String::new(), |mut text, byte| {
@@ -4065,17 +4273,22 @@ async fn provider_set_check_prunes_stale_cache_entries_and_keeps_the_current_obj
             text
         });
     write_owner_only(&blobs.join(format!("{digest}.wasm")), &component);
+    let manifest = format!("sha256:{}", "1".repeat(64));
+    let source = format!("ghcr.io/example/http-probe@{manifest}");
     write_owner_only(
         &store.join("providers.lock.yaml"),
         format!(
-            "apiVersion: dekopon.dev/provider-lock/v1alpha1\nproviders:\n  - source: ghcr.io/example/cli-probe:1.0.0\n    resolvedVersion: 1.0.0\n    manifestDigest: sha256:{}\n    componentDigest: sha256:{digest}\n    componentBytes: {}\n    providerId: cli-probe\n",
-            "1".repeat(64), component.len()
+            "apiVersion: dekopon.dev/provider-lock/v1alpha1\nproviders:\n  - source: {source}\n    manifestDigest: {manifest}\n    componentDigest: sha256:{digest}\n    componentBytes: {}\n    providerId: http-probe\n",
+            component.len()
         ).as_bytes(),
     );
     let provider_set = root.path().join("providers.yaml");
     write_owner_only(
         &provider_set,
-        b"apiVersion: dekopon.dev/provider-set/v1alpha1\nproviders:\n  - source: ghcr.io/example/cli-probe:1.0.0\n",
+        format!(
+            "apiVersion: dekopon.dev/provider-set/v1alpha1\nproviders:\n  - source: {source}\n"
+        )
+        .as_bytes(),
     );
     let mut document = attested_document(current_uid());
     document
@@ -4083,9 +4296,27 @@ async fn provider_set_check_prunes_stale_cache_entries_and_keeps_the_current_obj
         .expect("config object")
         .remove("providers");
     document["providerSet"] = json!({"lockPath": "providers.lock.yaml", "storePath": "store"});
+    document["capabilities"] = json!({"http-probe": {
+        "constraints": {"timeoutMs": 30000},
+        "capabilities": {"http-probe.fetch": {}}
+    }});
     let config = root.path().join("broker.yaml");
     write_config(&config, &document);
-    write_owner_only(&root.path().join("policies.cedar"), POLICIES.as_bytes());
+    write_owner_only(
+        &root.path().join("policies.cedar"),
+        WORKFLOW_POLICIES.as_bytes(),
+    );
+    let assert_missing_http = |report: &super::CheckReport| {
+        assert!(
+            matches!(report.problems.as_slice(),
+                [super::BrokerdError::Capabilities { problems }] if matches!(problems.as_slice(),
+                    [super::capabilities::CapabilityProblem::MissingHttp { capability }]
+                        if capability.as_str() == "http-probe.fetch"
+                )
+            ),
+            "{report:?}"
+        );
+    };
     let check = || {
         super::check(
             &config,
@@ -4099,7 +4330,7 @@ async fn provider_set_check_prunes_stale_cache_entries_and_keeps_the_current_obj
         )
     };
     let report = check().await;
-    assert!(report.problems.is_empty(), "{report:?}");
+    assert_missing_http(&report);
     #[cfg(target_os = "linux")]
     assert!(report.peak_rss_bytes.expect("process peak RSS") > 0);
     let timings = report.timings.expect("check timings");
@@ -4127,7 +4358,7 @@ async fn provider_set_check_prunes_stale_cache_entries_and_keeps_the_current_obj
     let unreferenced = objects.join("unreferenced.cwasm");
     write_owner_only(&unreferenced, b"unreferenced");
     let report = check().await;
-    assert!(report.problems.is_empty(), "{report:?}");
+    assert_missing_http(&report);
     let validate = report
         .timings
         .expect("check timings")
@@ -4140,6 +4371,136 @@ async fn provider_set_check_prunes_stale_cache_entries_and_keeps_the_current_obj
     assert!(!old_generation.exists());
     assert!(!unreferenced.exists());
     assert!(current_object.is_file());
+
+    document["capabilities"]["http-probe"]["constraints"]["http"] = json!({
+        "allowedHosts": ["example.test"], "allowedMethods": ["GET"],
+        "maxRequests": 1, "maxRequestBytes": 1024, "maxResponseBytes": 1024
+    });
+    write_config(&config, &document);
+    let report = check().await;
+    assert!(report.problems.is_empty(), "{report:?}");
+}
+
+#[tokio::test]
+async fn boot_and_check_report_each_bad_file_limit_even_when_overridden() {
+    let fixture = WorkflowFixture::new();
+    let mut document = attested_document(current_uid());
+    document["identities"].as_array_mut().unwrap().truncate(1);
+    write_owner_only(
+        &fixture._root.path().join("policies.cedar"),
+        POLICIES.as_bytes(),
+    );
+    let path = &fixture.config;
+    document["capabilities"]["cli-probe"]["constraints"]["asset"] =
+        json!({"attach": true, "maxFileBytes": 41943040});
+    write_config(path, &document);
+    let (active, report) = candidate_or_refusal(path, super::Mode::Boot).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    let active = active.unwrap();
+    let provider = &mut document["capabilities"]["cli-probe"];
+    provider["constraints"]["asset"] = json!({"attach": true, "maxFileBytes": 0});
+    provider["capabilities"]["cli-probe.reverse"]["constraints"]["asset"] =
+        json!({"attach": true, "maxFileBytes": -1});
+    provider["capabilities"]["cli-probe.upper"]["constraints"]["asset"] =
+        json!({"attach": true, "maxFileBytes": 41943041});
+    write_config(path, &document);
+    let (candidate, reload) = candidate_or_refusal(path, super::Mode::Reload(&active)).await;
+    assert!(candidate.is_none());
+    let (candidate, boot) = candidate_or_refusal(path, super::Mode::Boot).await;
+    assert!(candidate.is_none());
+    for report in [boot, reload, super::check(path, None, None).await] {
+        let [super::BrokerdError::Capabilities { problems }] = report.problems.as_slice() else {
+            panic!("{report:?}");
+        };
+        let invalid = [
+            ("cli-probe", 0_i128),
+            ("cli-probe.reverse", -1),
+            ("cli-probe.upper", 41943041),
+        ];
+        assert_eq!(problems.len(), invalid.len());
+        for (problem, (name, value)) in problems.iter().zip(invalid) {
+            assert!(
+                matches!(problem, super::capabilities::CapabilityProblem::InvalidFileBytes { source, .. }
+                if *source == dekopon_capability::FileBytes::try_from(value).unwrap_err())
+            );
+            assert_eq!(
+                problem.to_string(),
+                format!(
+                    "{name}: maxFileBytes takes 1 to 41943040, the most one call may write; got {value}"
+                )
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn check_names_the_command_and_the_original_constraint_line_in_files_and_fragments() {
+    use super::{BrokerdError, capabilities::CapabilityProblem};
+    use dekopon_broker::PolicyConstraintProblem;
+
+    let fixture = WorkflowFixture::new();
+    let root = fixture._root.path();
+    let settings = r#"capabilities:
+  cli-probe:
+    constraints:
+      timeoutMs: 0
+    capabilities:
+      cli-probe.reverse: {constraints: {timeoutMs: 500}}
+      cli-probe.upper:
+        constraints:
+          secretUse:
+            secret: drn:secret:example/login
+            sink: httpBearer
+            allowedHosts: []
+            allowedMethods: []
+            allowedPaths: []
+            maxInjections: 1
+            bindingId: login
+"#;
+    let mut host = attested_document(current_uid());
+    host.as_object_mut()
+        .expect("fixture config")
+        .remove("capabilities");
+    let single = format!(
+        "{settings}{}",
+        serde_yaml::to_string(&host).expect("fixture config")
+    );
+    write_owner_only(&fixture.config, single.as_bytes());
+    write_owner_only(&root.join("policies.cedar"), POLICIES.as_bytes());
+    let dir = root.join("broker.d");
+    fs::create_dir(&dir).expect("private fixture directory");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .expect("private fixture directory");
+    host.as_object_mut()
+        .expect("fixture config")
+        .remove("policiesPath");
+    host["providers"] = json!(["../cli-probe.wasm"]);
+    write_config(&dir.join("host.yaml"), &host);
+    let fragment = dir.join("limits.yaml");
+    write_owner_only(&fragment, format!("# limits\n{settings}").as_bytes());
+    write_owner_only(&dir.join("policy.cedar"), POLICIES.as_bytes());
+
+    for (path, source, offset) in [(&fixture.config, &fixture.config, 0), (&dir, &fragment, 1)] {
+        let report = super::check(path, None, None).await;
+        let [BrokerdError::Capabilities { problems }] = report.problems.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(
+            *problems,
+            [
+                (PolicyConstraintProblem::ZeroTimeout, 4),
+                (PolicyConstraintProblem::SecretUse, 9),
+            ]
+            .map(
+                |(problem, line)| CapabilityProblem::InvalidPolicyConstraints {
+                    capability: "cli-probe.upper".parse().expect("fixture capability"),
+                    problem,
+                    file: source.clone(),
+                    line: Some(line + offset)
+                }
+            )
+        );
+    }
 }
 
 #[tokio::test]
@@ -4444,6 +4805,80 @@ fn serve_notes(root: &Path, document: &mut serde_json::Value) {
             "storage-probe.write-note": {"constraints": storage("read-write")}
         }
     }});
+}
+
+#[tokio::test]
+async fn check_requires_the_listed_commands_storage_interface_after_overrides() {
+    use super::{BrokerdError, capabilities::CapabilityProblem};
+    use dekopon_capability::StorageInterface;
+
+    let fixture = WorkflowFixture::new();
+    let root = fixture._root.path();
+    let mut document = attested_document(current_uid());
+    serve_notes(root, &mut document);
+    let mut storage = serde_json::to_value(dekopon_storage_host::StorageLimits::default())
+        .expect("fixture config");
+    storage["rootPath"] = json!("provider-storage");
+    document["storage"] = storage;
+    write_owner_only(
+        &root.join("policies.cedar"),
+        br#"@id("notes") permit(principal, action, resource);"#,
+    );
+    document["capabilities"]["storage-probe"]["capabilities"] = json!({"storage-probe.run": {}});
+    let grant = |interface| json!({"interface": interface, "access": "read-only", "scope": "shared-conversation"});
+    for configured in [
+        None,
+        Some(StorageInterface::Workspace),
+        Some(StorageInterface::DurableFiles),
+    ] {
+        if let Some(interface) = configured {
+            document["capabilities"]["storage-probe"]["constraints"]["storage"] =
+                grant(StorageInterface::DurableFiles);
+            document["capabilities"]["storage-probe"]["capabilities"]["storage-probe.run"] =
+                json!({"constraints": {"storage": grant(interface)}});
+        }
+        write_config(&fixture.config, &document);
+        let report = super::check(&fixture.config, None, None).await;
+        if configured == Some(StorageInterface::DurableFiles) {
+            assert!(report.problems.is_empty(), "{report:?}");
+        } else {
+            let [BrokerdError::Capabilities { problems }] = report.problems.as_slice() else {
+                panic!("{report:?}");
+            };
+            assert_eq!(
+                *problems,
+                [CapabilityProblem::MissingStorage {
+                    capability: "storage-probe.run".parse().expect("fixture capability"),
+                    required: StorageInterface::DurableFiles,
+                    configured
+                }]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn check_accepts_read_only_storage_for_a_writer() {
+    let fixture = WorkflowFixture::new();
+    let root = fixture._root.path();
+    let mut document = attested_document(current_uid());
+    let mut storage = serde_json::to_value(dekopon_storage_host::StorageLimits::default()).unwrap();
+    storage["rootPath"] = json!("provider-storage");
+    document["storage"] = storage;
+    serve_notes(root, &mut document);
+    for id in ["storage-probe.read-note", "storage-probe.write-note"] {
+        let grant = &mut document["capabilities"]["storage-probe"]["capabilities"][id]["constraints"]
+            ["storage"];
+        grant["scope"] = json!("shared-conversation");
+        grant["access"] = json!("read-only");
+    }
+    write_config(&fixture.config, &document);
+    write_owner_only(
+        &root.join("policies.cedar"),
+        br#"@id("notes") permit(principal, action, resource);"#,
+    );
+    let report = super::check(&fixture.config, None, None).await;
+    assert!(report.problems.is_empty(), "{report:?}");
 }
 
 fn note_claim() -> dekopon_broker_protocol::Attestation {
@@ -4849,7 +5284,7 @@ async fn lock_only_replacement_keeps_reload_candidate_on_the_active_registry() {
     let loaded = active.provider_lock.as_ref().expect("active provider lock");
 
     broker.publish_lock('2');
-    let current = super::provider_manager::lock_digest(&broker.lock(), current_uid())
+    let (current, _) = super::provider_manager::lock_digest(&broker.lock(), current_uid())
         .await
         .unwrap();
     assert_ne!(current, loaded.digest);
@@ -5033,7 +5468,7 @@ async fn observe_names_the_served_files_and_follows_the_brokers_own_reload() {
     task.await.unwrap_err();
 }
 
-const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+pub(super) const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub(super) async fn stopped_within(
     task: tokio::task::JoinHandle<Result<(), super::BrokerdError>>,
@@ -5083,7 +5518,7 @@ pub(super) async fn logged(
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             if let Some(record) = capture
-                .events_where("dekopon_brokerd", &[("event", event)])
+                .events_where("dekopon_brokerd", &[("message", event)])
                 .pop()
             {
                 return record;
@@ -5120,7 +5555,7 @@ async fn a_changed_lock_keeps_serving_new_calls_until_no_call_is_open() {
     answered(connect(&broker).await).await;
 
     broker.publish_lock('2');
-    logged(&capture, "broker_provider_lock_changed").await;
+    logged(&capture, "broker.provider.lock.changed").await;
     let waiting = std::time::Duration::from_millis(200);
     tokio::time::sleep(waiting).await;
     answered(connect(&broker).await).await;
@@ -5131,7 +5566,7 @@ async fn a_changed_lock_keeps_serving_new_calls_until_no_call_is_open() {
         .await
         .expect("an idle broker stops successfully after a lock change");
     assert!(!broker.socket().exists());
-    let stop = logged(&capture, "broker_provider_lock_stop").await;
+    let stop = logged(&capture, "broker.provider.lock.stop").await;
     assert_eq!(stop.field("idle"), Some("true"));
     let waited: u128 = stop.field("waited_ms").unwrap().parse().unwrap();
     assert!(waited >= waiting.as_millis(), "waited {waited} ms");
@@ -5171,7 +5606,7 @@ async fn a_changed_lock_stops_a_broker_that_is_never_idle_at_the_shutdown_grace(
     })
     .await
     .expect("the broker stops admitting calls at the bound");
-    let stop = logged(&capture, "broker_provider_lock_stop").await;
+    let stop = logged(&capture, "broker.provider.lock.stop").await;
     assert_eq!(stop.field("idle"), Some("false"));
     let waited: u64 = stop.field("waited_ms").unwrap().parse().unwrap();
     assert!(waited >= 1100, "waited {waited} ms");
@@ -5200,7 +5635,7 @@ async fn a_stop_signal_closes_admission_at_once_and_a_connected_call_still_finis
         let connected = connect(&broker).await;
         if lock_changed_first {
             broker.publish_lock('2');
-            logged(&capture, "broker_provider_lock_changed").await;
+            logged(&capture, "broker.provider.lock.changed").await;
             answered(connect(&broker).await).await;
         }
 
@@ -5219,14 +5654,28 @@ async fn a_stop_signal_closes_admission_at_once_and_a_connected_call_still_finis
 async fn each_distinct_lock_change_drains_once_an_identical_rewrite_never_and_a_lost_lock_fails_closed()
  {
     let broker = ManagedBroker::new();
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(broker.config()).unwrap()).unwrap();
+    document["storage"] =
+        serde_json::to_value(dekopon_storage_host::StorageLimits::default()).unwrap();
+    document["storage"]["rootPath"] = json!("storage");
+    write_config(&broker.config(), &document);
+    let storage = broker.directory.path().join("storage");
+    drop(dekopon_storage_host::StorageHost::open(&storage, Default::default()).unwrap());
+    let pool = storage.join("workspace/pools/example/channel/shared/local/local/channel");
+    fs::create_dir_all(pool.join("tree")).unwrap();
+    fs::write(pool.join("tree/file"), b"stored").unwrap();
+    let counts = pool.join("stage/counts");
     broker.publish_lock('1');
     for next in ['2', '3'] {
         let task = broker.serve(std::future::pending());
         broker.ready(&task).await;
+        assert!(!counts.exists());
         broker.publish_lock(next);
         stopped_within(task)
             .await
             .expect("each distinct change gives one clean drain and exit");
+        assert!(counts.is_file());
         assert!(!broker.socket().exists());
     }
 
@@ -5255,6 +5704,7 @@ async fn each_distinct_lock_change_drains_once_an_identical_rewrite_never_and_a_
         stopped_within(task).await,
         Err(super::BrokerdError::ProviderLockUnsettled)
     ));
+    assert!(!counts.exists());
 }
 
 pub(super) const WORKFLOW_POLICIES: &str = r#"
@@ -5294,7 +5744,7 @@ impl WorkflowFixture {
                 "timeoutMs": 30_000,
                 "http": {
                     "allowedHosts": ["example.test"], "allowedMethods": ["GET"],
-                    "maxRequests": 1, "maxRequestBytes": 1024, "maxResponseBytes": 1024
+                    "maxRequests": 2, "maxRequestBytes": 1024, "maxResponseBytes": 1024
                 }
             },
             "capabilities": {"http-probe.fetch": {}}
@@ -5627,15 +6077,15 @@ async fn a_step_declaring_more_requests_than_its_capability_allows_is_refused_as
     let fixture = WorkflowFixture::new();
     fixture.write(
         MAPPED_SUBJECT,
-        "    - {step: one, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch, requests: 1}\n    - {step: two, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch, requests: 2}\n",
+        "    - {step: two, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch, requests: 2}\n    - {step: three, argv: [httpprobe, fetch, --uri, \"https://example.test/\"], capability: http-probe.fetch, requests: 3}\n",
     );
     let refusals = fixture.refusals().await;
     assert_eq!(refusals.len(), 1, "{refusals:?}");
-    assert_eq!(refusals[0].step, "two");
+    assert_eq!(refusals[0].step, "three");
     assert!(
         matches!(
             &refusals[0].refused,
-            Refused::Budget { declared, maximum: 1 } if declared.get() == 2
+            Refused::Budget { declared, maximum: 2 } if declared.get() == 3
         ),
         "{refusals:?}"
     );
@@ -5699,6 +6149,10 @@ async fn a_step_whose_capability_the_policy_does_not_permit_is_refused_as_grant(
     let refusals = fixture.refusals().await;
     assert_eq!(refusals.len(), 1, "{refusals:?}");
     assert_eq!(refusals[0].step, "fetch");
+    assert_eq!(
+        refusals[0].to_string(),
+        "approve: fetch: grant: policy-denied: no permit matched"
+    );
     assert!(
         matches!(
             &refusals[0].refused,
@@ -5743,7 +6197,10 @@ async fn a_step_naming_a_login_the_policy_forbids_its_person_is_refused() {
     let pick = json!([WORKFLOW_LOGIN]);
     fixture.log_in(&pick, "http-probe.fetch", LOGIN_FORBIDDEN);
     fixture
-        .assert_login_refused(LOGIN_UNUSABLE, "fetch-for-chat-agent, no-login")
+        .assert_login_refused(
+            &format!("{LOGIN_UNUSABLE}: forbid no-login"),
+            "fetch-for-chat-agent, no-login",
+        )
         .await;
 
     fixture.log_in(&pick, "http-probe.fetch", "");
@@ -5757,7 +6214,10 @@ async fn a_step_naming_no_login_is_refused_when_the_policy_forbids_its_default()
     let default = json!({"default": [WORKFLOW_LOGIN]});
     fixture.log_in(&default, "http-probe.fetch", LOGIN_FORBIDDEN);
     fixture
-        .assert_login_refused(LOGIN_CLOSED_HERE, "fetch-for-chat-agent, no-login")
+        .assert_login_refused(
+            &format!("{LOGIN_CLOSED_HERE}: forbid no-login"),
+            "fetch-for-chat-agent, no-login",
+        )
         .await;
 
     fixture.log_in(&default, "http-probe.fetch", "");
@@ -5853,7 +6313,7 @@ async fn a_step_with_a_default_for_each_host_passes_while_one_of_them_is_open() 
         assert!(
             told.starts_with(&format!(
                 "approve: fetch: grant: secret-denied: login {WORKFLOW_LOGIN}, \
-                 {OTHER}{LOGIN_CLOSED_HERE}; "
+                 {OTHER}{LOGIN_CLOSED_HERE}: forbid no-login, no-other; "
             )) && told
                 .ends_with("(policies that matched: fetch-for-chat-agent, no-login, no-other)"),
             "{told}"
@@ -5866,9 +6326,10 @@ fn a_refused_vm_login_prints_which_one_failed() {
     use super::workflows::{GrantRefusal, Refused};
 
     let refused = Refused::Grant(GrantRefusal::Login {
+        denial: None,
         logins: vec![WORKFLOW_LOGIN.parse().expect("DRN")],
         reason: "secret-denied",
-        policy_ids: vec!["fetch-for-chat-agent".to_owned()],
+        policy_ids: Box::new(["fetch-for-chat-agent".to_owned()]),
         detail: Some(Box::new(dekopon_core::ProviderFailureDetail::new(
             "vm-precondition-failed",
             "runner bearer: secret-denied",

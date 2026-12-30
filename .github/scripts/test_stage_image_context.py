@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class StageImageContextTests(unittest.TestCase):
-    def test_each_variant_stages_only_its_own_verified_binaries(self):
+    def test_each_variant_stages_verified_binaries_and_providers_from_one_tag(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             releases = root / "releases"
@@ -50,6 +50,9 @@ else:
     sys.exit(1)
 ''')
             gh.chmod(0o755)
+            curl = root / "curl"
+            curl.write_text('#!/bin/bash\nprintf %s "${!#}"\n')
+            curl.chmod(0o755)
             for variant in ("stock", "wasmtime-optimization"):
                 with self.subTest(variant=variant):
                     work = root / variant
@@ -61,6 +64,12 @@ else:
                         arguments.append(variant)
                     subprocess.run(arguments, env=env, check=True, capture_output=True, text=True)
                     self.assertEqual(len(verified.read_text().splitlines()), 2)
+                    for probe in ("cli-probe", "http-probe"):
+                        component = f"{probe}-provider.wasm"
+                        self.assertEqual(
+                            (work / "context/providers" / component).read_bytes(),
+                            f"https://raw.githubusercontent.com/dekopon-agents/dekopon/v0.34.0/examples/providers/{component}".encode(),
+                        )
                     staged = work / "context/dist"
                     for arch in ("amd64", "arm64"):
                         self.assertEqual({p.name for p in (staged / arch).iterdir()},

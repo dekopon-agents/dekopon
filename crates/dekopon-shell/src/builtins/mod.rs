@@ -14,8 +14,15 @@ pub(crate) mod misc;
 pub(crate) mod text;
 pub(crate) mod xargs;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Lookup {
+    Found,
+    Missing,
+}
+
 #[derive(Debug)]
 pub(crate) struct CommandResult {
+    pub lookup: Lookup,
     pub job: Option<jobs::Display>,
     pub value: Value,
     pub status: ExitCode,
@@ -27,10 +34,7 @@ impl CommandResult {
     pub(crate) fn value(value: Value) -> Self {
         Self {
             value,
-            status: ExitCode::SUCCESS,
-            suppress_newline: false,
-            job: None,
-            merged: Default::default(),
+            ..Self::status(ExitCode::SUCCESS)
         }
     }
 
@@ -39,8 +43,16 @@ impl CommandResult {
             value: Value::Null,
             status,
             suppress_newline: false,
+            lookup: Lookup::Found,
             job: None,
             merged: Default::default(),
+        }
+    }
+
+    pub(crate) fn missing() -> Self {
+        Self {
+            lookup: Lookup::Missing,
+            ..Self::status(ExitCode::NOT_FOUND)
         }
     }
 
@@ -166,17 +178,13 @@ pub(crate) struct BuiltinContext<'a> {
     pub invoker: &'a dyn CapabilityInvoker,
     pub budget: &'a mut Budget,
     pub jobs: &'a mut crate::job::ScriptJobs,
+    pub failures: &'a mut crate::interp::failures::Failures,
 }
 
 impl BuiltinContext<'_> {
-    pub(crate) fn authorize(&self, capability: &str) -> Result<(), CommandFailure> {
-        crate::interp::check_host_action(
-            self.invoker,
-            capability,
-            serde_json::json!({}),
-            self.budget.tree(),
-        )
-        .map_err(CommandFailure::from)
+    pub(crate) fn authorize(&self, capability: &str, input: Value) -> Result<(), CommandFailure> {
+        crate::interp::check_host_action(self.invoker, capability, input, self.budget.tree())
+            .map_err(CommandFailure::from)
     }
 }
 
@@ -227,7 +235,12 @@ FILE starts clean: it has its own `$0`, `$1` and `$@`, and none of your variable
 options. `exit` or an error ends only FILE. It sees your `> NAME` files, and you see those it writes.
 Its commands need the same permissions as if you typed them, and share this script's time, output and
 calls. To run it again in a later message, save it to the workspace: `CMD | fs put NAME`.
-There are no flags: put `set -e` in the file. To keep its functions and variables, use `source FILE`.";
+There are no flags: put `set -e` in the file. To keep its functions and variables, use `source FILE`.
+In `case`, `[[ == ]]`, `[[ != ]]`, prefix and suffix removal and substitution, quote literal parts.
+Unquoted `*`, `?` and brackets are globs. `f=a.tar.gz; echo \"${f%.*}\"` prints `a.tar`. Double the
+`#` or `%` for the longest match. `${f/x/y}` replaces the first match, `${f//x/y}` all matches.
+Compare saved output literally with `[[ $actual == \"$saved\" ]]`. Unquoted, `$saved` is a pattern
+and the backslash in `\\\"` escapes the quote.";
 
 const SOURCE_HELP: &str = "run a script you saved, in this shell: `source FILE [ARG]...` or `. FILE [ARG]...`. Its functions
 and variables stay.
@@ -243,16 +256,23 @@ builtins! {
     TestBracket => "[", misc::TEST_HELP;
     True => "true", "";
     False => "false", "";
+    Record => "record", "conversation history. In a journaled chat, run record --help for available actions.";
     Ask => "ask", crate::question::HELP;
     Wake => "wake", crate::wake::HELP;
     Progress => "progress", "--eta";
     Sleep => "sleep", "";
     Cat => "cat", misc::CAT_HELP;
+    Command => "command", "-v NAME... lists available names without a capability call. A granted command can still be denied on use.
+`if command -v echo >/dev/null; then echo yes; fi`
+`command NAME ARGS` skips functions and pays the usual cost of NAME.";
+    Type => "type", "NAME... describes each name without a capability call. `type -t echo` prints builtin.
+-t prints function, builtin, keyword or file (a granted command).";
     Jobs => "jobs", "list the jobs you started in this chat, then the room left.
   -p          numbers only
   --result N  one job as JSON: exit, outcome, output (a window), truncated, bytes, lines,
               kept.spool or kept.nowhere, assets
 While a job is running, --result shows output so far with outcome running and exit null.
+After a restart, jobs that were cut are listed as interrupted. Nothing starts them again: read --result N, then run what's missing.
 Example: `sleep 5 & jobs --result \"$!\"; wait`
 Reading leaves the output for `wait` and does not cancel the completion notice.
 Start one with `command &`. `$!` is its number, and `wait` prints what it wrote.
@@ -260,27 +280,36 @@ In a pipeline, a stage waits for the jobs that write into its pipe, so
 `for u in a b; do fetch $u & done | sort` sorts all of it.
 Worth it for commands that take many seconds and don't need each other: a clone, a subagent, a long
 python run. Together they take as long as the slowest.
-Little gained on quick reads. Putting `a; b` in one script saves more than running them side by side,
-because each extra step costs more than a read.
-Costs: jobs share this turn's capability calls, and all chats share the slots. With no slot free the
-job runs in the foreground: same output, no time saved. It ends with the script and sends no notice.
+Independent reads over the network gain too: `gh pr view 12 -R o/r & gh pr diff 12 -R o/r & wait`
+takes about as long as the slowest, with slots free. Files in the workspace are read in milliseconds,
+so `a; b` is as good.
+Costs: jobs share this turn's capability calls, and all chats share the slots.
+With no free slot, this job runs in the foreground. When it finishes, the script tries for a slot again at the next `&`.
+A foreground job ends with the script and sends no notice.
 Each job has 256 MiB of its own. One that needs more, is killed or runs out of time ends alone, and
 --result still shows what it printed.
-A background job you don't wait for keeps running after your reply, with the same permissions and only the calls
-that are left. Its output starts another turn for you.
-In a watch's script or a digest, jobs can only read, and any still running when it ends are stopped.";
+In chat, a background job you don't wait for keeps running after your reply, with the same permissions
+and only the calls that are left. Its output starts another turn for you.
+As a subagent, use `a & b & wait` for parallel work. Wait before answering. Your answer stops
+unfinished jobs and they never start a chat turn.
+In a watch script or a digest, jobs can run the commands policy allows for probes. They stop when the run ends.";
     Wait => "wait", "wait for every job this script started, or only the numbers given, and print what each wrote.
-The exit status is the last one's. Files a job wrote with `> NAME` can be read after its wait.
+With numbers, the exit status is the last one's. With none it is 0, as in bash: `wait $!` gives one job's. Files a job wrote with `> NAME` can be read after its wait.
 In a pipeline, a stage waits for the jobs that write into its pipe, so
 `for u in a b; do fetch $u & done | sort` sorts all of it.
-If the script's time runs out first, a background job keeps going and reports back later.";
-    Kill => "kill", "stop jobs by number, and any it started. What a job already did stays done.";
+In chat, a background job can outlast the script and report back later.
+With a free slot and a workspace you can write to,
+`{ sleep 2; echo done; } | fs put report.md & wait` keeps the file even if this script's time runs out first.
+As a subagent, wait before answering. Your answer stops unfinished jobs.";
+    Kill => "kill", "use `jobs` to find IDs. `kill s7` stops one subagent and its work. Its command fails and the script can continue. `kill 4` stops the whole job and its descendants. Work already done stays done.";
     Cap => "cap", cap::USAGE;
     Head => "head", "-n N --lines N -N -c N --bytes N";
     Tail => "tail", "-n N --lines N -N -n +N -c N -c +N --bytes N";
     Grep => "grep", "-v -i -c -n -E -F -e PATTERN -o -q -l -m N -A N -B N -C N";
     Sed => "sed", "-n -e -E -r";
     Cut => "cut", "-d -f -c";
+    Nl => "nl", text::nl::HELP;
+    Tr => "tr", text::tr::HELP;
     Uniq => "uniq", "-c -d -u";
     Wc => "wc", "-l -w -c";
     Sort => "sort", "-r -n -u";
@@ -303,6 +332,7 @@ impl Builtin {
     pub(crate) const fn operand_help(self) -> Option<&'static str> {
         match self {
             Self::Cat => Some(operands!("cat a.txt b.txt")),
+            Self::Nl => Some(operands!("nl a.txt b.txt")),
             Self::Head => Some(operands!("head -n 5 a.txt b.txt")),
             Self::Tail => Some(operands!("tail -n 5 a.txt b.txt")),
             Self::Grep => Some(concat!(
@@ -321,17 +351,26 @@ impl Builtin {
                  the comments.",
                 patterns!("echo ab | sed -E 's/a|ab/X/'` prints `Xb")
             )),
-            Self::Awk | Self::Cut | Self::Uniq | Self::Sort => Some(one_operand!()),
+            Self::Sort => Some(concat!(
+                one_operand!(),
+                "\n`-n` reads only the leading decimal. `printf '1e3\\n5\\n' | sort -rn` puts 5 first \
+                 because the key for 1e3 is 1. For JSON numbers, see `jq --help`."
+            )),
+            Self::Awk | Self::Cut | Self::Uniq => Some(one_operand!()),
             Self::Bash | Self::Sh | Self::Source | Self::Dot => Some(concat!(
                 one_operand!(),
                 " Reading it from the workspace costs one capability call each time it runs."
             )),
-            Self::Echo
+            Self::Tr
+            | Self::Command
+            | Self::Type
+            | Self::Echo
             | Self::Printf
             | Self::Test
             | Self::TestBracket
             | Self::True
             | Self::False
+            | Self::Record
             | Self::Ask
             | Self::Wake
             | Self::Progress
@@ -348,6 +387,7 @@ impl Builtin {
         match self {
             Self::Ask => &[crate::question::CAPABILITY],
             Self::Wake => crate::wake::CAPABILITIES,
+            Self::Record => &[],
             Self::Awk
             | Self::Echo
             | Self::Printf
@@ -358,6 +398,10 @@ impl Builtin {
             | Self::Progress
             | Self::Sleep
             | Self::Cat
+            | Self::Nl
+            | Self::Tr
+            | Self::Command
+            | Self::Type
             | Self::Jobs
             | Self::Wait
             | Self::Kill
@@ -407,6 +451,39 @@ pub(crate) fn names() -> Vec<&'static str> {
     let mut names: Vec<_> = BUILTINS.iter().map(|(_, name, _)| *name).collect();
     names.sort_unstable();
     names
+}
+
+pub(crate) fn record(
+    context: &mut BuiltinContext<'_>,
+    arguments: &[String],
+    _: Option<Value>,
+) -> Result<CommandResult, CommandFailure> {
+    use dekopon_process::RecordFailure;
+    if let Some(gateway) = context.budget.gateway() {
+        return gateway.act(
+            crate::script_process::HostWord::Record,
+            arguments,
+            context.budget.tree(),
+        );
+    }
+    let Some(run) = &context.budget.tree().records else {
+        if arguments == ["--help"] {
+            return Ok(help_result(
+                Builtin::Record.name(),
+                Builtin::Record.help(),
+                None,
+            ));
+        }
+        return Err(CommandFailure::usage(
+            "record: no journal in this turn. Use the visible conversation.",
+        ));
+    };
+    (run.0)(arguments)
+        .map(|text| CommandResult::value(text.into()))
+        .map_err(|error| match error {
+            RecordFailure::Usage(message) => CommandFailure::usage(message),
+            RecordFailure::Failed(message) => CommandFailure::failed(message),
+        })
 }
 
 pub(crate) type Run =
@@ -600,6 +677,7 @@ pub(crate) mod test_support {
             invoker,
             budget: &mut budget,
             jobs: &mut Default::default(),
+            failures: &mut Default::default(),
         };
         let arguments = arguments
             .iter()
@@ -620,6 +698,7 @@ pub(crate) mod test_support {
             invoker: &invoker,
             budget: &mut budget,
             jobs: &mut Default::default(),
+            failures: &mut Default::default(),
         };
         let arguments = arguments
             .iter()
@@ -648,6 +727,7 @@ mod tests {
             "bash",
             "cap",
             "cat",
+            "command",
             "cut",
             "echo",
             "false",
@@ -656,8 +736,10 @@ mod tests {
             "jobs",
             "jq",
             "kill",
+            "nl",
             "printf",
             "progress",
+            "record",
             "sed",
             "sh",
             "sleep",
@@ -665,7 +747,9 @@ mod tests {
             "source",
             "tail",
             "test",
+            "tr",
             "true",
+            "type",
             "uniq",
             "wait",
             "wake",
@@ -720,10 +804,18 @@ mod tests {
             run("cat --help").output,
             "cat: -n --number\nInput operands are read in order, as many as you name: `cat a.txt b.txt`. Each names a buffer from `> NAME` in this script, else a workspace path, read through `fs cat PATH` under `fs.read` for one capability call."
         );
+        assert!(
+            run("tr --help")
+                .output
+                .contains("characters instead of bytes")
+        );
+        let command = run("command --help").output;
+        assert!(command.contains("without a capability call"));
+        assert!(command.contains("can still be denied on use"));
         assert_eq!(run("progress --help").output, "progress: --eta");
         assert_eq!(
             run("xargs --help").output,
-            "xargs: -I R -n 1\nMakes one call at a time, one for each word of the input: `echo a b | xargs echo` prints two lines. Bash without -n joins the words into one call; this never does, so a provider command spends one capability call a word.\nWords end at blanks and newlines; quotes and backslashes are read as in GNU xargs.\nWith -I each line is one call, and R in the command becomes the line as it is, quotes included: `echo \"it's here\" | xargs -I {} echo '<{}>'`"
+            "xargs: -I R -n 1\nMakes one call at a time, one for each word of the input: `echo a b | xargs echo` prints two lines. Bash without -n joins the words into one call; this never does, so a provider command spends one capability call a word. Empty input makes no call.\nExits 0 if every call worked and 123 if any failed, after trying them all. A call that exits 255 stops it with 124. 127: no such command.\nWords end at blanks and newlines; quotes and backslashes are read as in GNU xargs.\nWith -I each line is one call, and R in the command becomes the line as it is, quotes included: `echo \"it's here\" | xargs -I {} echo '<{}>'`"
         );
         assert_eq!(
             run("[ --help").output,
@@ -734,8 +826,8 @@ mod tests {
     #[test]
     fn every_command_that_reads_an_operand_says_a_workspace_path_will_do() {
         for name in [
-            "awk", "bash", "cat", "cut", "grep", "head", "jq", "sed", "sort", "source", "tail",
-            "uniq", "wc",
+            "awk", "bash", "cat", "cut", "grep", "head", "jq", "nl", "sed", "sort", "source",
+            "tail", "uniq", "wc",
         ] {
             let outcome = Interpreter::new(Limits::default(), crate::test_threads())
                 .run(&format!("{name} --help"), &NoCapabilities);
@@ -971,11 +1063,16 @@ impl Builtin {
             | Self::TestBracket
             | Self::True
             | Self::False
+            | Self::Record
             | Self::Ask
             | Self::Wake
             | Self::Progress
             | Self::Sleep
             | Self::Cat
+            | Self::Nl
+            | Self::Tr
+            | Self::Command
+            | Self::Type
             | Self::Jobs
             | Self::Wait
             | Self::Kill
@@ -1000,12 +1097,19 @@ impl Builtin {
         arguments: &[String],
         reader: &mut dekopon_process::pipe::PipeReader<crate::interp::telemetry::StageObservation>,
         budget: &mut Budget,
-        emit: impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
+        mut emit: impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
     ) -> Result<dekopon_process::ExitCode, CommandFailure> {
         match self {
             Self::Grep | Self::Sed => {
                 text::stream::run_parsed(&self.parse_text(arguments)?, None, reader, budget, emit)
             }
+            Self::Nl => text::nl::parse(arguments)?
+                .0
+                .number(reader, budget, &mut emit)
+                .map(|()| ExitCode::SUCCESS),
+            Self::Tr => text::tr::parse(arguments)?
+                .run(reader, budget, &mut emit)
+                .map(|()| ExitCode::SUCCESS),
             Self::Cut => {
                 text::extra::run_parsed(text::extra::cut(arguments)?.0, reader, budget, emit)
             }
@@ -1027,11 +1131,14 @@ impl Builtin {
             | Self::TestBracket
             | Self::True
             | Self::False
+            | Self::Record
             | Self::Ask
             | Self::Wake
             | Self::Progress
             | Self::Sleep
             | Self::Cat
+            | Self::Command
+            | Self::Type
             | Self::Jobs
             | Self::Wait
             | Self::Kill

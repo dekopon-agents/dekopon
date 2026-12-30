@@ -1,10 +1,10 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use dekopon_provider_sdk::clap::{Args, Parser, Subcommand};
 use dekopon_provider_sdk::provider::{
-    Assets, Capability, Code, Failure, Header, Http, HttpBuildError, HttpError, Part, Proposal,
-    Provider, Request, Stdout, StreamedRequest, Usage,
+    Assets, Capability, Code, Failure, Header, Http, HttpBuildError, HttpError, Optional, Part,
+    Proposal, Provider, Request, Stdout, StreamedRequest, Usage,
 };
-use dekopon_provider_sdk::{EffectKind, RiskLevel, SecretDrn, SecretUseProposal};
+use dekopon_provider_sdk::{SecretDrn, SecretUseProposal};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -26,6 +26,7 @@ struct Command {
 enum Action {
     AssetSend {
         reference: String,
+        name: Option<String>,
     },
     /// Fetch one broker-authorized URI
     Fetch(FetchArgs),
@@ -94,6 +95,8 @@ struct FetchInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     reference: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     references: Option<Vec<String>>,
     #[serde(rename = "catch_stream_error", skip_serializing_if = "Option::is_none")]
     catch_stream_error: Option<bool>,
@@ -120,6 +123,8 @@ struct PurgeInput {
     asset_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reference: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bytes: Option<u64>,
 }
@@ -193,10 +198,11 @@ impl Provider for HttpProbe {
     type Capabilities = (Fetch, ConditionalWrite, Purge);
     fn propose(args: Command, _: bool) -> Result<Proposal<Self>, Usage> {
         match args.action {
-            Action::AssetSend { reference } => Ok(Proposal::to::<Purge>(PurgeInput {
+            Action::AssetSend { reference, name } => Ok(Proposal::to::<Purge>(PurgeInput {
                 uri: None,
                 asset_mode: Some("send".to_owned()),
                 reference: Some(reference),
+                name,
                 bytes: None,
             })),
             Action::Fetch(fetch) => {
@@ -221,6 +227,7 @@ impl Provider for HttpProbe {
                     bytes: None,
                     after_write_error: None,
                     reference: None,
+                    name: None,
                     references: None,
                     catch_stream_error: None,
                 };
@@ -254,6 +261,7 @@ impl Provider for HttpProbe {
                 uri: Some(uri.uri),
                 asset_mode: None,
                 reference: None,
+                name: None,
                 bytes: None,
             })),
         }
@@ -263,8 +271,6 @@ impl Capability for Fetch {
     type Provider = HttpProbe;
     const NAME: &'static str = "fetch";
     const DESCRIPTION: &'static str = "Fetches one broker-authorized URI";
-    const EFFECT: EffectKind = EffectKind::ReadOnly;
-    const RISK: RiskLevel = RiskLevel::Low;
     type Input = FetchInput;
     type Needs = (Http, Assets);
     type Error = ProbeError;
@@ -325,8 +331,6 @@ impl Capability for ConditionalWrite {
     const NAME: &'static str = "conditional-write";
     const DESCRIPTION: &'static str =
         "Reads a resource, then writes only if its observed etag still matches";
-    const EFFECT: EffectKind = EffectKind::ExternalWrite;
-    const RISK: RiskLevel = RiskLevel::High;
     type Input = WriteInput;
     type Needs = Http;
     type Error = ProbeError;
@@ -363,14 +367,12 @@ impl Capability for Purge {
     type Provider = HttpProbe;
     const NAME: &'static str = "purge";
     const DESCRIPTION: &'static str = "Deletes one broker-authorized resource";
-    const EFFECT: EffectKind = EffectKind::ExternalWrite;
-    const RISK: RiskLevel = RiskLevel::High;
     type Input = PurgeInput;
-    type Needs = (Http, Assets);
+    type Needs = (Optional<Http>, Assets);
     type Error = ProbeError;
     fn run(
         input: PurgeInput,
-        (http, assets): (Http, Assets),
+        (Optional(http), assets): Self::Needs,
         out: &mut Stdout,
     ) -> Result<(), ProbeError> {
         let value = (|| -> Result<Value, ProbeError> {
@@ -385,6 +387,7 @@ impl Capability for Purge {
                     bytes: input.bytes,
                     after_write_error: None,
                     reference: input.reference,
+                    name: input.name,
                     references: None,
                     catch_stream_error: None,
                 };
@@ -429,7 +432,11 @@ fn asset_probe(
         let handle = assets
             .open(input.reference.as_deref().unwrap())
             .map_err(asset_failed)?;
-        assets.send(&handle).map_err(asset_failed)?;
+        match &input.name {
+            Some(name) => assets.send_as(&handle, name),
+            None => assets.send(&handle),
+        }
+        .map_err(asset_failed)?;
         return Ok(json!({"sent":true}));
     }
     if mode == "budget-write" {
@@ -536,21 +543,22 @@ dekopon_provider_sdk::export!(HttpProbe);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dekopon_provider_sdk::CommandRunOutcome;
     use dekopon_provider_sdk::provider;
+    use dekopon_provider_sdk::{CapabilityNeed, CommandRunOutcome};
     #[test]
     fn typed_manifest_and_command_cover_all_routes() {
         let manifest = provider::manifest::<HttpProbe>().unwrap();
+        let http = &[CapabilityNeed::Http][..];
         assert_eq!(
             manifest
                 .capabilities
                 .iter()
-                .map(|cap| cap.id.as_str())
+                .map(|cap| (cap.id.as_str(), cap.needs.as_slice()))
                 .collect::<Vec<_>>(),
             [
-                "http-probe.fetch",
-                "http-probe.conditional-write",
-                "http-probe.purge"
+                ("http-probe.fetch", http),
+                ("http-probe.conditional-write", http),
+                ("http-probe.purge", &[]),
             ]
         );
         for sub in ["fetch", "conditional-write", "purge"] {
@@ -606,8 +614,6 @@ mod tests {
             type Provider = StreamProbe;
             const NAME: &'static str = "stream";
             const DESCRIPTION: &'static str = "stream request host failure";
-            const EFFECT: EffectKind = EffectKind::ReadOnly;
-            const RISK: RiskLevel = RiskLevel::Low;
             type Input = PurgeInput;
             type Needs = Http;
             type Error = ProbeError;

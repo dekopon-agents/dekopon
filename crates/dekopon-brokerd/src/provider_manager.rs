@@ -14,13 +14,12 @@ use std::{
 pub use dekopon_broker_host::HARD_MAX_PROVIDER_COMPONENT_BYTES;
 use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry,
-    CompiledCacheMode, LoadedProviderMetadata, LockedProviderSource,
+    CompiledCacheMode, LockedProviderSource,
 };
-use dekopon_capability::EffectKind;
 use dekopon_concurrency::{FileLock, FileLockError, FileLockGuard, offload};
 use dekopon_core::{
-    AncestorOwners, AncestorPolicy, CapabilityId, FileHygieneError, FileTier, ProviderId,
-    check_trusted_ancestors, check_trusted_metadata,
+    AncestorOwners, AncestorPolicy, FileHygieneError, FileTier, ProviderId,
+    check_trusted_ancestors, check_trusted_metadata, hex as hex_digest,
     private_file::{
         TemporarySweep, replace_private_file, replace_private_file_noclobber,
         sweep_private_temporaries, sync_directory,
@@ -53,6 +52,7 @@ pub const HARD_MAX_PROVIDER_STORE_BLOBS: usize = 1024;
 const BLOB_TEMPORARY_PREFIX: &str = ".provider-";
 
 const REGISTRY_CA_BUNDLE_ENV: &str = "DEKOPON_REGISTRY_CA_BUNDLE";
+const POD_COMMENT: &[u8] = b"# dekopon-pod: ";
 
 const HARD_MAX_TOKEN_BYTES: usize = 64 * 1024;
 const HARD_MAX_REGISTRY_ERROR_BYTES: usize = 64 * 1024;
@@ -64,6 +64,25 @@ const OCI_EMPTY_CONFIG_DIGEST: &str =
     "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
 const OCI_EMPTY_CONFIG_DATA: &str = "e30=";
 const DOCKER_CONTENT_DIGEST: &str = "docker-content-digest";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PodId([u8; 16]);
+
+impl PodId {
+    pub(crate) fn current() -> Option<Self> {
+        Self::parse(std::env::var_os("DEKOPON_POD_ID")?.as_encoded_bytes())
+    }
+
+    pub(crate) fn from_lock(bytes: &[u8]) -> Option<Self> {
+        let line = bytes.split(|&byte| byte == b'\n').next()?;
+        Self::parse(line.strip_prefix(POD_COMMENT)?)
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let id = bytes.as_array()?;
+        id.iter().all(u8::is_ascii_hexdigit).then_some(Self(*id))
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -84,7 +103,7 @@ pub struct DesiredProvider {
     pub source: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ProviderLock {
     pub api_version: ProviderLockApiVersion,
@@ -97,7 +116,7 @@ pub enum ProviderLockApiVersion {
     V1Alpha1,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct LockedProvider {
     pub source: String,
@@ -107,29 +126,8 @@ pub struct LockedProvider {
     pub component_digest: String,
     pub component_bytes: u64,
     pub provider_id: ProviderId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    access: Option<ProviderAccess>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ProviderAccess {
-    imports: BTreeSet<String>,
-    effects: BTreeMap<CapabilityId, EffectKind>,
-}
-
-impl From<LoadedProviderMetadata> for ProviderAccess {
-    fn from(loaded: LoadedProviderMetadata) -> Self {
-        Self {
-            imports: loaded.imports,
-            effects: loaded
-                .manifest
-                .capabilities
-                .into_iter()
-                .map(|capability| (capability.id, capability.effect))
-                .collect(),
-        }
-    }
+    #[serde(default, rename = "access", skip_serializing)]
+    legacy_access: serde::de::IgnoredAny,
 }
 
 impl ProviderLock {
@@ -176,21 +174,6 @@ pub struct ProviderSyncReport {
     pub removed_files: u64,
     pub removed_bytes: u64,
     pub removal_failures: u64,
-    #[serde(skip)]
-    pub access: AccessComparison,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum AccessComparison {
-    NoPreviousLock,
-    Failed {
-        cause: String,
-    },
-    Unchanged,
-    Changed {
-        changes: Vec<String>,
-        approval: String,
-    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -232,9 +215,9 @@ pub struct ProviderManager {
     registry: RegistryClient,
 }
 
-enum SyncTarget<'a> {
+enum SyncTarget {
     Check,
-    Installation { accepted: Option<&'a str> },
+    Installation(Option<PodId>),
 }
 
 impl ProviderManager {
@@ -251,21 +234,7 @@ impl ProviderManager {
         self.sync_inner(
             NonZeroUsize::MIN,
             None,
-            SyncTarget::Installation { accepted: None },
-        )
-        .await
-    }
-
-    pub async fn sync_accepting(
-        &self,
-        approval: &str,
-    ) -> Result<ProviderSyncReport, ProviderManagerError> {
-        self.sync_inner(
-            NonZeroUsize::MIN,
-            None,
-            SyncTarget::Installation {
-                accepted: Some(approval),
-            },
+            SyncTarget::Installation(PodId::current()),
         )
         .await
     }
@@ -283,7 +252,7 @@ impl ProviderManager {
         &self,
         concurrency: NonZeroUsize,
         mut timings: Option<&mut CheckTimings>,
-        target: SyncTarget<'_>,
+        target: SyncTarget,
     ) -> Result<ProviderSyncReport, ProviderManagerError> {
         let uid = socket::current_uid();
         let _activation_operation = lock_activation(&self.paths.lock_file, uid)?;
@@ -296,12 +265,17 @@ impl ProviderManager {
         .await?;
         let store = ProviderStore::open(&self.paths.store, uid, true)?;
         let _store_operation = store.lock()?;
-        let old_lock = load_optional_lock(&self.paths.lock_file, uid).await?;
-        let old_by_source = old_lock
-            .iter()
-            .flat_map(|lock| &lock.providers)
-            .map(|provider| (provider.source.as_str(), provider))
-            .collect::<BTreeMap<_, _>>();
+        let (old_lock, old_pod) = load_optional_lock(&self.paths.lock_file, uid).await?;
+        let mut old_by_source = BTreeMap::new();
+        for provider in old_lock.iter().flat_map(|lock| &lock.providers) {
+            let reuse = match target {
+                SyncTarget::Installation(_) => true,
+                SyncTarget::Check => OciReference::parse(&provider.source)?.digest().is_some(),
+            };
+            if reuse {
+                old_by_source.insert(provider.source.as_str(), provider);
+            }
+        }
 
         let provider_count = desired.providers.len();
         let started = std::time::Instant::now();
@@ -369,28 +343,13 @@ impl ProviderManager {
             ));
         }
         let (lock, _) = validated?;
-        let lock_changed = old_lock.as_ref() != Some(&lock);
-        let mut access = AccessComparison::Unchanged;
+        let pod = match target {
+            SyncTarget::Check => None,
+            SyncTarget::Installation(pod) => pod,
+        };
+        let lock_changed = old_lock.as_ref() != Some(&lock) || old_pod != pod;
         if lock_changed {
-            let encoded = encode_lock(&lock)?;
-            let compared = match old_lock {
-                Some(previous) => compare_access(previous, &lock, &encoded, &store).await,
-                None => Ok(AccessComparison::NoPreviousLock),
-            };
-            access = match (target, compared) {
-                (
-                    SyncTarget::Installation { accepted },
-                    Ok(AccessComparison::Changed { changes, approval }),
-                ) if accepted != Some(&approval) => {
-                    return Err(ProviderManagerError::AccessChanged { changes, approval });
-                }
-                (SyncTarget::Installation { .. }, Err(error)) => return Err(error),
-                (SyncTarget::Check, Err(error)) => AccessComparison::Failed {
-                    cause: dekopon_core::error_chain(&error),
-                },
-                (SyncTarget::Check | SyncTarget::Installation { .. }, Ok(access)) => access,
-            };
-            atomic_write(&self.paths.lock_file, &encoded, uid)?;
+            atomic_write(&self.paths.lock_file, &encode_lock(&lock, pod)?, uid)?;
         }
         let mut report = ProviderSyncReport {
             providers: lock.providers.len(),
@@ -400,7 +359,6 @@ impl ProviderManager {
             removed_files: 0,
             removed_bytes: 0,
             removal_failures: 0,
-            access,
         };
         store.remove_unreferenced(&lock, &mut report);
         Ok(report)
@@ -426,7 +384,7 @@ impl ProviderManager {
                 fetched += 1;
             }
         }
-        validate_lock(&lock, &store, store.cache_options()).await?;
+        validate_lock(&lock, &store).await?;
         let mut report = ProviderSyncReport {
             providers: lock.providers.len(),
             fetched,
@@ -435,7 +393,6 @@ impl ProviderManager {
             removed_files: 0,
             removed_bytes: 0,
             removal_failures: 0,
-            access: AccessComparison::Unchanged,
         };
         store.remove_unreferenced(&lock, &mut report);
         Ok(report)
@@ -713,10 +670,10 @@ pub(crate) async fn load_locked_digest(
 pub(crate) async fn lock_digest(
     lock_path: &Path,
     expected_uid: u32,
-) -> Result<String, ProviderManagerError> {
+) -> Result<(String, Option<PodId>), ProviderManagerError> {
     read_secure_file(lock_path, expected_uid, HARD_MAX_PROVIDER_STATE_BYTES)
         .await
-        .map(|bytes| prefixed_sha256(&bytes))
+        .map(|bytes| (prefixed_sha256(&bytes), PodId::from_lock(&bytes)))
 }
 
 #[derive(Clone)]
@@ -758,18 +715,16 @@ async fn validate_candidates(
     store: &ProviderStore,
 ) -> Result<(ProviderLock, dekopon_broker_host::CompiledCacheCounts), ProviderManagerError> {
     candidates.sort_by(|left, right| left.source.cmp(&right.source));
-    let paths = candidates
+    let sources = candidates
         .iter()
-        .map(|candidate| store.blob_path(&candidate.component_digest))
-        .collect::<Result<Vec<_>, _>>()?;
-    let registry = BrokerProviderRegistry::load_with_options(
-        paths,
-        BrokerHostLimits::default(),
-        None,
-        &store.cache_options(),
-    )
-    .await
-    .map_err(ProviderManagerError::Host)?;
+        .map(|candidate| {
+            let path = store.blob_path(&candidate.component_digest)?;
+            Ok((path, candidate.source.clone()))
+        })
+        .collect::<Result<Vec<_>, ProviderManagerError>>()?;
+    let registry = BrokerProviderRegistry::load_candidates(sources, &store.cache_options())
+        .await
+        .map_err(ProviderManagerError::Host)?;
     let mut metadata = registry
         .loaded_provider_metadata()
         .map(|metadata| (metadata.source.clone(), metadata))
@@ -816,8 +771,8 @@ async fn validate_candidates(
             manifest_digest: candidate.manifest_digest,
             component_digest: candidate.component_digest,
             component_bytes: candidate.component_bytes,
-            provider_id: loaded.manifest.id.clone(),
-            access: Some(loaded.into()),
+            provider_id: loaded.manifest.id,
+            legacy_access: serde::de::IgnoredAny,
         });
     }
     providers.sort_by(|left, right| left.source.cmp(&right.source));
@@ -829,104 +784,24 @@ async fn validate_candidates(
     Ok((lock, registry.compiled_cache_counts()))
 }
 
-async fn compare_access(
-    previous: ProviderLock,
-    next: &ProviderLock,
-    encoded: &[u8],
-    store: &ProviderStore,
-) -> Result<AccessComparison, ProviderManagerError> {
-    let before = encode_lock(&previous)?;
-    let changes = access_changes(previous, next, store).await?;
-    if changes.is_empty() {
-        return Ok(AccessComparison::Unchanged);
-    }
-    let digest = Sha256::new()
-        .chain_update(Sha256::digest(before))
-        .chain_update(encoded)
-        .finalize();
-    Ok(AccessComparison::Changed {
-        changes,
-        approval: format!("sha256:{}", hex_digest(&digest)),
-    })
-}
-
-async fn access_changes(
-    mut previous: ProviderLock,
-    next: &ProviderLock,
-    store: &ProviderStore,
-) -> Result<Vec<String>, ProviderManagerError> {
-    let mut baseline = BTreeMap::new();
-    let mut repositories = BTreeMap::new();
-    for provider in &mut previous.providers {
-        repositories.insert(
-            ParsedSource::parse(&provider.source)?.repository_key(),
-            provider.provider_id.clone(),
-        );
-        if let Some(access) = provider.access.take() {
-            baseline.insert(provider.provider_id.clone(), access);
-        }
-    }
-    // Older locks pin the evidence in the installed component alone.
-    previous
-        .providers
-        .retain(|provider| !baseline.contains_key(&provider.provider_id));
-    if !previous.providers.is_empty() {
-        for loaded in validate_lock(&previous, store, store.cache_options()).await? {
-            baseline.insert(loaded.manifest.id.clone(), loaded.into());
-        }
-    }
-    let effects = baseline
-        .values()
-        .flat_map(|access| &access.effects)
-        .map(|(id, effect)| (id, *effect))
-        .collect::<BTreeMap<_, _>>();
-    let mut changes = Vec::new();
-    for provider in &next.providers {
-        let id = &provider.provider_id;
-        let access = provider.access.as_ref().ok_or_else(|| {
-            ProviderManagerError::lock("validated provider lacks access metadata")
-        })?;
-        let repository = ParsedSource::parse(&provider.source)?.repository_key();
-        if let Some(old) = baseline.get(id).or_else(|| {
-            repositories
-                .get(&repository)
-                .and_then(|prior| baseline.get(prior))
-        }) {
-            for name in access.imports.difference(&old.imports) {
-                changes.push(format!("{id} adds host import {name}"));
-            }
-        }
-        for (capability, effect) in &access.effects {
-            if *effect == EffectKind::ReadOnly
-                && let Some(old) = effects.get(capability)
-                && *old != EffectKind::ReadOnly
-            {
-                changes.push(format!("{id} changes {capability} from {old} to read-only"));
-            }
-        }
-    }
-    Ok(changes)
-}
-
 async fn validate_lock(
     lock: &ProviderLock,
     store: &ProviderStore,
-    options: BrokerHostOptions,
-) -> Result<Vec<LoadedProviderMetadata>, ProviderManagerError> {
+) -> Result<(), ProviderManagerError> {
     let uid = socket::current_uid();
     for provider in &lock.providers {
         let path = store.blob_path(&provider.component_digest)?;
         verify_blob(&path, provider, uid).await?;
     }
-    let registry = BrokerProviderRegistry::load_locked_with_options(
+    BrokerProviderRegistry::load_locked_with_options(
         lock.sources(store)?,
         BrokerHostLimits::default(),
         None,
-        &options,
+        &store.cache_options(),
     )
     .await
     .map_err(ProviderManagerError::Host)?;
-    Ok(registry.loaded_provider_metadata().collect())
+    Ok(())
 }
 
 fn require_desired_lock_match(
@@ -997,13 +872,13 @@ async fn load_provider_set(
 async fn load_optional_lock(
     path: &Path,
     expected_uid: u32,
-) -> Result<Option<ProviderLock>, ProviderManagerError> {
+) -> Result<(Option<ProviderLock>, Option<PodId>), ProviderManagerError> {
     match read_secure_file(path, expected_uid, HARD_MAX_PROVIDER_STATE_BYTES).await {
-        Ok(bytes) => decode_lock(path, &bytes).map(Some),
+        Ok(bytes) => Ok((Some(decode_lock(path, &bytes)?), PodId::from_lock(&bytes))),
         Err(ProviderManagerError::Io { reason, source, .. })
             if reason == READ_PROVIDER_STATE && source.kind() == io::ErrorKind::NotFound =>
         {
-            Ok(None)
+            Ok((None, None))
         }
         Err(error) => Err(error),
     }
@@ -1107,16 +982,20 @@ fn validate_lock_shape(lock: &ProviderLock) -> Result<(), ProviderManagerError> 
     Ok(())
 }
 
-fn encode_lock(lock: &ProviderLock) -> Result<Vec<u8>, ProviderManagerError> {
+fn encode_lock(lock: &ProviderLock, pod: Option<PodId>) -> Result<Vec<u8>, ProviderManagerError> {
     let mut lock = lock.clone();
     lock.providers
         .sort_by(|left, right| left.source.cmp(&right.source));
     validate_lock_shape(&lock)?;
-    let mut bytes = serde_yaml::to_string(&lock)
-        .map_err(|source| {
-            ProviderManagerError::config_decode("could not encode provider lock", source)
-        })?
-        .into_bytes();
+    let mut bytes = Vec::new();
+    if let Some(PodId(id)) = pod {
+        bytes.extend_from_slice(POD_COMMENT);
+        bytes.extend_from_slice(&id);
+        bytes.push(b'\n');
+    }
+    serde_yaml::to_writer(&mut bytes, &lock).map_err(|source| {
+        ProviderManagerError::config_decode("could not encode provider lock", source)
+    })?;
     if !bytes.ends_with(b"\n") {
         bytes.push(b'\n');
     }
@@ -1469,7 +1348,6 @@ impl RegistryClient {
                 &parsed.reference,
                 Method::HEAD,
                 url,
-                None,
                 RegistryOperation::Blob,
             )
             .await?;
@@ -1546,7 +1424,6 @@ impl RegistryClient {
                 &parsed.reference,
                 Method::GET,
                 url,
-                Some(OCI_MANIFEST_MEDIA_TYPE),
                 RegistryOperation::Manifest,
             )
             .await?;
@@ -1627,13 +1504,7 @@ impl RegistryClient {
         let parsed = ParsedSource::parse(source)?;
         let url = self.registry_url(&parsed.reference, &format!("blobs/{}", descriptor.digest))?;
         let response = self
-            .request_authorized(
-                &parsed.reference,
-                Method::GET,
-                url,
-                None,
-                RegistryOperation::Blob,
-            )
+            .request_authorized(&parsed.reference, Method::GET, url, RegistryOperation::Blob)
             .await?;
         if let Some(length) = response.content_length()
             && length != descriptor.size
@@ -1716,7 +1587,6 @@ impl RegistryClient {
         reference: &OciReference,
         method: Method,
         url: Url,
-        accept: Option<&str>,
         operation: RegistryOperation,
     ) -> Result<reqwest::Response, ProviderManagerError> {
         let key = format!("{}/{}", reference.registry(), reference.repository());
@@ -1726,15 +1596,34 @@ impl RegistryClient {
         } else {
             RegistryAuthentication::Anonymous
         };
-        let mut response = self
-            .send_request(
-                method.clone(),
-                url.clone(),
-                accept,
-                cached.as_ref(),
-                operation,
-            )
-            .await?;
+        let mut retry = match operation {
+            RegistryOperation::Manifest | RegistryOperation::Blob => {
+                (method == Method::GET).then_some(operation)
+            }
+            RegistryOperation::Token => None,
+        };
+        let mut send = async |token: Option<&RegistryToken>| {
+            let attempt =
+                |timeout| self.send_request(method.clone(), url.clone(), token, operation, timeout);
+            let deadline = tokio::time::Instant::now() + REGISTRY_OPERATION_TIMEOUT;
+            let result = attempt(REGISTRY_OPERATION_TIMEOUT).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if let Err(ProviderManagerError::RegistryTransport { source, .. }) = &result
+                && early_close(source)
+                && let Some(operation) = retry.take()
+                && !remaining.is_zero()
+            {
+                dekopon_core::warn_event!(
+                    target: "dekopon_brokerd::registry",
+                    event: "provider_registry_get_retry",
+                    class: "connection-closed-before-headers",
+                    operation = operation.label()
+                );
+                return attempt(remaining).await;
+            }
+            result
+        };
+        let mut response = send(cached.as_ref()).await?;
         if response.status() == StatusCode::UNAUTHORIZED {
             let challenge = Self::bearer_challenge(response.headers()).map_err(|error| {
                 ProviderManagerError::RegistryStatus {
@@ -1751,9 +1640,7 @@ impl RegistryClient {
             let token = self.fetch_token(reference, &challenge).await?;
             self.tokens.lock().insert(key, token.clone());
             authentication = RegistryAuthentication::Bearer;
-            response = self
-                .send_request(method, url, accept, Some(&token), operation)
-                .await?;
+            response = send(Some(&token)).await?;
         }
         Self::require_success(response, operation, authentication).await
     }
@@ -1800,16 +1687,16 @@ impl RegistryClient {
         &self,
         method: Method,
         url: Url,
-        accept: Option<&str>,
         token: Option<&RegistryToken>,
         operation: RegistryOperation,
+        timeout: Duration,
     ) -> Result<reqwest::Response, ProviderManagerError> {
-        let mut request = self
-            .client
-            .request(method, url)
-            .timeout(REGISTRY_OPERATION_TIMEOUT);
-        if let Some(accept) = accept {
-            request = request.header(ACCEPT, accept);
+        let mut request = self.client.request(method, url).timeout(timeout);
+        match operation {
+            RegistryOperation::Manifest => {
+                request = request.header(ACCEPT, OCI_MANIFEST_MEDIA_TYPE)
+            }
+            RegistryOperation::Blob | RegistryOperation::Token => {}
         }
         if let Some(token) = token {
             let value = HeaderValue::from_str(&format!("Bearer {}", token.0))
@@ -1830,13 +1717,8 @@ impl RegistryClient {
         })
     }
 
-    async fn fetch_token(
-        &self,
-        reference: &OciReference,
-        challenge: &str,
-    ) -> Result<RegistryToken, ProviderManagerError> {
-        let challenge = parse_bearer_challenge(challenge)?;
-        let mut realm = Url::parse(&challenge.realm).map_err(|source| {
+    fn token_realm(&self, realm: &str) -> Result<Url, ProviderManagerError> {
+        let realm = Url::parse(realm).map_err(|source| {
             ProviderManagerError::registry_source(
                 "OCI registry token realm is not a valid URL",
                 source,
@@ -1850,6 +1732,16 @@ impl RegistryClient {
                 ));
             }
         }
+        Ok(realm)
+    }
+
+    async fn fetch_token(
+        &self,
+        reference: &OciReference,
+        challenge: &str,
+    ) -> Result<RegistryToken, ProviderManagerError> {
+        let challenge = parse_bearer_challenge(challenge)?;
+        let mut realm = self.token_realm(&challenge.realm)?;
         {
             let mut query = realm.query_pairs_mut();
             if let Some(service) = &challenge.service {
@@ -1864,7 +1756,13 @@ impl RegistryClient {
             );
         }
         let response = self
-            .send_request(Method::GET, realm, None, None, RegistryOperation::Token)
+            .send_request(
+                Method::GET,
+                realm,
+                None,
+                RegistryOperation::Token,
+                REGISTRY_OPERATION_TIMEOUT,
+            )
             .await?;
         let response = Self::require_success(
             response,
@@ -2707,16 +2605,6 @@ fn prefixed_sha256(bytes: &[u8]) -> String {
     format!("sha256:{}", hex_digest(Sha256::digest(bytes).as_slice()))
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
-            use std::fmt::Write as _;
-            write!(&mut text, "{byte:02x}").expect("writing to a String cannot fail");
-            text
-        })
-}
-
 fn absolute(path: &Path) -> Result<PathBuf, ProviderManagerError> {
     if path.is_absolute() {
         return Ok(path.to_path_buf());
@@ -2726,6 +2614,14 @@ fn absolute(path: &Path) -> Result<PathBuf, ProviderManagerError> {
         .map_err(|source| {
             ProviderManagerError::io("could not determine the current directory", source)
         })
+}
+
+fn early_close(error: &reqwest::Error) -> bool {
+    std::iter::successors(std::error::Error::source(error), |cause| cause.source()).any(|cause| {
+        cause
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+    })
 }
 
 fn registry_redirect_policy(plaintext: BTreeSet<String>) -> reqwest::redirect::Policy {
@@ -2824,14 +2720,6 @@ pub enum RegistryCaBundleCause {
 
 #[derive(Debug, Error)]
 pub enum ProviderManagerError {
-    #[error(
-        "provider update refused: {}. To accept this update, rerun provider sync with --accept-access-change {approval}",
-        changes.join("; ")
-    )]
-    AccessChanged {
-        changes: Vec<String>,
-        approval: String,
-    },
     #[error("provider sync failed: {}", render_provider_failures(.failures))]
     SyncFailed { failures: Vec<(String, Self)> },
     #[error("relaxed verification failed: {}", render_provider_failures(.failures))]
@@ -3016,7 +2904,6 @@ impl ProviderManagerError {
             | Self::DuplicateSkill { .. }
             | Self::Configuration { .. }
             | Self::Expansion { .. }
-            | Self::AccessChanged { .. }
             | Self::StateConflicts { .. }
             | Self::FileSecurity { .. }
             | Self::Registry { .. }
@@ -3198,5 +3085,3 @@ mod skill_export_tests;
 mod sync_tests;
 #[cfg(test)]
 mod test_support;
-#[cfg(test)]
-mod update_approval_tests;

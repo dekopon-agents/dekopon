@@ -8,7 +8,11 @@ use axum::{
     routing::get,
 };
 
-use super::test_support::{TestRegistry, cli_probe_component};
+use dekopon_test_support::{CaptureLayer, LoopbackServer};
+use tracing::instrument::WithSubscriber as _;
+use tracing_subscriber::layer::SubscriberExt as _;
+
+use super::test_support::{TestRegistry, cli_probe_component, test_manager};
 use super::*;
 
 #[derive(Clone)]
@@ -256,7 +260,13 @@ async fn request_errors_strip_registry_urls_from_the_complete_source_chain() {
     let url = Url::parse(&format!("http://{authority}/{sentinel}?token={sentinel}"))
         .expect("request URL");
     let error = registry
-        .send_request(Method::GET, url, None, None, RegistryOperation::Manifest)
+        .send_request(
+            Method::GET,
+            url,
+            None,
+            RegistryOperation::Manifest,
+            REGISTRY_OPERATION_TIMEOUT,
+        )
         .await
         .expect_err("closed port refuses request");
     let mut rendered = error.to_string();
@@ -270,10 +280,37 @@ async fn request_errors_strip_registry_urls_from_the_complete_source_chain() {
 }
 
 #[test]
-fn redirect_policy_rejects_downgrades_except_exact_loopback_opt_ins() {
+fn token_realms_require_https_or_an_exact_loopback_opt_in() {
+    let client = RegistryClient::new(vec!["127.0.0.1:5000".to_owned()], None).expect("client");
+    for (realm, allowed) in [
+        ("https://registry.example/token", true),
+        ("http://127.0.0.1:5000/token", true),
+        ("http://127.0.0.1:5001/token", false),
+    ] {
+        let result = client.token_realm(realm);
+        if allowed {
+            assert_eq!(result.expect(realm).as_str(), realm);
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(ProviderManagerError::Registry { source: None, .. })
+                ),
+                "{realm}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn redirects_reject_usernames_and_require_https_or_an_exact_loopback_opt_in() {
     let plaintext = BTreeSet::from(["127.0.0.1:5000".to_owned()]);
     assert!(redirect_target_allowed(
         &Url::parse("https://cdn.example/provider.wasm").expect("HTTPS target"),
+        &plaintext
+    ));
+    assert!(!redirect_target_allowed(
+        &Url::parse("https://alice@cdn.example/provider.wasm").expect("username only"),
         &plaintext
     ));
     assert!(!redirect_target_allowed(
@@ -332,9 +369,9 @@ async fn cross_authority_redirects_strip_bearer_tokens_and_loops_are_bounded() {
         .send_request(
             Method::GET,
             Url::parse(&format!("http://{source_authority}/source")).expect("source URL"),
-            None,
             Some(&RegistryToken("bearer-secret-sentinel".to_owned())),
             RegistryOperation::Blob,
+            REGISTRY_OPERATION_TIMEOUT,
         )
         .await
         .expect("approved cross-authority redirect follows");
@@ -380,8 +417,8 @@ async fn cross_authority_redirects_strip_bearer_tokens_and_loops_are_bounded() {
             Method::GET,
             Url::parse(&format!("http://{loop_authority}/loop")).expect("loop URL"),
             None,
-            None,
             RegistryOperation::Manifest,
+            REGISTRY_OPERATION_TIMEOUT,
         )
         .await
         .expect_err("redirect loop reaches the hard hop ceiling");
@@ -404,4 +441,278 @@ fn plaintext_is_limited_to_literal_loopback() {
     assert!(is_literal_loopback_registry("127.0.0.1:5000"));
     assert!(!is_literal_loopback_registry("registry.example.com"));
     assert!(!is_literal_loopback_registry("localhost.example.com:5000"));
+}
+
+fn challenge(issuer: &LoopbackServer) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"{}/token\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        issuer.url()
+    ).into_bytes()
+}
+
+#[tokio::test]
+async fn sync_recovers_an_early_close_on_manifest_and_authenticated_blob_gets() {
+    let component = cli_probe_component();
+    let manifest = TestRegistry::manifest(&component);
+    let response = |media_type: &str, body: &[u8]| {
+        let mut bytes = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ).into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    };
+    let issuer = LoopbackServer::once(&crate::test_tls::response(
+        "200 OK",
+        r#"{"token":"fixture","access_token":"fixture"}"#,
+    ));
+    let registry = LoopbackServer::sequence([
+        Vec::new(),
+        response(OCI_MANIFEST_MEDIA_TYPE, &manifest),
+        challenge(&issuer),
+        Vec::new(),
+        response(PROVIDER_LAYER_MEDIA_TYPE, &component),
+    ]);
+    let directory = tempfile::tempdir().unwrap();
+    let authority = registry.authority().to_owned();
+    let source = format!("{authority}/test/provider:1.0.0");
+    let (mut manager, paths) = test_manager(
+        directory.path(),
+        registry.authority(),
+        std::slice::from_ref(&source),
+    )
+    .await;
+    manager.registry = RegistryClient::new(
+        vec![registry.authority().into(), issuer.authority().into()],
+        None,
+    )
+    .unwrap();
+    let capture = CaptureLayer::workspace();
+    manager
+        .sync()
+        .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+        .await
+        .unwrap();
+    let requests = registry.recorded();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(issuer.recorded().len(), 1);
+    registry.join();
+    issuer.join();
+    assert_eq!(requests[0], requests[1]);
+    assert!(requests[0].starts_with(b"GET /v2/test/provider/manifests/1.0.0 HTTP/1.1\r\n"));
+    assert!(
+        std::str::from_utf8(&requests[0])
+            .unwrap()
+            .contains(&format!("accept: {OCI_MANIFEST_MEDIA_TYPE}\r\n"))
+    );
+    let digest = prefixed_sha256(&component);
+    for request in &requests[2..] {
+        assert!(
+            request.starts_with(
+                format!("GET /v2/test/provider/blobs/{digest} HTTP/1.1\r\n").as_bytes()
+            )
+        );
+    }
+    assert_eq!(requests[3], requests[4]);
+    assert!(
+        std::str::from_utf8(&requests[3])
+            .unwrap()
+            .contains("authorization: Bearer fixture\r\n")
+    );
+    let lock = load_lock(&paths.lock_file, socket::current_uid())
+        .await
+        .unwrap();
+    let [provider] = &lock.providers[..] else {
+        panic!("one locked provider")
+    };
+    assert_eq!(provider.source, source);
+    assert_eq!(provider.manifest_digest, prefixed_sha256(&manifest));
+    assert_eq!(provider.component_digest, digest);
+    assert_eq!(provider.component_bytes, component.len() as u64);
+    let store = ProviderStore::open(&paths.store, socket::current_uid(), false).unwrap();
+    assert_eq!(
+        fs::read(store.blob_path(&digest).unwrap()).unwrap(),
+        component
+    );
+    let retries = capture.events_where(
+        "dekopon_brokerd::registry",
+        &[
+            ("message", "provider.registry.get.retry"),
+            ("error.type", "connection-closed-before-headers"),
+        ],
+    );
+    assert_eq!(
+        retries
+            .iter()
+            .map(|event| event.field("operation"))
+            .collect::<Vec<_>>(),
+        [Some("manifest"), Some("blob")]
+    );
+    let logged = format!("{retries:?}");
+    assert!(
+        !logged.contains("fixture") && !logged.contains("http://") && !logged.contains(&authority)
+    );
+}
+
+#[tokio::test]
+async fn a_second_early_close_keeps_the_operation_and_cause() {
+    for (method, operation, attempts) in [
+        (Method::GET, RegistryOperation::Manifest, 2),
+        (Method::GET, RegistryOperation::Blob, 2),
+        (Method::HEAD, RegistryOperation::Blob, 1),
+    ] {
+        let registry = LoopbackServer::until_stopped(b"");
+        let client = RegistryClient::new(vec![registry.authority().into()], None).unwrap();
+        let source = format!("{}/test/provider:1.0.0", registry.authority());
+        let reference = ParsedSource::parse(&source).unwrap().reference;
+        let url = client.registry_url(&reference, "sentinel").unwrap();
+        let error = client
+            .request_authorized(&reference, method, url, operation)
+            .await
+            .unwrap_err();
+        assert_eq!(registry.stop().len(), attempts, "{operation:?}: {error:?}");
+        let ProviderManagerError::RegistryTransport {
+            reason: REGISTRY_REQUEST_FAILED,
+            operation: actual,
+            source,
+        } = error
+        else {
+            panic!("{error:?}")
+        };
+        assert_eq!(actual, operation.label());
+        assert!(source.url().is_none());
+        assert!(
+            std::iter::successors(std::error::Error::source(&source), |cause| cause.source()).any(
+                |cause| cause
+                    .downcast_ref::<hyper::Error>()
+                    .is_some_and(hyper::Error::is_incomplete_message)
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn authentication_neither_replenishes_the_retry_nor_retries_the_token() {
+    for (reply, operation) in [
+        (
+            crate::test_tls::response("200 OK", r#"{"token":"fixture"}"#),
+            "manifest",
+        ),
+        (Vec::new(), "token"),
+    ] {
+        let issuer = LoopbackServer::until_stopped(&reply);
+        let mut responses = vec![Vec::new(), challenge(&issuer)];
+        if !reply.is_empty() {
+            responses.push(Vec::new());
+        }
+        let expected = responses.len();
+        let registry = LoopbackServer::sequence(responses);
+        let client = RegistryClient::new(
+            vec![registry.authority().into(), issuer.authority().into()],
+            None,
+        )
+        .unwrap();
+        let source = format!("{}/test/provider:1.0.0", registry.authority());
+        let result = client.resolve(&source).await;
+        assert_eq!(issuer.stop().len(), 1);
+        assert_eq!(registry.recorded().len(), expected);
+        registry.join();
+        assert!(matches!(
+            result,
+            Err(ProviderManagerError::RegistryTransport { operation: actual, source, .. })
+                if actual == operation && early_close(&source)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_denied_redirect_is_not_retried() {
+    let registry = LoopbackServer::until_stopped(
+        b"HTTP/1.1 302 Found\r\nLocation: http://example.invalid/blob\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let client = RegistryClient::new(vec![registry.authority().into()], None).unwrap();
+    let source = format!("{}/test/provider:1.0.0", registry.authority());
+    let result = client.resolve(&source).await;
+    assert_eq!(registry.stop().len(), 1);
+    assert!(
+        matches!(result, Err(ProviderManagerError::RegistryTransport { source, .. }) if source.is_redirect())
+    );
+}
+
+#[tokio::test]
+async fn interrupted_and_digest_mismatched_blob_bodies_are_not_restarted() {
+    let descriptor = LayerDescriptor {
+        digest: prefixed_sha256(b"ab"),
+        size: 2,
+    };
+    for body in ["a", "ac"] {
+        let response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{body}");
+        let registry = LoopbackServer::until_stopped(response.as_bytes());
+        let client = RegistryClient::new(vec![registry.authority().into()], None).unwrap();
+        let source = format!("{}/test/provider:1.0.0", registry.authority());
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+        let error = client
+            .download_blob(&source, &descriptor, &mut file)
+            .await
+            .unwrap_err();
+        assert_eq!(registry.stop().len(), 1);
+        assert!(matches!(
+            (body, error),
+            (
+                "a",
+                ProviderManagerError::RegistryTransport {
+                    reason: REGISTRY_STREAM_FAILED,
+                    operation: "blob",
+                    ..
+                }
+            ) | (
+                "ac",
+                ProviderManagerError::DigestMismatch {
+                    reason: BLOB_DIGEST_MISMATCH,
+                    ..
+                }
+            )
+        ));
+    }
+}
+
+#[tokio::test]
+async fn the_resend_and_body_share_the_original_request_deadline() {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    use tokio::time;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let reference = ParsedSource::parse(&format!("{authority}/test/provider:1.0.0"))
+        .unwrap()
+        .reference;
+    let client = RegistryClient::new(vec![authority], None).unwrap();
+    let url = client.registry_url(&reference, "manifests/1.0.0").unwrap();
+    let request =
+        client.request_authorized(&reference, Method::GET, url, RegistryOperation::Manifest);
+    let serve = async {
+        let mut first = BufReader::new(listener.accept().await.unwrap().0);
+        let mut line = String::new();
+        while first.read_line(&mut line).await.unwrap() > 2 {
+            line.clear();
+        }
+        time::pause();
+        time::advance(REGISTRY_OPERATION_TIMEOUT / 2).await;
+        time::resume();
+        drop(first);
+        let mut second = listener.accept().await.unwrap().0;
+        second
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
+            .await
+            .unwrap();
+        Ok(second)
+    };
+    let (response, _connection) = tokio::try_join!(request, serve).unwrap();
+    time::pause();
+    let error = time::timeout(REGISTRY_OPERATION_TIMEOUT * 3 / 4, response.bytes())
+        .await
+        .expect("body still has only half the budget")
+        .unwrap_err();
+    assert!(error.is_timeout());
 }

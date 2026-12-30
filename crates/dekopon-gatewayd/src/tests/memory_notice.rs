@@ -27,9 +27,10 @@ where
         }
         let mut fields = Fields::default();
         event.record(&mut fields);
-        if fields.0.get("event") != Some(&json!("gateway_memory_notice")) {
+        if fields.0.get("message") != Some(&json!("gateway.memory.notice")) {
             return;
         }
+        assert_eq!(fields.0["audit.event"], "gateway.memory.notice");
         let native = opentelemetry::Context::current();
         let array = native
             .get::<dekopon_telemetry::EventStringArray>()
@@ -75,7 +76,7 @@ impl Fixture {
             &route.agent,
             &route.transport,
             &inbound.conversation,
-            Some(inbound.subject.name()),
+            Some(inbound.state_owner()),
         )
         .journal_stem();
         Self {
@@ -137,7 +138,7 @@ async fn a_window_that_omits_older_records_tells_the_model_the_first_record_show
     let notice = fixture.turn_notice(0);
     assert!(notice.contains("Replayed turns keep"));
     assert!(notice.contains("Turns before record 2 are not shown: maxTurns=12, maxBytes=65536"));
-    assert!(notice.contains("read_memory_record"));
+    assert!(notice.contains("record read"));
     assert!(notice.contains("Omitted window-fit: 13 records"));
     let events = notices.0.lock();
     assert_eq!(events.len(), 1);
@@ -224,7 +225,7 @@ async fn a_revived_thread_records_the_granted_reader_on_both_turns() {
             &fixture.route.agent,
             &fixture.route.transport,
             &fixture.inbound.conversation,
-            Some(fixture.inbound.subject.name()),
+            Some(fixture.inbound.state_owner()),
         )
         .journal_stem();
         let records = journal_records(&fixture.journal_dir.path().join(format!("{stem}.jsonl")));
@@ -267,7 +268,7 @@ async fn a_truncated_gap_notice_is_no_evidence_of_a_remembered_root() {
         .memory_knobs
         .as_mut()
         .unwrap()
-        .capture_max_item_bytes = std::num::NonZeroU32::new(64).unwrap();
+        .capture_max_item_bytes = 64;
     fixture.inbound.transport_kind = ChatTransportKind::Slack;
     fixture.inbound.conversation.thread = Some("100".into());
     for id in ["101", "102"] {

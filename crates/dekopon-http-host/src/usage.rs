@@ -79,7 +79,7 @@ impl UsageFormat {
         match parsed.and_then(|usage| json.end().map(|()| usage)) {
             Ok(usage) => (usage != HttpUsage::default()).then_some(usage),
             Err(error) => {
-                tracing::debug!(category = ?error.classify(), kind = ?error.io_error_kind(), "http.usage.unreadable");
+                tracing::debug!(name: "http.usage.unreadable", category = ?error.classify(), kind = ?error.io_error_kind(), "http.usage.unreadable");
                 None
             }
         }

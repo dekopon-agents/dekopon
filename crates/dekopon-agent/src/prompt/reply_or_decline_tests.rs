@@ -247,7 +247,7 @@ fn a_decline_requested_alongside_work_runs_nothing() {
 
 #[test]
 fn a_turn_a_subagents_question_starts_may_end_quietly_after_answering() {
-    let mut beside = script_call("beside", "dekopon agent message 1 'r-7313'");
+    let mut beside = script_call("beside", "dekopon agent message s1 'r-7313'");
     beside
         .tool_calls
         .push(decline_call("decline-call", json!({})));
@@ -258,7 +258,7 @@ fn a_turn_a_subagents_question_starts_may_end_quietly_after_answering() {
     ] {
         let model = ScriptedModel::new([
             beside.clone(),
-            script_call("script-call", "dekopon agent message 1 'r-7313'"),
+            script_call("script-call", "dekopon agent message s1 'r-7313'"),
             ending,
         ]);
         let runtime = RecordingRuntime::new(1);
@@ -457,11 +457,11 @@ fn a_question_turn_that_read_a_result_or_a_post_must_reply() {
 }
 
 #[test]
-fn capability_work_requires_a_reply_even_if_the_model_later_declines() {
+fn an_unfinished_call_requires_a_reply_even_if_the_model_later_declines() {
     let model = ScriptedModel::new([
         script_call("script-call", "echo did-work"),
         decline(json!({})),
-        answer("I completed the capability call."),
+        answer("I could not confirm the result."),
     ]);
     let runtime = RecordingRuntime::new(1);
 
@@ -475,7 +475,7 @@ fn capability_work_requires_a_reply_even_if_the_model_later_declines() {
     .expect("the model reports work instead of hiding it");
 
     assert_eq!(outcome.disposition, ReplyDisposition::Send);
-    assert_eq!(outcome.answer, "I completed the capability call.");
+    assert_eq!(outcome.answer, "I could not confirm the result.");
     assert_eq!(outcome.capability_invocations, 1);
     assert!(
         model

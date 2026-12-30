@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::{future::ready, pin::pin, time::Duration};
 
 use dekopon_concurrency::{FileLock, Pool, offload, report, wait};

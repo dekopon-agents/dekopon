@@ -14,7 +14,6 @@ use crate::{
         JobCopy, JobRan,
         telemetry::{relay::RelayLayer, stage_read},
     },
-    parser,
 };
 
 const SCRIPT_THREAD: ThreadName = ThreadName::new("sh-script");
@@ -56,18 +55,17 @@ impl Control {
         })
     }
 
-    fn end(&self, exit: ExitCode) {
+    fn end(&self, end: ScriptEnd) {
         self.ended.store(true, Ordering::Release);
         let closing = self.closing.lock().take().unwrap_or_default();
-        let exit = exit.get();
-        let ended = Message::Ended { closing, exit };
+        let ended = Message::Ended { closing, end };
         let sent = self.runtime.block_on(self.send(&ended, &[]));
-        if let (Err(TooLarge { .. }), Message::Ended { closing, .. }) = (sent, ended) {
+        if let (Err(TooLarge { .. }), Message::Ended { closing, end }) = (sent, ended) {
             for printed in closing {
                 self.tell(&Message::Print(printed));
             }
             let closing = Vec::new();
-            self.tell(&Message::Ended { closing, exit });
+            self.tell(&Message::Ended { closing, end });
         }
     }
 
@@ -90,7 +88,7 @@ impl Control {
     ) -> Result<CommandResult, CommandFailure> {
         let act = Message::Act {
             span: current_span(),
-            in_job: tree.job_assets.is_some(),
+            in_job: tree.job_artifacts.is_some(),
             word,
             argv: argv.to_vec(),
         };
@@ -202,6 +200,23 @@ impl Control {
         message: &Message,
         sending: &[BorrowedFd<'_>],
     ) -> std::io::Result<Result<(T, Vec<OwnedFd>), TooLarge>> {
+        Ok(self
+            .exchange(message, sending)
+            .await?
+            .map(|(reply, files)| {
+                let Reply { stop, value } = reply;
+                if let Some(limit) = stop {
+                    self.stop.give(limit);
+                }
+                (value, files)
+            }))
+    }
+
+    async fn exchange<T: DeserializeOwned>(
+        &self,
+        message: &Message,
+        sending: &[BorrowedFd<'_>],
+    ) -> std::io::Result<Result<(Reply<T>, Vec<OwnedFd>), TooLarge>> {
         let (ours, theirs) = Streams::socket_pair()?;
         let mut descriptors = vec![theirs.as_fd()];
         descriptors.extend(sending);
@@ -214,12 +229,7 @@ impl Control {
             .read_frame_when_ready::<Reply<T>>(FrameLimits::default())
             .await
         {
-            Ok((Reply { stop, value }, received)) => {
-                if let Some(limit) = stop {
-                    self.stop.give(limit);
-                }
-                Ok(Ok((value, received)))
-            }
+            Ok(reply) => Ok(Ok(reply)),
             Err(error) => gateway_gone(&error),
         }
     }
@@ -312,29 +322,51 @@ impl CapabilityInvoker for Gateway {
         });
     }
 
-    fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
+    fn job_control(&self) -> Option<&dyn JobControl> {
+        Some(&self.jobs)
+    }
+
+    // Only `wake` and `ask` invoke directly, and the gateway runs those whole.
+    fn invoke(&self, _: CommandProposal, _: Streams, _: &TreeContext) -> CapabilityCallResult {
+        CapabilityCallResult::NotFound
+    }
+}
+
+impl Control {
+    pub(crate) fn run(
+        &self,
+        call: RunCall,
+        streams: Streams,
+        tree: &TreeContext,
+    ) -> Result<RunResult, LimitExceeded> {
         let word = call.word.clone();
         // A script that this command's provider starts draws on the same turn.
-        self.control
-            .tell(&Message::ReturnSteps(tree.take_unused_steps()));
+        self.tell(&Message::ReturnSteps(tree.take_unused_steps()));
         let message = Message::Run {
             span: current_span(),
-            in_job: tree.job_assets.is_some(),
+            in_job: tree.job_artifacts.is_some(),
             call,
         };
         let mut sending = vec![streams.stdout.as_fd()];
         sending.extend(streams.stdin.as_ref().map(|stdin| stdin.as_fd()));
-        match self.control.ask::<Answer>(&message, &sending) {
-            Ok(Ok((
-                Answer {
+        let answer = self
+            .runtime
+            .block_on(self.exchange::<Answer>(&message, &sending));
+        Ok(match answer {
+            Ok(Ok((Reply { stop, value }, _))) => {
+                match stop {
+                    Some(limit @ LimitExceeded::CapabilityCalls { .. }) => return Err(limit),
+                    Some(limit) => self.stop.give(limit),
+                    None => {}
+                }
+                let Answer {
+                    subagents,
                     ran,
                     result,
                     assets,
-                },
-                _,
-            ))) => {
-                if let Some(job) = &tree.job_assets {
-                    job.apply(assets);
+                } = value;
+                if let Some(job) = &tree.job_artifacts {
+                    job.apply(assets, subagents);
                 }
                 match ran {
                     Ran::Invoked { capability } => RunResult::Invoked {
@@ -361,16 +393,7 @@ impl CapabilityInvoker for Gateway {
                     reason: "its answer stream could not be opened".to_owned(),
                 })
             }
-        }
-    }
-
-    fn job_control(&self) -> Option<&dyn JobControl> {
-        Some(&self.jobs)
-    }
-
-    // Only `wake` and `ask` invoke directly, and the gateway runs those whole.
-    fn invoke(&self, _: CommandProposal, _: Streams, _: &TreeContext) -> CapabilityCallResult {
-        CapabilityCallResult::NotFound
+        })
     }
 }
 
@@ -522,7 +545,7 @@ async fn refuse(control: Arc<Control>, cause: FatalError) {
     let message = format!("{}\n", interp::fatal_message(&cause)).into_bytes();
     let ended = Message::Ended {
         closing: vec![Printed::Bytes(crate::limits::OutputStream::Stderr, message)],
-        exit: fatal_exit_code(&cause).get(),
+        end: fatal_exit_code(&cause).into(),
     };
     let mut stream = control.stream.lock().await;
     sent(
@@ -648,34 +671,23 @@ impl Script {
         let relay = Arc::clone(&control);
         let relayed = tracing_subscriber::registry()
             .with(RelayLayer(move |event| relay.tell(&Message::Trace(event))));
-        let exit = tracing::subscriber::with_default(relayed, || match ready {
+        let end = tracing::subscriber::with_default(relayed, || match ready {
             Ready::Script { text, prev, stdin } => {
                 let stdin =
                     stdin.map(|socket| PipeReader::from_timed_socket(socket, None, stage_read));
-                match parser::Script::parse(&text) {
-                    Ok(script) => {
-                        interp::execute(script, prev.as_deref(), stdin, &gateway, budget).1
-                    }
-                    Err(error) => {
-                        budget.output().push_fragment(&interp::syntax_error(error));
-                        ExitCode::SYNTAX
-                    }
-                }
+                interp::run_script(&text, prev.as_deref(), stdin, &gateway, budget).1
             }
             Ready::Job(copy) => {
                 let progress = JobProgress::for_job(&tree, &budget.limits);
                 let JobRan {
-                    assets,
-                    files,
-                    exit_code,
-                    ..
+                    assets, files, end, ..
                 } = copy.run(progress, &gateway, &budget);
                 control.hand_back(assets, files.as_ref());
-                exit_code
+                end
             }
         });
         control.tell(&Message::ReturnSteps(tree.take_unused_steps()));
-        control.end(exit);
+        control.end(end);
     }
 }
 

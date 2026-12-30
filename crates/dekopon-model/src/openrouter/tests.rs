@@ -149,6 +149,7 @@ async fn two_turns_merge_native_reasoning_and_replay_the_exact_second_request() 
         MockResponse::sse(TOOL).split(1),
         MockResponse::sse(ANSWER),
     ]);
+    let cold = client(&server, Settings::default());
     let client = client(&server, Settings::default());
     let mut messages = vec![ModelMessage::system("rules"), ModelMessage::user("go")];
     let trace = crate::trace_capture::TraceCapture::default();
@@ -195,6 +196,26 @@ async fn two_turns_merge_native_reasoning_and_replay_the_exact_second_request() 
         );
     }
     messages.push(assistant_message(&turn));
+    let mut restored = crate::model::history::restored(&messages);
+    let mut original = messages.clone();
+    let mut bodies = Vec::new();
+    for (client, history) in [(&client, &mut original), (&cold, &mut restored)] {
+        history.push(ModelMessage::tool("call-1", "cut, may have taken effect"));
+        history.push(ModelMessage::user("check the write"));
+        bodies.push(
+            client
+                .prepare(GenerateRequest {
+                    messages: history,
+                    tools: &[tool()],
+                    options: &CompletionOptions::default().with_helper_history(history),
+                })
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(bodies[0], bodies[1]);
+    let restored_body: Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert!(restored_body["messages"][2]["reasoning_details"].is_array());
     messages.push(ModelMessage::tool("call-1", "ok"));
     let answer = generate(&client, &messages).await.unwrap();
     assert_eq!(answer.content.as_deref(), Some("done"));
@@ -218,35 +239,55 @@ async fn two_turns_merge_native_reasoning_and_replay_the_exact_second_request() 
 async fn native_reasoning_requires_the_same_tools_and_text_across_content_shapes() {
     use crate::model::ContentPart;
 
-    let server = MockServer::start(vec![MockResponse::sse(TOOL)]);
+    let server = MockServer::start(vec![
+        MockResponse::sse(TOOL),
+        MockResponse::sse(&TOOL.replace("call-1", "call-2")),
+    ]);
     let client = client(&server, Settings::default());
-    let first = generate(
+    let user = ModelMessage::user_with_parts(vec![ContentPart::Text("go".into())]);
+    let first = generate(&client, std::slice::from_ref(&user))
+        .await
+        .unwrap();
+    let second = generate(
         &client,
-        &[ModelMessage::user_with_parts(vec![ContentPart::Text(
-            "go".into(),
-        )])],
+        &[
+            user,
+            assistant_message(&first),
+            ModelMessage::tool("call-1", "safe"),
+        ],
     )
     .await
     .unwrap();
     let mut changed = tool();
     changed.description.push('!');
-    for (text, definition, expected) in [
-        ("go", tool(), true),
-        ("go", changed, false),
-        ("other", tool(), false),
+    for (text, definition, result, expected) in [
+        ("go", tool(), "safe", [true, true]),
+        ("go", changed, "safe", [false, false]),
+        ("other", tool(), "safe", [false, false]),
+        ("go", tool(), "changed", [true, false]),
     ] {
         let body = client
             .prepare(GenerateRequest {
-                messages: &[ModelMessage::user(text), assistant_message(&first)],
+                messages: &crate::model::history::restored(&[
+                    ModelMessage::user(text),
+                    assistant_message(&first),
+                    ModelMessage::tool("call-1", result),
+                    assistant_message(&second),
+                ]),
                 tools: &[definition],
                 options: &CompletionOptions::default(),
             })
             .await
             .unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
-        let message = &body["messages"][1];
-        assert_eq!(message.get("reasoning_details").is_some(), expected);
-        assert_eq!(message["tool_calls"][0]["id"], "call-1");
+        for (index, present) in expected.into_iter().enumerate() {
+            let message = &body["messages"][2 * index + 1];
+            assert_eq!(message.get("reasoning_details").is_some(), present);
+            assert_eq!(
+                message["tool_calls"][0]["id"],
+                format!("call-{}", index + 1)
+            );
+        }
     }
 }
 
@@ -387,6 +428,37 @@ fn indexed_merges_preserve_first_seen_order_and_unindexed_reasoning() {
             .iter()
             .all(|call| call.function.arguments == "{}")
     );
+}
+
+#[tokio::test]
+async fn only_mistral_requests_reuse_the_session_id_as_the_prompt_cache_key() {
+    let keyed = CompletionOptions::default().with_prompt_cache_key("conversation-7");
+    let key = json!("conversation-7");
+    for (model, options, session_id, cache_key) in [
+        ("mistralai/model", &keyed, Some(&key), Some(&key)),
+        ("mistralai-other/model", &keyed, Some(&key), None),
+        ("mistralai/model", &CompletionOptions::default(), None, None),
+    ] {
+        let client = OpenRouterClient::new(
+            model,
+            "synthetic-key".into(),
+            Duration::from_secs(3),
+            Settings::default(),
+            &[],
+        )
+        .unwrap();
+        let request = client
+            .prepare(GenerateRequest {
+                messages: &[ModelMessage::user("go")],
+                tools: &[],
+                options,
+            })
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&request).unwrap();
+        assert_eq!(body.get("session_id"), session_id);
+        assert_eq!(body.get("prompt_cache_key"), cache_key);
+    }
 }
 
 #[tokio::test]
@@ -1029,6 +1101,34 @@ async fn only_an_error_blamed_on_a_provider_moves_on_and_never_retries_the_same_
     }
 }
 
+#[tokio::test]
+async fn a_stream_error_reports_its_own_status_and_keeps_the_opening_http_status() {
+    use crate::trace_capture::exported;
+    use opentelemetry::trace::Status;
+    for (code, word, status) in [
+        (429, "over_limit", Status::Unset),
+        (404, "not_found", Status::Unset),
+        (403, "refused_by_service", Status::Unset),
+        (502, "failed", Status::error("")),
+    ] {
+        let wire = if code == 404 {
+            json!("404")
+        } else {
+            json!(code)
+        };
+        let chunk = json!({"error":{"code":wire,"message":"refused","metadata":{"error_type":"rate_limit_exceeded"}}});
+        let server = MockServer::start(vec![MockResponse::sse(&format!("data: {chunk}\n\n"))]);
+        let (result, span) = crate::trace_capture::exported_model_span(generate(
+            &client(&server, Settings::default()),
+            &[],
+        ))
+        .await;
+        assert!(matches!(result, Err(InferenceError::Provider(_))));
+        crate::trace_capture::assert_http_outcome(&span, 200, word, status);
+        assert_eq!(exported(&span, "error.type"), [code.to_string()]);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stream_error_takes_the_provider_from_its_own_chunk() {
     for (code, moves) in [
@@ -1373,22 +1473,44 @@ async fn openrouter_trace_records_requested_controls_and_native_usage_without_pr
         };
         let client = client(&server, settings).with_name("router-trace");
         let capture = crate::trace_capture::TraceCapture::default();
-        let turn = generate_with_effort(
-            &client,
-            &[ModelMessage::system("rules")],
-            Some(dekopon_core::Effort::High),
-        )
-        .with_subscriber(capture.subscriber())
-        .await
-        .unwrap();
+        let (turn, span) = capture
+            .export(generate_with_effort(
+                &client,
+                &[ModelMessage::system("rules")],
+                Some(dekopon_core::Effort::High),
+            ))
+            .await;
+        let turn = turn.unwrap();
+        let tokens: &[(&str, i64)] = if body == TOOL {
+            &[
+                ("gen_ai.usage.input_tokens", 100),
+                ("gen_ai.usage.output_tokens", 12),
+                ("usage.total_tokens", 112),
+                ("gen_ai.usage.cache_read.input_tokens", 75),
+                ("gen_ai.usage.cache_write.input_tokens", 10),
+                ("gen_ai.usage.reasoning.output_tokens", 5),
+            ]
+        } else {
+            &[]
+        };
+        crate::trace_capture::assert_answer(
+            &span,
+            "openrouter",
+            "openrouter",
+            ("router-trace", "vendor/model"),
+            tokens,
+        );
         capture.assert_exchange("openrouter", "chat-completions");
+        for expected in [
+            opentelemetry::KeyValue::new("gen_ai.request.max_tokens", 7_i64),
+            opentelemetry::KeyValue::new("gen_ai.request.temperature", 0.5),
+            opentelemetry::KeyValue::new("gen_ai.request.top_p", 0.8),
+            opentelemetry::KeyValue::new("gen_ai.request.reasoning.level", "high"),
+        ] {
+            assert!(span.attributes.contains(&expected), "{expected:?}");
+        }
         for (field, value) in [
-            ("model.name", "\"router-trace\""),
             ("model.stream", "true"),
-            ("generation.max_output_tokens", "7"),
-            ("generation.temperature", "0.5"),
-            ("generation.top_p", "0.8"),
-            ("model.effort", "\"high\""),
             ("routing.only", "\"alpha\""),
             ("routing.allow_fallbacks", "false"),
             ("routing.require_parameters", "true"),
@@ -1408,22 +1530,9 @@ async fn openrouter_trace_records_requested_controls_and_native_usage_without_pr
                 Some("\"alpha\"")
             );
             assert_eq!(
-                capture.field("model.returned").as_deref(),
+                capture.field("gen_ai.response.model").as_deref(),
                 Some("\"vendor/model\"")
             );
-            for (field, value) in [
-                ("input_tokens", 100),
-                ("output_tokens", 12),
-                ("total_tokens", 112),
-                ("cached_input_tokens", 75),
-                ("cache_write_tokens", 10),
-                ("reasoning_output_tokens", 5),
-            ] {
-                assert_eq!(
-                    capture.field(&format!("usage.{field}")),
-                    Some(value.to_string())
-                );
-            }
             assert_eq!(
                 capture.field("gen_ai.response.id").as_deref(),
                 Some("\"gen-1761100000-first\""),

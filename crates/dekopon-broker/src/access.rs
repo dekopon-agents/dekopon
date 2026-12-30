@@ -1,8 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use dekopon_core::{CapabilityId, PrincipalId, SecretDrn, SecretSinkKind, Subject};
+use dekopon_core::{
+    CapabilityId, PrincipalId, SecretDrn, SecretSinkKind, Subject,
+    github::{
+        DELIVER_WAKE_CAPABILITY, FOLLOW_CAPABILITY, FOLLOW_COMMENTS_CAPABILITY,
+        SUBSCRIBE_CAPABILITY,
+    },
+};
 use dekopon_policy::{
     Access, ChatPartition, PolicyRequest, PolicyTarget, RequestError, SecretSelection, Unknown,
+    WatchTarget,
 };
 
 use crate::{
@@ -35,6 +42,19 @@ pub enum LoginProblem {
 pub struct ClosedLogins {
     pub listed: BTreeSet<SecretDrn>,
     pub open_unlisted: BTreeSet<SecretDrn>,
+}
+
+fn watch_access(left: Access, right: Access) -> Access {
+    if left == right {
+        return left;
+    }
+    let mut fields = BTreeSet::from([Unknown::WatchTarget]);
+    for access in [left, right] {
+        if let Access::Conditional(conditions) = access {
+            fields.extend(conditions);
+        }
+    }
+    Access::Conditional(fields)
 }
 
 impl Broker {
@@ -75,7 +95,7 @@ impl Broker {
         if context.via().is_none() {
             return Ok(session);
         }
-        let evaluate = |target: PolicyTarget, fields: &[Unknown]| {
+        let evaluate = |target: PolicyTarget, fields: &[Unknown], watch| {
             let mut access = Access::Allowed;
             for principal in std::iter::once(context.principal()).chain(context.space.as_ref()) {
                 let request = PolicyRequest {
@@ -83,7 +103,7 @@ impl Broker {
                     target: target.clone(),
                     context: policy_context(&context),
                 };
-                access = access.intersect(self.policy.preview(chats, request, fields)?);
+                access = access.intersect(self.policy.preview(chats, request, fields, watch)?);
             }
             Ok::<_, RequestError>(access)
         };
@@ -99,6 +119,7 @@ impl Broker {
                     agent: claim.agent.clone(),
                 },
                 unknown,
+                None,
             )?
         };
         if session.prompt == Access::Denied {
@@ -106,18 +127,32 @@ impl Broker {
         }
         let mut http_fields = unknown.to_vec();
         http_fields.push(Unknown::Request);
+        let mut watch_fields = unknown.to_vec();
+        watch_fields.push(Unknown::WatchTarget);
         for (id, set) in self
             .constraints
             .iter()
             .filter(|(_, set)| set.available_in(&context))
         {
             let targets = self.targets(&context, id, set);
-            let reach = |fields: &[Unknown]| {
+            let reach = |fields: &[Unknown], watch| {
                 targets.iter().try_fold(Access::Denied, |access, target| {
-                    Ok::<_, RequestError>(access.union(evaluate(target.clone(), fields)?))
+                    Ok::<_, RequestError>(access.union(evaluate(target.clone(), fields, watch)?))
                 })
             };
-            let access = reach(unknown)?;
+            let watch = |target| reach(&watch_fields, Some(target));
+            let follow = || {
+                Ok::<_, RequestError>(watch_access(
+                    watch(WatchTarget::Numbered)?,
+                    watch(WatchTarget::Run)?,
+                ))
+            };
+            let access = match id.as_str() {
+                SUBSCRIBE_CAPABILITY | FOLLOW_COMMENTS_CAPABILITY => watch(WatchTarget::Numbered)?,
+                FOLLOW_CAPABILITY => follow()?,
+                DELIVER_WAKE_CAPABILITY => watch_access(follow()?, reach(unknown, None)?),
+                _ => reach(unknown, None)?,
+            };
             if access == Access::Denied {
                 continue;
             }
@@ -125,12 +160,12 @@ impl Broker {
                 .constraints
                 .http
                 .as_ref()
-                .map(|_| reach(&http_fields))
+                .map(|_| reach(&http_fields, None))
                 .transpose()?;
             let login = match &http {
                 None | Some(Access::Denied) => None,
                 Some(Access::Allowed | Access::Conditional(_)) => {
-                    self.login_problem(&context, id, set, |target| evaluate(target, unknown))?
+                    self.login_problem(&context, id, set, |target| evaluate(target, unknown, None))?
                 }
             };
             session.tools.insert(

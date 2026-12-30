@@ -20,6 +20,7 @@ use dekopon_broker_protocol::{
 };
 use dekopon_capability::{InvocationOutcome, InvocationResult};
 use dekopon_core::{AttestedSubject, SecretUseProposal};
+use dekopon_model_auth::claude::setup_token;
 use dekopon_test_support::{LoopbackServer, provider_fixture};
 use rustix::{
     fs::{Mode, OFlags},
@@ -173,6 +174,19 @@ impl Fixture {
         self.bind(drn, authority, source);
     }
 
+    fn write_map(&self, revision: &str) {
+        write_owner_only(
+            &self.path("secret-map.yaml"),
+            json!({
+                "apiVersion": "dekopon.dev/secret-map/v1alpha1",
+                "mapRevision": revision,
+                "secrets": self.entries,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+    }
+
     fn finish(&self, authority: &str) -> PathBuf {
         let provider = self.path("http-probe-provider.wasm");
         write_owner_only(
@@ -180,16 +194,7 @@ impl Fixture {
             &fs::read(provider_fixture("http-probe-provider.wasm")).unwrap(),
         );
         let drns = self.entries.iter().map(|entry| &entry["drn"]);
-        write_owner_only(
-            &self.path("secret-map.yaml"),
-            json!({
-                "apiVersion": "dekopon.dev/secret-map/v1alpha1",
-                "mapRevision": "test",
-                "secrets": self.entries,
-            })
-            .to_string()
-            .as_bytes(),
-        );
+        self.write_map("test");
         write_owner_only(
             &self.path("policies.cedar"),
             br#"@id("alice-prompts")
@@ -262,10 +267,15 @@ permit(principal == Dekopon::Principal::"alice",
     }
 
     fn check(&self, config: &Path) -> (Value, String) {
+        self.check_with(config, &["--materialized"])
+    }
+
+    fn check_with(&self, config: &Path, options: &[&str]) -> (Value, String) {
         let output = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
             .arg("check")
             .arg(config)
-            .args(["--materialized", "--output=json"])
+            .args(options)
+            .arg("--output=json")
             .output()
             .unwrap();
         let text = format!(
@@ -277,6 +287,30 @@ permit(principal == Dekopon::Principal::"alice",
             .unwrap_or_else(|error| panic!("{error}: {text}"));
         assert_eq!(output.status.success(), report["ok"] == true, "{text}");
         (report, text)
+    }
+
+    fn refused_map(&self, config: &Path, causes: &[&str]) -> Value {
+        let boot = boot_refusal(config);
+        let (ordinary, checked) = self.check_with(config, &[]);
+        let (materialized, preflight) = self.check(config);
+        for text in [&boot, &checked, &preflight] {
+            assert!(!text.contains(FIXTURE));
+        }
+        for cause in causes {
+            assert!(boot.contains(cause), "{boot}");
+            for report in [&ordinary, &materialized] {
+                assert_eq!(report["ok"], false, "{report}");
+                assert!(
+                    report["problems"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|problem| problem.as_str().unwrap().contains(cause)),
+                    "{report}"
+                );
+            }
+        }
+        materialized
     }
 
     async fn serve(&self, config: &Path) -> Process {
@@ -296,7 +330,7 @@ permit(principal == Dekopon::Principal::"alice",
                 .unwrap(),
         );
         let until = Instant::now() + Duration::from_secs(120);
-        while !self.log().contains("broker_started") {
+        while !self.log().contains("broker.started") {
             assert!(
                 process.0.try_wait().unwrap().is_none(),
                 "the broker exited: {}",
@@ -456,8 +490,8 @@ async fn an_unusable_secret_is_named_by_the_check_the_boot_log_and_the_failed_ca
         results.push(read);
 
         let event = match error {
-            "secret-resolution" => "broker_secret_resolution_failed",
-            _ => "broker_secret_credential_failed",
+            "secret-resolution" => "broker.secret.resolution.failed",
+            _ => "broker.secret.credential.failed",
         };
         let log = fixture.logged(event, drn).await;
         assert!(
@@ -468,8 +502,8 @@ async fn an_unusable_secret_is_named_by_the_check_the_boot_log_and_the_failed_ca
         assert_eq!(
             log.lines()
                 .filter(|line| {
-                    line.contains("secret_source_resolution_failed")
-                        || line.contains("secret_projection_failed")
+                    line.contains("secret.source.resolution.failed")
+                        || line.contains("secret.projection.failed")
                 })
                 .filter(|line| line.contains(drn))
                 .count(),
@@ -482,7 +516,7 @@ async fn an_unusable_secret_is_named_by_the_check_the_boot_log_and_the_failed_ca
     let absent_file = fixture.path(Fixture::name(absent));
     assert!(
         log.lines().any(|line| {
-            line.contains("secret_source_resolution_failed")
+            line.contains("secret.source.resolution.failed")
                 && line.contains(absent)
                 && line.contains(&format!("could not read {}", absent_file.display()))
                 && line.contains("No such file or directory")
@@ -620,20 +654,403 @@ async fn a_deployment_whose_secrets_are_all_good_passes_the_check_and_boots_with
     assert!(!log.contains(FIXTURE), "{log}");
 }
 
+#[test]
+fn check_reports_each_unmounted_login_without_reading_the_files() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.bind(
+        GOOD,
+        host,
+        json!({"kind":"secureFile", "path":"/run/private/key"}),
+    );
+    for drn in [REFUSED, UNANSWERED] {
+        fixture.bind(
+            drn,
+            host,
+            json!({
+                "kind": "vaultKv1", "endpoint": "https://vault.example.test",
+                "tokenFile": "/run/bootstrap", "mount": "secret", "path": "app", "key": "value",
+            }),
+        );
+    }
+    let config = fixture.finish(host);
+    let list = fixture.path("mounts");
+    let check = |paths: &[u8]| {
+        write_owner_only(&list, paths);
+        fixture
+            .check_with(&config, &["--mounted-files", list.to_str().unwrap()])
+            .0
+    };
+    let ordinary = fixture.check_with(&config, &[]).0;
+    assert_eq!(ordinary["ok"], true, "{ordinary}");
+    let listed = check(b"/run/private/key\n/run/bootstrap\n/run/spare\n");
+    for key in ["ok", "problems", "warnings"] {
+        assert_eq!(listed[key], ordinary[key], "{listed}");
+    }
+    let missing = |drn, path| format!("{drn} reads {path}, which is not mounted");
+    let key = missing(GOOD, "/run/private/key");
+    let partial = check(b"/run/bootstrap");
+    assert_eq!(partial["ok"], false);
+    assert_eq!(partial["problems"], json!([key]));
+    assert_eq!(
+        check(b"")["problems"],
+        json!([
+            key,
+            missing(REFUSED, "/run/bootstrap"),
+            missing(UNANSWERED, "/run/bootstrap"),
+        ])
+    );
+}
+
+#[test]
+fn mounted_files_reports_the_same_missing_login_in_fresh_and_reused_stores() {
+    use super::registry_ca_bundle::{responses, test_tls};
+
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.bind(GOOD, host, json!({"kind":"secureFile", "path":"/run/key"}));
+    let config = fixture.finish(host);
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    settings.as_object_mut().unwrap().remove("providers");
+    settings["providerSet"] = json!({"lockPath": "providers.lock.yaml", "storePath": "store"});
+    write_owner_only(&config, settings.to_string().as_bytes());
+
+    let tls = test_tls::TestTls::new();
+    let (manifest, blob) = responses("http-probe-provider.wasm");
+    let registry = test_tls::TokenApi::serving(&tls, vec![manifest.clone(), blob, manifest]);
+    let authority = registry.endpoint.trim_start_matches("https://");
+    let set = fixture.path("providers.yaml");
+    let desired = format!(
+        "apiVersion: dekopon.dev/provider-set/v1alpha1\nproviders:\n  - source: {authority}/test/provider:1.0.0\n"
+    );
+    write_owner_only(&set, desired.as_bytes());
+    let bundle = fixture.path("ca.pem");
+    write_owner_only(&bundle, tls.ca_pem.as_bytes());
+    let list = fixture.path("mounts");
+    write_owner_only(&list, b"");
+    for hits in [0, 1] {
+        let output = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
+            .arg("check")
+            .arg(&config)
+            .arg("--provider-set")
+            .arg(&set)
+            .arg("--store")
+            .arg(fixture.path("kept"))
+            .arg("--mounted-files")
+            .arg(&list)
+            .arg("--output=json")
+            .env("DEKOPON_REGISTRY_CA_BUNDLE", &bundle)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            report["problems"],
+            json!([format!("{GOOD} reads /run/key, which is not mounted")]),
+            "{report}"
+        );
+        assert_eq!(
+            report["timings"]["validateLoad"]["compiledCacheHits"], hits,
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn mounted_files_never_echoes_inline_values_in_table_or_json() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.bind(
+        GOOD,
+        host,
+        json!({"kind":"secureFile", "path": format!("/run/key\n{FIXTURE}")}),
+    );
+    fixture.bind(
+        REFUSED,
+        host,
+        json!({
+            "kind": "vaultKv1", "endpoint": "https://vault.example.test",
+            "tokenFile": FIXTURE, "mount": "secret", "path": "app", "key": "value",
+        }),
+    );
+    fixture.bind(
+        UNANSWERED,
+        host,
+        json!({
+            "kind": "githubApp", "appId": "{{ .app }}", "installationId": 2,
+            "privateKey": format!("/run/key\n{FIXTURE}"),
+        }),
+    );
+    let config = fixture.finish(host);
+    let list = fixture.path("mounts");
+    write_owner_only(&list, b"");
+    for app_id in [json!(2), json!("{{ .app }}")] {
+        fixture.entries[2]["source"]["appId"] = app_id;
+        fixture.write_map("test");
+        for format in ["table", "json"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"))
+                .arg("check")
+                .arg(&config)
+                .arg("--mounted-files")
+                .arg(&list)
+                .arg("--output")
+                .arg(format)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                !text.contains(FIXTURE)
+                    && !String::from_utf8_lossy(&output.stderr).contains(FIXTURE),
+                "{format}"
+            );
+            for (drn, field) in [
+                (GOOD, "path"),
+                (REFUSED, "tokenFile"),
+                (UNANSWERED, "privateKey"),
+            ] {
+                assert!(
+                    text.contains(&format!(
+                        "{drn} {field} must be a single-line absolute path"
+                    )),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn mounted_files_checks_both_local_control_files_once_per_login() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.bind(
+        GOOD,
+        host,
+        json!({
+            "kind": "signedJwt", "privateKey": "/run/key", "iss": "https://broker.example",
+            "jwksUri": "/run/keys.json",
+        }),
+    );
+    fixture.entries[0]["bindings"][0]["operation"] = json!("agent.read");
+    let config = fixture.finish(host);
+    let list = fixture.path("mounts");
+    let missing = format!("{GOOD} reads /run/keys.json, which is not mounted");
+    for (uri, paths, problems) in [
+        ("/run/keys.json", "/run/key", json!([missing])),
+        ("file:///run/keys%2Ejson", "/run/key", json!([missing])),
+        (
+            "/run/keys.json",
+            "",
+            json!([format!(
+                "{GOOD} reads /run/key and /run/keys.json, which are not mounted"
+            )]),
+        ),
+        (
+            "file:///run/keys.json",
+            "/run/key\n/run/keys.json",
+            json!([]),
+        ),
+        ("https://broker.example/keys", "/run/key", json!([])),
+        ("http://127.0.0.1/keys", "/run/key", json!([])),
+        ("{{ .keys }}", "/run/key", json!([])),
+        (
+            "/run/key",
+            "",
+            json!([format!("{GOOD} reads /run/key, which is not mounted")]),
+        ),
+        (
+            "file:///run/key%0Amarker",
+            "/run/key",
+            json!([format!(
+                "{GOOD} jwksUri must name a local file, HTTPS URL or loopback HTTP URL on one line"
+            )]),
+        ),
+    ] {
+        fixture.entries[0]["source"]["jwksUri"] = json!(uri);
+        fixture.write_map("test");
+        write_owner_only(&list, paths.as_bytes());
+        let (report, _) = fixture.check_with(&config, &["--mounted-files", list.to_str().unwrap()]);
+        assert_eq!(report["problems"], problems, "{uri}");
+    }
+}
+
+#[test]
+fn mounted_files_reports_an_unreadable_list_and_map_together() {
+    let fixture = Fixture::new();
+    let config = fixture.finish("api.example.test");
+    fs::remove_file(fixture.path("secret-map.yaml")).unwrap();
+    let absent = fixture.path("missing-list");
+    let (report, text) =
+        fixture.check_with(&config, &["--mounted-files", absent.to_str().unwrap()]);
+    assert_eq!(report["ok"], false);
+    assert!(
+        text.contains("invalid --mounted-files list")
+            && text.contains("could not read private secret map"),
+        "{text}"
+    );
+}
+
+#[test]
+fn both_checks_refuse_the_same_map_revisions_as_boot() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.file(GOOD, host, Some("made-up-fixture-good-key"));
+    let config = fixture.finish(host);
+    let cause = "mapRevision must be nonempty and at most 128 bytes, with no leading or trailing whitespace and no ASCII control characters";
+    for revision in [
+        "",
+        " made-up-fixture",
+        "made-up-fixture ",
+        "made-up-fixture\tinside",
+        &format!("{FIXTURE}{}", "é".repeat(65)),
+    ] {
+        fixture.write_map(revision);
+        fixture.refused_map(&config, &[cause]);
+    }
+}
+
 #[tokio::test]
-async fn a_chatgpt_login_file_boot_refuses_is_named_by_the_check_with_boots_own_reason() {
-    let drn = "drn:secret:chatgpt/login";
+async fn both_checks_and_boot_refuse_a_relative_map_as_material_or_bootstrap() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.file(GOOD, host, Some("made-up-fixture-good-key"));
+    let token = fixture.path("bootstrap");
+    write_owner_only(&token, b"made-up-fixture-bootstrap");
+    fixture.bind(
+        "drn:secret:api/remote",
+        host,
+        json!({
+            "kind": "vaultKv1", "endpoint": "https://vault.example.test",
+            "tokenFile": token, "mount": "secret", "path": "app", "key": "value",
+        }),
+    );
+    let original = fixture.finish(host);
+    let mut settings: Value = serde_json::from_slice(&fs::read(original).unwrap()).unwrap();
+    settings["secretMapPath"] = json!("../secret-map.yaml");
+    settings["policiesPath"] = json!("../policies.cedar");
+    let directory = fixture.path("config");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = directory.join("broker.json");
+    write_owner_only(&config, settings.to_string().as_bytes());
+
+    let map = fs::canonicalize(fixture.root.path())
+        .unwrap()
+        .join("secret-map.yaml");
+    for (index, field, cause) in [
+        (
+            0,
+            "path",
+            "private secret map cannot be used as secret material",
+        ),
+        (
+            1,
+            "tokenFile",
+            "private secret map cannot be used as a backend bootstrap credential",
+        ),
+    ] {
+        let distinct = std::mem::replace(&mut fixture.entries[index]["source"][field], json!(map));
+        fixture.write_map(FIXTURE);
+        fixture.refused_map(&config, &[cause]);
+        fixture.entries[index]["source"][field] = distinct;
+    }
+
+    fixture.write_map(FIXTURE);
+    for (report, text) in [fixture.check_with(&config, &[]), fixture.check(&config)] {
+        assert_eq!(report["ok"], true, "{text}");
+        assert!(!text.contains(FIXTURE));
+    }
+    let _broker = fixture.serve(&config).await;
+    assert!(!fixture.log().contains(FIXTURE));
+}
+
+#[test]
+fn both_checks_name_every_owner_of_rotating_files_and_keep_material_errors() {
+    let mut fixture = Fixture::new();
+    let host = "chatgpt.com";
+    let endpoint = LoopbackServer::until_stopped(&answer("503 Service Unavailable", "{}"));
+    let record = fixture.path("first.json");
+    let auth = fixture.path("one");
+    let login = subscription_login();
+    for name in ["first", "second"] {
+        fixture.oauth(
+            &format!("drn:secret:api/{name}"),
+            host,
+            &endpoint.url(),
+            Some("made-up-fixture-seed"),
+        );
+    }
+    for name in ["one", "two"] {
+        let path = fixture.path(name);
+        write_owner_only(&path, login.as_bytes());
+        fixture.bind(
+            &format!("drn:secret:api/{name}"),
+            host,
+            json!({"kind": "chatgptSubscription", "authFile": path}),
+        );
+    }
+    fixture.file(GOOD, host, Some("made-up-fixture-good-key"));
+    fixture.bind(
+        "drn:secret:api/shared",
+        host,
+        json!({"kind": "secureFile", "path": fixture.path("good")}),
+    );
+    let config = fixture.finish(host);
+    for (report, text) in [fixture.check_with(&config, &[]), fixture.check(&config)] {
+        assert_eq!(report["ok"], true, "{text}");
+    }
+
+    fixture.entries[1]["source"]["recordPath"] = json!(record);
+    fixture.entries[3]["source"]["authFile"] = json!(auth);
+    fixture.write_map("test");
+    let oauth = format!(
+        "secret path {} is used by secret-map entries drn:secret:api/first, drn:secret:api/second",
+        record.display()
+    );
+    let subscription = format!(
+        "secret path {} is used by secret-map entries drn:secret:api/one, drn:secret:api/two",
+        auth.display()
+    );
+    fixture.refused_map(&config, &[&oauth, &subscription]);
+
+    fixture.entries[1]["source"]["recordPath"] = json!(fixture.path("second.json"));
+    fixture.entries[5]["source"]["path"] = json!(record);
+    fixture.write_map("");
+    let shared = format!(
+        "secret path {} is used by secret-map entries drn:secret:api/first, drn:secret:api/shared",
+        record.display()
+    );
+    let report = fixture.refused_map(&config, &["mapRevision", &shared, &subscription]);
+    assert!(
+        report["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("drn:secret:api/shared secureFile")
+    );
+    assert!(endpoint.recorded().is_empty());
+    assert!(!record.exists());
+    assert_eq!(fs::read_to_string(auth).unwrap(), login);
+}
+
+fn subscription_login() -> String {
     let payload = URL_SAFE_NO_PAD.encode(
         json!({"https://api.openai.com/auth": {"chatgpt_account_id": "acct-one"}}).to_string(),
     );
-    let login = json!({
+    json!({
         "version": 1,
         "access": format!("header.{payload}.made-up-fixture"),
         "refresh": "made-up-fixture-refresh",
         "expiresAt": 1,
         "accountId": "acct-one",
     })
-    .to_string();
+    .to_string()
+}
+
+#[tokio::test]
+async fn a_chatgpt_login_file_boot_refuses_is_named_by_the_check_with_boots_own_reason() {
+    let drn = "drn:secret:chatgpt/login";
+    let login = subscription_login();
     for (contents, reason) in [
         (None, Some("is not trusted input (io)")),
         (
@@ -1323,6 +1740,91 @@ fn encoded(key: &str) -> String {
     url::form_urlencoded::Serializer::new(String::new())
         .append_pair("key", key)
         .finish()
+}
+
+#[tokio::test]
+async fn secret_set_and_link_date_pasted_claude_logins_without_echoing_them() {
+    use time::OffsetDateTime;
+
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    let path = fixture.path("typed");
+    let shared = "drn:secret:api/shared";
+    fixture.file(TYPED, host, Some("made-up-fixture-old-key"));
+    fixture.bind(shared, host, json!({"kind": "secureFile", "path": path}));
+    fixture.entries[1]["projection"] = json!({"format": "utf8"});
+    let config = fixture.finish(host);
+    let earliest = OffsetDateTime::now_utc().unix_timestamp();
+    let check = |key: &str, output: &str| {
+        assert!(!output.contains(FIXTURE));
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes, key.as_bytes());
+        let file = fs::File::open(&path).unwrap();
+        let end = setup_token::expires_at(&file, &bytes).unwrap().unwrap();
+        let issued = (end - time::Duration::days(365)).unix_timestamp();
+        assert!((earliest..=OffsetDateTime::now_utc().unix_timestamp()).contains(&issued));
+        assert!(output.contains(&format!(
+            "a Claude login lasts a year, so this one ends about {} if it was made today",
+            end.date()
+        )));
+    };
+    let key = |name| format!("{}{FIXTURE}-{name}", setup_token::TOKEN_PREFIX);
+    let piped = key("pipe");
+    let (saved, text) = set_from_pipe(&config, TYPED, &format!(" {piped}\r\n"));
+    assert!(saved);
+    check(&piped, &text);
+
+    let typed = key("terminal");
+    let mut terminal = Terminal::open();
+    let mut child = terminal.set(&config, shared);
+    terminal.look_until("(hidden): ");
+    terminal.send(format!("{typed}\n").as_bytes());
+    assert!(terminal.look_until_exit(&mut child));
+    check(&typed, &terminal.screen);
+
+    let pasted = key("page");
+    let link = Link::open(&config, shared, &[]);
+    let (status, page) = link.paste(&pasted).await.unwrap();
+    assert_eq!(status, 200);
+    check(&pasted, &page);
+    let (code, printed, _) = link.end().await;
+    assert_eq!(code, Some(0));
+    check(&pasted, &printed);
+
+    let other = "sk-ant-api03-made-up-fixture";
+    let (saved, text) = set_from_pipe(&config, TYPED, other);
+    assert!(saved);
+    assert_eq!(
+        text,
+        format!("saved {TYPED} and {shared}, sent to {host}\n")
+    );
+    assert_eq!(fs::read(path).unwrap(), other.as_bytes());
+}
+
+#[tokio::test]
+async fn a_yaml_login_is_saved_without_promising_a_warning() {
+    let mut fixture = Fixture::new();
+    let host = "api.example.test";
+    fixture.file(TYPED, host, None);
+    fixture.entries[0]["projection"] = json!({"format": "yaml"});
+    let config = fixture.finish(host);
+    let link = Link::open(&config, TYPED, &[]);
+    let key = format!("{}{FIXTURE}", setup_token::TOKEN_PREFIX);
+    let (status, page) = link.paste(&key).await.unwrap();
+    assert_eq!(status, 200);
+    let (code, printed, _) = link.end().await;
+    assert_eq!(code, Some(0));
+    for text in [page, printed] {
+        assert!(text.contains("no expiry warning will come"));
+        assert!(!text.contains(FIXTURE));
+    }
+    let path = fixture.path("typed");
+    assert_eq!(fs::read(&path).unwrap(), key.as_bytes());
+    let file = fs::File::open(path).unwrap();
+    assert!(matches!(
+        setup_token::expires_at(&file, key.as_bytes()),
+        Err(setup_token::ExpiryError::Unavailable(_))
+    ));
 }
 
 #[tokio::test]

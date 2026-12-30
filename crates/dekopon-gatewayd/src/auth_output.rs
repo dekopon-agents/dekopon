@@ -77,9 +77,9 @@ fn initialize_tracing(verbosity: u8, no_color: bool) {
         .without_time();
     if let Err(error) = builder.with_writer(io::stderr).try_init() {
         tracing::debug!(
-            event = "cli_tracing_already_installed",
+            name: "cli.tracing.already.installed",
             error = %error,
-            "another tracing subscriber is already installed"
+            "cli.tracing.already.installed"
         );
     }
 }

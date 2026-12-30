@@ -140,7 +140,9 @@ impl ChatTransport for FauxlackTransport {
                 record_conversation(&received, &conversation);
                 let asked = event.id.clone();
                 return Ok(TransportEvent::Message(Box::new(InboundMessage {
+                    comment: None,
                     control_text: None,
+                    request_name: None,
                     slack_private_follow: false,
                     slack_room_text: None,
                     trigger_instructions: None,
@@ -213,8 +215,7 @@ impl Driver {
             | LivenessTarget::Slack { .. }
             | LivenessTarget::Discord { .. }
             | LivenessTarget::Telegram { .. }
-            | LivenessTarget::WhatsApp { .. }
-            | LivenessTarget::Local { .. } => Err(TransportError::Response),
+            | LivenessTarget::WhatsApp { .. } => Err(TransportError::Misaddressed),
         }
     }
     async fn images(
@@ -254,10 +255,10 @@ impl ChatDriver for Driver {
             asked,
         } = target
         else {
-            return Err(TransportError::Response);
+            return Err(TransportError::Misaddressed);
         };
-        if server != self.server.id() {
-            return Err(TransportError::Response);
+        if server != self.server.id() || self.server.container(container).is_none() {
+            return Err(TransportError::Misaddressed);
         }
         let context = reply.footer.as_ref().map(|footer| footer.line().to_owned());
         let (text, files) = self.images(reply).await?;
@@ -297,7 +298,6 @@ impl ProgressMessage for Driver {
         &self,
         target: &LivenessTarget,
         text: &ProgressText,
-        _cancel: bool,
     ) -> Result<MessageRef, TransportError> {
         let Place {
             container,
@@ -323,12 +323,7 @@ impl ProgressMessage for Driver {
             id: posted.id().into(),
         })
     }
-    async fn edit(
-        &self,
-        message: &MessageRef,
-        text: &ProgressText,
-        _cancel: bool,
-    ) -> Result<(), TransportError> {
+    async fn edit(&self, message: &MessageRef, text: &ProgressText) -> Result<(), TransportError> {
         self.target(&message.target)?;
         if self
             .server
@@ -336,7 +331,7 @@ impl ProgressMessage for Driver {
         {
             Ok(())
         } else {
-            Err(TransportError::Response)
+            Err(TransportError::Misaddressed)
         }
     }
     async fn delete(&self, message: &MessageRef) -> Result<(), TransportError> {
@@ -344,31 +339,7 @@ impl ProgressMessage for Driver {
         if self.server.progress(&message.id, "", Progress::Delete) {
             Ok(())
         } else {
-            Err(TransportError::Response)
-        }
-    }
-    async fn finalize(
-        &self,
-        message: &MessageRef,
-        reply: &OutboundReply,
-    ) -> Result<(), TransportError> {
-        self.target(&message.target)?;
-        if !reply.images.is_empty() {
-            return Err(TransportError::Service {
-                code: "answer-has-attachments".into(),
-            });
-        }
-        if self.server.progress(
-            &message.id,
-            &reply.text,
-            Progress::Finalize {
-                files: Vec::new(),
-                context: reply.footer.as_ref().map(|footer| footer.line().to_owned()),
-            },
-        ) {
-            Ok(())
-        } else {
-            Err(TransportError::Response)
+            Err(TransportError::Misaddressed)
         }
     }
 }
@@ -384,7 +355,6 @@ impl AssetFetcher for Driver {
             }
             AssetSourceRef::Fauxlack { .. }
             | AssetSourceRef::Generated { .. }
-            | AssetSourceRef::Local { .. }
             | AssetSourceRef::Slack { .. }
             | AssetSourceRef::Discord { .. }
             | AssetSourceRef::WhatsApp { .. }

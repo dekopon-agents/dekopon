@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![allow(clippy::disallowed_methods)]
 #![allow(clippy::unwrap_used)]
 
@@ -114,8 +115,7 @@ impl Telemetry {
                 ..
             } = &record
             {
-                // The span opens with every field empty, and requests here never overlap.
-                if fields.values().next().is_none() {
+                if fields.get("otel.kind") == Some("client") {
                     requests.push(Vec::new());
                 }
                 requests.last_mut().unwrap().push(record);
@@ -462,6 +462,16 @@ async fn a_traced_url_carries_no_login() {
     for (uri, address, traced) in [
         (
             "https://alice:hunter2@closed.example/a?b=1",
+            Some("closed.example:443"),
+            "https://closed.example/a?b=1",
+        ),
+        (
+            "https://alice@closed.example/a?b=1",
+            Some("closed.example:443"),
+            "https://closed.example/a?b=1",
+        ),
+        (
+            "https://:hunter2@closed.example/a?b=1",
             Some("closed.example:443"),
             "https://closed.example/a?b=1",
         ),

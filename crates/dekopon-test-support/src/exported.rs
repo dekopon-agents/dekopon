@@ -61,6 +61,21 @@ impl ExportedSpans {
             .cloned()
     }
 
+    #[track_caller]
+    pub fn assert_outcome(&self, name: &str, word: &str) {
+        let span = self.find(name, &[("outcome", word)]).unwrap_or_else(|| {
+            panic!(
+                "missing {name} with outcome {word}: {:?}",
+                self.find(name, &[])
+            )
+        });
+        if matches!(word, "failed" | "timed_out" | "outcome_unknown") {
+            assert!(matches!(span.status, Status::Error { .. }), "{name} {word}");
+        } else {
+            assert_eq!(span.status, Status::Unset, "{name} {word}");
+        }
+    }
+
     pub fn clear(&self) {
         self.0.lock().clear();
     }

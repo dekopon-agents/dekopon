@@ -50,7 +50,7 @@
   "dekopon-http-host:test:span_redaction:crates/dekopon-http-host/tests/span_redaction.rs": 0.01,
   "dekopon-http-host:test:span_status:crates/dekopon-http-host/tests/span_status.rs": 0.3,
   "dekopon-http-host:test:trace_propagation:crates/dekopon-http-host/tests/trace_propagation.rs": 0.0,
-  "dekopon-model-auth:lib:dekopon_model_auth:crates/dekopon-model-auth/src/lib.rs": 30.0,
+  "dekopon-model-auth:lib:dekopon_model_auth:crates/dekopon-model-auth/src/lib.rs": 7.05,
   "dekopon-model-auth:test:dependency_tree:crates/dekopon-model-auth/tests/dependency_tree.rs": 2.66,
   "dekopon-model-auth:test:stderr_login:crates/dekopon-model-auth/tests/stderr_login.rs": 1.01,
   "dekopon-model-auth:test:store:crates/dekopon-model-auth/tests/store.rs": 0.04,

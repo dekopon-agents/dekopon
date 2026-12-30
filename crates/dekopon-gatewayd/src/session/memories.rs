@@ -4,8 +4,9 @@ use dekopon_agent::arrival::RunsAs;
 use dekopon_agent::{BrokerLeg, ShellRuntime, prompt::ScriptRuntime as _};
 use dekopon_broker_protocol::{OpenMemory, StorageAccess};
 use dekopon_core::MemoryName;
-use dekopon_process::{ExitCode, Limits as ShellLimits};
+use dekopon_process::ExitCode;
 use dekopon_shell::CapabilityInvoker as _;
+use futures_util::{StreamExt as _, stream::FuturesOrdered};
 
 use super::{
     SessionRunner,
@@ -33,39 +34,8 @@ pub(super) async fn listing(
     runtime: ShellRuntime<Arc<BrokerLeg>>,
     who: RunsAs,
 ) -> Option<String> {
-    let span = tracing::Span::current();
-    let listed = runner
-        .thread_owner
-        .run(
-            &runner.shell_threads,
-            crate::threads::Work::Turn,
-            move || {
-                span.in_scope(|| {
-                    let mut listing = String::new();
-                    append(&mut listing, &runtime, &who);
-                    listing
-                })
-            },
-        )
-        .await;
-    match listed {
-        Ok(listing) => (!listing.is_empty()).then_some(listing),
-        Err(error) => {
-            dekopon_core::warn_event!(
-                event: "gateway_memory_listing_task_failed",
-                class: error.category(),
-                error: &error
-            );
-            None
-        }
-    }
-}
-
-fn append(prompt: &mut String, runtime: &ShellRuntime<Arc<BrokerLeg>>, who: &RunsAs) {
     let open = runtime.invoker.memories();
-    let Some(source) = runtime.invoker.attestation().filter(|_| !open.is_empty()) else {
-        return;
-    };
+    let source = runtime.invoker.attestation().filter(|_| !open.is_empty())?;
     let mut text = HEADING.to_owned();
     let has_word = runtime.invoker.has_command_word(WORD);
     if has_word {
@@ -75,14 +45,45 @@ fn append(prompt: &mut String, runtime: &ShellRuntime<Arc<BrokerLeg>>, who: &Run
     let heads = heads(open, BYTES - text.len() - MORE_BYTES);
     let mut room = BYTES - text.len() - MORE_BYTES - heads.iter().map(String::len).sum::<usize>();
     let deadline = Instant::now() + runtime.limits.timeout;
-    for (index, (memory, head)) in open.iter().zip(&heads).enumerate() {
+    let mut allowance = runtime.calls.maximum() / 4;
+    let mut accounted = runtime.calls.used();
+    let mut reads = FuturesOrdered::new();
+    for (index, head) in heads.iter().enumerate() {
         text.push_str(head);
         let share = room / (heads.len() - index);
         if !has_word || share < KEYS_BYTES {
             continue;
         }
+        if reads.is_empty() {
+            // After all refunds settle, charges beyond answers and denials are failed key queries.
+            let charged = runtime.calls.used();
+            allowance = allowance.saturating_sub(charged.saturating_sub(accounted));
+            accounted = charged;
+            let remaining = allowance.saturating_sub(charged);
+            let pairs = runtime.threads.available() / 2;
+            for memory in open[index..heads.len()]
+                .iter()
+                .take(pairs.min(remaining as usize / 2))
+            {
+                reads.push_back(newest_keys(runner, &runtime, &memory.name, deadline));
+            }
+        }
+        let rows = match reads.next().await {
+            Some(Lookup::Rows(rows)) => rows,
+            Some(Lookup::Denied) => Vec::new(),
+            Some(Lookup::Failed) | None => continue,
+        };
+        accounted += 1;
+        // A populated memory needs two units for prompt selection but charges just one call.
+        if !rows.is_empty() {
+            allowance -= 1;
+        }
         let mut used = 0;
-        for key in newest_keys(runtime, &memory.name, deadline) {
+        for key in rows
+            .iter()
+            .flat_map(|(lines,)| lines.split_inclusive('\n'))
+            .filter_map(|line| line.strip_suffix('\n'))
+        {
             let line = format!("\n  - {}", key.replace(is_line_break, " "));
             if used + line.len() > share {
                 break;
@@ -95,12 +96,14 @@ fn append(prompt: &mut String, runtime: &ShellRuntime<Arc<BrokerLeg>>, who: &Run
     if open.len() > heads.len() {
         text.push_str(&format!("\n{} more", open.len() - heads.len()));
     }
+    let mut prompt = String::new();
     Saved {
         source,
         cause: &who.cause,
         text,
     }
-    .append(prompt, who);
+    .append(&mut prompt, &who);
+    (!prompt.is_empty()).then_some(prompt)
 }
 
 // Names come first: a long list drops what each memory holds before it drops a name.
@@ -140,34 +143,54 @@ fn heads(open: &[OpenMemory], room: usize) -> Vec<String> {
         .collect()
 }
 
-fn newest_keys(
+enum Lookup {
+    Rows(Vec<(String,)>),
+    Denied,
+    Failed,
+}
+
+async fn newest_keys(
+    runner: &SessionRunner,
     runtime: &ShellRuntime<Arc<BrokerLeg>>,
     memory: &MemoryName,
     deadline: Instant,
-) -> Vec<String> {
-    // The person's own commands keep three quarters of the turn's calls.
-    let within = |calls: u32| {
-        let left = deadline.saturating_duration_since(Instant::now());
-        (runtime.calls.used().saturating_add(calls) <= runtime.calls.maximum() / 4
-            && !left.is_zero())
-        .then(|| ShellRuntime {
-            invoker: Arc::clone(&runtime.invoker),
-            limits: ShellLimits {
-                timeout: left,
-                ..runtime.limits
-            },
-            calls: runtime.calls.clone(),
-            threads: runtime.threads.clone(),
-        })
+) -> Lookup {
+    let span = tracing::Span::current();
+    let memory = memory.clone();
+    let mut runtime = ShellRuntime {
+        invoker: Arc::clone(&runtime.invoker),
+        limits: runtime.limits,
+        calls: runtime.calls.clone(),
+        threads: runtime.threads.clone(),
     };
-    // A memory nobody has written to has no table yet; asking first keeps that from reading as a failure.
-    let table = format!(
-        "{WORD} {memory} \"SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'agent_fact'\""
-    );
-    let tables = within(2).and_then(|runtime| rows(&runtime, memory, &table));
-    if tables.is_none_or(|tables| tables.is_empty()) {
-        return Vec::new();
+    let read = runner
+        .thread_owner
+        .run(
+            &runner.shell_threads,
+            crate::threads::Work::Turn,
+            move || {
+                runtime.limits.timeout = deadline.saturating_duration_since(Instant::now());
+                if runtime.limits.timeout.is_zero() {
+                    return Lookup::Failed;
+                }
+                span.in_scope(|| read_keys(&runtime, &memory))
+            },
+        )
+        .await;
+    match read {
+        Ok(keys) => keys,
+        Err(error) => {
+            dekopon_core::warn_event!(
+                event: "gateway_memory_listing_task_failed",
+                class: error.category(),
+                error: &error
+            );
+            Lookup::Failed
+        }
     }
+}
+
+fn read_keys(runtime: &ShellRuntime<Arc<BrokerLeg>>, memory: &MemoryName) -> Lookup {
     // Bounding the text here keeps even JSON-escaped output under the shell's limit, which would drop every key.
     let keys = format!(
         "{WORD} {memory} \"SELECT coalesce(substr(group_concat(replace(substr(key, 1, {KEY_CHARS}), char(10), ' ')
@@ -175,39 +198,29 @@ fn newest_keys(
             FROM (SELECT key FROM agent_fact ORDER BY julianday(updated) DESC, key LIMIT {limit})\"",
         limit = BYTES / "\n  - k".len()
     );
-    within(1)
-        .and_then(|runtime| rows(&runtime, memory, &keys))
-        .unwrap_or_default()
-        .iter()
-        .flat_map(|(lines,)| lines.split_inclusive('\n'))
-        .filter_map(|line| Some(line.strip_suffix('\n')?.to_owned()))
-        .collect()
-}
-
-fn rows(
-    runtime: &ShellRuntime<Arc<BrokerLeg>>,
-    memory: &MemoryName,
-    script: &str,
-) -> Option<Vec<(String,)>> {
-    let result = runtime.run_script(script, None);
+    let result = runtime.run_script(&keys, None);
     let parsed = (result.exit_code == ExitCode::SUCCESS && !result.truncated)
         .then(|| serde_json::from_str::<Envelope<Vec<(String,)>>>(&result.output));
     let error = match parsed {
         Some(Ok(Envelope {
             results: [statement],
-        })) => return Some(statement.rows),
+        })) => return Lookup::Rows(statement.rows),
         Some(Err(error)) => Some(error),
         None => None,
     };
     tracing::info!(
-        event = "gateway_memory_keys_failed",
+        name: "gateway.memory.keys.failed",
         memory = memory.as_str(),
         exit_code = result.exit_code.get(),
         truncated = result.truncated,
         error = error.as_ref().map(tracing::field::display),
         "gateway.memory.keys.failed"
     );
-    None
+    if result.exit_code == ExitCode::DENIED {
+        Lookup::Denied
+    } else {
+        Lookup::Failed
+    }
 }
 
 #[cfg(test)]

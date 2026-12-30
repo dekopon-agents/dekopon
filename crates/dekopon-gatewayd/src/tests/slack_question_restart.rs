@@ -3,7 +3,7 @@ use super::*;
 use crate::transport::{
     SlackRoomText,
     slack::{
-        SlackTransport,
+        SlackTransport, notification_length,
         question::{Pending, Press, Resolution},
     },
 };
@@ -23,7 +23,11 @@ pub(super) enum Chat {
 }
 
 pub(super) fn inbound(chat: Chat, text: &str) -> InboundMessage {
-    let mut inbound = room_message("u1", ROOT, ROOT, text);
+    inbound_at(chat, ROOT, ROOT, text)
+}
+
+fn inbound_at(chat: Chat, root: &str, id: &str, text: &str) -> InboundMessage {
+    let mut inbound = room_message("u1", id, root, text);
     inbound.transport = "scientist-slack".into();
     inbound.assets.clear();
     let (kind, room) = match chat {
@@ -44,8 +48,8 @@ pub(super) fn inbound(chat: Chat, text: &str) -> InboundMessage {
     }
     inbound.liveness = Some(LivenessTarget::Slack {
         channel_id: "GROOM".into(),
-        thread_ts: ROOT.into(),
-        message_ts: ROOT.into(),
+        thread_ts: root.into(),
+        message_ts: id.into(),
         initiator_user_id: "U1".into(),
         initiator_team_id: "T0123ABC".to_owned(),
         conversation_id: inbound.conversation.key(),
@@ -165,6 +169,7 @@ fn pending(chat: Chat, question: Question) -> Box<Pending> {
     let message = inbound(chat, "Format the result");
     Box::new(Pending {
         question,
+        request_name: None,
         request: message.text.clone(),
         agent: "reviewer".parse().unwrap(),
         received: std::time::Instant::now(),
@@ -178,6 +183,7 @@ fn pending(chat: Chat, question: Question) -> Box<Pending> {
 
 fn which_format() -> Question {
     Question {
+        kind: dekopon_shell::QuestionKind::Ask,
         question: "Which format?".into(),
         choices: vec!["Text".into(), "JSON".into()],
         snippet: None,
@@ -185,7 +191,7 @@ fn which_format() -> Question {
     }
 }
 
-async fn asked(chat: Chat, question: Question) -> (Arc<dyn ChatDriver>, Value) {
+async fn posted(chat: Chat, question: Question) -> (Arc<dyn ChatDriver>, Value) {
     let http = spawn_http_mock(slack_handler(Vec::new()));
     let driver = slack(&http.base).driver();
     let target = inbound(chat, "").liveness.unwrap();
@@ -195,7 +201,13 @@ async fn asked(chat: Chat, question: Question) -> (Arc<dyn ChatDriver>, Value) {
         .ask(&target, pending(chat, question))
         .await
         .unwrap();
-    (driver, as_slack_returns(question_post(&http)))
+    assert_eq!(http.calls().len(), 1);
+    (driver, question_post(&http))
+}
+
+async fn asked(chat: Chat, question: Question) -> (Arc<dyn ChatDriver>, Value) {
+    let (driver, post) = posted(chat, question).await;
+    (driver, as_slack_returns(post))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -238,7 +250,7 @@ async fn a_press_after_a_restart_goes_on_in_the_history_that_holds_the_request()
                     journal.path(),
                 )
             };
-            let mut route = routes.routes()[0].clone();
+            let mut route = routes.first_route().clone();
             route.follow = true;
             let http = spawn_http_mock(slack_handler(Vec::new()));
             let asker = slack(&http.base).driver();
@@ -304,6 +316,7 @@ async fn a_restart_changes_nothing_a_question_showed_and_its_first_press_is_the_
     let (asker, message) = asked(
         Chat::Group,
         Question {
+            kind: dekopon_shell::QuestionKind::Ask,
             question: "Keep <b> & \"x\"?".into(),
             choices: vec!["Keep <b>".into(), "Drop & go".into()],
             snippet: Some("if a < b && c {\n  go();\n}".into()),
@@ -331,6 +344,145 @@ async fn a_restart_changes_nothing_a_question_showed_and_its_first_press_is_the_
         resolve(&driver, next_press(&mut restarted).await, &routes).is_none(),
         "a second press"
     );
+}
+
+fn sixteen_link_watch(note: &str) -> String {
+    let mut watch = String::from("Set this GitHub watch here?\n");
+    for id in 1..=16 {
+        watch.push_str(&format!(
+            "https://github.com/acme/widget/pull/{id}: runs on the current commit ending in failure, timed_out, startup_failure, and closing, which ends this link. Passing runs stay quiet. To hear passes too, add success to --where conclusion. Check now: gh pr checks {id} -R acme/widget\n"
+        ));
+    }
+    watch.push_str("Comments stay quiet.\n");
+    watch.push_str(note);
+    watch.push_str("\n\nYes also lets me set future repeating reminders and GitHub watches for you across chats. Just this once allows only this one. The other choices skip this and stop suggestions for 30 days or forever.");
+    watch
+}
+
+fn long_watch() -> String {
+    let mut note = String::from(
+        "Report the failing checks & include the first error for each pull request.\n",
+    );
+    for id in 1..=16 {
+        note.push_str(&format!(
+            "#{id}: compare the logs with build <baseline-{id}>.\n"
+        ));
+    }
+    let watch = sixteen_link_watch(note.trim_end());
+    assert!(watch.chars().count() > 4_000);
+    watch
+}
+
+const REPEAT_LABELS: [&str; 4] = ["Yes", "Just this once", "Not for 30 days", "Never"];
+
+fn assert_repeat_offer<'a>(post: &'a Value, question: &str) -> &'a [Value] {
+    let (actions, sections) = post["blocks"].as_array().unwrap().split_last().unwrap();
+    let mut shown = String::new();
+    for block in sections {
+        assert_eq!(block["type"], "section");
+        assert_eq!(block["text"]["type"], "plain_text");
+        let part = block["text"]["text"].as_str().unwrap();
+        let length = part.chars().count();
+        assert!(
+            (1..=3_000).contains(&length),
+            "{length} characters in one section"
+        );
+        shown.push_str(part);
+    }
+    assert_eq!(shown, question);
+    assert!(notification_length(post["text"].as_str().unwrap()) <= 3_000);
+    assert_eq!(actions["type"], "actions");
+    let buttons = actions["elements"].as_array().unwrap();
+    assert_eq!(buttons.len(), REPEAT_LABELS.len());
+    for (button, label) in buttons.iter().zip(REPEAT_LABELS) {
+        assert_eq!(button["type"], "button");
+        assert_eq!(button["text"]["text"], label);
+    }
+    sections
+}
+
+fn assert_repeat_notifications(post: &Value, edit: &Value, question: &str) {
+    let labels = REPEAT_LABELS.join(" / ");
+    let (proposal, consent) = question.rsplit_once("\n\n").unwrap();
+    for (body, selection) in [(post, ""), (edit, "\nSelected: Just this once")] {
+        let text = body["text"].as_str().unwrap();
+        let full = format!("{question}\n{labels}{selection}");
+        if notification_length(&full) <= 3_000 {
+            assert_eq!(text, full);
+        } else {
+            assert!(text.starts_with(proposal.lines().next().unwrap()));
+            assert!(
+                text.ends_with(&format!("{consent}\n{labels}{selection}")),
+                "missing consent or choices in {text}"
+            );
+            assert!(text.contains("[Proposal shortened.]"));
+            assert!(notification_length(text) <= 3_000);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_repeat_offer_and_its_choice_survive_restart_in_one_message() {
+    let routes = any_chat("reviewer").await;
+    let limit = format!("{}<🔎&", "a".repeat(2_997));
+    for (proposal, count) in [(long_watch(), 2), (format!("{limit}>"), 2), (limit, 1)] {
+        let question = Question {
+            kind: dekopon_shell::QuestionKind::ConfirmRepeat([7; 32]),
+            question: proposal,
+            choices: crate::wake::REPEAT_ANSWERS
+                .map(|(label, _)| label.to_owned())
+                .into(),
+            snippet: None,
+            diff_url: None,
+        };
+        let (asker, post) = posted(Chat::Group, question.clone()).await;
+        let sections = assert_repeat_offer(&post, &question.question);
+        assert_eq!(sections.len(), count);
+        let message = as_slack_returns(post.clone());
+        let mut transport = gateway(vec![
+            press_frame("U2", &message, 0),
+            press_frame("U1", &message, 1),
+            press_frame("U1", &message, 1),
+            press_frame("U1", &message, 0),
+        ])
+        .await;
+        let remembered = resolve(&asker, next_press(&mut transport).await, &routes).unwrap();
+        let restarted = transport.driver();
+        let rebuilt = resolve(&restarted, next_press(&mut transport).await, &routes).unwrap();
+        assert_eq!(rebuilt.edit, remembered.edit);
+        assert!(rebuilt.choice.is_none() && remembered.choice.is_none());
+        let (selected, edited) = rebuilt.edit["blocks"]
+            .as_array()
+            .unwrap()
+            .split_last()
+            .unwrap();
+        assert_eq!(edited, sections);
+        assert_eq!(slack_size_error("chat.update", &rebuilt.edit), None);
+        let fallback = rebuilt.edit["text"].as_str().unwrap();
+        assert!(fallback.ends_with("Selected: Just this once"));
+        if question.question.contains('\n') {
+            assert!(
+                sections[0]["text"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with('\n')
+            );
+            assert_repeat_notifications(&post, &rebuilt.edit, &question.question);
+        }
+        assert_eq!(selected["type"], "section");
+        assert_eq!(selected["text"]["text"], "Selected: Just this once");
+        let text = rebuilt.message.unwrap().text;
+        assert!(text.contains(&format!(
+            "Question: {}\nSelected: Just this once",
+            question.text()
+        )));
+        assert!(text.contains("--asked for this one only"));
+        assert_eq!(
+            remembered.message.unwrap().text,
+            format!("{text}\nOriginal request:\nFormat the result")
+        );
+        assert!(resolve(&restarted, next_press(&mut transport).await, &routes).is_none());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -444,7 +596,7 @@ async fn a_question_that_cannot_go_on_after_a_restart_lapses() {
     let unreadable: Vec<_> = capture
         .events()
         .into_iter()
-        .filter(|(fields, _)| fields.contains("slack_question_unreadable"))
+        .filter(|(fields, _)| fields.contains("slack.question.unreadable"))
         .collect();
     assert_eq!(unreadable.len(), 4, "{unreadable:?}");
     for (fields, parent) in &unreadable {
@@ -789,7 +941,7 @@ async fn a_stop_under_way_as_slack_shows_the_choice_still_cancels_it() {
     let runner = turn.runner();
     let admit = |text| {
         runner.gate.admit(
-            &turn.routes.routes()[0],
+            turn.routes.first_route(),
             inbound(Chat::Direct, text),
             crate::collection::Dispositions::new(vec![tracing::Span::none()]),
         )
@@ -808,3 +960,5 @@ async fn a_stop_under_way_as_slack_shows_the_choice_still_cancels_it() {
     let message = turn.message.lock().clone();
     assert_eq!(message["blocks"][0]["text"]["text"], "Question cancelled.");
 }
+
+mod repeating_wakes;

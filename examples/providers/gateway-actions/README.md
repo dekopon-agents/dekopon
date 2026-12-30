@@ -1,7 +1,11 @@
 # Gateway actions
 
-Mount a digest-pinned core release or build the component with `./build.sh`.
-Copy only the needed [broker registrations](broker.yaml). Scope each grant like
-this [progress permit](progress.cedar). Grant saved probe and delivery actions to
-the original sender or mapped space. Separate registration from policy so an
-upgrade cannot grant chat powers. [Follow](../../slack/follow.md) is separate.
+These commands let an agent report progress, set reminders and run watches. Mount the component
+from your Dekopon release pinned by digest, or build it with `./build.sh`.
+
+Copy only the [registrations](broker.yaml) you need. Grant each separately in Cedar, like
+[this progress permit](progress.cedar), so an upgrade can't add powers in a chat.
+
+Grant `deliver-wake` for reminders and watches to the original sender or mapped channel. Grant
+`check-watch` too for those that run a check. [Slack Follow](../../slack/follow.md) needs its
+own setup.

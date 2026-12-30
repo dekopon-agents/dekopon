@@ -1,10 +1,13 @@
+#![cfg(test)]
 #![allow(clippy::disallowed_types, reason = "tests and examples use raw locks")]
 #![allow(
     clippy::disallowed_methods,
     clippy::unwrap_used,
     reason = "tests spawn, join and build runtimes freely; production sites carry their own expectation"
 )]
-use dekopon_process::{CallBudget, ExitCode, JobId, JobSummary, Limits, TreeContext};
+use dekopon_process::{
+    CallBudget, ExitCode, JobId, JobSummary, Limits, SubagentHandle, TreeContext,
+};
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, sync::mpsc, time::Duration};
 
@@ -309,6 +312,8 @@ const fn ends(script: &'static str, output: &'static str, code: u8) -> Row {
     (script, Wanted::Both { output, code })
 }
 
+const NUMERIC_TEST_STATUSES: &str = "0\n0\n1\n1\n0\n1\n1\n0\n1\n0\n1\n0\n0\n1\n0\n0\n1\n1";
+
 #[rustfmt::skip]
 const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
     ("assigns_and_expands_variables", &[
@@ -350,6 +355,11 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
     ("while_and_until_loops_terminate_on_their_condition", &[
         prints("i=0\nwhile [ $i -lt 3 ]; do echo $i; i=$(( i + 1 )); done", "0\n1\n2"),
         prints("i=0\nuntil [ $i -ge 2 ]; do echo $i; i=$(( i + 1 )); done", "0\n1"),
+    ]),
+    ("continue_targets_the_requested_loop_from_a_while_condition_or_body", &[
+        prints("for a in 1 2; do while continue 2; do :; done; echo no; done; echo end", "end"),
+        prints("for a in 1 2; do while :; do echo $a; continue 2; done; echo no; done; echo end", "1\n2\nend"),
+        prints("for a in 1 2; do n=0; while [ $n -lt 2 ]; do n=$((n+1)); echo $a$n; continue 1; done; done", "11\n12\n21\n22"),
     ]),
     ("functions_take_positional_parameters_and_return_status", &[
         prints("greet() { echo \"hi $1 and $2\"; }\ngreet ann bob", "hi ann and bob"),
@@ -454,6 +464,25 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
         prints("[[ 9007199254740993 -gt 9007199254740992 ]] && echo gt || echo le", "gt"),
         prints("[ 1.5 -lt 2 ] && echo lt; [ 2.0 -eq 2 ] && echo eq", "lt\neq"),
     ]),
+    ("bracket_tests_report_status_for_less_equal_and_greater_operands", &[
+        prints(
+            "for n in 2 3 4; do [ $n -ne 3 ]; echo $?; [ $n -le 3 ]; echo $?; [ $n -gt 3 ]; echo $?; \
+             [ $n -ge 3 ]; echo $?; [ $n -lt 3 ]; echo $?; [ $n -eq 3 ]; echo $?; done",
+            NUMERIC_TEST_STATUSES,
+        ),
+        prints(
+            "for n in 1.5 2.5 3.5; do [ $n -ne 2.5 ]; echo $?; [ $n -le 2.5 ]; echo $?; [ $n -gt 2.5 ]; echo $?; \
+             [ $n -ge 2.5 ]; echo $?; [ $n -lt 2.5 ]; echo $?; [ $n -eq 2.5 ]; echo $?; done",
+            NUMERIC_TEST_STATUSES,
+        ),
+        prints(
+            "for n in a b c; do [ $n '<' b ]; echo $?; [ $n '>' b ]; echo $?; [ $n = b ]; echo $?; [ $n != b ]; echo $?; done",
+            "0\n1\n1\n0\n1\n1\n0\n1\n1\n0\n1\n0",
+        ),
+    ]),
+    ("bracket_tests_distinguish_missing_empty_and_nonempty_words", &[
+        prints(r#"[ ]; echo $?; [ "" ]; echo $?; [ x ]; echo $?; [ ! x ]; echo $?"#, "1\n1\n0\n1"),
+    ]),
     ("shift_consumes_positional_parameters", &[
         prints(r#"f() { shift; echo "$1"; }; f a b"#, "b"),
         prints(r#"f() { shift 2; echo "$1 $#"; }; f a b c"#, "c 1"),
@@ -518,6 +547,7 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
         prints("echo $(( 7 / 2 ))", "3"),
         prints("echo $(( 7 % 2 ))", "1"),
         prints("echo $(( 7.0 / 2 ))", "3.5"),
+        prints("echo $((1.5-1)) $((1.5*3)) $((5.5%2)) $((-1.5))", "0.5 4.5 1.5 -1.5"),
         prints("echo $(( 2 < 3 ))", "1"),
         prints("echo $(( 2 >= 3 ))", "0"),
         prints("echo $(( 1 == 1 ))", "1"),
@@ -526,6 +556,10 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
         prints("echo $(( 1 || 0 ))", "1"),
         prints("n=5; echo $(( n * 2 ))", "10"),
         prints("n=5; echo $(( $n - 1 ))", "4"),
+    ]),
+    ("echo_decodes_control_and_hex_escapes", &[
+        prints(r"echo -e '\a\b\e\f\v\r'", "\x07\x08\x1b\x0c\x0b\r"),
+        prints(r"echo -e '\x4\x41'", "\x04A"),
     ]),
     ("a_capture_honors_the_newline_a_command_suppressed", &[
         prints(r#"v=$(printf '%s' a; printf '%s' b); echo "$v""#, "ab"),
@@ -682,9 +716,8 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
     ("an_unquoted_expansion_inside_double_brackets_is_one_word", &[
         prints("v=\"one two\"\n[[ -n $v ]] && echo held", "held"),
     ]),
-    ("an_unknown_nl_names_cat_n_and_a_function_of_that_name_runs", &[
-        prints("nl notes.txt; echo $?", "dekopon-shell: nl: command not found; `cat -n FILE` numbers lines\n127"),
-        prints("nl() { echo mine; }; nl notes.txt", "mine"),
+    ("a_function_shadows_nl_until_command_skips_it", &[
+        prints("nl() { echo mine; }; nl notes.txt; echo hi | command nl", "mine\n     1\thi"),
     ]),
     ("a_compound_command_can_be_a_pipeline_stage", &[
         prints(r#"probe object --a 1 | while [ -n "$(cat | jq -r .a)" ]; do echo saw; break; done"#, "saw"),
@@ -1186,6 +1219,15 @@ fn a_huge_pattern_or_position_list_is_refused_with_the_limit() {
 }
 
 #[test]
+fn sort_help_shows_where_the_numeric_key_stops() {
+    let example = r"printf '1e3\n5\n' | sort -rn";
+    let help = output("sort --help");
+    assert!(help.contains(example));
+    assert!(help.contains("leading decimal"));
+    assert_eq!(output(example), "5\n1e3");
+}
+
+#[test]
 fn cut_uniq_wc_and_sort_preserve_fragmented_and_unterminated_lines() {
     assert_eq!(
         output("printf 'a:2\\na:2\\nb:3' | cut -d : -f 2 | uniq -c"),
@@ -1388,6 +1430,54 @@ fn diagnostics_inside_a_substitution_still_reach_the_output() {
             .contains("exact policy refused this proposal"),
         "{}",
         outcome.output
+    );
+}
+
+#[test]
+fn arithmetic_expands_dollar_names_before_writes_as_in_bash() {
+    ifs::compare(
+        r#"x=1; probe args $(((x=9) + $x)) $x
+           x=4; ((n = ++x + $x)); probe args $n $x
+           x=1; probe args $((x++ + $x)) $x
+           x=1; probe args $(((x=9) + x)) $x
+           x=1; y=x; probe args $(((x=9) + $y))
+           a=(7 8 9); x=1; probe args $((a[$x])) "${a[x++ + $x]}""#,
+    );
+}
+
+#[test]
+fn arithmetic_expands_subscripts_before_writes_as_in_bash() {
+    ifs::compare(
+        r#"a=(10 20 30 40); x=1; probe args $((x++ + a[$x])) $((a[x]))
+           x=1; probe args $(((x=2) + a[$x] + a[x]))
+           x=1; probe args $((x++ + a[${x}] + a[$(echo "$x")]))
+           x=1; probe args $((a[$((x++))] + $x + a[$x]))
+           i=0; probe args $((a[$i] + i++ + a[$i]))
+           x=1; ((x++ && (a[$x]=7))); probe args "${a[@]}"
+           x=1; ((x++ && (a[$x]+=3))); probe args "${a[@]}"
+           x=1; ((n=x++ + a[$x]++)); probe args $n "${a[@]}"
+           x=1; ((x++ && (++a[$x]))); probe args "${a[@]}"
+           declare -A m=([1]=5 [2]=6); k=1; probe args $((k++ + m[$k]))"#,
+    );
+}
+
+#[test]
+fn arithmetic_uses_one_positional_digit_as_in_bash() {
+    ifs::compare(
+        r#"f() { probe args $(($11)) $(($1 + 1)) $(($123)); }
+           f 2
+           f 2 3 4 5 6 7 8 9 10 11 12"#,
+    );
+}
+
+#[test]
+fn arithmetic_checks_unset_dollar_names_before_assignment() {
+    assert_eq!(output("echo $(((x=9) + $x))"), "9");
+    let result = run("set -u; echo $(((x=9) + $x)); echo after");
+    assert_eq!(result.exit_code, ExitCode::FAILURE);
+    assert_eq!(
+        result.output,
+        "dekopon-shell: x: unbound variable, and `set -u` is on"
     );
 }
 
@@ -1667,6 +1757,44 @@ fn a_binary_named_buffer_refuses_text_capture_and_provider_stdin() {
 }
 
 #[test]
+fn xargs_uses_gnu_exit_codes_and_stops_only_on_255_or_a_missing_command() {
+    for (script, exit, output) in [
+        ("echo 0 0 | xargs f", 0, "0\n0"),
+        ("echo 3 0 | xargs f", 123, "3\n0"),
+        ("echo 126 0 | xargs f", 123, "126\n0"),
+        ("echo 127 0 | xargs f", 123, "127\n0"),
+        ("echo 3 255 0 | xargs f", 124, "3\n255"),
+        (
+            "echo a b | xargs missing",
+            127,
+            "dekopon-shell: missing: command not found",
+        ),
+        ("printf '' | xargs f", 0, ""),
+        (
+            "printf '/w==' | base64 -d | xargs f",
+            1,
+            "xargs: standard input is not valid UTF-8 text",
+        ),
+        ("echo 7 0 | xargs quit; echo no", 7, "7"),
+    ] {
+        let outcome = run(&format!(
+            r#"f() {{ echo "$1"; return "$1"; }}; quit() {{ echo "$1"; exit "$1"; }}; {script}"#
+        ));
+        assert_eq!(outcome.exit_code.get(), exit, "{script}: {outcome:?}");
+        assert_eq!(outcome.output, output, "{script}");
+    }
+}
+
+#[test]
+fn xargs_refuses_unsupported_flags_before_the_first_call() {
+    for flags in ["-n 2", "-P 2", "-r", "-0"] {
+        let outcome = run(&format!("echo a b | xargs {flags} probe upper --text"));
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{flags}: {outcome:?}");
+        assert_eq!(outcome.capability_calls, 0, "{flags}");
+    }
+}
+
+#[test]
 fn xargs_never_invokes_its_command_for_empty_input() {
     for script in [
         "printf '' | xargs probe upper --text",
@@ -1895,7 +2023,11 @@ fn subshells_here_strings_and_process_substitution_are_rejected() {
         ("(echo hi)", "subshells"),
         ("cat <<<\"$x\"", "here-string"),
         ("diff <(echo a) b", "process substitution"),
-        ("cat < file", "input redirection"),
+        ("cat < a < b", "only one input"),
+        ("cat <<E < b", "only one input"),
+        ("cat < a <<E\nbody\nE", "only one input"),
+        ("{ cat; } < a < b", "only one input"),
+        ("cat <> f", "read-write redirection"),
         ("case $x in a) echo a;& b) echo b;; esac", "falls through"),
     ] {
         let outcome = run(script);
@@ -2026,33 +2158,51 @@ fn a_case_pattern_with_many_stars_finishes_with_the_expected_non_match() {
 }
 
 #[test]
-fn case_posix_bracket_constructs_are_refused_by_name() {
-    for (pattern, diagnostic) in [
+fn unsupported_patterns_stop_the_script_as_soon_as_they_are_known() {
+    for (patterns, diagnostic) in [
         (
-            "[[:alpha:]]",
-            "`case` POSIX bracket classes are not supported",
+            ["[[:alpha:]]", "[a[:b]"],
+            "POSIX bracket classes are not supported. Use a range like `[a-z]` or quote the pattern for literal text",
         ),
         (
-            "[[.a.]]",
-            "`case` POSIX collating symbols are not supported",
-        ),
-        ("[[.a]", "`case` POSIX collating symbols are not supported"),
-        (
-            "[[=a=]]",
-            "`case` POSIX equivalence classes are not supported",
+            ["[[.a.]]", "[[.a]"],
+            "POSIX collating symbols are not supported. List the characters in brackets or quote the pattern for literal text",
         ),
         (
-            "[[=a]",
-            "`case` POSIX equivalence classes are not supported",
+            ["[[=a=]]", "[[=a]"],
+            "POSIX equivalence classes are not supported. List the characters in brackets or quote the pattern for literal text",
         ),
     ] {
-        for script in [
-            format!("case a in {pattern}) echo yes ;; esac"),
-            format!("p='{pattern}'; case a in $p) echo yes ;; esac"),
-        ] {
-            let outcome = run(&script);
-            assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
-            assert_eq!(outcome.output, diagnostic, "{script}");
+        for pattern in patterns {
+            for command in [
+                "case a in PAT) echo yes ;; *) echo no ;; esac",
+                "if [[ a == PAT ]]; then echo yes; else echo no; fi",
+                "if [[ a != PAT ]]; then echo yes; else echo no; fi",
+                "r=${x##PAT}; echo after",
+                "r=${x%PAT}; echo after",
+                r#"echo "${a[@]//PAT/y}"; echo after"#,
+            ] {
+                let script = format!("echo before; {}", command.replace("PAT", pattern));
+                let outcome = run(&script);
+                assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
+                assert_eq!(
+                    outcome.output,
+                    format!("dekopon-shell: syntax error: line 1: {diagnostic}"),
+                    "{script}"
+                );
+
+                let script = format!(
+                    "x=a; a=(a b); p='{pattern}'; {}",
+                    command.replace("PAT", "$p")
+                );
+                let outcome = run(&script);
+                assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
+                assert_eq!(
+                    outcome.output,
+                    format!("dekopon-shell: {diagnostic}"),
+                    "{script}"
+                );
+            }
         }
     }
 }
@@ -2094,35 +2244,26 @@ fn case_backslashes_preserve_mixed_quote_boundaries() {
 }
 
 #[test]
-fn case_matching_checks_the_deadline_inside_stars_and_brackets() {
+fn shell_pattern_matching_checks_the_deadline_inside_stars_and_brackets() {
     for (subject, pattern) in [
         ("a".repeat(8192), format!("{}b", "*a".repeat(4096))),
         ("b".repeat(8192), format!("*[{}]", "a".repeat(65536))),
     ] {
-        let script = format!("case '{subject}' in {pattern}) : ;; esac");
-        let outcome = run_with(
-            &script,
-            Limits {
-                timeout: Duration::from_millis(100),
-                ..Limits::default()
-            },
-        );
-        assert_eq!(outcome.exit_code, ExitCode::TIMEOUT);
-    }
-}
-
-#[test]
-fn case_incomplete_posix_classes_are_refused_directly_and_after_expansion() {
-    for script in [
-        "case '[' in [a[:b]) echo yes ;; *) echo no ;; esac",
-        "p='[a[:b]'; case '[' in $p) echo yes ;; *) echo no ;; esac",
-    ] {
-        let outcome = run(script);
-        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
-        assert_eq!(
-            outcome.output, "`case` POSIX bracket classes are not supported",
-            "{script}"
-        );
+        for script in [
+            format!("case '{subject}' in {pattern}) : ;; esac"),
+            format!("[[ '{subject}' == {pattern} ]]"),
+            format!("s={subject}; echo ${{s%%{pattern}}}"),
+            format!("s={subject}; echo ${{s//{pattern}/x}}"),
+        ] {
+            let outcome = run_with(
+                &script,
+                Limits {
+                    timeout: Duration::from_millis(100),
+                    ..Limits::default()
+                },
+            );
+            assert_eq!(outcome.exit_code, ExitCode::TIMEOUT);
+        }
     }
 }
 
@@ -2453,6 +2594,34 @@ fn errexit_ends_a_compound_or_function_pipeline_stage() {
 }
 
 #[test]
+fn a_substitution_assertion_keeps_prior_output_and_uses_the_enclosing_stderr() {
+    let outcome =
+        run(r#"{ x=$(echo before; a=(x); a[-3]=y; echo no); } 2>err; echo "$? $x"; cat err"#);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(
+        outcome.output,
+        "1 before\ndekopon-shell: a[-3]: bad array subscript"
+    );
+}
+
+#[test]
+fn a_spent_call_budget_in_a_substitution_ends_the_script() {
+    let outcome = run_with(
+        "x=$(probe upper --text one; probe upper --text two); echo no",
+        Limits {
+            max_capability_calls: 1,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+    assert_eq!(outcome.capability_calls, 1);
+    assert_eq!(
+        outcome.output,
+        "dekopon-shell: the turn's capability-call budget of 1 is spent"
+    );
+}
+
+#[test]
 fn nounset_refuses_a_name_nothing_ever_set() {
     let outcome = run("set -u\necho \"[$missing]\"\necho after");
     assert_eq!(outcome.exit_code, ExitCode::FAILURE);
@@ -2520,22 +2689,23 @@ fn double_brackets_run_the_same_tests_single_ones_do() {
 }
 
 #[test]
-fn comparison_operands_inside_double_brackets_stay_literal() {
-    let outcome = run("f=report.json\n[[ $f == *.json ]] && echo matched");
-    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
-    assert!(
-        outcome.output.contains("patterns are literal"),
-        "{outcome:?}"
-    );
-    assert!(!outcome.output.contains("matched"), "{outcome:?}");
-
-    assert_eq!(output("f='*'\n[[ $f == '*' ]] && echo literal"), "literal");
-    let outcome = run("p='*.json'\nf=report.json\n[[ $f == $p ]] && echo matched");
-    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
-    assert!(
-        outcome.output.contains("expanded to text containing `*`"),
-        "{outcome:?}"
-    );
+fn double_bracket_patterns_match_only_the_unquoted_parts_as_globs() {
+    for script in [
+        r#"f='[id].tsx'; if [[ "$f" == "$f" ]]; then echo yes; else echo no; fi"#,
+        r#"f='[id].tsx'; [[ i.tsx != "$f" && i.tsx == $f && "$f" != $f ]] && echo yes"#,
+        r#"text='x[id]y'; word='[id]'; [[ "$text" == *"$word"* && xiy != *"$word"* ]] && echo yes"#,
+        r#"b=feature/topic; [[ $b == feature/* && $b != bug/* ]] && echo yes"#,
+        r#"p='*.json'; [[ report.json == $p && report.json != "$p" && report.json = *.json ]] && echo yes"#,
+        r#"[[ 'a*b' == a\*b && abc != a\*b && '*' == '*' ]] && echo yes"#,
+        r#"[[ 'a🙂' == [a-c]? && x == [!a-c] && '!' == "!" ]] && echo yes"#,
+        r#"[[ '[[:alpha:]]' == "[[:alpha:]]" && x != '[[:alpha:]]' ]] && echo yes"#,
+        r#"[[ "xabcx" == *"$(printf abc)"* ]] && echo yes"#,
+        r#"[[ '[[:alpha:]]' == "${p:-[[:alpha:]]}" ]] && echo yes"#,
+        r#"[[ report.rs == ${p:-*.rs} && report.rs != ${p:-'*'.rs} ]] && echo yes"#,
+        r#"[ i != '[id]' ] && echo i | grep -q '[id]' && echo yes"#,
+    ] {
+        assert_eq!(output(script), "yes", "{script}");
+    }
 
     let outcome = run("[[ abc =~ a.c ]]");
     assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
@@ -2653,19 +2823,108 @@ fn a_required_expansion_ends_the_script_rather_than_carrying_on_empty() {
 }
 
 #[test]
-fn a_metacharacter_in_an_expansion_pattern_is_rejected_rather_than_matched_literally() {
-    for script in ["p=a/b\necho ${p##*/}", "p=a.json\necho ${p%.*}"] {
-        let outcome = run(script);
-        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
-        assert!(outcome.output.contains("patterns are literal"), "{script}");
+fn comparisons_and_edits_join_quoted_pattern_fields_with_spaces() {
+    for script in [
+        r#"a=(a b c); b=(a b c); [[ "${a[@]}" == "${b[@]}" ]]; probe args $?; [[ a = "${b[@]}" ]]; probe args $?; [[ "${a[@]}" != "${b[@]}" ]]; probe args $?"#,
+        r#"a=(a b); x='a b a b'; probe args "${x#"${a[@]}"}" "${x##"${a[@]}"*}" "${x%"${a[@]}"}" "${x%%*"${a[@]}"}" "${x/"${a[@]}"/X}" "${x//"${a[@]}"/X}""#,
+        r#"f() { IFS=:; [[ "$@" == "$@" ]]; probe args $?; x='pre a b'; probe args "${x%"$@"}" "${x/*"$@"/X}"; }; f a b"#,
+        r#"a=('a*' '' '[b]'); x=('xa*  [b]y' 'xa  by'); [[ "${x[0]}" == *"${a[@]}"? ]]; probe args $?; probe args "${x[@]//x"${a[@]}"?/Y}""#,
+        r#"a=(a b); x='0 1'; [[ "$x" == "${!a[@]}" ]]; probe args $?; probe args "${x/"${!a[@]}"/X}""#,
+    ] {
+        ifs::compare(script);
     }
-    let outcome = run("star='*'\np=a.json\necho ${p%$star}");
-    assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
-    assert!(
-        outcome.output.contains("expanded to text containing `*`"),
-        "{outcome:?}"
+}
+
+#[test]
+fn global_substitution_reads_a_leading_slash_as_pattern_text() {
+    for script in [
+        r#"b=feature/x/y; probe args "${b////-}" "${b///-}" "${b///}" "${b///x/Z}""#,
+        r#"a=(feature/x/y a//b / ''); probe args "${a[@]////-}" "${a[@]///?/X}" "${a[@]//\//-}" "${a[@]//"/"/-}""#,
+    ] {
+        ifs::compare(script);
+    }
+}
+
+#[test]
+fn pattern_edits_choose_bash_match_lengths_for_text_and_lists() {
+    for script in [
+        r#"f=a/b/c.tar.gz; probe args "${f#*/}" "${f##*/}" "${f%/*}" "${f%.*}" "${f%%.*}""#,
+        r#"f='éa1b2a3b4'; probe args "${f/a*b/X}" "${f//a*b/X}" "${f/[0-9]/X}" "${f//[0-9]/X}" "${f//?/X}""#,
+        r#"f='[id].tsx'; p='[id]'; probe args "${f#"$p"}" "${f%"$p"*}" "${f/"$p".*/x}" "${f//\[id\]/X}""#,
+        r#"f='[[:alpha:]]'; probe args "${f#'[[:alpha:]]'}" "${f/"$f"/X}""#,
+        r#"a=(a/b/c.tar.gz 'd e/f.txt' '' plain); probe args "${a[@]#*/}" "${a[@]##*/}" "${a[@]%.*}" "${a[@]%%.*}""#,
+        r#"a=(a1b2 'a b' '' '🙂🙂'); IFS=,; probe args "${a[@]/?/X}" "${a[@]//?/X}" "${a[*]//[a-z]/Y}""#,
+        r#"p='[id]'; a=('a[id][id]' 'id' ''); probe args "${a[@]/"$p"/X}" "${a[@]//"$p"/X}" "${a[@]//$p/Y}""#,
+        r#"a=(abc ''); p=''; probe args "${a[@]#*}" "${a[@]##*}" "${a[@]%*}" "${a[@]%%*}" "${a[@]//*/X}" "${a[@]//"$p"/X}""#,
+    ] {
+        ifs::compare(script);
+    }
+}
+
+#[path = "../../dekopon-provider-sdk-testkit/src/odd_texts.rs"]
+mod odd_texts;
+
+#[test]
+fn pattern_characters_in_values_match_bash_quoted_and_unquoted() {
+    ifs::compare(r#"f='src/[id]/x'; p='src/[id]/'; probe args "${f#$p}" "${f#"$p"}""#);
+    ifs::compare(
+        r#"f='[id].tsx'; g='[id].tsx'; [[ "$f" == "$g" ]]; probe args $?; [[ "$f" != "$g" ]]; probe args $?"#,
     );
-    assert_eq!(output("p='*.json'\necho ${p#'*'}"), ".json");
+    for (_, value) in odd_texts::odd_texts().filter(|(_, s)| s.contains(['*', '?', '['])) {
+        let quoted = value.replace('\'', "'\\''");
+        ifs::compare(&format!(
+            r#"v='{quoted}'
+w="x$v"; probe args "${{w%"$v"}}"
+w="${{v}}x"; probe args "${{w#"$v"}}"
+w="xyz$v"; probe args "${{w%$v}}"
+w="a${{v}}b"; probe args "${{w/"$v"/Y}}" "${{w/$v/Y}}"
+w="${{v}}-${{v}}"; probe args "${{w//"$v"/Y}}"
+a=("x$v" "y$v"); probe args "${{a[@]%"$v"}}"
+[[ "$v" == "$v" ]]; probe args $?; [[ abc == "$v" ]]; probe args $?
+[[ "$v" == $v ]]; probe args $?; [[ abc == $v ]]; probe args $?"#
+        ));
+    }
+}
+
+#[test]
+fn saved_scripts_and_jobs_use_the_same_patterns() {
+    let invoker = WithJobs::default();
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        r#"echo 'f=$1; [[ $f == *"$2" ]] && echo "${f%"$2"}"' > f.sh
+bash f.sh 'a[id]' '[id]'
+f='a/b/[id]'; { [[ $f == */"[id]" ]] && echo "${f##*/}"; } &"#,
+        &invoker,
+    );
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert_eq!(outcome.output, "a\n[1]");
+    assert_eq!(invoker.jobs.output(), "[id]");
+}
+
+#[test]
+fn bash_help_shows_how_to_quote_patterns_and_trim_an_extension() {
+    let help = output("bash --help");
+    assert!(help.contains("quote literal parts"));
+    let example = help
+        .split("are globs. `")
+        .nth(1)
+        .unwrap()
+        .split('`')
+        .next()
+        .unwrap();
+    assert_eq!(output(example), "a.tar");
+}
+
+#[test]
+fn shell_help_compares_saved_output_with_a_backslash_literally() {
+    let comparison = r#"[[ $actual == "$saved" ]]"#;
+    for command in ["bash --help", "sh --help"] {
+        let help = output(command);
+        assert!(help.contains(comparison), "{command}");
+        assert!(help.contains("backslash"), "{command}");
+    }
+    let setup = r#"actual='{"text":"a\"b"}'; saved=$actual"#;
+    assert_eq!(code(&format!("{setup}; {comparison}")), 0);
+    assert_eq!(code(&format!("{setup}; [[ $actual == $saved ]]")), 1);
 }
 
 #[test]
@@ -2747,6 +3006,63 @@ fn a_fatal_diagnostic_is_never_swallowed_by_a_redirection() {
         },
     );
     assert!(outcome.output.contains("nested deeper"), "{outcome:?}");
+}
+
+#[test]
+fn file_input_is_resolved_before_output_and_overrides_a_pipe() {
+    for (script, expected) in [
+        ("sort < f > f; cat f", "a\nb"),
+        ("{ sort; } > f < f; cat f", "a\nb"),
+        ("echo ignored | cat < f", "b\na"),
+        ("echo ignored | cat < /dev/null", ""),
+        (
+            "name='two words'; echo yes > \"$name\"; cat < \"$name\"",
+            "yes",
+        ),
+        ("cat() { echo shadow; }; echo \"$(< f)\"", "b\na"),
+    ] {
+        assert_eq!(
+            output(&format!("printf 'b\\na\\n' > f; {script}")),
+            expected,
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn a_provider_only_receives_stdin_after_the_redirect_succeeds() {
+    let fixture = Fixture::default();
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    let outcome = shell.run("probe upper --text unused < nope", &fixture);
+    assert_eq!(outcome.exit_code, ExitCode::FAILURE);
+    assert!(
+        outcome.output.starts_with("`< nope` did not run"),
+        "{outcome:?}"
+    );
+    assert!(
+        outcome.output.contains("this agent has no `fs.read`"),
+        "{outcome:?}"
+    );
+    assert!(fixture.calls.lock().is_empty());
+
+    let outcome = shell.run("printf 'one\\ntwo' > f; probe upper - < f", &fixture);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(
+        *fixture.calls.lock(),
+        [("cli-probe.upper".to_owned(), json!({"text": "one\ntwo"}))]
+    );
+}
+
+#[test]
+fn a_file_redirect_requires_one_name_after_expansion() {
+    for name in ["", "one two"] {
+        let outcome = run(&format!("name='{name}'; cat < $name"));
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+        assert!(
+            outcome.output.contains("exactly one file or buffer name"),
+            "{outcome:?}"
+        );
+    }
 }
 
 #[test]
@@ -3785,6 +4101,7 @@ struct StubJobs {
     waited: Mutex<Vec<JobId>>,
     evicted: Mutex<Vec<JobId>>,
     killed: Mutex<Vec<JobId>>,
+    killed_subagents: Mutex<Vec<SubagentHandle>>,
 }
 
 impl StubJobs {
@@ -3799,6 +4116,8 @@ impl StubJobs {
             .cloned()
             .ok_or(JobRefusal::NotYours(id))?;
         Ok(std::sync::Arc::new(dekopon_shell::JobResult {
+            failed_commands: Default::default(),
+            subagents: Vec::new(),
             outcome: dekopon_process::JobOutcome::Succeeded,
             exit: ExitCode::SUCCESS,
             output,
@@ -3912,6 +4231,43 @@ impl JobControl for StubJobs {
     fn kill(&self, id: JobId) -> Result<(), JobRefusal> {
         self.killed.lock().push(id);
         Ok(())
+    }
+
+    fn kill_subagent(&self, id: SubagentHandle) -> Result<(), JobRefusal> {
+        self.killed_subagents.lock().push(id);
+        Ok(())
+    }
+}
+
+#[test]
+fn an_invalid_subagent_id_stops_nothing_in_a_mixed_kill() {
+    let invoker = WithJobs::default();
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for id in ["%s7", "3.1", "parent", "s0", "s07", "s+7", "s3.1"] {
+        let outcome = shell.run(&format!("kill 1 s7 {id}"), &invoker);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{id}: {outcome:?}");
+        for hint in [
+            "`jobs`",
+            "`kill s7` stops one subagent and its work",
+            "`kill 4` or `kill %4` stops the whole job and its descendants",
+        ] {
+            assert!(outcome.output.contains(hint), "{id}: {outcome:?}");
+        }
+        assert!(invoker.jobs.killed.lock().is_empty());
+        assert!(invoker.jobs.killed_subagents.lock().is_empty());
+    }
+    let outcome = shell.run("kill %4 s7", &invoker);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(*invoker.jobs.killed.lock(), [JobId::new(4)]);
+    assert_eq!(*invoker.jobs.killed_subagents.lock(), [SubagentHandle(7)]);
+}
+
+#[test]
+fn job_only_commands_ask_for_a_job_number() {
+    for script in ["wait s7", "jobs --result s7"] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
+        assert_eq!(outcome.output, "expected a job id: %N or N");
     }
 }
 
@@ -4808,10 +5164,21 @@ fn waiting_for_more_jobs_than_a_script_previews_loses_none_of_their_results() {
 
 #[test]
 fn job_help_explains_collection_and_cost() {
+    let kill = run("kill --help").output;
+    assert!(kill.contains("`kill s7` stops one subagent"));
+    assert!(kill.contains("`kill 4` stops the whole job"));
     let wait = run("wait --help").output;
     assert!(wait.contains("print what each wrote"));
+    assert!(wait.contains("With numbers, the exit status is the last one's. With none it is 0, as in bash: `wait $!` gives one job's."));
     assert!(wait.contains("Files a job wrote with `> NAME` can be read after its wait."));
+    assert!(wait.contains("With a free slot and a workspace you can write to"));
+    assert!(wait.contains("`{ sleep 2; echo done; } | fs put report.md & wait` keeps the file"));
     let jobs = run("jobs --help").output;
+    assert!(jobs.contains("`gh pr view 12 -R o/r & gh pr diff 12 -R o/r & wait`"));
+    assert!(jobs.contains("takes about as long as the slowest, with slots free"));
+    assert!(jobs.contains("so `a; b` is as good"));
+    assert!(jobs.contains("With no free slot, this job runs in the foreground."));
+    assert!(jobs.contains("the script tries for a slot again at the next `&`"));
     assert!(jobs.contains("`wait` prints what it wrote"));
     assert!(jobs.contains("jobs share this turn's capability calls"));
     assert!(jobs.contains("--result N"));
@@ -4858,7 +5225,8 @@ fn child_jobs_inherit_the_route_without_cutting_child_stdout() {
     assert_eq!(outcome.dropped_bytes, 0);
     let preview = invoker.jobs.output();
     assert!(preview.starts_with("Warning: truncated output (original token count: 75000)"));
-    let prefix = format!("[1]\n{preview}\n[see jobs --result 1]\n");
+    assert_eq!(outcome.stderr, "[1]\n");
+    let prefix = format!("{preview}\n[see jobs --result 1]\n");
     assert!(outcome.output.starts_with(prefix.as_bytes()));
     assert_eq!(outcome.output.len(), 50000 + prefix.len());
     assert_eq!(
@@ -5307,4 +5675,188 @@ printf '[%s]\n' "${a[@]}""#,
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
     assert_eq!(outcome.output, "[1]\n[first result]\n[old]\n[parent]");
     assert_eq!(invoker.jobs.output(), "[first result]\n[oldchild]\n[]");
+}
+
+#[test]
+fn command_runs_the_target_with_its_own_input_help_and_status() {
+    for (script, expected, status, calls) in [
+        ("echo() { printf mine; }; command echo hi", "hi", 0, 0),
+        ("command command false", "", 1, 0),
+        ("command -- echo ok", "ok", 0, 0),
+        ("command", "", 0, 0),
+        (
+            "command nosuch",
+            "dekopon-shell: nosuch: command not found",
+            127,
+            0,
+        ),
+        ("command echo --help", "echo: -n -e -E", 0, 0),
+        ("command echo '--help'", "--help", 0, 0),
+        (
+            "probe() { :; }; command probe --help",
+            PROBE_HELP.trim_end(),
+            0,
+            0,
+        ),
+        (
+            "printf hi | command probe upper -",
+            r#"{"text":"HI"}"#,
+            0,
+            1,
+        ),
+        (
+            "if command -v probe >/dev/null 2>&1; then echo yes; else echo no; fi",
+            "yes",
+            0,
+            0,
+        ),
+        ("command -v probe && type -t probe", "probe\nfile", 0, 0),
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.output, expected, "{script}");
+        assert_eq!(outcome.exit_code.get(), status, "{script}");
+        assert_eq!(outcome.capability_calls, calls, "{script}");
+    }
+}
+
+#[test]
+fn numbering_a_log_fits_the_default_pipeline_budget() {
+    let log = "x\n".repeat(30_000);
+    let excerpt = (40..=60)
+        .map(|n| format!("{n:>6}\tx"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (pipeline, expected) in [
+        ("cat -n f | wc -l", "30000"),
+        ("nl f | wc -l", "30000"),
+        ("nl f | sed -n '40,60p'", excerpt.as_str()),
+    ] {
+        let result = run(&format!("printf '{log}' > f; {pipeline}"));
+        assert_eq!(
+            result.exit_code,
+            ExitCode::SUCCESS,
+            "{pipeline}: {result:?}"
+        );
+        assert_eq!(result.output, expected, "{pipeline}");
+    }
+}
+
+#[test]
+fn nl_and_tr_transform_piped_characters() {
+    for (script, expected) in [
+        (r"printf 'a\n\nb\n' | nl", "     1\ta\n       \n     2\tb"),
+        (
+            r"printf 'a\n\nb\n' | nl -ba -w2 -s': '",
+            " 1: a\n 2: \n 3: b",
+        ),
+        (
+            r"printf 'a\n\nb\n' | nl -v10 -i5 -nrz -w4",
+            "0010\ta\n     \n0015\tb",
+        ),
+        (
+            r"printf 'a\n \nb' | nl -b t -n ln -w 2 -s '>' -i -1 | sed -n '2,3p'",
+            "0 > \n-1>b",
+        ),
+        (
+            r"printf 'a\n\n' | nl -bn -w1 -s'::' | tr ' ' _",
+            "___a\n___",
+        ),
+        (r"printf 'a\nb' | nl -nrn -w3 -s '' -v -1", " -1a\n  0b"),
+        ("printf hello | tr a-z A-Z", "HELLO"),
+        ("printf '+/8=' | tr '+/' '-_'", "-_8="),
+        ("printf ab | tr ab '-d'", "-d"),
+        ("printf ab | tr ab '--'", "--"),
+        ("printf hello | tr -d l", "heo"),
+        (r"printf 'a   b' | tr -s ' ' '\n'", "a\nb"),
+        (r"printf 'x12\n3a' | tr -cd '0-9\n'", "12\n3"),
+        ("printf abcd | tr abc x", "xxxd"),
+        ("printf abcd | tr -t abc x", "xbcd"),
+        ("printf ab | tr -t aba xy", "xy"),
+        ("printf ab | tr aba xyz", "zy"),
+        ("printf 'aBz1' | tr '[:lower:]' '[:upper:]'", "ABZ1"),
+        ("printf café | tr é e", "cafe"),
+        (r"printf 'a,b' | tr ',' '\n'", "a\nb"),
+        (r"printf 'a\t\r\\' | tr '\141\t\r\\' 1234", "1234"),
+        ("printf 'aaxxaa' | tr -ds x a", "a"),
+        ("printf aaabb | tr -s a", "abb"),
+        ("printf aaabb | tr -Cs a", "aaab"),
+        ("printf abca | tr -C a x", "axxa"),
+        (r"printf abc | tr -ct '\000-\141' x", "axc"),
+        (r"printf 'a \t b' | tr -d '[:space:]'", "ab"),
+        ("printf abc | tr a b | wc -c", "3"),
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.output, expected, "{script}");
+        assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{script}");
+        assert_eq!(outcome.capability_calls, 0, "{script}");
+    }
+}
+
+#[test]
+fn tr_names_the_invalid_set_or_extra_operand() {
+    for (script, expected) in [
+        ("tr z-a x", "tr: backwards range z-a in SET1, use a-z"),
+        ("tr a z-a", "tr: backwards range z-a in SET2, use a-z"),
+        ("tr", "tr: missing SET1, try `tr a b`"),
+        (
+            "tr a",
+            "tr: missing SET2, try `tr a b`, `tr -d a` or `tr -s a`",
+        ),
+        ("tr a ''", "tr: empty SET2, use `tr -d SET1` to delete"),
+        (
+            "tr a b notes.txt",
+            "tr: extra operand notes.txt: tr reads its input from a pipe, as in `cat notes.txt | tr a b`",
+        ),
+        (
+            "tr a b -s",
+            "tr: extra operand -s: tr reads its input from a pipe, as in `cat notes.txt | tr a b`",
+        ),
+        (
+            "tr '[=c=]' x",
+            "tr: unsupported [=c=] in SET1, list the characters explicitly",
+        ),
+        (
+            r"tr a '[\n*2]'",
+            r"tr: unsupported [\n*2] in SET2, list the characters explicitly",
+        ),
+        (
+            "tr a '[x*2]'",
+            "tr: unsupported [x*2] in SET2, list the characters explicitly",
+        ),
+        (
+            "tr '[:bogus:]' a",
+            "tr: unknown class [:bogus:] in SET1, try [:alpha:]",
+        ),
+        (
+            "tr a '[:upper:]'",
+            "tr: in SET2 use literal characters or align [:lower:] and [:upper:] with SET1",
+        ),
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
+        assert_eq!(outcome.output, expected, "{script}");
+        assert_eq!(outcome.capability_calls, 0);
+    }
+}
+
+#[test]
+fn unsupported_numbering_translation_and_lookup_flags_fail_before_any_call() {
+    for (script, cause) in [
+        ("nl -b pabc", "pabc"),
+        ("nl -l 2", "-l"),
+        ("nl -h a", "-h"),
+        ("nl -f a", "-f"),
+        ("nl -d xx", "-d"),
+        ("nl -w0", "-w"),
+        ("nl -n bad", "bad"),
+        ("tr -x a b", "-x"),
+        ("type -a probe", "-a"),
+        ("command -V probe", "-V"),
+        ("command -p probe", "-p"),
+    ] {
+        let outcome = run(script);
+        assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}: {outcome:?}");
+        assert!(outcome.output.contains(cause), "{script}: {outcome:?}");
+        assert_eq!(outcome.capability_calls, 0);
+    }
 }

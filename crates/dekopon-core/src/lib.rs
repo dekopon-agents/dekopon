@@ -54,7 +54,9 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use thiserror::Error;
 
 pub use accept::{ACCEPT_BACKOFF_MS, MAX_ACCEPT_BACKOFF_MS, retryable_accept_error};
-pub use attribute::{BoundedDisplay, MAX_ATTRIBUTE_BYTES, bounded_attribute, bounded_display};
+pub use attribute::{
+    BoundedDisplay, MAX_ATTRIBUTE_BYTES, bounded_attribute, bounded_display, display_with_limit,
+};
 pub use backoff::Backoff;
 #[cfg(feature = "cli")]
 pub use cli_error::render_cli_error;
@@ -63,7 +65,7 @@ pub use diagnostics::{
     error_chain,
 };
 #[doc(hidden)]
-pub use event::{EventMessage, is_event_name};
+pub use event::is_event_name;
 pub use failure::{MAX_FAILURE_CODE_BYTES, MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail};
 pub use http_error::HttpErrorCode;
 pub use redaction::{REDACTION_MARKER, Redacted, redaction_marker, serialize_exposed};
@@ -80,11 +82,11 @@ pub use subject::{
     SubjectScope,
 };
 pub use task::{TaskOutcome, install_panic_hook};
-pub use trace::{TraceId, TraceIdError};
+pub use trace::{SpanOutcome, TraceId, TraceIdError};
 #[cfg(unix)]
 pub use trusted_file::{
     AncestorOwners, AncestorPolicy, FileHygieneError, FileTier, check_trusted_ancestors,
-    check_trusted_metadata, read_trusted_file,
+    check_trusted_metadata, read_trusted_file, read_trusted_file_with_handle,
 };
 pub use usage::{CallUsage, Effort};
 pub use vm::{VM_SESSION_HEADER, VmSession};
@@ -121,11 +123,11 @@ pub const PROVIDER_COMPONENT_EXTENSION: &str = "wasm";
 
 pub const RESERVED_COMMAND_WORDS: &[&str] = &[
     ".", ":", "[", "[[", "]]", "ask", "awk", "base64", "bash", "bg", "break", "cap", "case", "cat",
-    "continue", "cut", "declare", "do", "done", "echo", "elif", "else", "esac", "eval", "exec",
-    "exit", "export", "false", "fg", "fi", "for", "function", "grep", "head", "if", "in", "jobs",
-    "jq", "kill", "local", "printf", "progress", "read", "return", "sed", "select", "set", "sh",
-    "shift", "sleep", "sort", "source", "tail", "test", "then", "trap", "true", "uniq", "unset",
-    "until", "wait", "wake", "wc", "while", "xargs",
+    "command", "continue", "cut", "declare", "do", "done", "echo", "elif", "else", "esac", "eval",
+    "exec", "exit", "export", "false", "fg", "fi", "for", "function", "grep", "head", "if", "in",
+    "jobs", "jq", "kill", "local", "nl", "printf", "progress", "read", "record", "return", "sed",
+    "select", "set", "sh", "shift", "sleep", "sort", "source", "tail", "test", "then", "tr",
+    "trap", "true", "type", "uniq", "unset", "until", "wait", "wake", "wc", "while", "xargs",
 ];
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -156,6 +158,17 @@ pub enum IdentifierError {
     },
     #[error("{kind} identifier contains adjacent separators at byte {index}")]
     AdjacentSeparators { kind: &'static str, index: usize },
+}
+
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(char::from(DIGITS[(byte >> 4) as usize]));
+        output.push(char::from(DIGITS[(byte & 0x0f) as usize]));
+    }
+    output
 }
 
 fn is_edge_character(character: char) -> bool {
@@ -306,6 +319,8 @@ identifier!(
     "principal",
     "A validated authenticated principal identifier."
 );
+identifier!(ToolSetName, "tool set", "A named set of tools.");
+identifier!(RoomName, "room", "A named conversation.");
 identifier!(GroupId, "group", "A validated principal group identifier.");
 identifier!(MemoryName, "memory", "A validated memory name.");
 
@@ -314,6 +329,31 @@ identifier!(MemoryName, "memory", "A validated memory name.");
 pub struct SecretDrn(String);
 
 impl SecretDrn {
+    pub fn parse_entry(mut value: String) -> Result<Self, SecretDrnError> {
+        value.make_ascii_lowercase();
+        validate_secret_drn(value.strip_suffix("/*").unwrap_or(&value), value.len())?;
+        Ok(Self(value))
+    }
+
+    #[must_use]
+    pub fn family_prefix(&self) -> Option<&str> {
+        self.0.strip_suffix("/*")
+    }
+
+    #[must_use]
+    pub fn role<'a>(&self, requested: &'a Self) -> Option<&'a str> {
+        requested
+            .as_str()
+            .strip_prefix(self.family_prefix()?)?
+            .strip_prefix('/')
+    }
+
+    pub fn parents(&self) -> impl Iterator<Item = Self> + '_ {
+        self.0
+            .match_indices('/')
+            .map(|(end, _)| Self(self.0[..end].to_owned()))
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -339,7 +379,7 @@ impl TryFrom<String> for SecretDrn {
 
     fn try_from(mut value: String) -> Result<Self, Self::Error> {
         value.make_ascii_lowercase();
-        validate_secret_drn(&value)?;
+        validate_secret_drn(&value, value.len())?;
         Ok(Self(value))
     }
 }
@@ -353,14 +393,14 @@ impl<'de> Deserialize<'de> for SecretDrn {
     }
 }
 
-fn validate_secret_drn(value: &str) -> Result<(), SecretDrnError> {
-    if value.len() > MAX_SECRET_DRN_LENGTH {
+fn validate_secret_drn(concrete: &str, length: usize) -> Result<(), SecretDrnError> {
+    if length > MAX_SECRET_DRN_LENGTH {
         return Err(SecretDrnError::TooLong {
-            length: value.len(),
+            length,
             maximum: MAX_SECRET_DRN_LENGTH,
         });
     }
-    let path = value
+    let path = concrete
         .strip_prefix("drn:secret:")
         .ok_or(SecretDrnError::Malformed)?;
     if path
@@ -418,12 +458,29 @@ impl fmt::Debug for SecretBytes {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageInterface {
+    DurableFiles,
+    Workspace,
+}
+
+impl fmt::Display for StorageInterface {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::DurableFiles => "durable-files",
+            Self::Workspace => "workspace",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SecretSinkKind {
     HttpBearer,
     HttpBasic,
     HttpBot,
     HttpHeader,
+    AwsSigV4,
     VmPrecondition,
     VmEgressProfile,
     #[serde(rename = "none")]
@@ -437,6 +494,7 @@ impl fmt::Display for SecretSinkKind {
             Self::HttpBasic => "httpBasic",
             Self::HttpBot => "httpBot",
             Self::HttpHeader => "httpHeader",
+            Self::AwsSigV4 => "awsSigV4",
             Self::VmPrecondition => "vmPrecondition",
             Self::VmEgressProfile => "vmEgressProfile",
             Self::Nothing => "none",
@@ -459,6 +517,11 @@ pub enum SecretUseProposal {
     },
     HttpHeader {
         secret: SecretDrn,
+    },
+    AwsSigV4 {
+        secret: SecretDrn,
+        service: String,
+        region: String,
     },
     VmPreconditions {
         secret: SecretDrn,
@@ -488,6 +551,11 @@ enum SentSecretUse {
     HttpHeader {
         secret: SecretDrn,
     },
+    AwsSigV4 {
+        secret: SecretDrn,
+        service: String,
+        region: String,
+    },
     VmPreconditions {
         secret: Option<SecretDrn>,
         preconditions: Vec<VmPrecondition>,
@@ -501,6 +569,15 @@ impl From<SentSecretUse> for SecretUseProposal {
             SentSecretUse::HttpBasic { secret, username } => Self::HttpBasic { secret, username },
             SentSecretUse::HttpBot { secret } => Self::HttpBot { secret },
             SentSecretUse::HttpHeader { secret } => Self::HttpHeader { secret },
+            SentSecretUse::AwsSigV4 {
+                secret,
+                service,
+                region,
+            } => Self::AwsSigV4 {
+                secret,
+                service,
+                region,
+            },
             SentSecretUse::VmPreconditions {
                 secret: Some(secret),
                 preconditions,
@@ -533,6 +610,7 @@ impl SecretUseProposal {
             | Self::HttpBasic { secret, .. }
             | Self::HttpBot { secret }
             | Self::HttpHeader { secret }
+            | Self::AwsSigV4 { secret, .. }
             | Self::VmPreconditions { secret, .. } => Some(secret),
             Self::VmPreconditionsWithDefault { .. } => None,
         }
@@ -544,6 +622,11 @@ impl SecretUseProposal {
             Self::HttpBasic { secret, username } => (secret, SecretUseForm::HttpBasic { username }),
             Self::HttpBot { secret } => (secret, SecretUseForm::HttpBot),
             Self::HttpHeader { secret } => (secret, SecretUseForm::HttpHeader),
+            Self::AwsSigV4 {
+                secret,
+                service,
+                region,
+            } => (secret, SecretUseForm::AwsSigV4 { service, region }),
             Self::VmPreconditions {
                 secret,
                 preconditions,
@@ -568,6 +651,7 @@ pub enum SecretUseForm {
     HttpBasic { username: String },
     HttpBot,
     HttpHeader,
+    AwsSigV4 { service: String, region: String },
     VmPreconditions { preconditions: Vec<VmPrecondition> },
 }
 
@@ -581,6 +665,7 @@ impl SecretUse {
             SecretUseForm::HttpBasic { .. } => SecretSinkKind::HttpBasic,
             SecretUseForm::HttpBot => SecretSinkKind::HttpBot,
             SecretUseForm::HttpHeader => SecretSinkKind::HttpHeader,
+            SecretUseForm::AwsSigV4 { .. } => SecretSinkKind::AwsSigV4,
         }
     }
 
@@ -591,6 +676,7 @@ impl SecretUse {
             SecretUseForm::HttpBearer
             | SecretUseForm::HttpBot
             | SecretUseForm::HttpHeader
+            | SecretUseForm::AwsSigV4 { .. }
             | SecretUseForm::VmPreconditions { .. } => None,
         }
     }
@@ -625,21 +711,6 @@ pub enum Actor {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "PascalCase")]
-pub enum RiskLevel {
-    Low,
-    Medium,
-    High,
-    Critical,
-}
-
-impl fmt::Display for RiskLevel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{self:?}")
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "PascalCase")]
 pub enum AgentStatus {
     Disabled,
     Pending,
@@ -655,9 +726,7 @@ impl fmt::Display for AgentStatus {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AgentId, IdentifierError, RiskLevel, SecretDrn, SecretSinkKind, SecretUseProposal,
-    };
+    use super::{AgentId, IdentifierError, SecretDrn, SecretSinkKind, SecretUseProposal};
 
     #[test]
     fn accepts_portable_identifiers() {
@@ -692,11 +761,6 @@ mod tests {
         let error = serde_json::from_str::<AgentId>(r#""not valid""#)
             .expect_err("whitespace must be rejected");
         assert!(error.to_string().contains("invalid character"));
-    }
-
-    #[test]
-    fn display_is_stable() {
-        assert_eq!(RiskLevel::High.to_string(), "High");
     }
 
     #[test]
@@ -796,6 +860,7 @@ mod tests {
             serde_json::json!({ "kind": "httpBasic", "username": "user-a" }),
             serde_json::json!({ "kind": "httpBot" }),
             serde_json::json!({ "kind": "httpHeader" }),
+            serde_json::json!({ "kind": "awsSigV4", "service":"s3", "region":"us-east-1" }),
             serde_json::json!({ "kind": "vmPreconditions" }),
         ] {
             assert!(

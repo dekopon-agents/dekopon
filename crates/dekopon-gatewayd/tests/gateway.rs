@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -149,25 +150,20 @@ fn gateway_config_with(
                 "server": "acme",
                 "bot": "udekopon",
                 "indicators": {
-                    "mode": "native",
                     "reaction": {"working": "on", "seen": "on"},
-                    "progress": "message",
-                    "stream": stream,
-                    "cancelButton": progress_detail != "off" || stream,
-                    "keepAlive": {"atSeconds": [15, 45], "everySeconds": 60, "max": 10}
+                    "stream": stream
                 }
             }
         ],
         "fauxlack": {"socketPath": directory.join(SOCKET), "servers": team["servers"]},
         "stopWords": ["stop", "cancel"],
-        "models": [{
-            "name": "mock",
+        "models": {"mock": {
             "kind": "openaiCompatible",
             "endpoint": model_endpoint,
             "model": "test-model",
             "timeoutMs": 30_000,
             "classes": ["reasoning"]
-        }],
+        }},
         "routes": [{
             "transport": "dev",
             "conversation": {"kind": ["directMessage"]},
@@ -597,12 +593,11 @@ impl Audit {
     }
 
     async fn wait_for_gateway_event(&self, event: &str) -> bool {
-        let rendered = format!("\"{event}\"");
         for _ in 0..3_000 {
             if self
                 .records()
                 .iter()
-                .any(|record| has(record, "event", &rendered))
+                .any(|record| has(record, "message", event))
             {
                 return true;
             }
@@ -654,6 +649,7 @@ struct Fixture {
     model_requests: Arc<AtomicUsize>,
     model_prompts: Arc<Mutex<Vec<Value>>>,
     model_authorizations: Arc<Mutex<Vec<Option<String>>>>,
+    _webhook_port: Option<tokio::net::TcpSocket>,
 }
 
 impl Fixture {
@@ -787,31 +783,6 @@ impl ModelHold {
 }
 
 #[derive(Default)]
-enum Indicators {
-    #[default]
-    Transport,
-    RouteSeenOnly,
-    Off,
-}
-
-impl Indicators {
-    fn configure(&self, config: &mut Value) {
-        match self {
-            Self::Transport => return,
-            Self::RouteSeenOnly => {
-                config["routes"][0]["indicators"] =
-                    json!({"mode": "native", "reaction": {"seen": "on"}});
-            }
-            Self::Off => {}
-        }
-        config["transports"][0]
-            .as_object_mut()
-            .expect("transport")
-            .remove("indicators");
-    }
-}
-
-#[derive(Default)]
 struct Timing {
     subscriptions: Option<subscriptions::Settings>,
     wakes: Option<Vec<Value>>,
@@ -821,16 +792,13 @@ struct Timing {
     fauxlack_memory: bool,
     asset_grant: Option<dekopon_capability::AssetConstraints>,
     jobs: bool,
-    local_subjects: Option<&'static [&'static str]>,
     spawn_provider: Option<PathBuf>,
     route_conversation: Option<Value>,
     grant_progress: Option<bool>,
-    indicators: Indicators,
     fetch_host: Option<String>,
     script_timeout_ms: Option<u64>,
     steering: Option<&'static str>,
     shutdown_grace_ms: Option<u64>,
-    keep_alive: Option<Value>,
     max_concurrent_sessions: Option<usize>,
     token_budget: Option<u64>,
     max_duration_ms: Option<u64>,
@@ -855,14 +823,32 @@ async fn boot_in(
     .await
 }
 
-fn configure_gateway_actions(
-    broker: &mut Value,
-    policies: &mut String,
-    wakes: bool,
-    progress: Option<bool>,
-) {
+fn configure_gh(config: &mut Value, policies: &mut String, api: &str, capabilities: &[&str]) {
+    config["providers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(provider("gh")));
+    config["providerSettings"]["gh"] = json!({"baseUrl":format!("{api}/api/v3")});
+    let authority = reqwest::Url::parse(api).unwrap().authority().to_owned();
+    config["capabilities"]["gh"] = json!({
+        "constraints":{"timeoutMs":30000,"http":{"allowedHosts":[authority],"allowedMethods":["GET"],"maxRequests":1,"maxRequestBytes":16384,"maxResponseBytes":65536,"allowPlaintextLoopback":true}},
+        "capabilities": {}
+    });
+    for capability in capabilities {
+        config["capabilities"]["gh"]["capabilities"][*capability] = json!({});
+        for principal in ["alice", "team"] {
+            policies.push_str(&format!(r#"
+@id("{capability}-{principal}")
+permit(principal == Dekopon::Principal::"{principal}", action == Dekopon::Action::"{capability}", resource == Dekopon::Provider::"gh") when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
+"#));
+        }
+    }
+}
+
+fn configure_gateway_actions(broker: &mut Value, policies: &mut String, timing: &Timing) {
     let mut actions = Vec::new();
-    if wakes {
+    let progress = timing.grant_progress;
+    if timing.wakes.is_some() || timing.subscriptions.is_some() {
         actions.extend([
             "schedule-wake",
             "watch",
@@ -871,6 +857,8 @@ fn configure_gateway_actions(
             "list-wakes",
             "cancel-wake",
             "subscribe",
+            "follow",
+            "follow-comments",
             "list-subscriptions",
             "cancel-subscription",
             "check-watch",
@@ -889,14 +877,76 @@ fn configure_gateway_actions(
         .push(json!(provider("gateway-actions")));
     let mut capabilities = serde_json::Map::new();
     for name in actions {
+        let condition = match (&timing.subscriptions, name) {
+            (Some(settings), "subscribe") => settings.subscribe,
+            (Some(settings), "follow") => settings.follow,
+            (Some(settings), "deliver-wake") => settings.deliver,
+            _ => "true",
+        };
         let id = format!("gateway-actions.{name}");
         capabilities.insert(id.clone(), json!({}));
         use std::fmt::Write as _;
         writeln!(policies, r#"
 @id("fixture-{name}")
 permit(principal, action == Dekopon::Action::"{id}", resource == Dekopon::Provider::"gateway-actions")
-when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
+when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" && ({condition}) }};
 "#).unwrap();
+    }
+    if let Some(settings) = &timing.subscriptions {
+        if settings.route_events.is_some() {
+            broker["identities"][0]["attestor"]["namespaces"]
+                .as_array_mut()
+                .unwrap()
+                .extend([
+                    json!("drn:github:repo:acme:*"),
+                    json!("drn:github:repo-id::*"),
+                ]);
+            broker["principals"]["widget"] =
+                json!({"subjects":["drn:github:repo:acme:widget"],"use":["triage"]});
+            broker["toolSets"]["triage"] =
+                json!({"agents":["triage"],"actions":["cli-probe.upper"]});
+            policies.push_str(r#"
+@id("widget-triage")
+permit(principal == Dekopon::Principal::"widget", action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"triage");
+@id("widget-read")
+permit(principal == Dekopon::Principal::"widget", action == Dekopon::Action::"cli-probe.upper", resource == Dekopon::Provider::"cli-probe") when { context.agent == "triage" };
+"#);
+        }
+        broker["identities"][0]["attestor"]["namespaces"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!("drn:github:user::*"), json!("drn:github:user-id::*")]);
+        if settings.register_visitor {
+            broker["principals"]["bob"]["subjects"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("drn:github:user-id::923"));
+        }
+        broker["principals"][settings.writer]["use"] = broker["principals"]["bob"]["use"].clone();
+        broker["principals"][settings.writer]["subjects"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("drn:github:user-id::42424242"));
+        broker["principals"]["bob"]["subjects"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("drn:github:user::oldname"));
+        broker["principals"]["alice"]["subjects"]
+            .as_array_mut()
+            .unwrap()
+            .extend([
+                json!("drn:github:user::alice"),
+                json!("drn:github:user-id::12121212"),
+            ]);
+        policies.push_str(settings.policy);
+        if let Some(api) = &settings.github_api {
+            configure_gh(
+                broker,
+                policies,
+                api,
+                &["gh.branch.read", "gh.content.read"],
+            );
+        }
     }
     if progress == Some(false) {
         policies.push_str(
@@ -917,9 +967,6 @@ fn fixture_broker(directory: &Path, uid: u32, timing: &Timing) -> (Value, String
         broker_document["providers"][0] = json!(component);
         broker_document["capabilities"]["cli-probe"]["capabilities"]["cli-probe.write"] = json!({});
         policies = policies.replace("cli-probe.upper", "cli-probe.write");
-    }
-    if timing.local_subjects.is_some() {
-        local::configure_broker(&mut broker_document);
     }
     if !timing.fauxlack_servers.is_empty() {
         fauxlack::configure_broker(
@@ -956,13 +1003,15 @@ permit(principal, action == Dekopon::Action::"http-probe.fetch", resource == Dek
 when {{ context.via == "{GATEWAY_PRINCIPAL}" && context.agent == "{AGENT}" }};
 "#));
     }
-    let wakes = timing.wakes.is_some() || timing.subscriptions.is_some();
-    configure_gateway_actions(
-        &mut broker_document,
-        &mut policies,
-        wakes,
-        timing.grant_progress,
-    );
+    configure_gateway_actions(&mut broker_document, &mut policies, timing);
+    if timing.fauxlack.is_some() {
+        for entry in broker_document["providers"].as_array_mut().unwrap() {
+            let source = Path::new(entry.as_str().unwrap());
+            let private = directory.join(source.file_name().unwrap());
+            write_owner_only(&private, &fs::read(source).expect("provider fixture"));
+            *entry = json!(private);
+        }
+    }
     (broker_document, policies)
 }
 
@@ -1065,9 +1114,6 @@ async fn boot_with(
             "meters": [{"kind": "rolling", "limit": limit, "period": "5h"}]
         }}});
     }
-    if let Some(subjects) = timing.local_subjects {
-        local::configure_gateway(&directory.path().join(SOCKET), subjects, &mut config);
-    }
     if timing.fauxlack.is_some() {
         undeclare_fauxlack(&mut config);
     }
@@ -1088,14 +1134,7 @@ async fn boot_with(
             config["sessions"]["wakes"]["minWatchIntervalMs"] = json!(4_000);
         }
     }
-    if let Some(keep_alive) = &timing.keep_alive {
-        config["transports"][0]["indicators"]["keepAlive"] = keep_alive.clone();
-    }
-    if timing.grant_progress.is_some() {
-        config["transports"][0]["indicators"]["progress"] = json!("off");
-    }
     configure_limits(&mut config["routes"][0], timing);
-    timing.indicators.configure(&mut config);
     write_owner_only(
         &gateway_path,
         &serde_json::to_vec(&config).expect("gateway config serializes"),
@@ -1126,7 +1165,10 @@ async fn boot_with(
     }
     if let Some(chat) = &timing.fauxlack {
         for server in &timing.fauxlack_servers {
-            chat.server(server).attached("udekopon").await;
+            chat.server(server)
+                .attached("udekopon")
+                .await
+                .expect("fauxlack bot attached");
         }
     }
 
@@ -1140,6 +1182,7 @@ async fn boot_with(
         model_requests,
         model_prompts,
         model_authorizations,
+        _webhook_port: None,
     }
 }
 
@@ -1274,6 +1317,7 @@ async fn an_unsent_gateway_job_leg_survives_a_broker_restart_and_a_fresh_connect
         model_requests,
         model_prompts,
         model_authorizations: _,
+        _webhook_port: _,
     } = fixture;
     let socket = directory.path().join(SOCKET);
     let asking = tokio::task::spawn_blocking({
@@ -1568,7 +1612,7 @@ async fn a_stop_word_cancels_the_session_running_in_that_conversation() {
     let stopping =
         tokio::task::spawn_blocking(move || post(&socket, "alice", "dalice", None, "stop"));
     let cancelled = audit
-        .wait_for_gateway_event("gateway_session_stop_requested")
+        .wait_for_gateway_event("gateway.session.stop.requested")
         .await;
     assert!(
         cancelled,
@@ -1578,7 +1622,7 @@ async fn a_stop_word_cancels_the_session_running_in_that_conversation() {
     let requested = audit
         .records()
         .into_iter()
-        .find(|record| has(record, "event", "\"gateway_session_stop_requested\""))
+        .find(|record| has(record, "message", "gateway.session.stop.requested"))
         .unwrap_or_else(|| panic!("the recorded stop is readable: {:?}", audit.records()));
     assert!(
         has(&requested, "via", "\"stop-reply\""),
@@ -1679,7 +1723,7 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
             .contains(event)
     };
     tokio::time::timeout(Duration::from_secs(60), async {
-        while !logged("gateway_transport_connected") || UnixStream::connect(&healthy).is_err() {
+        while !logged("gateway.transport.connected") || UnixStream::connect(&healthy).is_err() {
             assert!(
                 child.0.try_wait().expect("child status").is_none(),
                 "gateway must stay alive during recovery"
@@ -1696,7 +1740,7 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
     assert_eq!(reply, "Healthy transport answered.");
 
     tokio::time::timeout(Duration::from_secs(60), async {
-        while !logged("gateway_transport_recovering") {
+        while !logged("gateway.transport.recovering") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1704,7 +1748,7 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
     .expect("the peer reports that it is recovering");
     refusing.store(true, Ordering::SeqCst);
     tokio::time::timeout(Duration::from_secs(60), async {
-        while !logged("gateway_transport_down") {
+        while !logged("gateway.transport.down") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1740,7 +1784,7 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
     .expect("a refused chat with no peer exits promptly");
     assert_eq!(status.code(), Some(1));
     let logs = fs::read_to_string(log_path).expect("subprocess logs");
-    for event in ["gateway_stopped", "gateway_exit", "transport-failed"] {
+    for event in ["gateway.stopped", "gateway.exit", "transport-failed"] {
         assert!(logs.contains(event), "missing {event}: {logs}");
     }
     fixture.shutdown().await;
@@ -1749,17 +1793,14 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
 #[path = "gateway/budgets.rs"]
 mod budgets;
 
-#[path = "gateway/chat.rs"]
-mod chat;
-
 #[path = "gateway/env_file.rs"]
 mod env_file;
 
 #[path = "gateway/fauxlack.rs"]
 mod fauxlack;
 
-#[path = "gateway/local.rs"]
-mod local;
+#[path = "gateway/progress.rs"]
+mod progress;
 
 #[path = "gateway/pretend.rs"]
 mod pretend;

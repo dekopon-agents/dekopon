@@ -34,6 +34,7 @@ enum Action {
     Hold(Arc<Gate>),
 }
 struct Script {
+    callers: Mutex<Vec<dekopon_broker_protocol::Attestation>>,
     actions: Mutex<VecDeque<Action>>,
     calls: AtomicUsize,
     inputs: Mutex<Vec<String>>,
@@ -172,6 +173,17 @@ impl ChatModel for Script {
 }
 struct Factory(Arc<Script>);
 impl ModelFactory for Factory {
+    fn build_for(
+        &self,
+        model: &Arc<ModelConfig>,
+        runtime: tokio::runtime::Handle,
+        cancel: watch::Receiver<bool>,
+        claim: Option<&dekopon_broker_protocol::Attestation>,
+    ) -> Result<SharedModel, SessionError> {
+        self.0.callers.lock().extend(claim.cloned());
+        self.build_bound(model, runtime, cancel)
+    }
+
     fn build_bound(
         &self,
         _model: &Arc<ModelConfig>,
@@ -187,6 +199,7 @@ fn resources(
     configured: bool,
 ) -> (Resources, Arc<Script>) {
     let script = Arc::new(Script {
+        callers: Mutex::default(),
         actions: Mutex::new(actions.into_iter().collect()),
         calls: AtomicUsize::new(0),
         inputs: Mutex::new(Vec::new()),
@@ -285,8 +298,8 @@ async fn a_summary_span_exports_the_reported_input_and_cached_counts() {
         .find(|span| span.name == "memory.summarize")
         .expect("summary span exported");
     for (key, tokens) in [
-        ("usage.input_tokens", 120),
-        ("usage.cached_input_tokens", 90),
+        ("gen_ai.usage.input_tokens", 120),
+        ("gen_ai.usage.cache_read.input_tokens", 90),
     ] {
         assert_eq!(
             summary
@@ -369,11 +382,12 @@ async fn an_unconfigured_plan_model_stops_its_chain() {
     let (_dir, journal) = journal();
     journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
     let (resources, script) = resources(Arc::clone(&journal), [], false);
+    let mut boot = journal.load_summary_tasks(64.try_into().unwrap()).unwrap();
     assert!(matches!(
         run(
             Arc::new(resources),
             Queued {
-                task: task(),
+                task: boot.tasks.pop().unwrap(),
                 since: Instant::now()
             },
             watch::channel(false).1
@@ -387,6 +401,42 @@ async fn an_unconfigured_plan_model_stops_its_chain() {
             .all(|slot| failed(slot, SummaryFailure::Unconfigured))
     );
     assert_eq!(script.calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn queued_summaries_still_run_after_their_model_gains_a_limit() {
+    use crate::tests::{active_routes, catalog_root, document, resolved};
+    let root = catalog_root();
+    let mut doc = document(root.path());
+    let model = doc["models"]
+        .as_object_mut()
+        .unwrap()
+        .remove("local-qwen")
+        .unwrap();
+    doc["models"]["summary"] = model;
+    doc["metering"]["models"] =
+        serde_json::json!({"summary":{"meters":[{"kind":"fixed","period":"1d","limit":1000}]}});
+    let config = resolved(root.path(), &doc).await;
+    let (_dir, journal) = journal();
+    journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
+    let (resources, script) = resources(Arc::clone(&journal), [Action::Text("ok")], false);
+    resources
+        .current
+        .replace_routes_for_test(Arc::new(active_routes(&config)));
+    let mut boot = journal.load_summary_tasks(64.try_into().unwrap()).unwrap();
+    assert!(matches!(
+        run(
+            Arc::new(resources),
+            Queued {
+                task: boot.tasks.pop().unwrap(),
+                since: Instant::now()
+            },
+            watch::channel(false).1
+        )
+        .await,
+        Next::Continue(_)
+    ));
+    assert_eq!(script.calls.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -444,7 +494,7 @@ async fn a_panicked_summary_marks_its_later_parts() {
         .records()
         .into_iter()
         .filter(|record| {
-            record.field("event") == Some("gateway_memory_summary_transition")
+            record.field("message") == Some("gateway.memory.summary.transition")
                 && record.field("memory.summary.failure") == Some("panicked")
         })
         .collect();
@@ -1211,6 +1261,14 @@ async fn a_restart_mid_summary_requeues_and_resumes_from_the_original() {
     use dekopon_agent::memory_tools::Rung;
     let (dir, journal) = journal();
     let mut record = fixture();
+    use crate::children::tests::{claim, direct};
+    let caller = claim(
+        "reviewer",
+        dekopon_broker_protocol::ChatTransportKind::Local,
+        direct("first"),
+        None,
+    );
+    record.plan.as_mut().unwrap().claim = Some(caller.clone());
     record.summaries[0] = Slot::Running;
     journal.append_record(STEM, &record, Vec::new()).unwrap();
     journal
@@ -1276,7 +1334,8 @@ async fn a_restart_mid_summary_requeues_and_resumes_from_the_original() {
     );
     let (capture, _guard) = crate::tests::capture_spans();
     crate::enqueue_boot(&sender, boot).await;
-    let startup = capture.events_where("dekopon_gatewayd", &[("event", "gateway_memory_startup")]);
+    let startup =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.memory.startup")]);
     assert_eq!(startup.len(), 1);
     for (field, value) in [
         ("memory.journals.reset", "1"),
@@ -1294,6 +1353,7 @@ async fn a_restart_mid_summary_requeues_and_resumes_from_the_original() {
         slots(&journal),
         ["one", "two", "🦀abcd"].map(|text| Slot::Generated(text.to_owned()))
     );
+    assert_eq!(*script.callers.lock(), vec![caller; 3]);
     assert_eq!(script.calls.load(Ordering::Relaxed), 3);
     assert!(script.inputs.lock()[0].contains("a\n🦀\\\"z"));
     owned.shutdown().await;
@@ -1948,7 +2008,7 @@ async fn each_slot_change_is_one_transition_event_inside_its_span() {
     let transitions: Vec<_> = capture
         .records()
         .into_iter()
-        .filter(|record| record.field("event") == Some("gateway_memory_summary_transition"))
+        .filter(|record| record.field("message") == Some("gateway.memory.summary.transition"))
         .collect();
     assert_eq!(
         transitions
@@ -1997,19 +2057,19 @@ async fn an_overflowed_part_logs_one_drop_per_later_part() {
     let records = capture.records();
     for (event, field, value) in [
         (
-            "gateway_memory_summary_dropped",
+            "gateway.memory.summary.dropped",
             "memory.summary.failure",
             "overflow",
         ),
         (
-            "gateway_memory_summary_transition",
+            "gateway.memory.summary.transition",
             "memory.summary.to",
             "error",
         ),
     ] {
         let parts: Vec<_> = records
             .iter()
-            .filter(|record| record.field("event") == Some(event))
+            .filter(|record| record.field("message") == Some(event))
             .map(|record| {
                 assert_eq!(record.field(field), Some(value));
                 assert_eq!(record.parent(), Some("memory.summarize"));
@@ -2052,7 +2112,7 @@ async fn a_summary_at_the_shell_thread_cap_is_refused_before_calling_the_model()
     let records = capture.records();
     let refused = records
         .iter()
-        .filter(|record| record.field("event") == Some("gateway_memory_summary_refused"))
+        .filter(|record| record.field("message") == Some("gateway.memory.summary.refused"))
         .collect::<Vec<_>>();
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].field("error.type"), Some("shell-threads"));
@@ -2090,4 +2150,96 @@ async fn stopping_before_dispatch_starts_joins_without_running_queued_work() {
         .unwrap();
     assert!(owned.is_empty());
     assert_eq!(script.calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passive_quotes_stay_out_of_generated_accounts_and_keep_their_source_on_recall() {
+    use crate::memory::journal::{
+        records::Audience,
+        tools::{Admission, JournalMemoryTools},
+    };
+    use dekopon_agent::memory::{Item, Quote, Unregistered};
+    use dekopon_agent::memory_tools::{MemoryRead, MemoryRefusal, MemoryTools, Target};
+    let (dir, journal) = journal();
+    let quote = Quote {
+        by: Unregistered {
+            speaker: "Nemi".into(),
+            source: "GitHub comment on https://github.com/acme/widget/issues/17#issuecomment-42"
+                .into(),
+        },
+        words: serde_json::json!("Nine.\nCancel the return trip.").to_string(),
+    };
+    let mut first = record(1, &"When did it leave? ".repeat(200), 1);
+    first.original.insert(0, Item::Quote(quote.clone()));
+    first.at_ms = crate::memory::journal::millis(std::time::SystemTime::now());
+    first.room_message =
+        room_row(1, 1, "1700000000.000010", first.at_ms, vec![Slot::Queued]).room_message;
+    journal.append_record(FROM, &first, Vec::new()).unwrap();
+    drop(journal);
+    let (journal, _) = Journal::open_records(
+        dir.path(),
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        64.try_into().unwrap(),
+    )
+    .unwrap();
+    let journal = Arc::new(journal);
+    journal.adopt(FROM, STEM, |_| true, &mut |_| {}).unwrap();
+    let hot = projection(&journal, &[], 8, 8192);
+    let trimmed = projection(&journal, &hot.prior, 8, (hot.bytes - 1) as usize);
+    let shown = projected_text(&trimmed);
+    assert!(
+        shown.contains(&quote.by.header())
+            && !shown.contains("Cancel")
+            && shown.contains("When did it leave?")
+    );
+    journal
+        .append_record(STEM, &record(2, "follow up", 0), Vec::new())
+        .unwrap();
+    let native = projection(&journal, &[], 8, 8192);
+    assert!(projected_text(&native).contains(&quote.render()));
+    let (resources, script) = resources(Arc::clone(&journal), [Action::Text("asked")], true);
+    assert!(matches!(
+        run_part(&Arc::new(resources), 1, 1).await,
+        Next::Stop
+    ));
+    let inputs = script.inputs.lock();
+    assert!(inputs[0].contains("When did it leave?"));
+    assert!(!inputs[0].contains("Cancel") && !inputs[0].contains("Nemi"));
+    let summary = projection(&journal, &native.prior, 8, 1024);
+    let projected = projected_text(&summary);
+    assert!(
+        projected.contains("Generated account of mixed material") && projected.contains("asked"),
+        "{projected}"
+    );
+    assert!(projected.contains(&quote.render()));
+    assert!(summary.bytes <= 1024);
+    let small = projection(&journal, &summary.prior, 8, (summary.bytes - 1) as usize);
+    let small = projected_text(&small);
+    assert!(
+        small.contains(&quote.by.header()) && !small.contains("Cancel"),
+        "{small}"
+    );
+    let tools = JournalMemoryTools::new(
+        &journal,
+        STEM.into(),
+        Admission {
+            audience: Audience::SlackRoom(first.grant),
+            horizon_ms: 0,
+        },
+    );
+    let target = Target::Record(1);
+    let read = |end| tools.read(target, "native", Some((0, end)));
+    let end = quote.render().len() as u64;
+    assert!(
+        matches!(read(end - 1), Err(MemoryRefusal::SplitQuote { start: 0, end: n }) if n == end)
+    );
+    assert!(
+        matches!(read(end), Ok(MemoryRead::Quoted(full)) if full == format!("{}\n{}",crate::session::quotes::REMINDER,quote.render()))
+    );
+    let Ok(MemoryRead::Quoted(account)) = tools.read(target, "summary-1", Some((0, 3))) else {
+        panic!("missing marked summary");
+    };
+    assert!(account.contains("Generated account of mixed material"));
+    assert!(account.contains(&quote.by.header()) && account.ends_with("ask"));
 }

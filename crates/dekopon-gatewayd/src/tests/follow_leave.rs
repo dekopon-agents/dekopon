@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test(flavor = "current_thread")]
-async fn worked_follow_final_step_decline_warns_without_leaving_or_refreshing() {
+async fn an_unanswered_call_before_leave_warns_without_leaving_or_refreshing() {
     let directory = temporary();
     let journal_dir = temporary();
     let (capture, _guard) = capture_spans();
@@ -10,7 +10,6 @@ async fn worked_follow_final_step_decline_warns_without_leaving_or_refreshing() 
         "capability": {
             "id": "dekopon-provider-follow.leave",
             "description": "Leave the followed conversation",
-            "effect": "local-write", "risk": "Low",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         }
     }))
@@ -23,8 +22,7 @@ async fn worked_follow_final_step_decline_warns_without_leaving_or_refreshing() 
                 vec!["probe".into(), "follow".into()],
                 BTreeMap::new(),
             ),
-            upper_proposal("hi"),
-            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
+            ResponseEnvelope::error("internal", "lost"),
             invoked("dekopon-provider-follow.leave", json!({})),
             ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
         ],
@@ -106,7 +104,7 @@ async fn worked_follow_final_step_decline_warns_without_leaving_or_refreshing() 
     let failed = capture.events_where(
         "dekopon_gatewayd",
         &[
-            ("event", "gateway_session_failed"),
+            ("message", "gateway.session.failed"),
             ("error.type", "unreported-capability-work"),
         ],
     );
@@ -164,7 +162,6 @@ async fn successful_leave_removes_the_ticket_only_after_the_farewell_is_delivere
         "capability": {
             "id": "dekopon-provider-follow.leave",
             "description": "Leave the followed conversation",
-            "effect": "local-write", "risk": "Low",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         }
     }))
@@ -199,9 +196,8 @@ async fn successful_leave_removes_the_ticket_only_after_the_farewell_is_delivere
         .stay_and_write(&key, crate::follow::FollowHome::Memory, SystemTime::now())
         .unwrap();
     runner.follow = Some(Arc::clone(&table));
-    let running = directory.path().join("running");
-    fs::create_dir(&running).unwrap();
-    runner.running = crate::session::Folder::beside(&directory.path().join("state.sqlite"));
+    let running = durable_store(directory.path());
+    runner.running = crate::session::Folder::new(Some(Arc::clone(&running)));
     let driver = Arc::new(FarewellOrderDriver {
         table: Arc::clone(&table),
         key: key.clone(),
@@ -218,7 +214,7 @@ async fn successful_leave_removes_the_ticket_only_after_the_farewell_is_delivere
     )
     .await
     .expect("farewell session completes");
-    assert_eq!(fs::read_dir(&running).unwrap().count(), 0);
+    assert_eq!(running.names("*").len(), 0);
     {
         let delivered = driver.delivered.lock();
         assert!(
@@ -441,7 +437,6 @@ async fn a_successful_leave_releases_the_agent_thread_for_every_sender() {
         "capability": {
             "id": "dekopon-provider-follow.leave",
             "description": "Leave the followed conversation",
-            "effect": "local-write", "risk": "Low",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         }
     }))
@@ -517,7 +512,6 @@ async fn leaving_a_private_thread_without_an_invitation_revokes_the_sender_claim
         "capability": {
             "id": "dekopon-provider-follow.leave",
             "description": "Leave the followed conversation",
-            "effect": "local-write", "risk": "Low",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         }
     }))

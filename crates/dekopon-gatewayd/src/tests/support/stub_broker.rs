@@ -1,18 +1,12 @@
 use crate::tests::*;
-use dekopon_broker_protocol::{BrokerResponse, EffectKind, ProtocolVersion, RunOutcome};
+use dekopon_broker_protocol::{BrokerResponse, ProtocolVersion, RunOutcome};
 
 pub(crate) fn capability(id: &str) -> AvailableCapability {
-    capability_with(id, EffectKind::ReadOnly)
-}
-
-pub(crate) fn capability_with(id: &str, effect: EffectKind) -> AvailableCapability {
     serde_json::from_value(json!({
         "provider": "cli-probe",
         "capability": {
             "id": id,
             "description": "Upper-cases the text",
-            "effect": effect,
-            "risk": "Low",
             "inputSchema": {"type": "object"}
         }
     }))
@@ -34,13 +28,6 @@ pub(crate) fn record_success() -> InvocationResult {
 
 pub(crate) fn probe_listing() -> ResponseEnvelope {
     probe_listing_of(vec![capability("cli-probe.upper")])
-}
-
-pub(crate) fn writing_probe_listing() -> ResponseEnvelope {
-    probe_listing_of(vec![capability_with(
-        "cli-probe.upper",
-        EffectKind::LocalWrite,
-    )])
 }
 
 pub(crate) fn probe_listing_of(capabilities: Vec<AvailableCapability>) -> ResponseEnvelope {
@@ -124,6 +111,8 @@ pub(crate) const FIXTURE_WAKE_ACTIONS: &[&str] = &[
     "gateway-actions.list-wakes",
     "gateway-actions.cancel-wake",
     "gateway-actions.subscribe",
+    dekopon_core::github::FOLLOW_CAPABILITY,
+    dekopon_core::github::FOLLOW_COMMENTS_CAPABILITY,
     "gateway-actions.list-subscriptions",
     "gateway-actions.cancel-subscription",
     "gateway-actions.check-watch",
@@ -160,6 +149,7 @@ pub(crate) async fn stub_with_host_actions(
 
 #[derive(Default)]
 pub(crate) struct HeldRun {
+    pub(crate) command: Option<(&'static str, Vec<dekopon_broker_protocol::Arg>)>,
     pub(crate) reached: tokio::sync::Notify,
     pub(crate) release: tokio::sync::Notify,
 }
@@ -182,21 +172,41 @@ pub(crate) async fn scripted_broker(
                 return;
             };
             let mut stream = DescriptorStream::new(stream);
-            let Ok((request, _inputs)) = stream
+            let (request, _inputs) = match stream
                 .read_frame::<RequestEnvelope>(FrameLimits::default())
                 .await
-            else {
-                return;
+            {
+                Ok(frame) => frame,
+                Err(error) => {
+                    tracing::debug!(?error, "stub broker received no complete request");
+                    continue;
+                }
             };
-            if matches!(request.request, BrokerRequest::Run { .. })
-                && let Some(hold) = hold.take()
+            if let BrokerRequest::Run { word, argv, .. } = &request.request
+                && let Some(hold) = hold.take_if(|hold| {
+                    hold.command
+                        .as_ref()
+                        .is_none_or(|(name, args)| word == name && argv == args)
+                })
             {
                 hold.reached.notify_one();
                 hold.release.notified().await;
             }
             let authorization = matches!(&request.request, BrokerRequest::Invoke { invocation, .. }
                 if actions.iter().any(|action| action == invocation.capability.as_str()));
-            let (mut response, descriptors) = if authorization {
+            let probe = matches!(request.request, BrokerRequest::ObserveGeneration)
+                && !responses.front().is_some_and(|(next, _)| {
+                    matches!(next.response, BrokerResponse::Generation(_))
+                });
+            let (mut response, descriptors) = if probe {
+                (
+                    ResponseEnvelope::error(
+                        dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED,
+                        "busy",
+                    ),
+                    vec![],
+                )
+            } else if authorization {
                 (
                     ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
                     vec![],
@@ -262,7 +272,7 @@ pub(crate) fn queued_response(id: u64) -> (ResponseEnvelope, Vec<std::os::fd::Ow
         record_success(),
         Vec::new(),
         Vec::new(),
-        vec![id],
+        vec![dekopon_broker_protocol::AssetSend::Unnamed(id)],
     ))
 }
 
@@ -392,7 +402,9 @@ pub(crate) async fn start_chat_broker(
     config["socketPath"] = json!(socket);
     config["policiesPath"] = json!(policy_path);
     config["identities"] = json!([{"uid": crate::current_uid(), "principal": "dekopon-gatewayd",
-        "actor": {"type":"service", "principal":"dekopon-gatewayd"}, "attestor":{"namespaces":["drn:slack:*:*:*"]}}]);
+    "actor": {"type":"service", "principal":"dekopon-gatewayd"}, "attestor":{"namespaces":[
+        "drn:slack:*:*:*", "drn:github:user::*", "drn:github:user-id::*"
+    ]}}]);
     fs::write(&policy_path, policy).unwrap();
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600)).unwrap();

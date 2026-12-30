@@ -38,8 +38,9 @@ impl BufferedBody {
                 .min(self.maximum.saturating_sub(capacity))
                 .max(short);
             if let Some(reserve) = &self.reserve {
-                reserve(growth).map_err(|BodyRefused| {
-                    http_error(
+                reserve(growth).map_err(|refused| HttpError {
+                    body_refused: Some(refused),
+                    ..http_error(
                         ErrorCode::Internal,
                         "response body does not fit the host memory budget",
                     )
@@ -96,6 +97,15 @@ pub(crate) mod tests {
         }
         assert_eq!(body.bytes.len(), 100_000);
         assert_eq!(body.bytes.capacity(), 100_000);
+    }
+
+    #[test]
+    fn a_ninth_byte_fits_in_a_nine_byte_budget() {
+        let (mut body, reserved) = body(100, 9);
+        body.append(b"12345678").unwrap();
+        body.append(b"9").unwrap();
+        assert_eq!(body.as_slice(), b"123456789");
+        assert_eq!(reserved.load(Ordering::Relaxed), 9);
     }
 
     #[test]

@@ -26,13 +26,36 @@ impl Due {
         }
     }
 
-    fn of(message: &InboundMessage) -> Self {
+    pub(crate) fn of(message: &InboundMessage) -> Self {
         if message.tracking.missed().is_some() {
             Self::Catchup
         } else if message.is_slack_group_dm() || message.slack_room_text.is_some() {
             Self::AtOnce
         } else {
             Self::WhenQuiet
+        }
+    }
+
+    pub(crate) fn invitation(
+        self,
+        table: &FollowTable,
+        key: &str,
+        message: &InboundMessage,
+    ) -> Option<u64> {
+        // A follow may begin during a slow lookup, after somebody wrote the line.
+        let active = || table.ticket(key, SystemTime::now()).invitation();
+        match self {
+            Self::Catchup if message.transport_kind == ChatTransportKind::Discord => {
+                let sent = message.tracking.line()?.sent()?;
+                active().filter(|invitation| table.invited_at(key, *invitation, sent))
+            }
+            Self::AtOnce | Self::Catchup => {
+                let written_before = table
+                    .invited(key)
+                    .is_some_and(|(_, since)| message.received_at < since);
+                active().filter(|_| !written_before)
+            }
+            Self::WhenQuiet => active(),
         }
     }
 }
@@ -136,8 +159,8 @@ impl FollowUp {
         self.receipts = Dispositions::new(vec![self.message.receive_span.clone()]);
         let queued = MessageOutcome::Queued.label();
         let span = message_span(&self.route, &self.message, &self.receipts);
-        span.record("outcome", queued);
-        span.in_scope(|| {
+        span.outcome(MessageOutcome::Queued);
+        span.span.in_scope(|| {
             crate::collection::record_received(&self.message);
             record_admission(&self.message, queued, depth, None);
         });
@@ -162,7 +185,7 @@ impl FollowUp {
         if undecided {
             self.message.receive_span.in_scope(|| {
                 tracing::debug!(
-                    event = "gateway_message_ignored",
+                    name: "gateway.message.ignored",
                     transport = %self.message.transport,
                     reason,
                     "gateway.message.ignored"
@@ -172,7 +195,7 @@ impl FollowUp {
         }
         self.message.receive_span.in_scope(|| {
             tracing::info!(
-                event = "gateway_untagged_line_dropped",
+                name: "gateway.untagged_line.dropped",
                 reason,
                 "gateway.untagged_line.dropped"
             );
@@ -549,7 +572,7 @@ impl SessionGate {
         route: &BoundRoute,
         mut message: InboundMessage,
         table: Option<&FollowTable>,
-    ) -> Hearing<(Box<Admitting>, tracing::Span)> {
+    ) -> Hearing<(Box<Admitting>, Arc<crate::summary::Message>)> {
         let Some(table) = table.filter(|_| route.supports_follow(&message.conversation)) else {
             return Hearing::Ignored;
         };
@@ -568,19 +591,7 @@ impl SessionGate {
         let due = Due::of(&message);
         let mut floor = self.in_flight.lock();
         let follow = route.follow_key(&message.conversation);
-        // Slack can take a while to say what kind of room a line is from, so the room's follow may
-        // have begun after somebody wrote it.
-        let written_before = match due {
-            Due::AtOnce | Due::Catchup => table
-                .invited(&follow)
-                .is_some_and(|(_, since)| message.received_at < since),
-            Due::WhenQuiet => false,
-        };
-        if let Some(invitation) = table
-            .ticket(&follow, SystemTime::now())
-            .invitation()
-            .filter(|_| !written_before)
-        {
+        if let Some(invitation) = due.invitation(table, &follow, &message) {
             if let Some(why) = due.refusal(&message) {
                 message.message_id = MessageId::Native(id);
                 return Hearing::Refused(Box::new(message), why);
@@ -602,7 +613,7 @@ impl SessionGate {
             listen(&mut message, id, invitation);
             let receipts = Dispositions::new(vec![message.receive_span.clone()]);
             let span = message_span(route, &message, &receipts);
-            let admitting = span.in_scope(|| {
+            let admitting = span.span.in_scope(|| {
                 Admitting::of(message, |message| {
                     self.admit_in(&mut floor, route, (message, Bid::Nothing), receipts, due)
                 })
@@ -656,7 +667,8 @@ impl SessionGate {
         (transport, kind): (&str, ChatTransportKind),
         conversation: &Conversation,
         at: tokio::time::Instant,
-    ) {
+    ) -> bool {
+        let mut changed = false;
         let key = chat_key(transport, kind, conversation);
         if let Some(Holder::Session(mailbox)) = self.in_flight.lock().holders.get_mut(&key) {
             for bid in mailbox
@@ -665,9 +677,10 @@ impl SessionGate {
                 .map(|turn| &mut turn.bid)
                 .chain(mailbox.line.iter_mut().map(|queued| &mut queued.bid))
             {
-                bid.stopped(at);
+                changed |= bid.stop(at);
             }
         }
+        changed
     }
 
     pub(super) fn follow_answer(
@@ -826,7 +839,7 @@ pub(super) struct RoomText {
 
 pub(super) struct Heard {
     pub(super) text: String,
-    pub(super) missed: Option<SystemTime>,
+    pub(super) missed: Option<crate::transport::marks::Missed>,
     pub(super) room: Option<RoomText>,
 }
 
@@ -919,21 +932,34 @@ impl Listening {
         let FollowUp {
             message, receipts, ..
         } = entry;
-        let mut text = companion(Overheard(&message))?;
-        let kept = match by {
-            Introduction::NotNeeded => None,
+        let (text, kept) = match by {
+            Introduction::NotNeeded => (companion(Overheard(&message))?, None),
             Introduction::Registered(speaker) => {
+                let text = companion(Overheard(&message))?;
                 let authored = message.slack_authored().unwrap_or(&message.text);
                 let with_preview = message
                     .slack_room_text
                     .as_ref()
                     .is_some_and(|room| room.preview_visible(&text));
                 let words = beside_its_files(&message, authored);
-                Some((attributed_prompt(Some(&speaker), &words), with_preview))
+                (
+                    text,
+                    Some((attributed_prompt(Some(&speaker), &words), with_preview)),
+                )
             }
             Introduction::Unregistered => {
-                slack_history::UNREGISTERED_ROOM_MESSAGE.clone_into(&mut text);
-                Some((text.clone(), false))
+                let prefix = message.tracking.time_line(String::new());
+                let text = slack_history::unregistered(
+                    &message,
+                    Shown::MAX_BYTES.saturating_sub(prefix.len()),
+                );
+                let cap = slack_history::capture_cap(&self.route);
+                let kept = if text.len() <= cap {
+                    text.clone()
+                } else {
+                    slack_history::unregistered(&message, cap)
+                };
+                (text, Some((kept, false)))
             }
         };
         let room = kept
