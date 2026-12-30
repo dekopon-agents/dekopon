@@ -563,7 +563,7 @@ fn metering(limit: u64) -> (Arc<Metering>, Arc<AtomicI64>) {
     (Arc::new(metering), clock)
 }
 
-fn call(model: &str) -> Call {
+pub(super) fn call(model: &str) -> Call {
     Call {
         agent: agent(),
         model: model.to_owned(),
@@ -573,7 +573,7 @@ fn call(model: &str) -> Call {
     }
 }
 
-fn estimate(input: u64) -> Estimate {
+pub(super) fn estimate(input: u64) -> Estimate {
     Estimate {
         input: Tokens(input),
         output_reserve: Tokens(10),
@@ -840,11 +840,15 @@ enum Saved {
     Settled(i64, u64),
 }
 
-fn with_ledger(limit: u64, refuse: bool) -> (Arc<Metering>, Arc<Mutex<Vec<Saved>>>) {
-    let meter = MeterSpec::Rolling {
+pub(super) fn rolling(limit: u64) -> MeterSpec {
+    MeterSpec::Rolling {
         limit: Tokens(limit),
         period: hours(5),
-    };
+    }
+}
+
+fn with_ledger(limit: u64, refuse: bool) -> (Arc<Metering>, Arc<Mutex<Vec<Saved>>>) {
+    let meter = rolling(limit);
     let metering = Metering::new(
         vec![
             Budget::new(agent(), Some(["astra".to_owned()].into()), &[meter], at(0)),
@@ -868,6 +872,55 @@ fn with_ledger(limit: u64, refuse: bool) -> (Arc<Metering>, Arc<Mutex<Vec<Saved>
         }),
     });
     (Arc::new(metering), saved)
+}
+
+#[test]
+fn reload_keeps_spend_and_settles_a_held_call_once_on_both_budgets() {
+    use std::collections::BTreeMap;
+
+    let (metering, saved) = with_ledger(100, false);
+    metering
+        .admit(call("astra"), estimate(20))
+        .unwrap()
+        .settle(Outcome::Succeeded);
+    let held = metering.admit(call("astra"), estimate(60)).unwrap();
+    metering.reload_limits(
+        BTreeMap::from([(&agent(), [rolling(120)].as_slice())]),
+        &BTreeMap::from([("astra".into(), vec![rolling(150)])]),
+    );
+    let balances = || {
+        let guest = Call {
+            agent: "other".parse().unwrap(),
+            via: Via::Proxy { session: None },
+            ..call("astra")
+        };
+        [call("astra"), guest].map(|call| match metering.admit(call, estimate(140)) {
+            Err(NotAdmitted::OverBudget(refusal)) => (refusal.limit.0, refusal.remaining),
+            Err(NotAdmitted::Unsaved(error)) => panic!("{error}"),
+            Ok(_) => panic!("unexpected admission"),
+        })
+    };
+    assert_eq!(balances(), [(120, 30), (150, 60)]);
+    held.observe_usage(ModelUsage {
+        input_tokens: Some(35),
+        output_tokens: Some(5),
+        ..Default::default()
+    });
+    held.settle(Outcome::Succeeded);
+    assert_eq!(balances(), [(120, 60), (150, 90)]);
+    assert_eq!(
+        *saved.lock(),
+        [
+            Saved::Admitted("astra".into(), 30),
+            Saved::Settled(1, 20),
+            Saved::Admitted("astra".into(), 70),
+            Saved::Settled(3, 40),
+        ]
+    );
+    metering
+        .admit(call("astra"), estimate(50))
+        .unwrap()
+        .settle(Outcome::NotSent);
 }
 
 #[test]

@@ -204,12 +204,13 @@ async fn a_refused_message_does_not_use_up_the_notices_of_a_failed_last_call_and
     asks(&runner, &route, &driver, "too soon").await;
     assert_eq!(models.requests(), 3);
 
+    let meters = [dekopon_model_token_governor::MeterSpec::Rolling {
+        limit: dekopon_model_token_governor::Tokens(ROOM * 10),
+        period: Duration::from_secs(5 * 3_600),
+    }];
     runner.metering.reload_limits(
-        &"reviewer".parse().unwrap(),
-        &[dekopon_model_token_governor::MeterSpec::Rolling {
-            limit: dekopon_model_token_governor::Tokens(ROOM * 10),
-            period: Duration::from_secs(5 * 3_600),
-        }],
+        BTreeMap::from([(&"reviewer".parse().unwrap(), meters.as_slice())]),
+        &BTreeMap::new(),
     );
     asks(&runner, &route, &driver, "carry on").await;
     assert_eq!(driver.replies()[2], "resumed");
