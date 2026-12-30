@@ -2126,3 +2126,60 @@ async fn a_call_that_breaks_off_is_asked_again_only_below_the_length_slack_shows
         }
     }
 }
+
+#[tokio::test]
+async fn stream_refusal_retires_the_job_before_editing_even_without_the_socket() {
+    let dir = temporary();
+    let (broker, _) = stub_broker(dir.path(), listings(1, &["cli-probe.upper"])).await;
+    let slack = ScriptedSlack::start(|method, _| match method {
+        "chat.appendStream" => Reply::Refused("stopped_by_user"),
+        "chat.stopStream" => Reply::Refused(CLOSED),
+        _ => Reply::Taken,
+    });
+    let pieces = pieces(2, 300);
+    let model = Arc::new(dekopon_test_support::ScriptedStreamModel::scripted(
+        pieces.iter().map(|piece| delta(piece)).collect(),
+        answer(&pieces.concat()),
+    ));
+    let mut runner = Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&model)), 1)).unwrap();
+    let store = durable_store(dir.path());
+    let folder = crate::session::Folder::new(Some(Arc::clone(&store)));
+    runner.jobs = Arc::new(
+        crate::jobs::Jobs::new(1, Arc::clone(&runner.thread_owner)).with_folder(folder, None),
+    );
+    let msg = asked_in_a_thread();
+    let job = runner
+        .jobs
+        .admit(
+            (crate::jobs::JobOwner::of(&msg), msg.received_at.into_std()),
+            crate::wake::Anchor::for_job(&msg, &journal_route()).unwrap(),
+            None,
+            Arc::from("check"),
+            &runner.shell_threads,
+        )
+        .unwrap();
+    assert_eq!(store.names("job-*").len(), 1);
+    let session = tokio::spawn(run_session(
+        Arc::new(runner),
+        streaming_route(),
+        msg,
+        crate::tests::slack(&slack.base).driver(),
+    ));
+    model.release_next();
+    slack.reached("chat.startStream", 1).await;
+    while_locked(&store, crate::store::DurableStore::hold_for_test, async {
+        model.release_next();
+        slack.reached("chat.appendStream", 1).await;
+        model.release_next();
+        super::jobs_e2e::until(Duration::from_secs(5), || job.signal.is_cancelled()).await;
+        assert!(slack.of("chat.update").is_empty());
+        assert!(slack.of("chat.postMessage").is_empty());
+    })
+    .await;
+    session.await.unwrap();
+    assert_stopped_once(
+        &slack,
+        &format!("{}\n\n{}", pieces.concat(), crate::session::STOPPED_REPLY),
+    );
+    assert!(store.names("job-*").is_empty());
+}

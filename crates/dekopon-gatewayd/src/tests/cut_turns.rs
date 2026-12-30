@@ -2189,3 +2189,128 @@ async fn a_main_box_stop_after_a_choice_names_the_original_request() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_kill_at_the_native_stop_reply_leaves_no_job_to_report() {
+    let world = World::new().await;
+    let first = world.begin(End::Kill).await;
+    let root = world.seed_direct().await;
+    world.see(|chats| {
+        chats
+            .scripted
+            .extend([script_call("sleep 60 &"), script_call("sleep 60")])
+    });
+    world.say(&said(DIRECT, Some(&root), ASKER, "run both checks"));
+    world
+        .until("the job and the foreground turn are running", |world| {
+            world.asked().len() == 3 && world.rows().contains_key("job-1.jsonl")
+        })
+        .await;
+    world.deliver(&json!({"type": "agent_session_stopped", "channel": DIRECT,
+        "thread_ts": root, "user": ASKER, "ts": ago(0), "text": ""}));
+    world.wait_for_posts(2).await;
+    first.end().await;
+    assert_eq!(
+        world.see(|chats| chats.posts[1]["text"].clone()),
+        crate::session::STOPPED_REPLY
+    );
+    assert!(!world.running().iter().any(|name| name.starts_with("job-")));
+    let second = world.start().await;
+    world.caught_up(1).await;
+    second.stop().await;
+    let after = world.turns_since(3);
+    assert!(
+        after.iter().all(|turn| !turn.contains("job 1, cut after")),
+        "{after:#?}"
+    );
+}
+
+#[tokio::test]
+async fn a_group_stop_survives_a_kill_while_the_inviting_turn_is_still_open() {
+    enum Stop {
+        Missed,
+        Live,
+        Reaction,
+    }
+    for via in [Stop::Missed, Stop::Live, Stop::Reaction] {
+        let world = World::new().await;
+        let first = world.begin(End::Kill).await;
+        let root = world.followed(ROOM).await;
+        world.see(|chats| {
+            chats
+                .scripted
+                .extend([script_call("sleep 60 &"), answer("Working.")])
+        });
+        let work = said(ROOM, Some(&root), ASKER, "check in the background");
+        world.lose_connection(Loss::Refreshed, &[work]).await;
+        world.answers(2).await;
+        world
+            .until("only the followed job remains", |world| {
+                world.running() == ["job-1.jsonl"]
+            })
+            .await;
+        let post = world.see(|chats| ts(chats.messages.last().unwrap()).to_owned());
+        world.see(|chats| {
+            chats
+                .scripted
+                .extend([script_call("follow stay"), script_call(CUT)])
+        });
+        world.say(&said(ROOM, Some(&root), ASKER, "<@U0BOTBOT> stay here"));
+        world.asleep(5).await;
+        assert!(world.written().contains(r#""follow":"#));
+        let stop = said(ROOM, Some(&root), COLLEAGUE, "stop");
+        match via {
+            Stop::Missed => {
+                world
+                    .lose_connection(Loss::Refreshed, std::slice::from_ref(&stop))
+                    .await
+            }
+            Stop::Live => world.say(&stop),
+            Stop::Reaction => {
+                world.send_event(
+                    "leave",
+                    json!({"type": "reaction_added", "user": COLLEAGUE, "item_user": BOT,
+                        "reaction": "thumbsdown", "item": {"type": "message", "channel": ROOM, "ts": post}}),
+                );
+            }
+        }
+        world
+            .until("the gateway saves the Stop", |world| {
+                let (snapshot, db) = store_copy(&world.directory.path().join("state"));
+                drop(db);
+                let store = crate::store::DurableStore::acquire(&crate::store::DurableSettings {
+                    path: snapshot.path().join("state.sqlite"),
+                    sync: crate::store::SyncMode::Normal,
+                })
+                .unwrap()
+                .store;
+                match via {
+                    Stop::Missed | Stop::Live => {
+                        let marks: Value = store
+                            .read_meta("slack-marks/fixture-slack")
+                            .unwrap()
+                            .unwrap();
+                        marks["chats"][ROOM]["threads"][&root] == ts(&stop)
+                    }
+                    Stop::Reaction => store.restore(SystemTime::now()).unwrap().follows.is_empty(),
+                }
+            })
+            .await;
+        first.end().await;
+        let store = durable_store(world.directory.path());
+        assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+        assert!(store.names("job-*").is_empty());
+        drop(store);
+        assert_eq!(world.running().len(), 1);
+        let second = world.start().await;
+        world.caught_up(1).await;
+        world.answers(4).await;
+        second.stop().await;
+        assert_eq!(world.asked().len(), 6);
+        let shown = world.shown();
+        assert!(shown.contains(GO_ON));
+        assert!(!shown.contains("job 1, cut after"), "{shown}");
+        let store = durable_store(world.directory.path());
+        assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+    }
+}

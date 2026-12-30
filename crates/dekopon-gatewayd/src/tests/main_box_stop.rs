@@ -1133,3 +1133,47 @@ async fn a_main_box_stop_names_a_report_turn_by_job_number_and_command() {
         ),]
     );
 }
+
+#[tokio::test]
+async fn native_stop_interrupts_immediately_and_progress_waits_only_for_a_durable_job() {
+    for with_job in [true, false] {
+        let directory = temporary();
+        let (broker, _observed) =
+            stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let model = InterruptibleModel::new([]);
+        let mut runner =
+            Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&model)), 1)).unwrap();
+        let store = durable_store(directory.path());
+        let folder = crate::session::Folder::new(Some(Arc::clone(&store)));
+        runner.jobs =
+            Arc::new(Jobs::new(1, Arc::clone(&runner.thread_owner)).with_folder(folder, None));
+        let runner = Arc::new(runner);
+        let routes = slack_routes(directory.path(), &["directMessage"]).await;
+        let job = with_job.then(|| held_job(&runner));
+        assert_eq!(store.names("job-*").len(), usize::from(with_job));
+        let mut desk = Desk::new(&runner, &routes);
+        desk.hear(direct(ALICE, FIRST, FIRST, "build"));
+        model.wait_until_entered().await;
+        while_locked(&store, crate::store::DurableStore::hold_for_test, async {
+            desk.dispatcher.press_stop(&CancelRequest {
+                via: CancelVia::NativeStop,
+                ..CancelRequest::of(&direct(ALICE, STOP, FIRST, "stop"))
+            });
+            until(TIMEOUT, || {
+                model.interrupted.load(std::sync::atomic::Ordering::SeqCst) == 1
+            })
+            .await;
+            if let Some(job) = &job {
+                tokio::task::yield_now().await;
+                assert!(job.signal.is_cancelled());
+                assert!(desk.driver.said().is_empty());
+            } else {
+                until(TIMEOUT, || !desk.driver.said().is_empty()).await;
+            }
+        })
+        .await;
+        desk.dispatcher.finish_sessions().await;
+        assert_eq!(desk.driver.said(), [line(ALICE.1, FIRST, STOPPED_REPLY)]);
+        assert!(store.names("job-*").is_empty());
+    }
+}

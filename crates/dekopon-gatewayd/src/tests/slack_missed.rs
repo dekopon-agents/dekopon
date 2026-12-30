@@ -205,6 +205,14 @@ impl Chats {
                     "is_private": (channel == PRIVATE && !self.private_became_public)
                         || (channel == CHANNEL && self.channel_became_private)}})
             }
+            "reactions.get" => {
+                let message = self
+                    .messages
+                    .iter()
+                    .find(|msg| msg["ts"] == query["timestamp"])
+                    .unwrap();
+                json!({"ok": true, "type": "message", "channel": query["channel"], "message": message})
+            }
             "conversations.history" => self.history(query),
             "conversations.replies" => self.thread(query),
             "files.getUploadURLExternal" => {

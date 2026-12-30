@@ -132,6 +132,7 @@ pub(super) async fn run(
             None => turn.work(&mut events, &mut end, &stage).await,
         };
         chat.seal();
+        i.cancellation.retired().await;
         match ended {
             Ended::Dropped => {
                 turn.posted
