@@ -510,33 +510,49 @@ async fn the_retired_socket_transport_is_an_unknown_kind() {
 #[tokio::test]
 async fn a_list_of_any_length_shows_the_replacement_in_files_and_fragments() {
     let root = temporary();
-    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let path = root.path().join("gateway.yaml");
     let mut doc = document(root.path());
+    doc["transports"][0] = json!({
+        "name":"dev", "kind":"slackSocketMode", "appTokenEnv":"APP", "botTokenEnv":"BOT",
+        "indicators":{"reaction":{"working":"auto","seen":"off"}}
+    });
+    doc.as_object_mut().unwrap().remove("routes");
+    let prefix = serde_yaml::to_string(&doc).unwrap();
     for count in 0..=2 {
-        doc["routes"] = Value::Array(vec![json!({"transport":"dev","agent":"reviewer"}); count]);
-        let Err(ConfigError::Decode { source, .. }) = load(root.path(), &doc).await else {
+        let routes = Value::Array(vec![json!({"transport":"dev","agent":"reviewer"}); count]);
+        write_source(&path, format!("{prefix}routes: {routes}\n"));
+        let Err(ConfigError::Decode { source, .. }) =
+            config::load(&path, crate::current_uid()).await
+        else {
             panic!("list accepted")
         };
         let message = source.to_string();
-        let example = message
-            .split_once("e.g. ")
-            .unwrap()
-            .1
-            .split(" at line ")
-            .next()
-            .unwrap();
-        write_source(
-            directory.join("old.yaml"),
-            json!({"routes":doc["routes"]}).to_string(),
-        );
+        let (_, example) = message.split_once("e.g. ").expect(&message);
+        let example = example.split(" at line ").next().unwrap();
         let Err(ConfigError::DecodeFragment { source, .. }) =
-            config::load(&directory, crate::current_uid()).await
+            config::load(root.path(), crate::current_uid()).await
         else {
             panic!("fragment accepted")
         };
         assert!(source.to_string().contains(example));
         let replacement: Value = serde_yaml::from_str(example).unwrap();
         assert_eq!(replacement["routes"]["/slack/acme/dm"]["agent"], "helper");
+    }
+
+    write_source(
+        &path,
+        format!("{prefix}routes: {{/slack/dev/dm: {{agent: reviewer}}}}\n"),
+    );
+    for input in [&path, root.path()] {
+        let Err(ConfigError::Decode { source, .. }) =
+            config::load(input, crate::current_uid()).await
+        else {
+            panic!("transport indicators must still be refused")
+        };
+        assert!(
+            source.to_string().contains("unknown field `indicators`"),
+            "{source}"
+        );
     }
 }
 
