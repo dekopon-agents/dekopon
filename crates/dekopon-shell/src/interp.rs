@@ -311,7 +311,7 @@ impl Builtin {
         };
         let parsed = match self {
             Self::Command => return evaluator.command_query(arguments),
-            Self::Type => return evaluator.type_query(arguments),
+            Self::Type => return evaluator.type_query(arguments, stdout_sink),
             Self::Echo => {
                 return evaluator.run_simple_builtin(builtins::misc::echo, arguments, input);
             }
@@ -1420,6 +1420,7 @@ impl<'a> Evaluator<'a> {
         match failure {
             CommandFailure::Status { message, status } => {
                 self.write_line(&message);
+                self.flush_shared_stderr()?;
                 Ok(status)
             }
             CommandFailure::Fatal(fatal) => Err(fatal),
@@ -3997,6 +3998,7 @@ impl<'a> Evaluator<'a> {
                     Executed::Result(result) => {
                         let child = (result.lookup, result.status.get());
                         self.emit_to(result, stdout_sink)?;
+                        self.flush_shared_stderr()?;
                         match child {
                             (Lookup::Missing, _) => {
                                 status = ExitCode::NOT_FOUND;
@@ -5070,6 +5072,7 @@ impl<'a> Evaluator<'a> {
             && key.is_empty()
         {
             self.write_line(&format!("dekopon-shell: {name}[]: bad array subscript"));
+            self.flush_shared_stderr().map_err(CommandFailure::Fatal)?;
         }
         self.item(name, &spot)
     }

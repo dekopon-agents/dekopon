@@ -243,16 +243,17 @@ impl Evaluator<'_> {
                 }
             }
             self.counters.record_status(status);
-            if let CapabilityCallResult::SucceededWithStderr(stderr) = returned {
-                for line in stderr.lines() {
-                    self.write_line(line);
-                }
-            }
             match result {
                 crate::RunResult::Returned(_) | crate::RunResult::NotRun(_) => {
                     self.budget.refund_capability_call();
                 }
                 crate::RunResult::Invoked { .. } | crate::RunResult::Uncertain(_) => {}
+            }
+            if let CapabilityCallResult::SucceededWithStderr(stderr) = returned {
+                for line in stderr.lines() {
+                    self.write_line(line);
+                }
+                self.flush_shared_stderr().map_err(CommandFailure::Fatal)?;
             }
             match outcome {
                 Ok(status) => Ok(FileRead::Read(status)),

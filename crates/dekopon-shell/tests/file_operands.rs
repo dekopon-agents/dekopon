@@ -862,6 +862,19 @@ const SEVERAL: &[(&str, &str, u8)] = &[
 ];
 
 #[test]
+fn a_file_read_warning_precedes_the_next_files_output_in_a_shared_stream() {
+    let workspace = Workspace {
+        first_run: Mutex::new(Some(RunResult::Returned(
+            CapabilityCallResult::SucceededWithStderr("warning".to_owned()),
+        ))),
+        ..Workspace::default()
+    };
+    let outcome = run_in(&workspace, "{ echo x | cat empty.txt notes; } 2>&1");
+    assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
+    assert_eq!(outcome.output, "warning\nb\na");
+}
+
+#[test]
 fn several_files_are_read_in_order_past_one_that_cannot_be_read() {
     for (script, output, status) in SEVERAL {
         let (outcome, _) = run(script);

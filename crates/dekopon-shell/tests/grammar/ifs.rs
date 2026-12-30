@@ -8,6 +8,7 @@
 
 // Intentional differences from Bash:
 // - Agent diagnostics include [N] after &, failed command names and the reason set -e stopped a script.
+// - Pipeline diagnostics follow stdout unless a redirect joins the streams.
 // - A syntax error on any line prevents the entire script from running.
 // - The last stage of a pipe (including while read) keeps its variables.
 // - Outside $(...), nounset exits 1 instead of 127, as does wait for an unknown job.
@@ -191,6 +192,30 @@ fn an_inner_pipeline_inherits_the_enclosing_redirect_as_in_bash() {
     ] {
         compare_result(&script, Diagnostics::Compare);
     }
+}
+
+#[test]
+fn an_inner_pipeline_reports_errors_before_later_inputs_as_in_bash() {
+    for script in [
+        "{ echo result | head -n 1 missing -; } 2>&1 | tail -n 1",
+        r"echo result >ok; { printf 'missing\nok\n' | xargs -n 1 cat; } 2>&1 | tail -n 1",
+        "echo result >ok; { echo x | cat ok missing ok; } >log 2>&1; sed 's/.*missing.*/missing/' log",
+        r#"echo "$({ echo result | head -n 1 missing -; } 2>&1)" | tail -n 1"#,
+        "{ echo x | type echo ./missing true; } 2>&1 | sed 's/.*missing.*/missing/'",
+        r#"declare -A m; k=; { echo x | echo "${m[$k]:-result}"; } 2>&1 | tail -n 1"#,
+    ] {
+        compare_result(script, Diagnostics::Compare);
+    }
+}
+
+#[test]
+fn xargs_reports_a_child_diagnostic_before_the_next_child_writes() {
+    let result = run("{ echo bogus list | xargs -n 1 probe; } 2>&1");
+    assert_eq!(result.exit_code.get(), 123);
+    assert_eq!(
+        result.output,
+        "error: unrecognized subcommand 'bogus'\n\nUsage: probe <COMMAND>\n[\"a\",\"b\"]"
+    );
 }
 
 #[test]

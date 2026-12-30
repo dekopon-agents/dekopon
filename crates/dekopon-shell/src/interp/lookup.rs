@@ -1,8 +1,8 @@
 use super::*;
 
-enum Query {
+enum Query<'a> {
     Names,
-    Descriptions,
+    Descriptions(&'a Sink),
     Kinds,
 }
 
@@ -48,20 +48,24 @@ impl Evaluator<'_> {
         }
     }
 
-    pub(super) fn type_query(&mut self, arguments: &[String]) -> Result<Executed, FatalError> {
+    pub(super) fn type_query(
+        &mut self,
+        arguments: &[String],
+        stdout: &Sink,
+    ) -> Result<Executed, FatalError> {
         match arguments {
             [flag, names @ ..] if flag == "-t" => self.query(Query::Kinds, names),
-            _ => self.query(Query::Descriptions, arguments),
+            _ => self.query(Query::Descriptions(stdout), arguments),
         }
     }
 
-    fn query(&mut self, query: Query, arguments: &[String]) -> Result<Executed, FatalError> {
+    fn query(&mut self, query: Query<'_>, arguments: &[String]) -> Result<Executed, FatalError> {
         let names = match arguments {
             [end, rest @ ..] if end == "--" => rest,
             [flag, ..] if flag.starts_with('-') && flag != "-" => {
                 let (name, option) = match query {
                     Query::Names => ("command", "-v"),
-                    Query::Descriptions | Query::Kinds => ("type", "-t"),
+                    Query::Descriptions(_) | Query::Kinds => ("type", "-t"),
                 };
                 return self.failed(builtins::unsupported_flag(name, flag, option));
             }
@@ -72,20 +76,24 @@ impl Evaluator<'_> {
         for name in names {
             let Some(kind) = self.kind(name) else {
                 missing = true;
-                if let Query::Descriptions = query {
+                if let Query::Descriptions(stdout) = query {
+                    if self.shared_stderr().is_some() {
+                        self.emit_to(CommandResult::lines(std::mem::take(&mut lines)), stdout)?;
+                    }
                     self.write_line(&format!("type: {name}: not found"));
+                    self.flush_shared_stderr()?;
                 }
                 continue;
             };
             lines.push(match query {
                 Query::Names => name.to_owned(),
-                Query::Descriptions => format!("{name} is {}", kind.labels().1),
+                Query::Descriptions(_) => format!("{name} is {}", kind.labels().1),
                 Query::Kinds => kind.labels().0.to_owned(),
             });
         }
         let failed = match query {
             Query::Names => lines.is_empty(),
-            Query::Descriptions | Query::Kinds => missing,
+            Query::Descriptions(_) | Query::Kinds => missing,
         };
         let mut result = CommandResult::lines(lines);
         if failed {
