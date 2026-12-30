@@ -594,6 +594,11 @@ capabilities:
         catalog: None,
     };
     check(&args).await.unwrap();
+    write(
+        "map.yaml",
+        &map.replace("/run/keys/api.pem", "{{ .keyPath }}"),
+    );
+    check(&args).await.unwrap();
     let more = example.replace(
         "routes:",
         r#"  - {name: missing, kind: bedrock, region: us-east-1, model: demo, login: drn:secret:example/missing, timeoutMs: 5000}
@@ -616,34 +621,50 @@ routes:"#,
         };
         problems
     };
+    let gaps = [("missing", "login"), ("plain", "roleArn")];
     let problems = conflicts().await;
     assert_eq!(problems.len(), 6, "{problems:?}");
-    for (name, field) in [
-        ("missing", "login"),
-        ("plain", "roleArn"),
-        ("bedrock", "agents"),
-        ("bedrock", "destinations"),
-        ("bedrock", "region"),
-        ("bedrock", "paths"),
-    ] {
+    let expect_gap = |problems: &[String], (name, field): (&str, &str)| {
         assert!(
             problems
                 .iter()
-                .any(|issue| issue.starts_with(name) && issue.contains(field))
+                .any(|issue| issue.starts_with(name) && issue.contains(field)),
+            "{problems:?}"
         );
+    };
+    for gap in gaps {
+        expect_gap(&problems, gap);
+    }
+    for field in ["agents", "destinations", "region", "paths"] {
+        expect_gap(&problems, ("bedrock", field));
     }
     let mut invalid: serde_json::Value = serde_yaml::from_str(&map).unwrap();
+    let source = &mut invalid["secrets"][0]["source"];
+    source["exchange"]
+        .as_object_mut()
+        .unwrap()
+        .remove("roleArn")
+        .unwrap();
+    write("map.yaml", &invalid.to_string());
+    let AccessError::Broker(dekopon_brokerd::BrokerdError::Secrets(
+        dekopon_brokerd::SecretMapError::SignedJwtValidation {
+            problems,
+            jwt_problems,
+        },
+    )) = check(&args).await.unwrap_err()
+    else {
+        panic!("expected missing role and login errors")
+    };
+    assert_eq!(jwt_problems.len(), 1);
     invalid["secrets"][0]["source"]
         .as_object_mut()
         .unwrap()
         .remove("exchange")
         .unwrap();
     write("map.yaml", &invalid.to_string());
-    let problems = conflicts().await;
-    for name in ["missing", "plain", "bedrock"] {
-        assert!(
-            problems.iter().any(|issue| issue.starts_with(name)),
-            "{problems:?}"
-        );
+    for problems in [problems, conflicts().await] {
+        for gap in gaps.into_iter().chain([("bedrock", "roleArn")]) {
+            expect_gap(&problems, gap);
+        }
     }
 }

@@ -100,6 +100,7 @@ pub enum Command {
     Auth(AuthOptions),
     /// Run startup validation on a configuration without serving: the broker is never contacted,
     /// no model login or journal is read, and no credential variable is read without --probe.
+    /// To check Bedrock logins against the secret map, run dekopon-console check GATEWAY BROKER.
     Check(CheckArgs),
 }
 

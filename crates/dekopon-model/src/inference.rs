@@ -171,12 +171,13 @@ impl InferenceError {
             {
                 true
             }
-            Self::Provider(_) | Self::RateLimited(_) | Self::Transport(_) | Self::Protocol(_) => {
-                retry_delay(self, StreamEnd::Read(None)).is_some()
-            }
+            Self::Authentication(_)
+            | Self::Provider(_)
+            | Self::RateLimited(_)
+            | Self::Transport(_)
+            | Self::Protocol(_) => retry_delay(self, StreamEnd::Read(None)).is_some(),
             Self::InvalidRequest(_)
             | Self::Attachment(_)
-            | Self::Authentication(_)
             | Self::Cancelled
             | Self::OverBudget(_)
             | Self::Unsaved(_) => false,
@@ -199,6 +200,11 @@ fn retry_delay(error: &InferenceError, stream: StreamEnd) -> Option<Duration> {
         StreamEnd::FailedAtEof(delay) => (delay, true),
     };
     let retry_after = match error {
+        InferenceError::Authentication(crate::error::AuthError::Aws(cause))
+            if cause.is_temporary() =>
+        {
+            None
+        }
         InferenceError::Transport(TransportFailure::Http { context, source })
             if context.status.is_none() =>
         {

@@ -749,3 +749,63 @@ async fn blank_reasoning_details_are_not_first_content() {
         );
     }
 }
+
+#[test]
+fn signing_retries_and_fails_over_only_on_temporary_failures() {
+    use crate::error::AwsAuthError;
+    use dekopon_broker_protocol::{
+        ClientError, ERROR_BROKER_STOPPING, ERROR_CAPACITY_EXHAUSTED, ERROR_UNAUTHENTICATED,
+        ExchangePhase, ProtocolError, aws::AwsRefusal,
+    };
+    let broker = |error| AwsAuthError::Broker(Box::new(error));
+    let remote = |code: &str| {
+        broker(ClientError::Remote {
+            code: code.into(),
+            message: String::new(),
+        })
+    };
+    let refused = AwsAuthError::Refused;
+    for (cause, retry) in [
+        (refused(AwsRefusal::Timeout), true),
+        (refused(AwsRefusal::Unavailable), true),
+        (broker(ClientError::ConnectTimeout), true),
+        (
+            broker(ClientError::SocketMetadata {
+                source: std::io::ErrorKind::NotFound.into(),
+            }),
+            true,
+        ),
+        (
+            broker(ClientError::Protocol {
+                phase: ExchangePhase::Response,
+                source: ProtocolError::Io {
+                    source: std::io::ErrorKind::UnexpectedEof.into(),
+                },
+            }),
+            true,
+        ),
+        (remote(ERROR_CAPACITY_EXHAUSTED), true),
+        (remote(ERROR_BROKER_STOPPING), true),
+        (remote(ERROR_UNAUTHENTICATED), false),
+        (broker(ClientError::UnsafeSocket), false),
+        (
+            broker(ClientError::ServerIdentity {
+                expected: 1,
+                actual: 2,
+            }),
+            false,
+        ),
+        (refused(AwsRefusal::Refused), false),
+        (refused(AwsRefusal::Invalid), false),
+        (refused(AwsRefusal::Agent), false),
+        (refused(AwsRefusal::Path), false),
+    ] {
+        let error = InferenceError::Authentication(AuthError::Aws(cause));
+        assert_eq!(
+            retry_delay(&error, StreamEnd::Read(None)),
+            retry.then_some(Duration::ZERO),
+            "{error}"
+        );
+        assert_eq!(error.allows_failover(), retry, "{error}");
+    }
+}

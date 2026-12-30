@@ -2767,7 +2767,11 @@ fn entry_bindings(
     } else {
         HostScope::Exact
     };
-    logins.register(drn.clone(), gateway_aws.filter(|_| role), destinations);
+    logins.register(
+        drn.clone(),
+        gateway_aws.filter(|_| !checks_operation || role),
+        destinations,
+    );
     for destination in scope.invalid_destinations(destinations) {
         problems.push(format!(
             "{drn} invalid destination {destination:?}: use an exact authority or, for sink: none or a site-signed bearer, a single entry per *.example.com pattern"

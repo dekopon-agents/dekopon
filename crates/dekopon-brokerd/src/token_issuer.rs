@@ -65,7 +65,9 @@ pub(crate) struct ControlConfig {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct BearerExchange {
     token_endpoint: String,
+    #[serde(default)]
     client_id: String,
+    #[serde(default)]
     scope: String,
     #[serde(default)]
     parameters: BTreeMap<String, String>,
@@ -109,10 +111,14 @@ impl ExchangeConfig {
     fn validate(&self, errors: &mut Vec<SignedJwtConfigError>) -> Option<Url> {
         let endpoint = match self {
             Self::Bearer(config) => {
-                for (field, value) in [("clientId", &config.client_id), ("scope", &config.scope)] {
-                    if value.trim().is_empty() {
-                        errors.push(SignedJwtConfigError::ExchangeField(field));
-                    }
+                match (
+                    config.client_id.trim().is_empty(),
+                    config.scope.trim().is_empty(),
+                ) {
+                    (true, true) => errors.push(SignedJwtConfigError::ExchangeKind),
+                    (true, false) => errors.push(SignedJwtConfigError::ExchangeField("clientId")),
+                    (false, true) => errors.push(SignedJwtConfigError::ExchangeField("scope")),
+                    (false, false) => {}
                 }
                 for field in TokenExchange::reserved_parameters(&config.parameters) {
                     errors.push(SignedJwtConfigError::ExchangeParameter(field));
@@ -370,6 +376,8 @@ pub enum SignedJwtConfigError {
     ExchangeEndpoint(&'static str),
     #[error("signedJwt exchange.tokenEndpoint has an invalid authority")]
     ExchangeAuthority(#[source] dekopon_http_host::ConfigurationError),
+    #[error("set signedJwt exchange.roleArn for AWS or clientId and scope for a bearer exchange")]
+    ExchangeKind,
     #[error("signedJwt exchange.{0} must be nonempty")]
     ExchangeField(&'static str),
     #[error("remove reserved signedJwt exchange parameter {0}")]

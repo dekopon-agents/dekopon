@@ -248,12 +248,13 @@ pub(crate) fn model_credential(
 }
 
 impl ConfiguredModels {
-    pub(crate) fn new(broker: dekopon_broker_protocol::BrokerClient) -> Self {
-        Self {
-            broker: Some(broker),
+    pub(crate) fn new(broker: &ResolvedBroker) -> Result<Self, ClientError> {
+        Ok(Self {
+            broker: Some(broker.leg_client()?),
             ..Self::default()
-        }
+        })
     }
+
     #[cfg(test)]
     pub(crate) fn credential_owners_for_test(&self) -> usize {
         self.chatgpt_credentials.lock().len()

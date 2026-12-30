@@ -331,7 +331,8 @@ async fn serve_with_service(
     let reserved_jobs = offers.reserved_job_ids();
     // Without either, the store only holds finished jobs, and no turn gets the `wake` command.
     let wakes = (config.wakes.is_some() || durable.is_some()).then(|| Arc::clone(&offers));
-    let configured = Arc::new(ConfiguredModels::new(broker_client.clone()));
+    let configured =
+        Arc::new(ConfiguredModels::new(&config.broker).map_err(GatewaydError::BrokerProbe)?);
     let budgets = config.metering.clone();
     let spend = durable.clone();
     let metering = offload(move || {

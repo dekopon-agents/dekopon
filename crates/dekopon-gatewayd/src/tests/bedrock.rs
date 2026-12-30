@@ -2,6 +2,11 @@ use super::*;
 use crate::session::ConfiguredModels;
 use aws_smithy_eventstream::frame::write_message_to;
 use aws_smithy_types::event_stream::{Header, HeaderValue, Message};
+use dekopon_broker_protocol::{
+    BrokerResponse, ProtocolVersion,
+    aws::{AwsHeaders, AwsRefusal},
+};
+use dekopon_core::Redacted;
 use dekopon_model::inference::ModelClient;
 use dekopon_test_support::LoopbackServer;
 use serde_json::{Value, json};
@@ -533,6 +538,7 @@ fn verify_bedrock_requests(server: &LoopbackServer) {
         assert_eq!(headers["host"], "bedrock-runtime.us-east-1.amazonaws.com");
         verify_signature(&headers, body, &path.replace('%', "%25"), "us-east-1");
         assert!(!body.contains("fixture-session") && !body.contains("fixture-secret"));
+        assert_eq!(body.contains("after throttling"), i == 3);
         if i == 1 {
             assert!(body.contains("HELLO"), "{body}");
         }
@@ -554,6 +560,28 @@ fn web_identity_claims(body: &str) -> Value {
     );
     let payload = fields["WebIdentityToken"].split('.').nth(1).unwrap();
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap()
+}
+
+fn throttling_sts(send: mpsc::Sender<Value>) -> axum::Router {
+    let throttle = Arc::new(AtomicBool::new(true));
+    let handle = move |body: String| {
+        let throttle = Arc::clone(&throttle);
+        let send = send.clone();
+        async move {
+            let claims = web_identity_claims(&body);
+            let limited =
+                claims["sub"] == "drn:principal:bob" && throttle.swap(false, Ordering::Relaxed);
+            send.send(claims).await.unwrap();
+            if limited {
+                return (axum::http::StatusCode::TOO_MANY_REQUESTS, "slow down");
+            }
+            (
+                axum::http::StatusCode::OK,
+                "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>fixture-access</AccessKeyId><SecretAccessKey>fixture-secret</SecretAccessKey><SessionToken>fixture-session</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>",
+            )
+        }
+    };
+    axum::Router::new().route("/", axum::routing::post(handle))
 }
 
 #[tokio::test]
@@ -582,14 +610,7 @@ async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
     .unwrap();
     let authority = format!("localhost:{}", listener.local_addr().unwrap().port());
     let (send, mut trades) = mpsc::channel(8);
-    let handle = move |body: String| {
-        let send = send.clone();
-        async move {
-            send.send(web_identity_claims(&body)).await.unwrap();
-            "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>fixture-access</AccessKeyId><SecretAccessKey>fixture-secret</SecretAccessKey><SessionToken>fixture-session</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"
-        }
-    };
-    let app = axum::Router::new().route("/", axum::routing::post(handle));
+    let app = throttling_sts(send);
     let (stop_sts, stopped) = tokio::sync::oneshot::channel();
     let sts = tokio::spawn(listener.serve(app, 4, shutdown_on(stopped)));
     let (document, socket) = bedrock_broker(&root, &authority, &cert);
@@ -646,7 +667,7 @@ async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
     for (speaker, text) in [
         ("alice", "shout hello"),
         ("alice", "once more"),
-        ("bob", "hello"),
+        ("bob", "after throttling"),
     ] {
         let reply =
             tokio::time::timeout(Duration::from_secs(30), ask_bedrock(&chat, speaker, text))
@@ -658,6 +679,9 @@ async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
                 .any(|line| line["message"]["text"] == "Tool finished."),
             "{reply:?}"
         );
+        if speaker == "bob" {
+            assert_eq!(trades.try_recv().unwrap()["sub"], "drn:principal:bob");
+        }
         let claims = trades.try_recv().unwrap();
         assert_eq!(claims["sub"], format!("drn:principal:{speaker}"));
         assert_eq!(claims["act"]["sub"], "drn:agent:starter");
@@ -703,13 +727,8 @@ fn signed_model() -> ModelConfig {
 }
 
 fn signing_runner(broker: ResolvedBroker) -> Arc<SessionRunner> {
-    let client = dekopon_broker_protocol::BrokerClient::new(
-        &broker.socket_path,
-        broker.server_uid,
-        broker.frame,
-    )
-    .unwrap();
-    runner_with(broker, Arc::new(ConfiguredModels::new(client)), 1)
+    let models = ConfiguredModels::new(&broker).unwrap();
+    runner_with(broker, Arc::new(models), 1)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -753,28 +772,14 @@ async fn stop_ends_a_bedrock_turn_while_the_broker_is_signing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bedrock_retry_signs_the_exact_profile_path_again_and_explains_a_refusal() {
-    use dekopon_broker_protocol::{
-        BrokerResponse, ProtocolVersion,
-        aws::{AwsHeaders, AwsRefusal},
-    };
-    use dekopon_core::Redacted;
     use sha2::{Digest, Sha256};
     let directory = temporary();
-    let response = |result| ResponseEnvelope {
-        api_version: ProtocolVersion::V1Alpha2,
-        response: BrokerResponse::AwsPost(result),
-    };
-    let headers = AwsHeaders {
-        authorization: Redacted::new("fixture-authorization".into()),
-        session: Redacted::new("fixture-session".into()),
-        date: "20261201T000000Z".into(),
-    };
     let (broker, mut seen) = stub_broker(
         directory.path(),
         vec![
             probe_listing(),
-            response(Ok(headers)),
-            response(Err(AwsRefusal::Path)),
+            signature(),
+            signing_response(Err(AwsRefusal::Path)),
         ],
     )
     .await;
@@ -830,5 +835,183 @@ async fn bedrock_retry_signs_the_exact_profile_path_again_and_explains_a_refusal
         assert!(head.starts_with(&format!("POST {} HTTP/1.1", target.path)));
         assert_eq!(sha256, <[u8; 32]>::from(Sha256::digest(body)));
     }
+    server.join();
+}
+
+fn signing_response(result: Result<AwsHeaders, AwsRefusal>) -> ResponseEnvelope {
+    ResponseEnvelope {
+        api_version: ProtocolVersion::V1Alpha2,
+        response: BrokerResponse::AwsPost(result),
+    }
+}
+
+fn signature() -> ResponseEnvelope {
+    signing_response(Ok(AwsHeaders {
+        authorization: Redacted::new("fixture-authorization".into()),
+        session: Redacted::new("fixture-session".into()),
+        date: "20261201T000000Z".into(),
+    }))
+}
+
+#[tokio::test]
+async fn bedrock_waits_out_a_broker_restart_after_a_tool_without_spending_a_model_retry() {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let (broker, reached, release) = parked_broker(
+        directory.path(),
+        vec![probe_listing(), signature()],
+        rendered("saved tool result", "", 0),
+    )
+    .await;
+    let socket = broker.socket_path.clone();
+    let server = LoopbackServer::sequence([
+        tool_stream(
+            "call",
+            "bash",
+            json!({"command":"probe upper --text hello"}),
+        ),
+        answer_stream(),
+    ]);
+    let runner =
+        crate::session::BEDROCK_LOOPBACK.sync_scope(server.url(), || signing_runner(broker));
+    let driver = Arc::new(RecordingDriver::default());
+    let session = tokio::spawn(run_session(
+        runner,
+        route(signed_model()),
+        message("use the tool"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .unwrap();
+    fs::remove_file(socket).unwrap();
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, mut seen) = stub_broker(directory.path(), vec![signature()]).await;
+    tokio::time::timeout(Duration::from_secs(5), session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(driver.replies(), ["Tool finished."]);
+    assert!(matches!(
+        seen.try_recv().unwrap().request,
+        BrokerRequest::SignAwsPost { .. }
+    ));
+    assert!(
+        capture
+            .events_where("dekopon_model", &[("message", "model.retry.wait")])
+            .is_empty()
+    );
+    let requests = server.recorded();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        std::str::from_utf8(&requests[1])
+            .unwrap()
+            .contains("saved tool result")
+    );
+    server.join();
+}
+
+#[tokio::test]
+async fn temporary_signing_failures_retry_then_switch_models_without_spending_tokens() {
+    let directory = temporary();
+    let (broker, mut seen) = stub_broker(
+        directory.path(),
+        vec![
+            probe_listing(),
+            signing_response(Err(AwsRefusal::Timeout)),
+            ResponseEnvelope::error(dekopon_broker_protocol::ERROR_CAPACITY_EXHAUSTED, "busy"),
+            signing_response(Err(AwsRefusal::Unavailable)),
+            signature(),
+        ],
+    )
+    .await;
+    let server = LoopbackServer::once(&answer_stream());
+    let models = crate::session::BEDROCK_LOOPBACK
+        .sync_scope(server.url(), || ConfiguredModels::new(&broker).unwrap());
+    let runner = metered_runner(broker, Arc::new(models), "reviewer", 1_000_000);
+    let mut route = route(signed_model());
+    let backup = serde_json::from_value(json!({"name":"backup","kind":"bedrock","region":"us-west-2","model":"second","login":"drn:secret:example/inference","timeoutMs":30000})).unwrap();
+    route.failover = Some(Arc::new(crate::session::Failover::new(
+        vec![Arc::clone(&route.model), Arc::new(backup)],
+        None,
+        1,
+    )));
+    let driver = Arc::new(RecordingDriver::default());
+    super::failover::turn(
+        &runner,
+        &route,
+        message("attempt"),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert_eq!(driver.replies(), ["Tool finished."]);
+    assert_eq!(
+        runner.metering.statuses(&route.agent).unwrap()[0].1.used.0,
+        120
+    );
+    assert!(matches!(
+        seen.try_recv().unwrap().request,
+        BrokerRequest::Capabilities { .. }
+    ));
+    for id in [
+        "profile%2Fdemo%3A0",
+        "profile%2Fdemo%3A0",
+        "profile%2Fdemo%3A0",
+        "second",
+    ] {
+        let BrokerRequest::SignAwsPost { target, .. } = seen.try_recv().unwrap().request else {
+            panic!("expected signing")
+        };
+        assert_eq!(target.path, format!("/model/{id}/converse-stream"));
+    }
+    assert!(
+        server
+            .request_text()
+            .starts_with("POST /model/second/converse-stream ")
+    );
+    server.join();
+}
+
+#[tokio::test]
+async fn bedrock_scrubs_reflected_signing_headers_from_the_returned_error() {
+    let directory = temporary();
+    let (broker, _seen) = stub_broker(directory.path(), vec![signature()]).await;
+    let server = LoopbackServer::once(&super::failover::response(
+        403,
+        json!({"message":"refused fixture-session fixture-authorization"}),
+    ));
+    let models = crate::session::BEDROCK_LOOPBACK
+        .sync_scope(server.url(), || ConfiguredModels::new(&broker).unwrap());
+    let claim = Attestation::for_subject(message("hello").subject, "reviewer".parse().unwrap());
+    let (_stop, cancel) = tokio::sync::watch::channel(false);
+    let client = models
+        .build_for(
+            &Arc::new(signed_model()),
+            tokio::runtime::Handle::current(),
+            cancel,
+            Some(&claim),
+        )
+        .unwrap();
+    let failure = tokio::task::spawn_blocking(move || {
+        client
+            .complete(
+                &[ModelMessage::user("hello")],
+                &[],
+                &CompletionOptions::default(),
+                &mut |_| ControlFlow::Continue(()),
+            )
+            .unwrap_err()
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        failure,
+        InferenceError::Authentication(dekopon_model::error::AuthError::Provider(_))
+    ));
+    let report = format!("{failure:?} {failure}");
+    assert!(report.contains("refused"));
+    assert!(!report.contains("fixture-session"));
+    assert!(!report.contains("fixture-authorization"));
     server.join();
 }

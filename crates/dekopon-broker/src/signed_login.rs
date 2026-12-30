@@ -199,10 +199,7 @@ impl Broker {
             .resolver
             .resolve(&target.login)
             .await
-            .map_err(|error| {
-                dekopon_core::warn_event!(event: "broker_aws_login_failed", class: "login", error: &error);
-                AwsRefusal::Identity
-            })?;
+            .map_err(|_reported_by_resolver| AwsRefusal::Identity)?;
         let (key, login) = material.signing.ok_or(AwsRefusal::Role)?;
         let mut exchange = login.exchange.ok_or(AwsRefusal::Role)?.gateway(
             target.login.clone(),

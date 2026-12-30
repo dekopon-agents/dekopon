@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use dekopon_agent::{BudgetLimit, CancelSource, CancelVia};
-use dekopon_model::error::{FailureClass, InferenceError, InferenceErrorKind, TransportFailure};
+use dekopon_model::error::{
+    AuthError, AwsAuthError, FailureClass, InferenceError, InferenceErrorKind, TransportFailure,
+};
 use dekopon_model_auth::chatgpt::ChatGptError;
 
 use crate::transport::{PostFate, TransportError};
@@ -207,9 +209,16 @@ impl StopCause {
         let reply = match error {
             InferenceError::DeadlineExceeded => ModelReply::Fixed(MODEL_DEADLINE_REPLY),
             InferenceError::RateLimited(_) => ModelReply::Fixed(MODEL_RATE_LIMITED_REPLY),
-            InferenceError::Authentication(dekopon_model::error::AuthError::Aws(
-                dekopon_model::error::AwsAuthError::Refused(reason),
-            )) => ModelReply::Fixed(reason.advice()),
+            InferenceError::Authentication(AuthError::Aws(AwsAuthError::Refused(reason))) => {
+                ModelReply::Fixed(reason.advice())
+            }
+            InferenceError::Authentication(AuthError::Aws(cause @ AwsAuthError::Broker(_))) => {
+                ModelReply::Fixed(if cause.is_temporary() {
+                    "Stopped: I couldn't get a signature from the broker. Try again in a few minutes. Anything I already did was not undone."
+                } else {
+                    "Stopped: the broker couldn't sign my model request. Ask the operator to check the broker connection and permissions."
+                })
+            }
             InferenceError::Authentication(_) => ModelReply::Fixed(MODEL_AUTHENTICATION_REPLY),
             InferenceError::Provider(context)
                 if matches!(context.status, Some(400..=499)) && !context.blames_upstream() =>
