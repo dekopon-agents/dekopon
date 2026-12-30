@@ -538,7 +538,7 @@ fn footer_failure_event(
     use dekopon_test_support::Record;
 
     let mut events =
-        capture.events_where("dekopon_gatewayd", &[("event", "gateway_footer_failed")]);
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.footer.failed")]);
     assert_eq!(events.len(), 1);
     assert!(!capture.records().iter().any(|record| matches!(
         record,
@@ -557,11 +557,11 @@ fn footer_failure_event(
         PRIVATE_FOOTER,
         "private-body",
         "http://",
-        "rate_limit_wait",
-        "gateway_reply_failed",
-        "gateway_reply_refused",
-        "gateway_whatsapp_reply_partial",
-        "gateway_whatsapp_media_refused",
+        "rate.limit.wait",
+        "gateway.reply.failed",
+        "gateway.reply.refused",
+        "gateway.whatsapp.reply.partial",
+        "gateway.whatsapp.media.refused",
     ] {
         assert!(!log.contains(forbidden), "logged {forbidden}");
     }
@@ -758,7 +758,8 @@ async fn serve_footer_turns(
         if status == 503 {
             // The retry notification precedes the model thread taking its wait timestamp.
             loop {
-                let waits = capture.events_where("dekopon_model", &[("event", "model_retry_wait")]);
+                let waits =
+                    capture.events_where("dekopon_model", &[("message", "model.retry.wait")]);
                 if let Some(wait) = waits.first() {
                     assert_eq!(wait.field("delay_ms"), Some("2000"));
                     advance(Duration::from_millis(2001)).await;
@@ -881,7 +882,7 @@ async fn slack_and_discord_show_admission_wait_work_and_the_retried_model_reques
             assert!(
                 start.elapsed() < Duration::from_secs(10),
                 "{kind:?} footer exchange stalled, retry waits {:?}, chat requests {:?}",
-                capture.events_where("dekopon_model", &[("event", "model_retry_wait")]),
+                capture.events_where("dekopon_model", &[("message", "model.retry.wait")]),
                 http.calls()
             );
             tokio::task::yield_now().await;

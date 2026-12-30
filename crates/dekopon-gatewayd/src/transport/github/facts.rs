@@ -137,7 +137,7 @@ pub(super) fn verified_comment(
         Ok(subject) => subject,
         Err(dekopon_core::SubjectError::InvalidField { field, .. }) => {
             tracing::info!(
-                event = "gateway_github_invalid_author",
+                name: "gateway.github.invalid_author",
                 ?field,
                 "gateway.github.invalid_author"
             );
@@ -343,7 +343,7 @@ pub(super) fn parse(root: &Value, event: E, delivery: &str) -> Option<github::Gi
         Some("Organization") => Some(ActorKind::Organization),
         Some(_) => {
             tracing::debug!(
-                event = "gateway_github_actor_kind_ignored",
+                name: "gateway.github.actor.kind.ignored",
                 reason = "unknown-actor-kind",
                 "gateway.github.actor.kind.ignored"
             );

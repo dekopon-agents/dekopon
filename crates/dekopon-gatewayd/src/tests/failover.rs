@@ -513,7 +513,7 @@ async fn failover_replays_a_partial_answer_only_where_no_person_could_see_it() {
         assert_eq!(*models.lock(), calls);
         let switches = capture.events_where(
             "dekopon_gatewayd::session::failover",
-            &[("event", "gateway_model_failover")],
+            &[("message", "gateway.model.failover")],
         );
         assert_eq!(
             switches
@@ -1003,7 +1003,7 @@ async fn an_error_from_a_named_provider_moves_on_and_is_logged_with_its_name_and
         assert_eq!(alone.replies, [session::MODEL_PROVIDER_REPLY]);
         let stopped = alone
             .capture
-            .events_where("dekopon_gatewayd", &[("event", "gateway_session_failed")]);
+            .events_where("dekopon_gatewayd", &[("message", "gateway.session.failed")]);
         let [stopped] = stopped.as_slice() else {
             panic!("{stopped:?}")
         };
@@ -1030,7 +1030,7 @@ async fn an_error_from_a_named_provider_moves_on_and_is_logged_with_its_name_and
         assert_eq!(moved.replies, ["done"]);
         let switches = moved.capture.events_where(
             "dekopon_gatewayd::session::failover",
-            &[("event", "gateway_model_failover")],
+            &[("message", "gateway.model.failover")],
         );
         let [switch] = switches.as_slice() else {
             panic!("{switches:?}")

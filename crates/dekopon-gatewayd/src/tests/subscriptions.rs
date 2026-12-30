@@ -1476,7 +1476,7 @@ async fn a_revoked_space_subscription_wake_makes_no_slack_http_calls() {
     let rejections = capture.events_where(
         "dekopon_gatewayd",
         &[
-            ("event", "gateway_session_rejected"),
+            ("message", "gateway.session.rejected"),
             ("reason", "agent-denied"),
         ],
     );
@@ -1492,12 +1492,12 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
             Some(ResponseEnvelope::session_refused(
                 &SessionRefusal::UnmappedSubject,
             )),
-            "gateway_session_rejected",
+            "gateway.session.rejected",
             Some("unmapped-subject"),
         ),
         (
             Some(ResponseEnvelope::error(ERROR_UNAUTHENTICATED, "refused")),
-            "gateway_session_rejected",
+            "gateway.session.rejected",
             Some("attestation-refused"),
         ),
         (
@@ -1507,10 +1507,10 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
                 BTreeMap::new(),
                 Some("channel-space".parse().unwrap()),
             )),
-            "gateway_session_rejected",
+            "gateway.session.rejected",
             Some("wake-delivery-not-authorized"),
         ),
-        (None, "gateway_session_failed", None),
+        (None, "gateway.session.failed", None),
     ] {
         let (capture, _guard) = capture_spans();
         let directory = temporary();
@@ -1533,7 +1533,7 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
         run_settled(running, bound, subscription_wake(), transport.driver()).await;
         assert_eq!(models.requests(), 0);
         assert!(http.calls().is_empty());
-        let records = capture.events_where("dekopon_gatewayd", &[("event", event)]);
+        let records = capture.events_where("dekopon_gatewayd", &[("message", event)]);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].field("reason"), reason);
     }
@@ -1567,7 +1567,7 @@ async fn busy_subscription_wakes_remain_audited_without_slack_http_calls() {
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_session_rejected"), ("reason", "busy")]
+                &[("message", "gateway.session.rejected"), ("reason", "busy")]
             )
             .len(),
         1

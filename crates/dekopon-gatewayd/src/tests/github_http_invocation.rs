@@ -150,7 +150,7 @@ async fn signed_repo_delivery_reaches_only_its_fresh_broker_authorized_silent_tu
             .events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_session_rejected"),
+                    ("message", "gateway.session.rejected"),
                     ("reason", "attestation-refused")
                 ]
             )

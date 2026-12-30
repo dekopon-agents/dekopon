@@ -594,12 +594,11 @@ impl Audit {
     }
 
     async fn wait_for_gateway_event(&self, event: &str) -> bool {
-        let rendered = format!("\"{event}\"");
         for _ in 0..3_000 {
             if self
                 .records()
                 .iter()
-                .any(|record| has(record, "event", &rendered))
+                .any(|record| has(record, "message", event))
             {
                 return true;
             }
@@ -1614,7 +1613,7 @@ async fn a_stop_word_cancels_the_session_running_in_that_conversation() {
     let stopping =
         tokio::task::spawn_blocking(move || post(&socket, "alice", "dalice", None, "stop"));
     let cancelled = audit
-        .wait_for_gateway_event("gateway_session_stop_requested")
+        .wait_for_gateway_event("gateway.session.stop.requested")
         .await;
     assert!(
         cancelled,
@@ -1624,7 +1623,7 @@ async fn a_stop_word_cancels_the_session_running_in_that_conversation() {
     let requested = audit
         .records()
         .into_iter()
-        .find(|record| has(record, "event", "\"gateway_session_stop_requested\""))
+        .find(|record| has(record, "message", "gateway.session.stop.requested"))
         .unwrap_or_else(|| panic!("the recorded stop is readable: {:?}", audit.records()));
     assert!(
         has(&requested, "via", "\"stop-reply\""),
@@ -1725,7 +1724,7 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
             .contains(event)
     };
     tokio::time::timeout(Duration::from_secs(60), async {
-        while !logged("gateway_transport_connected") || UnixStream::connect(&healthy).is_err() {
+        while !logged("gateway.transport.connected") || UnixStream::connect(&healthy).is_err() {
             assert!(
                 child.0.try_wait().expect("child status").is_none(),
                 "gateway must stay alive during recovery"
@@ -1742,7 +1741,7 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
     assert_eq!(reply, "Healthy transport answered.");
 
     tokio::time::timeout(Duration::from_secs(60), async {
-        while !logged("gateway_transport_recovering") {
+        while !logged("gateway.transport.recovering") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1750,7 +1749,7 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
     .expect("the peer reports that it is recovering");
     refusing.store(true, Ordering::SeqCst);
     tokio::time::timeout(Duration::from_secs(60), async {
-        while !logged("gateway_transport_down") {
+        while !logged("gateway.transport.down") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1786,7 +1785,7 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
     .expect("a refused chat with no peer exits promptly");
     assert_eq!(status.code(), Some(1));
     let logs = fs::read_to_string(log_path).expect("subprocess logs");
-    for event in ["gateway_stopped", "gateway_exit", "transport-failed"] {
+    for event in ["gateway.stopped", "gateway.exit", "transport-failed"] {
         assert!(logs.contains(event), "missing {event}: {logs}");
     }
     fixture.shutdown().await;

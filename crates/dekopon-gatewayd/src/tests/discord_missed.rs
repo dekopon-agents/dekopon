@@ -591,7 +591,7 @@ async fn discord_shutdown_preserves_the_second_drivers_marks_after_a_checkpoint_
                 .events_where(
                     "dekopon_gatewayd",
                     &[
-                        ("event", "gateway_transport_connected"),
+                        ("message", "gateway.transport.connected"),
                         ("transport", "first"),
                     ],
                 )
@@ -1377,7 +1377,7 @@ async fn discord_refused_history_logs_the_channel_and_releases_live_messages() {
                     .events_where(
                         "dekopon_gatewayd",
                         &[
-                            ("event", "gateway_discord_catchup_read_failed"),
+                            ("message", "gateway.discord.catchup.read.failed"),
                             ("channel", channel),
                         ],
                     )
@@ -1407,7 +1407,7 @@ async fn discord_refused_history_logs_the_channel_and_releases_live_messages() {
             .events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_discord_catchup_read_failed"),
+                    ("message", "gateway.discord.catchup.read.failed"),
                     ("channel", FOLLOWED)
                 ]
             )
@@ -1435,7 +1435,10 @@ async fn discord_missed_stop_withdraws_its_senders_missed_tag_in_an_unfollowed_c
         .until("history finishes", || {
             world
                 .logs
-                .events_where("dekopon_gatewayd", &[("event", "gateway_discord_catchup")])
+                .events_where(
+                    "dekopon_gatewayd",
+                    &[("message", "gateway.discord.catchup")],
+                )
                 .len()
                 == 2
         })
@@ -1509,7 +1512,7 @@ async fn discord_bounds_a_look_to_ten_pages_and_one_hundred_eligible_lines() {
                 .events_where(
                     "dekopon_gatewayd",
                     &[
-                        ("event", "gateway_discord_catchup_capped"),
+                        ("message", "gateway.discord.catchup.capped"),
                         ("channel", TAGGED),
                     ],
                 )
@@ -1556,7 +1559,7 @@ async fn discord_does_not_read_back_a_live_stop_that_cancelled_work() {
                     .logs
                     .events_where(
                         "dekopon_gatewayd",
-                        &[("event", "gateway_session_cancelled")],
+                        &[("message", "gateway.session.cancelled")],
                     )
                     .len()
                     == index + 1
@@ -1574,7 +1577,7 @@ async fn discord_does_not_read_back_a_live_stop_that_cancelled_work() {
                     .events_where(
                         "dekopon_gatewayd",
                         &[
-                            ("event", "gateway_discord_catchup"),
+                            ("message", "gateway.discord.catchup"),
                             ("chats.looked", "2"),
                             ("lines.found", "0"),
                         ],
@@ -1788,7 +1791,7 @@ async fn discord_follow_only_recovers_untagged_lines_sent_during_the_invitation(
                 .events_where(
                     "dekopon_gatewayd::gateway",
                     &[
-                        ("event", "gateway_message_ignored"),
+                        ("message", "gateway.message.ignored"),
                         ("reason", "not-addressed"),
                     ],
                 )
@@ -1824,7 +1827,7 @@ async fn discord_follow_only_recovers_untagged_lines_sent_during_the_invitation(
             .events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_discord_catchup_capped"),
+                    ("message", "gateway.discord.catchup.capped"),
                     ("channel", FOLLOWED)
                 ],
             )
@@ -1950,7 +1953,11 @@ async fn discord_retries_a_long_rate_limited_role_lookup_for_history_after_resta
                 .logs
                 .events_where(
                     "dekopon_gatewayd",
-                    &[("event", "gateway_role_unresolved"), ("status", "429")],
+                    &[
+                        ("message", "gateway.discord.lookup.failed"),
+                        ("lookup", "FetchRoles"),
+                        ("status", "429"),
+                    ],
                 )
                 .is_empty()
         })
@@ -1991,7 +1998,11 @@ async fn discord_holds_live_stop_and_tag_during_a_global_role_pause_after_restar
                 .logs
                 .events_where(
                     "dekopon_gatewayd",
-                    &[("event", "gateway_role_unresolved"), ("status", "429")],
+                    &[
+                        ("message", "gateway.discord.lookup.failed"),
+                        ("lookup", "FetchRoles"),
+                        ("status", "429"),
+                    ],
                 )
                 .is_empty()
         })

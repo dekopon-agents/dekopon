@@ -35,11 +35,12 @@ fn exit_cause(log: &str) -> String {
     let exits: Vec<Value> = log
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
-        .filter(|record: &Value| record["event"] == "broker_exit")
+        .filter(|record: &Value| record["message"] == "broker.exit")
         .collect();
     let [exit] = exits.as_slice() else {
-        panic!("one broker_exit record: {log}");
+        panic!("one broker.exit record: {log}");
     };
+    assert!(exit.get("event").is_none());
     exit["error"].as_str().unwrap().to_owned()
 }
 
@@ -74,7 +75,7 @@ fn a_refused_start_reaches_the_collector_with_the_cause_stderr_shows() {
             .map(|body| body.matches(text).count())
             .sum::<usize>()
     };
-    assert_eq!(count("broker_exit"), 1);
+    assert_eq!(count("broker.exit"), 2);
     assert_eq!(count(&cause), 1, "{cause}");
 }
 
@@ -152,8 +153,8 @@ async fn a_start_refused_for_undecodable_settings_never_shows_their_bytes() {
             let output = finished(broker().arg("--config").arg(input));
             assert_eq!(output.status.code(), Some(1));
             let event: Value = serde_json::from_slice(&output.stderr)
-                .expect("observed.rs emits one broker_exit JSON event");
-            assert_eq!(event["event"], "broker_exit");
+                .expect("observed.rs emits one broker.exit JSON event");
+            assert!(event.get("event").is_none());
             assert_eq!(event["message"], "broker.exit");
             assert_eq!(event["error.type"], "startup-or-serve");
             let logged = event["error"].as_str().expect("error field");

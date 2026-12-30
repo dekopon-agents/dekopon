@@ -631,7 +631,7 @@ async fn a_one_byte_capture_can_drop_the_receipt_without_reopening_the_spool() {
             .events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_conversation_evicted"),
+                    ("message", "gateway.conversation.evicted"),
                     ("reason", "idle")
                 ]
             )

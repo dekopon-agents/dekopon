@@ -290,7 +290,7 @@ async fn a_failed_working_reaction_is_cleared_without_losing_the_reply() {
     let failures = capture.events_where(
         "dekopon_gatewayd",
         &[
-            ("event", "gateway_progress_rendered"),
+            ("message", "gateway.progress.rendered"),
             ("primitive", "reaction"),
             ("outcome", "error"),
         ],

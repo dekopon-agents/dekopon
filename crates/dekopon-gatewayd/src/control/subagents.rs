@@ -261,7 +261,7 @@ fn join_trace(span: &tracing::Span, trace_parent: Option<TraceParent>) {
         )
     {
         tracing::debug!(
-            event = "gateway_subagent_trace_parent_ignored",
+            name: "gateway.subagent.trace.parent.ignored",
             error = %error,
             "gateway.subagent.trace.parent.ignored"
         );
@@ -618,7 +618,7 @@ impl Sending {
         let jobs = &state.children.jobs;
         let target = self.target.ok_or(Unsent::Address)?;
         let message = decode::<Message>(bytes).map_err(|error| {
-            tracing::debug!(%error, "gateway.message.invalid");
+            tracing::debug!(name: "gateway.message.invalid", %error, "gateway.message.invalid");
             Unsent::Body
         })?;
         self.span.record("agent.message.bytes", message.text.len());
@@ -908,7 +908,7 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
     let body = match String::from_utf8(bytes.to_vec()) {
         Ok(body) => body,
         Err(error) => {
-            tracing::debug!(%error, "gateway.spawn.encoding");
+            tracing::debug!(name: "gateway.spawn.encoding", %error, "gateway.spawn.encoding");
             return usage("send the task and input as UTF-8");
         }
     };

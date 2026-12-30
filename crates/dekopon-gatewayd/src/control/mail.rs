@@ -161,7 +161,7 @@ async fn deliver(
     let body = match decode::<NewMail>(bytes) {
         Ok(NewMail { text }) => MailText::try_from(text),
         Err(error) => {
-            tracing::debug!(%error, "gateway.mail.invalid");
+            tracing::debug!(name: "gateway.mail.invalid", %error, "gateway.mail.invalid");
             return usage(r#"send {"text": string}"#);
         }
     };
@@ -204,11 +204,11 @@ async fn deliver(
         ),
     };
     tracing::info!(
-        event = "gateway_mail_sent",
-        mail.from = sender,
+        name: "gateway.mail.sent",
+        { mail.from = sender,
         mail.to = recipient,
         mail.id = id,
-        outcome,
+        outcome },
         "gateway.mail.sent"
     );
     text(status, line)

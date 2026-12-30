@@ -308,7 +308,7 @@ fn the_oldest_of_too_many_untagged_lines_goes_and_a_request_still_fits() {
     }
     assert_eq!(gate.untagged_for_test(), crate::session::MAILBOX_CAPACITY);
     let dropped = [
-        ("event", "gateway_untagged_line_dropped"),
+        ("message", "gateway.untagged_line.dropped"),
         ("reason", "too-many"),
     ];
     assert_eq!(capture.events_where("dekopon_gatewayd", &dropped).len(), 1);

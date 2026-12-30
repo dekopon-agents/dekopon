@@ -83,8 +83,8 @@ async fn a_model_over_budget_error_keeps_the_failed_outcome_and_text() {
     .await;
     assert_eq!(driver.replies(), [FAILURE_REPLY]);
     let text = capture.text();
-    assert!(text.contains("gateway_session_failed"), "{text}");
-    assert!(!text.contains("gateway_session_refused"), "{text}");
+    assert!(text.contains("gateway.session.failed"), "{text}");
+    assert!(!text.contains("gateway.session.refused"), "{text}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -327,7 +327,7 @@ async fn only_provider_policy_errors_get_the_declined_reply_without_retry() {
             let logged = format!("HTTP {status}: [{} bytes of remote text]", diagnostic.len());
             assert!(
                 capture.records().iter().any(|record| {
-                    record.field("event") == Some("gateway_session_failed")
+                    record.field("message") == Some("gateway.session.failed")
                         && record
                             .field("error")
                             .is_some_and(|error| error.ends_with(&logged))
@@ -337,7 +337,7 @@ async fn only_provider_policy_errors_get_the_declined_reply_without_retry() {
             );
             assert!(
                 capture
-                    .events_where("dekopon_gatewayd", &[("event", "gateway_session_failed")])
+                    .events_where("dekopon_gatewayd", &[("message", "gateway.session.failed")])
                     .iter()
                     .all(|record| match record {
                         dekopon_test_support::Record::Event { fields, .. } =>

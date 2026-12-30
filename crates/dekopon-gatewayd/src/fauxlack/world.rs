@@ -412,8 +412,12 @@ impl Server {
         });
         match sent {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::debug!(%error, "gateway.fauxlack.step.dropped"),
-            Err(error) => tracing::debug!(%error, "gateway.fauxlack.step.unrendered"),
+            Ok(Err(error)) => {
+                tracing::debug!(name: "gateway.fauxlack.step.dropped", %error, "gateway.fauxlack.step.dropped")
+            }
+            Err(error) => {
+                tracing::debug!(name: "gateway.fauxlack.step.unrendered", %error, "gateway.fauxlack.step.unrendered")
+            }
         }
     }
     // What agents have completed in answer to a post since `after`, oldest first.

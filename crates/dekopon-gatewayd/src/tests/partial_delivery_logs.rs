@@ -29,14 +29,14 @@ async fn partial_reply_event(
     let mut failures = capture.events_where(
         "dekopon_gatewayd",
         &[
-            ("event", "gateway_reply_failed"),
+            ("message", "gateway.reply.failed"),
             ("error.type", "partial-delivery"),
         ],
     );
     assert_eq!(failures.len(), 1);
     assert!(
         capture
-            .events_where("dekopon_gatewayd", &[("event", "gateway_reply_refused")])
+            .events_where("dekopon_gatewayd", &[("message", "gateway.reply.refused")])
             .is_empty()
     );
     let log = capture.events_text();
@@ -170,7 +170,7 @@ async fn telegram_first_part_refusals_log_the_code_and_not_the_description() {
         let (capture, _guard) = capture_spans();
         driver.reply(&target, reply).await.expect_err("refused");
         let events =
-            capture.events_where("dekopon_gatewayd", &[("event", "gateway_reply_refused")]);
+            capture.events_where("dekopon_gatewayd", &[("message", "gateway.reply.refused")]);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].field("service_code"), Some("400"));
         assert_eq!(events[0].field("reason"), None);
@@ -222,12 +222,12 @@ async fn telegram_refusal_logs_omit_the_request_token_for_each_line_ending() {
             message_thread_id: None,
         };
         for (length, event, category) in [
-            (10, "gateway_reply_refused", "service"),
-            (4100, "gateway_reply_failed", "partial-delivery"),
+            (10, "gateway.reply.refused", "service"),
+            (4100, "gateway.reply.failed", "partial-delivery"),
         ] {
             let (capture, _guard) = capture_spans();
             crate::session::answer_outside_session(&driver, &notice, &"x".repeat(length)).await;
-            let events = capture.events_where("dekopon_gatewayd", &[("event", event)]);
+            let events = capture.events_where("dekopon_gatewayd", &[("message", event)]);
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].field("error.type"), Some(category));
             assert_eq!(events[0].field("service_code"), Some("400"));
@@ -273,7 +273,7 @@ async fn telegram_refusal_logs_omit_an_answer_quoted_without_its_footer() {
     assert_eq!(calls.len(), 2);
     assert!(calls[0].1.contains(r"private answer\n\nprivate footer"));
     assert!(calls[1].1.contains("private answer\n\nprivate footer"));
-    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_reply_refused")]);
+    let events = capture.events_where("dekopon_gatewayd", &[("message", "gateway.reply.refused")]);
     assert_eq!(events.len(), 2);
     for event in events {
         assert_eq!(event.field("service_code"), Some("400"));

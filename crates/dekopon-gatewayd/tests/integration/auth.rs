@@ -838,7 +838,7 @@ async fn claude_login_keeps_the_brokers_expiry_after_a_failed_replacement() {
     let capture = CaptureLayer::new();
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
-    let boot = || capture.events_where("dekopon_brokerd", &[("event", "credential_expiry")]);
+    let boot = || capture.events_where("dekopon_brokerd", &[("message", "credential.expiry")]);
     let stop = async {
         while boot().is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

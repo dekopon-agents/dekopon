@@ -36,7 +36,7 @@ fn a_secret_file_that_cannot_be_opened_still_names_its_errno() {
     assert_eq!(refused.category(), "io", "{refused:?}");
     let records = capture.events_where(
         "dekopon_brokerd::secrets",
-        &[("event", "secret_source_cause_classified")],
+        &[("message", "secret.source.cause.classified")],
     );
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0].field("cause_type"), Some("file-hygiene"));

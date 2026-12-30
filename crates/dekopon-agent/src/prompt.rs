@@ -659,7 +659,9 @@ impl HelperRequest {
         if function.name == SCRIPT_TOOL_NAME {
             match script_argument(&function.name, &function.arguments) {
                 Ok(arguments) => return arguments.command,
-                Err(error) => tracing::debug!(%error, "helper.command.invalid"),
+                Err(error) => {
+                    tracing::debug!(name: "helper.command.invalid", %error, "helper.command.invalid")
+                }
             }
         }
         format!("{} {}", function.name, function.arguments)
@@ -1691,6 +1693,7 @@ where
         let messages_len = request_messages.len();
         let mut prompt_segment = |segment: u64, text: &str| {
             tracing::info!(
+                name: "agent.model.prompt",
                 target: "dekopon_agent::audit",
                 {
                     audit.event = "agent.model.prompt",
@@ -1726,6 +1729,7 @@ where
                     && lease.is_open()
                     && !cancellation.is_some_and(CancellationProbe::is_cancelled);
                 tracing::info!(
+                    name: "accounting.model.turn",
                     target: "dekopon_agent::audit",
                     {
                         audit.event = "accounting.model.turn",
@@ -1742,6 +1746,7 @@ where
                     "accounting.model.turn"
                 );
                 tracing::info!(
+                    name: "agent.model.answer",
                     target: "dekopon_agent::audit",
                     {
                         audit.event = "agent.model.answer",
@@ -1760,6 +1765,7 @@ where
             }
             Err(InferenceError::OverBudget(refusal)) => {
                 tracing::info!(
+                    name: "accounting.model.turn",
                     target: "dekopon_agent::audit",
                     {
                         audit.event = "accounting.model.turn",
@@ -1809,6 +1815,7 @@ where
             observer.observe(turn.usage);
         }
         tracing::info!(
+            name: "accounting.model.turn",
             target: "dekopon_agent::audit",
             {
                 audit.event = "accounting.model.turn",
@@ -1836,6 +1843,7 @@ where
             "accounting.model.turn"
         );
         tracing::info!(
+            name: "agent.model.answer",
             target: "dekopon_agent::audit",
             {
                 audit.event = "agent.model.answer",
@@ -1861,6 +1869,7 @@ where
                 };
                 finish_tool(outcome, tool_span(model_turns, call).record("error.type", refused));
                 tracing::info!(
+                    name: "agent.tool.rejected",
                     target: "dekopon_agent::audit",
                     {
                         audit.event = "agent.tool.rejected",
@@ -2216,6 +2225,7 @@ where
                     .record("script.max_capability_calls", remaining)
                     .record("script.bytes", script.len());
                 tracing::info!(
+                    name: "agent.tool.script",
                     target: "dekopon_agent::audit",
                     {
                         audit.event = "agent.tool.script",
@@ -2239,6 +2249,7 @@ where
                 let mut outcome = runtime.run_script_with_records(&script, arguments.participant.as_deref(), command);
                 let output_kind = records.map_or(crate::memory_tools::Output::Ordinary, |records| records.output());
                 tracing::info!(
+                    name: "agent.tool.output",
                     target: "dekopon_agent::audit",
                     {
                         audit.event = "agent.tool.output",
@@ -2487,6 +2498,7 @@ fn tool_span(turn: u32, call: &ModelToolCall) -> tracing::Span {
 
 fn record_decline(model_turns: u32) {
     tracing::info!(
+        name: "agent.reply.declined",
         target: "dekopon_agent::audit",
         {
             audit.event = "agent.reply.declined",
@@ -2939,6 +2951,7 @@ fn inspect_agent_config_into(
         config.tool_result()
     };
     tracing::info!(
+        name: "agent.config.inspected",
         target: "dekopon_agent::audit",
         {
             audit.event = "agent.config.inspected",
@@ -3065,6 +3078,7 @@ fn asset_refused(span: &tracing::Span, id: u64, reason: &str) {
         dekopon_core::bounded_attribute(reason).as_ref(),
     );
     tracing::info!(
+        name: "agent.asset.refused",
         target: "dekopon_agent::audit",
         { audit.event = "agent.asset.refused", asset.id = id, reason = reason },
         "agent.asset.refused"
@@ -3125,6 +3139,7 @@ fn fetch_asset_into(
     // Only size and media type are logged, never the bytes or the sender's file name, since the
     // file name is untrusted.
     tracing::info!(
+        name: "agent.asset.fetched",
         target: "dekopon_agent::audit",
         {
             audit.event = "agent.asset.fetched",
@@ -3272,6 +3287,7 @@ fn hear(
     match result {
         Ok((text, usage)) => {
             tracing::info!(
+                name: "agent.asset.heard",
                 target: "dekopon_agent::audit",
                 {
                     audit.event = "agent.asset.heard",
@@ -3293,6 +3309,7 @@ fn hear(
             tracing::Span::current()
                 .record("error.type", dekopon_core::bounded_display(&error).text());
             tracing::info!(
+                name: "agent.asset.refused",
                 target: "dekopon_agent::audit",
                 { audit.event = "agent.asset.refused", asset.id = id, reason = %error },
                 "agent.asset.refused"

@@ -602,7 +602,7 @@ fn serialized_bytes<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     match measure(value) {
         Ok(bytes) => bytes,
         Err(error) => {
-            tracing::debug!(target: "meter", error = %error, "meter.estimate.fallback");
+            tracing::debug!(name: "meter.estimate.fallback", target: "meter", error = %error, "meter.estimate.fallback");
             0
         }
     }
@@ -722,7 +722,7 @@ mod tests {
                 )
             })
             .unwrap();
-        let charges = capture.events_where("meter", &[("message", "model call charged")]);
+        let charges = capture.events_where("meter", &[("message", "model.call.charged")]);
         assert_eq!(charges.len(), 1);
         for (record, effort) in [
             (span, "gen_ai.request.reasoning.level"),
@@ -1199,7 +1199,7 @@ mod tests {
             let metering = metering(LIMIT);
             let error = ask(&governed(Arc::new(Failing(failure)), &metering)).unwrap_err();
             assert_eq!(error.kind().as_str(), kind);
-            let records = capture.events_where("meter", &[("message", "model call charged")]);
+            let records = capture.events_where("meter", &[("message", "model.call.charged")]);
             assert_eq!(records.len(), 1);
             let charge = &records[0];
             assert_eq!(charge.field("error.kind"), Some(kind));
@@ -1231,7 +1231,7 @@ mod tests {
         let refused = metering(10);
         let error = ask(&governed(streaming(None), &refused)).unwrap_err();
         assert!(matches!(error, InferenceError::OverBudget(_)));
-        let records = capture.events_where("meter", &[("message", "model call charged")]);
+        let records = capture.events_where("meter", &[("message", "model.call.charged")]);
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].field("error.kind"), None);
         assert_eq!(records[0].field("outcome"), Some("succeeded"));

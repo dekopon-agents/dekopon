@@ -194,7 +194,7 @@ async fn each_resolution_mints_the_fixed_subject_and_audience_with_the_current_b
     let records = capture.events_where(
         "dekopon_brokerd::secrets",
         &[
-            ("event", "secret_source_resolution_failed"),
+            ("message", "secret.source.resolution.failed"),
             ("error.type", "rejected"),
         ],
     );

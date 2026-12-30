@@ -1575,7 +1575,7 @@ mod tests {
                 max_steps: 8,
             });
             let rendered = [
-                ("event", "gateway_progress_rendered"),
+                ("message", "gateway.progress.rendered"),
                 ("primitive", "typing"),
             ];
             wait_for_events(&capture, &rendered, 1).await;
@@ -1590,7 +1590,7 @@ mod tests {
             let degraded = capture.events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_progress_degraded"),
+                    ("message", "gateway.progress.degraded"),
                     ("primitive", "typing"),
                 ],
             );

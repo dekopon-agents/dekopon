@@ -82,7 +82,7 @@ pub(super) fn serve(
                         Err(error) => match classify_accept(&error) {
                             AcceptFailure::Connection => {
                                 tracing::debug!(
-                                    event = "gateway_whatsapp_accept_failed",
+                                    name: "gateway.whatsapp.accept.failed",
                                     transport = %name,
                                     kind = "connection",
                                     error = %error,
@@ -340,7 +340,7 @@ mod tests {
             assert_eq!(read.unwrap(), 0);
             let events = capture.events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_webhook_connection_refused")],
+                &[("message", "gateway.webhook.connection.refused")],
             );
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].field("transport"), Some("github"));

@@ -65,7 +65,7 @@ pub use diagnostics::{
     error_chain,
 };
 #[doc(hidden)]
-pub use event::{EventMessage, is_event_name};
+pub use event::is_event_name;
 pub use failure::{MAX_FAILURE_CODE_BYTES, MAX_FAILURE_MESSAGE_BYTES, ProviderFailureDetail};
 pub use http_error::HttpErrorCode;
 pub use redaction::{REDACTION_MARKER, Redacted, redaction_marker, serialize_exposed};

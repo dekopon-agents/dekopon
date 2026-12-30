@@ -960,7 +960,7 @@ impl BoundCredential {
             }
         };
         let text = std::str::from_utf8(token.expose()).map_err(|error| {
-            tracing::debug!(%error, "invalid signed bearer");
+            tracing::debug!(name: "signed.bearer.invalid", %error, "signed.bearer.invalid");
             http_error(ErrorCode::Internal, "could not render a signed bearer")
         })?;
         self.header_value = Redacted::new(format!("Bearer {text}"));
@@ -1662,6 +1662,7 @@ impl BufferedHttpClient {
             self.last_outcome = Some(record_http_outcome(span, evidence, stopped));
 
             tracing::info!(
+                name: "accounting.http.request",
                 target: "dekopon_http_host::audit",
                 {
                     audit.event = "accounting.http.request",
@@ -2600,7 +2601,7 @@ async fn resolve_destination(
     lookup: impl Future<Output = std::io::Result<impl Iterator<Item = SocketAddr>>>,
 ) -> Result<Vec<SocketAddr>, HttpError> {
     lookup.await.map(Iterator::collect).map_err(|error| {
-        tracing::debug!(error = %error, "http.destination.unresolved");
+        tracing::debug!(name: "http.destination.unresolved", error = %error, "http.destination.unresolved");
         http_error(ErrorCode::Dns, "destination could not be resolved")
     })
 }

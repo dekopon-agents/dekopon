@@ -722,7 +722,7 @@ fn assert_resolution_failure(capture: &dekopon_test_support::CaptureLayer, categ
             .events_where(
                 "dekopon_brokerd::secrets",
                 &[
-                    ("event", "secret_source_resolution_failed"),
+                    ("message", "secret.source.resolution.failed"),
                     ("error.type", category)
                 ]
             )
@@ -808,13 +808,13 @@ async fn control_signing_survives_outages_but_removal_also_stops_a_held_signer()
     let events = |name: &str| {
         capture.events_where(
             "dekopon_broker_protocol::gateway_control::jwks",
-            &[("event", name)],
+            &[("message", name)],
         )
     };
     tokio::time::advance(Duration::from_secs(299)).await;
     resolve().await.unwrap();
     assert!(sign().is_ok());
-    assert!(events("gateway_control_jwks_outage").is_empty());
+    assert!(events("gateway.control.jwks.outage").is_empty());
     tokio::time::advance(Duration::from_secs(1)).await;
     resolve().await.unwrap();
     assert!(sign().is_ok());
@@ -844,26 +844,26 @@ async fn control_signing_survives_outages_but_removal_also_stops_a_held_signer()
     tokio::time::advance(Duration::from_secs(59)).await;
     resolve().await.unwrap();
     assert!(sign().is_ok());
-    let outage = events("gateway_control_jwks_outage");
+    let outage = events("gateway.control.jwks.outage");
     assert_eq!(outage.len(), 1);
     assert_eq!(outage[0].field("error.type"), Some("jwks-unreachable"));
     assert_eq!(outage[0].field("jwks.age_seconds"), Some("300"));
-    assert!(events("gateway_control_jwks_recovered").is_empty());
+    assert!(events("gateway.control.jwks.recovered").is_empty());
     tokio::time::advance(Duration::from_secs(1)).await;
     assert_eq!(resolve().await.unwrap_err().category, "jwks-kid-not-served");
     assert!(matches!(sign(), Err(AssertionError::Stale)));
-    assert_eq!(events("gateway_control_jwks_recovered").len(), 1);
+    assert_eq!(events("gateway.control.jwks.recovered").len(), 1);
     assert_resolution_failure(&capture, "jwks-kid-not-served");
     std::fs::rename(&jwks, directory.path().join("removed")).unwrap();
     tokio::time::advance(Duration::from_secs(300)).await;
     assert_eq!(resolve().await.unwrap_err().category, "jwks-kid-not-served");
     assert!(matches!(sign(), Err(AssertionError::Stale)));
-    assert_eq!(events("gateway_control_jwks_outage").len(), 2);
+    assert_eq!(events("gateway.control.jwks.outage").len(), 2);
     write(&jwks, keys.to_string().as_bytes()).await;
     tokio::time::advance(Duration::from_secs(60)).await;
     resolve().await.unwrap();
     assert!(sign().is_ok());
-    assert_eq!(events("gateway_control_jwks_recovered").len(), 2);
+    assert_eq!(events("gateway.control.jwks.recovered").len(), 2);
 }
 
 #[tokio::test]

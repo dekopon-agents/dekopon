@@ -27,9 +27,10 @@ where
         }
         let mut fields = Fields::default();
         event.record(&mut fields);
-        if fields.0.get("event") != Some(&json!("gateway_memory_notice")) {
+        if fields.0.get("message") != Some(&json!("gateway.memory.notice")) {
             return;
         }
+        assert_eq!(fields.0["audit.event"], "gateway.memory.notice");
         let native = opentelemetry::Context::current();
         let array = native
             .get::<dekopon_telemetry::EventStringArray>()

@@ -126,29 +126,33 @@ impl Drop for WriterResource {
             None if trace.attached.is_some() => "complete",
             None => "partial",
         };
-        tracing::info!(
-            "asset.content_type" = self.content_type,
-            "asset.stored_bytes" = trace.stored,
-            "asset.sha256" = trace
-                .attached
-                .as_deref()
-                .filter(|_| trace.failure.is_none()),
-            "error.code" = trace
-                .failure
-                .map(|failure| tracing::field::debug(failure.code)),
-            "error.kind" = trace
-                .failure
-                .and_then(|failure| failure.kind)
-                .map(tracing::field::debug),
-            "error.offset" = trace.failure.map(|failure| failure.offset),
-            outcome,
-            "{}",
-            if trace.attached.is_some() {
-                "asset.attached"
-            } else {
-                "asset.write"
-            }
-        );
+        macro_rules! record {
+            ($name:literal) => {
+                tracing::info!(name: $name,
+                    { "asset.content_type" = self.content_type,
+                    "asset.stored_bytes" = trace.stored,
+                    "asset.sha256" = trace
+                        .attached
+                        .as_deref()
+                        .filter(|_| trace.failure.is_none()),
+                    "error.code" = trace
+                        .failure
+                        .map(|failure| tracing::field::debug(failure.code)),
+                    "error.kind" = trace
+                        .failure
+                        .and_then(|failure| failure.kind)
+                        .map(tracing::field::debug),
+                    "error.offset" = trace.failure.map(|failure| failure.offset),
+                    outcome },
+                    $name
+                )
+            };
+        }
+        if trace.attached.is_some() {
+            record!("asset.attached");
+        } else {
+            record!("asset.write");
+        }
     }
 }
 
@@ -538,7 +542,8 @@ impl Drop for HandleResource {
             (None, None) => "partial",
         };
         tracing::info!(
-            "asset.id" = self.info.id,
+            name: "asset.consumed",
+            { "asset.id" = self.info.id,
             "asset.content_type" = self.info.content_type,
             "asset.stored_bytes" = self.info.stored_bytes,
             "asset.sha256" = hash.map(hex),
@@ -550,7 +555,7 @@ impl Drop for HandleResource {
                 .and_then(|failure| failure.kind)
                 .map(tracing::field::debug),
             "error.offset" = reads.failure.map(|failure| failure.offset),
-            outcome,
+            outcome },
             "asset.consumed"
         );
     }
@@ -851,9 +856,10 @@ impl wit::Host for StoreState {
             Err(failure) => return Ok(self.assets.refuse(failure)),
         };
         tracing::info!(
-            "asset.id" = id,
+            name: "asset.opened",
+            { "asset.id" = id,
             "asset.content_type" = info.content_type,
-            "asset.bytes" = row.bytes,
+            "asset.bytes" = row.bytes },
             "asset.opened"
         );
         Ok(Ok(self.table.push(HandleResource {

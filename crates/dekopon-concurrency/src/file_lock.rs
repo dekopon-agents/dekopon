@@ -38,11 +38,11 @@ impl Drop for FileLockGuard {
     fn drop(&mut self) {
         if let Err(error) = self.file.unlock() {
             tracing::debug!(
+                name: "file.unlock.failed",
                 target: "sync",
-                event = "file_unlock_failed",
-                error.kind = ?error.kind(),
-                error.errno = error.raw_os_error(),
-                "file unlock failed"
+                { error.kind = ?error.kind(),
+                error.errno = error.raw_os_error() },
+                "file.unlock.failed"
             );
         }
     }

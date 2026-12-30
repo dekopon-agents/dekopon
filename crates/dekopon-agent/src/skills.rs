@@ -117,6 +117,7 @@ pub(crate) fn read_skill_into(
         Some(resource) => format!("# {}/{}\n\n{}", skill.name(), resource.path, resource.text),
     };
     tracing::info!(
+        name: "agent.skill.read",
         target: "dekopon_agent::audit",
         {
             audit.event = "agent.skill.read",

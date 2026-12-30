@@ -228,7 +228,7 @@ async fn empty_and_failed_reads_leave_room_for_later_keys_and_only_the_failure_i
     assert_eq!(reads, ["house", "team", "work"]);
     let failures = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_memory_keys_failed")],
+        &[("message", "gateway.memory.keys.failed")],
     );
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].field("memory"), Some("team"));

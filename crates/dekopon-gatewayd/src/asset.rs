@@ -1470,8 +1470,10 @@ impl SessionAssets {
                 Ok((file, source)) if &file == expected => {
                     inventory.job_assets.insert(id, source);
                 }
-                Ok(_) => tracing::debug!(id, "helper.asset.changed"),
-                Err(error) => tracing::debug!(id, ?error, "helper.asset.unavailable"),
+                Ok(_) => tracing::debug!(name: "helper.asset.changed", id, "helper.asset.changed"),
+                Err(error) => {
+                    tracing::debug!(name: "helper.asset.unavailable", id, ?error, "helper.asset.unavailable")
+                }
             }
         }
     }
@@ -1745,7 +1747,7 @@ impl AssetSource for SessionAssets {
                             | AssetFailure::Stopped
                             | AssetFailure::Transport { .. } => (),
                         }
-                        tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.asset.refused", asset.id = id, reason = reason.as_str() }, "agent.asset.refused");
+                        tracing::info!(name: "agent.asset.refused", target: "dekopon_agent::audit", { audit.event = "agent.asset.refused", asset.id = id, reason = reason.as_str() }, "agent.asset.refused");
                     }
                 }
             }
@@ -3009,7 +3011,7 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
                 let detected = sniff(&data, metadata.encoding)?;
                 if let Some(detected) = detected && detected != metadata.content_type {
                     let label: String = metadata.content_type.chars().filter(|c| !c.is_control()).take(128).collect();
-                    tracing::info!(target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.content_type_mismatch", asset.id = id, asset.content_type = label, asset.detected_type = detected, asset.bytes = metadata.bytes, asset.sha256 = metadata.sha256 }, "gateway.asset.content_type_mismatch");
+                    tracing::info!(name: "gateway.asset.content_type_mismatch", target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.content_type_mismatch", asset.id = id, asset.content_type = label, asset.detected_type = detected, asset.bytes = metadata.bytes, asset.sha256 = metadata.sha256 }, "gateway.asset.content_type_mismatch");
                 }
                 retention.store(key, &asset, data)
             });
@@ -4636,7 +4638,7 @@ pub(crate) mod retention_tests {
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_asset_reclaim_failed")],
+                &[("message", "gateway.asset.reclaim.failed")],
             )
             .len()
     }
@@ -4958,7 +4960,7 @@ pub(crate) mod retention_tests {
         ));
         let failed = capture.events_where(
             "dekopon_gatewayd",
-            &[("event", "gateway_asset_reclaim_failed")],
+            &[("message", "gateway.asset.reclaim.failed")],
         );
         assert!(!failed.is_empty());
         assert_eq!(failed[0].field("error.type"), Some("io"));
@@ -4970,7 +4972,7 @@ pub(crate) mod retention_tests {
             capture
                 .events_where(
                     "dekopon_gatewayd",
-                    &[("event", "gateway_journal_append_failed")]
+                    &[("message", "gateway.journal.append.failed")]
                 )
                 .is_empty()
         );

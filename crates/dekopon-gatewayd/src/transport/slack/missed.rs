@@ -94,7 +94,7 @@ impl Readback for Chat {
     type Cache = BTreeMap<String, SlackChannelKind>;
     type Place = SlackChannelKind;
     type Live = InboundMessage;
-    const FINISHED: &'static str = "gateway_slack_catchup";
+    catchup::report!("gateway.slack.catchup");
 
     fn open(marks: marks::ChatMarks, opened: Opened, _: &str) -> Option<Self> {
         let marks::Kind::Slack(kind) = marks.kind else {
@@ -258,7 +258,7 @@ impl Chat {
             (Err(error), _) if read.retries == 0 => {
                 read.retries = 1;
                 read.ready_at = Instant::now() + RETRY;
-                tracing::debug!(event = "gateway_slack_catchup_retry", transport, channel, thread, method = read.method(), error = %error);
+                tracing::debug!(name: "gateway.slack.catchup.retry", transport, channel, thread, method = read.method(), error = %error, "gateway.slack.catchup.retry");
                 return None;
             }
             (Err(error), _) => {

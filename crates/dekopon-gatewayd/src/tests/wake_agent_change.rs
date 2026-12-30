@@ -355,12 +355,15 @@ async fn a_reminder_whose_person_has_no_route_there_is_named_in_the_log_and_not_
     let (capture, _guard) = capture_spans();
     let mut room = restart(directory, document, broker, &ModelScript::forbidden()).await;
     let named = [
-        ("event", "gateway_wake_restore_skipped"),
+        ("message", "gateway.wake.restore.skipped"),
         ("error.type", "no-route"),
         ("wake.id", "1"),
     ];
     assert_eq!(capture.events_where("dekopon_gatewayd", &named).len(), 1);
-    let counted = [("event", "gateway_store_restored"), ("store.skipped", "1")];
+    let counted = [
+        ("message", "gateway.store.restored"),
+        ("store.skipped", "1"),
+    ];
     assert_eq!(capture.events_where("dekopon_gatewayd", &counted).len(), 1);
     let serving = room.serve().await;
     room.posted_once_and_settled(&[]).await;
@@ -381,14 +384,17 @@ async fn a_reminder_the_new_agent_may_not_deliver_is_named_in_the_log() {
     let document = routed_to(directory.path(), "planner");
     let (capture, _guard) = capture_spans();
     let mut room = restart(directory, document, broker, &ModelScript::forbidden()).await;
-    let counted = [("event", "gateway_store_restored"), ("store.skipped", "0")];
+    let counted = [
+        ("message", "gateway.store.restored"),
+        ("store.skipped", "0"),
+    ];
     assert_eq!(capture.events_where("dekopon_gatewayd", &counted).len(), 1);
     let serving = room.serve().await;
     room.until(|| wakes::stored_wakes(&room.store).is_empty())
         .await;
     room.posted_once_and_settled(&[]).await;
     let named = [
-        ("event", "gateway_wake_refused"),
+        ("message", "gateway.wake.refused"),
         ("agent", "planner"),
         ("wake.id", "1"),
     ];

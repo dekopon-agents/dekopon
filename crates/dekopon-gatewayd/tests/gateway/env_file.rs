@@ -461,7 +461,7 @@ fn a_gateway_that_cannot_start_gives_its_reason_on_the_terminal_once() {
         .expect("log file")
         .lines()
         .map(|line| serde_json::from_str(line).expect("log line is JSON"))
-        .filter(|record: &Value| record.to_string().contains("gateway_exit"))
+        .filter(|record: &Value| record["message"] == "gateway.exit")
         .collect();
     assert_eq!(exits.len(), 1, "{exits:?}");
     assert!(exits[0].to_string().contains(&reason), "{exits:?}");

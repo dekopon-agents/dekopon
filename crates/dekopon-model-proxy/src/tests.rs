@@ -637,7 +637,7 @@ async fn a_failed_upstream_request_is_found_by_its_event_with_its_cause() {
         .await
         .unwrap();
     assert!(response.status().is_server_error());
-    let failed = capture.events_where("model", &[("event", "proxy_upstream_failed")]);
+    let failed = capture.events_where("model", &[("message", "proxy.upstream.failed")]);
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].field("message"), Some("proxy.upstream.failed"));
     assert_eq!(failed[0].field("error.type"), Some("request"));

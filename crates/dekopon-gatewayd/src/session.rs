@@ -612,7 +612,7 @@ impl Mailbox {
                 Some("same-conversation"),
             );
             tracing::info!(
-                event = "gateway_steer_refused",
+                name: "gateway.steer.refused",
                 reason = "mailbox-full",
                 "gateway.steer.refused"
             );
@@ -1288,6 +1288,7 @@ pub(crate) fn record_admission(
     };
     let emit = || {
         tracing::info!(
+            name: "gateway.admission",
             target: "dekopon_gatewayd::audit",
             { audit.event = "gateway.admission", outcome, busy.cause = cause,
               transport = %message.transport, conversation.id = %message.conversation.key(),
@@ -1793,7 +1794,7 @@ impl SessionGate {
                         .cancel(CancelSource::User { via: stop.via })
                 };
                 if stopped {
-                    tracing::info!(audit.event = "gateway.follow", operation = "turn-stopped", stopper = %stop.subject, turn.owner = %running.lead.person, invitation, "gateway.follow");
+                    tracing::info!(name: "gateway.follow", { audit.event = "gateway.follow", operation = "turn-stopped", stopper = %stop.subject, turn.owner = %running.lead.person, invitation }, "gateway.follow");
                 }
             }
         }
@@ -1980,7 +1981,7 @@ impl SessionGate {
         let permit = self.refusals.try_acquire().ok();
         if permit.is_none() {
             tracing::info!(
-                event = "gateway_refusal_reply_skipped",
+                name: "gateway.refusal.reply.skipped",
                 reason = "refusals-full",
                 "gateway.refusal.reply.skipped"
             );
@@ -2774,7 +2775,7 @@ impl Recall<'_> {
                     facts.push(MemoryFact::GrantBoundary);
                 }
                 tracing::info!(
-                    event = "gateway_recalled",
+                    name: "gateway.recalled",
                     source = "journal",
                     messages = recalled
                         .snapshot
@@ -3240,7 +3241,7 @@ async fn turn_away(
         }
         receipts.settle(DeliveryDisposition::Rejected).await;
         tracing::info!(
-            event = "gateway_session_rejected",
+            name: "gateway.session.rejected",
             reason = "busy",
             "gateway.session.rejected"
         );
@@ -3309,7 +3310,7 @@ impl Asker {
                     receipt.accept();
                 }
                 if landed.send(place).is_err() {
-                    tracing::debug!(delivery = place.delivery(), "gateway.question.asker.ended");
+                    tracing::debug!(name: "gateway.question.asker.ended", delivery = place.delivery(), "gateway.question.asker.ended");
                 }
             }
         }
@@ -3342,9 +3343,9 @@ fn withholds(runner: &SessionRunner, message: &InboundMessage) -> bool {
     if stopping {
         message.receive_span.in_scope(|| {
             tracing::info!(
-                event = "gateway_wake_withheld",
-                wake.id = %id,
-                reason = "stopping",
+                name: "gateway.wake.withheld",
+                { wake.id = %id,
+                reason = "stopping" },
                 "gateway.wake.withheld"
             );
         });
@@ -3469,7 +3470,7 @@ async fn acknowledge_steer(
                 tracing::Span::current().record("progress.cooldown_skips", 1);
             }
             CallFailure::Late | CallFailure::Refused(_) => {
-                tracing::debug!(event = "gateway_steer_ack_failed", transport = %route.transport, error = failure.category(), "gateway.steer.ack.failed");
+                tracing::debug!(name: "gateway.steer.ack.failed", transport = %route.transport, error = failure.category(), "gateway.steer.ack.failed");
             }
         }
     }
@@ -4477,10 +4478,11 @@ async fn session_turn(
     let invitation = if let Some((key, id)) = invited {
         let Some(invitation) = follow.and_then(|table| table.running_invitation(key, id)) else {
             tracing::info!(
-                audit.event = "gateway.follow",
+                name: "gateway.follow",
+                { audit.event = "gateway.follow",
                 operation = "refused",
                 route = route.route_index,
-                reason = "inactive",
+                reason = "inactive" },
                 "gateway.follow"
             );
             return MessageOutcome::FollowInactive.into();
@@ -4540,8 +4542,8 @@ async fn session_turn(
             let reply = match refusal {
                 SessionRefusal::UnmappedSubject => {
                     tracing::info!(
-                        audit.event = "gateway.session.rejected",
-                        event = "gateway_session_rejected",
+                        name: "gateway.session.rejected",
+                        { audit.event = "gateway.session.rejected",
                         transport = message.transport.as_str(),
                         route = route.route_index,
                         conversation.kind = message.conversation.kind.as_str(),
@@ -4558,7 +4560,7 @@ async fn session_turn(
                         admission.trigger = message
                             .trigger_instructions
                             .as_ref()
-                            .map(crate::transport::slack::SlackTrigger::label),
+                            .map(crate::transport::slack::SlackTrigger::label) },
                         "gateway.session.rejected"
                     );
                     if shared_room {
@@ -4591,7 +4593,7 @@ async fn session_turn(
                         .await;
                     }
                     tracing::info!(
-                        event = "gateway_session_rejected",
+                        name: "gateway.session.rejected",
                         transport = message.transport.as_str(),
                         route = route.route_index,
                         conversation.kind = message.conversation.kind.as_str(),
@@ -4615,7 +4617,7 @@ async fn session_turn(
                 }
                 SessionRefusal::Other => {
                     tracing::info!(
-                        event = "gateway_session_rejected",
+                        name: "gateway.session.rejected",
                         reason = "attestation-refused",
                         "gateway.session.rejected"
                     );
@@ -4635,7 +4637,7 @@ async fn session_turn(
             }
             revoke_thread_ownership(runner, message).await;
             tracing::info!(
-                event = "gateway_session_rejected",
+                name: "gateway.session.rejected",
                 reason = "attestation-refused",
                 "gateway.session.rejected"
             );
@@ -4738,7 +4740,7 @@ async fn session_turn(
             }
             Ok((HostActionAnswer::Denied, _, _)) => {
                 tracing::info!(
-                    event = "gateway_session_rejected",
+                    name: "gateway.session.rejected",
                     reason = "wake-delivery-not-authorized",
                     "gateway.session.rejected"
                 );
@@ -4850,7 +4852,7 @@ async fn session_turn(
                 .remove(&key, EvictionReason::GrantChanged);
         }
         tracing::info!(
-            event = "gateway_session_rejected",
+            name: "gateway.session.rejected",
             transport = message.transport.as_str(),
             route = route.route_index,
             conversation.kind = message.conversation.kind.as_str(),
@@ -5030,7 +5032,7 @@ async fn session_turn(
                         if let Some(ran_again) = &ran_again {
                             *authored = ran_again;
                         } else if !matches!(message.message_id, MessageId::Job { .. }) {
-                            tracing::info!(event = "gateway_slack_duplicate", message.id = %incoming.message_id, "gateway.slack.duplicate");
+                            tracing::info!(name: "gateway.slack.duplicate", { message.id = %incoming.message_id }, "gateway.slack.duplicate");
                             return MessageOutcome::Declined.into();
                         }
                     }
@@ -5107,6 +5109,7 @@ async fn session_turn(
     span.record("conversation.turns", seeded.turns());
     span.record("conversation.bytes", seeded.bytes());
     tracing::info!(
+        name: "gateway.session.cache_key",
         target: "dekopon_gatewayd::audit",
         {
             audit.event = "gateway.session.cache_key",
@@ -6242,8 +6245,8 @@ async fn session_turn(
                                     let slices =
                                         crate::memory::project::file_slices(&projected.messages);
                                     tracing::info!(
-                                        event = "gateway_memory_projection",
-                                        memory.generation =
+                                        name: "gateway.memory.projection",
+                                        { memory.generation =
                                             snapshot.records.last().map(|head| head.header.turn.0),
                                         memory.rung.native = projected.rungs.native,
                                         memory.rung.summary = projected.rungs.summary,
@@ -6274,7 +6277,7 @@ async fn session_turn(
                                             knobs.journal_projection.as_str(),
                                         memory.bytes = projected.bytes,
                                         memory.body.chunks = slices.count,
-                                        memory.body.file_bytes = slices.bytes,
+                                        memory.body.file_bytes = slices.bytes },
                                         "gateway.memory.projection"
                                     );
                                 },
@@ -6373,10 +6376,10 @@ async fn session_turn(
             if !kinds.is_empty() {
                 dekopon_telemetry::with_event_string_array("memory.notice.kinds", &kinds, || {
                     tracing::info!(
+                        name: "gateway.memory.notice",
                         target: "dekopon_gatewayd::audit",
                         {
                         audit.event = "gateway.memory.notice",
-                        event = "gateway_memory_notice",
                         memory.record.first_shown =
                             turn_notice.as_ref().and_then(MemoryNotice::first_shown),
                         memory.records.omitted =
@@ -7047,7 +7050,7 @@ async fn session_turn(
             | PromptError::OutOfTokens(refusal)),
         )) => {
             tracing::info!(
-                event = "gateway_session_refused",
+                name: "gateway.session.refused",
                 category = "over-budget",
                 "gateway.session.refused"
             );
@@ -7417,10 +7420,11 @@ async fn session_turn(
             if let Some(id) = left {
                 match offload(move || table.finish_group_stop(&key, id)).await {
                     Ok(Ok(())) => tracing::info!(
-                        audit.event = "gateway.follow",
+                        name: "gateway.follow",
+                        { audit.event = "gateway.follow",
                         operation = "self-left",
                         cause = "leave",
-                        route = index,
+                        route = index },
                         "gateway.follow"
                     ),
                     _ => dekopon_core::warn_event!(
@@ -7446,9 +7450,10 @@ async fn session_turn(
                 .await
             {
                 Ok(Ok(())) => tracing::info!(
-                    audit.event = "gateway.follow",
+                    name: "gateway.follow",
+                    { audit.event = "gateway.follow",
                     operation = "refreshed",
-                    route = index,
+                    route = index },
                     "gateway.follow"
                 ),
                 _ => dekopon_core::warn_event!(
@@ -7613,7 +7618,7 @@ async fn deliver_stop(
     cancellation: &SessionCancellation,
 ) -> CancelSource {
     tracing::info!(
-        event = "gateway_session_cancelled",
+        name: "gateway.session.cancelled",
         "gateway.session.cancelled"
     );
     let by = cancellation.source().unwrap_or(CancelSource::Operator);
@@ -7807,6 +7812,7 @@ async fn stopped(
 
 pub(crate) fn reply_delivered(outcome: MessageOutcome) {
     tracing::info!(
+        name: "reply.delivered",
         target: "dekopon_gatewayd::audit",
         { audit.event = "reply.delivered", outcome = outcome.label() },
         "reply.delivered"
@@ -8074,10 +8080,10 @@ fn chat_claim(route: &BoundRoute, message: &InboundMessage) -> Result<Attestatio
 
 fn rejected_comment(reason: &'static str, refusal: Option<&SessionRefusal>) -> Ended {
     tracing::info!(
-        audit.event = "gateway.session.rejected",
-        event = "gateway_session_rejected",
+        name: "gateway.session.rejected",
+        { audit.event = "gateway.session.rejected",
         reason,
-        ?refusal,
+        ?refusal },
         "gateway.session.rejected"
     );
     Ended {

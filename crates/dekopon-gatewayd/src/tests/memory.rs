@@ -57,7 +57,7 @@ async fn a_partial_turn_write_loses_only_that_turn_and_logs_the_io_kind() {
     assert_eq!(records[1].1[1]["assistant"]["text"], "last answer");
     let failures = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_journal_append_failed")],
+        &[("message", "gateway.journal.append.failed")],
     );
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].field("error.type"), Some("io"));
@@ -260,7 +260,7 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
         let records = capture.records();
         let published = records
             .iter()
-            .rfind(|record| record.field("event") == Some("gateway_memory_published"))
+            .rfind(|record| record.field("message") == Some("gateway.memory.published"))
             .unwrap();
         assert_eq!(
             published.field("memory.record.id"),
@@ -1255,7 +1255,7 @@ async fn a_pin_is_appended_by_persist() {
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_memory_pin_dropped")],
+                &[("message", "gateway.memory.pin.dropped")],
             )
             .is_empty()
     );
@@ -4287,7 +4287,7 @@ async fn an_operator_stopped_turn_persists_its_completed_pin() {
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_memory_pin_dropped")]
+                &[("message", "gateway.memory.pin.dropped")]
             )
             .is_empty()
     );

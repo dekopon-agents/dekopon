@@ -53,7 +53,7 @@ async fn a_hidden_note_still_requires_the_component_and_a_cedar_permit() {
             );
         }
         let rendered = audit.records().into_iter().any(|record| {
-            has(&record, "event", "\"gateway_progress_rendered\"")
+            has(&record, "message", "gateway.progress.rendered")
                 && has(&record, "primitive", "\"progress\"")
                 && has(&record, "outcome", "\"ok\"")
         });

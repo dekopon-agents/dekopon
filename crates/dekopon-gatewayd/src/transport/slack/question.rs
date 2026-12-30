@@ -573,7 +573,7 @@ impl SlackReplier {
             Err(error) => {
                 press.received.in_scope(|| {
                     tracing::info!(
-                        event = "slack_question_unreadable",
+                        name: "slack.question.unreadable",
                         error = dekopon_core::error_chain(&error),
                         "slack.question.unreadable"
                     );

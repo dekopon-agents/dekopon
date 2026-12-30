@@ -357,7 +357,7 @@ async fn two_refused_calls_pause_their_method_until_the_later_wait_ends() {
         let started = capture.events_where(
             "dekopon_gatewayd",
             &[
-                ("event", "gateway_slack_cooldown_started"),
+                ("message", "gateway.slack.cooldown.started"),
                 ("slack.method", "chat.update"),
             ],
         );
@@ -518,7 +518,10 @@ async fn a_mark_refused_twice_is_left_and_said_so_once() {
     pass(PAUSE).await;
     settle().await;
     assert_eq!(slack_api.of("chat.delete").len(), 2);
-    let left = capture.events_where("dekopon_gatewayd", &[("event", "gateway_slack_mark_left")]);
+    let left = capture.events_where(
+        "dekopon_gatewayd",
+        &[("message", "gateway.slack.mark.left")],
+    );
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].field("slack.method"), Some("chat.delete"));
 }
@@ -642,7 +645,10 @@ async fn only_so_many_second_tries_wait_and_the_next_says_its_mark_is_left() {
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_slack_mark_left"), ("error.type", "full")],
+                &[
+                    ("message", "gateway.slack.mark.left"),
+                    ("error.type", "full"),
+                ],
             )
             .len()
     };

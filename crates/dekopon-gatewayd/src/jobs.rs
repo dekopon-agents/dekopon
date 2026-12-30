@@ -895,13 +895,13 @@ impl Jobs {
                 crate::summary::job(&text, result.output.last_line(), ending, activity);
             });
             tracing::debug!(
-                event = "gateway_job_finished",
-                job.id = id.get(),
+                name: "gateway.job.finished",
+                { job.id = id.get(),
                 agent = %run.anchor.agent(),
                 job.outcome = outcome.as_str(),
                 job.exit_code = result.exit.get(),
                 job.waited = waited,
-                job.output.bytes = result.output.receipt.bytes,
+                job.output.bytes = result.output.receipt.bytes },
                 "gateway.job.finished"
             );
             if noticed {
@@ -938,7 +938,7 @@ impl Jobs {
         if let Err(error) = self.notices.try_send(Arrived::Finished(message, ticket))
             && let Some(notice) = notice
         {
-            tracing::debug!(%error, job.id = %id, "gateway.job.notice.unsent");
+            tracing::debug!(name: "gateway.job.notice.unsent", %error, job.id = %id, "gateway.job.notice.unsent");
             notice.record(self.unheard());
         }
     }
@@ -1154,7 +1154,7 @@ impl Jobs {
             };
             match caught {
                 Caught::Running => {
-                    tracing::info!(audit.event = "gateway.follow", operation = "job-stopped", stopper = %stop.subject, turn.owner = %row.owner.subject.drn(), invitation, job.id = %row.id, "gateway.follow");
+                    tracing::info!(name: "gateway.follow", { audit.event = "gateway.follow", operation = "job-stopped", stopper = %stop.subject, turn.owner = %row.owner.subject.drn(), invitation, job.id = %row.id }, "gateway.follow");
                 }
                 Caught::Unreported => {}
             }
@@ -1466,7 +1466,7 @@ impl Jobs {
         self.notices
             .try_send(Arrived::Asked(question))
             .map_err(|error| {
-                tracing::debug!(%error, job.id = %id, "gateway.question.unsent");
+                tracing::debug!(name: "gateway.question.unsent", %error, job.id = %id, "gateway.question.unsent");
                 MessageRefusal::ParentBusy
             })?;
         Ok(answer)

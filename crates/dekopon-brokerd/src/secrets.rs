@@ -718,9 +718,9 @@ impl ScheduledCatalog {
                                         .map(|byte| format!("{byte:02x}"))
                                         .collect();
                                     tracing::info!(
-                                        event = "broker_credential_record_recovered",
-                                        generation.digest = generation,
-                                        credential.digest = %digest,
+                                        name: "broker.credential.record.recovered",
+                                        { generation.digest = generation,
+                                        credential.digest = %digest },
                                         "broker.credential.record.recovered"
                                     );
                                 }
@@ -3383,7 +3383,7 @@ pub(crate) fn validate_endpoint(
 ) -> Result<Url, &'static str> {
     let url = Url::parse(endpoint).map_err(|source| {
         tracing::debug!(
-            event = "secret_source_configuration_cause",
+            name: "secret.source.configuration.cause",
             category = "invalid-endpoint",
             reason = %source,
             "secret.source.configuration.cause"
@@ -3575,7 +3575,7 @@ async fn bounded_json(
         .map_err(|source| classify_http_failure(&source))?;
     if !response.status().is_success() {
         tracing::debug!(
-            event = "secret_source_cause_classified",
+            name: "secret.source.cause.classified",
             category = "rejected",
             cause_type = "http-status",
             http.response.status_code = response.status().as_u16(),
@@ -4003,7 +4003,7 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
     let any = source as &dyn std::any::Any;
     if let Some(source) = any.downcast_ref::<std::io::Error>() {
         tracing::debug!(
-            event = "secret_source_cause_classified",
+            name: "secret.source.cause.classified",
             category,
             cause_type = "io",
             error.kind = ?source.kind(),
@@ -4012,7 +4012,7 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
         );
     } else if let Some(source) = any.downcast_ref::<reqwest::Error>() {
         tracing::debug!(
-            event = "secret_source_cause_classified",
+            name: "secret.source.cause.classified",
             category,
             cause_type = "http",
             error.timeout = source.is_timeout(),
@@ -4025,7 +4025,7 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
         // the branch above; its errno appears one hop down the chain.
         let cause = io_cause(source);
         tracing::debug!(
-            event = "secret_source_cause_classified",
+            name: "secret.source.cause.classified",
             category,
             cause_type = "file-hygiene",
             error.check = source.category(),
@@ -4035,7 +4035,7 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
         );
     } else if let Some(source) = any.downcast_ref::<serde_json::Error>() {
         tracing::debug!(
-            event = "secret_source_cause_classified",
+            name: "secret.source.cause.classified",
             category,
             cause_type = "json",
             error.class = ?source.classify(),
@@ -4047,7 +4047,7 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
         // Unrecognized dependency error types are logged only by type name and category, since
         // rendering them directly could leak secret-derived byte offsets.
         tracing::debug!(
-            event = "secret_source_cause_classified",
+            name: "secret.source.cause.classified",
             category,
             cause_type = std::any::type_name::<E>(),
             "secret.source.cause.classified"

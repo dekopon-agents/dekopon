@@ -122,7 +122,7 @@ fn assert_a_question_leaves_one_info_record(
     );
     let asked = captured.events_where(
         "dekopon_broker::question",
-        &[("event", "broker_requests_asked")],
+        &[("message", "broker.requests.asked")],
     );
     let [asked] = asked.as_slice() else {
         panic!("one question leaves one record: {asked:?}")
@@ -140,7 +140,7 @@ fn assert_a_question_leaves_one_info_record(
     }
     let refused = captured.events_where(
         "dekopon_broker::question",
-        &[("event", "broker_request_would_not_pass")],
+        &[("message", "broker.request.would.not.pass")],
     );
     let causes = refused
         .iter()

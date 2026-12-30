@@ -444,9 +444,10 @@ fn full_screen(
     // then has to quit out of.
     let (client, socket) = runtime.block_on(connect(&options))?;
     tracing::debug!(
+        name: "console.opening",
         component = "dekopon-console",
         socket_tier = socket.tier().label(),
-        "opening the console",
+        "console.opening",
     );
 
     let mut app = App::new(

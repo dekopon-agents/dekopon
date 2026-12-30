@@ -226,8 +226,8 @@ pub(crate) fn choose<I: CapabilityInvoker>(
         .and_then(|choice| choice.parse::<Rung>().ok())
         .filter(|rung| labels.contains(rung));
     tracing::info!(
-        event = "gateway_memory_choice",
-        memory.record.id = record.header.id.0.get(),
+        name: "gateway.memory.choice",
+        { memory.record.id = record.header.id.0.get(),
         choice = chosen
             .map(|rung| rung.to_string())
             .as_deref()
@@ -236,7 +236,7 @@ pub(crate) fn choose<I: CapabilityInvoker>(
             Ok(_) if chosen.is_some() => "decider",
             Ok(_) => "invalid-choice",
             Err(reason) => reason,
-        },
+        } },
         "gateway.memory.choice"
     );
     chosen.map(|choice| ChoiceLine {

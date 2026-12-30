@@ -159,7 +159,7 @@ impl SlackTransport {
         let reactor = match self.replier.lookup("users.info", &[("user", user)]).await {
             Ok(body) => body,
             Err(error) => {
-                tracing::debug!(event = "gateway_slack_reaction_ignored", cause = "user-unresolved", %error, "gateway.slack.reaction.ignored");
+                tracing::debug!(name: "gateway.slack.reaction.ignored", cause = "user-unresolved", %error, "gateway.slack.reaction.ignored");
                 return false;
             }
         };
@@ -215,6 +215,7 @@ impl SlackTransport {
                 if self.human_reactor(user).await {
                     self.seen.insert(key);
                     tracing::info!(
+                        name: "gateway.slack.rating",
                         target: "dekopon_gatewayd::audit",
                         { audit.event = "gateway.slack.rating",
                         transport = %self.name, subject = %subject.name(), reaction = name,

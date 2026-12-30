@@ -758,7 +758,7 @@ impl ReplyAttachments {
                 files.push(format!("{name} (chat-asset:{id})"));
                 error
             });
-            tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = error.is_none(), error }, "agent.asset.send");
+            tracing::info!(name: "agent.asset.send", target: "dekopon_agent::audit", { audit.event = "agent.asset.send", asset.id = id, transport = self.transport, dispatched = error.is_none(), error }, "agent.asset.send");
         }
         if !undelivered.is_empty() {
             self.registrar.delivery_failed(undelivered);

@@ -242,9 +242,7 @@ fn a_429_exports_its_wait_and_starts_one_cooldown_that_the_next_turn_counts() {
     let cooldowns = spans
         .iter()
         .flat_map(|span| span.events.iter())
-        .filter(|event| {
-            field(&event.attributes, "event").as_deref() == Some("gateway_slack_cooldown_started")
-        })
+        .filter(|event| event.name == "gateway.slack.cooldown.started")
         .collect::<Vec<_>>();
     assert_eq!(cooldowns.len(), 1);
     assert_eq!(
@@ -274,7 +272,7 @@ fn a_429_exports_its_wait_and_starts_one_cooldown_that_the_next_turn_counts() {
             .iter()
             .flat_map(|span| span.events.iter())
             .any(|event| {
-                field(&event.attributes, "event").as_deref() == Some("gateway_progress_rendered")
+                event.name == "gateway.progress.rendered"
                     && field(&event.attributes, "category").as_deref() == Some("progress-cooldown")
             }),
         "a skipped call is counted, not logged"

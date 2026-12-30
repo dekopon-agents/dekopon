@@ -209,7 +209,7 @@ fn read_keys(runtime: &ShellRuntime<Arc<BrokerLeg>>, memory: &MemoryName) -> Loo
         None => None,
     };
     tracing::info!(
-        event = "gateway_memory_keys_failed",
+        name: "gateway.memory.keys.failed",
         memory = memory.as_str(),
         exit_code = result.exit_code.get(),
         truncated = result.truncated,

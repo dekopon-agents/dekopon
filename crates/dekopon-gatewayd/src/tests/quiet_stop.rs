@@ -253,14 +253,14 @@ fn stop_lines(capture: &dekopon_test_support::CaptureLayer) -> Vec<(String, Stri
         .iter()
         .filter(|record| {
             matches!(
-                record.field("event"),
-                Some("gateway_stop_requested" | "gateway_stop_begun")
+                record.field("message"),
+                Some("gateway.stop.requested" | "gateway.stop.begun")
             )
         })
         .map(|record| {
             let field = |name| record.field(name).unwrap_or_default().to_owned();
             (
-                field("message"),
+                field("detail"),
                 field("turns.running"),
                 field("jobs.running"),
             )
@@ -630,7 +630,7 @@ async fn a_missing_broker_ends_the_stop_wait_after_a_minute() {
     let gone = Instant::now();
     let stopped = room.stopped().await;
     let waited = stopped.connections_closed - gone;
-    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_stop_begun")]);
+    let events = capture.events_where("dekopon_gatewayd", &[("message", "gateway.stop.begun")]);
     let [begun] = events.as_slice() else {
         panic!("expected one stop, got {events:?}");
     };

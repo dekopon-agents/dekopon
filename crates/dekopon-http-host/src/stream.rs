@@ -349,7 +349,8 @@ impl Drop for ActiveFile {
         tracing::dispatcher::with_default(&self.dispatch, || {
             self.span.in_scope(|| {
                 tracing::info!(
-                    "asset.id" = self.part.id,
+                    name: "http.asset.streamed",
+                    { "asset.id" = self.part.id,
                     "asset.content_type" = self.part.content_type,
                     "asset.stored" = ?self.part.stored,
                     "asset.wire" = ?self.part.wire,
@@ -365,7 +366,7 @@ impl Drop for ActiveFile {
                     "asset.sha256" = digest,
                     "error.kind" = self.failure.map(tracing::field::debug),
                     "error.offset" = self.failure.map(|_| self.cursor),
-                    outcome,
+                    outcome },
                     "http.asset.streamed"
                 );
             })

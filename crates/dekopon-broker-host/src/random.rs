@@ -11,7 +11,7 @@ fn read(
         ClockState::Refused { attempted } => {
             *attempted = true;
             tracing::info!(
-                event = "provider_random_read",
+                name: "provider.random.read",
                 length,
                 status = "refused-phase",
                 "provider.random.read"
@@ -23,7 +23,7 @@ fn read(
     if length > MAX_RANDOM_BYTES {
         failure.get_or_insert(HostCallRejection::RandomTooLarge);
         tracing::info!(
-            event = "provider_random_read",
+            name: "provider.random.read",
             length,
             status = "refused-size",
             "provider.random.read"
@@ -150,7 +150,7 @@ mod tests {
         let recorded = capture.events();
         assert_eq!(recorded.len(), 1);
         let fields = &recorded[0].0;
-        assert!(fields.contains("provider_random_read"));
+        assert!(fields.contains("provider.random.read"));
         assert!(fields.contains("length=4"));
         assert!(fields.contains("error.type=entropy-failed"));
         assert!(!fields.contains("111"));

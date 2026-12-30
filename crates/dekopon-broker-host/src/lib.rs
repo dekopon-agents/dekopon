@@ -883,7 +883,7 @@ fn compile_component(
             span.record("peak_rss_bytes", bytes);
         }
         match &result {
-            Ok(_) => tracing::info!(elapsed_us, outcome, "provider.load.finished"),
+            Ok(_) => tracing::info!(name: "provider.load.finished", elapsed_us, outcome, "provider.load.finished"),
             Err(error) => dekopon_core::error_event!(
                 event: "provider_load_failed",
                 class: "load",
@@ -912,6 +912,7 @@ fn prepare_component(
     let source_verify_us = cwasm::micros(started);
     span.record("source_verify_us", source_verify_us);
     tracing::info!(
+        name: "provider.source.verified",
         source_verify_us,
         artifact_bytes = artifact.bytes,
         "provider.source.verified"
@@ -1131,6 +1132,7 @@ impl BrokerWasmProvider {
             });
         }
         tracing::info!(
+            name: "provider.loaded",
             provider = %manifest.id,
             path = %source.display(),
             artifact_bytes,
@@ -1991,6 +1993,7 @@ impl BrokerProviderRegistry {
         span.record("outcome", outcome);
         span.in_scope(|| {
             tracing::info!(
+                name: "provider.registry.loaded",
                 elapsed_us,
                 outcome,
                 compiled_cache_hits = compiled_cache.hits,

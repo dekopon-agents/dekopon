@@ -337,7 +337,7 @@ pub fn authorize_host_action(
     match interp::check_host_action(invoker, capability, input, tree) {
         Ok(()) => HostActionAnswer::Allowed,
         Err(interp::HostActionFailure::Denied(failure)) => {
-            tracing::debug!(capability, ?failure, "host action refused");
+            tracing::debug!(name: "host.action.refused", capability, ?failure, "host.action.refused");
             HostActionAnswer::Denied
         }
         Err(interp::HostActionFailure::Unanswered(failure)) => HostActionAnswer::Unanswered {

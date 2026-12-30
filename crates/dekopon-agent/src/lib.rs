@@ -139,7 +139,7 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
             HostActionAnswer::Allowed => true,
             HostActionAnswer::Denied => false,
             HostActionAnswer::Unanswered { cause } => {
-                tracing::debug!(capability, cause, "host action unanswered");
+                tracing::debug!(name: "host.action.unanswered", capability, cause, "host.action.unanswered");
                 false
             }
         }
@@ -157,9 +157,11 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
     ) -> ScriptOutcome {
         if participant.is_some() {
             tracing::info!(
-                tool_call.ignored_arguments = "as",
+                name: "participant.selection.ignored",
+                { tool_call.ignored_arguments = "as",
                 reason = "unmapped-route",
-                "Ignoring participant selection on an unmapped route"
+                detail = "Ignoring participant selection on an unmapped route" },
+                "participant.selection.ignored"
             );
         }
         self.execute(script, None, records)
@@ -575,7 +577,7 @@ fn write_receipt(streams: dekopon_shell::Streams, text: &str) {
     let mut stdout = std::os::unix::net::UnixStream::from(streams.stdout);
     if let Err(error) = stdout.write_all(text.as_bytes()) {
         tracing::debug!(
-            event = "agent_slack_receipt_unread",
+            name: "agent.slack.receipt.unread",
             cause = %error.kind(),
             "agent.slack.receipt.unread"
         );
@@ -890,7 +892,7 @@ impl BrokerLeg {
         };
         let Some(text) = ProgressNote::new(text) else {
             tracing::debug!(
-                event = "agent_progress_note_dropped",
+                name: "agent.progress.note.dropped",
                 reason = "empty",
                 "agent.progress.note.dropped"
             );
@@ -905,7 +907,7 @@ impl BrokerLeg {
                 .is_err()
         {
             tracing::debug!(
-                event = "agent_progress_note_dropped",
+                name: "agent.progress.note.dropped",
                 reason = "script-cap",
                 "agent.progress.note.dropped"
             );
@@ -1064,7 +1066,7 @@ impl BrokerLeg {
             },
             Some(Ok(())) => result,
             Some(Err(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
-                tracing::debug!(cause = %error.kind(), "agent.asset_list.reader_closed");
+                tracing::debug!(name: "agent.asset_list.reader_closed", cause = %error.kind(), "agent.asset_list.reader_closed");
                 result
             }
             Some(Err(error)) => CapabilityCallResult::Failed {
@@ -1745,7 +1747,7 @@ impl BrokerLeg {
             )
         {
             tracing::debug!(
-                event = "gateway_upcall_trace_parent_ignored",
+                name: "gateway.upcall.trace.parent.ignored",
                 error = %error,
                 "gateway.upcall.trace.parent.ignored"
             );
@@ -1835,7 +1837,7 @@ fn upcall_scope<'env, T>(
 async fn deliver_stdout(stdout: OwnedFd, bytes: &[u8]) {
     if let Err(error) = write_child_stdout(stdout, bytes).await {
         tracing::debug!(
-            event = "gateway_child_stdout_unread",
+            name: "gateway.child.stdout.unread",
             error = %error,
             "gateway.child.stdout.unread"
         );
@@ -1878,7 +1880,7 @@ async fn pump_child_stdin(source: OwnedFd, sink: std::os::unix::net::UnixStream)
     };
     if let Err(error) = pumped.await {
         tracing::debug!(
-            event = "gateway_child_stdin_ended",
+            name: "gateway.child.stdin.ended",
             error = %error,
             "gateway.child.stdin.ended"
         );

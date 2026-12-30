@@ -208,12 +208,12 @@ fn boot_keeps_complete_turns_and_pins_before_an_interrupted_write() {
         assert_eq!(boot.reset, 0, "{tail:?}");
         assert!(
             capture
-                .events_where("dekopon_gatewayd", &[("event", "gateway_journal_reset")])
+                .events_where("dekopon_gatewayd", &[("message", "gateway.journal.reset")])
                 .is_empty()
         );
         let warnings = capture.events_where(
             "dekopon_gatewayd",
-            &[("event", "gateway_journal_tail_truncated")],
+            &[("message", "gateway.journal.tail.truncated")],
         );
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].field("error.type"), Some("incomplete-record"));
@@ -415,7 +415,7 @@ fn assert_reset(
     reason: &str,
     kind: Option<&str>,
 ) {
-    let events = capture.events_where("dekopon_gatewayd", &[("event", "gateway_journal_reset")]);
+    let events = capture.events_where("dekopon_gatewayd", &[("message", "gateway.journal.reset")]);
     let [
         dekopon_test_support::Record::Event {
             level: "WARN",
@@ -431,7 +431,7 @@ fn assert_reset(
     assert_eq!(fields.get("file.size"), Some(bytes.to_string().as_str()));
     assert_eq!(fields.get("error.type"), Some(reason));
     assert_eq!(fields.get("memory.unknown_kind"), kind);
-    assert_eq!(fields.values().count(), 6 + usize::from(kind.is_some()));
+    assert_eq!(fields.values().count(), 5 + usize::from(kind.is_some()));
     assert!(!capture.events_text().contains("private chat text"));
 }
 
@@ -1567,7 +1567,7 @@ fn a_turn_larger_than_the_agent_cap_is_refused_without_evicting_older_turns() {
     let failures = capture.events_where(
         "dekopon_gatewayd",
         &[
-            ("event", "gateway_memory_retention_failed"),
+            ("message", "gateway.memory.retention.failed"),
             ("error.type", "agent-byte-cap"),
         ],
     );
@@ -1627,7 +1627,7 @@ fn a_file_untouched_past_the_retention_is_deleted() {
     let expired = capture.events_where(
         "dekopon_gatewayd",
         &[
-            ("event", "gateway_journal_expired"),
+            ("message", "gateway.journal.expired"),
             ("memory.expiry.reason", "file-age"),
         ],
     );
@@ -2131,7 +2131,7 @@ async fn the_age_sweep_keeps_live_and_stored_spools_and_cleans_up_misses_without
             .events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_spool_remove_failed"),
+                    ("message", "gateway.spool.remove.failed"),
                     ("spool.id", "missed")
                 ]
             )
@@ -2177,7 +2177,7 @@ async fn the_age_sweep_keeps_live_and_stored_spools_and_cleans_up_misses_without
                 .events_where(
                     "dekopon_gatewayd",
                     &[
-                        ("event", "gateway_spool_stale"),
+                        ("message", "gateway.spool.stale"),
                         ("spool.id", id),
                         ("spool.age_ms", "10000"),
                         ("spool.bytes", "4096")

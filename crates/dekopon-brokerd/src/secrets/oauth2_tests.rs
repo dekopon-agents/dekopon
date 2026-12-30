@@ -249,7 +249,7 @@ fn a_busy_record_times_out_and_releases_the_only_blocking_thread() {
                 .events_where(
                     "dekopon_brokerd::secrets",
                     &[
-                        ("event", "secret_source_cause_classified"),
+                        ("message", "secret.source.cause.classified"),
                         ("category", "io"),
                         (
                             "cause_type",
@@ -926,7 +926,7 @@ async fn a_rotation_whose_save_fails_refuses_unpersisted_access() {
     assert!(matches!(result, Err(SourceError::Io)));
     let errors = capture.events_where(
         "credential",
-        &[("event", "broker_credential_refresh_save_failed")],
+        &[("message", "broker.credential.refresh.save.failed")],
     );
     assert_eq!(errors.len(), 1);
     assert!(errors[0].field("error").is_some());

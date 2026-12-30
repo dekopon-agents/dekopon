@@ -40,7 +40,7 @@ pub(super) async fn bind(path: &Path) -> Result<(UnixListener, SocketGuard), Tra
             }
             match timeout(Duration::from_secs(1), UnixStream::connect(path)).await {
                 Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
-                    tracing::debug!(%error, "gateway.fauxlack.stale_socket");
+                    tracing::debug!(name: "gateway.fauxlack.stale_socket", %error, "gateway.fauxlack.stale_socket");
                 }
                 Ok(Ok(_)) => return Err(TransportError::Io(io::ErrorKind::AddrInUse.into())),
                 Ok(Err(error)) => return Err(TransportError::Io(error)),

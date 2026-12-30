@@ -2100,7 +2100,7 @@ async fn stop_during_rate_limit_backoff_reports_the_waited_job_once() {
     serving.send(inbound.clone()).await;
     room.until(|| {
         !capture
-            .events_where("dekopon_model", &[("event", "model_retry_wait")])
+            .events_where("dekopon_model", &[("message", "model.retry.wait")])
             .is_empty()
     })
     .await;

@@ -477,10 +477,11 @@ impl FollowTable {
         let invited = self.stay(key, home, now, route, by);
         match &invited {
             Ok(_) => tracing::info!(
-                audit.event = "gateway.follow",
+                name: "gateway.follow",
+                { audit.event = "gateway.follow",
                 operation,
                 cause = by.cause(),
-                route,
+                route },
                 "gateway.follow"
             ),
             Err(error) => by.refused(route, *error),
@@ -524,9 +525,10 @@ impl FollowTable {
         for (old, _) in &lapsed {
             if resident.remove(old).is_some() {
                 tracing::info!(
-                    audit.event = "gateway.follow",
+                    name: "gateway.follow",
+                    { audit.event = "gateway.follow",
                     operation = "banished",
-                    cause = "lapse",
+                    cause = "lapse" },
                     "gateway.follow"
                 );
             }

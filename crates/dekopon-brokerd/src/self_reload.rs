@@ -64,10 +64,11 @@ async fn wait_until_idle(mut open_connections: watch::Receiver<usize>, bound: Du
     .await
     .is_ok();
     tracing::info!(
-        event = "broker_provider_lock_stop",
+        name: "broker.provider.lock.stop",
         idle,
         waited_ms = changed.elapsed().as_millis() as u64,
-        "broker stops to load the changed provider lock"
+        detail = "broker stops to load the changed provider lock",
+        "broker.provider.lock.stop"
     );
 }
 

@@ -133,6 +133,7 @@ impl Unserved {
 pub(super) fn record_wait(outcome: &'static str, since: tokio::time::Instant) {
     let waited = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
     tracing::info!(
+        name: "gateway.place.wait",
         target: "dekopon_gatewayd::audit",
         { audit.event = "gateway.place.wait", outcome, wait.duration_ms = waited },
         "gateway.place.wait"

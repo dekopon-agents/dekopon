@@ -186,7 +186,7 @@ impl Command {
                         }
                     }
                     Err(error) => {
-                        tracing::debug!(%error, "shell.command.arguments.cut");
+                        tracing::debug!(name: "shell.command.arguments.cut", %error, "shell.command.arguments.cut");
                         command.push(' ');
                         command.push_str(&arguments);
                     }
@@ -327,18 +327,51 @@ impl<'a> Replay<'a> {
 }
 
 fn log(warning: bool, name: &str, fields: &Fields) {
+    let text = |key: &str| fields.0.get(key).and_then(Value::as_str);
+    // Tracing requires a static callsite for each name a worker can send.
+    macro_rules! replay {
+        ($level:ident, $fields:tt, $($name:literal),+ $(,)?) => {
+            match name {
+                $($name => tracing::event!(name: $name, tracing::Level::$level, $fields, $name),)+
+                _ => {}
+            }
+        };
+    }
     if warning {
-        dekopon_core::warn_event!(
-            event: "shell_script_process_warning",
-            class: fields.text("class"),
-            shell.event = fields.text("event"),
-            error = fields.text("error")
+        replay!(WARN, {
+            error.type = text("error.type"),
+            error = text("error"),
+            errno = fields.0.get("errno").and_then(serde_json::Value::as_i64),
+            process.status = text("process.status"),
+            process.stderr = text("process.stderr"),
+        },
+            "shell.command.stdout.failed",
+            "shell.job.request.unserved",
+            "shell.job.uncopied",
+            "shell.output.invalid.placeholder",
+            "shell.output.spool.lost",
+            "shell.script.process.failed",
+            "shell.stdin.feeder.unstarted",
+            "shell.stream.open.failed",
         );
     } else {
-        tracing::debug!(
-            shell.event = name,
-            error = fields.text("error"),
-            "shell.script_process.debug"
+        replay!(DEBUG, {
+            error = text("error"),
+            cause = text("cause"),
+            job.id = text("job.id"),
+            capability = text("capability"),
+            failure = text("failure"),
+        },
+            "host.action.refused",
+            "shell.command.arguments.cut",
+            "shell.job.collection_failed",
+            "shell.jobs.unrefreshed",
+            "shell.pipeline.landing_failed",
+            "shell.script_process.gone",
+            "shell.script_process.kill_failed",
+            "shell.script_process.unanswered",
+            "shell.script_process.untold",
+            "shell.script_process.wait_failed",
         );
     }
 }
@@ -348,6 +381,46 @@ mod tests {
     use super::*;
     use crate::interp::FatalError;
     use dekopon_process::LimitExceeded;
+
+    #[test]
+    fn replay_keeps_each_worker_event_under_its_own_name_once() {
+        use tracing_subscriber::prelude::*;
+
+        let (send, receive) = std::sync::mpsc::sync_channel(2);
+        let subscriber = tracing_subscriber::registry().with(RelayLayer(move |event| {
+            send.try_send(event).unwrap();
+        }));
+        tracing::subscriber::with_default(subscriber, || {
+            dekopon_core::warn_event!(event: "shell_job_uncopied", class: "unwritten", error = "lost");
+            tracing::debug!(name: "shell.pipeline.landing_failed", error = "closed", "shell.pipeline.landing_failed");
+            let commands = Mutex::new("shell.commands", CommandSummary::default());
+            let mut replay = Replay::new(&commands);
+            for event in receive.try_iter().collect::<Vec<_>>() {
+                replay.apply(event);
+            }
+            for (expected, level, error) in [
+                ("shell.job.uncopied", true, "lost"),
+                ("shell.pipeline.landing_failed", false, "closed"),
+            ] {
+                let TraceEvent::Log {
+                    name,
+                    warning,
+                    fields,
+                    ..
+                } = receive.try_recv().unwrap()
+                else {
+                    panic!("expected a replayed log");
+                };
+                assert_eq!(name, expected);
+                assert_eq!(warning, level);
+                assert_eq!(fields.text("message"), expected);
+                assert_eq!(fields.text("error"), error);
+                assert!(!fields.0.contains_key("shell.event"));
+                assert!(!fields.0.contains_key("event"));
+            }
+            assert!(receive.try_recv().is_err());
+        });
+    }
 
     #[test]
     fn forced_commands_keep_the_shell_reason_except_on_cancellation() {

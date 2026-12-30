@@ -185,7 +185,7 @@ impl FollowUp {
         if undecided {
             self.message.receive_span.in_scope(|| {
                 tracing::debug!(
-                    event = "gateway_message_ignored",
+                    name: "gateway.message.ignored",
                     transport = %self.message.transport,
                     reason,
                     "gateway.message.ignored"
@@ -195,7 +195,7 @@ impl FollowUp {
         }
         self.message.receive_span.in_scope(|| {
             tracing::info!(
-                event = "gateway_untagged_line_dropped",
+                name: "gateway.untagged_line.dropped",
                 reason,
                 "gateway.untagged_line.dropped"
             );

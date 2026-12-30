@@ -445,8 +445,8 @@ impl StorageHost {
             return Err(StorageHostError::QuotaExceeded);
         }
         tracing::info!(
-            event = "storage_namespace_capacity",
-            storage.namespace.count = namespace_count,
+            name: "storage.namespace.capacity",
+            { storage.namespace.count = namespace_count },
             "storage.namespace.capacity"
         );
         let workspace = workspace::Workspace::boot_with_bounds(
@@ -914,8 +914,9 @@ impl fmt::Display for SiteSuffix<'_> {
 
 fn trace_io_failure(source: &std::io::Error) {
     tracing::info!(
-        error.kind = ?source.kind(),
-        error.errno = source.raw_os_error(),
+        name: "storage.io.failed",
+        { error.kind = ?source.kind(),
+        error.errno = source.raw_os_error() },
         "storage.io.failed"
     );
 }

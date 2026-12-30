@@ -496,7 +496,7 @@ pub(crate) fn stage<T>(
         span.record("elapsed_us", elapsed_us);
         span.record("outcome", outcome);
         match &result {
-            Ok(_) => tracing::info!(stage, bytes, elapsed_us, outcome, "provider.stage.finished"),
+            Ok(_) => tracing::info!(name: "provider.stage.finished", stage, bytes, elapsed_us, outcome, "provider.stage.finished"),
             Err(error) => dekopon_core::error_event!(
                 event: "provider_stage_failed",
                 class: stage,

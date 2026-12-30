@@ -2588,7 +2588,7 @@ async fn a_login_service_that_does_not_answer_marks_the_span_an_error_and_leaves
     let failures = audit.events_where(
         "dekopon_broker",
         &[
-            ("event", "broker_secret_resolution_failed"),
+            ("message", "broker.secret.resolution.failed"),
             ("secret", secret_drn().as_str()),
         ],
     );

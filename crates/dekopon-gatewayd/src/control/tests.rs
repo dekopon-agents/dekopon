@@ -1255,7 +1255,7 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
             }
         ) && record.field("model.name") == Some("local-qwen")
     });
-    let charges = capture.events_where("meter", &[("message", "model call charged")]);
+    let charges = capture.events_where("meter", &[("message", "model.call.charged")]);
     for efforts in [
         spans
             .map(|r| r.field("gen_ai.request.reasoning.level"))
@@ -1711,15 +1711,15 @@ async fn verification_keeps_the_last_list_through_outages_and_honors_removal() {
     let events = |name: &str| {
         capture.events_where(
             "dekopon_broker_protocol::gateway_control::jwks",
-            &[("event", name)],
+            &[("message", name)],
         )
     };
     tokio::time::advance(Duration::from_secs(299)).await;
     assert!(verify().await.is_ok());
-    assert!(events("gateway_control_jwks_outage").is_empty());
+    assert!(events("gateway.control.jwks.outage").is_empty());
     tokio::time::advance(Duration::from_secs(1)).await;
     assert!(verify().await.is_ok());
-    let outage = events("gateway_control_jwks_outage");
+    let outage = events("gateway.control.jwks.outage");
     assert_eq!(outage.len(), 1);
     assert_eq!(outage[0].field("error.type"), Some("jwks-unreachable"));
     assert_eq!(outage[0].field("jwks.age_seconds"), Some("300"));
@@ -1727,19 +1727,19 @@ async fn verification_keeps_the_last_list_through_outages_and_honors_removal() {
     std::fs::write(&path, br#"{"keys":[]}"#).unwrap();
     tokio::time::advance(Duration::from_secs(59)).await;
     assert!(verify().await.is_ok());
-    assert!(events("gateway_control_jwks_recovered").is_empty());
+    assert!(events("gateway.control.jwks.recovered").is_empty());
     tokio::time::advance(Duration::from_secs(1)).await;
     assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
     assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
-    assert_eq!(events("gateway_control_jwks_recovered").len(), 1);
+    assert_eq!(events("gateway.control.jwks.recovered").len(), 1);
     std::fs::rename(&path, root.join("removed")).unwrap();
     tokio::time::advance(Duration::from_secs(300)).await;
     assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
-    assert_eq!(events("gateway_control_jwks_outage").len(), 2);
+    assert_eq!(events("gateway.control.jwks.outage").len(), 2);
     std::fs::rename(offline, &path).unwrap();
     tokio::time::advance(Duration::from_secs(60)).await;
     assert!(verify().await.is_ok());
-    assert_eq!(events("gateway_control_jwks_recovered").len(), 2);
+    assert_eq!(events("gateway.control.jwks.recovered").len(), 2);
 }
 
 #[tokio::test]

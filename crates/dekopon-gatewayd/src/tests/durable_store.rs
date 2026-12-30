@@ -1255,7 +1255,10 @@ async fn boot_warnings_beside(store: &Path, directory: &Path) -> Vec<[String; 2]
     let (durable, _, restored) = crate::acquire_store(&config, &routes).await.unwrap();
     assert!(durable.is_some() && restored.wakes.is_empty());
     capture
-        .events_where("dekopon_gatewayd", &[("event", "gateway_old_wakes_unread")])
+        .events_where(
+            "dekopon_gatewayd",
+            &[("message", "gateway.old.wakes.unread")],
+        )
         .iter()
         .map(|event| ["path", "remedy"].map(|name| event.field(name).unwrap().to_owned()))
         .collect()
@@ -1314,7 +1317,7 @@ async fn a_durable_off_gateway_keeps_waits_in_memory_and_warns_they_are_lost_on_
             .events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_store_memory"),
+                    ("message", "gateway.store.memory"),
                     ("warning", "waits-lost-on-restart")
                 ]
             )
