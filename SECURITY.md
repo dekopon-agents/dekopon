@@ -22,8 +22,8 @@ credits you if you like.
 ## What counts
 
 In scope is anything that gets past a boundary in the [security model](docs/security-model.md): a
-login that leaves the broker, an action nobody granted, a chat read by somebody outside it, or one
-message that stops Dekopon for everybody.
+login that leaves the broker or serves somebody it wasn't granted to, an action nobody granted, a
+chat read by somebody outside it, or one message that stops Dekopon for everybody.
 
 Out of scope is what that page says Dekopon leaves open, and the design's
 [non-goals](docs/design.md#non-goals).
