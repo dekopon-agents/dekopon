@@ -763,7 +763,7 @@ impl Default for SecretCatalog {
     fn default() -> Self {
         Self {
             bindings: Vec::new(),
-            gateway_logins: GatewayLogins::new(),
+            gateway_logins: GatewayLogins::default(),
             resolver: Arc::new(EmptySecretResolver),
             authority_revision: None,
             subscription_profiles: BTreeSet::new(),

@@ -2236,8 +2236,53 @@ fn material_findings(entry: &SecretEntry, bytes: Vec<u8>) -> Result<Vec<Finding>
     Ok(crate::secret_lints::run(&view).collect())
 }
 
+type GatewayTarget<'a> = (
+    &'a str,
+    Option<&'a dekopon_core::AgentId>,
+    dekopon_broker_protocol::aws::AwsTarget,
+);
+
+pub async fn check_gateway_logins(
+    broker: &Path,
+    targets: &[GatewayTarget<'_>],
+) -> Result<(), crate::BrokerdError> {
+    let uid = crate::current_uid();
+    let (config, refusal) =
+        crate::config::load_in(broker, uid, crate::config::LoadMode::Check).await?;
+    if let Some(error) = refusal {
+        return Err(error.into());
+    }
+    if let Some(path) = config.secret_map_path {
+        read_shapes(&path, uid, ShapeMode::Gateway(targets), &mut Vec::new()).await?;
+    } else {
+        let problems = gateway_problems(&dekopon_broker::GatewayLogins::default(), targets);
+        if !problems.is_empty() {
+            return Err(SecretMapError::Validation { problems }.into());
+        }
+    }
+    Ok(())
+}
+
+fn gateway_problems(
+    logins: &dekopon_broker::GatewayLogins,
+    targets: &[GatewayTarget<'_>],
+) -> Vec<String> {
+    let mut faults = Vec::new();
+    for (name, agent, target) in targets {
+        for reason in logins.problems(target, *agent) {
+            faults.push(format!(
+                "{name} (agent {}, login {}): {reason}",
+                agent.map_or("unbound", dekopon_core::AgentId::as_str),
+                target.login
+            ));
+        }
+    }
+    faults
+}
+
 pub(super) enum ShapeMode<'a> {
     References,
+    Gateway(&'a [GatewayTarget<'a>]),
     Check(Option<&'a mut Vec<SecretMapError>>),
     MountedFiles {
         paths: Option<&'a BTreeSet<PathBuf>>,
@@ -2276,7 +2321,7 @@ pub(super) async fn read_shapes(
     lints: &mut Vec<String>,
 ) -> Result<(SecretCatalog, Vec<u8>), SecretMapError> {
     let (display, mut material_problems) = match &mut mode {
-        ShapeMode::References => (None, None),
+        ShapeMode::References | ShapeMode::Gateway(_) => (None, None),
         ShapeMode::Check(problems) => (Some(Path::display as PathDisplay), problems.take()),
         ShapeMode::MountedFiles { .. } => (Some(display_login_path as PathDisplay), None),
     };
@@ -2310,7 +2355,7 @@ pub(super) async fn read_shapes(
     let mut subscriptions = BTreeSet::new();
     let mut entry_problems = Vec::new();
     let mut ledger = BindingLedger::default();
-    let mut gateway = dekopon_broker::GatewayLogins::new();
+    let mut gateway = dekopon_broker::GatewayLogins::default();
     for mut entry in secrets {
         if !seen.insert(entry.drn.clone()) {
             problems.push(format!("duplicate DRN {}", entry.drn));
@@ -2326,6 +2371,7 @@ pub(super) async fn read_shapes(
                 .as_ref()
                 .is_some_and(|source| source.check_mounts(&entry.drn, paths, problems)),
             ShapeMode::References
+            | ShapeMode::Gateway(_)
             | ShapeMode::Check(_)
             | ShapeMode::MountedFiles { paths: None, .. } => false,
         };
@@ -2382,6 +2428,9 @@ pub(super) async fn read_shapes(
                 }
             }));
         }
+    }
+    if let ShapeMode::Gateway(targets) = mode {
+        problems.extend(gateway_problems(&gateway, targets));
     }
     let bindings = ledger.finish(&mut problems);
     let mut jwt_problems = signed_jwt_binding_problems(&personas, &bindings);
@@ -2674,7 +2723,7 @@ fn entry_bindings(
     destinations: &[String],
     entry: Vec<Binding>,
     source: BoundSource<'_>,
-    (gateway_aws, logins): (
+    (mut gateway_aws, logins): (
         Option<dekopon_broker::GatewayAws>,
         &mut dekopon_broker::GatewayLogins,
     ),
@@ -2695,18 +2744,16 @@ fn entry_bindings(
         drn,
         entry.len() + usize::from(gateway_aws.is_some()),
     ));
-    let scope = if let Some(mut gateway) = gateway_aws {
-        if checks_operation
-            && !control
-                .as_ref()
-                .is_some_and(|config| config.sink() == SecretSinkKind::AwsSigV4)
-        {
+    let role = control
+        .as_ref()
+        .is_some_and(|config| config.sink() == SecretSinkKind::AwsSigV4);
+    let scope = if let Some(gateway) = &mut gateway_aws {
+        if checks_operation && !role {
             problems.push(format!(
                 "{drn} gatewayAws requires a signedJwt exchange with roleArn"
             ));
         }
-        gateway_login(drn, &mut gateway, problems);
-        logins.insert(drn.clone(), (gateway, destinations.to_vec()));
+        gateway_login(drn, gateway, problems);
         HostScope::Exact
     } else if (persona.is_some()
         && entry
@@ -2720,6 +2767,7 @@ fn entry_bindings(
     } else {
         HostScope::Exact
     };
+    logins.register(drn.clone(), gateway_aws.filter(|_| role), destinations);
     for destination in scope.invalid_destinations(destinations) {
         problems.push(format!(
             "{drn} invalid destination {destination:?}: use an exact authority or, for sink: none or a site-signed bearer, a single entry per *.example.com pattern"
@@ -3026,7 +3074,7 @@ async fn validate_map(
     problems.extend(entry_count_problem(&file.secrets));
     let mut seen = BTreeSet::new();
     let mut ledger = BindingLedger::default();
-    let mut gateway = dekopon_broker::GatewayLogins::new();
+    let mut gateway = dekopon_broker::GatewayLogins::default();
     let mut entries = Vec::new();
     let mut entry_problems = Vec::new();
     for entry in file.secrets {

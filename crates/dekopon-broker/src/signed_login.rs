@@ -126,7 +126,8 @@ pub struct GatewayAws {
     pub paths: BTreeSet<String>,
 }
 
-pub type GatewayLogins = BTreeMap<SecretDrn, (GatewayAws, Vec<String>)>;
+#[derive(Default)]
+pub struct GatewayLogins(BTreeMap<SecretDrn, Option<(GatewayAws, Vec<String>)>>);
 
 impl crate::SecretCatalog {
     #[must_use]
@@ -136,14 +137,17 @@ impl crate::SecretCatalog {
     }
 }
 
-impl Broker {
-    pub fn aws_problems(&self, target: &AwsTarget, agent: Option<&AgentId>) -> Vec<AwsRefusal> {
-        let Some((scope, hosts)) = self.secrets.gateway_logins.get(&target.login) else {
-            return vec![if self.secrets.entry(&target.login).is_some() {
-                AwsRefusal::Role
-            } else {
-                AwsRefusal::Missing
-            }];
+impl GatewayLogins {
+    pub fn register(&mut self, login: SecretDrn, scope: Option<GatewayAws>, hosts: &[String]) {
+        self.0
+            .insert(login, scope.map(|scope| (scope, hosts.to_vec())));
+    }
+
+    pub fn problems(&self, target: &AwsTarget, agent: Option<&AgentId>) -> Vec<AwsRefusal> {
+        let (scope, hosts) = match self.0.get(&target.login) {
+            None => return vec![AwsRefusal::Missing],
+            Some(None) => return vec![AwsRefusal::Role],
+            Some(Some(binding)) => binding,
         };
         [
             (
@@ -164,7 +168,9 @@ impl Broker {
         .filter_map(|(wrong, why)| wrong.then_some(why))
         .collect()
     }
+}
 
+impl Broker {
     pub async fn sign_aws_post(
         &self,
         (peer, grant): (&AuthenticatedContext, Option<&crate::AttestorGrant>),
@@ -180,7 +186,9 @@ impl Broker {
         }
         let scope = scope(&context, &trace.trace().invocation(0)).ok_or(AwsRefusal::Caller)?;
         if let Some(reason) = self
-            .aws_problems(target, Some(&scope.agent))
+            .secrets
+            .gateway_logins
+            .problems(target, Some(&scope.agent))
             .into_iter()
             .next()
         {

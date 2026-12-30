@@ -588,13 +588,12 @@ capabilities:
 "
     );
     write("map.yaml", &map);
-    let args = Args {
+    let args = CheckArgs {
         gateway,
         broker,
         catalog: None,
-        store: None,
     };
-    run(&args, true).await.unwrap();
+    check(&args).await.unwrap();
     let more = example.replace(
         "routes:",
         r#"  - {name: missing, kind: bedrock, region: us-east-1, model: demo, login: drn:secret:example/missing, timeoutMs: 5000}
@@ -608,11 +607,43 @@ routes:"#,
             .replace("agents: [starter]", "agents: [another]")
             .replace("v1%3A0", "v1%3A1"),
     );
-    let AccessError::ModelLogins(problems) = run(&args, true).await.unwrap_err() else {
-        panic!("expected login errors")
+    let conflicts = async || {
+        let AccessError::Broker(dekopon_brokerd::BrokerdError::Secrets(
+            dekopon_brokerd::SecretMapError::Validation { problems },
+        )) = check(&args).await.unwrap_err()
+        else {
+            panic!("expected login errors")
+        };
+        problems
     };
+    let problems = conflicts().await;
     assert_eq!(problems.len(), 6, "{problems:?}");
+    for (name, field) in [
+        ("missing", "login"),
+        ("plain", "roleArn"),
+        ("bedrock", "agents"),
+        ("bedrock", "destinations"),
+        ("bedrock", "region"),
+        ("bedrock", "paths"),
+    ] {
+        assert!(
+            problems
+                .iter()
+                .any(|issue| issue.starts_with(name) && issue.contains(field))
+        );
+    }
+    let mut invalid: serde_json::Value = serde_yaml::from_str(&map).unwrap();
+    invalid["secrets"][0]["source"]
+        .as_object_mut()
+        .unwrap()
+        .remove("exchange")
+        .unwrap();
+    write("map.yaml", &invalid.to_string());
+    let problems = conflicts().await;
     for name in ["missing", "plain", "bedrock"] {
-        assert!(problems.iter().any(|issue| issue.contains(name)));
+        assert!(
+            problems.iter().any(|issue| issue.starts_with(name)),
+            "{problems:?}"
+        );
     }
 }

@@ -20,7 +20,7 @@ use dekopon_gatewayd::{CheckedRoutes, ResolvedRoute, TransportConfig};
 use thiserror::Error;
 
 #[derive(Clone, Debug, clap::Args)]
-pub(super) struct Args {
+pub(super) struct CheckArgs {
     /// Gateway configuration file or directory.
     gateway: PathBuf,
     /// Broker configuration file or directory.
@@ -28,6 +28,12 @@ pub(super) struct Args {
     /// Agent catalog, in place of the one the gateway configuration names.
     #[arg(long, value_name = "PATH")]
     catalog: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, clap::Args)]
+pub(super) struct Args {
+    #[command(flatten)]
+    paths: CheckArgs,
     /// Directory `dekopon-brokerd check --store` filled. Without it, the providers come from the
     /// lock and store the broker configuration names. Nothing is downloaded; a provider that folder has
     /// no compiled copy of is compiled into it.
@@ -37,8 +43,6 @@ pub(super) struct Args {
 
 #[derive(Debug, Error)]
 pub(super) enum AccessError {
-    #[error("invalid model logins:\n{}", .0.join("\n"))]
-    ModelLogins(Vec<String>),
     #[error("invalid gateway")]
     Gateway(#[from] dekopon_gatewayd::GatewaydError),
     #[error("invalid broker")]
@@ -59,25 +63,15 @@ pub(super) enum AccessError {
     ClosedLogins,
 }
 
-pub(super) async fn run(args: &Args, check_only: bool) -> Result<(), AccessError> {
+pub(super) async fn check(args: &CheckArgs) -> Result<(), AccessError> {
     let routes = CheckedRoutes::load(&args.gateway, args.catalog.as_deref()).await?;
-    let snapshot = dekopon_brokerd::check_access(&args.broker, args.store.as_deref()).await?;
-    let mut faults = Vec::new();
-    for (model, agent, target) in routes.aws_logins() {
-        for reason in snapshot.broker.aws_problems(&target, agent) {
-            faults.push(format!(
-                "model {model} (agent {}, login {}): {reason}",
-                agent.map_or("unbound", AgentId::as_str),
-                target.login
-            ));
-        }
-    }
-    if !faults.is_empty() {
-        return Err(AccessError::ModelLogins(faults));
-    }
-    if check_only {
-        return Ok(());
-    }
+    dekopon_brokerd::check_gateway_logins(&args.broker, &routes.aws_logins()).await?;
+    Ok(())
+}
+
+pub(super) async fn run(args: &Args) -> Result<(), AccessError> {
+    let routes = CheckedRoutes::load(&args.paths.gateway, args.paths.catalog.as_deref()).await?;
+    let snapshot = dekopon_brokerd::check_access(&args.paths.broker, args.store.as_deref()).await?;
     let out = &mut io::stdout().lock();
     let gaps = report(&routes, &snapshot, out)?;
     gaps.write(out)?;

@@ -530,6 +530,8 @@ async fn gateway_post_checks_the_entire_scope_before_sts_and_keeps_failures_dist
         vec![
             response("403 Forbidden", "denied"),
             response("200 OK", "bad xml"),
+            response("200 OK", &credentials(SECRET)),
+            response("200 OK", &credentials(TOKEN_A).replace(ACCESS, SECRET)),
             response("200 OK", &credentials(TOKEN_A)),
         ],
     );
@@ -607,7 +609,12 @@ async fn gateway_post_checks_the_entire_scope_before_sts_and_keeps_failures_dist
         assert_eq!(sign(caller, &request).await, Err(why));
         assert!(sts.requests.try_recv().is_err());
     }
-    for reason in [AwsRefusal::Refused, AwsRefusal::Invalid] {
+    for reason in [
+        AwsRefusal::Refused,
+        AwsRefusal::Invalid,
+        AwsRefusal::Invalid,
+        AwsRefusal::Invalid,
+    ] {
         assert_eq!(sign(&claim, &target).await, Err(reason));
     }
     let signed = sign(&claim, &target).await.unwrap();
@@ -615,5 +622,5 @@ async fn gateway_post_checks_the_entire_scope_before_sts_and_keeps_failures_dist
     assert!(!wire.contains(SECRET));
     let debug = format!("{signed:?}");
     assert!(!debug.contains(TOKEN_A) && !debug.contains(SECRET) && !debug.contains(ACCESS));
-    assert_eq!(sts.requests.try_iter().count(), 3);
+    assert_eq!(sts.requests.try_iter().count(), 5);
 }

@@ -452,10 +452,10 @@ async fn an_openai_route_shows_the_pdf_unless_bedrock_can_take_over() {
 
 const EXAMPLE: &str = include_str!("../../../../examples/standalone-gateways/bedrock.yaml");
 
-async fn ask_bedrock(socket: &Path, text: &str) -> Vec<Value> {
+async fn ask_bedrock(socket: &Path, speaker: &str, text: &str) -> Vec<Value> {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
     let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-    let post = json!({"post":{"from":"alice","place":{"id":"dalice"},"text":text,"files":[],"contents":false}});
+    let post = json!({"post":{"from":speaker,"place":{"id":format!("d{speaker}")},"text":text,"files":[],"contents":false}});
     stream
         .write_all(format!("{post}\n").as_bytes())
         .await
@@ -505,7 +505,10 @@ fn bedrock_broker(
         @id("upper") permit(principal,action == Dekopon::Action::"cli-probe.upper",resource);"#),
         "providers":[private_provider(root,"cli-probe-provider.wasm")],
         "identities":[{"uid":crate::current_uid(),"principal":"dekopon-gatewayd","actor":{"type":"service","principal":"dekopon-gatewayd"},"attestor":{"namespaces":["drn:fauxlack:*:acme:*"]}}],
-        "principals":{"alice":{"subjects":["drn:fauxlack:user:acme:ualice"]}},
+        "principals":{
+            "alice":{"subjects":["drn:fauxlack:user:acme:ualice"]},
+            "bob":{"subjects":["drn:fauxlack:user:acme:ubob"]}
+        },
         "http":{"nonPublicHttps":[authority],"extraCABundles":[cert]},
         "capabilities":{"cli-probe":{"constraints":{"timeoutMs":30000},"capabilities":{"cli-probe.upper":{}}}},
         "secretMapPath":write("map.json",map.to_string().as_bytes())
@@ -515,7 +518,7 @@ fn bedrock_broker(
 
 fn verify_bedrock_requests(server: &LoopbackServer) {
     let requests = server.recorded();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
     for (i, wire) in requests.iter().enumerate() {
         let (head, body) = std::str::from_utf8(wire)
             .unwrap()
@@ -534,6 +537,23 @@ fn verify_bedrock_requests(server: &LoopbackServer) {
             assert!(body.contains("HELLO"), "{body}");
         }
     }
+}
+
+fn web_identity_claims(body: &str) -> Value {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let fields = reqwest::Url::parse(&format!("https://example.com/?{body}"))
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(fields["Action"], "AssumeRoleWithWebIdentity");
+    assert_eq!(fields["DurationSeconds"], "900");
+    assert_eq!(
+        fields["RoleArn"],
+        "arn:aws:iam::123456789012:role/Inference"
+    );
+    let payload = fields["WebIdentityToken"].split('.').nth(1).unwrap();
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap()
 }
 
 #[tokio::test]
@@ -565,22 +585,7 @@ async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
     let handle = move |body: String| {
         let send = send.clone();
         async move {
-            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-            let fields = reqwest::Url::parse(&format!("https://example.com/?{body}"))
-                .unwrap()
-                .query_pairs()
-                .into_owned()
-                .collect::<BTreeMap<_, _>>();
-            assert_eq!(fields["Action"], "AssumeRoleWithWebIdentity");
-            assert_eq!(fields["DurationSeconds"], "900");
-            assert_eq!(
-                fields["RoleArn"],
-                "arn:aws:iam::123456789012:role/Inference"
-            );
-            let payload = fields["WebIdentityToken"].split('.').nth(1).unwrap();
-            let claims: Value =
-                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
-            send.send(claims).await.unwrap();
+            send.send(web_identity_claims(&body)).await.unwrap();
             "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>fixture-access</AccessKeyId><SecretAccessKey>fixture-secret</SecretAccessKey><SessionToken>fixture-session</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"
         }
     };
@@ -595,6 +600,11 @@ async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
         include_bytes!("../../../../examples/native-readonly/catalog.yaml"),
     );
     let yaml = EXAMPLE
+        .replace("users:", "users:\n        - {id: ubob, name: bob}")
+        .replace(
+            "directMessages:",
+            "directMessages:\n        - {id: dbob, members: [ubob, udekopon]}",
+        )
         .replace("/home/you/dekopon", root.to_str().unwrap())
         .replace(
             "serverUid: 501",
@@ -607,6 +617,7 @@ async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
             "bash",
             json!({"command":"probe upper --text hello"}),
         ),
+        answer_stream(),
         answer_stream(),
         answer_stream(),
         super::failover::response(403, json!({"message":"refused fixture-session"})),
@@ -632,10 +643,15 @@ async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
     })
     .await
     .unwrap();
-    for text in ["shout hello", "once more"] {
-        let reply = tokio::time::timeout(Duration::from_secs(30), ask_bedrock(&chat, text))
-            .await
-            .unwrap();
+    for (speaker, text) in [
+        ("alice", "shout hello"),
+        ("alice", "once more"),
+        ("bob", "hello"),
+    ] {
+        let reply =
+            tokio::time::timeout(Duration::from_secs(30), ask_bedrock(&chat, speaker, text))
+                .await
+                .unwrap();
         assert!(
             reply
                 .iter()
@@ -643,7 +659,7 @@ async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
             "{reply:?}"
         );
         let claims = trades.try_recv().unwrap();
-        assert_eq!(claims["sub"], "drn:principal:alice");
+        assert_eq!(claims["sub"], format!("drn:principal:{speaker}"));
         assert_eq!(claims["act"]["sub"], "drn:agent:starter");
         assert_eq!(claims["aud"], format!("https://{authority}"));
         assert!(trades.try_recv().is_err());
@@ -653,9 +669,12 @@ async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
             tokio::time::resume();
         }
     }
-    let denial = tokio::time::timeout(Duration::from_secs(30), ask_bedrock(&chat, "denied"))
-        .await
-        .unwrap();
+    let denial = tokio::time::timeout(
+        Duration::from_secs(30),
+        ask_bedrock(&chat, "alice", "denied"),
+    )
+    .await
+    .unwrap();
     assert!(
         denial
             .iter()

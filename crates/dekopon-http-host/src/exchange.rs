@@ -441,6 +441,11 @@ impl Token {
         let access = field("AccessKeyId")?;
         let secret = field("SecretAccessKey")?;
         let session = field("SessionToken")?;
+        for (name, value) in [("AccessKeyId", access), ("SessionToken", session)] {
+            if value.contains(secret) {
+                return Err(Failure::InvalidField(name));
+            }
+        }
         let expiry = humantime::parse_rfc3339(field("Expiration")?)?;
         let lifetime = expiry
             .duration_since(SystemTime::now())?
