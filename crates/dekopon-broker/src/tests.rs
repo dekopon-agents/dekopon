@@ -2059,6 +2059,7 @@ fn validate_set_constraints_refuses_each_inconsistent_constraint_set() {
             attach,
             remove,
             send,
+            ..Default::default()
         })
     };
     let secret_use = SecretUseGrant {

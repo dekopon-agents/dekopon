@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use dekopon_broker::{ConstraintSet, EgressProfile, PolicyConstraintProblem};
 use dekopon_broker_host::{CapabilityNeed, ProviderCapability};
 use dekopon_capability::{
-    AssetConstraints, ExecutionConstraints, HttpConstraints, RequestTemplate, SecretUseGrant,
-    StorageConstraints, StorageInterface,
+    AssetConstraints, ExecutionConstraints, FileBytes, FileBytesError, HttpConstraints,
+    RequestTemplate, SecretUseGrant, StorageConstraints, StorageInterface,
 };
 use dekopon_core::{CapabilityId, ProviderId};
 use serde::Deserialize;
@@ -28,12 +28,21 @@ pub struct CapabilityConfig {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-pub struct ConstraintsPatch {
+pub struct ConstraintsPatch<Limit: Default + PartialEq = FileLimit> {
     pub timeout_ms: Option<u64>,
     pub http: Option<HttpPatch>,
     pub storage: Option<StorageConstraints>,
-    pub asset: Option<AssetConstraints>,
+    pub asset: Option<AssetConstraints<Limit>>,
     pub secret_use: Option<SecretUseGrant>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub struct FileLimit(i128);
+
+impl Default for FileLimit {
+    fn default() -> Self {
+        Self(i128::from(FileBytes::default().get()))
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -101,20 +110,45 @@ impl ConstraintsPatch {
         )
     }
 
-    fn over(&self, base: &Self) -> Self {
+    fn checked_asset(
+        &self,
+        name: &str,
+        problems: &mut Vec<CapabilityProblem>,
+    ) -> Option<AssetConstraints> {
+        let grant = self.asset.as_ref()?;
+        match FileBytes::try_from(grant.max_file_bytes.0) {
+            Ok(max_file_bytes) => Some(AssetConstraints {
+                attach: grant.attach,
+                remove: grant.remove,
+                send: grant.send,
+                max_file_bytes,
+            }),
+            Err(source) => {
+                problems.push(CapabilityProblem::InvalidFileBytes {
+                    name: name.to_owned(),
+                    source,
+                });
+                None
+            }
+        }
+    }
+
+    fn over(&self, base: &Self, asset: Option<AssetConstraints>) -> ConstraintsPatch<FileBytes> {
         let (timeout_ms, secret_use) = self.policy_fields_over(base);
-        Self {
+        ConstraintsPatch {
             timeout_ms,
             http: match (&self.http, &base.http) {
                 (Some(top), Some(bottom)) => Some(top.over(bottom)),
                 (top, bottom) => top.clone().or_else(|| bottom.clone()),
             },
             storage: self.storage.clone().or_else(|| base.storage.clone()),
-            asset: self.asset.clone().or_else(|| base.asset.clone()),
+            asset,
             secret_use: secret_use.cloned(),
         }
     }
+}
 
+impl ConstraintsPatch<FileBytes> {
     fn complete(
         self,
         capability: &CapabilityId,
@@ -203,6 +237,11 @@ pub enum CapabilityProblem {
         file: std::path::PathBuf,
         line: Option<usize>,
     },
+    #[error("{name}: {source}")]
+    InvalidFileBytes {
+        name: String,
+        source: FileBytesError,
+    },
     #[error("capability {capability} needs http and its config has none")]
     MissingHttp { capability: CapabilityId },
     #[error("capability {capability} needs storage interface {required} and its config has {}", .configured.map_or_else(|| "none".to_owned(), |interface| interface.to_string()))]
@@ -225,6 +264,7 @@ impl CapabilityProblem {
             Self::UnknownProvider { .. } => true,
             Self::UnknownCapability { .. }
             | Self::InvalidPolicyConstraints { .. }
+            | Self::InvalidFileBytes { .. }
             | Self::MissingHttp { .. }
             | Self::MissingStorage { .. }
             | Self::MissingField { .. } => false,
@@ -244,15 +284,21 @@ pub fn constraint_sets<'a>(
     let defaults = ConstraintsPatch::default();
     let manifests: BTreeMap<_, _> = manifests.map(|m| (&m.id, &m.capabilities)).collect();
     for (provider, block) in providers {
-        let Some(&declared) = manifests.get(provider) else {
+        let base = block.constraints.as_ref().unwrap_or(&defaults);
+        let inherited = base.checked_asset(provider.as_str(), &mut problems);
+        let declared = manifests.get(provider);
+        if declared.is_none() {
             problems.push(CapabilityProblem::UnknownProvider {
                 provider: provider.clone(),
             });
-            continue;
-        };
-        problems.extend_from_slice(&block.invalid);
-        let base = block.constraints.as_ref().unwrap_or(&defaults);
+        } else {
+            problems.extend_from_slice(&block.invalid);
+        }
         for (capability, listed) in &block.capabilities {
+            let local = listed
+                .constraints
+                .checked_asset(capability.as_str(), &mut problems);
+            let Some(declared) = declared else { continue };
             let Some(ProviderCapability { needs, .. }) =
                 declared.iter().find(|entry| &entry.id == capability)
             else {
@@ -262,7 +308,12 @@ pub fn constraint_sets<'a>(
                 });
                 continue;
             };
-            let merged = listed.constraints.over(base);
+            let asset = if listed.constraints.asset.is_some() {
+                local
+            } else {
+                inherited.clone()
+            };
+            let merged = listed.constraints.over(base, asset);
             for need in needs {
                 match *need {
                     CapabilityNeed::Http => {
@@ -366,6 +417,28 @@ gh:
         assert_eq!(http.allowed_methods, ["GET", "POST"]);
         assert_eq!(http.allowed_hosts, ["api.github.com"]);
         assert_eq!(http.max_requests, 2);
+    }
+
+    #[test]
+    fn a_commands_asset_grant_replaces_the_whole_provider_grant() {
+        let (sets, problems) = resolve(&format!(
+            "{DEFAULTS}    asset: {{attach: true, maxFileBytes: 41943040}}\n  capabilities:\n    gh.repo.read: {{}}\n    gh.issue.comment: {{constraints: {{asset: {{send: true}}}}}}\n"
+        ));
+        assert!(problems.is_empty(), "{problems:?}");
+        let read = sets[&id("gh.repo.read")]
+            .constraints
+            .asset
+            .as_ref()
+            .unwrap();
+        assert_eq!(read.max_file_bytes.get(), 41943040);
+        assert!(read.attach);
+        assert_eq!(
+            sets[&id("gh.issue.comment")].constraints.asset,
+            Some(super::AssetConstraints {
+                send: true,
+                ..Default::default()
+            })
+        );
     }
 
     #[test]

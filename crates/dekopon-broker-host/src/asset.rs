@@ -33,6 +33,7 @@ dekopon_core::wit_codes!(wit::ErrorCode => AssetErrorCode {
     OverBudget, TooManyAssets, Unconfigured, Io, Internal,
 });
 
+#[cfg(test)]
 const MAX_ASSET_BYTES: u64 = dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64;
 const MAX_INVOCATION_BYTES: u64 = dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES as u64;
 const MAX_INPUT_BYTES: u64 = MAX_DECODED_INPUT_BYTES as u64;
@@ -759,9 +760,10 @@ impl wit::HostWriter for StoreState {
             ));
         }
         let next = spool.len().saturating_add(bytes.len() as u64);
+        let limit = self.assets.grant.max_file_bytes.get();
         let stored_limit = match writer.encoding {
-            wit::Encoding::Identity => MAX_ASSET_BYTES,
-            wit::Encoding::Base64 => base64::encoded_len(MAX_ASSET_BYTES)?,
+            wit::Encoding::Identity => limit,
+            wit::Encoding::Base64 => base64::encoded_len(limit)?,
         };
         if next > stored_limit {
             return Ok(writer.refuse(
@@ -786,10 +788,10 @@ impl wit::HostWriter for StoreState {
                 (decoded, decoded - previous)
             }
         };
-        if decoded > MAX_ASSET_BYTES {
+        if decoded > limit {
             return Ok(writer.refuse(
                 &mut self.assets,
-                too_large("decoded asset write", decoded, MAX_ASSET_BYTES),
+                too_large("decoded asset write", decoded, limit),
             ));
         }
         if let Err(failure) = self.assets.charge_stream(added) {
@@ -1612,6 +1614,54 @@ mod tests {
                 .code,
             wit::ErrorCode::TooLarge
         );
+    }
+
+    #[tokio::test]
+    async fn a_grant_sets_how_large_one_file_may_be() {
+        for encoding in [wit::Encoding::Identity, wit::Encoding::Base64] {
+            for limit in [MAX_ASSET_BYTES - 48 * 1024, MAX_ASSET_BYTES + 48 * 1024] {
+                let root = tempfile::tempdir().unwrap();
+                let mut state = state(
+                    Some(AssetDirectory::new(root.path().to_owned(), u64::MAX)),
+                    serde_json::from_value(
+                        serde_json::json!({"attach": true, "maxFileBytes": limit}),
+                    )
+                    .unwrap(),
+                    AssetInputs::default(),
+                    vec![],
+                )
+                .await;
+                for size in [limit, limit + 1] {
+                    let writer = state
+                        .allocate("video/mp4".to_owned(), encoding)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let raw = vec![0; size as usize];
+                    let stored = match encoding {
+                        wit::Encoding::Identity => raw,
+                        wit::Encoding::Base64 => {
+                            base64::Engine::encode(&base64::STANDARD, raw).into_bytes()
+                        }
+                    };
+                    let mut chunks = stored.chunks(CHUNK_BYTES).peekable();
+                    while let Some(chunk) = chunks.next() {
+                        let result = state
+                            .write(Resource::new_borrow(writer.rep()), chunk.to_vec())
+                            .await
+                            .unwrap();
+                        if size > limit && chunks.peek().is_none() {
+                            assert_eq!(result.unwrap_err().code, wit::ErrorCode::TooLarge);
+                        } else {
+                            result.unwrap();
+                        }
+                    }
+                    if size == limit {
+                        assert_eq!(state.assets.written, limit);
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]

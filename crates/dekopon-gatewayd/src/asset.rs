@@ -3005,7 +3005,7 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
             };
             let len = usize::try_from(metadata.bytes).unwrap_or(usize::MAX);
             let result = retention.check_size(id, len).and_then(|()| DiskBlob::from_descriptor(descriptor, len)).and_then(|data| {
-                if GeneratedImage::new(data.clone(), metadata.content_type.clone(), metadata.encoding).decoded_len()? > dekopon_core::asset::MAX_DECODED_ASSET_BYTES {
+                if GeneratedImage::new(data.clone(), metadata.content_type.clone(), metadata.encoding).decoded_len()? > dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES {
                     return Err(BlobError::TooLarge);
                 }
                 let detected = sniff(&data, metadata.encoding)?;
@@ -6866,21 +6866,130 @@ pub(crate) mod retention_tests {
             5 * encoded.len()
         );
         drop((assets, pins));
+        let over = vec![0; dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES + 1];
         for encoding in [AssetEncoding::Identity, AssetEncoding::Base64] {
-            let bytes = match encoding {
-                AssetEncoding::Identity => vec![0; raw.len() + 1],
-                AssetEncoding::Base64 => STANDARD.encode(vec![0; raw.len() + 1]).into_bytes(),
-            };
-            let (fd, metadata) = received(&bytes, "image/png", encoding);
-            let id = session
-                .register(fd, &metadata, "image.edit", "overflow")
+            for len in [raw.len() + 1, over.len() - 1, over.len()] {
+                let bytes = match encoding {
+                    AssetEncoding::Identity => over[..len].to_vec(),
+                    AssetEncoding::Base64 => STANDARD.encode(&over[..len]).into_bytes(),
+                };
+                let (fd, metadata) = received(&bytes, "image/png", encoding);
+                let id = session
+                    .register(fd, &metadata, "image.edit", "large")
+                    .unwrap();
+                let mut entries = store.entries.lock();
+                let row = row_mut(&mut entries, &session.access.key, id).unwrap();
+                if len == over.len() {
+                    assert!(matches!(
+                        row.state,
+                        Attachment::NotStored(StoreFailure::DecodedTooLarge)
+                    ));
+                } else {
+                    assert!(matches!(row.state, Attachment::Resident(_)));
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http_probe_streams_nine_mib_into_chat_only_with_a_larger_grant() {
+        use dekopon_broker_host::{
+            BrokerHostError, BrokerHostLimits, BrokerProviderRegistry, HostCallRejection, Streams,
+            asset::AssetInputs,
+        };
+        use dekopon_capability::{ProposedInvocation, broker::AuthorizationGate};
+        use dekopon_test_support::{LoopbackServer, provider_fixture};
+
+        let root = tempfile::tempdir().unwrap();
+        let response_limit = 10 * 1024 * 1024;
+        let mut registry = BrokerProviderRegistry::load(
+            [provider_fixture("http-probe-provider.wasm")],
+            BrokerHostLimits {
+                max_http_response_bytes: response_limit,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        registry.set_assets(dekopon_http_host::asset::AssetDirectory::new(
+            root.path().to_owned(),
+            64 * 1024 * 1024,
+        ));
+        let session = session(store(64 * 1024 * 1024), access("stream"));
+        let size = 9 * 1024 * 1024;
+        for grant in [
+            json!({"attach": true}),
+            json!({"attach": true, "maxFileBytes": 41943040}),
+        ] {
+            let mut response =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n")
+                    .into_bytes();
+            response.resize(response.len() + size, b'x');
+            let server = LoopbackServer::sequence([response]);
+            let providers = serde_json::from_value(json!({"http-probe": {
+                "constraints": {"timeoutMs": 30000, "http": {
+                    "allowedHosts": [server.authority()], "allowedMethods": ["POST"], "maxRequests": 1,
+                    "maxRequestBytes": 16384, "maxResponseBytes": response_limit, "allowPlaintextLoopback": true
+                }},
+                "capabilities": {"http-probe.fetch": {"constraints": {"asset": grant}}}
+            }})).unwrap();
+            let (sets, problems) =
+                dekopon_brokerd::capabilities::constraint_sets(&providers, registry.manifests());
+            assert!(problems.is_empty(), "{problems:?}");
+            let (capability, set) = sets.into_iter().next().unwrap();
+            let proposal = ProposedInvocation::new(
+                "stream".parse().unwrap(),
+                capability,
+                dekopon_core::Actor::Agent {
+                    agent: "probe".parse().unwrap(),
+                },
+                "00000000000000000000000000000001".parse().unwrap(),
+                json!({"assetMode": "stream", "references": [], "uri": format!("{}/file", server.url())}),
+            );
+            let authorized = AuthorizationGate::new()
+                .authorize(proposal, set.provider, set.constraints)
                 .unwrap();
-            assert!(matches!(
-                row_mut(&mut store.entries.lock(), &session.access.key, id)
-                    .unwrap()
-                    .state,
-                Attachment::NotStored(_)
-            ));
+            let (stdout, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let inputs = AssetInputs {
+                streams: Some(Streams {
+                    stdin: None,
+                    stdout: stdout.into(),
+                }),
+                ..Default::default()
+            };
+            let result = registry.invoke(authorized, None, inputs).await;
+            let request = server.request_text().to_ascii_lowercase();
+            assert!(request.starts_with("post /file http/1.1\r\n"));
+            assert!(request.contains(&format!("\r\nhost: {}\r\n", server.authority())));
+            assert!(!request.contains("authorization:"));
+            assert!(server.recorded().is_empty());
+            server.join();
+            if grant.get("maxFileBytes").is_none() {
+                let failure = result.unwrap_err();
+                let BrokerHostError::HostCallRejected {
+                    reason: HostCallRejection::AssetCallRejected(error),
+                    ..
+                } = *failure.error
+                else {
+                    panic!("{failure:?}")
+                };
+                assert_eq!(error.code.as_str(), "too-large");
+                continue;
+            }
+            let assets = result.unwrap().assets;
+            let [metadata] = assets.attached.as_slice() else {
+                panic!("{assets:?}")
+            };
+            let fd = assets.files[metadata.descriptor as usize]
+                .file()
+                .try_clone()
+                .unwrap();
+            let id = session
+                .register(fd.into(), metadata, "http-probe.fetch", "stream")
+                .unwrap();
+            let blob = session.scoped(id).pin().unwrap();
+            assert_eq!(blob.len(), size);
+            assert!(blob.read().unwrap().iter().all(|&byte| byte == b'x'));
         }
     }
 
