@@ -168,7 +168,7 @@ pub(super) async fn run(
         () = due(deadline) => {
             if chat.running() && i.cancellation.cancel(CancelSource::Budget { limit: BudgetLimit::WallClock }) {
                 tracing::info!(
-                    event = "gateway_session_stop_requested",
+                    name: "gateway.session.stop.requested",
                     transport = %i.transport,
                     via = "wall-clock",
                     "gateway.session.stop.requested"
@@ -236,7 +236,7 @@ impl Turn<'_> {
             }
             if edits < MAX_EDITS && self.edits_used() >= MAX_EDITS {
                 tracing::debug!(
-                    event = "gateway_progress_budget_exhausted",
+                    name: "gateway.progress.budget.exhausted",
                     transport = %i.transport,
                     edits = MAX_EDITS,
                     "gateway.progress.budget.exhausted"

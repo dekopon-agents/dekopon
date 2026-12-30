@@ -217,8 +217,8 @@ async fn serve_with_service(
         return Err(GatewaydError::BrokerGeneration);
     }
     tracing::info!(
-        event = "gateway_broker_ready",
-        capability.count = capabilities.len(),
+        name: "gateway.broker.ready",
+        { capability.count = capabilities.len() },
         "gateway.broker.ready"
     );
     let (journal, boot) = match open_journal(config.journal.clone(), &config.memory).await? {
@@ -435,9 +435,9 @@ async fn serve_with_service(
     ));
 
     tracing::info!(
-        event = "gateway_started",
-        transport.count = config.transports.len(),
-        route.count = candidate.routes.len(),
+        name: "gateway.started",
+        { transport.count = config.transports.len(),
+        route.count = candidate.routes.len() },
         "gateway.started"
     );
 
@@ -555,7 +555,7 @@ async fn run_with_service(
     match exit.finish().await {
         ServeOutcome::Shutdown => {
             tracing::info!(
-                event = "gateway_stopped",
+                name: "gateway.stopped",
                 reason = "shutdown",
                 "gateway.stopped"
             );
@@ -651,10 +651,10 @@ async fn acquire_store(
         fatal,
     } = acquired;
     tracing::info!(
-        event = "gateway_store_acquired",
-        store.schema = %report.schema,
+        name: "gateway.store.acquired",
+        { store.schema = %report.schema,
         store.migrated.from = report.migration.as_ref().map(|migrated| migrated.from.to_string()),
-        store.backup = report.migration.as_ref().map(|migrated| migrated.backup.display().to_string()),
+        store.backup = report.migration.as_ref().map(|migrated| migrated.backup.display().to_string()) },
         "gateway.store.acquired"
     );
     if let Some(old) = &report.old_wakes {
@@ -759,12 +759,12 @@ async fn acquire_store(
         }
     }
     tracing::info!(
-        event = "gateway_store_restored",
-        store.wakes = restored.wakes.len(),
+        name: "gateway.store.restored",
+        { store.wakes = restored.wakes.len(),
         store.jobs.interrupted = restored.jobs.len(),
         store.follows = restored.follows.len(),
         store.ownership = restored.ownership.len(),
-        store.skipped = skipped,
+        store.skipped = skipped },
         "gateway.store.restored"
     );
     Ok((Some(store), Some(fatal), restored))
@@ -776,11 +776,11 @@ async fn enqueue_boot(sender: &memory::engine::Sender, boot: memory::journal::re
         sender.enqueue(task).await;
     }
     tracing::info!(
-        event = "gateway_memory_startup",
-        memory.journals.reset = boot.reset,
+        name: "gateway.memory.startup",
+        { memory.journals.reset = boot.reset,
         memory.slots.requeued = boot.requeued,
         memory.slots.enqueued = enqueued,
-        memory.slots.overflowed = boot.overflowed,
+        memory.slots.overflowed = boot.overflowed },
         "gateway.memory.startup"
     );
 }
@@ -1402,11 +1402,11 @@ fn spawn_tick(
         Ok(ticket) => ticket,
         Err(limit) => {
             tracing::info!(
-                event = "gateway_wake_tick_skipped",
-                wake.id = %wake,
+                name: "gateway.wake.tick.skipped",
+                { wake.id = %wake,
                 reason = "shell-threads",
                 limit.maximum = runner.thread_owner.maximum,
-                cause = ?limit,
+                cause = ?limit },
                 "gateway.wake.tick.skipped"
             );
             ticks.spawn(put_back_tick(store, wake));

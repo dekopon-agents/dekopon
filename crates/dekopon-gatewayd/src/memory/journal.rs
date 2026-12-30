@@ -788,13 +788,13 @@ impl Journal {
         };
         sync().map_err(|error| AppendError::Sync(error.into()))?;
         tracing::info!(
-            event = "gateway_memory_published",
-            memory.record.id = record.id.0.get(),
+            name: "gateway.memory.published",
+            { memory.record.id = record.id.0.get(),
             memory.generation = record.turn.0,
             memory.record.bytes = size.0,
             memory.record.items = record.original.len(),
             memory.slots.queued = slots_queued,
-            memory.assets.arrived = assets_arrived,
+            memory.assets.arrived = assets_arrived },
             "gateway.memory.published"
         );
         Ok(Some(header))
@@ -1283,13 +1283,13 @@ fn expired(evicted: &[RecordId], reason: Expiry) {
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     dekopon_telemetry::with_event_string_array("memory.record.ids", &ids, || {
         tracing::info!(
-            event = "gateway_journal_expired",
-            memory.records.evicted = evicted.len(),
+            name: "gateway.journal.expired",
+            { memory.records.evicted = evicted.len(),
             memory.expiry.reason = match reason {
                 Expiry::FileAge => "file-age",
                 Expiry::RecordAge => "record-age",
                 Expiry::AgentCap => "agent-cap",
-            },
+            } },
             "gateway.journal.expired"
         );
     });

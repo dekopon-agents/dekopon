@@ -386,7 +386,7 @@ async fn a_slack_429_delays_the_identical_answer_once_without_reply_failure() {
     let recorded = capture.text();
     assert!(recorded.contains("outcome=\"answered\""), "{recorded}");
     assert!(!recorded.contains("reply-failed"), "{recorded}");
-    assert_eq!(recorded.matches("gateway_reply_rate_limited").count(), 1);
+    assert_eq!(recorded.matches("gateway.reply.rate.limited").count(), 1);
     assert!(recorded.contains("retry_after_seconds=1"), "{recorded}");
     assert!(recorded.contains("question-payload-sentinel"), "{recorded}");
     assert!(!recorded.contains("bot-token"), "{recorded}");

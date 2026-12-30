@@ -122,7 +122,7 @@ fn boot_inspection_reports_each_sealed_drn_and_malformed_record_without_values()
             .events_where(
                 "dekopon_brokerd::secrets::oauth2",
                 &[
-                    ("event", "broker_credential_record_invalid"),
+                    ("message", "broker.credential.record.invalid"),
                     ("instruction", "delete the record and provide a new seed")
                 ]
             )
@@ -310,7 +310,7 @@ async fn a_record_that_becomes_unreadable_mid_run_is_reported_once_and_never_ref
     let invalid = || {
         capture.events_where(
             "dekopon_brokerd::refresh_scheduler",
-            &[("event", "broker_credential_record_invalid")],
+            &[("message", "broker.credential.record.invalid")],
         )
     };
     assert_eq!(invalid().len(), 1);
@@ -437,7 +437,7 @@ async fn run_ticks(api: &TokenApi, ticks: &[(u64, &ScheduledCatalog, usize)], fa
     );
     let errors = capture.events_where(
         "dekopon_brokerd::refresh_scheduler",
-        &[("event", "broker_credential_scheduled_failed")],
+        &[("message", "broker.credential.scheduled.failed")],
     );
     assert_eq!(
         errors
@@ -592,7 +592,7 @@ fn assert_io_cause(capture: &CaptureLayer, cause: &str) {
     let events = capture.events_where(
         "dekopon_brokerd::secrets",
         &[
-            ("event", "secret_source_cause_classified"),
+            ("message", "secret.source.cause.classified"),
             ("category", "io"),
         ],
     );

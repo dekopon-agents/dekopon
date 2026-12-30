@@ -145,12 +145,12 @@ async fn gateway_publishes_its_change_beside_the_active_broker_generation() {
             );
             assert!(
                 capture
-                    .events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")])
+                    .events_where("dekopon_gatewayd", &[("message", "gateway.reload.applied")])
                     .is_empty()
             );
         } else {
             let applied =
-                capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")]);
+                capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.applied")]);
             assert_eq!(applied.len(), 1);
             assert_eq!(applied[0].field("generation.digest").unwrap().len(), 64);
             if gateway_edit {
@@ -357,7 +357,7 @@ async fn yaml_mapping_key_order_does_not_publish_a_new_gateway_generation() {
     );
     assert!(
         capture
-            .events_where("dekopon_gatewayd", &[("event", "gateway_reload_applied")])
+            .events_where("dekopon_gatewayd", &[("message", "gateway.reload.applied")])
             .is_empty()
     );
     assert!(matches!(
@@ -511,7 +511,8 @@ async fn each_daemon_applies_its_own_half_while_the_other_refuses_a_bad_edit() {
             .result
             .outcome
     };
-    let count = |target: &str, event: &str| capture.events_where(target, &[("event", event)]).len();
+    let count =
+        |target: &str, event: &str| capture.events_where(target, &[("message", event)]).len();
 
     let mut config = document(root.path());
     config["broker"]["serverUid"] = json!(broker.server_uid);
@@ -538,7 +539,7 @@ async fn each_daemon_applies_its_own_half_while_the_other_refuses_a_bad_edit() {
     write_config(root.path(), &config);
     publish_file(&policy, b"permit(principal, action, resource");
     tokio::time::timeout(Duration::from_secs(20), async {
-        while count("dekopon_brokerd", "broker_reload_refused") == 0 {
+        while count("dekopon_brokerd", "broker.reload.refused") == 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
@@ -546,9 +547,9 @@ async fn each_daemon_applies_its_own_half_while_the_other_refuses_a_bad_edit() {
     .expect("the broker refuses its bad half");
     gateway.reconcile().await;
     assert_eq!(steering(&gateway), crate::config::Steering::Boundary);
-    assert_eq!(count("dekopon_gatewayd", "gateway_reload_applied"), 1);
+    assert_eq!(count("dekopon_gatewayd", "gateway.reload.applied"), 1);
     tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert_eq!(count("dekopon_brokerd", "broker_reload_refused"), 1);
+    assert_eq!(count("dekopon_brokerd", "broker.reload.refused"), 1);
     assert_eq!(
         client.observe_generation().await.unwrap().digest,
         active.digest
@@ -560,14 +561,14 @@ async fn each_daemon_applies_its_own_half_while_the_other_refuses_a_bad_edit() {
     assert_eq!(call("after-repair").await, InvocationOutcome::Succeeded);
     gateway.reconcile().await;
     let held = gateway.digest_for_test();
-    let applied = count("dekopon_gatewayd", "gateway_reload_applied");
+    let applied = count("dekopon_gatewayd", "gateway.reload.applied");
     let mut expected = inspect().await;
     assert_eq!(expected.broker, granted.files);
 
     config["routes"][0]["agent"] = json!("unknown-agent");
     write_config(root.path(), &config);
     gateway.reconcile().await;
-    assert_eq!(count("dekopon_gatewayd", "gateway_reload_refused"), 1);
+    assert_eq!(count("dekopon_gatewayd", "gateway.reload.refused"), 1);
     assert_eq!(inspect().await, expected);
 
     publish_file(&policy, prompt.as_bytes());
@@ -577,10 +578,10 @@ async fn each_daemon_applies_its_own_half_while_the_other_refuses_a_bad_edit() {
     for _ in 0..2 {
         gateway.reconcile().await;
         assert_eq!(inspect().await, expected);
-        assert_eq!(count("dekopon_gatewayd", "gateway_reload_recovered"), 0);
+        assert_eq!(count("dekopon_gatewayd", "gateway.reload.recovered"), 0);
     }
-    assert_eq!(count("dekopon_gatewayd", "gateway_reload_refused"), 1);
-    assert_eq!(count("dekopon_gatewayd", "gateway_reload_applied"), applied);
+    assert_eq!(count("dekopon_gatewayd", "gateway.reload.refused"), 1);
+    assert_eq!(count("dekopon_gatewayd", "gateway.reload.applied"), applied);
     assert_eq!(gateway.digest_for_test(), held);
     assert_eq!(steering(&gateway), crate::config::Steering::Boundary);
     assert_eq!(call("grant-removed").await, InvocationOutcome::Denied);
@@ -590,7 +591,7 @@ async fn each_daemon_applies_its_own_half_while_the_other_refuses_a_bad_edit() {
     gateway.reconcile().await;
     assert_ne!(gateway.digest_for_test(), held);
     assert_eq!(inspect().await, expected);
-    assert_eq!(count("dekopon_gatewayd", "gateway_reload_recovered"), 1);
+    assert_eq!(count("dekopon_gatewayd", "gateway.reload.recovered"), 1);
 
     stop.send(()).unwrap();
     task.await.unwrap();

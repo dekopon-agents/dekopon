@@ -37,7 +37,7 @@ fn logins(dir: &Path, names: &[&str], projection: &Projection) -> ScheduledCatal
 }
 
 fn warnings(capture: &CaptureLayer) -> Vec<Record> {
-    capture.events_where("dekopon_brokerd", &[("event", "credential_expiring")])
+    capture.events_where("dekopon_brokerd", &[("message", "credential.expiring")])
 }
 
 #[tokio::test]
@@ -86,7 +86,7 @@ async fn check_expiry(dir: &Path, projection: &Projection) {
         |_| {},
     )
     .await;
-    let boot = capture.events_where("dekopon_brokerd", &[("event", "credential_expiry")]);
+    let boot = capture.events_where("dekopon_brokerd", &[("message", "credential.expiry")]);
     assert_eq!(boot.len(), 2, "{projection:?}");
     assert!(matches!(boot[0], Record::Event { level: "INFO", .. }));
     assert_eq!(boot[0].field("credential"), Some(drn("one").as_str()));
@@ -138,13 +138,13 @@ async fn decoded_and_selected_values_do_not_inherit_the_file_expiry() {
         let catalog = logins(dir.path(), &["one"], &projection);
         let capture = drive_ticks([EXPIRY - HOUR].into_iter(), |_| catalog.clone(), |_| {}).await;
         for event in [
-            "credential_expiry",
-            "credential_expiring",
-            "credential_expiry_unknown",
+            "credential.expiry",
+            "credential.expiring",
+            "credential.expiry.unknown",
         ] {
             assert!(
                 capture
-                    .events_where("dekopon_brokerd", &[("event", event)])
+                    .events_where("dekopon_brokerd", &[("message", event)])
                     .is_empty(),
                 "{projection:?}"
             );
@@ -203,8 +203,10 @@ async fn unknown_expiry_reports_each_change_of_cause_once() {
         },
     )
     .await;
-    let unknown =
-        capture.events_where("dekopon_brokerd", &[("event", "credential_expiry_unknown")]);
+    let unknown = capture.events_where(
+        "dekopon_brokerd",
+        &[("message", "credential.expiry.unknown")],
+    );
     assert_eq!(unknown.len(), 3);
     for event in &unknown {
         assert_eq!(event.field("credential"), Some(drn("one").as_str()));
@@ -216,7 +218,7 @@ async fn unknown_expiry_reports_each_change_of_cause_once() {
         Some("secureFile unavailable (missing)")
     );
     assert_eq!(unknown[2].field("cause"), Some(metadata));
-    let dated = capture.events_where("dekopon_brokerd", &[("event", "credential_expiry")]);
+    let dated = capture.events_where("dekopon_brokerd", &[("message", "credential.expiry")]);
     for events in [dated, warnings(&capture)] {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].field("credential"), Some(drn("one").as_str()));
@@ -261,8 +263,10 @@ async fn check_replacements(projection: &Projection) {
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].field("credential"), Some(drn("undated").as_str()));
     assert_eq!(alerts[0].field("remaining_seconds"), Some("3600"));
-    let unknown =
-        capture.events_where("dekopon_brokerd", &[("event", "credential_expiry_unknown")]);
+    let unknown = capture.events_where(
+        "dekopon_brokerd",
+        &[("message", "credential.expiry.unknown")],
+    );
     assert_eq!(unknown.len(), 4);
     for name in ["edited", "replaced", "removed", "undated"] {
         assert!(
@@ -310,7 +314,7 @@ async fn a_renewable_access_expiry_only_triggers_the_refresh_failure() {
     assert_eq!(api.requests().len(), 2);
     let failed = capture.events_where(
         "dekopon_brokerd",
-        &[("event", "broker_credential_scheduled_failed")],
+        &[("message", "broker.credential.scheduled.failed")],
     );
     assert_eq!(failed.len(), 2);
     assert!(

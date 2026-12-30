@@ -55,6 +55,11 @@ container-image workflow publishes under the Git tag and the Git tag carries the
 {{- end -}}
 {{- end -}}
 
+{{- define "dekopon.podIdEnv" -}}
+- name: DEKOPON_POD_ID
+  value: {{ list (include "dekopon.image" .) .Values.podAnnotations | toJson | sha256sum | trunc 16 | quote }}
+{{- end -}}
+
 {{- define "dekopon.consoleImage" -}}
 {{- with .Values.console.image -}}
 {{- if .digest -}}
@@ -923,6 +928,9 @@ Arguments: dict "ctx" $ "sidecar" bool
   securityContext:
     {{- toYaml (mergeOverwrite (deepCopy $.Values.securityContext) (dict "runAsUser" ($.Values.podSecurityContext.runAsUser | int) "runAsGroup" ($.Values.podSecurityContext.runAsGroup | int))) | nindent 4 }}
   env:
+{{- if $.Values.broker.providerSync.enabled }}
+    {{- include "dekopon.podIdEnv" $ | nindent 4 }}
+{{- end }}
 {{- if $.Values.otlp.caBundle.configMap }}
     - name: OTEL_EXPORTER_OTLP_CERTIFICATE
       value: /etc/dekopon-otlp/ca.pem

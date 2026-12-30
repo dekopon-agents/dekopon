@@ -188,7 +188,7 @@ impl Connection {
         let ended = match self.answer().await {
             Err(Ended::Refused(refusal)) => {
                 tracing::info!(
-                    event = "gateway_fauxlack_request_refused",
+                    name: "gateway.fauxlack.request.refused",
                     error = %refusal,
                     "gateway.fauxlack.request.refused"
                 );
@@ -203,7 +203,7 @@ impl Connection {
         };
         if let Err(error) = ended {
             tracing::debug!(
-                event = "gateway_fauxlack_connection_ended",
+                name: "gateway.fauxlack.connection.ended",
                 error = %dekopon_core::error_chain(&error),
                 "gateway.fauxlack.connection.ended"
             );
@@ -387,7 +387,7 @@ impl Connection {
                                 server.stop(asked, agent).await.map_err(Refusal::StopTooLate)?;
                             },
                             wire::Request::Post(_) | wire::Request::Read(_) => {
-                                tracing::debug!("gateway.fauxlack.request.second");
+                                tracing::debug!(name: "gateway.fauxlack.request.second", "gateway.fauxlack.request.second");
                             }
                         },
                         // The command is gone, and the turn it asked for runs on.

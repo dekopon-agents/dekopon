@@ -509,7 +509,7 @@ async fn refresh(
                     },
                 )
                 .await?;
-                tracing::info!(target: "dekopon_brokerd::audit", { audit.event = "broker.credential.sealed", credential = %credential.as_ref().map_or("unbound", |drn| drn.as_str()), since = clock(), cause = "bootstrap-reflected", instruction = "provide a new seed" }, "broker.credential.sealed");
+                tracing::info!(name: "broker.credential.sealed", target: "dekopon_brokerd::audit", { audit.event = "broker.credential.sealed", credential = %credential.as_ref().map_or("unbound", |drn| drn.as_str()), since = clock(), cause = "bootstrap-reflected", instruction = "provide a new seed" }, "broker.credential.sealed");
                 return Err(SourceError::BootstrapReflected);
             }
             return Ok(RefreshResult::NotDue(
@@ -533,7 +533,7 @@ async fn refresh(
                 },
             )
             .await?;
-            tracing::info!(target: "dekopon_brokerd::audit", { audit.event = "broker.credential.sealed", credential = %credential.as_ref().map_or("unbound", |drn| drn.as_str()), since = sent_at, cause = "reauthorization-required", instruction = "provide a new seed" }, "broker.credential.sealed");
+            tracing::info!(name: "broker.credential.sealed", target: "dekopon_brokerd::audit", { audit.event = "broker.credential.sealed", credential = %credential.as_ref().map_or("unbound", |drn| drn.as_str()), since = sent_at, cause = "reauthorization-required", instruction = "provide a new seed" }, "broker.credential.sealed");
             return Err(SourceError::ReauthorizationRequired);
         }
         Err(error) => return Err(error),
@@ -558,7 +558,7 @@ async fn refresh(
             },
         )
         .await?;
-        tracing::info!(target: "dekopon_brokerd::audit", { audit.event = "broker.credential.sealed", credential = %credential.as_ref().map_or("unbound", |drn| drn.as_str()), since = sent_at, cause = "bootstrap-reflected", instruction = "provide a new seed" }, "broker.credential.sealed");
+        tracing::info!(name: "broker.credential.sealed", target: "dekopon_brokerd::audit", { audit.event = "broker.credential.sealed", credential = %credential.as_ref().map_or("unbound", |drn| drn.as_str()), since = sent_at, cause = "bootstrap-reflected", instruction = "provide a new seed" }, "broker.credential.sealed");
         return Err(SourceError::BootstrapReflected);
     }
     let expires_at = sent_at
@@ -702,6 +702,7 @@ fn refusal(status: reqwest::StatusCode, body: &[u8], refresh: &Redacted<String>)
             && !super::bootstrap_reflected(value.as_bytes(), &[refresh.expose()])
     });
     tracing::info!(
+        name: "broker.credential.refresh_refused",
         target: "credential",
         category = failure.category(),
         http.response.status_code = status.as_u16(),
@@ -726,7 +727,7 @@ pub(super) fn inspect_boot(
 ) -> RecordInspection {
     match stored_record(path, uid) {
         Ok(Some(OAuth2Record::Sealed { since, cause, .. })) => {
-            tracing::info!(target: "dekopon_brokerd::audit", { audit.event = "broker.credential.sealed", credential = %credential, since, cause = cause.label(), instruction = "provide a new seed" }, "broker.credential.sealed");
+            tracing::info!(name: "broker.credential.sealed", target: "dekopon_brokerd::audit", { audit.event = "broker.credential.sealed", credential = %credential, since, cause = cause.label(), instruction = "provide a new seed" }, "broker.credential.sealed");
             RecordInspection::Valid
         }
         Ok(None) => {

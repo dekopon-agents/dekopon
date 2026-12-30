@@ -2060,7 +2060,7 @@ impl RateLimitRetry {
         }
         let delay = delay.unwrap_or(Duration::from_secs(1));
         #[cfg(test)]
-        tracing::info!(event = "rate_limit_wait");
+        tracing::info!(name: "rate.limit.wait", "rate.limit.wait");
         tokio::time::sleep(delay.min(Self::LIMIT)).await;
         true
     }
@@ -2086,6 +2086,7 @@ fn reply_body(
         Ok(bytes) => bytes,
         Err(error) if !status.is_success() => {
             tracing::debug!(
+                name: "gateway.reply.unread_error_body",
                 category = error.category(),
                 error = dekopon_core::cause_chain(&error),
                 "gateway.reply.unread_error_body"
@@ -2098,6 +2099,7 @@ fn reply_body(
         Ok(body) => Ok(body),
         Err(error) if !status.is_success() => {
             tracing::debug!(
+                name: "gateway.reply.invalid_error_body",
                 line = error.line(),
                 column = error.column(),
                 cause = ?error.classify(),

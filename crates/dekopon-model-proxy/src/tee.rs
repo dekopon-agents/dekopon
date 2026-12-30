@@ -235,7 +235,7 @@ where
                 self.flush();
             }
             Err(error) => {
-                tracing::debug!(target: "model", error = %error, "proxy.event.unparsed");
+                tracing::debug!(name: "proxy.event.unparsed", target: "model", error = %error, "proxy.event.unparsed");
             }
         }
     }
@@ -247,7 +247,7 @@ where
             match serde_json::from_slice::<Value>(&self.json) {
                 Ok(body) => self.dialect.observe_body(&body, &mut self.observed),
                 Err(error) => {
-                    tracing::debug!(target: "model", error = %error, "proxy.answer.unparsed");
+                    tracing::debug!(name: "proxy.answer.unparsed", target: "model", error = %error, "proxy.answer.unparsed");
                 }
             }
         }

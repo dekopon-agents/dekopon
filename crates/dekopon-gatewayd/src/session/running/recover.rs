@@ -23,11 +23,11 @@ pub(crate) struct CutTurns {
 impl CutTurns {
     pub(crate) fn report(&self) {
         tracing::info!(
-            event = "gateway_cut_turns",
-            turns.cut = self.cut,
+            name: "gateway.cut_turns",
+            { turns.cut = self.cut,
             turns.going_on = self.going_on.len(),
             lines.unread = self.unread,
-            files.expired = self.expired,
+            files.expired = self.expired },
             "gateway.cut_turns"
         );
     }

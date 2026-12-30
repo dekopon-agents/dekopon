@@ -382,8 +382,8 @@ impl Metering {
                 .map_or(0, |(_, status)| status.used.0);
             drop(budget);
             tracing::info!(
+                name: "meter.restore",
                 target: "meter",
-                event = "meter.restore",
                 agent = agent.as_str(),
                 rows = history.len(),
                 used_tokens = int(used),
@@ -544,6 +544,7 @@ fn int(value: u64) -> i64 {
 
 fn record(call: &Call, estimate: Estimate, charge: &Charge, error_kind: Option<&str>) {
     tracing::info!(
+        name: "model.call.charged",
         target: "meter",
         {
         meter.schema = 1_i64,
@@ -563,6 +564,6 @@ fn record(call: &Call, estimate: Estimate, charge: &Charge, error_kind: Option<&
         outcome = charge.outcome,
         error.kind = error_kind,
         },
-        "model call charged"
+        "model.call.charged"
     );
 }

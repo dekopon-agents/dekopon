@@ -32,6 +32,7 @@ dekopon-telemetry.workspace = true
 bytes.workspace = true
 http-body.workspace = true
 hyper.workspace = true
+mime = "0.3.17"
 sha2.workspace = true
 tempfile.workspace = true
 flate2.workspace = true

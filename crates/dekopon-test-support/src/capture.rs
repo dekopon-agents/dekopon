@@ -399,19 +399,20 @@ mod tests {
             tracing_subscriber::registry().with(capture.clone()),
             || {
                 tracing::info!(
+                    name: "gateway.recalled",
                     target: "dekopon_gatewayd::session",
-                    event = "gateway_recalled",
                     messages = 2_u64,
                     route = %"slack:C1",
-                    path = ?"/tmp/x"
+                    path = ?"/tmp/x",
+                    "gateway.recalled"
                 );
             },
         );
         let records = capture.records();
         assert_eq!(
-            ["event", "messages", "route", "path", "absent"].map(|name| records[0].field(name)),
+            ["message", "messages", "route", "path", "absent"].map(|name| records[0].field(name)),
             [
-                Some("gateway_recalled"),
+                Some("gateway.recalled"),
                 Some("2"),
                 Some("slack:C1"),
                 Some("\"/tmp/x\""),
@@ -420,7 +421,7 @@ mod tests {
         );
         assert_eq!(
             capture.text(),
-            "INFO dekopon_gatewayd::session event=\"gateway_recalled\" messages=2 route=slack:C1 \
+            "INFO dekopon_gatewayd::session message=gateway.recalled messages=2 route=slack:C1 \
              path=\"/tmp/x\"\n"
         );
     }
@@ -431,15 +432,15 @@ mod tests {
         tracing::subscriber::with_default(
             tracing_subscriber::registry().with(capture.clone()),
             || {
-                tracing::info!(target: "dekopon_gatewayd::session", event = "gateway_recalled");
-                tracing::info!(target: "dekopon_gatewayd", event = "gateway_recalled");
-                tracing::info!(target: "dekopon_gatewayd_extra", event = "gateway_recalled");
-                tracing::info!(target: "dekopon_gatewayd", event = "gateway_other");
+                tracing::info!(name: "gateway.recalled", target: "dekopon_gatewayd::session", "gateway.recalled");
+                tracing::info!(name: "gateway.recalled", target: "dekopon_gatewayd", "gateway.recalled");
+                tracing::info!(name: "gateway.recalled", target: "dekopon_gatewayd_extra", "gateway.recalled");
+                tracing::info!(name: "gateway.other", target: "dekopon_gatewayd", "gateway.other");
             },
         );
         let targets = |target| {
             capture
-                .events_where(target, &[("event", "gateway_recalled")])
+                .events_where(target, &[("message", "gateway.recalled")])
                 .into_iter()
                 .map(|record| match record {
                     Record::Event { target, .. } => target,

@@ -174,7 +174,7 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
             .is_err()
     );
     let command = captured.take_events();
-    assert!(command.contains("broker_capabilities_refused"), "{command}");
+    assert!(command.contains("broker.capabilities.refused"), "{command}");
     assert!(command.contains("unmapped-subject"), "{command}");
     assert!(command.contains(UNMAPPED_SUBJECT), "{command}");
 
@@ -244,7 +244,7 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
         }
         let inspection = captured.take_events();
         for expected in [
-            "broker_capabilities_refused",
+            "broker.capabilities.refused",
             reason,
             canonical,
             "gateway",
@@ -321,7 +321,7 @@ async fn every_inspection_refusal_names_its_class_and_its_subject() {
     );
     let allowed = captured.take_events();
     assert!(
-        !allowed.contains("broker_capabilities_refused"),
+        !allowed.contains("broker.capabilities.refused"),
         "{allowed}"
     );
 }
@@ -386,7 +386,7 @@ fn refusal_levels(captured: &CaptureLayer, canonical: &str) -> Vec<&'static str>
         .events_where(
             "dekopon_broker",
             &[
-                ("event", "broker_capabilities_refused"),
+                ("message", "broker.capabilities.refused"),
                 ("subject", canonical),
             ],
         )
@@ -428,7 +428,7 @@ async fn an_unmapped_subject_warns_once_whichever_call_met_it() {
     let refusals = captured.events_where(
         "dekopon_broker",
         &[
-            ("event", "broker_capabilities_refused"),
+            ("message", "broker.capabilities.refused"),
             ("subject", UNMAPPED_SUBJECT),
         ],
     );

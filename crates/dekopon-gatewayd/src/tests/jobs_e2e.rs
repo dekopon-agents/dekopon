@@ -2069,7 +2069,10 @@ async fn a_question_no_turn_can_take_is_let_go() {
         serving.await.unwrap();
         let let_go = capture.events_where(
             "dekopon_gatewayd",
-            &[("event", "gateway_input_disposition"), ("outcome", outcome)],
+            &[
+                ("message", "gateway.input.disposition"),
+                ("outcome", outcome),
+            ],
         );
         assert_eq!(let_go.len(), 1, "{outcome}");
     }

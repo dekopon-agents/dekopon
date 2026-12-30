@@ -532,7 +532,7 @@ impl BufferedHttpClient {
             span.record("dekopon.http.byte_limit.bytes", exceeded.limit);
         }
         span.in_scope(|| {
-            tracing::info!(target: "dekopon_http_host::audit", {
+            tracing::info!(name: "accounting.http.request", target: "dekopon_http_host::audit", {
             audit.event = "accounting.http.request",
             "http.request.method" = evidence.map(|value| value.method.as_str()),
             "server.address" = evidence.map(|value| value.authority.as_str()),

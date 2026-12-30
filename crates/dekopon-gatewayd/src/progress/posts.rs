@@ -43,7 +43,7 @@ impl Chat {
             let receipt = dekopon_concurrency::wait("progress.post_receipt", changed);
             if let Err(error) = tokio::time::timeout_at(deadline, receipt).await {
                 tracing::debug!(
-                    event = "gateway_post_receipt_timeout",
+                    name: "gateway.post.receipt.timeout",
                     %error,
                     "gateway.post.receipt.timeout"
                 );

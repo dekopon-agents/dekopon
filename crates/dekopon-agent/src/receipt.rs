@@ -114,7 +114,7 @@ impl Message {
             && let Some(reader) = self.reader
             && let Err(error) = dekopon_telemetry::parent_remote(&span, reader)
         {
-            tracing::debug!(%error, "agent.message.read.parent.ignored");
+            tracing::debug!(name: "agent.message.read.parent.ignored", %error, "agent.message.read.parent.ignored");
         }
         dekopon_telemetry::link_remote(&span, self.sent.send);
     }

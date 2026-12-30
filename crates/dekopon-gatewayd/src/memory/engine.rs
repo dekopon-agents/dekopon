@@ -947,14 +947,14 @@ enum Dropped {
 
 fn dropped(task: &SlotTask, reason: Dropped) {
     tracing::info!(
-        event = "gateway_memory_summary_dropped",
-        memory.record.id = task.record.0.get(),
+        name: "gateway.memory.summary.dropped",
+        { memory.record.id = task.record.0.get(),
         memory.summary.part = task.part.get(),
         memory.summary.subject = task.subject.label(),
         memory.summary.failure = match reason {
             Dropped::Overflow => "overflow",
             Dropped::Evicted => "evicted",
-        },
+        } },
         "gateway.memory.summary.dropped"
     );
 }
@@ -983,8 +983,8 @@ fn transition(task: &SlotTask, from: &Slot, to: &Slot) {
         Slot::Queued | Slot::Running | Slot::Error(_) => None,
     };
     tracing::info!(
-        event = "gateway_memory_summary_transition",
-        memory.record.id = task.record.0.get(),
+        name: "gateway.memory.summary.transition",
+        { memory.record.id = task.record.0.get(),
         memory.summary.part = task.part.get(),
         memory.summary.from = from.label(),
         memory.summary.to = to.label(),
@@ -992,7 +992,7 @@ fn transition(task: &SlotTask, from: &Slot, to: &Slot) {
         io.kind = io_kind.map(tracing::field::display),
         memory.summary.bytes = text.map(str::len),
         memory.summary.text =
-            text.map(|text| &text[..text.floor_char_boundary(TRANSITION_TEXT_BYTES)]),
+            text.map(|text| &text[..text.floor_char_boundary(TRANSITION_TEXT_BYTES)]) },
         "gateway.memory.summary.transition"
     );
 }

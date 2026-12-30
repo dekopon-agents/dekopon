@@ -12,6 +12,7 @@ fn millis(duration: Duration) -> u64 {
 macro_rules! progress {
     ($kind:expr $(, $($fields:tt)*)?) => {
         tracing::info!(
+            name: "gateway.progress",
             target: "dekopon_gatewayd::audit",
             { audit.event = "gateway.progress", kind = $kind $(, $($fields)*)? },
             "gateway.progress"
@@ -148,7 +149,7 @@ pub(super) fn rendered(
     category: Option<&str>,
 ) {
     tracing::debug!(
-        event = "gateway_progress_rendered",
+        name: "gateway.progress.rendered",
         transport,
         primitive,
         outcome = if category.is_some() { "error" } else { success },
@@ -160,7 +161,7 @@ pub(super) fn rendered(
 
 pub(super) fn degraded(transport: &str, primitive: &str, category: &str) {
     tracing::debug!(
-        event = "gateway_progress_degraded",
+        name: "gateway.progress.degraded",
         transport,
         primitive,
         category,

@@ -913,7 +913,7 @@ fn commit(session: &mut WorkspaceSession, path: &str, bytes: &[u8]) {
 fn replacements(capture: &CaptureLayer) -> Vec<Record> {
     capture.events_where(
         "dekopon_storage_host",
-        &[("event", "storage_fs_commit_replaced_newer")],
+        &[("message", "storage.fs.commit.replaced.newer")],
     )
 }
 
@@ -1910,7 +1910,7 @@ fn restoring_the_first_file_refuses_a_condition_on_the_file_read_in_between() {
     assert_eq!(pool.stat("a").unwrap(), None);
     let warnings = capture.events_where(
         "dekopon_storage_host",
-        &[("event", "storage_fs_publish_failed")],
+        &[("message", "storage.fs.publish.failed")],
     );
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0].field("storage.fs.path"), Some("/x"));

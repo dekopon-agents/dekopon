@@ -567,7 +567,7 @@ pub(super) async fn carry_moves(
     let mut scan = moves.scan;
     if scan.capped {
         tracing::info!(
-            event = "gateway_room_lineage_capped",
+            name: "gateway.room.lineage.capped",
             "gateway.room.lineage.capped"
         );
     }
@@ -698,13 +698,13 @@ impl Lineage<'_> {
             }
         };
         tracing::info!(
-            event = "gateway_room_lineage",
-            moved.ts = %marker.at,
+            name: "gateway.room.lineage",
+            { moved.ts = %marker.at,
             lineage.outcome = if pool.is_some() { "carried" } else { "retry" },
             lineage.records.copied = records.copied,
             lineage.records.skipped = records.skipped,
             lineage.pool = pool.unwrap_or("retry"),
-            lineage.capped = moved.capped,
+            lineage.capped = moved.capped },
             "gateway.room.lineage"
         );
         pool.is_some()
@@ -836,10 +836,10 @@ impl Lineage<'_> {
 
 fn unconfirmed(marker: &crate::transport::MoveMarker, reason: &str) -> bool {
     tracing::info!(
-        event = "gateway_room_lineage",
-        moved.ts = %marker.at,
+        name: "gateway.room.lineage",
+        { moved.ts = %marker.at,
         lineage.outcome = "unconfirmed",
-        lineage.reason = reason,
+        lineage.reason = reason },
         "gateway.room.lineage"
     );
     true

@@ -1052,7 +1052,7 @@ fn authorize(
             CommandFailure::Status { status: ExitCode::DENIED, .. } => "not-authorized",
             CommandFailure::Status { .. } => "authorization-failed",
         };
-        tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.wake.refused", reason, capability }, "agent.wake.refused");
+        tracing::info!(name: "agent.wake.refused", target: "dekopon_agent::audit", { audit.event = "agent.wake.refused", reason, capability }, "agent.wake.refused");
     })
 }
 
@@ -1167,7 +1167,7 @@ pub(crate) fn wake(
         Ok(text) => text,
         Err(ready @ WakeRefusal::AlreadyReady { .. }) => ready.to_string(),
         Err(refusal) => {
-            tracing::info!(target: "dekopon_agent::audit", { audit.event = "agent.wake.refused", reason = refusal.telemetry_kind(), capability }, "agent.wake.refused");
+            tracing::info!(name: "agent.wake.refused", target: "dekopon_agent::audit", { audit.event = "agent.wake.refused", reason = refusal.telemetry_kind(), capability }, "agent.wake.refused");
             return Err(CommandFailure::failed(format!(
                 "Not done: {refusal}\nSee wake --help."
             )));

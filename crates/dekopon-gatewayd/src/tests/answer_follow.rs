@@ -1540,7 +1540,7 @@ async fn a_line_that_nobody_listens_to_is_not_logged_above_debug() {
     let ignored = capture.events_where(
         "dekopon_gatewayd",
         &[
-            ("event", "gateway_message_ignored"),
+            ("message", "gateway.message.ignored"),
             ("reason", "not-addressed"),
         ],
     );
@@ -1600,9 +1600,9 @@ async fn a_late_preview_goes_as_quietly_as_the_line_it_belongs_to() {
     let (capture, _guard) = capture_spans();
     release.send(()).unwrap();
     room.settle().await;
-    let named = |event| capture.events_where("dekopon_gatewayd", &[("event", event)]);
-    assert_eq!(named("gateway_message_ignored").len(), 2);
-    assert_eq!(named("gateway_untagged_line_dropped").len(), 0);
+    let named = |event| capture.events_where("dekopon_gatewayd", &[("message", event)]);
+    assert_eq!(named("gateway.message.ignored").len(), 2);
+    assert_eq!(named("gateway.untagged_line.dropped").len(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

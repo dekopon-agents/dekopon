@@ -302,7 +302,7 @@ impl Broker {
                 );
                 if decision.errors_present {
                     tracing::debug!(
-                        event = "broker_login_policy_error",
+                        name: "broker.login.policy_error",
                         %secret,
                         %capability,
                         policy.error_ids = joined(&decision.erroring_policy_ids),

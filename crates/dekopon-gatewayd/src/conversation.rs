@@ -749,7 +749,7 @@ fn expired(entry: &Conversation, idle_timeout: Duration, now: Instant) -> bool {
 
 fn evicted(reason: EvictionReason) {
     tracing::info!(
-        event = "gateway_conversation_evicted",
+        name: "gateway.conversation.evicted",
         reason = reason.label(),
         "gateway.conversation.evicted"
     );

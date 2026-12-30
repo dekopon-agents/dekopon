@@ -20,12 +20,31 @@ const WAIT: Duration = Duration::from_secs(30);
 pub(super) type Opened = (SystemTime, Instant);
 pub(super) type Request = BoxFuture<'static, Result<Value, TransportError>>;
 
+pub(super) const TARGET: &str = module_path!();
+
+macro_rules! report {
+    ($name:literal) => {
+        fn report(transport: &str, looked: usize, found: usize, duration: std::time::Duration) {
+            tracing::info!(
+                name: $name,
+                target: catchup::TARGET,
+                %transport,
+                chats.looked = looked,
+                lines.found = found,
+                duration_ms = duration.as_millis() as u64,
+                $name
+            );
+        }
+    };
+}
+pub(super) use report;
+
 pub(super) trait Readback: Sized {
     type Driver;
     type Cache;
     type Place;
     type Live;
-    const FINISHED: &'static str;
+    fn report(transport: &str, looked: usize, found: usize, duration: Duration);
 
     fn open(marks: marks::ChatMarks, opened: Opened, owner: &str) -> Option<Self>;
     fn newest(&self) -> Option<&str>;
@@ -249,13 +268,11 @@ impl<R: Readback> Look<R> {
         if std::mem::replace(&mut self.reported, true) {
             return;
         }
-        tracing::info!(
-            event = R::FINISHED,
-            transport = %self.transport,
-            chats.looked = self.looked,
-            lines.found = self.found,
-            duration_ms = self.opened.1.elapsed().as_millis() as u64,
-            "Chat catch-up ended"
+        R::report(
+            &self.transport,
+            self.looked,
+            self.found,
+            self.opened.1.elapsed(),
         );
     }
 }

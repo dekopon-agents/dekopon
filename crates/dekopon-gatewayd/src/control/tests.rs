@@ -1018,6 +1018,66 @@ fn local_claim(agent: &str) -> dekopon_broker_protocol::Attestation {
 }
 
 #[tokio::test]
+async fn control_posts_that_decode_a_body_require_strict_objects_even_for_patch_media() {
+    use dekopon_broker_protocol::gateway_control::{
+        MAIL_SEND_ACROSS_OPERATION, MAIL_SEND_OPERATION, MAIL_WHO_OPERATION,
+    };
+
+    let fixture = crate::children::tests::Fixture::new(false, vec![], 1).await;
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    let sender = Scope {
+        provider: Some("mail".parse().unwrap()),
+        ..parent_scope("writer", &parent)
+    };
+    let text = r#"{"text":"first","text":"second"}"#;
+    let send = r#"{"capability":"mail.send","method":"POST","url":"https://mail.example","headers":{"x":"a","x":"b"},"body":"hello"}"#;
+    let who = format!(r#"{{"samePerson":{send},"across":{send}}}"#);
+    for (operation, path, duplicate) in [
+        (
+            SPAWN_OPERATION,
+            format!("{SUBAGENTS_PATH}/local-qwen"),
+            r#"{"task":"a","task":"b","input":""}"#,
+        ),
+        (
+            LOGS_OPERATION,
+            LOGS_PATH.to_owned(),
+            r#"{"view":"list","view":"list"}"#,
+        ),
+        (MESSAGE_OPERATION, format!("{MESSAGE_PATH}/s7"), text),
+        (
+            MAIL_SEND_OPERATION,
+            format!("{MAIL_SEND_PATH}/reviewer"),
+            text,
+        ),
+        (
+            MAIL_SEND_ACROSS_OPERATION,
+            format!("{MAIL_SEND_ACROSS_PATH}/reviewer@bob"),
+            text,
+        ),
+        (MAIL_WHO_OPERATION, MAIL_WHO_PATH.to_owned(), &who),
+    ] {
+        for body in [duplicate, r#"["hello"]"#] {
+            let response = listener
+                .client
+                .post(format!("{}{path}", listener.origin))
+                .bearer_auth(listener.token(operation, sender.clone(), body.as_bytes()))
+                .header(CONTENT_TYPE, "application/json-patch+json")
+                .body(body.to_owned())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{operation} {body}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn the_spawn_command_accepts_the_same_effort_levels_as_the_listener() {
     dekopon_broker_host::enable_test_component_memoization();
     let provider = BrokerProviderRegistry::load(
@@ -1195,7 +1255,7 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
             }
         ) && record.field("model.name") == Some("local-qwen")
     });
-    let charges = capture.events_where("meter", &[("message", "model call charged")]);
+    let charges = capture.events_where("meter", &[("message", "model.call.charged")]);
     for efforts in [
         spans
             .map(|r| r.field("gen_ai.request.reasoning.level"))
@@ -1651,15 +1711,15 @@ async fn verification_keeps_the_last_list_through_outages_and_honors_removal() {
     let events = |name: &str| {
         capture.events_where(
             "dekopon_broker_protocol::gateway_control::jwks",
-            &[("event", name)],
+            &[("message", name)],
         )
     };
     tokio::time::advance(Duration::from_secs(299)).await;
     assert!(verify().await.is_ok());
-    assert!(events("gateway_control_jwks_outage").is_empty());
+    assert!(events("gateway.control.jwks.outage").is_empty());
     tokio::time::advance(Duration::from_secs(1)).await;
     assert!(verify().await.is_ok());
-    let outage = events("gateway_control_jwks_outage");
+    let outage = events("gateway.control.jwks.outage");
     assert_eq!(outage.len(), 1);
     assert_eq!(outage[0].field("error.type"), Some("jwks-unreachable"));
     assert_eq!(outage[0].field("jwks.age_seconds"), Some("300"));
@@ -1667,19 +1727,19 @@ async fn verification_keeps_the_last_list_through_outages_and_honors_removal() {
     std::fs::write(&path, br#"{"keys":[]}"#).unwrap();
     tokio::time::advance(Duration::from_secs(59)).await;
     assert!(verify().await.is_ok());
-    assert!(events("gateway_control_jwks_recovered").is_empty());
+    assert!(events("gateway.control.jwks.recovered").is_empty());
     tokio::time::advance(Duration::from_secs(1)).await;
     assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
     assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
-    assert_eq!(events("gateway_control_jwks_recovered").len(), 1);
+    assert_eq!(events("gateway.control.jwks.recovered").len(), 1);
     std::fs::rename(&path, root.join("removed")).unwrap();
     tokio::time::advance(Duration::from_secs(300)).await;
     assert_eq!(verify().await.err(), Some(Refusal::UnknownKey));
-    assert_eq!(events("gateway_control_jwks_outage").len(), 2);
+    assert_eq!(events("gateway.control.jwks.outage").len(), 2);
     std::fs::rename(offline, &path).unwrap();
     tokio::time::advance(Duration::from_secs(60)).await;
     assert!(verify().await.is_ok());
-    assert_eq!(events("gateway_control_jwks_recovered").len(), 2);
+    assert_eq!(events("gateway.control.jwks.recovered").len(), 2);
 }
 
 #[tokio::test]

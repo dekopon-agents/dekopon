@@ -602,7 +602,7 @@ fn capture() -> (
 }
 
 fn events_named(capture: &dekopon_test_support::CaptureLayer, event: &str) -> Vec<String> {
-    let rendered = format!("event=\"{event}\"");
+    let rendered = format!("message={event}");
     capture
         .events()
         .into_iter()
@@ -937,7 +937,7 @@ async fn failed_or_exhausted_note_updates_leave_native_working_alone() {
         advance(Duration::from_secs(quiet)).await;
         if failures > 0 {
             assert_eq!(harness.recorder.calls(), calls);
-            let degraded = events_named(&capture, "gateway_progress_degraded");
+            let degraded = events_named(&capture, "gateway.progress.degraded");
             assert_eq!(degraded.len(), 1);
             assert!(
                 degraded[0].contains("primitive=\"status_text\"")
@@ -1353,7 +1353,7 @@ async fn answer_streaming_is_independent_of_progress_and_detail() {
             ],
             "{case}"
         );
-        let rendered = events_named(&capture, "gateway_progress_rendered");
+        let rendered = events_named(&capture, "gateway.progress.rendered");
         assert!(
             rendered
                 .iter()
@@ -2061,7 +2061,7 @@ async fn only_refused_status_and_reaction_calls_degrade_them() {
         for answer in answers {
             assert_eq!(answer.load(Ordering::Relaxed), 0, "held: {held}");
         }
-        let degraded = events_named(&capture, "gateway_progress_degraded");
+        let degraded = events_named(&capture, "gateway.progress.degraded");
         for primitive in ["primitive=\"status\"", "primitive=\"reaction\""] {
             assert_eq!(
                 degraded
@@ -3182,7 +3182,7 @@ fn a_template_wins_over_a_saved_list_which_returns_when_it_fails_or_is_cleared()
         let failures: Vec<_> = capture
             .records()
             .into_iter()
-            .filter(|record| record.field("event") == Some("footer_template_failed"))
+            .filter(|record| record.field("message") == Some("footer.template.failed"))
             .collect();
         assert_eq!(failures.len(), usize::from(failed), "{source}");
         if let Some(failure) = failures.first() {
@@ -4120,7 +4120,7 @@ async fn an_unconfirmed_checklist_post_is_never_repeated_on_the_next_step() {
         let body: serde_json::Value = serde_json::from_str(&posts[0].1).unwrap();
         assert_eq!(body["thread_ts"], SLACK_THREAD);
         assert_eq!(body["blocks"][0]["type"], "plan");
-        assert_eq!(events_named(&capture, "gateway_progress_degraded").len(), 1);
+        assert_eq!(events_named(&capture, "gateway.progress.degraded").len(), 1);
     }
 }
 
@@ -4163,7 +4163,7 @@ async fn dropping_a_pending_terminal_records_the_unobserved_delivery() {
     advance(STALL).await;
     assert_eq!(h.recorder.writes(), [Call::Reply("answer".into())]);
     assert_eq!(
-        events_named(&capture, "gateway_progress_terminal_unobserved").len(),
+        events_named(&capture, "gateway.progress.terminal.unobserved").len(),
         1
     );
 }

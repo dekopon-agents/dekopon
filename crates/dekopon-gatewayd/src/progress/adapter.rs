@@ -406,7 +406,7 @@ impl ProgressSink for ProgressAdapter {
         }) {
             let dropped = self.counters.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::debug!(
-                event = "gateway_progress_dropped",
+                name: "gateway.progress.dropped",
                 transport = %self.transport,
                 count = dropped,
                 reason = match error {

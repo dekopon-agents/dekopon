@@ -164,7 +164,7 @@ impl Mailbox {
             if self.ride(rider, landed, route, None).is_err() {
                 // The turn is ending or its line is full; the next turn's opening lists the mail.
                 tracing::debug!(
-                    event = "gateway_mail_notice_waits",
+                    name: "gateway.mail.notice.waits",
                     "gateway.mail.notice.waits"
                 );
             }

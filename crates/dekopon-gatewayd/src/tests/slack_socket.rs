@@ -226,7 +226,7 @@ fn assert_slack_lookup_drops(
 
     let unresolved = capture.events_where(
         "dekopon_gatewayd::transport::slack",
-        &[("event", "gateway_conversation_unresolved")],
+        &[("message", "gateway.conversation.unresolved")],
     );
     let [first, second, chatter] = unresolved.as_slice() else {
         panic!("expected one drop per unresolved message: {unresolved:?}");

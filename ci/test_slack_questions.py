@@ -279,7 +279,7 @@ when { context.via == "dekopon-gatewayd" && context.agent == "fixture" };
             policy.write_text(prompt_only.replace("permit(", "forbid(", 1))
             log = start_broker("revoked")
             slack.press(USER, revoked, 1)
-            wait_for(lambda: any(event.get("event") == "broker_capabilities_refused"
+            wait_for(lambda: any(event.get("message") == "broker.capabilities.refused"
                                  and event.get("error.type") == "agent-denied"
                                  and event.get("subject") == SUBJECT
                                  for event in events(log)), "revoked prompt refusal", 15)

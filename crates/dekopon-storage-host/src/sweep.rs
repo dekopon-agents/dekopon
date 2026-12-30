@@ -72,6 +72,7 @@ impl StorageHost {
         summary.errors += pools.errors;
         summary.skipped += pools.examined - pools.deleted - pools.errors;
         tracing::info!(
+            name: "storage.sweep.finished",
             examined = summary.examined,
             deleted = summary.deleted,
             skipped = summary.skipped,
@@ -142,7 +143,7 @@ impl StorageHost {
         };
         self.inner.ledger.settle(before.bytes, after.bytes)?;
         if removed {
-            tracing::info!(storage.namespace = %token, reason = "idle-ttl", bytes = before.bytes, "storage.sweep.deleted");
+            tracing::info!(name: "storage.sweep.deleted", { storage.namespace = %token, reason = "idle-ttl", bytes = before.bytes }, "storage.sweep.deleted");
         }
         deletion?;
         Ok(removed)

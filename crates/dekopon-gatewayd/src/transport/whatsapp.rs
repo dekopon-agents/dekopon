@@ -655,7 +655,7 @@ fn parse_delivery(
                     || message.get("participant").is_some()
                 {
                     tracing::debug!(
-                        event = "gateway_message_ignored",
+                        name: "gateway.message.ignored",
                         transport = %state.name,
                         reason = "group-unsupported",
                         message.index = index,
@@ -1813,7 +1813,7 @@ mod tests {
             let failures = capture.events_where(
                 "dekopon_gatewayd",
                 &[
-                    ("event", "gateway_progress_rendered"),
+                    ("message", "gateway.progress.rendered"),
                     ("primitive", "reaction"),
                     ("outcome", "error"),
                 ],

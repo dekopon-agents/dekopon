@@ -579,7 +579,7 @@ async fn dispatch_in_context(
                     let _entered = span.enter();
                     let script = tracing::info_span!("console.script");
                     let _script = script.enter();
-                    tracing::info!(target: "dekopon_tui::audit", script = line.as_str(), "console manual script");
+                    tracing::info!(name: "console.manual.script", target: "dekopon_tui::audit", script = line.as_str(), "console.manual.script");
                     let mut outcome = ShellRuntime {
                         invoker: LegHandle(Arc::new(leg.with_cancel_signal(signal))),
                         limits,
@@ -590,7 +590,7 @@ async fn dispatch_in_context(
                         let (preview, receipt) = whole.settle(Kept::Nowhere);
                         outcome.output = format!("{preview}\n{receipt}");
                     }
-                    tracing::info!(target: "dekopon_tui::audit", output = outcome.output.as_str(), exit_code = outcome.exit_code.get(), "console manual output");
+                    tracing::info!(name: "console.manual.output", target: "dekopon_tui::audit", output = outcome.output.as_str(), exit_code = outcome.exit_code.get(), "console.manual.output");
                     if sender
                         .send(ShellEntry {
                             input: line,
@@ -599,7 +599,7 @@ async fn dispatch_in_context(
                         })
                         .is_err()
                     {
-                        tracing::debug!("shell output lost because the terminal closed");
+                        tracing::debug!(name: "shell.output.lost", detail = "shell output lost because the terminal closed", "shell.output.lost");
                     }
                 })
                 .await
@@ -624,7 +624,7 @@ fn session_refusal(app: &App, operation: &str, error: &SessionError) -> ErrorRep
     }
     let note = format!(
         "brokerd keeps the refusal reason off the wire so a refused caller cannot probe the subject \
-         directory or agent grants. It logs it with event=broker_capabilities_refused, \
+         directory or agent grants. It logs it with message=broker.capabilities.refused, \
          subject={}, agent={}, a reason (attestation-denied, unmapped-subject, agent-denied or \
          policy-error) and the determining policy_ids",
         report.fact("subject").unwrap_or_default(),

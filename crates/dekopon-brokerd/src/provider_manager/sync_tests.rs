@@ -8,6 +8,66 @@ use super::*;
 #[path = "../../tests/fixture/spawn_component.rs"]
 mod spawn_component;
 
+#[tokio::test]
+async fn sync_for_the_next_pod_keeps_serving_until_the_same_pins_target_this_pod() {
+    use crate::tests::{LOCK_POLL, ManagedBroker, answered, connect, stopped_within};
+
+    const OWN: &str = "0123456789abcdef";
+    if std::env::var_os("DEKOPON_POD_ID").as_deref() != Some(OWN.as_ref()) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("sync_for_the_next_pod_keeps_serving_until_the_same_pins_target_this_pod")
+            .env("DEKOPON_POD_ID", OWN)
+            .output()
+            .unwrap();
+        dekopon_test_support::assert_child_test_passed(&output);
+        return;
+    }
+
+    let broker = ManagedBroker::new();
+    let registry = TestRegistry::start(cli_probe_component()).await;
+    let source = |version| format!("{}/test/provider:{version}.0.0", registry.authority);
+    let (manager, paths) =
+        test_manager(broker.directory.path(), &registry.authority, &[source(1)]).await;
+    let next = || {
+        manager.sync_inner(
+            NonZeroUsize::MIN,
+            None,
+            SyncTarget::Installation(Some(PodId(*b"fedcba9876543210"))),
+        )
+    };
+    manager.sync().await.unwrap();
+    let task = broker.serve(std::future::pending());
+    broker.ready(&task).await;
+    write_set(paths.provider_set.as_ref().unwrap(), &[source(2)]);
+    assert!(next().await.unwrap().lock_changed);
+    let foreign = fs::read_to_string(&paths.lock_file).unwrap();
+    assert!(foreign.starts_with("# dekopon-pod: fedcba9876543210\n"));
+    assert_eq!(
+        decode_lock(&paths.lock_file, foreign.as_bytes())
+            .unwrap()
+            .providers[0]
+            .source,
+        source(2)
+    );
+    tokio::time::sleep(LOCK_POLL * 10).await;
+    answered(connect(&broker).await).await;
+
+    assert!(manager.sync().await.unwrap().lock_changed);
+    let restored = fs::read_to_string(&paths.lock_file).unwrap();
+    assert_eq!(restored, foreign.replacen("fedcba9876543210", OWN, 1));
+    stopped_within(task).await.unwrap();
+    let inode = fs::metadata(&paths.lock_file).unwrap().ino();
+    assert!(!manager.sync().await.unwrap().lock_changed);
+    assert_eq!(fs::metadata(&paths.lock_file).unwrap().ino(), inode);
+
+    assert!(next().await.unwrap().lock_changed);
+    let task = broker.serve(std::future::pending());
+    broker.ready(&task).await;
+    broker.publish_lock('3');
+    stopped_within(task).await.unwrap();
+    registry.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sync_accepts_a_new_host_import_over_a_lock_with_access() {
     let directory = tempfile::tempdir().unwrap();

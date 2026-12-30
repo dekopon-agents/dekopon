@@ -117,7 +117,7 @@ async fn a_refused_slack_upload_logs_slacks_code_and_not_text_slack_echoed() {
         let failed = capture.events_where(
             "dekopon_gatewayd",
             &[
-                ("event", "gateway_reply_attachment_failed"),
+                ("message", "gateway.reply.attachment.failed"),
                 ("error.type", "service"),
                 ("attachment.index", index),
             ],
@@ -172,7 +172,7 @@ async fn a_dropped_slack_upload_logs_its_cause_and_not_the_signed_address() {
         .expect_err("the upload connection was dropped");
     let failed = capture.events_where(
         "dekopon_gatewayd",
-        &[("event", "gateway_reply_attachment_failed")],
+        &[("message", "gateway.reply.attachment.failed")],
     );
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].field("error.type"), Some("request"));

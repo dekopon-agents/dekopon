@@ -1493,7 +1493,7 @@ async fn an_unusable_bearer_and_failed_logins_reach_the_caller_together() {
         .with_subscriber(tracing_subscriber::registry().with(captured.clone()))
         .await;
     let malformed = [
-        ("event", "broker_secret_credential_failed"),
+        ("message", "broker.secret.credential.failed"),
         ("secret", RUNNER_DRN),
     ];
     assert_eq!(captured.events_where("dekopon_broker", &malformed).len(), 1);

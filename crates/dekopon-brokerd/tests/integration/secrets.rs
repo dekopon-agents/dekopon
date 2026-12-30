@@ -330,7 +330,7 @@ permit(principal == Dekopon::Principal::"alice",
                 .unwrap(),
         );
         let until = Instant::now() + Duration::from_secs(120);
-        while !self.log().contains("broker_started") {
+        while !self.log().contains("broker.started") {
             assert!(
                 process.0.try_wait().unwrap().is_none(),
                 "the broker exited: {}",
@@ -490,8 +490,8 @@ async fn an_unusable_secret_is_named_by_the_check_the_boot_log_and_the_failed_ca
         results.push(read);
 
         let event = match error {
-            "secret-resolution" => "broker_secret_resolution_failed",
-            _ => "broker_secret_credential_failed",
+            "secret-resolution" => "broker.secret.resolution.failed",
+            _ => "broker.secret.credential.failed",
         };
         let log = fixture.logged(event, drn).await;
         assert!(
@@ -502,8 +502,8 @@ async fn an_unusable_secret_is_named_by_the_check_the_boot_log_and_the_failed_ca
         assert_eq!(
             log.lines()
                 .filter(|line| {
-                    line.contains("secret_source_resolution_failed")
-                        || line.contains("secret_projection_failed")
+                    line.contains("secret.source.resolution.failed")
+                        || line.contains("secret.projection.failed")
                 })
                 .filter(|line| line.contains(drn))
                 .count(),
@@ -516,7 +516,7 @@ async fn an_unusable_secret_is_named_by_the_check_the_boot_log_and_the_failed_ca
     let absent_file = fixture.path(Fixture::name(absent));
     assert!(
         log.lines().any(|line| {
-            line.contains("secret_source_resolution_failed")
+            line.contains("secret.source.resolution.failed")
                 && line.contains(absent)
                 && line.contains(&format!("could not read {}", absent_file.display()))
                 && line.contains("No such file or directory")

@@ -786,6 +786,7 @@ impl DiscordTransport {
         match reason {
             DropReason::MessageType | DropReason::BotAuthored | DropReason::SelfAuthored => {
                 tracing::debug!(
+                    name: "gateway.message.dropped",
                     target: "dekopon_gatewayd::audit",
                     { audit.event = "gateway.message.dropped",
                     drop.reason = why,
@@ -799,6 +800,7 @@ impl DiscordTransport {
             | DropReason::ContentWithheld { .. }
             | DropReason::ConversationUnresolved => {
                 tracing::info!(
+                    name: "gateway.message.dropped",
                     target: "dekopon_gatewayd::audit",
                     { audit.event = "gateway.message.dropped",
                     drop.reason = why,
@@ -1159,7 +1161,7 @@ impl DiscordTransport {
     fn defer(&mut self, guild: &str, message: DiscordMessage) {
         if self.waiting.values().map(Vec::len).sum::<usize>() >= MAX_WAITING_MESSAGES {
             tracing::debug!(
-                event = "gateway_conversation_unresolved",
+                name: "gateway.conversation.unresolved",
                 cause = "queue-full",
                 "gateway.conversation.unresolved"
             );
@@ -1182,7 +1184,7 @@ impl DiscordTransport {
                     Ok(shape) => shape,
                     Err(_) => {
                         tracing::debug!(
-                            event = "gateway_conversation_unresolved",
+                            name: "gateway.conversation.unresolved",
                             transport = %name,
                             cause = "timeout",
                             "gateway.conversation.unresolved"
@@ -1447,7 +1449,7 @@ impl BotRole {
         let role = Self::of(roles, bot_user);
         if role.is_none() {
             tracing::debug!(
-                event = "gateway_role_unresolved",
+                name: "gateway.role.unresolved",
                 transport,
                 cause = "role-shape",
                 "gateway.role.unresolved"
@@ -1841,21 +1843,12 @@ impl DiscordDriver {
             } else {
                 CHANNEL_LOOKUP_BUDGET
             };
-            match self
-                .lookup(
-                    &route,
-                    &path,
-                    transport,
-                    "gateway_conversation_unresolved",
-                    timeout,
-                )
-                .await
-            {
+            match self.lookup(&route, &path, transport, timeout).await {
                 Ok(body) => {
                     let shape = ChannelShape::of(&body);
                     if shape.is_none() {
                         tracing::debug!(
-                            event = "gateway_conversation_unresolved",
+                            name: "gateway.conversation.unresolved",
                             transport,
                             cause = "channel-type",
                             "gateway.conversation.unresolved"
@@ -1875,12 +1868,12 @@ impl DiscordDriver {
         route: &Route,
         path: &str,
         transport: &str,
-        event: &'static str,
         timeout: Duration,
     ) -> Result<Value, LookupFailure> {
         if self.rest_cooldown(route).is_some() {
             tracing::debug!(
-                event,
+                name: "gateway.discord.lookup.failed",
+                lookup = ?route.call,
                 transport,
                 cause = "rest-cooldown",
                 "gateway.discord.lookup.failed"
@@ -1896,7 +1889,8 @@ impl DiscordDriver {
             .await
             .map_err(|source| {
                 tracing::debug!(
-                    event, transport, cause = "request", cause_type = %source,
+                    name: "gateway.discord.lookup.failed",
+                    lookup = ?route.call, transport, cause = "request", cause_type = %source,
                     "gateway.discord.lookup.failed"
                 );
                 LookupFailure::Transient
@@ -1905,7 +1899,8 @@ impl DiscordDriver {
         if status.is_success() {
             return decode(response).await.map_err(|source| {
                 tracing::debug!(
-                    event, transport, cause = "body", cause_type = %dekopon_core::error_chain(&source),
+                    name: "gateway.discord.lookup.failed",
+                    lookup = ?route.call, transport, cause = "body", cause_type = %dekopon_core::error_chain(&source),
                     "gateway.discord.lookup.failed"
                 );
                 LookupFailure::Transient
@@ -1915,13 +1910,15 @@ impl DiscordDriver {
             && let Err(source) = self.rate_limit(route, response).await
         {
             tracing::debug!(
-                event, transport, cause = "rate-limit", cause_type = %dekopon_core::error_chain(&source),
+                name: "gateway.discord.lookup.failed",
+                lookup = ?route.call, transport, cause = "rate-limit", cause_type = %dekopon_core::error_chain(&source),
                 "gateway.discord.lookup.failed"
             );
             return Err(LookupFailure::Transient);
         }
         tracing::debug!(
-            event,
+            name: "gateway.discord.lookup.failed",
+            lookup = ?route.call,
             transport,
             cause = "status",
             status = status.as_u16(),
@@ -1941,7 +1938,6 @@ impl DiscordDriver {
             &Route::new(Call::FetchRoles, guild),
             &format!("guilds/{guild}/roles"),
             transport,
-            "gateway_role_unresolved",
             LOOKUP_TIMEOUT,
         )
         .await
@@ -1974,7 +1970,7 @@ impl DiscordDriver {
                     return Err(error);
                 }
                 tracing::debug!(
-                    event = "gateway_discord_rate_limit_unreadable",
+                    name: "gateway.discord.rate_limit.unreadable",
                     cause = error.category(),
                     "gateway.discord.rate_limit.unreadable"
                 );
@@ -2257,7 +2253,7 @@ impl DiscordDriver {
                 break;
             }
             #[cfg(test)]
-            tracing::info!(event = "rate_limit_wait");
+            tracing::info!(name: "rate.limit.wait", "rate.limit.wait");
             tokio::time::sleep(wait).await;
         }
         if self.rest_cooldown(route).is_some() {
@@ -3522,7 +3518,7 @@ mod unit_tests {
         let lookup = async |call, path: &str| {
             let route = Route::new(call, "100");
             let limit = super::LOOKUP_TIMEOUT;
-            driver.lookup(&route, path, "dev", "event", limit).await
+            driver.lookup(&route, path, "dev", limit).await
         };
         let round = async || {
             let stream = driver.stream().unwrap();

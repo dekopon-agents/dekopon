@@ -111,14 +111,14 @@ jobs:
           cache-workspace-crates: "false"
           cache-bin: "false"
           save-if: "false"
-      # macOS has no main-branch warmer yet; preserve its tag-local retry cache.
-      - name: Cache macOS Cargo artifacts
+      - name: Restore macOS Cargo artifacts
         if: runner.os == 'macOS'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
           cache-workspace-crates: true
           cache-bin: false
+          save-if: "false"
       - name: Build CLIs
         run: cargo build --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console --target ${{ matrix.target }}
       # Linux runs this test in CI; macOS passes SCM_RIGHTS descriptors differently.

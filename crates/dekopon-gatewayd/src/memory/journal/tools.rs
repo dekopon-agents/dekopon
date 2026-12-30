@@ -778,10 +778,10 @@ impl MemoryTools for JournalMemoryTools {
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
         dekopon_telemetry::with_event_string_array("memory.record.ids", &ids, || {
             tracing::info!(
+                name: "gateway.memory.forgotten",
                 target: "dekopon_gatewayd::audit",
                 {
                     audit.event = "gateway.memory.forgotten",
-                    event = "gateway_memory_forgotten",
                     memory.pool = self.stem.as_str(),
                     memory.records.forgotten = gone.len(),
                     memory.records.already_gone = kept.len(),

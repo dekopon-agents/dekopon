@@ -25,11 +25,13 @@ async fn announce_in(root: &Path, socket: &Path) -> Option<tempfile::TempDir> {
         Ok(gateways) => {
             for gateway in gateways {
                 if let Err(error) = remove_if_stale(&gateway).await {
-                    tracing::debug!(%error, "gateway.fauxlack.cleanup_failed");
+                    tracing::debug!(name: "gateway.fauxlack.cleanup_failed", %error, "gateway.fauxlack.cleanup_failed");
                 }
             }
         }
-        Err(error) => tracing::debug!(%error, "gateway.fauxlack.scan_failed"),
+        Err(error) => {
+            tracing::debug!(name: "gateway.fauxlack.scan_failed", %error, "gateway.fauxlack.scan_failed")
+        }
     }
     let opened = directory(root).and_then(|directory| {
         link(directory.path(), socket)?;
@@ -75,7 +77,7 @@ async fn running(directory: &Path) -> io::Result<Vec<PathBuf>> {
         }
         let metadata = match entry.metadata().await {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                tracing::debug!(%error, "gateway.fauxlack.directory_gone");
+                tracing::debug!(name: "gateway.fauxlack.directory_gone", %error, "gateway.fauxlack.directory_gone");
                 continue;
             }
             result => result?,
@@ -109,7 +111,7 @@ async fn connect(socket: &Path) -> io::Result<Option<UnixStream>> {
                 io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
             ) =>
         {
-            tracing::debug!(%error, "gateway.fauxlack.stale_socket");
+            tracing::debug!(name: "gateway.fauxlack.stale_socket", %error, "gateway.fauxlack.stale_socket");
             Ok(None)
         }
         Err(error) => Err(error),
@@ -123,11 +125,11 @@ async fn reach(socket: &Path, owner: u32) -> io::Result<Option<UnixStream>> {
     match stream.peer_cred() {
         Ok(peer) if peer.uid() == owner => Ok(Some(stream)),
         Ok(peer) => {
-            tracing::debug!(peer.uid = peer.uid(), "gateway.fauxlack.foreign_socket");
+            tracing::debug!(name: "gateway.fauxlack.foreign_socket", { peer.uid = peer.uid() }, "gateway.fauxlack.foreign_socket");
             Ok(None)
         }
         Err(error) => {
-            tracing::debug!(%error, "gateway.fauxlack.unidentified_socket");
+            tracing::debug!(name: "gateway.fauxlack.unidentified_socket", %error, "gateway.fauxlack.unidentified_socket");
             Ok(None)
         }
     }

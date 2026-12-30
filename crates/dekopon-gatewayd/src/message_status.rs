@@ -35,7 +35,7 @@ impl TurnWatch {
         let Self { answer, held } = self;
         if answer.send(end).is_err() {
             tracing::debug!(
-                event = "gateway_turn_watch_closed",
+                name: "gateway.turn_watch.closed",
                 outcome = end.outcome.label(),
                 "gateway.turn_watch.closed"
             );

@@ -964,7 +964,7 @@ impl Tick {
             wake.tell_news(now);
             Some(wake.offer_due(now))
         })?;
-        tracing::info!(event = "gateway_subscription_checked", wake.id = %self.id, outcome, "gateway.subscription.checked");
+        tracing::info!(name: "gateway.subscription.checked", { wake.id = %self.id, outcome }, "gateway.subscription.checked");
         Ok(match fired {
             None => Resolved::Gone,
             Some(false) => Resolved::Rearmed,
@@ -2331,7 +2331,7 @@ impl WakeStore {
                     None
                 })?;
                 Ok(ended.map(|(what, reason)| {
-                    tracing::info!(event = "gateway_wake_removed", wake.id = %id, reason, "gateway.wake.removed");
+                    tracing::info!(name: "gateway.wake.removed", { wake.id = %id, reason }, "gateway.wake.removed");
                     // The note stays out: it can hold what this chat may no longer read.
                     format!("I removed {what} {id}, because {reason}.")
                 }))
@@ -2630,10 +2630,11 @@ fn record_subscription(id: WakeId, anchor: &Anchor, link: &GithubLink, operation
         WakeEvent::Repository { .. } => None,
     };
     tracing::info!(
-        audit.event = "gateway.admission", admission.trigger = "pr-subscription",
+        name: "gateway.admission",
+        { audit.event = "gateway.admission", admission.trigger = "pr-subscription",
         subscription.operation = operation.as_str(), wake.id = %id,
         github.repository = target.repository().as_str(), github.number = number, github.link = %link,
-        agent = %anchor.agent(), conversation.id = %anchor.conversation().key(),
+        agent = %anchor.agent(), conversation.id = %anchor.conversation().key() },
         "gateway.admission"
     );
 }

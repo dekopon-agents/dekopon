@@ -60,6 +60,7 @@ impl Drop for Dispositions {
 
 pub(crate) fn record_received(message: &InboundMessage) {
     tracing::info!(
+        name: "gateway.message.received",
         target: "dekopon_gatewayd::audit",
         { audit.event = "gateway.message.received",
         subject = %message.subject,
@@ -80,7 +81,7 @@ fn record(
 ) {
     receipt.in_scope(|| {
         tracing::info!(
-            event = "gateway_input_disposition",
+            name: "gateway.input.disposition",
             outcome,
             answered_by.trace_id =
                 taking.map(|parts| format!("{:032x}", u128::from_be_bytes(parts.trace_id))),

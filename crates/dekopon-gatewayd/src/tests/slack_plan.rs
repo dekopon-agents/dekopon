@@ -113,7 +113,7 @@ impl Fixture {
         wait_for_events(
             &self.capture,
             &[
-                ("event", "gateway_progress_rendered"),
+                ("message", "gateway.progress.rendered"),
                 ("primitive", "progress"),
                 ("outcome", "ok"),
             ],

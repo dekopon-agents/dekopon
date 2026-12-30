@@ -225,7 +225,7 @@ async fn a_malformed_scheduled_record_is_not_reported_on_each_tick() {
         capture
             .events_where(
                 "dekopon_brokerd",
-                &[("event", "broker_credential_record_invalid")]
+                &[("message", "broker.credential.record.invalid")]
             )
             .is_empty()
     );
@@ -288,7 +288,7 @@ async fn inspecting_a_loaded_map_reports_all_sealed_and_malformed_records_withou
         capture
             .events_where(
                 "dekopon_brokerd::secrets::oauth2",
-                &[("event", "broker_credential_record_invalid")]
+                &[("message", "broker.credential.record.invalid")]
             )
             .len(),
         1

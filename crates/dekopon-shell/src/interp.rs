@@ -2605,7 +2605,7 @@ impl<'a> Evaluator<'a> {
             {
                 self.failures.read(id, &result);
                 if let Err(error) = self.collect_local(id, job.files, output, Some(result)) {
-                    tracing::debug!(job.id = %id, ?error, "shell.job.collection_failed");
+                    tracing::debug!(name: "shell.job.collection_failed", { job.id = %id, ?error }, "shell.job.collection_failed");
                 }
             }
         }
@@ -2619,7 +2619,7 @@ impl<'a> Evaluator<'a> {
         for (id, collection) in ready {
             if let Err(error) = self.collect_job((id, collection)) {
                 if let Some(FatalError::Limit(_)) = pending {
-                    tracing::debug!(job.id = %id, ?error, "shell.job.collection_failed");
+                    tracing::debug!(name: "shell.job.collection_failed", { job.id = %id, ?error }, "shell.job.collection_failed");
                 } else {
                     return Err(error);
                 }
@@ -5516,7 +5516,7 @@ fn landing_failure(
 ) -> Option<FatalError> {
     let error = landed.err()?;
     if pending.is_some() {
-        tracing::debug!(?error, "shell.pipeline.landing_failed");
+        tracing::debug!(name: "shell.pipeline.landing_failed", ?error, "shell.pipeline.landing_failed");
         return None;
     }
     Some(error)

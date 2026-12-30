@@ -141,9 +141,10 @@ impl WakeOperation {
 
 pub(crate) fn record_digest(id: WakeId, operation: WakeOperation, cause: Option<&str>) {
     tracing::info!(
-        audit.event = "gateway.admission", admission.trigger = "digest",
+        name: "gateway.admission",
+        { audit.event = "gateway.admission", admission.trigger = "digest",
         digest.operation = operation.as_str(), wake.id = %id, wake.run_as = "space",
-        reason = cause, "gateway.admission"
+        reason = cause }, "gateway.admission"
     );
 }
 
@@ -1287,6 +1288,7 @@ impl WakeRegistrar for SessionWakes {
             }
         };
         tracing::info!(
+            name: "gateway.wake.scheduled",
             target: "dekopon_gatewayd::audit",
             {
                 audit.event = "gateway.wake.scheduled",
@@ -1314,17 +1316,17 @@ impl WakeRegistrar for SessionWakes {
         let cancelled = self
             .store
             .cancel_for(&self.anchor, self.space().as_ref(), id)?;
-        tracing::info!(event = "gateway_wake_cancelled", wake.id = %id, "gateway.wake.cancelled");
+        tracing::info!(name: "gateway.wake.cancelled", { wake.id = %id }, "gateway.wake.cancelled");
         Ok(cancelled)
     }
 }
 
 pub(crate) fn record_skipped_tick(wake: WakeId, reason: &'static str, cause: &str) {
     tracing::info!(
-        event = "gateway_wake_tick_skipped",
-        wake.id = %wake,
+        name: "gateway.wake.tick.skipped",
+        { wake.id = %wake,
         reason,
-        cause,
+        cause },
         "gateway.wake.tick.skipped"
     );
 }

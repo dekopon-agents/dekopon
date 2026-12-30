@@ -6,12 +6,13 @@ use std::fmt;
 use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 use clap::{Parser, Subcommand};
 use dekopon_provider_sdk::provider::{
     Alias, Capability, Code, Failure, ManifestError, NativeExit, NativeStdio, Port, Proposal,
-    Provider, SchemaFault, SdkFailure, Stdout, Usage, command, invoke_native, manifest, stdin,
-    with_port,
+    Provider, Row, Rows, SchemaFault, SdkFailure, Stdout, Table, Usage, command, invoke_native,
+    manifest, stdin, with_port,
 };
 use dekopon_provider_sdk::{CommandRunOutcome, ComponentFailure, Reuse, SecretUseProposal};
 use schemars::JsonSchema;
@@ -563,7 +564,7 @@ impl Write for Closed {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct Exit {
     status: u8,
     stdout: String,
@@ -1333,5 +1334,176 @@ fn a_provider_with_sixty_four_capabilities_lists_them_in_order_and_dispatches_th
     assert_eq!(
         (exit.status, exit.stdout.as_str(), exit.stderr.as_str()),
         (0, "w64\n", "")
+    );
+}
+
+struct RowFixture<T>(PhantomData<T>);
+
+impl<T: Rows<Provider = Self, Input = CountInput>> Provider for RowFixture<T> {
+    const ID: &'static str = "fixture";
+    const COMMAND_WORDS: &'static [&'static str] = &["fixture"];
+    const DESCRIPTION: &'static str = "A table of actions";
+    type Args = ClockArgs;
+    type Capabilities = Table<T>;
+
+    fn propose(_: ClockArgs, _: bool) -> Result<Proposal<Self>, Usage> {
+        const STRAY: Row = Row {
+            name: "stray",
+            description: "Not listed",
+            reuse: Reuse::Never,
+        };
+        Ok(Proposal::row::<T>(
+            &STRAY,
+            CountInput {
+                text: "x".into(),
+                limit: 1,
+            },
+        ))
+    }
+}
+
+struct Actions;
+
+impl Rows for Actions {
+    type Provider = RowFixture<Self>;
+    type Input = CountInput;
+    type Needs = dekopon_provider_sdk::provider::Http;
+    type Error = Gone;
+
+    fn rows() -> &'static [Row] {
+        static LABELS: LazyLock<[(String, String); 200]> = LazyLock::new(|| {
+            std::array::from_fn(|i| (format!("action{i}"), format!("Action {i}")))
+        });
+        static ROWS: LazyLock<Vec<Row>> = LazyLock::new(|| {
+            LABELS
+                .iter()
+                .map(|(name, description)| Row {
+                    name,
+                    description,
+                    reuse: Reuse::Derived,
+                })
+                .collect()
+        });
+        &ROWS
+    }
+
+    fn run(
+        row: &'static Row,
+        input: CountInput,
+        _: Self::Needs,
+        out: &mut Stdout,
+    ) -> Result<(), Gone> {
+        writeln!(out, "{} {}", row.name, input.text)?;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_table_lists_two_hundred_actions_in_order_and_runs_the_last() {
+    use dekopon_provider_sdk::provider::{Capabilities, Needs};
+
+    let table = manifest::<RowFixture<Actions>>().expect("valid table");
+    let tuple = manifest::<Fixture>().expect("valid tuple");
+    let schema = &tuple.capabilities[1].input_schema;
+    assert_eq!(
+        <Table<Actions> as Capabilities<RowFixture<Actions>>>::IMPORTS,
+        <Actions as Rows>::Needs::IMPORTS
+    );
+    assert_eq!(table.capabilities.len(), 200);
+    for (i, action) in table.capabilities.iter().enumerate() {
+        assert_eq!(action.id.as_str(), format!("fixture.action{i}"));
+        assert_eq!(action.description, format!("Action {i}"));
+        assert_eq!(&action.input_schema, schema);
+        assert_eq!(action.needs, [dekopon_provider_sdk::CapabilityNeed::Http]);
+        assert_eq!(action.reuse, Reuse::Derived);
+    }
+    let exit = call::<RowFixture<Actions>>("fixture.action199", r#"{"text":"last"}"#);
+    assert_eq!(
+        (exit.status, exit.stdout.as_str(), exit.stderr.as_str()),
+        (0, "action199 last\n", "")
+    );
+}
+
+#[test]
+fn a_table_refuses_an_unlisted_proposal_and_call_like_a_tuple() {
+    assert_eq!(
+        command::<RowFixture<Actions>>(&[], false),
+        run(&["stray"], false)
+    );
+    let input = r#"{"text":"x"}"#;
+    assert_eq!(
+        call::<RowFixture<Actions>>("fixture.stray", input),
+        call::<Fixture>("fixture.stray", input)
+    );
+}
+
+#[test]
+fn a_table_reports_the_same_input_errors_as_a_tuple() {
+    for input in [
+        r#"{"text":null}"#,
+        r#"{"text":"x","extra":null}"#,
+        r#"{"limit":1}"#,
+    ] {
+        assert_eq!(
+            call::<RowFixture<Actions>>("fixture.action0", input),
+            call::<Fixture>("fixture.count", input)
+        );
+    }
+}
+
+#[test]
+fn a_table_rejects_an_invalid_name_like_a_tuple() {
+    struct Invalid;
+
+    impl Provider for Invalid {
+        const ID: &'static str = "fixture";
+        const COMMAND_WORDS: &'static [&'static str] = &["fixture"];
+        const DESCRIPTION: &'static str = "Invalid name";
+        type Args = ClockArgs;
+        type Capabilities = (Self,);
+        fn propose(_: ClockArgs, _: bool) -> Result<Proposal<Self>, Usage> {
+            Err(Usage::new("invalid name"))
+        }
+    }
+
+    impl Capability for Invalid {
+        type Provider = Self;
+        const NAME: &'static str = "bad name";
+        const DESCRIPTION: &'static str = "Invalid name";
+        type Input = CountInput;
+        type Needs = ();
+        type Error = Infallible;
+        fn run(_: CountInput, (): (), _: &mut Stdout) -> Result<(), Infallible> {
+            Ok(())
+        }
+    }
+
+    impl Rows for Invalid {
+        type Provider = RowFixture<Self>;
+        type Input = CountInput;
+        type Needs = ();
+        type Error = Infallible;
+        fn rows() -> &'static [Row] {
+            &[Row {
+                name: Self::NAME,
+                description: <Self as Capability>::DESCRIPTION,
+                reuse: Self::REUSE,
+            }]
+        }
+        fn run(
+            _: &'static Row,
+            input: CountInput,
+            (): (),
+            out: &mut Stdout,
+        ) -> Result<(), Infallible> {
+            <Self as Capability>::run(input, (), out)
+        }
+    }
+
+    let error = manifest::<Invalid>().expect_err("invalid tuple identifier");
+    assert!(matches!(error, ManifestError::Identifier(_)));
+    assert_eq!(
+        manifest::<RowFixture<Invalid>>().expect_err("invalid row identifier"),
+        error
     );
 }

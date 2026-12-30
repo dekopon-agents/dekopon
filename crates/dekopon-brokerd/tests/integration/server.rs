@@ -2938,7 +2938,7 @@ async fn a_tool_list_too_long_to_send_is_named_and_the_next_session_opens() {
     let logged = CAPTURE.get().unwrap().events_where(
         "dekopon_brokerd",
         &[
-            ("event", "broker_connection_failed"),
+            ("message", "broker.connection.failed"),
             ("error.type", ERROR_TOOL_LIST_TOO_LONG),
         ],
     );

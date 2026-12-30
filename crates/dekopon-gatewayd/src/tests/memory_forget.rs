@@ -221,7 +221,7 @@ async fn a_forgotten_record_stays_gone_after_an_idle_conversation_is_rebuilt() {
     let evicted = capture.events_where(
         "dekopon_gatewayd::conversation",
         &[
-            ("event", "gateway_conversation_evicted"),
+            ("message", "gateway.conversation.evicted"),
             ("reason", "idle"),
         ],
     );

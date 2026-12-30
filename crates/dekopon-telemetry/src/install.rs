@@ -1495,13 +1495,15 @@ mod tests {
             trace,
             provider,
         } = ids_under(&super::ConsoleFilter::Directive(console.into()), &output);
-        let parts =
-            tracing::subscriber::with_default(registry().with(vec![console, trace]), || {
+        let parts = tracing::subscriber::with_default(
+            registry().with(vec![console, trace]),
+            || {
                 let span = hidden();
                 let _entered = span.enter();
-                tracing::warn!(target: "dekopon_gatewayd", "gateway.session.failed");
+                tracing::warn!(name: "gateway.session.failed", target: "dekopon_gatewayd", "gateway.session.failed");
                 crate::current_trace_context()
-            });
+            },
+        );
         provider.shutdown().expect("shutdown");
         let (trace_id, span_id) = hex_ids(parts.expect("the hidden span still has ids"));
         let lines = json_lines(&output);
@@ -1581,7 +1583,7 @@ mod tests {
         let parts = tracing::subscriber::with_default(subscriber, || {
             let span = tracing::debug_span!(target: "h2", "Connection");
             let _entered = span.enter();
-            tracing::debug!(target: "h2", "connection.state");
+            tracing::debug!(name: "connection.state", target: "h2", "connection.state");
             crate::current_trace_context()
         });
         provider.shutdown().expect("shutdown");
@@ -1669,7 +1671,7 @@ mod tests {
                 let span = tracing::info_span!(target: "dekopon_brokerd", "broker.invocation");
                 crate::parent_remote(&span, parts).expect("the parent context is well formed");
                 let _entered = span.enter();
-                tracing::info!(target: "dekopon_brokerd", "broker.decision");
+                tracing::info!(name: "broker.decision", target: "dekopon_brokerd", "broker.decision");
             },
         );
         sender_provider.shutdown().expect("shutdown");

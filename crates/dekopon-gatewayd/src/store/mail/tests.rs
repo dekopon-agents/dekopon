@@ -169,7 +169,8 @@ fn only_a_mailbox_absent_for_thirty_days_in_a_row_loses_its_mail_and_the_log_nam
     }
     let holds = |mailbox: &MailAddress| store.list(mailbox).unwrap().len();
     let (capture, _guard) = capture_spans();
-    let expired = || capture.events_where("dekopon_gatewayd", &[("event", "gateway_mail_expired")]);
+    let expired =
+        || capture.events_where("dekopon_gatewayd", &[("message", "gateway.mail.expired")]);
     let away = |at| {
         acquired
             .store

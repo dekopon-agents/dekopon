@@ -551,7 +551,7 @@ fn unrouted(message: InboundMessage, addressed: bool) {
     let direct_message = message.conversation.kind == ConversationKind::DirectMessage;
     if addressed || direct_message {
         tracing::info!(
-            event = "gateway_message_ignored",
+            name: "gateway.message.ignored",
             transport = %message.transport,
             reason = "unrouted",
             conversation.kind = message.conversation.kind.as_str(),
@@ -561,7 +561,7 @@ fn unrouted(message: InboundMessage, addressed: bool) {
         );
     } else {
         tracing::debug!(
-            event = "gateway_message_ignored",
+            name: "gateway.message.ignored",
             transport = %message.transport,
             reason = "unrouted",
             conversation.kind = message.conversation.kind.as_str(),
@@ -1559,7 +1559,7 @@ impl Gateway {
         ) {
             session::Hearing::Undecided => {}
             session::Hearing::Ignored => tracing::debug!(
-                event = "gateway_message_ignored",
+                name: "gateway.message.ignored",
                 %transport,
                 reason = "not-addressed",
                 "gateway.message.ignored"
@@ -1625,13 +1625,13 @@ impl Gateway {
         let (transport, via) = (&request.transport, via_label(request.via));
         match running.ignored_reason() {
             None => tracing::info!(
-                event = "gateway_session_stop_requested",
+                name: "gateway.session.stop.requested",
                 %transport,
                 via,
                 "gateway.session.stop.requested"
             ),
             Some(reason) => tracing::debug!(
-                event = "gateway_session_stop_ignored",
+                name: "gateway.session.stop.ignored",
                 %transport,
                 reason,
                 "gateway.session.stop.ignored"
@@ -2188,7 +2188,7 @@ impl Gateway {
         let message = fired.into_inbound();
         let receipt = message.receive_span.clone();
         receipt.in_scope(
-            || tracing::info!(event = "gateway_wake_fired", wake.id = %id, "gateway.wake.fired"),
+            || tracing::info!(name: "gateway.wake.fired", { wake.id = %id }, "gateway.wake.fired"),
         );
         if answering {
             let entering = session::Entering {
@@ -2330,10 +2330,11 @@ fn persist_follow_leave(
     invitation: Option<(u64, jobs::Retire)>,
 ) -> impl Future<Output = ()> {
     tracing::info!(
-        audit.event = "gateway.follow",
+        name: "gateway.follow",
+        { audit.event = "gateway.follow",
         operation = "banished",
         cause = cause.label(),
-        route,
+        route },
         "gateway.follow"
     );
     let leave = offload(move || match invitation {
@@ -2616,7 +2617,7 @@ impl ReloadState {
             Err(error) => {
                 let cause = BrokerFailure(error);
                 if prepared.is_none() {
-                    tracing::debug!(cause = %cause, "broker observation failed during gateway refusal");
+                    tracing::debug!(name: "gateway.refusal.broker.observation.failed", cause = %cause, detail = "broker observation failed during gateway refusal", "gateway.refusal.broker.observation.failed");
                 } else if self.unreported(raw.refusing("monitor").refusing(&cause.to_string())) {
                     dekopon_core::warn_event!(
                         event: "gateway_reload_monitor_failed",
@@ -2768,10 +2769,10 @@ impl ReloadState {
             self.refresh_files(Some(candidate), broker.files);
             if repaired {
                 tracing::info!(
-                    event = "gateway_reload_applied",
-                    generation.digest = %digest,
+                    name: "gateway.reload.applied",
+                    { generation.digest = %digest,
                     category.count = 0,
-                    categories = "",
+                    categories = "" },
                     "gateway.reload.applied"
                 );
             }
@@ -2805,10 +2806,10 @@ impl ReloadState {
         self.config = candidate.config;
         self.sources = sources;
         tracing::info!(
-            event = "gateway_reload_applied",
-            generation.digest = %digest,
+            name: "gateway.reload.applied",
+            { generation.digest = %digest,
             category.count = categories.len(),
-            categories = %categories.join(","),
+            categories = %categories.join(",") },
             "gateway.reload.applied"
         );
         self.record_recovery(&digest);
@@ -2819,9 +2820,9 @@ impl ReloadState {
     fn record_recovery(&mut self, digest: &str) {
         if let Some(rejected) = self.rejected.take() {
             tracing::info!(
-                event = "gateway_reload_recovered",
-                generation.digest = digest,
-                rejected_generation.digest = %rejected.digest(),
+                name: "gateway.reload.recovered",
+                { generation.digest = digest,
+                rejected_generation.digest = %rejected.digest() },
                 "gateway.reload.recovered"
             );
         }
@@ -2872,7 +2873,7 @@ mod snapshot_tests {
                 error = %entries[0].1
             );
             let refused =
-                capture.events_where("dekopon_gatewayd", &[("event", "gateway_reload_refused")]);
+                capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.refused")]);
             assert_eq!(refused.len(), index + 1);
             let reason = refused[index].field("error").unwrap();
             assert_eq!(reason, expected);

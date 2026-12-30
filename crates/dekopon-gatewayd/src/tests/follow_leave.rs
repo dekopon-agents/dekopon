@@ -104,7 +104,7 @@ async fn an_unanswered_call_before_leave_warns_without_leaving_or_refreshing() {
     let failed = capture.events_where(
         "dekopon_gatewayd",
         &[
-            ("event", "gateway_session_failed"),
+            ("message", "gateway.session.failed"),
             ("error.type", "unreported-capability-work"),
         ],
     );

@@ -461,7 +461,7 @@ async fn ctrl_c_stops_the_turn_this_post_started() {
     );
     assert!(
         audit
-            .wait_for_gateway_event("gateway_session_cancelled")
+            .wait_for_gateway_event("gateway.session.cancelled")
             .await
     );
     assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 1);
@@ -845,14 +845,14 @@ async fn a_reload_keeps_the_pretend_chat_and_a_changed_one_waits_for_a_restart()
         serde_json::from_slice(&fs::read(&path).expect("settings")).expect("JSON");
     document["routes"][0]["limits"] = json!({"maxSteps": 3});
     write_owner_only(&path, &serde_json::to_vec(&document).expect("JSON"));
-    assert!(audit.wait_for_gateway_event("gateway_reload_applied").await);
+    assert!(audit.wait_for_gateway_event("gateway.reload.applied").await);
     answered(&fixture, &[&post[..], &["second"]].concat(), "two").await;
     let shown = read(&fixture, &["--in", "dalice"]).await;
     assert!(shown.contains("first") && shown.contains("two"), "{shown}");
 
     document["fauxlack"]["servers"][0]["users"][0]["name"] = json!("Alicia");
     write_owner_only(&path, &serde_json::to_vec(&document).expect("JSON"));
-    assert!(audit.wait_for_gateway_event("gateway_reload_refused").await);
+    assert!(audit.wait_for_gateway_event("gateway.reload.refused").await);
     let kept = read(&fixture, &["--in", "dalice"]).await;
     assert_eq!(kept, shown);
     fixture.shutdown().await;

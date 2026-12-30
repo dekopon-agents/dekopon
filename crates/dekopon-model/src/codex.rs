@@ -829,7 +829,7 @@ impl CodexReducer<'_> {
                             }
                         }
                         WirePart::Unknown(kind) => {
-                            tracing::debug!(event = "unknown_content_part_skipped", kind = %self.secrets.sanitize(kind), "unknown.content.part.skipped");
+                            tracing::debug!(name: "unknown.content.part.skipped", kind = %self.secrets.sanitize(kind), "unknown.content.part.skipped");
                         }
                     }
                 }

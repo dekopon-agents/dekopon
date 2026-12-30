@@ -596,7 +596,7 @@ async fn a_question_that_cannot_go_on_after_a_restart_lapses() {
     let unreadable: Vec<_> = capture
         .events()
         .into_iter()
-        .filter(|(fields, _)| fields.contains("slack_question_unreadable"))
+        .filter(|(fields, _)| fields.contains("slack.question.unreadable"))
         .collect();
     assert_eq!(unreadable.len(), 4, "{unreadable:?}");
     for (fields, parent) in &unreadable {

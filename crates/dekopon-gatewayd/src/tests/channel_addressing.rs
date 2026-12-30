@@ -48,8 +48,10 @@ fn unrouted_channel(text: &str) -> InboundMessage {
 }
 
 fn unrouted_info(capture: &dekopon_test_support::CaptureLayer) -> dekopon_test_support::Record {
-    let mut records =
-        capture.events_where("dekopon_gatewayd", &[("event", "gateway_message_ignored")]);
+    let mut records = capture.events_where(
+        "dekopon_gatewayd",
+        &[("message", "gateway.message.ignored")],
+    );
     assert_eq!(records.len(), 1, "one ignored-message record");
     let record = records.pop().expect("ignored-message record");
     assert!(matches!(
@@ -116,8 +118,10 @@ async fn an_unaddressed_unrouted_channel_message_stays_at_debug() {
         inbound.addressed = addressed;
         let (capture, sessions) = dispatch_notice(inbound).await;
         assert_eq!(sessions, 0);
-        let records =
-            capture.events_where("dekopon_gatewayd", &[("event", "gateway_message_ignored")]);
+        let records = capture.events_where(
+            "dekopon_gatewayd",
+            &[("message", "gateway.message.ignored")],
+        );
         assert_eq!(records.len(), 1);
         assert!(matches!(
             records[0],
@@ -135,7 +139,10 @@ async fn a_routed_mention_still_starts_a_session_without_an_ignored_record() {
     assert_eq!(sessions, 1);
     assert!(
         capture
-            .events_where("dekopon_gatewayd", &[("event", "gateway_message_ignored")])
+            .events_where(
+                "dekopon_gatewayd",
+                &[("message", "gateway.message.ignored")]
+            )
             .is_empty()
     );
 }

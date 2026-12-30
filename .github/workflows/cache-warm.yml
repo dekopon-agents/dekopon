@@ -166,13 +166,14 @@ jobs:
         run: cargo test --workspace --all-features --locked --no-run
 
   release-dependencies:
-    name: warm release dependencies (${{ matrix.target }})
+    name: warm release dependencies (${{ matrix.platform.target }}${{ matrix.suffix }})
     if: github.ref == 'refs/heads/main'
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
+        suffix: ["", "-wasmtime-optimization"]
+        platform:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
@@ -185,18 +186,31 @@ jobs:
       - name: Install target toolchain
         run: |
           rustup toolchain install
-          rustup target add ${{ matrix.target }}
+          rustup target add ${{ matrix.platform.target }}
       # Match release.yml's native runner, action, shared key, toolchain and build flags.
       # No sccache wrapper here: release artifact builds do not use one either.
       - name: Cache Linux release dependencies
         id: release-dependency-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: linux-release-v1-${{ matrix.target }}
+          shared-key: linux-release-v1-${{ matrix.platform.target }}${{ matrix.suffix }}
           cache-workspace-crates: "false"
           cache-bin: "false"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Build only: no tests, provider downloads, packaging, signing or publication.
       - name: Warm release CLI dependencies
-        if: steps.release-dependency-cache.outputs.cache-hit != 'true'
-        run: cargo build --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console --target ${{ matrix.target }}
+        if: matrix.suffix == '' && steps.release-dependency-cache.outputs.cache-hit != 'true'
+        run: cargo build --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console --target ${{ matrix.platform.target }}
+      - name: Warm optimized release CLI dependencies
+        if: matrix.suffix != '' && steps.release-dependency-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.platform.target }}
+        run: |
+          set -euo pipefail
+          python3 -B .github/scripts/optimized_lock.py
+          cp .cargo/wasmtime-optimization.lock Cargo.lock
+          spec=$(python3 -c 'import tomllib; p = tomllib.load(open(".cargo/wasmtime-optimization.toml", "rb"))["patch"]["crates-io"]["wasmtime"]; print("git+" + p["git"] + "?rev=" + p["rev"] + "#wasmtime")')
+          cargo --config .cargo/wasmtime-optimization.toml tree --locked -p "$spec"
+          cargo --config .cargo/wasmtime-optimization.toml build --release --locked \
+            -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console --target "$TARGET"

@@ -245,7 +245,10 @@ fn a_render_failure_records_its_io_cause_once() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["fields"]["event"], "shell_command_stdout_failed");
+    assert_eq!(
+        events[0]["fields"]["message"],
+        "shell.command.stdout.failed"
+    );
     assert_eq!(events[0]["fields"]["error.type"], "broken pipe");
     assert_eq!(events[0]["fields"]["errno"], 32);
 }

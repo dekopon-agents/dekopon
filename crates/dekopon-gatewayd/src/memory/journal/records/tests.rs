@@ -918,7 +918,10 @@ fn arrival_entries_and_lines_survive_the_horizon_sweep_and_the_cap() {
     journal.maintain(STEM, now, 1, &mut |_| {});
     assert_eq!(raw_of(&journal), (1, arrived, lines, body));
     let expired: Vec<_> = capture
-        .events_where("dekopon_gatewayd", &[("event", "gateway_journal_expired")])
+        .events_where(
+            "dekopon_gatewayd",
+            &[("message", "gateway.journal.expired")],
+        )
         .iter()
         .map(|record| {
             (

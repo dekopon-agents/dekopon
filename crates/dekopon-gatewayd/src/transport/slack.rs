@@ -414,7 +414,7 @@ impl SlackTransport {
             if let Some(parent) = first.trace
                 && let Err(error) = dekopon_telemetry::parent_remote(received, parent)
             {
-                tracing::debug!(%error, "failed to join Slack receipt trace");
+                tracing::debug!(name: "gateway.slack.receipt.trace.join.failed", %error, detail = "failed to join Slack receipt trace", "gateway.slack.receipt.trace.join.failed");
             }
             return Some(first.observation.clone());
         }
@@ -619,7 +619,7 @@ impl SlackTransport {
         {
             Ok(body) => body,
             Err(error) => {
-                tracing::debug!(event = "gateway_follow_reaction_ignored", cause = "message-unresolved", error = %error, "gateway.follow.reaction.ignored");
+                tracing::debug!(name: "gateway.follow.reaction.ignored", cause = "message-unresolved", error = %error, "gateway.follow.reaction.ignored");
                 return Ok(());
             }
         };
@@ -1197,7 +1197,7 @@ impl ChannelKindLookupError {
             return;
         }
         tracing::debug!(
-            event = "gateway_conversation_unresolved",
+            name: "gateway.conversation.unresolved",
             transport = "slack",
             cause,
             cause_type,
@@ -2065,7 +2065,7 @@ impl ChatHistory for SlackReplier {
             .await?
         {
             tracing::info!(
-                event = "gateway_room_move_listing_capped",
+                name: "gateway.room.move.listing.capped",
                 reason = %reason,
                 "gateway.room.move.listing.capped"
             );
@@ -5091,7 +5091,7 @@ mod driver_tests {
             .records()
             .into_iter()
             .filter(|record| {
-                record.field("event") == Some("gateway_progress_degraded")
+                record.field("message") == Some("gateway.progress.degraded")
                     && record.field("surface") == Some("reaction")
             })
             .collect();
@@ -5359,7 +5359,7 @@ mod driver_tests {
             );
             let failed = capture.events_where(
                 "dekopon_gatewayd",
-                &[("event", "gateway_reply_attachment_failed")],
+                &[("message", "gateway.reply.attachment.failed")],
             );
             assert_eq!(
                 failed
@@ -6488,7 +6488,7 @@ mod driver_tests {
             assert!(first.is_none(), "{status} {code}");
             let drops = capture.events_where(
                 "dekopon_gatewayd::transport::slack",
-                &[("event", "gateway_conversation_unresolved")],
+                &[("message", "gateway.conversation.unresolved")],
             );
             assert_eq!(drops.len(), 1);
             assert!(matches!(
@@ -6576,7 +6576,7 @@ mod driver_tests {
             assert!(routed.is_none(), "{code}");
             let drops = capture.events_where(
                 "dekopon_gatewayd::transport::slack",
-                &[("event", "gateway_conversation_unresolved")],
+                &[("message", "gateway.conversation.unresolved")],
             );
             assert_eq!(drops.len(), 1, "{code}");
             assert_eq!(drops[0].field("slack.error"), Some(logged));
@@ -6875,7 +6875,7 @@ mod driver_tests {
             assert_eq!(posts[1]["blocks"][0]["text"], text.as_str());
             let refused = capture.events_where(
                 "dekopon_gatewayd::transport::slack",
-                &[("event", "gateway_slack_table_refused")],
+                &[("message", "gateway.slack.table.refused")],
             );
             assert_eq!(refused.len(), 1);
             assert_eq!(refused[0].field("slack.error"), Some(logged));
@@ -6897,7 +6897,7 @@ mod driver_tests {
             });
             let waits = async {
                 for _ in 1..tries {
-                    let limited = &[("event", "gateway_reply_rate_limited")];
+                    let limited = &[("message", "gateway.reply.rate.limited")];
                     crate::tests::wait_for_events(&capture, limited, 1).await;
                     crate::tests::step_clock(super::DEFAULT_PROGRESS_COOLDOWN).await;
                 }
@@ -7111,13 +7111,13 @@ mod driver_tests {
                 .count();
             assert_eq!(uploads, 2, "{code}: each file once");
             let events = |event| {
-                capture.events_where("dekopon_gatewayd::transport::slack", &[("event", event)])
+                capture.events_where("dekopon_gatewayd::transport::slack", &[("message", event)])
             };
             assert!(
-                events("gateway_reply_attachment_failed").is_empty(),
+                events("gateway.reply.attachment.failed").is_empty(),
                 "{code}"
             );
-            let apart = events("gateway_slack_share_text_refused");
+            let apart = events("gateway.slack.share.text.refused");
             assert_eq!(apart.len(), 1, "{code}");
             assert_eq!(apart[0].field("slack.error"), Some(code));
         }
@@ -7218,7 +7218,7 @@ mod driver_tests {
             let failures = capture.events_where(
                 "dekopon_gatewayd::transport::slack",
                 &[
-                    ("event", "gateway_slack_post_failed"),
+                    ("message", "gateway.slack.post.failed"),
                     ("error.type", "answer-stopped"),
                 ],
             );
@@ -7488,7 +7488,7 @@ mod driver_tests {
         );
         let chosen = capture.events_where(
             "dekopon_gatewayd::transport::slack",
-            &[("event", "gateway_slack_answer_plain")],
+            &[("message", "gateway.slack.answer.plain")],
         );
         assert_eq!(chosen.len(), 1);
         assert_eq!(chosen[0].field("error.type"), Some("table-limits"));
@@ -7558,7 +7558,7 @@ mod driver_tests {
         assert_eq!(received.trim_end(), text.trim_end());
         let fallback = capture.events_where(
             "dekopon_gatewayd::transport::slack",
-            &[("event", "gateway_slack_answer_plain")],
+            &[("message", "gateway.slack.answer.plain")],
         );
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].field("error.type"), Some("refused"));
@@ -7594,7 +7594,7 @@ mod driver_tests {
         assert!(log.contains("[19 bytes of remote text]"), "{log}");
     }
 
-    const RETRIED: &[(&str, &str)] = &[("event", "gateway_slack_post_retried")];
+    const RETRIED: &[(&str, &str)] = &[("message", "gateway.slack.post.retried")];
 
     #[tokio::test]
     async fn a_post_that_never_reached_slack_is_tried_again() {
@@ -7617,7 +7617,7 @@ mod driver_tests {
         assert_eq!(answer_posts(&mock).len(), 1);
         let retried = capture.events_where(
             "dekopon_gatewayd::transport::slack",
-            &[("event", "gateway_slack_post_retried")],
+            &[("message", "gateway.slack.post.retried")],
         );
         assert_eq!(retried.len(), 2);
     }
@@ -7642,7 +7642,7 @@ mod driver_tests {
         assert_eq!(error.category(), "request");
         let retried = capture.events_where(
             "dekopon_gatewayd::transport::slack",
-            &[("event", "gateway_slack_post_retried")],
+            &[("message", "gateway.slack.post.retried")],
         );
         assert_eq!(retried.len(), 2);
     }
@@ -7656,7 +7656,7 @@ mod driver_tests {
             while retries
                 .events_where(
                     "dekopon_gatewayd::transport::slack",
-                    &[("event", "gateway_slack_post_retried")],
+                    &[("message", "gateway.slack.post.retried")],
                 )
                 .is_empty()
             {
@@ -7674,7 +7674,7 @@ mod driver_tests {
         assert!(matches!(sent, Err(TransportError::AnswerStopped)));
         let retried = capture.events_where(
             "dekopon_gatewayd::transport::slack",
-            &[("event", "gateway_slack_post_retried")],
+            &[("message", "gateway.slack.post.retried")],
         );
         assert_eq!(retried.len(), 1);
     }
@@ -7723,7 +7723,7 @@ mod driver_tests {
                 capture
                     .text()
                     .lines()
-                    .all(|line| !line.contains("gateway_slack_post_retried"))
+                    .all(|line| !line.contains("gateway.slack.post.retried"))
             );
         }
     }

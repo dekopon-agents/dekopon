@@ -229,13 +229,13 @@ async fn a_transport_refused_at_boot_leaves_the_gateway_running_for_the_other() 
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("event", event), ("transport", transport)],
+                &[("message", event), ("transport", transport)],
             )
             .is_empty()
     };
     let settled = async {
-        while unseen("gateway_transport_down", "refused")
-            || unseen("gateway_transport_connected", "healthy")
+        while unseen("gateway.transport.down", "refused")
+            || unseen("gateway.transport.connected", "healthy")
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

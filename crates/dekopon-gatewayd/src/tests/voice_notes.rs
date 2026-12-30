@@ -580,7 +580,7 @@ async fn a_failed_listening_call_is_the_tools_error_and_the_turn_goes_on() {
             "{result}"
         );
         assert!(asked.iter().all(|request| audio_parts(request).is_empty()));
-        assert!(capture.text().contains("agent_asset_listen_failed"));
+        assert!(capture.text().contains("agent.asset.listen.failed"));
         ear.peer.finish().await;
     }
 }

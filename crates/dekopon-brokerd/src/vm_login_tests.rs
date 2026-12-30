@@ -214,7 +214,10 @@ async fn one_agents_vm_commands_carry_the_documented_claude_login_and_anothers_d
     assert_eq!(result.result.error.as_deref(), Some("egress-invalid-token"));
     let detail = result.result.detail.as_ref().expect("a sentence");
     assert_eq!(detail.message, OPERATOR);
-    let named = [("event", "broker_egress_push_failed"), ("profile", CLAUDE)];
+    let named = [
+        ("message", "broker.egress.push.failed"),
+        ("profile", CLAUDE),
+    ];
     assert_eq!(captured.events_where("dekopon_broker", &named).len(), 1);
     seen.push_str(&format!("{result:?}{output}"));
 
@@ -241,14 +244,14 @@ async fn a_failed_vm_login_names_the_secret_that_failed_and_not_the_one_beside_i
             "profile-missing",
             "claude",
             None,
-            "broker_secret_resolution_failed",
+            "broker.secret.resolution.failed",
             CLAUDE,
         ),
         (
             "runner-short",
             "vm-runner",
             Some("made-up"),
-            "broker_secret_credential_failed",
+            "broker.secret.credential.failed",
             RUNNER,
         ),
     ] {
@@ -260,7 +263,7 @@ async fn a_failed_vm_login_names_the_secret_that_failed_and_not_the_one_beside_i
         let (result, _) = exec(&broker, &authority, "builder", id, None).await;
         assert_eq!(result.result.outcome, InvocationOutcome::Failed);
         assert_eq!(result.result.detail.expect("a sentence").message, OPERATOR);
-        let events = captured.events_where("dekopon_broker", &[("event", event)]);
+        let events = captured.events_where("dekopon_broker", &[("message", event)]);
         assert_eq!(events.len(), 1, "{id}: {}", captured.text());
         assert_eq!(events[0].field("secret"), Some(blamed));
         login.write(file, &before);

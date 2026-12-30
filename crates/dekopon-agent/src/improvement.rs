@@ -172,6 +172,7 @@ pub(crate) fn suggest_improvement_into(
     }
     let index = suggestions.len() + 1;
     tracing::info!(
+        name: "agent.improvement.suggested",
         target: "dekopon_agent::audit",
         {
             audit.event = "agent.improvement.suggested",
@@ -198,6 +199,7 @@ pub(crate) fn suggest_improvement_into(
 fn refuse(model_turn: u32, call_id: &str, reason: &'static str) {
     tracing::Span::current().record("error.type", reason);
     tracing::info!(
+        name: "agent.improvement.refused",
         target: "dekopon_agent::audit",
         {
             audit.event = "agent.improvement.refused",

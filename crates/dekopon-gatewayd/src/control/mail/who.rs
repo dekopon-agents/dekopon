@@ -160,7 +160,7 @@ pub(in crate::control) async fn who(
     } = match decode(&bytes) {
         Ok(sends) => sends,
         Err(error) => {
-            tracing::debug!(%error, "gateway.mail.who.invalid");
+            tracing::debug!(name: "gateway.mail.who.invalid", %error, "gateway.mail.who.invalid");
             return usage(
                 r#"send {"samePerson": request, "across": request}, each {"capability", "method", "url", "headers", "body"}"#,
             );
@@ -206,7 +206,7 @@ pub(in crate::control) async fn who(
         }
     };
     tracing::info!(
-        event = "gateway_mail_who",
+        name: "gateway.mail.who",
         invocation = %invocation,
         mail.from = %from,
         asked = candidates.len(),

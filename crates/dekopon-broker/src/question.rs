@@ -78,7 +78,7 @@ impl Broker {
                         Ok(()) => true,
                         Err(error) => {
                             tracing::debug!(
-                                event = "broker_request_would_not_pass",
+                                name: "broker.request.would.not.pass",
                                 invocation = %invocation,
                                 capability = %capability,
                                 secret = rules.secret.map(|grant| grant.secret.as_str()),
@@ -92,7 +92,7 @@ impl Broker {
             })
             .collect::<Vec<_>>();
         tracing::info!(
-            event = "broker_requests_asked",
+            name: "broker.requests.asked",
             invocation = %invocation,
             capability = %capability,
             provider = %provider,

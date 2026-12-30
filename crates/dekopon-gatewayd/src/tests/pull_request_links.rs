@@ -78,13 +78,12 @@ async fn refused_ambient_link_then_mention(
         )
         .await;
         assert_eq!(http.calls(), before);
-        let rejections =
-            capture.events_where("dekopon_gatewayd", &[("event", "gateway_session_rejected")]);
-        assert_eq!(rejections.len(), 1);
-        assert_eq!(
-            rejections[0].field("message"),
-            Some("gateway.session.rejected")
+        let rejections = capture.events_where(
+            "dekopon_gatewayd",
+            &[("message", "gateway.session.rejected")],
         );
+        assert_eq!(rejections.len(), 1);
+        assert_eq!(rejections[0].field("event"), None);
         assert_eq!(rejections[0].field("reason"), Some(reason));
         assert_eq!(
             rejections[0].field("admission.trigger"),
@@ -111,8 +110,10 @@ async fn refused_ambient_link_then_mention(
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0]["thread_ts"], "1700000000.000002");
         assert_eq!(posts[0]["text"], reply);
-        let rejections =
-            capture.events_where("dekopon_gatewayd", &[("event", "gateway_session_rejected")]);
+        let rejections = capture.events_where(
+            "dekopon_gatewayd",
+            &[("message", "gateway.session.rejected")],
+        );
         assert_eq!(rejections.len(), 2);
         assert_eq!(rejections[1].field("admission.trigger"), None);
         assert_eq!(models.requests(), 0);
