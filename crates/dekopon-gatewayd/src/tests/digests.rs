@@ -306,7 +306,7 @@ fn personal_subscription_space_watch_and_digest_rows_restore_distinctly() {
 #[tokio::test]
 async fn a_digest_decline_sends_no_slack_http_requests() {
     let directory = temporary();
-    let (broker, _observed) = host_stub_broker(
+    let (broker, mut observed) = host_stub_broker(
         directory.path(),
         vec![ResponseEnvelope::chat_capabilities(
             vec![capability("cli-probe.upper")],
@@ -333,6 +333,14 @@ async fn a_digest_decline_sends_no_slack_http_requests() {
     bound.transport = message.transport.clone();
     run_session(running, bound, message, transport.driver()).await;
     assert_eq!(models.requests(), 1);
+    let BrokerRequest::Capabilities {
+        attestation: Some(caller),
+        ..
+    } = observed.try_recv().unwrap().request
+    else {
+        panic!("expected caller")
+    };
+    assert_eq!(*models.callers.lock(), [caller]);
     assert!(http.calls().is_empty());
 }
 

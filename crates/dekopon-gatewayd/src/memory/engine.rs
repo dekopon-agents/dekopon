@@ -661,7 +661,10 @@ fn summarize(
         Some(SummaryInput::Image { .. } | SummaryInput::Binary { .. } | SummaryInput::Text(_))
         | None => {}
     }
-    let client = match resources.models.client_bound(model, runtime, cancel) {
+    let client = match resources
+        .models
+        .client_bound(model, runtime, cancel, plan.claim.as_ref())
+    {
         Ok(client) => client,
         Err(error) => {
             return fail(

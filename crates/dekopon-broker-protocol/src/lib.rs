@@ -26,6 +26,7 @@ pub use dekopon_capability::{
 };
 pub use dekopon_core::{CallUsage, ProviderFailureDetail};
 
+pub mod aws;
 mod conversation;
 #[cfg(unix)]
 mod descriptor;
@@ -612,6 +613,13 @@ impl RequestEnvelope {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "operation", deny_unknown_fields, rename_all = "camelCase")]
 pub enum BrokerRequest {
+    SignAwsPost {
+        attestation: Attestation,
+        #[serde(rename = "traceParent")]
+        trace_parent: TraceParent,
+        target: aws::AwsTarget,
+        sha256: [u8; 32],
+    },
     ResolveWriter {
         writer: AttestedSubject,
         #[serde(rename = "traceParent")]
@@ -770,6 +778,7 @@ impl BrokerRequest {
             | Self::SpoolOutput { .. }
             | Self::UpcallResult { .. }
             | Self::ResolveWriter { .. }
+            | Self::SignAwsPost { .. }
             | Self::WouldPass { .. }
             | Self::ObserveGeneration => Ok(()),
         }
@@ -1202,6 +1211,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1218,6 +1228,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1234,6 +1245,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1252,6 +1264,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1268,6 +1281,7 @@ impl ResponseEnvelope {
             | BrokerResponse::Error { .. }
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => {}
         }
@@ -1400,6 +1414,7 @@ impl ResponseEnvelope {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", deny_unknown_fields, rename_all = "camelCase")]
 pub enum BrokerResponse {
+    AwsPost(Result<aws::AwsHeaders, aws::AwsRefusal>),
     Writer {
         resolution: WriterResolution,
     },
@@ -1963,6 +1978,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }?;
@@ -2033,6 +2049,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
@@ -2097,6 +2114,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
@@ -2132,6 +2150,7 @@ impl BrokerClient {
                 | BrokerResponse::Error { .. }
                 | BrokerResponse::Spools { .. }
                 | BrokerResponse::Writer { .. }
+                | BrokerResponse::AwsPost(_)
                 | BrokerResponse::WouldPass { .. }
                 | BrokerResponse::Generation(_)) => return Ok((response, descriptors)),
             };
@@ -2186,6 +2205,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
@@ -2233,6 +2253,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
         }
@@ -2252,6 +2273,7 @@ impl BrokerClient {
             BrokerResponse::Spools { entries } => Ok(entries),
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
             BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
@@ -2278,7 +2300,40 @@ impl BrokerClient {
         {
             BrokerResponse::Writer { resolution } => Ok(resolution),
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
-            BrokerResponse::WouldPass { .. }
+            BrokerResponse::AwsPost(_)
+            | BrokerResponse::WouldPass { .. }
+            | BrokerResponse::Ran { .. }
+            | BrokerResponse::Capabilities { .. }
+            | BrokerResponse::Invocation { .. }
+            | BrokerResponse::Upcall { .. }
+            | BrokerResponse::Spools { .. }
+            | BrokerResponse::Generation(_) => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    pub async fn sign_aws_post(
+        &self,
+        attestation: &Attestation,
+        trace_parent: TraceParent,
+        target: aws::AwsTarget,
+        sha256: [u8; 32],
+    ) -> Result<Result<aws::AwsHeaders, aws::AwsRefusal>, ClientError> {
+        match self
+            .exchange(RequestEnvelope {
+                api_version: ProtocolVersion::V1Alpha2,
+                request: BrokerRequest::SignAwsPost {
+                    attestation: attestation.clone(),
+                    trace_parent,
+                    target,
+                    sha256,
+                },
+            })
+            .await?
+        {
+            BrokerResponse::AwsPost(result) => Ok(result),
+            BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
+            BrokerResponse::Writer { .. }
+            | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
             | BrokerResponse::Invocation { .. }
@@ -2311,6 +2366,7 @@ impl BrokerClient {
             BrokerResponse::WouldPass { passes } if passes.len() == asked => Ok(passes),
             BrokerResponse::Error { code, message } => Err(ClientError::Remote { code, message }),
             BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. }
             | BrokerResponse::Ran { .. }
             | BrokerResponse::Capabilities { .. }
@@ -2337,6 +2393,7 @@ impl BrokerClient {
             | BrokerResponse::Upcall { .. }
             | BrokerResponse::Spools { .. }
             | BrokerResponse::Writer { .. }
+            | BrokerResponse::AwsPost(_)
             | BrokerResponse::WouldPass { .. } => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -2528,6 +2585,7 @@ fn validate_response_descriptors(
         }
         | BrokerResponse::Spools { .. }
         | BrokerResponse::Writer { .. }
+        | BrokerResponse::AwsPost(_)
         | BrokerResponse::WouldPass { .. }
         | BrokerResponse::Error { .. }
         | BrokerResponse::Generation { .. } => 0,

@@ -332,7 +332,7 @@ impl Children {
         }
         let models = Arc::clone(&self.models);
         let metering = Arc::clone(&self.metering);
-        let model_runtime = tokio::runtime::Handle::current();
+        let rt = tokio::runtime::Handle::current();
         let span = tracing::Span::current();
         if let Some(progress) = &parent.origin.progress {
             progress.child_started(config.name());
@@ -352,8 +352,9 @@ impl Children {
                     // A stopped helper's last call reports after its caller has given up, so its thread holds this.
                     let active = helper;
                     span.in_scope(|| {
+                        let claim = owner.claim.as_ref();
                         let model = models
-                            .client_bound(&config, model_runtime, child.model_watch())
+                            .client_bound(&config, rt, child.model_watch(), claim)
                             .map_err(failed)?;
                         let model = ChatProviderGovernor::wrap(
                             model,
@@ -590,6 +591,7 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     pub(crate) struct Script {
+        callers: Mutex<Vec<Attestation>>,
         tools: Mutex<Vec<Vec<String>>>,
         pub(crate) descriptions: Mutex<Vec<String>>,
         workspace_notices: Mutex<Vec<usize>>,
@@ -624,6 +626,17 @@ pub(crate) mod tests {
     }
 
     impl ModelFactory for Arc<Script> {
+        fn build_for(
+            &self,
+            model: &Arc<ModelConfig>,
+            runtime: Handle,
+            cancel: watch::Receiver<bool>,
+            claim: Option<&Attestation>,
+        ) -> Result<SharedModel, SessionError> {
+            self.callers.lock().extend(claim.cloned());
+            self.build_bound(model, runtime, cancel)
+        }
+
         fn build_bound(
             &self,
             _model: &Arc<ModelConfig>,
@@ -1013,6 +1026,7 @@ pub(crate) mod tests {
                     | BrokerRequest::CarryWorkspace { .. }
                     | BrokerRequest::ManageSpools { .. }
                     | BrokerRequest::ResolveWriter { .. }
+                    | BrokerRequest::SignAwsPost { .. }
                     | BrokerRequest::WouldPass { .. }
                     | BrokerRequest::SpoolOutput { .. } => None,
                 })
@@ -2455,6 +2469,10 @@ pub(crate) mod tests {
             .await;
 
         assert_eq!(answer.unwrap(), "child answer");
+        assert_eq!(
+            fixture.script.callers.lock().as_slice(),
+            std::slice::from_ref(&parent_claim)
+        );
         let runs = fixture.broker.runs();
         assert_eq!(runs.len(), 1);
         let (attestation, invocation, trace_parent) = &runs[0];

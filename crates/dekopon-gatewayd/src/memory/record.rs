@@ -123,6 +123,8 @@ fn stored_source<'de, D: serde::Deserializer<'de>>(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SummaryPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<dekopon_broker_protocol::Attestation>,
     pub model: String,
     pub parts: Vec<NonZeroU32>,
     pub max_input_bytes: NonZeroU32,

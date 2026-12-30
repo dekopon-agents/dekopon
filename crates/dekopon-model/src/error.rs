@@ -647,6 +647,10 @@ impl FailurePhase {
 
 #[derive(Debug, Error)]
 pub enum AwsAuthError {
+    #[error("broker AWS login failed: {0}")]
+    Refused(dekopon_broker_protocol::aws::AwsRefusal),
+    #[error("could not reach the AWS signer: {0}")]
+    Broker(#[source] Box<dekopon_broker_protocol::ClientError>),
     #[error("AWS credential resolution failed: {0}")]
     Credentials(String),
     #[error("AWS signing parameters: {0}")]
@@ -655,6 +659,58 @@ pub enum AwsAuthError {
     Signing(#[source] aws_sigv4::http_request::SigningError),
     #[error("invalid AWS signing header: {0}")]
     Header(#[source] http::header::InvalidHeaderValue),
+}
+
+impl AwsAuthError {
+    pub fn is_temporary(&self) -> bool {
+        use dekopon_broker_protocol::{
+            ClientError, ERROR_BROKER_STOPPING, ERROR_BROKER_UNAVAILABLE, ERROR_CAPACITY_EXHAUSTED,
+            ProtocolError, aws::AwsRefusal,
+        };
+        match self {
+            Self::Refused(AwsRefusal::Timeout | AwsRefusal::Unavailable) => true,
+            Self::Broker(error) => match error.as_ref() {
+                ClientError::Remote { code, .. } => matches!(
+                    code.as_str(),
+                    ERROR_CAPACITY_EXHAUSTED | ERROR_BROKER_UNAVAILABLE | ERROR_BROKER_STOPPING
+                ),
+                ClientError::ConnectTimeout
+                | ClientError::Protocol {
+                    source: ProtocolError::Timeout | ProtocolError::Io { .. },
+                    ..
+                } => true,
+                ClientError::SocketMetadata { .. } | ClientError::Connect { .. }
+                    if error.is_absent_broker() =>
+                {
+                    true
+                }
+                ClientError::Connect { source } | ClientError::PeerCredentials { source } => {
+                    matches!(
+                        source.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::NotConnected
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                    )
+                }
+                ClientError::SocketMetadata { .. }
+                | ClientError::UnsafeSocket
+                | ClientError::ServerIdentity { .. }
+                | ClientError::Limits(_)
+                | ClientError::Protocol { .. }
+                | ClientError::SessionRefused(_)
+                | ClientError::MalformedRefusal { .. }
+                | ClientError::UnexpectedResponse => false,
+            },
+            Self::Refused(_)
+            | Self::Credentials(_)
+            | Self::SigningParameters(_)
+            | Self::Signing(_)
+            | Self::Header(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Error)]

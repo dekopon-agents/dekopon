@@ -45,9 +45,13 @@ pub(crate) struct Deferred {
     pub memories: Option<String>,
 }
 
-pub(crate) fn plan(route: &BoundRoute) -> Option<SummaryPlan> {
+pub(crate) fn plan(
+    route: &BoundRoute,
+    claim: Option<&dekopon_broker_protocol::Attestation>,
+) -> Option<SummaryPlan> {
     let summaries = route.memory_knobs.as_ref()?.summaries.as_ref()?;
     Some(SummaryPlan {
+        claim: claim.cloned(),
         model: match &summaries.model {
             SummaryModel::Route => route.model.name().to_owned(),
             SummaryModel::Named(name) => name.clone(),
@@ -61,7 +65,7 @@ pub(crate) fn report_policy(route: &BoundRoute) {
     let Some(knobs) = route.memory_knobs.as_ref() else {
         return;
     };
-    let summaries = plan(route);
+    let summaries = plan(route, None);
     tracing::info!(
         name: "gateway.memory.policy",
         { memory.hot_turns = knobs.hot_turns.get(),

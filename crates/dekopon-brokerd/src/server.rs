@@ -573,7 +573,10 @@ async fn handle(
             .await
             .map_err(ConnectionError::Write);
     }
-    if matches!(request.request, BrokerRequest::WouldPass { .. }) && !peer.is_reconciliation_owner()
+    if matches!(
+        request.request,
+        BrokerRequest::WouldPass { .. } | BrokerRequest::SignAwsPost { .. }
+    ) && !peer.is_reconciliation_owner()
     {
         dekopon_core::warn_event!(
             event: "broker_question_refused",
@@ -1084,6 +1087,38 @@ async fn handle(
                 Err(error) => ResponseEnvelope::error(carry_error_code(&error), error.to_string()),
             }
         }
+        BrokerRequest::SignAwsPost {
+            attestation,
+            trace_parent,
+            target,
+            sha256,
+        } => {
+            if !claim_is_valid(Some(&attestation), None) {
+                return refuse_invalid_claim(&mut stream, limits).await;
+            }
+            let span = tracing::info_span!("broker.aws.sign", subject = %attestation.subjects, agent = %attestation.agent, secret = %target.login, server.address = %target.host, url.path = %target.path, otel.status_code = tracing::field::Empty, error.cause = tracing::field::Empty);
+            adopt_trace_parent(&span, trace_parent);
+            let signing = broker.sign_aws_post(
+                (context, peer.attestor.as_ref()),
+                &attestation,
+                trace_parent,
+                (&target, sha256),
+                limits.io_timeout,
+            );
+            let result = tokio::select! {
+                () = stream.peer_disconnected() => return Ok(()),
+                () = call.spent() => return Ok(()),
+                result = signing.instrument(span.clone()) => result,
+            };
+            if let Err(error) = &result {
+                span.record("error.cause", tracing::field::display(error));
+                SpanOutcome::Failed.record(&span);
+            }
+            ResponseEnvelope {
+                api_version: ProtocolVersion::V1Alpha2,
+                response: dekopon_broker_protocol::BrokerResponse::AwsPost(result),
+            }
+        }
         BrokerRequest::WouldPass {
             attestation,
             trace_parent,
@@ -1327,6 +1362,7 @@ impl Upcaller<'_> {
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::ResolveWriter { .. }
+            | BrokerRequest::SignAwsPost { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::ObserveGeneration => Err(UpcallError::UnexpectedRequest),
         }
@@ -1490,6 +1526,7 @@ impl ReceivedRequest {
             | BrokerRequest::CarryWorkspace { .. }
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::ResolveWriter { .. }
+            | BrokerRequest::SignAwsPost { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::ObserveGeneration => {

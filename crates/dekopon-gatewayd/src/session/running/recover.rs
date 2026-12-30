@@ -788,7 +788,12 @@ impl Start<'_> {
                 grant: &saving.grant,
                 captured: saving.captured,
                 room_message: saving.room_message,
-                plan: route.and_then(crate::memory::generation::plan),
+                plan: route.and_then(|route| {
+                    crate::memory::generation::plan(
+                        route,
+                        cut.opening.history.as_ref().and_then(|h| h.claim.as_ref()),
+                    )
+                }),
                 attachments: route
                     .and_then(|route| route.memory_knobs.as_ref()?.summaries.as_ref())
                     .map_or_default(|summaries| summaries.attachments),

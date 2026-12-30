@@ -2999,8 +2999,8 @@ async fn every_cumulative_copy_goes_through_one_counted_site_once_per_render_and
 #[test]
 fn stopped_turns_keep_specific_model_failures_and_the_default_reply() {
     use dekopon_model::error::{
-        AuthError, InferenceError, ProtocolFailure, ProviderFailure, RateLimitError, RequestError,
-        TransportFailure,
+        AuthError, AwsAuthError, InferenceError, ProtocolFailure, ProviderFailure, RateLimitError,
+        RequestError, TransportFailure,
     };
     use dekopon_model_token_governor::{MeterKind, Refusal, Retry, Tokens};
 
@@ -3027,7 +3027,35 @@ fn stopped_turns_keep_specific_model_failures_and_the_default_reply() {
         let cause = StopCause::model(&error);
         assert_eq!(cause.line(), FAILURE_REPLY);
     }
+    use dekopon_broker_protocol::aws::AwsRefusal;
+    for reason in [
+        AwsRefusal::Host,
+        AwsRefusal::Agent,
+        AwsRefusal::Path,
+        AwsRefusal::Region,
+        AwsRefusal::Service,
+        AwsRefusal::Refused,
+        AwsRefusal::Invalid,
+        AwsRefusal::Unavailable,
+        AwsRefusal::Timeout,
+    ] {
+        let error = InferenceError::Authentication(AuthError::Aws(AwsAuthError::Refused(reason)));
+        assert_eq!(StopCause::model(&error).line(), reason.advice());
+    }
+    let broker = |error| {
+        StopCause::model(&InferenceError::Authentication(AuthError::Aws(
+            AwsAuthError::Broker(Box::new(error)),
+        )))
+    };
     for (cause, expected) in [
+        (
+            broker(dekopon_broker_protocol::ClientError::ConnectTimeout),
+            "Stopped: I couldn't get a signature from the broker. Try again in a few minutes. Anything I already did was not undone.",
+        ),
+        (
+            broker(dekopon_broker_protocol::ClientError::UnsafeSocket),
+            "Stopped: the broker couldn't sign my model request. Ask the operator to check the broker connection and permissions.",
+        ),
         (
             StopCause::model(&InferenceError::Provider(declined)),
             MODEL_DECLINED_REPLY,

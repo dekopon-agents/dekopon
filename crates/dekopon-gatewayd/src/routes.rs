@@ -90,7 +90,7 @@ impl BoundRoute {
             .map_or(std::slice::from_ref(&self.model), |chain| &chain.steps)
     }
 
-    fn binds(&self, model: &str) -> bool {
+    pub(crate) fn binds(&self, model: &str) -> bool {
         self.bound_models().any(|bound| bound.name() == model)
     }
 

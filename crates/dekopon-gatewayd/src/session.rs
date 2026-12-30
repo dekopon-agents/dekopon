@@ -171,12 +171,29 @@ pub(crate) trait ModelFactory: Send + Sync {
         cancel: tokio::sync::watch::Receiver<bool>,
     ) -> Result<SharedModel, SessionError>;
 
+    fn build_for(
+        &self,
+        model: &Arc<ModelConfig>,
+        runtime: tokio::runtime::Handle,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        _claim: Option<&dekopon_broker_protocol::Attestation>,
+    ) -> Result<SharedModel, SessionError> {
+        self.build_bound(model, runtime, cancel)
+    }
     fn retire(&self) {}
 }
 
 type BoundClients = HashMap<usize, (std::sync::Weak<ModelConfig>, Arc<ModelClient>)>;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BEDROCK_LOOPBACK: String;
+}
+
 pub(crate) struct ConfiguredModels {
+    #[cfg(test)]
+    bedrock_loopback: Option<String>,
+    broker: Option<dekopon_broker_protocol::BrokerClient>,
     bound_clients: Mutex<BoundClients>,
     active_auth_files: Mutex<BTreeSet<std::path::PathBuf>>,
     chatgpt_credentials:
@@ -186,6 +203,9 @@ pub(crate) struct ConfiguredModels {
 impl Default for ConfiguredModels {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            bedrock_loopback: BEDROCK_LOOPBACK.try_with(Clone::clone).ok(),
+            broker: None,
             bound_clients: Mutex::new("models.clients", HashMap::new()),
             active_auth_files: Mutex::new("models.auth_files", BTreeSet::new()),
             chatgpt_credentials: Mutex::new("models.credentials", HashMap::new()),
@@ -229,6 +249,13 @@ pub(crate) fn model_credential(
 }
 
 impl ConfiguredModels {
+    pub(crate) fn new(broker: &ResolvedBroker) -> Result<Self, ClientError> {
+        Ok(Self {
+            broker: Some(broker.leg_client()?),
+            ..Self::default()
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn credential_owners_for_test(&self) -> usize {
         self.chatgpt_credentials.lock().len()
@@ -320,21 +347,29 @@ impl ConfiguredModels {
             ModelConfig::Bedrock {
                 name,
                 model: id,
+                login,
                 region,
                 timeout_ms,
                 ..
             } => {
                 let token = model_bearer_token_with(model, resolve)?;
-                Ok(Arc::new(ModelClient::Bedrock(
-                    dekopon_model::bedrock::BedrockClient::new(
-                        name,
-                        id,
-                        region,
-                        token,
-                        Duration::from_millis(*timeout_ms),
-                        ca_bundles,
-                    )?,
-                )))
+                let client = dekopon_model::bedrock::BedrockClient::new(
+                    name,
+                    id,
+                    region,
+                    token,
+                    Duration::from_millis(*timeout_ms),
+                    ca_bundles,
+                )?;
+                #[cfg(test)]
+                let client = match self.bedrock_loopback.as_deref() {
+                    Some(origin) => client.with_loopback_endpoint(origin)?,
+                    None => client,
+                };
+                Ok(Arc::new(ModelClient::Bedrock(match login {
+                    Some(login) => client.with_login(login.clone()),
+                    None => client,
+                })))
             }
             ModelConfig::OpenaiCompatible {
                 name,
@@ -433,6 +468,16 @@ impl ModelFactory for ConfiguredModels {
         runtime: tokio::runtime::Handle,
         cancel: tokio::sync::watch::Receiver<bool>,
     ) -> Result<SharedModel, SessionError> {
+        self.build_for(model, runtime, cancel, None)
+    }
+
+    fn build_for(
+        &self,
+        model: &Arc<ModelConfig>,
+        runtime: tokio::runtime::Handle,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        claim: Option<&dekopon_broker_protocol::Attestation>,
+    ) -> Result<SharedModel, SessionError> {
         let key = Arc::as_ptr(model) as usize;
         let cached = self
             .bound_clients
@@ -464,12 +509,22 @@ impl ModelFactory for ConfiguredModels {
                 )
             }
         };
-        Ok(Arc::new(BlockingModel::new(
+        let mut bound = BlockingModel::new(
             client,
             runtime,
             cancel,
             Duration::from_millis(model.timeout_ms()),
-        )))
+        );
+        if let (ModelConfig::Bedrock { login: Some(_), .. }, Some(broker), Some(claim)) =
+            (model.as_ref(), &self.broker, claim)
+        {
+            bound = bound.with_caller(
+                broker.clone(),
+                claim.clone(),
+                dekopon_agent::session_trace_parent(),
+            );
+        }
+        Ok(Arc::new(bound))
     }
 
     fn retire(&self) {
@@ -489,8 +544,9 @@ impl ModelCache {
         model: &Arc<ModelConfig>,
         runtime: tokio::runtime::Handle,
         cancel: tokio::sync::watch::Receiver<bool>,
+        claim: Option<&dekopon_broker_protocol::Attestation>,
     ) -> Result<SharedModel, SessionError> {
-        self.factory.build_bound(model, runtime, cancel)
+        self.factory.build_for(model, runtime, cancel, claim)
     }
 
     pub(crate) fn retire(&self) {
@@ -6067,6 +6123,7 @@ async fn session_turn(
             questions,
         },
     );
+    let model_claim = leg.attestation().cloned();
     let invoker = crate::follow::FollowInvoker::new(
         leg,
         if matches!(
@@ -6160,6 +6217,7 @@ async fn session_turn(
     let keeps_steps =
         memory_journal.is_some() || matches!(message.message_id, MessageId::Github(_));
     let kept = keeps_steps.then(|| running::History {
+        claim: model_claim.clone(),
         stem: memory_stem.clone(),
         granted: granted.clone(),
         cap: capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES),
@@ -6203,13 +6261,19 @@ async fn session_turn(
         .wakes
         .as_ref()
         .and_then(|store| crate::wake::store::NewsAdmission::for_message(store, message, offer));
+    let summary_plan = crate::memory::generation::plan(route, model_claim.as_ref());
     let run = move || {
         let _probe_run = probe_run;
         tracing::dispatcher::with_default(&subscriber, || {
             let _entered = blocking_span.enter();
             let bind = |config: &Arc<ModelConfig>| {
                 models
-                    .client_bound(config, model_runtime.clone(), model_cancel.clone())
+                    .client_bound(
+                        config,
+                        model_runtime.clone(),
+                        model_cancel.clone(),
+                        model_claim.as_ref(),
+                    )
                     .map(|model| {
                         ChatProviderGovernor::wrap(
                             model,
@@ -6546,7 +6610,12 @@ async fn session_turn(
             }
             let listener = listen_model.as_ref().and_then(|config| {
                 models
-                    .client_bound(config, model_runtime.clone(), listen_cancel)
+                    .client_bound(
+                        config,
+                        model_runtime.clone(),
+                        listen_cancel,
+                        model_claim.as_ref(),
+                    )
                     .map(|model| {
                         ChatProviderGovernor::wrap(
                             model,
@@ -6966,7 +7035,7 @@ async fn session_turn(
                         .and_then(|knobs| knobs.summaries.as_ref())
                         .map_or_default(|summaries| summaries.attachments),
                     room_message: source,
-                    plan: crate::memory::generation::plan(route),
+                    plan: summary_plan,
                     recalled,
                 });
             }

@@ -5,6 +5,7 @@ use std::{
 };
 
 use aws_credential_types::Credentials;
+use dekopon_broker_protocol::aws::{AwsHeaders, AwsRefusal, AwsTarget};
 use dekopon_capability::SecretUseGrant;
 use dekopon_concurrency::Mutex;
 use dekopon_core::{AgentId, PrincipalId, ProviderFailureDetail, Redacted, SecretDrn};
@@ -125,6 +126,70 @@ enum Failure {
     Reflected,
 }
 
+impl Failure {
+    fn retryable(&self) -> bool {
+        match self {
+            Failure::Timeout
+            | Failure::Transport(
+                ErrorCode::Connect | ErrorCode::Timeout | ErrorCode::Dns | ErrorCode::Protocol,
+                _,
+            ) => true,
+            Failure::Refused(code, _) if TEMPORARY.contains(code) => true,
+            Failure::Status(status)
+            | Failure::Malformed(_, status)
+            | Failure::Refused(_, status)
+                if status.is_server_error()
+                    || *status == StatusCode::TOO_MANY_REQUESTS
+                    || *status == StatusCode::REQUEST_TIMEOUT =>
+            {
+                true
+            }
+            Failure::Transport(..)
+            | Failure::Status(_)
+            | Failure::Refused(..)
+            | Failure::Oversized
+            | Failure::Malformed(..)
+            | Failure::Encoding(_)
+            | Failure::Xml(_)
+            | Failure::InvalidField(_)
+            | Failure::Absent(_)
+            | Failure::Expiration(_)
+            | Failure::Expired(_)
+            | Failure::Missing
+            | Failure::Invalid(_)
+            | Failure::Reflected => false,
+        }
+    }
+
+    fn gateway(self) -> AwsRefusal {
+        let cause = if let Self::Transport(_, cause) = &self {
+            cause.as_deref()
+        } else {
+            None
+        };
+        dekopon_core::warn_event!(event: "broker_aws_exchange_failed", class: "exchange", error: &self, transport.cause = cause);
+        match self {
+            Self::Timeout
+            | Self::Transport(ErrorCode::Timeout, _)
+            | Self::Status(StatusCode::REQUEST_TIMEOUT) => AwsRefusal::Timeout,
+            ref failure if failure.retryable() => AwsRefusal::Unavailable,
+            Self::Status(_) | Self::Refused(..) => AwsRefusal::Refused,
+            Self::Transport(..)
+            | Self::Oversized
+            | Self::Malformed(..)
+            | Self::Encoding(_)
+            | Self::Xml(_)
+            | Self::InvalidField(_)
+            | Self::Absent(_)
+            | Self::Expiration(_)
+            | Self::Expired(_)
+            | Self::Missing
+            | Self::Invalid(_)
+            | Self::Reflected => AwsRefusal::Invalid,
+        }
+    }
+}
+
 impl From<reqwest::Error> for Failure {
     fn from(error: reqwest::Error) -> Self {
         let error = map_reqwest_error(error);
@@ -199,16 +264,40 @@ impl TokenExchange {
         principal: PrincipalId,
         agent: AgentId,
     ) -> ExchangeLogin {
+        self.for_identity(
+            grant.secret.clone(),
+            grant.binding_id.clone(),
+            principal,
+            agent,
+        )
+    }
+
+    fn for_identity(
+        self: Arc<Self>,
+        secret: SecretDrn,
+        binding: String,
+        principal: PrincipalId,
+        agent: AgentId,
+    ) -> ExchangeLogin {
         ExchangeLogin {
             source: self,
             identity: Identity {
                 principal,
                 agent,
-                secret: grant.secret.clone(),
-                binding: grant.binding_id.clone(),
+                secret,
+                binding,
             },
             used: None,
         }
+    }
+
+    pub fn gateway(
+        self: Arc<Self>,
+        secret: SecretDrn,
+        principal: PrincipalId,
+        agent: AgentId,
+    ) -> ExchangeLogin {
+        self.for_identity(secret, String::new(), principal, agent)
     }
 
     async fn post(
@@ -352,6 +441,11 @@ impl Token {
         let access = field("AccessKeyId")?;
         let secret = field("SecretAccessKey")?;
         let session = field("SessionToken")?;
+        for (name, value) in [("AccessKeyId", access), ("SessionToken", session)] {
+            if value.contains(secret) {
+                return Err(Failure::InvalidField(name));
+            }
+        }
         let expiry = humantime::parse_rfc3339(field("Expiration")?)?;
         let lifetime = expiry
             .duration_since(SystemTime::now())?
@@ -373,7 +467,7 @@ impl Token {
 }
 
 impl ExchangeLogin {
-    pub(super) fn audience(&self) -> String {
+    pub fn audience(&self) -> String {
         self.source.endpoint.origin().ascii_serialization()
     }
 
@@ -384,6 +478,37 @@ impl ExchangeLogin {
         ceilings: &HttpHostCeilings,
         remaining: Duration,
     ) -> Result<Login, HttpError> {
+        self.fetch(subject, ceilings, remaining)
+            .await
+            .map_err(|failure| self.refused(request, failure))
+    }
+
+    pub async fn sign_post(
+        &mut self,
+        subject: &Redacted<String>,
+        ceilings: &HttpHostCeilings,
+        remaining: Duration,
+        target: &AwsTarget,
+        sha256: [u8; 32],
+    ) -> Result<AwsHeaders, AwsRefusal> {
+        let login = self
+            .fetch(subject, ceilings, remaining)
+            .await
+            .map_err(Failure::gateway)?;
+        match login {
+            Login::Role(credentials) => {
+                super::aws::sign_post(target, sha256, credentials.into_inner())
+            }
+            Login::Bearer(_) => Err(AwsRefusal::Role),
+        }
+    }
+
+    async fn fetch(
+        &mut self,
+        subject: &Redacted<String>,
+        ceilings: &HttpHostCeilings,
+        remaining: Duration,
+    ) -> Result<Login, Failure> {
         let cached = self.source.cache.lock().get(&self.identity).cloned();
         let token = match cached {
             Some(current) if Instant::now() < current.renew => current,
@@ -402,8 +527,7 @@ impl ExchangeLogin {
                 .instrument(span.clone())
                 .await
                 .unwrap_or(Err(Failure::Timeout));
-                let fresh =
-                    Arc::new(result.map_err(|failure| self.refused(request, failure, &span))?);
+                let fresh = Arc::new(result.inspect_err(|failure| Self::record(failure, &span))?);
                 let now = Instant::now();
                 let mut cache = self.source.cache.lock();
                 cache.retain(|_, entry| now < entry.renew);
@@ -418,51 +542,23 @@ impl ExchangeLogin {
         Ok(value)
     }
 
-    fn refused(
-        &self,
-        request: &PreparedRequest,
-        failure: Failure,
-        span: &tracing::Span,
-    ) -> HttpError {
+    fn record(failure: &Failure, span: &tracing::Span) {
         span.record("otel.status_code", "error");
-        if let Failure::Malformed(source, _) = &failure {
+        if let Failure::Malformed(source, _) = failure {
             span.record("error.cause", tracing::field::debug(source.classify()));
             span.record("json.line", source.line());
             span.record("json.column", source.column());
         }
-        if let Failure::Invalid(source) = &failure {
+        if let Failure::Invalid(source) = failure {
             span.record("error.cause", tracing::field::display(source));
         }
-        let advice = match &failure {
-            Failure::Timeout
-            | Failure::Transport(
-                ErrorCode::Connect | ErrorCode::Timeout | ErrorCode::Dns | ErrorCode::Protocol,
-                _,
-            ) => "Try again in a few minutes.",
-            Failure::Refused(code, _) if TEMPORARY.contains(code) => "Try again in a few minutes.",
-            Failure::Status(status)
-            | Failure::Malformed(_, status)
-            | Failure::Refused(_, status)
-                if status.is_server_error()
-                    || *status == StatusCode::TOO_MANY_REQUESTS
-                    || *status == StatusCode::REQUEST_TIMEOUT =>
-            {
-                "Try again in a few minutes."
-            }
-            Failure::Transport(..)
-            | Failure::Status(_)
-            | Failure::Refused(..)
-            | Failure::Oversized
-            | Failure::Malformed(..)
-            | Failure::Encoding(_)
-            | Failure::Xml(_)
-            | Failure::InvalidField(_)
-            | Failure::Absent(_)
-            | Failure::Expiration(_)
-            | Failure::Expired(_)
-            | Failure::Missing
-            | Failure::Invalid(_)
-            | Failure::Reflected => "Ask the operator to check this login.",
+    }
+
+    fn refused(&self, request: &PreparedRequest, failure: Failure) -> HttpError {
+        let advice = if failure.retryable() {
+            "Try again in a few minutes."
+        } else {
+            "Ask the operator to check this login."
         };
         let message = format!("{}: {failure}. {advice}", self.identity.secret);
         let mut error = login::refused(

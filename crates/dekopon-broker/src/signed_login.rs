@@ -1,12 +1,19 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use dekopon_broker_host::{AssertionScope, BoundCredential, TokenExchange};
 use dekopon_broker_protocol::{
-    ChatScopeClaim,
+    Attestation, ChatScopeClaim, TraceParent,
+    aws::{AwsHeaders, AwsRefusal, AwsTarget},
     gateway_control::{ConfirmedKey, Scope},
 };
 use dekopon_capability::SecretUseGrant;
-use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, SecretSinkKind, SecretUseForm};
+use dekopon_core::{
+    Actor, AgentId, CapabilityId, InvocationId, SecretDrn, SecretSinkKind, SecretUseForm,
+};
 
 use crate::{AuthenticatedContext, Broker, CONSOLE_SMOKE_TRANSPORT, CredentialFailure};
 
@@ -31,6 +38,20 @@ pub(crate) fn chat_agent(context: &AuthenticatedContext) -> Option<(&ChatScopeCl
         Actor::Agent { agent } => Some((chat, agent)),
         Actor::Human { .. } | Actor::Service { .. } => None,
     }
+}
+
+pub(crate) fn scope(context: &AuthenticatedContext, invocation: &InvocationId) -> Option<Scope> {
+    let (chat, agent) = chat_agent(context)?;
+    Some(Scope {
+        principal: context.principal().clone(),
+        subject: context.attested_subject()?.clone(),
+        agent: agent.clone(),
+        transport: chat.transport.clone(),
+        transport_kind: chat.kind,
+        conversation: chat.conversation.clone(),
+        invocation: invocation.clone(),
+        provider: None,
+    })
 }
 
 impl Broker {
@@ -93,5 +114,123 @@ impl AttestedCaller {
             }
         });
         BoundCredential::attested_bearer(grant, requests, issue, exchange)
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct GatewayAws {
+    pub agents: BTreeSet<AgentId>,
+    pub service: String,
+    pub region: String,
+    pub paths: BTreeSet<String>,
+}
+
+#[derive(Default)]
+pub struct GatewayLogins(BTreeMap<SecretDrn, Option<(GatewayAws, Vec<String>)>>);
+
+impl crate::SecretCatalog {
+    #[must_use]
+    pub fn with_gateway_logins(mut self, logins: GatewayLogins) -> Self {
+        self.gateway_logins = logins;
+        self
+    }
+}
+
+impl GatewayLogins {
+    pub fn register(&mut self, login: SecretDrn, scope: Option<GatewayAws>, hosts: &[String]) {
+        self.0
+            .insert(login, scope.map(|scope| (scope, hosts.to_vec())));
+    }
+
+    pub fn problems(&self, target: &AwsTarget, agent: Option<&AgentId>) -> Vec<AwsRefusal> {
+        let (scope, hosts) = match self.0.get(&target.login) {
+            None => return vec![AwsRefusal::Missing],
+            Some(None) => return vec![AwsRefusal::Role],
+            Some(Some(binding)) => binding,
+        };
+        [
+            (
+                agent.is_some_and(|id| !scope.agents.contains(id)),
+                AwsRefusal::Agent,
+            ),
+            (
+                !hosts
+                    .iter()
+                    .any(|host| host.eq_ignore_ascii_case(&target.host)),
+                AwsRefusal::Host,
+            ),
+            (scope.service != target.service, AwsRefusal::Service),
+            (scope.region != target.region, AwsRefusal::Region),
+            (!scope.paths.contains(&target.path), AwsRefusal::Path),
+        ]
+        .into_iter()
+        .filter_map(|(wrong, why)| wrong.then_some(why))
+        .collect()
+    }
+}
+
+impl Broker {
+    pub async fn sign_aws_post(
+        &self,
+        (peer, grant): (&AuthenticatedContext, Option<&crate::AttestorGrant>),
+        claim: &Attestation,
+        trace: TraceParent,
+        (target, sha256): (&AwsTarget, [u8; 32]),
+        remaining: Duration,
+    ) -> Result<AwsHeaders, AwsRefusal> {
+        let (context, refusal) = self.resolve_context(peer, grant, claim);
+        if let Some(refusal) = refusal {
+            self.report_inspection_refusal(&refusal, peer, claim.subjects.name(), &claim.agent);
+            return Err(AwsRefusal::Caller);
+        }
+        let scope = scope(&context, &trace.trace().invocation(0)).ok_or(AwsRefusal::Caller)?;
+        if let Some(reason) = self
+            .secrets
+            .gateway_logins
+            .problems(target, Some(&scope.agent))
+            .into_iter()
+            .next()
+        {
+            return Err(reason);
+        }
+        let material = self
+            .secrets
+            .resolver
+            .resolve(&target.login)
+            .await
+            .map_err(|_reported_by_resolver| AwsRefusal::Identity)?;
+        let (key, login) = material.signing.ok_or(AwsRefusal::Role)?;
+        let mut exchange = login.exchange.ok_or(AwsRefusal::Role)?.gateway(
+            target.login.clone(),
+            scope.principal.clone(),
+            scope.agent.clone(),
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| {
+                dekopon_core::warn_event!(event: "broker_aws_clock_failed", class: "clock", error: &error);
+                AwsRefusal::Identity
+            })?;
+        let token = key
+            .sign_web_identity(
+                &exchange.audience(),
+                "gateway.post",
+                &scope,
+                now.as_secs()..now.saturating_add(remaining).as_secs(),
+            )
+            .map_err(|error| {
+            dekopon_core::warn_event!(event: "broker_aws_identity_failed", class: "identity", error: &error);
+            AwsRefusal::Identity
+        })?;
+        exchange
+            .sign_post(
+                &token,
+                &self.registry.http_ceilings(),
+                remaining,
+                target,
+                sha256,
+            )
+            .await
     }
 }

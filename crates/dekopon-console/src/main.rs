@@ -56,7 +56,7 @@ impl Cli {
     fn session(&self) -> &SessionArgs {
         match &self.command {
             Some(Command::Run(run)) => &run.session,
-            Some(Command::Access(_)) | None => &self.session,
+            Some(Command::Access(_) | Command::Check(_)) | None => &self.session,
         }
     }
 }
@@ -152,6 +152,8 @@ enum Command {
     /// Exits 1 for such a call. A call that none of the agent's logins is listed for is a warning.
     /// Reminders and jobs are not covered.
     Access(access::Args),
+    /// Check gateway model logins against broker scopes offline.
+    Check(access::CheckArgs),
 }
 
 const RUN_HELP: &str = "\
@@ -244,7 +246,8 @@ fn main() -> ExitCode {
         Some(Command::Run(args)) => {
             run_console(&args.session, builder, |runtime| run_script(args, runtime))
         }
-        Some(Command::Access(args)) => check_access(args, builder).map(|()| ExitCode::SUCCESS),
+        Some(Command::Access(args)) => check_access(access::run(args), builder),
+        Some(Command::Check(args)) => check_access(access::check(args), builder),
         None if cli.idle => idle(builder).map(|()| ExitCode::SUCCESS),
         None => run_console(&cli.session, builder, |runtime| {
             full_screen(&cli.session, runtime).map(|()| ExitCode::SUCCESS)
@@ -589,11 +592,12 @@ fn runtime_threads(cli: &Cli) -> RuntimeThreads {
 }
 
 fn check_access(
-    args: &access::Args,
+    check: impl Future<Output = Result<(), access::AccessError>>,
     mut builder: tokio::runtime::Builder,
-) -> Result<(), ConsoleError> {
+) -> Result<ExitCode, ConsoleError> {
     let runtime = builder.build().map_err(ConsoleError::Runtime)?;
-    Ok(runtime.block_on(access::run(args))?)
+    runtime.block_on(check)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn idle(mut builder: tokio::runtime::Builder) -> Result<(), ConsoleError> {

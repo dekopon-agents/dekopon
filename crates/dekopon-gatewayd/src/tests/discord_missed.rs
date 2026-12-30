@@ -309,6 +309,7 @@ impl World {
                 | BrokerRequest::SpoolOutput { .. }
                 | BrokerRequest::UpcallResult { .. }
                 | BrokerRequest::ResolveWriter { .. }
+                | BrokerRequest::SignAwsPost { .. }
                 | BrokerRequest::WouldPass { .. }
                 | BrokerRequest::ManageSpools { .. } => ResponseEnvelope::error(
                     dekopon_broker_protocol::ERROR_STORAGE_ABSENT,

@@ -8,7 +8,8 @@ use aws_sigv4::{
     },
     sign::v4,
 };
-use dekopon_core::SecretBytes;
+use dekopon_broker_protocol::aws::{AwsHeaders, AwsRefusal, AwsTarget};
+use dekopon_core::{Redacted, SecretBytes};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{
     Url,
@@ -64,6 +65,49 @@ pub(super) fn signing_header(name: &HeaderName) -> bool {
         )
 }
 
+pub(super) fn sign_post(
+    target: &AwsTarget,
+    sha256: [u8; 32],
+    credentials: Credentials,
+) -> Result<AwsHeaders, AwsRefusal> {
+    let scope = Scope {
+        service: target.service.clone(),
+        region: target.region.clone(),
+    };
+    let url = format!("https://{}{}", target.host, target.path);
+    let (instructions, _) = scope
+        .sign(
+            &credentials,
+            SystemTime::now(),
+            SigningSettings::default(),
+            || {
+                SignableRequest::new(
+                    "POST",
+                    &url,
+                    [("content-type", "application/json")].into_iter(),
+                    SignableBody::Precomputed(dekopon_core::hex(&sha256)),
+                )
+            },
+        )
+        .map_err(|error| {
+            dekopon_core::warn_event!(event: "broker_aws_signing_failed", class: "signing", error: &error);
+            AwsRefusal::Signing
+        })?;
+    let headers = instructions.into_parts().0;
+    let get = |name| {
+        headers
+            .iter()
+            .find(|h| h.name() == name)
+            .map(|h| h.value().to_owned())
+            .ok_or(AwsRefusal::Signing)
+    };
+    Ok(AwsHeaders {
+        authorization: Redacted::new(get("authorization")?),
+        session: Redacted::new(get("x-amz-security-token")?),
+        date: get("x-amz-date")?,
+    })
+}
+
 impl Scope {
     pub(super) fn wire_url(&self, url: &Url) -> Option<Url> {
         // The raw path guard has already rejected ambiguous escapes.
@@ -84,6 +128,44 @@ impl Scope {
         let mut wire = url.clone();
         wire.set_path(&path);
         Some(wire)
+    }
+
+    fn sign<'a>(
+        &self,
+        credentials: &Credentials,
+        time: SystemTime,
+        settings: SigningSettings,
+        request: impl FnOnce() -> Result<SignableRequest<'a>, aws_sigv4::http_request::SigningError>,
+    ) -> Result<(aws_sigv4::http_request::SigningInstructions, String), HttpError> {
+        let identity = credentials.clone().into();
+        let params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(&self.region)
+            .name(&self.service)
+            .time(time)
+            .settings(settings)
+            .build()
+            .map_err(|error| {
+                http_error(
+                    ErrorCode::Internal,
+                    format!("AWS signing parameters: {error}"),
+                )
+            })?
+            .into();
+        // The canonical request in signer traces includes credential-bearing headers.
+        Ok(
+            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+                let signable = request()?;
+                sign(signable, &params)
+            })
+            .map_err(|error| {
+                http_error(
+                    ErrorCode::Internal,
+                    format!("AWS request signing failed: {error}"),
+                )
+            })?
+            .into_parts(),
+        )
     }
 
     pub(super) fn inject(
@@ -113,39 +195,14 @@ impl Scope {
                     format!("awsSigV4 requires UTF-8 headers: {error}"),
                 )
             })?;
-        let identity = credentials.clone().into();
-        let params = v4::SigningParams::builder()
-            .identity(&identity)
-            .region(&self.region)
-            .name(&self.service)
-            .time(time)
-            .settings(settings)
-            .build()
-            .map_err(|error| {
-                http_error(
-                    ErrorCode::Internal,
-                    format!("AWS signing parameters: {error}"),
-                )
-            })?
-            .into();
-        // The canonical request in signer traces includes credential-bearing headers.
-        let (instructions, signature) =
-            tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
-                let signable = SignableRequest::new(
-                    request.method.as_str(),
-                    request.url.as_str(),
-                    headers.into_iter(),
-                    SignableBody::Bytes(&request.body),
-                )?;
-                sign(signable, &params)
-            })
-            .map_err(|error| {
-                http_error(
-                    ErrorCode::Internal,
-                    format!("AWS request signing failed: {error}"),
-                )
-            })?
-            .into_parts();
+        let (instructions, signature) = self.sign(&credentials, time, settings, || {
+            SignableRequest::new(
+                request.method.as_str(),
+                request.url.as_str(),
+                headers.into_iter(),
+                SignableBody::Bytes(&request.body),
+            )
+        })?;
         for header in instructions.into_parts().0 {
             let mut value = HeaderValue::from_str(header.value()).map_err(|error| {
                 http_error(ErrorCode::Internal, format!("AWS signing header: {error}"))

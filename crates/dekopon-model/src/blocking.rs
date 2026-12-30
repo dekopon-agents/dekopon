@@ -9,6 +9,7 @@ use std::{ops::ControlFlow, sync::Arc, time::Duration};
 use tokio::{runtime::Handle, sync::watch};
 
 pub struct BlockingModel {
+    caller: Option<Arc<crate::control::Caller>>,
     client: Arc<ModelClient>,
     runtime: Handle,
     cancel: watch::Receiver<bool>,
@@ -16,6 +17,21 @@ pub struct BlockingModel {
 }
 
 impl BlockingModel {
+    #[must_use]
+    pub fn with_caller(
+        mut self,
+        broker: dekopon_broker_protocol::BrokerClient,
+        claim: dekopon_broker_protocol::Attestation,
+        trace: dekopon_broker_protocol::TraceParent,
+    ) -> Self {
+        self.caller = Some(Arc::new(crate::control::Caller {
+            broker,
+            claim,
+            trace,
+        }));
+        self
+    }
+
     pub async fn drain_credentials(&self) {
         self.client.drain_credentials().await;
     }
@@ -28,6 +44,7 @@ impl BlockingModel {
         timeout: Duration,
     ) -> Self {
         Self {
+            caller: None,
             client,
             runtime,
             cancel,
@@ -76,7 +93,8 @@ impl BlockingModel {
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         budget: Option<CallBudget<'_>>,
     ) -> Result<AssistantTurn, InferenceError> {
-        let control = TurnControl::new(self.cancel.clone(), self.timeout)?;
+        let mut control = TurnControl::new(self.cancel.clone(), self.timeout)?;
+        control.caller = self.caller.clone();
         self.runtime.block_on(
             self.client
                 .generate_with_budget(request, on_event, &control, budget),

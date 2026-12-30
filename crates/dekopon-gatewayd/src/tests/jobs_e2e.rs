@@ -451,6 +451,13 @@ async fn an_idle_finished_job_starts_a_notice_turn_with_its_output() {
         models.requests(),
         models.prompt(1)
     );
+    {
+        let callers = models.callers.lock();
+        assert_eq!(callers.len(), 2);
+        assert!(callers[0].subjects == callers[1].subjects);
+        assert_eq!(callers[0].agent, callers[1].agent);
+        assert_eq!(callers[1].scope.as_ref().unwrap().trigger, Trigger::Job);
+    }
     let prompt = models.prompt(2);
     assert!(
         prompt.iter().any(|(role, text)| role == "user"
@@ -2429,6 +2436,7 @@ pub(super) fn attested(
             | BrokerRequest::ManageSpools { .. }
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::ResolveWriter { .. }
+            | BrokerRequest::SignAwsPost { .. }
             | BrokerRequest::WouldPass { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::ObserveGeneration => {}

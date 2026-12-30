@@ -331,7 +331,8 @@ async fn serve_with_service(
     let reserved_jobs = offers.reserved_job_ids();
     // Without either, the store only holds finished jobs, and no turn gets the `wake` command.
     let wakes = (config.wakes.is_some() || durable.is_some()).then(|| Arc::clone(&offers));
-    let configured = Arc::new(ConfiguredModels::default());
+    let configured =
+        Arc::new(ConfiguredModels::new(&config.broker).map_err(GatewaydError::BrokerProbe)?);
     let budgets = config.metering.clone();
     let spend = durable.clone();
     let metering = offload(move || {
@@ -951,6 +952,49 @@ pub struct CheckedRoutes {
 }
 
 impl CheckedRoutes {
+    pub fn aws_logins(
+        &self,
+    ) -> Vec<(
+        &str,
+        Option<&dekopon_core::AgentId>,
+        dekopon_broker_protocol::aws::AwsTarget,
+    )> {
+        let mut logins = Vec::new();
+        for config in self.routes.models.values() {
+            if let config::ModelConfig::Bedrock {
+                name,
+                login: Some(login),
+                region,
+                model,
+                ..
+            } = config.as_ref()
+            {
+                let target = dekopon_model::bedrock::target(login.clone(), region, model);
+                let agents = self
+                    .routes
+                    .routes()
+                    .iter()
+                    .filter(|route| {
+                        route.binds(name)
+                            || memory::generation::plan(route, None)
+                                .is_some_and(|plan| plan.model == *name)
+                    })
+                    .map(|route| &route.agent)
+                    .collect::<std::collections::BTreeSet<_>>();
+                if agents.is_empty() {
+                    logins.push((name.as_str(), None, target));
+                } else {
+                    logins.extend(
+                        agents
+                            .into_iter()
+                            .map(|agent| (name.as_str(), Some(agent), target.clone())),
+                    );
+                }
+            }
+        }
+        logins
+    }
+
     pub async fn load(config: &Path, catalog: Option<&Path>) -> Result<Self, GatewaydError> {
         let (candidate, report) =
             load_candidate(config, catalog, config::LoadMode::Check, None).await;
