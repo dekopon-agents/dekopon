@@ -4382,6 +4382,58 @@ async fn provider_set_check_prunes_stale_cache_entries_and_keeps_the_current_obj
 }
 
 #[tokio::test]
+async fn boot_and_check_report_each_bad_file_limit_even_when_overridden() {
+    let fixture = WorkflowFixture::new();
+    let mut document = attested_document(current_uid());
+    document["identities"].as_array_mut().unwrap().truncate(1);
+    write_owner_only(
+        &fixture._root.path().join("policies.cedar"),
+        POLICIES.as_bytes(),
+    );
+    let path = &fixture.config;
+    document["capabilities"]["cli-probe"]["constraints"]["asset"] =
+        json!({"attach": true, "maxFileBytes": 41943040});
+    write_config(path, &document);
+    let (active, report) = candidate_or_refusal(path, super::Mode::Boot).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    let active = active.unwrap();
+    let provider = &mut document["capabilities"]["cli-probe"];
+    provider["constraints"]["asset"] = json!({"attach": true, "maxFileBytes": 0});
+    provider["capabilities"]["cli-probe.reverse"]["constraints"]["asset"] =
+        json!({"attach": true, "maxFileBytes": -1});
+    provider["capabilities"]["cli-probe.upper"]["constraints"]["asset"] =
+        json!({"attach": true, "maxFileBytes": 41943041});
+    write_config(path, &document);
+    let (candidate, reload) = candidate_or_refusal(path, super::Mode::Reload(&active)).await;
+    assert!(candidate.is_none());
+    let (candidate, boot) = candidate_or_refusal(path, super::Mode::Boot).await;
+    assert!(candidate.is_none());
+    for report in [boot, reload, super::check(path, None, None).await] {
+        let [super::BrokerdError::Capabilities { problems }] = report.problems.as_slice() else {
+            panic!("{report:?}");
+        };
+        let invalid = [
+            ("cli-probe", 0_i128),
+            ("cli-probe.reverse", -1),
+            ("cli-probe.upper", 41943041),
+        ];
+        assert_eq!(problems.len(), invalid.len());
+        for (problem, (name, value)) in problems.iter().zip(invalid) {
+            assert!(
+                matches!(problem, super::capabilities::CapabilityProblem::InvalidFileBytes { source, .. }
+                if *source == dekopon_capability::FileBytes::try_from(value).unwrap_err())
+            );
+            assert_eq!(
+                problem.to_string(),
+                format!(
+                    "{name}: maxFileBytes takes 1 to 41943040, the most one call may write; got {value}"
+                )
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn check_names_the_command_and_the_original_constraint_line_in_files_and_fragments() {
     use super::{BrokerdError, capabilities::CapabilityProblem};
     use dekopon_broker::PolicyConstraintProblem;

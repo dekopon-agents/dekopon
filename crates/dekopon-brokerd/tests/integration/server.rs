@@ -1413,7 +1413,7 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
                 asset: Some(AssetConstraints {
                     attach: true,
                     send: true,
-                    remove: false,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },

@@ -618,6 +618,7 @@ providerStorage:
 # Match these values in the operator-authored broker.config.inline assets section.
 brokerAssets:
   rootPath: /var/lib/dekopon-assets
+  # The streamed response and its file both count during the call. A 40 MiB copy needs 80 MiB, above the 64 MiB default.
   maxInFlightBytes: 67108864
 
 # Config, runtime and broker tmp remain memory-backed. Gateway scratch is disk-backed;

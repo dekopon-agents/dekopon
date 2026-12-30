@@ -776,13 +776,66 @@ mod storage_retention_tests {
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct AssetConstraints {
+pub struct AssetConstraints<Limit: Default + PartialEq = FileBytes> {
     #[serde(default)]
     pub attach: bool,
     #[serde(default)]
     pub remove: bool,
     #[serde(default)]
     pub send: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub max_file_bytes: Limit,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "u64")]
+pub struct FileBytes(u64);
+
+impl FileBytes {
+    const MAXIMUM: u64 = dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES as u64;
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+impl Default for FileBytes {
+    fn default() -> Self {
+        Self(dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error(
+    "maxFileBytes takes 1 to {}, the most one call may write; got {given}",
+    FileBytes::MAXIMUM
+)]
+pub struct FileBytesError {
+    given: i128,
+}
+
+impl TryFrom<u64> for FileBytes {
+    type Error = FileBytesError;
+
+    fn try_from(bytes: u64) -> Result<Self, Self::Error> {
+        Self::try_from(i128::from(bytes))
+    }
+}
+
+impl TryFrom<i128> for FileBytes {
+    type Error = FileBytesError;
+
+    fn try_from(given: i128) -> Result<Self, Self::Error> {
+        match u64::try_from(given) {
+            Ok(bytes @ 1..=Self::MAXIMUM) => Ok(Self(bytes)),
+            Ok(_) | Err(_) => Err(FileBytesError { given }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1243,5 +1296,29 @@ mod tests {
         };
 
         http.validate().expect("an exact grant is enforceable");
+    }
+
+    #[test]
+    fn a_file_may_be_as_large_as_all_that_one_call_writes_and_no_larger() {
+        let read = |max: u64| {
+            serde_json::from_value::<super::AssetConstraints>(
+                json!({"attach": true, "maxFileBytes": max}),
+            )
+        };
+        for limit in [1, 41943040] {
+            let grant = read(limit).unwrap();
+            assert_eq!(grant.max_file_bytes.get(), limit);
+            assert_eq!(serde_json::to_value(grant).unwrap()["maxFileBytes"], limit);
+        }
+        for wrong in [0, 41943041] {
+            assert!(read(wrong).is_err());
+        }
+        let unset: super::AssetConstraints =
+            serde_json::from_value(json!({"attach":true})).unwrap();
+        assert_eq!(unset.max_file_bytes.get(), 8 * 1024 * 1024);
+        assert_eq!(
+            serde_json::to_value(unset).unwrap(),
+            json!({"attach":true, "remove":false, "send":false})
+        );
     }
 }
