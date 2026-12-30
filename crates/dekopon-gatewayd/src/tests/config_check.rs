@@ -81,6 +81,26 @@ async fn a_duplicate_model_key_names_the_file_and_model() {
 }
 
 #[tokio::test]
+async fn model_decode_errors_identify_every_invalid_entry() {
+    let root = temporary();
+    let mut doc = document(root.path());
+    doc["models"]["local-qwen"]["name"] = json!("local-qwen");
+    doc["models"]["spare"] = doc["models"]["local-qwen"].clone();
+    doc["models"]["incomplete"] = json!({"model": "qwen"});
+    let Err(ConfigError::Decode { source, .. }) = load(root.path(), &doc).await else {
+        panic!("invalid model settings must not decode");
+    };
+    let message = source.to_string();
+    for detail in [
+        "model \"local-qwen\": remove the name field",
+        "model \"spare\": remove the name field",
+        "model \"incomplete\": missing field `kind`",
+    ] {
+        assert!(message.contains(detail), "{message}");
+    }
+}
+
+#[tokio::test]
 async fn model_lists_are_refused_with_a_working_map_example() {
     let root = temporary();
     let mut doc = document(root.path());

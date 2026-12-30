@@ -195,7 +195,7 @@ fn registered_models<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<ModelConfig>, D::Error> {
     use serde::de::{Error as _, MapAccess, Visitor, value::MapAccessDeserializer};
-    use serde_yaml::{Mapping, Value};
+    use serde_yaml::Value;
 
     struct Models;
 
@@ -207,16 +207,29 @@ fn registered_models<'de, D: serde::Deserializer<'de>>(
         }
 
         fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-            let entries: BTreeMap<String, Mapping> = unique_map(MapAccessDeserializer::new(map))?;
-            entries.into_iter().map(|(name, mut settings)| {
-                if settings.contains_key("name") {
-                    return Err(A::Error::custom(format!(
-                        "models.{name}: remove the name field, the map key already names the model"
-                    )));
+            let entries: BTreeMap<String, Value> = unique_map(MapAccessDeserializer::new(map))?;
+            let mut models = Vec::with_capacity(entries.len());
+            let mut problems = Vec::new();
+            for (name, mut settings) in entries {
+                if let Some(fields) = settings.as_mapping_mut()
+                    && fields
+                        .insert(Value::from("name"), Value::String(name.clone()))
+                        .is_some()
+                {
+                    problems.push(format!(
+                        "model {name:?}: remove the name field, the map key already names the model"
+                    ));
                 }
-                settings.insert(Value::from("name"), Value::String(name));
-                serde_yaml::from_value(Value::Mapping(settings)).map_err(A::Error::custom)
-            }).collect()
+                match serde_yaml::from_value(settings) {
+                    Ok(model) => models.push(model),
+                    Err(source) => problems.push(format!("model {name:?}: {source}")),
+                }
+            }
+            if problems.is_empty() {
+                Ok(models)
+            } else {
+                Err(A::Error::custom(problems.join("\n")))
+            }
         }
     }
 
@@ -3845,8 +3858,8 @@ mod tests {
         assert!(!logged.contains("sk-live-sentinel"), "{logged}");
         assert!(
             logged.starts_with(
-                "gateway configuration document is not strict valid YAML/JSON: models: invalid type: \
-                 string [value], expected u64 at line 8 column 3"
+                "gateway configuration document is not strict valid YAML/JSON: models: model [value]: \
+                 invalid type: string [value], expected u64 at line 8 column 3"
             ),
             "{logged}"
         );
