@@ -209,6 +209,41 @@ fn an_inner_pipeline_reports_errors_before_later_inputs_as_in_bash() {
 }
 
 #[test]
+fn a_redirected_pipeline_keeps_output_and_file_errors_in_operand_order_as_in_bash() {
+    for command in ["head -n 1", "grep result"] {
+        for operands in ["- missing", "missing -"] {
+            let pipeline = format!("echo result | {command} {operands} >log");
+            compare_result(
+                &format!(
+                    "{pipeline} 2>&1; status=$?; sed 's/.*missing.*/missing/' log; exit $status"
+                ),
+                Diagnostics::Compare,
+            );
+            for separate in [
+                format!("{pipeline} 2>err; status=$?"),
+                format!("{{ {pipeline}; status=$?; }} >err 2>&1"),
+            ] {
+                compare_result(
+                    &format!(
+                        "{separate}; cat log; echo ---; sed 's/.*missing.*/missing/' err; exit $status"
+                    ),
+                    Diagnostics::Compare,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_separate_redirect_inside_a_shared_group_defers_lines_until_all_inputs_are_read() {
+    let result = run("{ echo result | head -n 1 - log >log; } >outer 2>&1; cat log");
+    assert_eq!(
+        result.output,
+        "==> standard input <==\nresult\n\n==> log <=="
+    );
+}
+
+#[test]
 fn xargs_reports_a_child_diagnostic_before_the_next_child_writes() {
     let result = run("{ echo bogus list | xargs -n 1 probe; } 2>&1");
     assert_eq!(result.exit_code.get(), 123);

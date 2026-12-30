@@ -205,14 +205,23 @@ impl Destination {
 }
 
 impl StageOut {
-    pub(super) fn new(evaluator: &Evaluator<'_>, sink: &Sink, mode: OutputMode) -> Self {
+    pub(super) fn new(evaluator: &mut Evaluator<'_>, sink: &Sink, mode: OutputMode) -> Self {
         let destination = Destination::resolve(evaluator, sink, mode);
         let explicit = match sink {
             Sink::Diagnostics | Sink::Buffer { .. } => true,
             Sink::Discard | Sink::Value => false,
         };
         let deferred = match mode {
-            OutputMode::Lines => explicit,
+            OutputMode::Lines => {
+                if let Sink::Buffer { name, .. } = sink
+                    && let Some(capture) = evaluator.shared_stderr()
+                    && let Destination::Buffer(target, _) = &capture.destination
+                {
+                    name != target
+                } else {
+                    explicit
+                }
+            }
             OutputMode::Base64 => {
                 explicit
                     || match destination {
