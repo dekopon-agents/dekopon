@@ -1,4 +1,19 @@
-# Omit apiKeyEnv to use the AWS credential chain.
+# Broker secret map entry
+# - drn: drn:secret:example/inference
+#   source:
+#     kind: signedJwt
+#     privateKey: /run/keys/api.pem
+#     iss: https://issuer.example.com
+#     jwksUri: https://issuer.example.com/jwks.json
+#     exchange:
+#       tokenEndpoint: https://sts.us-east-1.amazonaws.com
+#       roleArn: arn:aws:iam::123456789012:role/Inference
+#   destinations: [bedrock-runtime.us-east-1.amazonaws.com]
+#   gatewayAws:
+#     agents: [starter]
+#     service: bedrock
+#     region: us-east-1
+#     paths: [/model/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream]
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 catalogPath: catalog.yaml
 broker:
@@ -20,7 +35,7 @@ models:
     kind: bedrock
     region: us-east-1
     model: us.anthropic.claude-sonnet-4-5-20250929-v1:0
-    apiKeyEnv: AWS_BEARER_TOKEN_BEDROCK
+    login: drn:secret:example/inference
     timeoutMs: 120000
     classes: [reasoning]
 routes:

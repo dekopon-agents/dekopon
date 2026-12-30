@@ -3224,6 +3224,7 @@ mod tests {
                     | BrokerRequest::ManageSpools { .. }
                     | BrokerRequest::SpoolOutput { .. }
                     | BrokerRequest::ResolveWriter { .. }
+                    | BrokerRequest::SignAwsPost { .. }
                     | BrokerRequest::WouldPass { .. }
                     | BrokerRequest::UpcallResult { .. }
                     | BrokerRequest::ObserveGeneration) => {

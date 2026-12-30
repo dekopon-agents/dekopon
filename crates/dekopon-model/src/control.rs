@@ -6,7 +6,14 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
+pub(crate) struct Caller {
+    pub broker: dekopon_broker_protocol::BrokerClient,
+    pub claim: dekopon_broker_protocol::Attestation,
+    pub trace: dekopon_broker_protocol::TraceParent,
+}
+
 pub struct TurnControl {
+    pub(crate) caller: Option<std::sync::Arc<Caller>>,
     cancel: watch::Receiver<bool>,
     deadline: Instant,
     retry_until: Option<Instant>,
@@ -22,6 +29,7 @@ impl TurnControl {
             .checked_add(timeout)
             .ok_or(RequestError::DeadlineOutOfRange)?;
         Ok(Self {
+            caller: None,
             cancel,
             deadline,
             retry_until: None,
@@ -31,6 +39,7 @@ impl TurnControl {
 
     pub(crate) fn for_attempt(&self, retry_until: Option<Instant>) -> Self {
         Self {
+            caller: self.caller.clone(),
             cancel: self.cancel.clone(),
             deadline: self.deadline,
             retry_until,

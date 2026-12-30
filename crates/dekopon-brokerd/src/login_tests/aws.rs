@@ -1,3 +1,7 @@
+use dekopon_broker_protocol::{
+    TraceParent,
+    aws::{AwsRefusal, AwsTarget},
+};
 use std::{collections::BTreeMap, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -417,11 +421,12 @@ async fn an_sts_timeout_is_retryable_and_never_sends_the_service_request() {
     let tls = TestTls::new();
     let service = Service::ok(&tls, 1);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let deployment = deployment(
+    let mut deployment = deployment(
         &tls,
         &service,
         &format!("https://{}", listener.local_addr().unwrap()),
     );
+    let target = gateway_target(&mut deployment, &service);
     let broker = deployment.serving().await;
     let candidate = broker.active();
     let call = run_proposal(
@@ -445,6 +450,24 @@ async fn an_sts_timeout_is_retryable_and_never_sends_the_service_request() {
         result.detail.unwrap().message,
         format!("{LOGIN_A}: the token endpoint timed out. Try again in a few minutes.")
     );
+    let peer = &candidate.ready.identities[&crate::current_uid()];
+    let claim = chat_claim();
+    let call = candidate.ready.broker.sign_aws_post(
+        (&peer.context, peer.attestor.as_ref()),
+        &claim,
+        TraceParent::new([1; 16], [1; 8], 1).unwrap(),
+        (&target, [1; 32]),
+        Duration::from_secs(10),
+    );
+    tokio::pin!(call);
+    let (_socket, _) = tokio::select! {
+        socket = listener.accept() => socket.unwrap(),
+        _ = &mut call => panic!("gateway exchange never started"),
+    };
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    assert_eq!(call.await, Err(AwsRefusal::Timeout));
     assert!(service.api.requests.try_recv().is_err());
 }
 
@@ -483,4 +506,114 @@ async fn check_pairs_only_aws_signing_with_a_role_and_reports_both_invalid_field
             .iter()
             .any(|error| matches!(error, BrokerdError::Secrets(SecretMapError::Decode { .. })))
     );
+}
+
+fn gateway_target(deployment: &mut Deployment, service: &Service) -> AwsTarget {
+    let path = "/model/profile%2Fdemo%3A0/converse-stream";
+    deployment.secrets[0]["gatewayAws"] =
+        json!({"service":"bedrock","region":"us-east-1","paths":[path],"agents":["reader"]});
+    AwsTarget {
+        login: LOGIN_A.parse().unwrap(),
+        service: "bedrock".into(),
+        region: "us-east-1".into(),
+        host: service.authority.clone(),
+        path: path.into(),
+    }
+}
+
+#[tokio::test]
+async fn gateway_post_checks_the_entire_scope_before_sts_and_keeps_failures_distinct() {
+    let tls = TestTls::new();
+    let service = Service::ok(&tls, 0);
+    let sts = TokenApi::serving(
+        &tls,
+        vec![
+            response("403 Forbidden", "denied"),
+            response("200 OK", "bad xml"),
+            response("200 OK", &credentials(TOKEN_A)),
+        ],
+    );
+    let mut deployment = deployment(&tls, &service, &sts.endpoint);
+    let target = gateway_target(&mut deployment, &service);
+    let path = target.path.as_str();
+    deployment.document["agents"]["other"] = json!({"credentials":{}});
+    deployment.policies.push_str(r#"@id("allow-prompt") permit(principal,action == Dekopon::Action::"agent.prompt",resource == Dekopon::Agent::"other");"#);
+    let broker = deployment.serving().await;
+    let active = broker.active();
+    let peer = &active.ready.identities[&crate::current_uid()];
+    let trace = TraceParent::new([1; 16], [1; 8], 1).unwrap();
+    let claim = chat_claim();
+    let mut other = claim.clone();
+    other.agent = "other".parse().unwrap();
+    let mut denied = claim.clone();
+    denied.agent = "denied".parse().unwrap();
+    let sign = async |claim: &Attestation, target: &AwsTarget| {
+        active
+            .ready
+            .broker
+            .sign_aws_post(
+                (&peer.context, peer.attestor.as_ref()),
+                claim,
+                trace,
+                (target, [1; 32]),
+                Duration::from_secs(10),
+            )
+            .await
+    };
+    for (caller, request, why) in [
+        (
+            &claim,
+            AwsTarget {
+                host: "elsewhere.example".into(),
+                ..target.clone()
+            },
+            AwsRefusal::Host,
+        ),
+        (
+            &claim,
+            AwsTarget {
+                service: "s3".into(),
+                ..target.clone()
+            },
+            AwsRefusal::Service,
+        ),
+        (
+            &claim,
+            AwsTarget {
+                region: "us-east-2".into(),
+                ..target.clone()
+            },
+            AwsRefusal::Region,
+        ),
+        (
+            &claim,
+            AwsTarget {
+                path: path.replace("%2F", "/"),
+                ..target.clone()
+            },
+            AwsRefusal::Path,
+        ),
+        (
+            &claim,
+            AwsTarget {
+                path: path.replace("demo", "other"),
+                ..target.clone()
+            },
+            AwsRefusal::Path,
+        ),
+        (&other, target.clone(), AwsRefusal::Agent),
+        (&denied, target.clone(), AwsRefusal::Caller),
+    ] {
+        assert_eq!(sign(caller, &request).await, Err(why));
+        assert!(sts.requests.try_recv().is_err());
+    }
+    for reason in [AwsRefusal::Refused, AwsRefusal::Invalid] {
+        assert_eq!(sign(&claim, &target).await, Err(reason));
+    }
+    let signed = sign(&claim, &target).await.unwrap();
+    let wire = serde_json::to_string(&signed).unwrap();
+    assert!(!wire.contains(SECRET));
+    let debug = format!("{signed:?}");
+    assert!(!debug.contains(TOKEN_A) && !debug.contains(SECRET) && !debug.contains(ACCESS));
+    assert_eq!(sts.requests.try_iter().count(), 3);
 }

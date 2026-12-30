@@ -212,6 +212,8 @@ pub(super) struct Opening {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct History {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) claim: Option<dekopon_broker_protocol::Attestation>,
     pub(super) stem: String,
     pub(super) granted: Vec<String>,
     pub(super) cap: usize,

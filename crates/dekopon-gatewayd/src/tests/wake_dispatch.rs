@@ -877,6 +877,7 @@ fn broker_back(
                 | BrokerRequest::CarryWorkspace { .. }
                 | BrokerRequest::UpcallResult { .. }
                 | BrokerRequest::ResolveWriter { .. }
+                | BrokerRequest::SignAwsPost { .. }
                 | BrokerRequest::WouldPass { .. }
                 | BrokerRequest::ObserveGeneration
                 | BrokerRequest::ManageSpools { .. } => {

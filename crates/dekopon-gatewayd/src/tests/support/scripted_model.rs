@@ -4,6 +4,7 @@ pub(crate) struct ModelScript {
     pub(crate) turns: Mutex<VecDeque<Result<AssistantTurn, InferenceError>>>,
     pub(crate) prompts: Mutex<Vec<Vec<ModelMessage>>>,
     pub(crate) tools: Mutex<Vec<Vec<ModelTool>>>,
+    pub(crate) callers: Mutex<Vec<dekopon_broker_protocol::Attestation>>,
     cache_keys: Mutex<Vec<Option<String>>>,
     requests: AtomicUsize,
     builds: AtomicUsize,
@@ -32,6 +33,7 @@ impl ModelScript {
             turns: Mutex::new(turns.into_iter().collect()),
             prompts: Mutex::new(Vec::new()),
             tools: Mutex::new(Vec::new()),
+            callers: Mutex::default(),
             cache_keys: Mutex::new(Vec::new()),
             requests: AtomicUsize::new(0),
             builds: AtomicUsize::new(0),
@@ -46,6 +48,7 @@ impl ModelScript {
             turns: Mutex::new(VecDeque::new()),
             prompts: Mutex::new(Vec::new()),
             tools: Mutex::new(Vec::new()),
+            callers: Mutex::default(),
             cache_keys: Mutex::new(Vec::new()),
             requests: AtomicUsize::new(0),
             builds: AtomicUsize::new(0),
@@ -91,6 +94,17 @@ impl ModelScript {
 }
 
 impl ModelFactory for Arc<ModelScript> {
+    fn build_for(
+        &self,
+        model: &Arc<ModelConfig>,
+        runtime: tokio::runtime::Handle,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        claim: Option<&dekopon_broker_protocol::Attestation>,
+    ) -> Result<SharedModel, SessionError> {
+        self.callers.lock().extend(claim.cloned());
+        self.build_bound(model, runtime, cancel)
+    }
+
     fn build_bound(
         &self,
         _model: &Arc<ModelConfig>,

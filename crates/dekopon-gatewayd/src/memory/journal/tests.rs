@@ -58,6 +58,7 @@ fn open(dir: &Path) -> Journal {
 
 fn plan(parts: usize) -> SummaryPlan {
     SummaryPlan {
+        claim: None,
         model: "summary".to_owned(),
         parts: vec![NonZeroU32::new(8).unwrap(); parts],
         max_input_bytes: NonZeroU32::new(128 * 1024).unwrap(),

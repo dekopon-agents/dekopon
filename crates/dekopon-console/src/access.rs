@@ -37,6 +37,8 @@ pub(super) struct Args {
 
 #[derive(Debug, Error)]
 pub(super) enum AccessError {
+    #[error("invalid model logins:\n{}", .0.join("\n"))]
+    ModelLogins(Vec<String>),
     #[error("invalid gateway")]
     Gateway(#[from] dekopon_gatewayd::GatewaydError),
     #[error("invalid broker")]
@@ -57,9 +59,25 @@ pub(super) enum AccessError {
     ClosedLogins,
 }
 
-pub(super) async fn run(args: &Args) -> Result<(), AccessError> {
+pub(super) async fn run(args: &Args, check_only: bool) -> Result<(), AccessError> {
     let routes = CheckedRoutes::load(&args.gateway, args.catalog.as_deref()).await?;
     let snapshot = dekopon_brokerd::check_access(&args.broker, args.store.as_deref()).await?;
+    let mut faults = Vec::new();
+    for (model, agent, target) in routes.aws_logins() {
+        for reason in snapshot.broker.aws_problems(&target, agent) {
+            faults.push(format!(
+                "model {model} (agent {}, login {}): {reason}",
+                agent.map_or("unbound", AgentId::as_str),
+                target.login
+            ));
+        }
+    }
+    if !faults.is_empty() {
+        return Err(AccessError::ModelLogins(faults));
+    }
+    if check_only {
+        return Ok(());
+    }
     let out = &mut io::stdout().lock();
     let gaps = report(&routes, &snapshot, out)?;
     gaps.write(out)?;

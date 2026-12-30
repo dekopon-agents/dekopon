@@ -539,6 +539,7 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
             | BrokerRequest::SpoolOutput { .. }
             | BrokerRequest::UpcallResult { .. }
             | BrokerRequest::ResolveWriter { .. }
+            | BrokerRequest::SignAwsPost { .. }
             | BrokerRequest::WouldPass { .. } => {
                 if run.is_empty() && pictures {
                     run.extend([

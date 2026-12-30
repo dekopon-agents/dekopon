@@ -520,3 +520,99 @@ async fn a_check_lists_only_its_subject_on_its_fixed_conversation() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn check_reports_all_bedrock_login_gaps_without_opening_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = root.path().join(name);
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    };
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    write(
+        "catalog.yaml",
+        include_str!("../../../../examples/native-readonly/catalog.yaml"),
+    );
+    let example = include_str!("../../../../examples/standalone-gateways/bedrock.yaml");
+    let gateway = write("gateway.yaml", example);
+    let broker = write(
+        "broker.yaml",
+        r#"
+apiVersion: dekopon.dev/brokerd/v1alpha1
+socketPath: broker.sock
+providers: [probe.wasm]
+policiesPath: policy.cedar
+secretMapPath: map.yaml
+identities:
+  - uid: 501
+    principal: dekopon-gatewayd
+    attestor: {namespaces: ["drn:fauxlack:*:acme:*"]}
+principals:
+  alice: {subjects: [drn:fauxlack:user:acme:ualice]}
+capabilities:
+  http-probe:
+    constraints:
+      timeoutMs: 30000
+      http: {allowedHosts: [example.com], allowedMethods: [GET], maxRequests: 1, maxRequestBytes: 1024, maxResponseBytes: 1024}
+    capabilities: {http-probe.fetch: {}}
+"#,
+    );
+    write(
+        "policy.cedar",
+        r#"@id("allow-prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);"#,
+    );
+    let provider = dekopon_test_support::provider_fixture("http-probe-provider.wasm");
+    let probe = root.path().join("probe.wasm");
+    fs::copy(provider, &probe).unwrap();
+    fs::set_permissions(probe, fs::Permissions::from_mode(0o600)).unwrap();
+    let entry = example
+        .lines()
+        .skip(1)
+        .map_while(|line| line.strip_prefix("# "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let map = format!(
+        "apiVersion: dekopon.dev/secret-map/v1alpha1\nmapRevision: example\nsecrets:\n{entry}
+- drn: drn:secret:example/plain
+  source: {{kind: secureFile, path: /run/keys/plain}}
+  destinations: [example.com]
+  bindings:
+    - id: plain
+      capabilities: [http-probe.fetch]
+      sink: httpBearer
+      allowedHosts: [example.com]
+      allowedMethods: [GET]
+      allowedPaths: [{{match: exact, path: /items}}]
+"
+    );
+    write("map.yaml", &map);
+    let args = Args {
+        gateway,
+        broker,
+        catalog: None,
+        store: None,
+    };
+    run(&args, true).await.unwrap();
+    let more = example.replace(
+        "routes:",
+        r#"  - {name: missing, kind: bedrock, region: us-east-1, model: demo, login: drn:secret:example/missing, timeoutMs: 5000}
+  - {name: plain, kind: bedrock, region: us-east-1, model: demo, login: drn:secret:example/plain, timeoutMs: 5000}
+routes:"#,
+    );
+    write("gateway.yaml", &more);
+    write(
+        "map.yaml",
+        &map.replace("us-east-1", "us-west-2")
+            .replace("agents: [starter]", "agents: [another]")
+            .replace("v1%3A0", "v1%3A1"),
+    );
+    let AccessError::ModelLogins(problems) = run(&args, true).await.unwrap_err() else {
+        panic!("expected login errors")
+    };
+    assert_eq!(problems.len(), 6, "{problems:?}");
+    for name in ["missing", "plain", "bedrock"] {
+        assert!(problems.iter().any(|issue| issue.contains(name)));
+    }
+}

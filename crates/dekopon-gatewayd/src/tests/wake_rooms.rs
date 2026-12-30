@@ -328,6 +328,7 @@ async fn a_watch_leaves_what_it_found_in_the_shared_history() {
         let turns = [says("The build passed."), says("Fine.")];
         let mut room = Room::new(chat, ["alice", "bob"], turns).await;
         room.follows();
+        let owner = room.anchor().claim(dekopon_broker_protocol::Trigger::Wake);
         room.reminds(room.anchor(), schedule);
         if restarted {
             room.restart();
@@ -343,6 +344,13 @@ async fn a_watch_leaves_what_it_found_in_the_shared_history() {
         let Delivery { fired, ticket } = *found;
         room.run(fired.into_inbound(), Some(ticket)).await;
         room.says("u2", 3, "Which build?").await;
+        {
+            let callers = room.models.callers.lock();
+            assert_eq!(callers.len(), 2);
+            assert!(callers[0].subjects == owner.subjects);
+            assert_eq!(callers[0].agent, owner.agent);
+            assert!(callers[1].subjects != owner.subjects);
+        }
         room.stands(1, &[(FIRED, 1), ("b-42", 1), ("The build passed.", 1)]);
     }
 }

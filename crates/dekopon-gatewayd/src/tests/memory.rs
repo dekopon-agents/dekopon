@@ -192,7 +192,7 @@ async fn append_freezes_attachment_slots_only_for_enabled_inbound_kinds() {
         registered.arrived[..2].to_vec(),
         registered.arrived[2..].to_vec(),
     ];
-    let plan = crate::memory::generation::plan(&summarized_route(2));
+    let plan = crate::memory::generation::plan(&summarized_route(2), None);
     assert!(plan.is_some());
     let stem = key.journal_stem();
     for (images, documents, plan, expected) in [
@@ -476,7 +476,7 @@ fn used(runner: &SessionRunner) -> u64 {
 async fn a_hanging_summarizer_never_delays_a_reply() {
     let directory = temporary();
     let journal_dir = temporary();
-    let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
+    let (broker, mut seen) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let listener = held_listener().await;
     let models = ModelScript::new([answer("first reply"), answer("second reply")]);
     let mut summarizing = summarizing(
@@ -502,6 +502,28 @@ async fn a_hanging_summarizer_never_delays_a_reply() {
     })
     .await;
     assert_eq!(record_slots(&summarizing.journal, &stem), [[Slot::Running]]);
+    let BrokerRequest::Capabilities {
+        attestation: Some(caller),
+        ..
+    } = seen.recv().await.unwrap().request
+    else {
+        panic!("expected caller")
+    };
+    let snapshot = summarizing
+        .journal
+        .record_snapshot(&stem, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snapshot.records[0]
+            .header
+            .plan
+            .as_ref()
+            .unwrap()
+            .claim
+            .as_ref(),
+        Some(&caller)
+    );
     tokio::time::timeout(
         Duration::from_secs(4),
         run_session(
@@ -555,7 +577,7 @@ async fn no_reply_waits_on_a_summary() {
                 grant: &crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
                 captured: &captured(&original, Some("noted")),
                 room_message: None,
-                plan: crate::memory::generation::plan(&summarized_route(1)),
+                plan: crate::memory::generation::plan(&summarized_route(1), None),
                 attachments: Default::default(),
                 arrivals: &[],
                 inventory: &[],
@@ -908,7 +930,7 @@ async fn large_reply_turn(limit: u64) -> LargeReply {
                 grant: &crate::memory::record::GrantDigest::of(&granted(&["cli-probe.upper"])),
                 captured: &captured("an earlier question", Some("an earlier answer")),
                 room_message: None,
-                plan: crate::memory::generation::plan(&summarized_route(1)),
+                plan: crate::memory::generation::plan(&summarized_route(1), None),
                 attachments: Default::default(),
                 arrivals: &[],
                 inventory: &[],
@@ -3165,7 +3187,7 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
             .admit(&access, registered.arrived[0], b"pixels")
             .unwrap(),
     );
-    let mut plan = crate::memory::generation::plan(&summarized_route(2)).unwrap();
+    let mut plan = crate::memory::generation::plan(&summarized_route(2), None).unwrap();
     plan.parts = vec![64.try_into().unwrap(), 128.try_into().unwrap()];
     let post = |plan, arrivals, recalled| Deferred {
         record: Some(PostReply {

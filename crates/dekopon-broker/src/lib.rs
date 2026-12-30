@@ -39,7 +39,7 @@ use logins::LoginNaming;
 pub use memories::{MemoryConfig, MemoryOwner, MemoryProblem};
 mod question;
 mod signed_login;
-pub use signed_login::SignedLogin;
+pub use signed_login::{GatewayAws, GatewayLogins, SignedLogin};
 mod vm_preconditions;
 pub use vm_preconditions::{IssuedToken, VmLoginError, is_exact_https_origin};
 use vm_preconditions::{LoginAccess, NamedSite};
@@ -741,6 +741,7 @@ impl SecretResolver for EmptySecretResolver {
 }
 
 pub struct SecretCatalog {
+    gateway_logins: GatewayLogins,
     bindings: Vec<SecretUseBinding>,
     resolver: Arc<dyn SecretResolver>,
     authority_revision: Option<String>,
@@ -762,6 +763,7 @@ impl Default for SecretCatalog {
     fn default() -> Self {
         Self {
             bindings: Vec::new(),
+            gateway_logins: GatewayLogins::new(),
             resolver: Arc::new(EmptySecretResolver),
             authority_revision: None,
             subscription_profiles: BTreeSet::new(),
@@ -3398,22 +3400,12 @@ impl Broker {
         operations: &BTreeMap<String, Arc<str>>,
     ) -> Option<(Arc<str>, Scope)> {
         let operation = Arc::clone(operations.get(&grant.binding_id)?);
-        let (chat, agent) = signed_login::chat_agent(context)?;
-        let provider = [MAIL_WHO_OPERATION, MODELS_OPERATION]
+        let mut scope = signed_login::scope(context, invocation)?;
+        scope.provider = [MAIL_WHO_OPERATION, MODELS_OPERATION]
             .contains(&&*operation)
             .then(|| self.constraints.get(capability))
             .flatten()
             .map(|set| set.provider.clone());
-        let scope = Scope {
-            principal: context.principal().clone(),
-            subject: context.attested_subject()?.clone(),
-            agent: agent.clone(),
-            transport: chat.transport.clone(),
-            transport_kind: chat.kind,
-            conversation: chat.conversation.clone(),
-            invocation: invocation.clone(),
-            provider,
-        };
         Some((operation, scope))
     }
 

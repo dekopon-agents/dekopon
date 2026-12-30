@@ -504,6 +504,8 @@ pub enum ModelConfig {
         model: String,
         description: Option<String>,
         effort: Option<dekopon_core::Effort>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        login: Option<dekopon_core::SecretDrn>,
         api_key_env: Option<String>,
         timeout_ms: u64,
         #[serde(default)]
@@ -2405,6 +2407,14 @@ fn resolve_with_service(
         if model.timeout_ms() == 0 {
             problems.push(ConfigProblem::InvalidModelTimeout { name: name.clone() });
         }
+        if let ModelConfig::Bedrock {
+            login: Some(_),
+            api_key_env: Some(_),
+            ..
+        } = model
+        {
+            problems.push(ConfigProblem::BedrockLoginConflict { name: name.clone() });
+        }
         if let ModelConfig::Bedrock { region, .. } = model
             && !dekopon_model::bedrock::valid_region(region)
         {
@@ -3402,6 +3412,8 @@ pub enum ConfigProblem {
     EmptyModelId { name: String },
     #[error("model {name:?} requires a valid Bedrock region")]
     InvalidBedrockRegion { name: String },
+    #[error("model {name:?} cannot set both login and apiKeyEnv")]
+    BedrockLoginConflict { name: String },
     #[error("model {name:?}: {problem}")]
     OpenRouterSetting {
         name: String,
@@ -4826,7 +4838,7 @@ routes:
         use super::ConfigProblem;
         let document = router_document(
             "bedrock",
-            "    region: 'bad/region'\n    description: |\n      one\n      two\n",
+            "    region: 'bad/region'\n    login: drn:secret:example/inference\n    description: |\n      one\n      two\n",
         )
         .replace("any/model", "''")
         .replace("1000", "0")
@@ -4847,6 +4859,7 @@ routes:
             [
                 ConfigProblem::MultilineModelDescription { .. },
                 ConfigProblem::InvalidModelTimeout { .. },
+                ConfigProblem::BedrockLoginConflict { .. },
                 ConfigProblem::InvalidBedrockRegion { .. },
                 ConfigProblem::EmptyModelId { .. },
                 ConfigProblem::InvalidEnvironmentName,

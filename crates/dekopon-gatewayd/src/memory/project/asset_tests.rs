@@ -76,7 +76,7 @@ async fn request(world: &World, projected: Projected) -> serde_json::Value {
     let (_cancel, cancelled) = tokio::sync::watch::channel(false);
     let client = resources
         .models
-        .client_bound(model, tokio::runtime::Handle::current(), cancelled)
+        .client_bound(model, tokio::runtime::Handle::current(), cancelled, None)
         .unwrap();
     tokio::task::spawn_blocking(move || {
         client.complete(

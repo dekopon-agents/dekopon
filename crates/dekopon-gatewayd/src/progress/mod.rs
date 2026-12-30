@@ -207,6 +207,9 @@ impl StopCause {
         let reply = match error {
             InferenceError::DeadlineExceeded => ModelReply::Fixed(MODEL_DEADLINE_REPLY),
             InferenceError::RateLimited(_) => ModelReply::Fixed(MODEL_RATE_LIMITED_REPLY),
+            InferenceError::Authentication(dekopon_model::error::AuthError::Aws(
+                dekopon_model::error::AwsAuthError::Refused(reason),
+            )) => ModelReply::Fixed(reason.advice()),
             InferenceError::Authentication(_) => ModelReply::Fixed(MODEL_AUTHENTICATION_REPLY),
             InferenceError::Provider(context)
                 if matches!(context.status, Some(400..=499)) && !context.blames_upstream() =>

@@ -34,6 +34,7 @@ enum Action {
     Hold(Arc<Gate>),
 }
 struct Script {
+    callers: Mutex<Vec<dekopon_broker_protocol::Attestation>>,
     actions: Mutex<VecDeque<Action>>,
     calls: AtomicUsize,
     inputs: Mutex<Vec<String>>,
@@ -172,6 +173,17 @@ impl ChatModel for Script {
 }
 struct Factory(Arc<Script>);
 impl ModelFactory for Factory {
+    fn build_for(
+        &self,
+        model: &Arc<ModelConfig>,
+        runtime: tokio::runtime::Handle,
+        cancel: watch::Receiver<bool>,
+        claim: Option<&dekopon_broker_protocol::Attestation>,
+    ) -> Result<SharedModel, SessionError> {
+        self.0.callers.lock().extend(claim.cloned());
+        self.build_bound(model, runtime, cancel)
+    }
+
     fn build_bound(
         &self,
         _model: &Arc<ModelConfig>,
@@ -187,6 +199,7 @@ fn resources(
     configured: bool,
 ) -> (Resources, Arc<Script>) {
     let script = Arc::new(Script {
+        callers: Mutex::default(),
         actions: Mutex::new(actions.into_iter().collect()),
         calls: AtomicUsize::new(0),
         inputs: Mutex::new(Vec::new()),
@@ -1211,6 +1224,14 @@ async fn a_restart_mid_summary_requeues_and_resumes_from_the_original() {
     use dekopon_agent::memory_tools::Rung;
     let (dir, journal) = journal();
     let mut record = fixture();
+    use crate::children::tests::{claim, direct};
+    let caller = claim(
+        "reviewer",
+        dekopon_broker_protocol::ChatTransportKind::Local,
+        direct("first"),
+        None,
+    );
+    record.plan.as_mut().unwrap().claim = Some(caller.clone());
     record.summaries[0] = Slot::Running;
     journal.append_record(STEM, &record, Vec::new()).unwrap();
     journal
@@ -1295,6 +1316,7 @@ async fn a_restart_mid_summary_requeues_and_resumes_from_the_original() {
         slots(&journal),
         ["one", "two", "🦀abcd"].map(|text| Slot::Generated(text.to_owned()))
     );
+    assert_eq!(*script.callers.lock(), vec![caller; 3]);
     assert_eq!(script.calls.load(Ordering::Relaxed), 3);
     assert!(script.inputs.lock()[0].contains("a\n🦀\\\"z"));
     owned.shutdown().await;

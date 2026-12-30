@@ -214,6 +214,8 @@ default, the provider must name the login, service (`s3`) and region (`us-east-1
       allowedPaths: [{match: segmentPrefix, path: /example-bucket/reports}]
 ```
 
+For Bedrock, grant the role `bedrock:InvokeModelWithResponseStream` on the inference profile and each model it routes to.
+
 ### Logins an agent picks
 
 An agent can pick a login by name only with a `secret.use` permit. The names of a speaker's logins

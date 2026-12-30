@@ -148,6 +148,9 @@ struct SecretEntry<S = SecretSource> {
     source: Option<S>,
     #[serde(default)]
     projection: Projection,
+    #[serde(default)]
+    gateway_aws: Option<dekopon_broker::GatewayAws>,
+    #[serde(default)]
     bindings: Vec<Binding>,
 }
 
@@ -267,6 +270,7 @@ impl SecretEntry {
             destinations: self.destinations,
             source: self.source.map(SourceShape::Resolved),
             projection: self.projection,
+            gateway_aws: self.gateway_aws,
             bindings: self.bindings,
         }
     }
@@ -2046,6 +2050,12 @@ fn sanitized_yaml_diagnostic(error: &serde_yaml::Error, bytes: &[u8]) -> String 
         "extraFormFields",
         "kind",
         "bindings",
+        "gatewayAws",
+        "paths",
+        "agents",
+        "region",
+        "service",
+        "roleArn",
         "projection",
         "iss",
         "jwksUri",
@@ -2300,11 +2310,12 @@ pub(super) async fn read_shapes(
     let mut subscriptions = BTreeSet::new();
     let mut entry_problems = Vec::new();
     let mut ledger = BindingLedger::default();
+    let mut gateway = dekopon_broker::GatewayLogins::new();
     for mut entry in secrets {
         if !seen.insert(entry.drn.clone()) {
             problems.push(format!("duplicate DRN {}", entry.drn));
         }
-        problems.extend(binding_count_problem(&entry.drn, entry.bindings.len()));
+
         problems.extend(source_problem(&entry));
         let checked_file = match &mut mode {
             ShapeMode::MountedFiles {
@@ -2351,6 +2362,7 @@ pub(super) async fn read_shapes(
                 &entry.destinations,
                 entry.bindings,
                 source,
+                (entry.gateway_aws, &mut gateway),
                 &mut problems,
             ),
             &mut problems,
@@ -2384,7 +2396,14 @@ pub(super) async fn read_shapes(
         return Err(SecretMapError::Validation { problems });
     }
     SecretCatalog::unresolved(bindings)
-        .map(|catalog| (catalog.with_subscription_profiles(subscriptions), bytes))
+        .map(|catalog| {
+            (
+                catalog
+                    .with_gateway_logins(gateway)
+                    .with_subscription_profiles(subscriptions),
+                bytes,
+            )
+        })
         .map_err(|source| SecretMapError::Catalog { source })
 }
 
@@ -2528,6 +2547,37 @@ fn source_problem<S>(entry: &SecretEntry<S>) -> Option<String> {
         .then(|| format!("{drn} sends nothing, so it takes no source and no projection"))
 }
 
+fn gateway_login(
+    drn: &SecretDrn,
+    scope: &mut dekopon_broker::GatewayAws,
+    problems: &mut Vec<String>,
+) {
+    scope.service.make_ascii_lowercase();
+    scope.region.make_ascii_lowercase();
+    if let Err(error) = dekopon_http_host::AssertionScope::aws(&scope.service, &scope.region) {
+        problems.push(format!("{drn} gatewayAws: {error}"));
+    }
+    if scope.agents.is_empty() {
+        problems.push(format!(
+            "{drn} gatewayAws.agents must list the agents allowed to sign"
+        ));
+    }
+    if scope.paths.is_empty() {
+        problems.push(format!("{drn} gatewayAws.paths must list exact URL paths"));
+    }
+    for path in &scope.paths {
+        if !path.starts_with('/')
+            || path.contains(['*', '?', '#', '\\'])
+            || !Url::parse(&format!("https://example.com{path}"))
+                .is_ok_and(|url| url.path() == path)
+        {
+            problems.push(format!(
+                "{drn} gatewayAws.paths needs exact encoded paths, got {path:?}"
+            ));
+        }
+    }
+}
+
 fn binding_count_problem(drn: &SecretDrn, count: usize) -> Option<String> {
     (count == 0 || count > MAX_BINDINGS_PER_SECRET)
         .then(|| format!("{drn} has an invalid binding count"))
@@ -2591,11 +2641,43 @@ enum BoundSource<'a> {
     Resolved(&'a mut SecretSource),
 }
 
+impl<'a> BoundSource<'a> {
+    fn jwt(self) -> (bool, Option<&'a mut JwtSource>) {
+        let (checks_operation, source) = match self {
+            BoundSource::Absent => (true, None),
+            BoundSource::Templated => (false, None),
+            BoundSource::Resolved(source) => (true, Some(source)),
+        };
+        let jwt = source.and_then(|source| match source {
+            SecretSource::SignedJwt(config) => Some(config.as_mut()),
+            SecretSource::SecureFile { .. }
+            | SecretSource::KubernetesProjection { .. }
+            | SecretSource::OnePasswordConnect { .. }
+            | SecretSource::VaultKv1 { .. }
+            | SecretSource::VaultKv2 { .. }
+            | SecretSource::AwsSecretsManager { .. }
+            | SecretSource::AwsSsmParameter { .. }
+            | SecretSource::GcpSecretManager { .. }
+            | SecretSource::AzureKeyVault { .. }
+            | SecretSource::KubernetesTokenRequest { .. }
+            | SecretSource::KubernetesApi { .. }
+            | SecretSource::ChatgptSubscription { .. }
+            | SecretSource::GithubApp { .. }
+            | SecretSource::OAuth2Refresh { .. } => None,
+        });
+        (checks_operation, jwt)
+    }
+}
+
 fn entry_bindings(
     drn: &SecretDrn,
     destinations: &[String],
     entry: Vec<Binding>,
     source: BoundSource<'_>,
+    (gateway_aws, logins): (
+        Option<dekopon_broker::GatewayAws>,
+        &mut dekopon_broker::GatewayLogins,
+    ),
     problems: &mut Vec<String>,
 ) -> Vec<SecretUseBinding> {
     if destinations.is_empty() {
@@ -2603,34 +2685,30 @@ fn entry_bindings(
             "{drn} destinations must be a nonempty list of host or host:port authorities"
         ));
     }
-    let (checks_operation, source) = match source {
-        BoundSource::Absent => (true, None),
-        BoundSource::Templated => (false, None),
-        BoundSource::Resolved(source) => (true, Some(source)),
-    };
-    let jwt = source.and_then(|source| match source {
-        SecretSource::SignedJwt(config) => Some(config.as_mut()),
-        SecretSource::SecureFile { .. }
-        | SecretSource::KubernetesProjection { .. }
-        | SecretSource::OnePasswordConnect { .. }
-        | SecretSource::VaultKv1 { .. }
-        | SecretSource::VaultKv2 { .. }
-        | SecretSource::AwsSecretsManager { .. }
-        | SecretSource::AwsSsmParameter { .. }
-        | SecretSource::GcpSecretManager { .. }
-        | SecretSource::AzureKeyVault { .. }
-        | SecretSource::KubernetesTokenRequest { .. }
-        | SecretSource::KubernetesApi { .. }
-        | SecretSource::ChatgptSubscription { .. }
-        | SecretSource::GithubApp { .. }
-        | SecretSource::OAuth2Refresh { .. } => None,
-    });
+    let (checks_operation, jwt) = source.jwt();
     let (mut control, persona) = match jwt {
         Some(JwtSource::Control(config)) => (Some(config), None),
         Some(JwtSource::Persona(config)) => (None, Some(config)),
         None => (None, None),
     };
-    let scope = if (persona.is_some()
+    problems.extend(binding_count_problem(
+        drn,
+        entry.len() + usize::from(gateway_aws.is_some()),
+    ));
+    let scope = if let Some(mut gateway) = gateway_aws {
+        if checks_operation
+            && !control
+                .as_ref()
+                .is_some_and(|config| config.sink() == SecretSinkKind::AwsSigV4)
+        {
+            problems.push(format!(
+                "{drn} gatewayAws requires a signedJwt exchange with roleArn"
+            ));
+        }
+        gateway_login(drn, &mut gateway, problems);
+        logins.insert(drn.clone(), (gateway, destinations.to_vec()));
+        HostScope::Exact
+    } else if (persona.is_some()
         && entry
             .iter()
             .any(|binding| binding.sink == SecretSinkKind::HttpBearer))
@@ -2948,6 +3026,7 @@ async fn validate_map(
     problems.extend(entry_count_problem(&file.secrets));
     let mut seen = BTreeSet::new();
     let mut ledger = BindingLedger::default();
+    let mut gateway = dekopon_broker::GatewayLogins::new();
     let mut entries = Vec::new();
     let mut entry_problems = Vec::new();
     for entry in file.secrets {
@@ -2960,7 +3039,7 @@ async fn validate_map(
         {
             problems.push(format!("{} source is invalid: {reason}", entry.drn));
         }
-        problems.extend(binding_count_problem(&entry.drn, entry.bindings.len()));
+
         problems.extend(
             entry
                 .projection
@@ -2986,6 +3065,7 @@ async fn validate_map(
             destinations,
             mut source,
             projection,
+            gateway_aws,
             bindings: entry,
         } = entry;
         let bound = source
@@ -2993,7 +3073,14 @@ async fn validate_map(
             .map_or(BoundSource::Absent, BoundSource::Resolved);
         check_login_entry(&drn, &bound, &mut entry_problems);
         ledger.admit(
-            entry_bindings(&drn, &destinations, entry, bound, &mut problems),
+            entry_bindings(
+                &drn,
+                &destinations,
+                entry,
+                bound,
+                (gateway_aws, &mut gateway),
+                &mut problems,
+            ),
             &mut problems,
         );
         if let Some(source) = source {
@@ -3093,7 +3180,11 @@ async fn validate_map(
         .map(|(drn, _)| drn.clone())
         .collect();
     let catalog = SecretCatalog::new(bindings, dyn_resolver)
-        .map(|catalog| catalog.with_subscription_profiles(subscriptions))
+        .map(|catalog| {
+            catalog
+                .with_gateway_logins(gateway)
+                .with_subscription_profiles(subscriptions)
+        })
         .and_then(|catalog| catalog.with_authority_revision(file.map_revision))
         .map_err(|source| SecretMapError::Catalog { source })?;
     Ok(ValidatedMap {

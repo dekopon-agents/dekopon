@@ -647,6 +647,10 @@ impl FailurePhase {
 
 #[derive(Debug, Error)]
 pub enum AwsAuthError {
+    #[error("broker AWS login failed: {0}")]
+    Refused(dekopon_broker_protocol::aws::AwsRefusal),
+    #[error("could not reach the AWS signer: {0}")]
+    Broker(#[source] Box<dekopon_broker_protocol::ClientError>),
     #[error("AWS credential resolution failed: {0}")]
     Credentials(String),
     #[error("AWS signing parameters: {0}")]

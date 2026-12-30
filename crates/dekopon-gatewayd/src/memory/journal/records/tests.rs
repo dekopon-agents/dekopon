@@ -21,6 +21,7 @@ pub(crate) fn fixture() -> TurnRecord {
         original: vec![Item::User(Kept::new("a\n🦀\\\"z", 1024))],
         summaries: vec![Slot::Queued; 3],
         plan: Some(SummaryPlan {
+            claim: None,
             model: "summary".to_owned(),
             parts: vec![NonZeroU32::new(8).unwrap(); 3],
             max_input_bytes: NonZeroU32::new(128 * 1024).unwrap(),

@@ -322,6 +322,7 @@ async fn recording_broker(
                 | BrokerRequest::CarryWorkspace { .. }
                 | BrokerRequest::UpcallResult { .. }
                 | BrokerRequest::ResolveWriter { .. }
+                | BrokerRequest::SignAwsPost { .. }
                 | BrokerRequest::WouldPass { .. }
                 | BrokerRequest::ObserveGeneration) => {
                     panic!("unexpected broker request: {other:?}")

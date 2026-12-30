@@ -99,6 +99,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
             &old_model,
             tokio::runtime::Handle::current(),
             tokio::sync::watch::channel(false).1,
+            None,
         )
         .unwrap();
     let old_client = configured.bound_client_for_test(&old_model).unwrap();
@@ -115,6 +116,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
                 &selected.model,
                 tokio::runtime::Handle::current(),
                 tokio::sync::watch::channel(false).1,
+                None,
             )
             .unwrap();
         assert!(!Arc::ptr_eq(
