@@ -2256,7 +2256,7 @@ impl Gateway {
                 )
             }
             crate::store::JobPhase::Ended => format!(
-                "job {} ended, but the gateway restarted before it could tell you; its output is gone",
+                "job {} ended, but the gateway restarted before it could tell you — its output may be in the messages above (otherwise it's lost), so check before running it again.",
                 row.id
             ),
         };

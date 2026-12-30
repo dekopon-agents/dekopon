@@ -122,6 +122,40 @@ fn in_order(text: &str, lines: &[&str]) {
 }
 
 #[tokio::test]
+async fn a_restored_ended_job_points_to_its_saved_output_before_a_rerun() {
+    let notice = jobs_e2e::notice_for(&wakes::slack_message("start it"), 3);
+    let working = Working::on(
+        |room| {
+            let row = JobRow {
+                phase: crate::store::JobPhase::Ended,
+                script_head: "echo done".into(),
+                ..job(&anchor(), 3, crate::store::millis(SystemTime::now()))
+            };
+            room.durable
+                .commit(vec![(anchor().key(), Change::JobStarted(row))])
+                .unwrap();
+        },
+        vec![notice],
+    )
+    .await;
+    let (directory, _) = working.end(End::Kill).await;
+    let models = ModelScript::new([answer("already done")]);
+    let mut room = open(directory, Arc::new(Arc::clone(&models)));
+    let serving = room.serve().await;
+    room.posted_once_and_settled(&["already done"]).await;
+    let prompt = text(&models.prompt(0));
+    in_order(
+        &prompt,
+        &[
+            "echo done\ndone",
+            "[gateway: job 3 ended, but the gateway restarted before it could tell you — its output may be in the messages above (otherwise it's lost), so check before running it again.]",
+        ],
+    );
+    assert!(!prompt.contains("gone"), "{prompt}");
+    serving.stop().await;
+}
+
+#[tokio::test]
 async fn a_cut_reminder_starts_again_by_its_own_row_and_finds_its_first_run() {
     for how in [End::Kill, End::Stop] {
         let working = Working::on(
