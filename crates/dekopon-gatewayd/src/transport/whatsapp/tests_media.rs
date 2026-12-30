@@ -155,7 +155,7 @@ pub(crate) fn document_webhook(document: Value) -> Value {
 }
 
 #[tokio::test]
-async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
+async fn signed_webhooks_trace_bounded_message_types_and_declared_mime_on_refusal() {
     use dekopon_test_support::{CaptureLayer, Record};
     use tracing_subscriber::prelude::*;
 
@@ -163,6 +163,7 @@ async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
     const FILENAME: &str = "synthetic.heic";
     const URL: &str = "https://media.invalid/download?sig=synthetic";
     const BODY: &str = "synthetic media body";
+    const ODS: &str = "application/vnd.oasis.opendocument.spreadsheet";
 
     let document = json!({
         "id":"789", "mime_type":"image/heic", "caption":CAPTION,
@@ -171,6 +172,7 @@ async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
     let heic = document_webhook(document.clone());
     let mut off_list = document.clone();
     off_list["mime_type"] = json!(URL);
+    let boundary = "A1_+./-xyz".repeat(10);
     let cases = [
         (
             photo_webhook("image/jpeg", Some(CAPTION)),
@@ -213,7 +215,27 @@ async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
         ),
         (
             message_webhook("future-type", document),
-            ["unknown", "unknown", "unsupported-message"],
+            ["future-type", "unknown", "unsupported-message"],
+        ),
+        (
+            message_webhook("order", json!({})),
+            ["order", "unknown", "unsupported-message"],
+        ),
+        (
+            message_webhook(&boundary, json!({})),
+            [boundary.as_str(), "unknown", "unsupported-message"],
+        ),
+        (
+            document_webhook(json!({"id":"789", "mime_type":ODS})),
+            ["document", ODS, "unsupported-mime"],
+        ),
+        (
+            photo_webhook("Application/PDF", None),
+            ["image", "Application/PDF", "unsupported-mime"],
+        ),
+        (
+            message_webhook("audio", json!({"id":"789", "mime_type":"audio/flac"})),
+            ["audio", "unknown", "admitted"],
         ),
         (
             document_webhook(off_list),
@@ -221,7 +243,12 @@ async fn signed_webhooks_record_only_allowlisted_receive_dispositions() {
         ),
     ];
 
-    for (body, expected) in cases {
+    let invalid_types = ["two words", "a:b", &"a".repeat(101), "café", ""].map(|kind| {
+        let mut webhook = message_webhook("order", json!({}));
+        webhook["entry"][0]["changes"][0]["value"]["messages"][0]["type"] = json!(kind);
+        (webhook, ["unknown", "unknown", "unsupported-message"])
+    });
+    for (body, expected) in cases.into_iter().chain(invalid_types) {
         let capture = CaptureLayer::workspace();
         let _subscriber = tracing_subscriber::registry()
             .with(capture.clone())

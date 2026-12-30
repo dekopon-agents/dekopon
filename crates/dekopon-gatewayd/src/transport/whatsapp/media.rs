@@ -72,8 +72,12 @@ fn document_format(mime: &str) -> Option<(&'static str, &'static str)> {
         .find(|(allowed, _)| *allowed == mime)
 }
 
-pub(super) fn declared_mime(media: &Value) -> &'static str {
-    match mime_type(media).as_deref() {
+pub(super) fn declared_mime<'a>(media: &'a Value, admission: &Admission<'_>) -> &'a str {
+    let mime = match &admission.asset {
+        Ok(asset) => asset.as_ref().map(|asset| asset.mime.as_str()),
+        Err(_) => return media["mime_type"].as_str().map_or(UNKNOWN, trace_token),
+    };
+    match mime {
         Some(PNG) => PNG,
         Some(JPEG) => JPEG,
         Some(WEBP) => WEBP,
