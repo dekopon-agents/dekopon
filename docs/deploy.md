@@ -1,198 +1,158 @@
 # Deploy
 
-Kubernetes is preferred. The Mac path serves people moving from OpenClaw or Hermes.
+Kubernetes is the preferred way to run Dekopon. The Mac path is for people moving from OpenClaw or
+Hermes.
 
 ## Shapes
 
-| Shape | For | Trade |
+| Shape | For | What it means |
 |---|---|---|
-| [One account](#one-account) | a personal Mac | no `sudo`; [scoping, not separation](security-model.md#current-local-process-boundary) |
-| [Two accounts](#two-accounts) | a shared host | separation; every edit needs `sudo` |
-| [Kubernetes](#kubernetes) | teams | separation |
+| [Kubernetes](#kubernetes) | a team | the gateway can't read provider logins or change the policy |
+| [Two accounts](#two-accounts) | a shared Mac or Linux host | the same, and every edit needs `sudo` |
+| [One account](#one-account) | your own Mac | no `sudo`, but anything running as you can read the logins and change the policy |
 
-## Route and model limits
+## When Dekopon refuses its settings
 
-For each limit, raise for wiggle room, lower to tighten the leash.
+At startup, a daemon that refuses its settings prints the reason and exits. On a reload it keeps
+running with the old ones, so nothing looks wrong. Dekopon raises no alarm in either case. Set two
+alerts yourself:
 
-For hosted OpenAI reasoning models, set `generation.tokenParam: maxCompletionTokens`.
+- **The process is down.** Watch systemd, launchd or the Deployment's available replicas. A broker
+  that fails early may never log.
+- **The log says `broker.reload.refused` or `gateway.reload.refused`** and no
+  `broker.reload.recovered` or `gateway.reload.recovered` follows. Read the gateway's recovery from
+  its own log, because that event never reaches telemetry.
 
-## Configure chat actions
+One edit that needs a restart makes the broker refuse the whole reload, and every later edit waits
+with it. `dekopon-brokerd check NEW --diff OLD` says whether an edit needs one.
 
-Use the [follow](../examples/slack/follow.md), [gateway actions](../examples/providers/gateway-actions/)
-and [Slack trigger](../examples/slack/message-trigger.md) examples. A route's Slack channel ID
-carries its threads.
-
-## Files
-
-Each daemon normally [refuses](../crates/dekopon-core/src/trusted_file.rs) symlinks, extra hard
-links and files another UID owns. Settings files must clear group and world write bits.
-
-Both daemons accept settings through trusted
-[read-only projections](../crates/dekopon-core/src/projection.rs), including root-owned Kubernetes
-ConfigMaps and their symlinks. Outside projections, only the gateway accepts root-owned regular
-settings files when their parent directory is on a read-only mount. The gateway also accepts
-root-owned skill folders on read-only mounts.
-
-Directories above the socket, providers and storage must clear group and world write bits unless
-sticky. Those above `--env-file` and `--log-file` must belong to root or the daemon.
-
-## When dekopon refuses its settings
-
-A refused start prints the reason and exits 1. A refused reload keeps the running settings.
-Both log why. Configured telemetry also gets the reason unless startup couldn't read settings.
-Dekopon raises no alarms. Set two alerts.
-
-- **Process down.** Monitor systemd or Kubernetes' available replicas. A failed broker may never log.
-- **The log says `broker.reload.refused` or `gateway.reload.refused`**, until
-  `broker.reload.recovered` or `gateway.reload.recovered`; the gateway's never reaches telemetry.
-
-Run both `check`s before deploying.
-The broker checks declared HTTP and storage needs by interface only. Verify attachment permissions, storage write access, hosts and methods separately.
+Run both daemons' `check` before you deploy. The broker's tells you when a provider needs web access
+or storage and has no grant for it at all. It doesn't tell you that a host, a method, attachments or
+write access is missing, so try those.
 
 ## Kubernetes
 
-In CI, check the secret map against mounted paths, including logins on state volumes.
-
-```console
-printf '%s\n' /etc/dekopon/bootstrap /etc/dekopon/private/key > mounts.txt
-dekopon-brokerd check broker.yaml --mounted-files mounts.txt
-```
+The namespace must admit a root init container with `CHOWN` and `FOWNER`. Pod Security `baseline`
+does, and `restricted` doesn't.
 
 ```console
 helm upgrade --install dekopon oci://ghcr.io/dekopon-agents/charts/dekopon \
   -n dekopon --create-namespace -f my-values.yaml
 ```
 
-For chat, enable the gateway in [`values.yaml`](../charts/dekopon/values.yaml) and supply the files
-and credentials shown in [`examples/conditional-write`](../examples/conditional-write/).
+Start from the [sample](../charts/dekopon/values-pr-summarizer-linter.yaml), a Slack agent that
+reads and comments on pull requests in one GitHub organization. Its comments say what to create
+first. Replace `example-org` in its `forbid` with your own.
+[`values.yaml`](../charts/dekopon/values.yaml) explains the other settings.
 
-The [sample](../charts/dekopon/values-pr-summarizer-linter.yaml) lets its agent read and comment in
-`example-org`; its [`forbid`](authorization.md#example) refuses every other organization. Change or
-add one in the `unless` line; the token and secret map must allow it too.
+With `broker.configDirectory`, the chart lets the gateway speak for every sender the broker maps.
+To narrow that, turn `peers` off and write the gateway's `attestor` grant yourself. The sample's
+inline settings show one.
 
-- **The broker must map the gateway.** The gateway runs as UID 65533 and the broker as 65532. With
-  `broker.configDirectory.peers` the chart renders that mapping, with the gateway's `attestor`
-  grant. Inline configuration writes it into the broker's `identities` itself and sets the gateway's
-  `broker.socketPath: /run/dekopon/broker.sock` and `broker.serverUid: 65532`; otherwise the broker
-  refuses the gateway.
-- **Broker file updates.** The broker reloads projected files, `broker.d` included. Restart the pod
-  for [other edits](#mac) and credentials copied by init. `prepare-files` needs
-  `CHOWN` and `FOWNER` to create owner-only credential files. Admit it with Pod Security `baseline`.
-- **The image's providers belong to `65532`**, and the broker loads only components it owns.
-- **A hook Job syncs the provider set.** With `broker.providerSet` and `broker.providerSync`, a
-  Job attaches components to an existing state claim before startup.
-- **Seed ChatGPT once from a workstation.**
+To use a ChatGPT subscription, log in on a workstation and send the login to the cluster:
 
-  ```console
-  dekopon-gatewayd auth chatgpt login
-  dekopon-gatewayd auth chatgpt export --expose-credential --namespace dekopon | kubectl apply -f -
-  ```
+```console
+dekopon-gatewayd auth chatgpt login
+dekopon-gatewayd auth chatgpt export --expose-credential --namespace dekopon | kubectl apply -f -
+```
 
-  Set `gateway.chatgpt.enabled` and `existingSecret: dekopon-chatgpt-auth`. Tokens rotate on the
-  state claim. Never restore the old Secret. For a new login, set `gateway.chatgpt.reseed: true`
-  for one roll. Log the broker in separately.
+Then set `gateway.chatgpt.enabled` and `existingSecret: dekopon-chatgpt-auth`. After the first
+refresh, the only live login is the one on the state volume, so never put the old Secret back over
+it. After a fresh login and export, enable `gateway.chatgpt.reseed` for one rollout, then turn it
+off. The broker needs a login of its own.
 
 ## Mac
 
-[Give one agent a login](authorization.md#give-one-agent-a-login), and copy the
-[thread reader](authorization.md#limit-reads-to-the-current-thread) to limit what it reads.
+The [walkthrough](https://dekopon-agents.github.io/deploy/mac/) has every command for both shapes.
+These are the reasons behind them:
 
-On Apple silicon:
-
-```console
-brew install dekopon-agents/tap/dekopon
-brew pin dekopon
-```
-
-The pin keeps `brew upgrade` away from running services. Anything running as your login can replace
-Homebrew's binaries; the release archives can be installed root-owned instead. Start each daemon
-with `--log-file`, since launchd never rotates stdout, and keep the Mac awake. The broker applies an
-edited secret map, policy file, or `broker.yaml` peers, people, agents, capabilities or `strict`
-within seconds. Any other edit needs a restart, and blocks these until then: providers, their
-settings, lock and compilation, CA bundles, the socket path, and HTTP, limit, asset, storage, chat
-memory and telemetry settings.
+- Pin the Homebrew formula, or `brew upgrade` replaces the programs under running services.
+- Anything running as you can replace Homebrew's programs. To prevent that, install a release
+  archive owned by root.
+- Run both daemons in the foreground once before you hand them to launchd. Under `KeepAlive`, a
+  refused start only loops.
+- Give launchd an `ExitTimeOut` above the daemons' shutdown grace, or it kills them while they
+  finish.
+- Start them with `--log-file`, because launchd never rotates what a job prints.
 
 ### One account
 
-The gateway and anything else running as you can read the credentials and rewrite policy.
+The gateway, and anything else running as you, can read the logins and change the policy. Keep the
+secret map, the logins, the socket, the journal and the logs in a `0700` folder that Git ignores.
 
-1. Keep the secret map, credentials, the socket, the journal and logs in a `0700` directory the
-   checkout ignores.
-2. Map only your UID in the broker's `identities`, as `dekopon-gatewayd` with its `attestor` grant;
-   the gateway's `broker.serverUid` defaults to its own UID.
-3. Run both once in the foreground, since under `KeepAlive` a refused start only loops, then
-   install two LaunchAgents with `KeepAlive`, `Umask` 63 and an `ExitTimeOut` above the shutdown
-   grace.
-4. To restart, run both `check`s, then `launchctl bootout gui/$UID/<label>` the gateway, then the
-   broker, waiting until `launchctl print` fails, since `bootout` returns first. Then `launchctl
-   bootstrap gui/$UID` the broker, wait for `dekopon-brokerd probe --socket <path>`, and bootstrap
-   the gateway.
+To restart:
 
-LaunchAgents run only while you are logged in; FileVault blocks automatic login.
+1. Run both `check`s.
+2. Stop the gateway, then the broker, each with `launchctl bootout gui/$UID/<label>`. It returns
+   before the job is gone, so wait until `launchctl print gui/$UID/<label>` fails.
+3. Start the broker with `launchctl bootstrap gui/$UID <plist>`, and wait until
+   `dekopon-brokerd probe --socket <path>` succeeds.
+4. Start the gateway the same way.
+
+LaunchAgents run only while you are logged in, and FileVault rules out automatic login.
 
 ### Two accounts
 
-As an administrator:
+On a Mac, use LaunchDaemons under two hidden accounts that share one group for the socket. On Linux,
+do the same with two systemd services. Use `sudo -u <account>` to edit private files, run `check`
+and read logs.
 
-1. Create a group, such as `dekopon-ipc`, and two hidden non-login accounts in it, `_dekopon_broker`
-   and `_dekopon_gateway`.
-2. Give each account a `0700` directory, and the broker a `0710` socket directory in the group. An
-   old Homebrew under `/usr/local` often leaves `/usr/local/etc` or `/usr/local/var` owned by your
-   login, failing the [ancestor check](#files).
-3. Create each credential file empty, `0600`, owned by its daemon, then edit it with
-   `sudo -u <account> -e`: chat and model tokens in the gateway's `--env-file`, provider
-   secrets [in the broker's](authorization.md#give-one-agent-a-login).
-4. Map both UIDs in the broker's `identities`, the gateway's and its own for `probe`, and set the
-   gateway's `broker.serverUid`.
-5. Run each daemon's `check` as its account, then both once in the foreground.
-6. Install two LaunchDaemons with `UserName`, `KeepAlive`, and an `ExitTimeOut` above the shutdown
-   grace. Load the broker, wait for `dekopon-brokerd probe --socket <path>`, then the gateway. At
-   boot the order is arbitrary; `KeepAlive` relaunches a gateway that found no broker.
+An old Homebrew under `/usr/local` often leaves `/usr/local/etc` or `/usr/local/var` owned by you. A
+daemon refuses an `--env-file` or `--log-file` below those until root owns them.
+
+At boot, launchd starts the two in any order, and `KeepAlive` starts a gateway again that found no
+broker.
 
 ## Slack
 
-For Socket Mode DMs, copy [slack.yaml](../examples/standalone-gateways/slack.yaml) and
-[catalog.yaml](../examples/native-readonly/catalog.yaml) together (mode `0600`).
-Keep durable storage for catch-up.
+Copy [slack.yaml](../examples/standalone-gateways/slack.yaml) and
+[catalog.yaml](../examples/native-readonly/catalog.yaml) into one folder, each file mode `0600`, for
+an agent that answers direct messages. Keep durable storage for catch-up.
 
-1. Copy the [manifest](../examples/slack/manifest.yaml), choose optional
-   [Follow](../examples/slack/follow.md) and canvas permissions, then [create the app](https://api.slack.com/apps).
-2. Under **Basic Information → App-Level Tokens**, generate a `connections:write` token
-   (`xapp-…`) for `SLACK_APP_TOKEN` (socket).
-3. Install under **OAuth & Permissions**. Put the bot token (`xoxb-…`) in `SLACK_BOT_TOKEN`
-   (Web API). Supply both through the gateway's `--env-file` or Kubernetes
-   `gateway.env` Secret references.
-4. Save scope changes and reinstall per workspace. Check **Event Subscriptions**.
-   Call `auth.test` with that bot token. Verify `team_id` and compare requested scopes with
-   the [`x-oauth-scopes` header](https://docs.slack.dev/authentication/installing-with-oauth/).
-   Reinstalling can retain earlier grants.
+1. [Create an app](https://api.slack.com/apps) from the [manifest](../examples/slack/manifest.yaml).
+   Its comments say which scopes are optional.
+2. Under **Basic Information → App-Level Tokens**, generate a token with `connections:write`. It
+   starts with `xapp-` and is the `SLACK_APP_TOKEN`.
+3. Under **OAuth & Permissions**, install the app to the workspace. The bot token starts with
+   `xoxb-` and is the `SLACK_BOT_TOKEN`. Put both in the gateway's `--env-file`, or in a Kubernetes
+   Secret that `gateway.env` names.
+4. For the IDs in your settings, use **Copy member ID** in a profile (`U…`) and the browser's
+   address, `app.slack.com/client/T…/C…`, for the workspace and the channel. A route that names a
+   channel covers its threads.
 
-For canvases, configure the [Slack provider](https://github.com/dekopon-agents/dekopon-provider-slack#readme),
-broker credential binding and Cedar grants separately.
-
-Use **Copy member ID** and `app.slack.com/client/T…/C…` (team/channel) for
-`drn:slack:user:T…:U…` and `drn:slack:*:T…:*`.
+Reinstall the app in each workspace whenever you change its scopes and check **Event Subscriptions**.
+A reinstall can keep earlier grants, so call `auth.test` and check `team_id` and the
+[`x-oauth-scopes` header](https://docs.slack.dev/authentication/installing-with-oauth/).
+For canvases, bind a login to the [Slack provider](https://github.com/dekopon-agents/dekopon-provider-slack#readme)
+and grant access in Cedar too.
 
 ## Upgrades
 
-Upgrade both daemons together from one release; their protocol has no cross-release negotiation.
+Upgrade both daemons together, from one release. Their protocol isn't kept compatible across
+releases.
 
-1. Validate both configurations with the new `dekopon-brokerd check` and `dekopon-gatewayd check`.
-   With credential files installed, add `--materialized` to the broker check.
+1. Run the new `dekopon-brokerd check` and `dekopon-gatewayd check` on your settings. Give the
+   broker `--materialized` where the login files are installed. For a managed provider set, give
+   it `--provider-set` and a `--store` of its own.
 2. Stop the gateway, then the broker.
-3. Replace both binaries; with a managed provider set, run the new broker's `provider precompile`.
+3. Replace both programs. For a managed set, run the new broker's `provider precompile` with your
+   `--lock-file` and `--store`.
 4. Start the broker, wait for its `probe`, then start the gateway.
 
-`helm upgrade` does this in one pod, broker first and last; `configCheck.enabled` runs both checks
-before the release applies. With Homebrew, step 3 is `brew unpin dekopon && brew upgrade dekopon &&
-brew pin dekopon`, which deletes the previous keg: keep the previous release archive. On one
-account, steps 2 and 4 are its [restart](#one-account) order.
+`helm upgrade` does the rest in one pod. For the first step, turn on `configCheck.enabled` and name
+the ConfigMaps to check under `configCheck.broker` and `configCheck.gateway`. The hook can spend
+OpenRouter quota but skips checking broker credential files.
 
-For rollback, repeat with the previous binaries, configuration and provider lock.
+With Homebrew, the third is `brew unpin dekopon && brew upgrade dekopon && brew pin
+dekopon`, which deletes the old version: keep its release archive if you may want to go back.
 
-- `precompile` prunes components compiled for other engines, so the old broker needs its own run.
-- The gateway deletes unreadable journals. Once a release adds an entry kind, every earlier
-  release deletes chat histories containing it on rollback. Change the format only for good
-  reason and explain why in the changelog.
-- `helm rollback` skips the pre-upgrade hooks; `helm upgrade` to the previous chart version runs
-  them.
+**Before you go back to an older release, copy the chat histories.** An older gateway deletes every
+history that holds an entry it can't read, such as a quoted GitHub comment. If you used GitHub
+comment watches, first let jobs and replies finish, cancel every watch that ever had comments on,
+and remove their grants and registrations. Take `gateway-actions` back together with both daemons.
+
+Then repeat the steps with the old programs and settings. For a managed set, run
+`provider sync --locked` with the old `--provider-set`, `--lock-file` and `--store` before
+`provider precompile` to fetch any providers the newer release pruned.
+On Kubernetes, use `helm upgrade` to the previous chart version: `helm rollback` skips the
+hooks that check the settings and fetch the providers.

@@ -559,6 +559,11 @@ fn copied_broker_examples_pass_check() {
             "examples/providers/gateway-actions/progress.cedar",
             "gateway-actions-provider.wasm",
         ),
+        (
+            "examples/providers/gateway-actions/broker.yaml",
+            "examples/providers/gateway-actions/watches.cedar",
+            "gateway-actions-provider.wasm",
+        ),
     ]
     .into_iter()
     .enumerate()
