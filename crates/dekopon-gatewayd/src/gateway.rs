@@ -2946,12 +2946,15 @@ impl ReloadState {
         candidate.config.emit_effective_indicators();
         self.credentials.set_active_models(&candidate.config.models);
         self.gate.resize(candidate.config.sessions.max_concurrent);
-        for budget in &candidate.config.metering.budgets {
-            self.metering.reload_limits(&budget.agent, &budget.meters);
-        }
-        for (model, meters) in &candidate.config.metering.models {
-            self.metering.reload_model_limits(model, meters);
-        }
+        let metering = &candidate.config.metering;
+        self.metering.reload_limits(
+            metering
+                .budgets
+                .iter()
+                .map(|budget| (&budget.agent, budget.meters.as_slice()))
+                .collect(),
+            &metering.models,
+        );
         self.config = candidate.config;
         self.sources = sources;
         tracing::info!(

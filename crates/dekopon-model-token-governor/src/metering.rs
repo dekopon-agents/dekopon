@@ -380,16 +380,22 @@ impl Metering {
         }
     }
 
-    pub fn reload_limits(&self, agent: &AgentId, specs: &[MeterSpec]) {
-        if let Some(budget) = self.budgets.get(agent) {
-            let mut budget = budget.lock();
-            budget.reload_limits(self.now(), specs);
-        }
-    }
-
-    pub fn reload_model_limits(&self, model: &str, specs: &[MeterSpec]) {
-        if let Some(budget) = self.models.get(model) {
-            budget.lock().reload_limits(self.now(), specs);
+    pub fn reload_limits(
+        &self,
+        agents: BTreeMap<&AgentId, &[MeterSpec]>,
+        models: &BTreeMap<String, Vec<MeterSpec>>,
+    ) {
+        // Reversing the lock order in applicable would deadlock admissions during reload.
+        let mut updates = agents
+            .into_iter()
+            .filter_map(|(agent, specs)| Some((self.budgets.get(agent)?.lock(), specs)))
+            .chain(models.iter().filter_map(|(model, specs)| {
+                Some((self.models.get(model)?.lock(), specs.as_slice()))
+            }))
+            .collect::<Vec<_>>();
+        let now = self.now();
+        for (budget, specs) in &mut updates {
+            budget.reload_limits(now, specs);
         }
     }
 
@@ -666,4 +672,82 @@ fn record(call: &Call, estimate: Estimate, charge: &Charge, error_kind: Option<&
         },
         "model.call.charged"
     );
+}
+
+#[test]
+fn admission_and_reload_exclude_each_other_on_both_budgets() {
+    use crate::tests::{call, estimate, rolling};
+    use std::sync::{Weak, atomic::AtomicUsize};
+
+    let calls = [
+        call("astra"),
+        Call {
+            agent: "other".parse().unwrap(),
+            via: Via::Proxy { session: None },
+            ..call("astra")
+        },
+    ];
+    let locked_agents = Arc::new(AtomicUsize::new(0));
+    let metering = Arc::new_cyclic(|weak: &Weak<Metering>| {
+        let weak = Weak::clone(weak);
+        let locked_agents = Arc::clone(&locked_agents);
+        let mut budgets = calls
+            .iter()
+            .map(|call| Budget::new(call.agent.clone(), None, &[rolling(100)], UnixMillis(0)))
+            .collect::<Vec<_>>();
+        budgets.push(Budget::for_model(
+            "astra".into(),
+            &[rolling(200)],
+            UnixMillis(0),
+        ));
+        Metering::new(
+            budgets,
+            Arc::new(move || {
+                let metering = weak.upgrade().unwrap();
+                assert!(metering.models["astra"].try_lock().is_none());
+                let locked = metering
+                    .budgets
+                    .values()
+                    .filter(|budget| budget.try_lock().is_none())
+                    .count();
+                locked_agents.store(locked, Ordering::Relaxed);
+                UnixMillis(0)
+            }),
+        )
+        .with_ledger(Ledger {
+            admitted: Box::new(|_| panic!("refused call reached the ledger")),
+            settled: Box::new(|_, _, _| panic!("refused call settled")),
+        })
+    });
+    let refused = |personal| {
+        for call in &calls {
+            let owner = if personal == 100 {
+                BudgetOwner::Agent(call.agent.clone())
+            } else {
+                BudgetOwner::Model(call.model.clone())
+            };
+            match metering.admit(call.clone(), estimate(140)) {
+                Err(NotAdmitted::OverBudget(refusal)) => {
+                    assert_eq!(refusal.owner, owner);
+                    assert_eq!(refusal.requested, Tokens(150));
+                }
+                Err(NotAdmitted::Unsaved(error)) => panic!("{error}"),
+                Ok(_) => panic!("unexpected admission"),
+            }
+            assert_eq!(locked_agents.swap(0, Ordering::Relaxed), 1);
+        }
+    };
+    refused(100);
+    for (personal, shared) in [(200, 100), (100, 200)] {
+        let meters = [rolling(personal)];
+        metering.reload_limits(
+            calls
+                .iter()
+                .map(|call| (&call.agent, meters.as_slice()))
+                .collect(),
+            &BTreeMap::from([("astra".into(), vec![rolling(shared)])]),
+        );
+        assert_eq!(locked_agents.swap(0, Ordering::Relaxed), calls.len());
+        refused(personal);
+    }
 }
