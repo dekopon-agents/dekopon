@@ -1183,11 +1183,11 @@ async fn session_wakes(
     if let Some(receives) = receives {
         document["transports"][0]["receives"] = receives;
     }
-    document["routes"][0]["transport"] = json!("github");
-    document["routes"][0]["memory"] = json!({"mode":"oneShot"});
-    document["routes"][0]["conversation"] =
-        json!({"kind":["channel"],"container":"acme","ids":ids});
-    document["routes"][0]["githubEvents"] = events;
+    document["routes"] = json!({});
+    for (i, id) in ids.as_array().unwrap().iter().enumerate() {
+        document["routes"][format!("/github/github/channel/repo{i}")] =
+            json!({"id":id,"memory":{"mode":"oneShot"},"agent":"reviewer","githubEvents":events});
+    }
     let config = resolved(directory, &document).await;
     let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
     crate::wake::SessionWakes::new(
@@ -1457,7 +1457,7 @@ async fn a_revoked_space_subscription_wake_makes_no_slack_http_calls() {
     let http = spawn_http_mock(slack_handler(Vec::new()));
     let transport = slack(&http.base);
     let mut bound = route(model_config());
-    bound.transport = "scientist-slack".into();
+    bound.transport = "workspace-slack".into();
     run_session(running, bound, subscription_wake(), transport.driver()).await;
     assert_eq!(models.requests(), 0);
     assert!(http.calls().is_empty());
@@ -1529,7 +1529,7 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
         let http = spawn_http_mock(slack_handler(Vec::new()));
         let transport = slack(&http.base);
         let mut bound = route(model_config());
-        bound.transport = "scientist-slack".into();
+        bound.transport = "workspace-slack".into();
         run_settled(running, bound, subscription_wake(), transport.driver()).await;
         assert_eq!(models.requests(), 0);
         assert!(http.calls().is_empty());
@@ -1549,7 +1549,7 @@ async fn busy_subscription_wakes_remain_audited_without_slack_http_calls() {
     let http = spawn_http_mock(slack_handler(Vec::new()));
     let transport = slack(&http.base);
     let mut bound = route(model_config());
-    bound.transport = "scientist-slack".into();
+    bound.transport = "workspace-slack".into();
     let _held = running
         .gate
         .admit_probe(("dev".into(), "another-conversation".into()))

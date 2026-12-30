@@ -1134,7 +1134,7 @@ mod tests {
                 .invite(
                     &key,
                     FollowHome::Retained,
-                    0,
+                    "/slack/dev/channel".parse().unwrap(),
                     Inviter::Answer {
                         tagged_at: tokio::time::Instant::now(),
                     },

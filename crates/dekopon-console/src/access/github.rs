@@ -33,8 +33,7 @@ impl Repositories {
             }
             mapped.insert(subject.clone());
         }
-        let selector = &route.conversation;
-        for chat in selector.ids.iter().flatten().chain(&chats.ids) {
+        for chat in route.id.iter().chain(&chats.ids) {
             if let Some((owner, repo)) = chat.split_once('.')
                 && SubjectKind::GithubRepo.admits_tenant(owner)
                 && SubjectKind::GithubRepo.admits_id(repo)
@@ -42,12 +41,11 @@ impl Repositories {
                 names.insert(Subject::github_repo(owner, repo)?);
             }
         }
-        let owner = selector.container.as_deref().unwrap_or(unused);
         for scope in grant.namespaces.iter().flatten() {
             let kinds = scope.kinds();
             if kinds.contains(&SubjectKind::GithubRepo) {
                 names.insert(Subject::github_repo(
-                    scope.tenant().unwrap_or(owner),
+                    scope.tenant().unwrap_or(unused),
                     scope.id().unwrap_or(unused),
                 )?);
             }
@@ -56,7 +54,7 @@ impl Repositories {
             }
         }
         if grant.namespaces.is_none() {
-            names.insert(Subject::github_repo(owner, unused)?);
+            names.insert(Subject::github_repo(unused, unused)?);
             ids.insert(repo_id(unused)?);
         }
         ids.retain(|id| {
@@ -67,15 +65,9 @@ impl Repositories {
         });
         names.retain(|name| {
             grant.covers(name)
-                && selector
-                    .container
-                    .as_deref()
-                    .is_none_or(|owner| name.tenant() == Some(owner))
-                && selector.ids.as_ref().is_none_or(|ids| {
-                    ids.iter().any(|chat| {
-                        chat.split_once('.').is_some_and(|(owner, repo)| {
-                            name.tenant() == Some(owner) && name.id() == repo
-                        })
+                && route.id.as_deref().is_none_or(|chat| {
+                    chat.split_once('.').is_some_and(|(owner, repo)| {
+                        name.tenant() == Some(owner) && name.id() == repo
                     })
                 })
         });

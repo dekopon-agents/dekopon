@@ -68,7 +68,7 @@ async fn a_thread_that_ran_out_of_time_keeps_its_claim_and_hears_an_untagged_con
         .expect("fixture owns its runner")
         .thread_ownership
         .insert(
-            "scientist-slack".to_owned(),
+            "workspace-slack".to_owned(),
             Arc::clone(&ownership) as Arc<dyn ThreadOwnership>,
         );
     let mut route = route(model_config());

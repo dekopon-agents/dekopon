@@ -209,7 +209,8 @@ async fn steers_and_queued_senders_are_acknowledged_only_on_their_own_targets() 
         {
             let mut config = document(directory.path());
             if seen {
-                config["routes"][0]["indicators"] = json!({"reaction": {"seen": "on"}});
+                config["routes"]["/fauxlack/dev/dm"]["indicators"] =
+                    json!({"reaction": {"seen": "on"}});
             }
             let config = load(directory.path(), &config)
                 .await
@@ -317,11 +318,11 @@ fn dequeued_speaker_uses_the_current_route_and_not_the_queued_route() {
     ));
     let mut changed = old.clone();
     changed.steering = Steering::Abort;
-    changed.route_index += 1;
+    changed.path = "/fauxlack/dev".parse().unwrap();
     let (admission, followup) = admission
         .next_or_release_resolving(|_, _queued| Some(changed.clone()))
         .expect("queued turn is admitted under the new route");
-    assert_eq!(followup.route.route_index, changed.route_index);
+    assert_eq!(followup.route.path, changed.path);
     assert_eq!(followup.route.steering, Steering::Abort);
     assert!(matches!(
         admit(
@@ -562,7 +563,7 @@ fn private_thread_steering_keeps_the_speaker_route_and_invitation() {
     let mut explicit = first.clone();
     explicit.message_id = MessageId::Native("addressed".into());
     let mut changed = route.clone();
-    changed.route_index += 1;
+    changed.path = "/fauxlack/dev".parse().unwrap();
     let mut replacement = route.clone();
     replacement.agent = "replacement".parse().unwrap();
     let waiting = [
@@ -583,7 +584,7 @@ fn private_thread_steering_keeps_the_speaker_route_and_invitation() {
         let (next, queued) = holder.next_or_release().unwrap();
         assert_eq!(queued.message.subject, msg.subject);
         assert_eq!(queued.message.message_id, msg.message_id);
-        assert_eq!(queued.route.route_index, incoming.route_index);
+        assert_eq!(queued.route.path, incoming.path);
         assert_eq!(queued.route.agent, incoming.agent);
         assert!(next.next_or_release().is_none());
     }

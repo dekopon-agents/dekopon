@@ -289,10 +289,10 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
             _ => json!({"ok": false, "error": "unknown_method"}),
         });
         let settings = LivenessConfig {
-            reaction: Some(crate::config::ReactionConfig {
+            reaction: crate::config::ReactionConfig {
                 working: Some(WorkingReaction::Auto),
                 ..Default::default()
-            }),
+            },
             ..LivenessConfig::default()
         };
         let mut transport = slack(&http.base);
@@ -493,7 +493,7 @@ async fn slack_agent_stop_events_are_acknowledged_and_decoded_as_control_not_pro
         assert_eq!(
             stopped,
             crate::transport::CancelRequest {
-                transport: "scientist-slack".to_owned(),
+                transport: "workspace-slack".to_owned(),
                 place: crate::transport::StopPlace::Key(format!("d0123abc:{thread}")),
                 subject: "drn:slack:user:t0123abc:u9xyz".to_owned(),
                 via: CancelVia::NativeStop,

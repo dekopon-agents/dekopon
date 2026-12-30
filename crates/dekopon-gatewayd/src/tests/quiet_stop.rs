@@ -537,7 +537,7 @@ async fn a_question_nobody_has_answered_does_not_hold_the_stop() {
         directory,
         runner(broker, models, 4),
         Arc::new(any_chat("reviewer").await),
-        "scientist-slack",
+        "workspace-slack",
         (Some(slack(&http.base).driver()), None),
     );
     room.signal().await;

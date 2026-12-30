@@ -68,18 +68,18 @@ async fn ambiguous_classes_list_all_choices_in_either_order_until_the_route_sele
         let config = config::load(&path, crate::current_uid()).await.unwrap();
         let error = RoutingTable::bind(&config, &catalog).unwrap_err();
         assert!(matches!(only_route_problem(&error),
-            RouteProblem::AmbiguousModelClass { route: 0, agent, class, models }
+            RouteProblem::AmbiguousModelClass { route: _, agent, class, models }
                 if agent == "reviewer" && class == "reasoning" && models == &["alpha", "beta"]
         ));
         let message = error.to_string();
-        for detail in ["alpha", "beta", "Set model on the route"] {
+        for detail in ["alpha", "beta", "Set model on the folder"] {
             assert!(message.contains(detail), "{message}");
         }
     }
 
     doc["models"] = json!({"alpha": settings, "beta": settings});
-    doc["routes"][0]["failover"] = json!([{"model":"beta"}, {"model":"alpha"}]);
-    doc["routes"][0]["failoverSticky"] = json!("conversation");
+    doc["routes"]["/fauxlack/dev/dm"]["failover"] = json!([{"model":"beta"}, {"model":"alpha"}]);
+    doc["routes"]["/fauxlack/dev/dm"]["failoverSticky"] = json!("conversation");
     let table = RoutingTable::bind(&resolved(root.path(), &doc).await, &catalog).unwrap();
     assert_eq!(table.first_route().model.name(), "beta");
 }
@@ -89,7 +89,7 @@ async fn only_slack_dm_routes_bind_private_thread_models() {
     let root = temporary();
     let mut config = document(root.path());
     config["models"]["alternate"] = config["models"]["local-qwen"].clone();
-    config["routes"][0]["model"] = json!("local-qwen");
+    config["routes"]["/fauxlack/dev/dm"]["model"] = json!("local-qwen");
     config["privateThreadModels"] = json!({"reviewer":["alternate"]});
     let table = |kind| {
         let mut config = config.clone();
@@ -99,7 +99,8 @@ async fn only_slack_dm_routes_bind_private_thread_models() {
                 "name":"dev", "kind":"slackSocketMode", "appTokenEnv":"APP",
                 "botTokenEnv":"BOT"
             });
-            config["routes"][0]["conversation"]["kind"] = json!([kind]);
+            config["routes"] =
+                json!({(format!("/slack/dev/{kind}")): config["routes"]["/fauxlack/dev/dm"]});
             RoutingTable::bind(
                 &resolved(root, &config).await,
                 &catalog(true, Some("reasoning")),
@@ -108,7 +109,7 @@ async fn only_slack_dm_routes_bind_private_thread_models() {
         }
     };
     let shared = table("channel").await;
-    let private = table("directMessage").await;
+    let private = table("dm").await;
     assert_eq!(private.first_route().model.name(), "local-qwen");
     assert_eq!(private.bound_models().len(), 2);
     assert!(private.new_binding("alternate", &shared));
@@ -138,14 +139,7 @@ async fn a_listening_model_is_bound_to_every_route_of_its_agent() {
 async fn every_bound_route_gets_its_own_prompt_cache_lane() {
     let directory = temporary();
     let mut document = document(directory.path());
-    document["routes"]
-        .as_array_mut()
-        .expect("routes array")
-        .push(json!({
-            "transport": "dev",
-            "conversation": {"kind": ["channel"], "ids": ["ops"]},
-            "agent": "reviewer"
-        }));
+    document["routes"]["/fauxlack/dev/channel/ops"] = json!({"agent":"reviewer","id":"ops"});
     let config = resolved(directory.path(), &document).await;
     let catalog = catalog(true, Some("reasoning"));
 
@@ -200,24 +194,17 @@ async fn a_route_no_catalog_can_satisfy_fails_at_startup() {
 async fn every_unsatisfiable_route_is_reported_in_one_refusal() {
     let directory = temporary();
     let mut document = document(directory.path());
-    document["routes"]
-        .as_array_mut()
-        .expect("routes array")
-        .push(json!({
-            "transport": "dev",
-            "conversation": {"kind": ["channel"], "ids": ["ops"]},
-            "agent": "nobody"
-        }));
+    document["routes"]["/fauxlack/dev/channel/ops"] = json!({"agent":"nobody","id":"ops"});
     let config = resolved(directory.path(), &document).await;
 
     let error = RoutingTable::bind(&config, &catalog(true, Some("missing"))).unwrap_err();
     assert_eq!(error.problems.len(), 2);
     assert!(matches!(
-        error.problems[0],
+        error.problems[1],
         RouteProblem::NoModelForClass { .. }
     ));
     assert!(matches!(
-        error.problems[1],
+        error.problems[0],
         RouteProblem::UnknownAgent { .. }
     ));
     let rendered = error.to_string();
@@ -246,7 +233,7 @@ async fn an_explicit_route_model_outranks_class_matching() {
         "timeoutMs": 120_000,
         "classes": []
     });
-    document["routes"][0]["model"] = json!("big-model");
+    document["routes"]["/fauxlack/dev/dm"]["model"] = json!("big-model");
     let config = resolved(directory.path(), &document).await;
 
     let table = RoutingTable::bind(&config, &catalog(true, Some("reasoning")))
@@ -258,89 +245,6 @@ async fn an_explicit_route_model_outranks_class_matching() {
             .model
             .name(),
         "big-model"
-    );
-}
-
-#[tokio::test]
-async fn channel_routes_match_their_transport_kind_and_optional_channel() {
-    let directory = temporary();
-    for (conversation, matches_other_channel) in [
-        (json!({"kind": ["channel"], "ids": ["c0123abc"]}), false),
-        (json!({"kind": ["channel"]}), true),
-    ] {
-        let mut document = document(directory.path());
-        document["routes"][0]["conversation"] = conversation;
-        let config = resolved(directory.path(), &document).await;
-        let table =
-            RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("route binds");
-        assert!(
-            table
-                .route(&routed("dev", ConversationKind::Channel, "c0123abc"))
-                .is_some()
-        );
-        assert_eq!(
-            table
-                .route(&routed("dev", ConversationKind::Channel, "c9999zzz"))
-                .is_some(),
-            matches_other_channel
-        );
-        assert!(
-            table
-                .route(&routed("dev", ConversationKind::DirectMessage, "dev"))
-                .is_none()
-        );
-        assert!(
-            table
-                .route(&routed("other", ConversationKind::Channel, "c0123abc"))
-                .is_none()
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_named_channel_route_declared_before_a_catch_all_keeps_its_own_channel() {
-    let directory = temporary();
-    let mut document = document(directory.path());
-    let routes = document["routes"].as_array_mut().expect("routes array");
-    routes[0]["conversation"] = json!({"kind": ["channel"], "ids": ["c0123abc"]});
-    routes.push(json!({
-        "transport": "dev",
-        "conversation": {"kind": ["channel"]},
-        "agent": "reviewer"
-    }));
-    routes.push(json!({
-        "transport": "dev",
-        "conversation": {"kind": ["directMessage"]},
-        "agent": "reviewer"
-    }));
-    let config = resolved(directory.path(), &document).await;
-    let table =
-        RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("every route binds");
-
-    assert_eq!(
-        table
-            .route(&routed("dev", ConversationKind::Channel, "c0123abc"))
-            .expect("the named channel is routed")
-            .conversation
-            .ids
-            .as_deref(),
-        Some(["c0123abc".to_owned()].as_slice())
-    );
-    assert_eq!(
-        table
-            .route(&routed("dev", ConversationKind::Channel, "c9999zzz"))
-            .expect("every other channel is routed")
-            .conversation
-            .ids,
-        None
-    );
-    assert_eq!(
-        table
-            .route(&routed("dev", ConversationKind::DirectMessage, "dev"))
-            .expect("direct messages are routed")
-            .conversation
-            .kind,
-        ConversationKindMatch::Kinds(vec![dekopon_broker_protocol::RouteKind::DirectMessage])
     );
 }
 
@@ -370,76 +274,7 @@ fn a_shared_channel_message_counts_as_addressed_only_when_it_names_the_bot() {
 }
 
 #[tokio::test]
-async fn the_route_table_matches_on_kind_container_id_and_subjects_in_declaration_order() {
-    let directory = temporary();
-    let mut document = document(directory.path());
-    let routes = document["routes"].as_array_mut().expect("routes array");
-    routes[0]["conversation"] = json!({"kind": ["channel"], "ids": ["ops"]});
-    routes.push(json!({
-        "transport": "dev",
-        "conversation": {"kind": ["channel"]},
-        "agent": "reviewer"
-    }));
-    routes.push(json!({
-        "transport": "dev",
-        "conversation": {"kind": ["directMessage"]},
-        "subjects": [SUBJECT],
-        "agent": "reviewer"
-    }));
-    let config = resolved(directory.path(), &document).await;
-    let table =
-        RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("every route binds");
-
-    let named = routed("dev", ConversationKind::Channel, "ops");
-    assert_eq!(
-        table
-            .route(&named)
-            .expect("the named channel is routed")
-            .conversation
-            .ids
-            .as_deref(),
-        Some(["ops".to_owned()].as_slice())
-    );
-    let thread_under_it = InboundMessage {
-        conversation: Conversation {
-            kind: ConversationKind::Thread,
-            container: None,
-            id: "ops".to_owned(),
-            thread: Some("7".to_owned()),
-        },
-        ..routed("dev", ConversationKind::Thread, "ops")
-    };
-    assert_eq!(
-        table
-            .route(&thread_under_it)
-            .expect("the named channel takes its thread")
-            .conversation
-            .ids
-            .as_deref(),
-        Some(["ops".to_owned()].as_slice()),
-        "the channel a route names carries its threads"
-    );
-
-    assert!(
-        table
-            .route(&routed("dev", ConversationKind::DirectMessage, "dev"))
-            .is_some()
-    );
-    let stranger = InboundMessage {
-        subject: dekopon_core::AttestedSubject::one(
-            "drn:tel:number::15558675309".parse().expect("subject"),
-        )
-        .expect("subject"),
-        ..routed("dev", ConversationKind::DirectMessage, "dev")
-    };
-    assert!(
-        table.route(&stranger).is_none(),
-        "a subject the route does not list is unrouted, not answered"
-    );
-}
-
-#[tokio::test]
-async fn a_silent_match_shadows_later_answers_without_renumbering_routes() {
+async fn a_silent_chat_does_not_fall_back_to_the_connection_agent() {
     let root = temporary();
     let catalog = root.path().join("catalog");
     create_source_dir(&catalog);
@@ -449,23 +284,129 @@ async fn a_silent_match_shadows_later_answers_without_renumbering_routes() {
     );
     let mut doc = document(root.path());
     doc["catalogPath"] = json!(catalog);
-    let mut other = doc["routes"][0].clone();
-    other["agent"] = json!("other");
-    doc["routes"].as_array_mut().unwrap().push(other);
-    doc["routes"][0]["conversation"]["ids"] = json!(["dev"]);
+    doc["routes"] = json!({"/fauxlack/dev":{"agent":"other"},"/fauxlack/dev/channel/team":{"id":"cteam","agent":"reviewer"}});
     let config = resolved(root.path(), &doc).await;
     for (enabled, class) in [(false, Some("reasoning")), (true, None)] {
         write_source(catalog.join("reviewer.yaml"), catalog_text(enabled, class));
         let table = active_routes(&config);
         assert!(
             table
-                .route(&routed("dev", ConversationKind::DirectMessage, "dev"))
+                .route(&routed("dev", ConversationKind::Channel, "cteam"))
                 .is_none()
         );
-        let (index, route) = table
-            .route_index(&routed("dev", ConversationKind::DirectMessage, "other"))
+        let route = table
+            .route(&routed("dev", ConversationKind::Channel, "other"))
             .unwrap();
-        assert_eq!(index, 1);
+        assert_eq!(route.path.to_string(), "/fauxlack/dev");
         assert_eq!(route.agent.as_str(), "other");
+    }
+}
+
+#[tokio::test]
+async fn each_service_lands_on_the_nearest_written_folder_down_to_the_connection() {
+    use dekopon_broker_protocol::{ChatTransportKind as Service, RouteKind};
+    let root = temporary();
+    let catalog = catalog(true, Some("reasoning"));
+    for service in Service::ALL {
+        let mut doc = document(root.path());
+        let mut transport = match service {
+            Service::Fauxlack => doc["transports"][0].clone(),
+            Service::Slack => {
+                json!({"kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"})
+            }
+            Service::Discord => json!({"kind":"discordGateway","botTokenEnv":"BOT"}),
+            Service::Telegram => json!({"kind":"telegramLongPoll","botTokenEnv":"BOT"}),
+            Service::Whatsapp => {
+                json!({"kind":"whatsappCloudApi","appSecretEnv":"APP","verifyTokenEnv":"VERIFY","accessTokenEnv":"TOKEN","bind":"127.0.0.1:9080","callbackPath":"/wa","wabaId":"1","phoneNumberId":"2","graphApiVersion":"v23.0"})
+            }
+            Service::Github => {
+                json!({"kind":"githubWebhook","bind":"127.0.0.1:9080","secretEnv":"SECRET"})
+            }
+            Service::Local => {
+                json!({"kind":"checkWebhook","bind":"127.0.0.1:9080","secretEnv":"SECRET","subject":SUBJECT})
+            }
+        };
+        transport["name"] = json!("dev");
+        doc["transports"][0] = transport;
+        let connection = format!("/{service}/dev");
+        for kind in ConversationKind::ALL {
+            let category = kind.route_kind();
+            if !service.routes(category) || !service.produces(kind) {
+                continue;
+            }
+            let id = match (service, category) {
+                (Service::Telegram, RouteKind::Channel) => "-42",
+                (Service::Github, _) => "acme.widget",
+                _ => "42",
+            };
+            let parent = format!("{connection}/{category}");
+            let own = format!("{parent}/chosen");
+            let mut chat = routed(
+                "dev",
+                kind,
+                if category == RouteKind::DirectMessage {
+                    "dm42"
+                } else {
+                    id
+                },
+            );
+            chat.transport_kind = service;
+            if kind == ConversationKind::Thread {
+                chat.conversation.thread = Some("reply".into());
+            }
+            let person = Subject::slack_user("team", "42").unwrap();
+            let stranger = Subject::slack_user("team", "43").unwrap();
+            let mut other = chat.clone();
+            other.conversation.id = "43".into();
+            let bind = |doc: &Value| {
+                let config = config::resolve(
+                    serde_json::from_value(doc.clone()).unwrap(),
+                    root.path().join("gateway.yaml"),
+                    &BrokerSocketDiscovery::new(None, None, None, None),
+                    501,
+                    config::LoadMode::Boot,
+                )
+                .unwrap();
+                RoutingTable::bind(&config, &catalog).unwrap()
+            };
+            doc["routes"] = json!({"/":{"agent":"reviewer"},(format!("/{service}")):{}});
+            assert!(
+                bind(&doc)
+                    .find("dev", &chat.conversation, &person)
+                    .is_none()
+            );
+            doc["routes"][&connection] = json!({});
+            assert_eq!(
+                bind(&doc)
+                    .find("dev", &chat.conversation, &person)
+                    .unwrap()
+                    .path
+                    .to_string(),
+                connection
+            );
+            doc["routes"][&parent] = json!({});
+            doc["routes"][&own] = json!({"id":id,"agent":"reviewer"});
+            let table = bind(&doc);
+            assert_eq!(
+                table
+                    .find("dev", &chat.conversation, &person)
+                    .unwrap()
+                    .path
+                    .to_string(),
+                own
+            );
+            assert_eq!(
+                table
+                    .find("dev", &other.conversation, &stranger)
+                    .unwrap()
+                    .path
+                    .to_string(),
+                parent
+            );
+            doc["routes"].as_object_mut().unwrap().remove("/");
+            let table = bind(&doc);
+            assert!(table.find("dev", &other.conversation, &stranger).is_none());
+            assert!(table.find("dev", &chat.conversation, &person).is_some());
+        }
     }
 }

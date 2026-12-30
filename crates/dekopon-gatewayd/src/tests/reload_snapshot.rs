@@ -55,6 +55,7 @@ async fn active_reload_ignores_unset_transport_token_but_still_checks_model_cred
         "name": "dev", "kind": "telegramLongPoll", "botTokenEnv": BOT_TOKEN,
         "endpoint": "http://127.0.0.1:1"
     }]);
+    config["routes"] = json!({"/telegram/dev/dm":{"agent":"reviewer"}});
     let path = write_config(root.path(), &config);
     let active = config::load(&path, crate::current_uid()).await.unwrap();
     let active_routes = active_routes(&active);
@@ -109,7 +110,7 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
     let mut edited = document(root.path());
     edited["broker"]["serverUid"] = json!(502);
     edited["sessions"] = json!({"maxConcurrent": 7});
-    edited["transports"][0]["indicators"] = json!({"reaction":{"working":"on"}});
+    edited["routes"]["/fauxlack/dev/dm"]["indicators"] = json!({"reaction":{"working":"on"}});
     edited["models"]["local-qwen"]["model"] = json!("changed-qwen");
     edited["telemetry"] = serde_json::Value::Null;
     write_config(root.path(), &edited);
@@ -120,7 +121,7 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
     };
     let changes = before.changes(&after).unwrap();
     assert_eq!(changes.restart_required, ["broker"]);
-    assert_eq!(changes.swap, ["models", "indicators", "maxConcurrent"]);
+    assert_eq!(changes.swap, ["models", "routes", "maxConcurrent"]);
     edited = document(root.path());
     edited["metering"] = json!({});
     edited["sessions"] = json!({});
@@ -158,7 +159,7 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
         Err(ConfigError::UnclassifiedSource)
     ));
     edited = document(root.path());
-    edited["transports"][0]["indicators"] = json!({"reaction":{"working":"on"}});
+    edited["routes"]["/fauxlack/dev/dm"]["indicators"] = json!({"reaction":{"working":"on"}});
     write_config(root.path(), &edited);
     config::load(&path, crate::current_uid())
         .await
@@ -170,7 +171,7 @@ async fn snapshot_classifies_resident_changes_separately_from_models_and_indicat
     };
     let changes = before.changes(&indicators).unwrap();
     assert!(changes.restart_required.is_empty());
-    assert_eq!(changes.swap, ["indicators"]);
+    assert_eq!(changes.swap, ["routes"]);
 }
 
 #[tokio::test]
@@ -824,4 +825,28 @@ async fn a_writable_projection_is_refused_even_when_its_target_is_valid() {
         .await
         .expect_err("writable projection cannot be trusted");
     assert!(matches!(error, ConfigError::InsecureProjection { .. }));
+}
+
+#[test]
+fn reordering_folders_leaves_the_serving_settings_unchanged() {
+    let root = temporary();
+    let path = root.path().join("routes.yaml");
+    let snapshot = |first: &str, second: &str| {
+        write_source(&path, format!("routes:\n  {first}\n  {second}\n"));
+        config::GatewaySources {
+            ca_bundles: Default::default(),
+            config: settings_sources(&path).unwrap(),
+            catalog: config::SourceSnapshot(Default::default()),
+        }
+    };
+    let defaults = "/: {agent: reviewer}";
+    let child = "/fauxlack/dev: {limits: {maxSteps: 3}}";
+    let before = snapshot(defaults, child);
+    let reordered = snapshot(child, defaults);
+    assert_eq!(
+        before.changes(&reordered).unwrap(),
+        config::GatewayChanges::default()
+    );
+    let changed = snapshot("/fauxlack/dev: {limits: {maxSteps: 4}}", defaults);
+    assert_eq!(before.changes(&changed).unwrap().swap, ["routes"]);
 }

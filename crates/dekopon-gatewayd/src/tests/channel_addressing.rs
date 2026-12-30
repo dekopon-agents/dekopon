@@ -3,7 +3,9 @@ use super::*;
 async fn dispatch_notice(inbound: InboundMessage) -> (dekopon_test_support::CaptureLayer, usize) {
     let directory = temporary();
     let mut document = document(directory.path());
-    document["routes"][0]["conversation"] = json!({"kind": ["channel"], "ids": ["c0123abc"]});
+    document["routes"] =
+        json!({"/fauxlack/dev/channel/team": document["routes"]["/fauxlack/dev/dm"]});
+    document["routes"]["/fauxlack/dev/channel/team"]["id"] = json!("c0123abc");
     let config = resolved(directory.path(), &document).await;
     let routes = Arc::new(
         RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("route binds"),
@@ -151,7 +153,9 @@ async fn a_routed_mention_still_starts_a_session_without_an_ignored_record() {
 async fn ambient_channel_traffic_is_ignored_unless_it_names_the_bot() {
     let directory = temporary();
     let mut document = document(directory.path());
-    document["routes"][0]["conversation"] = json!({"kind": ["channel"], "ids": ["c0123abc"]});
+    document["routes"] =
+        json!({"/fauxlack/dev/channel/team": document["routes"]["/fauxlack/dev/dm"]});
+    document["routes"]["/fauxlack/dev/channel/team"]["id"] = json!("c0123abc");
     let config = resolved(directory.path(), &document).await;
     let routes = Arc::new(
         RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("route binds"),
@@ -239,7 +243,9 @@ async fn ambient_channel_traffic_is_ignored_unless_it_names_the_bot() {
 async fn a_transport_owned_thread_continuation_bypasses_only_the_repeat_mention() {
     let directory = temporary();
     let mut document = document(directory.path());
-    document["routes"][0]["conversation"] = json!({"kind": ["channel"], "ids": ["c0123abc"]});
+    document["routes"] =
+        json!({"/fauxlack/dev/channel/team": document["routes"]["/fauxlack/dev/dm"]});
+    document["routes"]["/fauxlack/dev/channel/team"]["id"] = json!("c0123abc");
     let config = resolved(directory.path(), &document).await;
     let routes = Arc::new(
         RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("route binds"),

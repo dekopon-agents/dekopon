@@ -134,7 +134,7 @@ async fn model_lists_are_refused_with_a_working_map_example() {
 }
 
 #[tokio::test]
-async fn a_configuration_directory_keeps_each_route_with_its_transport() {
+async fn folders_can_live_in_other_fragments_but_only_once() {
     let root = temporary();
     let fragments = root.path().join("gatewayd.d");
     fs::create_dir(&fragments).expect("create gatewayd.d");
@@ -163,12 +163,15 @@ async fn a_configuration_directory_keeps_each_route_with_its_transport() {
 
     write("dev.yaml", &["transports"]);
     write("models.yaml", &["models", "routes"]);
+    let resolved = config::load(&fragments, crate::current_uid())
+        .await
+        .unwrap();
+    assert_eq!(resolved.routes.len(), 1);
+    write("dev.yaml", &["transports", "routes"]);
     let error = config::load(&fragments, crate::current_uid())
         .await
-        .expect_err("a route away from its transport would reorder with file names");
-    assert!(
-        matches!(error, ConfigError::RouteOutsideTransportFragment { routes } if routes.len() == 1)
-    );
+        .unwrap_err();
+    assert!(error.to_string().contains("/fauxlack/dev/dm"), "{error}");
 }
 
 #[tokio::test]
@@ -224,7 +227,7 @@ async fn unused_indicators_warn_in_merged_fragments() {
     let path = directory.join("chat.yaml");
     let mut chat: Value =
         serde_json::from_slice(&fs::read(&path).expect("chat fragment")).expect("json fragment");
-    chat["routes"][0]["indicators"] = json!({"progress":"card"});
+    chat["routes"]["/discord/chat/dm"]["indicators"] = json!({"progress":"card"});
     chat["transports"][0]["botTokenEnv"] = json!("PATH");
     fs::write(
         &path,
@@ -235,8 +238,8 @@ async fn unused_indicators_warn_in_merged_fragments() {
     assert!(report.problems.is_empty(), "{report:?}");
     assert!(report.warnings.iter().any(|w| matches!(
         w,
-        crate::CheckWarning::Route(crate::Warning::Unused {
-            route: 0,
+        crate::CheckWarning::Route(crate::FolderWarning::Unused {
+            folder: _,
             key: "indicators.progress",
             ..
         })
@@ -252,7 +255,7 @@ async fn unknown_indicator_value_produces_only_a_file_parse_diagnostic() {
     let path = directory.join("chat.yaml");
     let mut chat: Value =
         serde_json::from_slice(&fs::read(&path).expect("chat fragment")).expect("json fragment");
-    chat["routes"][0]["indicators"] = json!({"reaction": {"seen": "maybe"}});
+    chat["routes"]["/discord/chat/dm"]["indicators"] = json!({"reaction": {"seen": "maybe"}});
     fs::write(
         &path,
         serde_json::to_vec(&chat).expect("serialize fragment"),
@@ -502,4 +505,69 @@ async fn the_retired_socket_transport_is_an_unknown_kind() {
         report.problems.as_slice(),
         [crate::GatewaydError::Config(ConfigError::Decode { .. })]
     ));
+}
+
+#[tokio::test]
+async fn a_list_of_any_length_shows_the_replacement_in_files_and_fragments() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let mut doc = document(root.path());
+    for count in 0..=2 {
+        doc["routes"] = Value::Array(vec![json!({"transport":"dev","agent":"reviewer"}); count]);
+        let Err(ConfigError::Decode { source, .. }) = load(root.path(), &doc).await else {
+            panic!("list accepted")
+        };
+        let message = source.to_string();
+        let example = message
+            .split_once("e.g. ")
+            .unwrap()
+            .1
+            .split(" at line ")
+            .next()
+            .unwrap();
+        write_source(
+            directory.join("old.yaml"),
+            json!({"routes":doc["routes"]}).to_string(),
+        );
+        let Err(ConfigError::DecodeFragment { source, .. }) =
+            config::load(&directory, crate::current_uid()).await
+        else {
+            panic!("fragment accepted")
+        };
+        assert!(source.to_string().contains(example));
+        let replacement: Value = serde_yaml::from_str(example).unwrap();
+        assert_eq!(replacement["routes"]["/slack/acme/dm"]["agent"], "helper");
+    }
+}
+
+#[tokio::test]
+async fn folder_refusals_name_each_bad_path_and_both_claimants() {
+    let root = temporary();
+    let mut doc = document(root.path());
+    doc["routes"] = json!({
+        "relative":{}, "/unknown":{}, "/fauxlack/gone":{}, "/fauxlack/dev/room":{},
+        "/fauxlack/dev/dm/missing":{}, "/fauxlack/dev/dm/bad":{"id":"U1"},
+        "/fauxlack/dev/dm/first":{"id":"u2"}, "/fauxlack/dev/dm/second":{"id":"u2"},
+        "/telegram/dev/group":{}, "/fauxlack/dev/dm/too/deep":{}
+    });
+    let error = load(root.path(), &doc).await.unwrap_err();
+    let ConfigError::Invalid { problems, .. } = &error else {
+        panic!("{error}")
+    };
+    assert_eq!(problems.len(), 9, "{error}");
+    for folder in doc["routes"].as_object().unwrap().keys() {
+        assert!(error.to_string().contains(folder), "{error}");
+    }
+    let path = write_config(root.path(), &document(root.path()));
+    let mut text = serde_yaml::to_string(&document(root.path())).unwrap();
+    text = text.replace(
+        "  /fauxlack/dev/dm:",
+        "  /fauxlack/dev/dm: {}\n  /fauxlack/dev/dm:",
+    );
+    write_source(&path, text);
+    let Err(ConfigError::Decode { source, .. }) = config::load(&path, crate::current_uid()).await
+    else {
+        panic!("duplicate accepted")
+    };
+    assert!(source.to_string().contains("/fauxlack/dev/dm"), "{source}");
 }

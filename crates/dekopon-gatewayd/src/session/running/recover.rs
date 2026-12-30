@@ -472,7 +472,7 @@ impl Start<'_> {
                 }
                 for (transport, chat) in marks {
                     chat.restore_follow_stops(|conversation, asked| {
-                        let route = self.routes.follow_routes(transport, conversation).next()?;
+                        let route = self.routes.follow_route(transport, conversation)?;
                         stops.covering(&route.follow_key(conversation), asked)
                     });
                 }
@@ -862,7 +862,7 @@ impl Start<'_> {
                 expected: None,
                 asked_at: None,
             };
-            if let Ok(follow) = table.invite(key, home, route.route_index, by) {
+            if let Ok(follow) = table.invite(key, home, route.path.clone(), by) {
                 follow.write();
             }
         }

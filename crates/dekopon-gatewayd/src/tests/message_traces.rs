@@ -521,6 +521,8 @@ async fn gateway_session_exports_the_configured_agent_invocation_under_the_messa
                 .find(|item| item.key.as_str() == key)
                 .map(|item| item.value.to_string())
         };
+        assert_eq!(attribute("folder").as_deref(), Some("/fauxlack/dev/dm"));
+        assert_eq!(attribute("route"), None);
         assert_eq!(attribute("gen_ai.agent.name").as_deref(), Some("reviewer"));
         assert_eq!(
             attribute("gen_ai.operation.name").as_deref(),

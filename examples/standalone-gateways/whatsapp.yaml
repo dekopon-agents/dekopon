@@ -31,8 +31,7 @@ models:
     timeoutMs: 120000
     classes: [reasoning]
 routes:
-  - transport: whatsapp
-    conversation: {kind: [directMessage]}
+  /whatsapp/whatsapp/dm:
     agent: starter
     memory: {mode: persistent}
 sessions:

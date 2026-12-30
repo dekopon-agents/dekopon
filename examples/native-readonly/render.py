@@ -101,14 +101,12 @@ fauxlack:
         - {{id: dcarol, members: [ucarol, udekopon]}}
 models:
 {models}routes:
-  - transport: pretend
-    conversation: {{kind: [directMessage, groupDirectMessage]}}
+  /fauxlack:
     agent: {AGENT}
     memory: {{mode: persistent}}
-  - transport: pretend
-    conversation: {{kind: [channel], container: acme, ids: [cteam]}}
-    agent: {AGENT}
-    memory: {{mode: persistent}}
+  /fauxlack/pretend/dm: {{}}
+  /fauxlack/pretend/group: {{}}
+  /fauxlack/pretend/channel/team: {{id: cteam}}
 sessions:
   maxConcurrent: 1
   memory: {{path: {q(directory / "journal")}}}

@@ -20,17 +20,16 @@ async fn signed_repo_delivery_reaches_only_its_fresh_broker_authorized_silent_tu
     drop(probe);
     let mut doc = document(directory.path());
     doc["transports"][0] = json!({"kind":"githubWebhook", "name":"github", "bind":address.to_string(), "secretEnv":"PATH"});
-    doc["routes"][0]["transport"] = json!("github");
-    doc["routes"][0]["memory"] = json!({"mode":"oneShot"});
-    doc["routes"][0]["conversation"] =
-        json!({"kind":["channel"], "container":"owner", "ids":["owner.repo"]});
-    doc["routes"][0]["githubEvents"] = json!(["workflow_run"]);
-    let mut second = doc["routes"][0].clone();
-    second["conversation"]["ids"] = json!(["owner.other"]);
-    doc["routes"].as_array_mut().unwrap().push(second);
-    let mut denied = doc["routes"][0].clone();
-    denied["conversation"]["ids"] = json!(["owner.denied"]);
-    doc["routes"].as_array_mut().unwrap().push(denied);
+    doc["routes"] = json!({"/github/github/channel/repo": doc["routes"]["/fauxlack/dev/dm"]});
+    doc["routes"]["/github/github/channel/repo"]["id"] = json!("owner.repo");
+    doc["routes"]["/github/github/channel/repo"]["memory"] = json!({"mode":"oneShot"});
+    doc["routes"]["/github/github/channel/repo"]["githubEvents"] = json!(["workflow_run"]);
+    let mut second = doc["routes"]["/github/github/channel/repo"].clone();
+    second["id"] = json!("owner.other");
+    doc["routes"]["/github/github/channel/second"] = second;
+    let mut denied = doc["routes"]["/github/github/channel/repo"].clone();
+    denied["id"] = json!("owner.denied");
+    doc["routes"]["/github/github/channel/denied"] = denied;
     let config = resolved(directory.path(), &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let mut broker = BrokerFixture::scripted(directory.path(), |request, _| {

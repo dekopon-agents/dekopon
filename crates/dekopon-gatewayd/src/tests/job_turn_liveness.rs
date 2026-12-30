@@ -44,7 +44,13 @@ impl Served {
         let directory = temporary();
         let name = transport["name"].as_str().unwrap().to_owned();
         let mut document = document(directory.path());
-        document["routes"][0]["transport"] = json!(name);
+        let kind = if transport["kind"] == "discordGateway" {
+            "discord"
+        } else {
+            "slack"
+        };
+        document["routes"] =
+            json!({(format!("/{kind}/{name}/dm")): document["routes"]["/fauxlack/dev/dm"]});
         document["transports"][0] = transport;
         let config = resolved(directory.path(), &document).await;
         let routes = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
@@ -156,7 +162,7 @@ impl SlackChat {
         });
         let mut transport = slack(&http.base);
         transport.connect().await.unwrap();
-        let config = json!({"name": "scientist-slack", "kind": "slackSocketMode",
+        let config = json!({"name": "workspace-slack", "kind": "slackSocketMode",
  "appTokenEnv":"APP", "botTokenEnv":"BOT"});
         let served = Served::new(config, starter, then, transport.driver()).await;
         let events = served.events.clone();
@@ -404,7 +410,7 @@ async fn a_digest_and_a_watchs_check_draw_nothing_while_they_work() {
         let http = spawn_http_mock(slack_handler(Vec::new()));
         let transport = slack(&http.base);
         let mut bound = route(model_config());
-        bound.transport = "scientist-slack".into();
+        bound.transport = "workspace-slack".into();
         bound.indicators.insert(
             ConversationKind::Thread,
             Arc::new(ResolvedLiveness {

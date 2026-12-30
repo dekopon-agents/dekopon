@@ -75,13 +75,12 @@ def configure(root, slack_endpoint, port):
             "endpoint": f"http://{host}/v1", "apiKeyEnv": "FIXTURE_MODEL_KEY",
             "timeoutMs": 10000, "classes": ["general"], "stream": False,
         }},
-        "routes": [{
-            "transport": "slack",
-            "conversation": {"kind": "any", "container": TEAM, "ids": [CHANNEL.lower()]},
+        "routes": {"/slack/slack/channel/fixture": {
+            "id": CHANNEL.lower(),
             "agent": "fixture", "model": "stub",
             "limits": {"maxSteps": 4, "maxCapabilityCalls": 1, "maxDurationMs": 30000},
             "memory": {"mode": "persistent", "summaries": "off"},
-        }],
+        }},
         "sessions": {"memory": {"path": "journal"}, "assets": {"path": "assets"},
                      "maxConcurrent": 4, "maxConversations": 16},
         "shutdownGraceMs": 10000,
@@ -206,7 +205,7 @@ when { context.via == "dekopon-gatewayd" && context.agent == "fixture" };
 """)
         config = root / "gateway.yaml"
         gateway_config = json.loads(config.read_text())
-        gateway_config["routes"][0]["memory"] = {"mode": "oneShot"}
+        gateway_config["routes"]["/slack/slack/channel/fixture"]["memory"] = {"mode": "oneShot"}
         write_json(config, gateway_config)
         env = {"PATH": "/usr/bin:/bin", "TMPDIR": str(root), "RUST_LOG": "info"}
         exits = {}

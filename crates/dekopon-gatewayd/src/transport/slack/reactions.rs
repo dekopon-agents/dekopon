@@ -241,7 +241,7 @@ impl SlackTransport {
         else {
             return Ok(());
         };
-        let Some((_, route)) = generation
+        let Some(route) = generation
             .routes
             .find(&self.name, conversation, subject.name())
         else {

@@ -164,8 +164,6 @@ gateway:
           kind: slackSocketMode
           appTokenEnv: DEKOPON_GATEWAYD_SLACK_APP_TOKEN
           botTokenEnv: DEKOPON_GATEWAYD_SLACK_BOT_TOKEN
-          indicators:
-            reaction: { working: auto, seen: off }
       models:
         hosted-reasoning:
           kind: openaiCompatible
@@ -177,8 +175,9 @@ gateway:
           generation:
             tokenParam: maxCompletionTokens
       routes:
-        - transport: workspace-slack
-          conversation: { kind: [directMessage] }
+        /slack/workspace-slack/dm:
+          indicators:
+            reaction: { working: auto, seen: off }
           agent: pr-summarizer-linter
           memory:
             mode: persistent

@@ -21,8 +21,8 @@ models:
     classes: [reasoning]
 
 routes:
-  - transport: github
-    conversation: {kind: [channel], container: acme, ids: [acme.widget]}
+  /github/github/channel/widget:
+    id: acme.widget
     githubEvents: [pull_request, workflow_run]
     agent: starter
     memory: {mode: oneShot}

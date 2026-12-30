@@ -164,9 +164,9 @@ permit(principal == Dekopon::Principal::"smoke-user",
             "models": {"stub": {"kind": "openaiCompatible", "model": "smoke-model",
                 "endpoint": f"http://127.0.0.1:{model.server_port}/v1", "apiKeyEnv": "SMOKE_MODEL_KEY",
                 "timeoutMs": 15000, "classes": ["reasoning"], "stream": False}},
-            "routes": [{"transport": "dev", "conversation": {"kind": ["directMessage"]},
+            "routes": {"/fauxlack/dev/dm": {
                 "agent": "chat-agent",
-                "limits": {"maxSteps": 4, "maxCapabilityCalls": 4}}],
+                "limits": {"maxSteps": 4, "maxCapabilityCalls": 4}}},
             "sessions": {"maxConcurrent": 1}, "shutdownGraceMs": 15000, "telemetry": telemetry})
         gateway = start("dekopon-gatewayd", gateway_config, {"SMOKE_MODEL_KEY": CREDENTIAL})
         path = ready("fauxlack.sock", gateway)

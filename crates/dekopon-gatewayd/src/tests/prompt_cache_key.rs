@@ -28,11 +28,11 @@ fn a_different_secret_conversation_agent_transport_or_audience_names_a_different
     assert_eq!(keys.len(), 7);
 
     let routes = [
-        secret(7).for_route(&agent, "dev", 0),
-        secret(8).for_route(&agent, "dev", 0),
-        secret(7).for_route(&agent, "dev", 1),
-        secret(7).for_route(&other_agent, "dev", 0),
-        secret(7).for_route(&agent, "dev-other", 0),
+        secret(7).for_route(&agent, "dev", &"/fauxlack/dev/dm".parse().unwrap()),
+        secret(8).for_route(&agent, "dev", &"/fauxlack/dev/dm".parse().unwrap()),
+        secret(7).for_route(&agent, "dev", &"/fauxlack/dev/group".parse().unwrap()),
+        secret(7).for_route(&other_agent, "dev", &"/fauxlack/dev/dm".parse().unwrap()),
+        secret(7).for_route(&agent, "dev-other", &"/fauxlack/dev/dm".parse().unwrap()),
     ]
     .into_iter()
     .collect::<BTreeSet<_>>();
@@ -62,7 +62,11 @@ fn a_cache_key_never_contains_the_raw_subject_or_conversation_id() {
                     .bytes()
                     .all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f')))
     );
-    let route = secret(7).for_route(&"reviewer".parse().expect("valid agent fixture"), "dev", 0);
+    let route = secret(7).for_route(
+        &"reviewer".parse().expect("valid agent fixture"),
+        "dev",
+        &"/fauxlack/dev/dm".parse().unwrap(),
+    );
     assert!(!route.contains("reviewer"));
 }
 

@@ -404,10 +404,10 @@ async fn a_reload_gives_and_takes_addresses_at_once_and_mail_outlives_its_agents
     alone["broker"]["serverUid"] = json!(crate::current_uid());
     let path = write_config(root.path(), &alone);
     let mut both = alone.clone();
-    let mut added = alone["routes"][0].clone();
+    let mut added = alone["routes"]["/fauxlack/dev/dm"].clone();
     added["agent"] = json!("newcomer");
-    added["conversation"] = json!({"kind": ["directMessage"], "ids": ["new"]});
-    both["routes"].as_array_mut().unwrap().push(added);
+    added["id"] = json!("unew");
+    both["routes"]["/fauxlack/dev/dm/new"] = added;
     let catalog = fs::read_to_string(root.path().join("dekopon.yaml")).unwrap();
     let newcomer = catalog.replace("name: reviewer", "name: newcomer");
     let settle = |document: &Value, catalog: String| {

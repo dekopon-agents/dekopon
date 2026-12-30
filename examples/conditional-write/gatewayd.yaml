@@ -25,10 +25,6 @@ transports:
     # missing variable is reported by name.
     appTokenEnv: DEKOPON_GATEWAYD_SLACK_APP_TOKEN
     botTokenEnv: DEKOPON_GATEWAYD_SLACK_BOT_TOKEN
-    # This example uses examples/slack/manifest.yaml. Agent DMs are thread-scoped; if the
-    # workspace plan/admin disables Agent status, the fixed tangerine reaction is used instead.
-    indicators:
-      reaction: { working: auto, seen: off }
 
 models:
   local-reasoning:
@@ -43,8 +39,11 @@ models:
     classes: [reasoning]
 
 routes:
-  - transport: workspace-slack
-    conversation: { kind: [directMessage] }
+  /slack/workspace-slack/dm:
+    # This example uses examples/slack/manifest.yaml. Agent DMs are thread-scoped; if the
+    # workspace plan/admin disables Agent status, the fixed tangerine reaction is used instead.
+    indicators:
+      reaction: { working: auto, seen: off }
     agent: conditional-writer
     # Asset references resolve automatically; attaching retains a file, while sending requires
     # a separately broker-authorized asset.send invocation.

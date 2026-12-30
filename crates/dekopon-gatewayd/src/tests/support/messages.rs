@@ -131,7 +131,7 @@ pub(crate) fn owned_slack_message(text: &str, inherited: bool) -> InboundMessage
         slack_private_follow: false,
         slack_room_text: None,
         trigger_instructions: None,
-        transport: "scientist-slack".to_owned(),
+        transport: "workspace-slack".to_owned(),
         transport_kind: dekopon_broker_protocol::ChatTransportKind::Slack,
         subject: dekopon_core::AttestedSubject::one(
             "drn:slack:user:t0123abc:u9xyz"

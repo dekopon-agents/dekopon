@@ -5,6 +5,7 @@ use std::{
 };
 
 use dekopon_agent::arrival::{Arrival, Lands, Speaker, Words};
+use dekopon_broker_protocol::FolderPath;
 use dekopon_concurrency::Mutex;
 use dekopon_core::asset::AssetKind;
 use dekopon_process::{CancelHandle, CancelSignal, TreeContext};
@@ -258,12 +259,12 @@ impl Inviter {
         }
     }
 
-    pub(crate) fn refused(self, route: usize, error: FollowError) {
+    pub(crate) fn refused(self, folder: &FolderPath, error: FollowError) {
         dekopon_core::warn_event!(
             audit.event = "gateway.follow",
             operation = "refused",
             cause = self.cause(),
-            route,
+            folder = %folder,
             reason = error.label(),
             "gateway.follow"
         );
@@ -276,7 +277,7 @@ pub(crate) struct PendingFollow {
     key: String,
     marked: Marked,
     lapsed: Vec<(String, FollowHome)>,
-    route: usize,
+    route: FolderPath,
 }
 
 impl PendingFollow {
@@ -321,7 +322,7 @@ impl PendingFollow {
                 dekopon_core::warn_event!(
                     audit.event = "gateway.follow",
                     operation = "refused",
-                    route = self.route,
+                    folder = %self.route,
                     reason = error.label(),
                     "gateway.follow"
                 );
@@ -483,7 +484,7 @@ impl FollowTable {
         self: &Arc<Self>,
         key: &str,
         home: FollowHome,
-        route: usize,
+        route: FolderPath,
         by: Inviter,
     ) -> Result<PendingFollow, FollowError> {
         let now = SystemTime::now();
@@ -491,6 +492,7 @@ impl FollowTable {
             Inviter::Answer { .. } if self.ticket(key, now).invitation().is_some() => "refreshed",
             Inviter::Agent { .. } | Inviter::Answer { .. } => "invited",
         };
+        let folder = route.clone();
         let invited = self.stay(key, home, now, route, by);
         match &invited {
             Ok(_) => tracing::info!(
@@ -498,10 +500,10 @@ impl FollowTable {
                 { audit.event = "gateway.follow",
                 operation,
                 cause = by.cause(),
-                route },
+                folder = %folder },
                 "gateway.follow"
             ),
-            Err(error) => by.refused(route, *error),
+            Err(error) => by.refused(&folder, *error),
         }
         invited
     }
@@ -511,7 +513,7 @@ impl FollowTable {
         key: &str,
         home: FollowHome,
         now: SystemTime,
-        route: usize,
+        route: FolderPath,
         by: Inviter,
     ) -> Result<PendingFollow, FollowError> {
         let mut marked = self.mark(now, home)?;
@@ -770,7 +772,7 @@ enum FollowRole {
 
 pub(crate) struct FollowInvoker<I> {
     inner: I,
-    ticket: Option<(Arc<FollowTable>, String, FollowHome, usize)>,
+    ticket: Option<(Arc<FollowTable>, String, FollowHome, FolderPath)>,
     admission: Option<u64>,
     leave: Arc<Mutex<Option<LeaveTarget>>>,
     pending: PendingFollows,
@@ -781,7 +783,7 @@ pub(crate) struct FollowInvoker<I> {
 impl<I> FollowInvoker<I> {
     pub(crate) fn new(
         inner: I,
-        ticket: Option<(Arc<FollowTable>, String, FollowHome, usize)>,
+        ticket: Option<(Arc<FollowTable>, String, FollowHome, FolderPath)>,
     ) -> Self {
         Self {
             inner,
@@ -1006,10 +1008,10 @@ impl<I: CapabilityInvoker> FollowInvoker<I> {
             let expected = target.invitation().or(self.admission);
             let invite = |asked_at| {
                 let by = Inviter::Agent { expected, asked_at };
-                table.invite(key, home.clone(), *route, by)
+                table.invite(key, home.clone(), route.clone(), by)
             };
             let invited = match turn {
-                Some(turn) => turn.stay(*route, invite),
+                Some(turn) => turn.stay(route, invite),
                 None => invite(None),
             };
             match invited {
@@ -1040,7 +1042,8 @@ impl FollowTable {
         home: FollowHome,
         now: SystemTime,
     ) -> Result<(), FollowError> {
-        self.stay(key, home, now, 0, AGENT)?.write();
+        self.stay(key, home, now, "/slack/dev/channel".parse().unwrap(), AGENT)?
+            .write();
         Ok(())
     }
 
@@ -1257,8 +1260,18 @@ mod tests {
     fn ticket(
         table: &Arc<FollowTable>,
         key: &str,
-    ) -> Option<(Arc<FollowTable>, String, FollowHome, usize)> {
-        Some((Arc::clone(table), key.to_owned(), home(), 0))
+    ) -> Option<(
+        Arc<FollowTable>,
+        String,
+        FollowHome,
+        dekopon_broker_protocol::FolderPath,
+    )> {
+        Some((
+            Arc::clone(table),
+            key.to_owned(),
+            home(),
+            "/slack/dev/channel".parse().unwrap(),
+        ))
     }
 
     fn reloaded(
@@ -1468,7 +1481,7 @@ mod tests {
         let events = capture.events_where("dekopon_gatewayd", &[("audit.event", "gateway.follow")]);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].field("operation"), Some("invited"));
-        assert_eq!(events[0].field("route"), Some("0"));
+        assert_eq!(events[0].field("folder"), Some("/slack/dev/channel"));
         assert!(events[0].field("subject").is_none());
         assert!(events[0].field("conversation").is_none());
         for pending in std::mem::take(&mut *success.pending_follows().lock()) {
@@ -1843,7 +1856,12 @@ mod tests {
         let old = table.ticket(&key, now).invitation().unwrap();
         let invoker = FollowInvoker::new(
             ResultLeg(CapabilityCallResult::Succeeded),
-            Some((Arc::clone(&table), key.clone(), FollowHome::Retained, 0)),
+            Some((
+                Arc::clone(&table),
+                key.clone(),
+                FollowHome::Retained,
+                "/slack/dev/channel".parse().unwrap(),
+            )),
         );
         // A reply from the provider for this explicit request is still in flight.
         let target = invoker.leave_target();
@@ -1938,7 +1956,15 @@ mod tests {
         }
         let fresh = "f".repeat(64);
         let (capture, _guard) = crate::tests::capture_spans();
-        let pending = table.stay(&fresh, home(), now, 0, AGENT).unwrap();
+        let pending = table
+            .stay(
+                &fresh,
+                home(),
+                now,
+                "/slack/dev/channel".parse().unwrap(),
+                AGENT,
+            )
+            .unwrap();
         let swept = capture.events_where(
             "dekopon_gatewayd",
             &[("audit.event", "gateway.follow"), ("cause", "lapse")],
@@ -1964,8 +1990,24 @@ mod tests {
         let now = SystemTime::now();
         let key = "a".repeat(64);
         lapse(&table, &key, now);
-        let first = table.stay(&"b".repeat(64), home(), now, 0, AGENT).unwrap();
-        let second = table.stay(&key, home(), now, 1, AGENT).unwrap();
+        let first = table
+            .stay(
+                &"b".repeat(64),
+                home(),
+                now,
+                "/slack/dev/channel".parse().unwrap(),
+                AGENT,
+            )
+            .unwrap();
+        let second = table
+            .stay(
+                &key,
+                home(),
+                now,
+                "/slack/dev/group".parse().unwrap(),
+                AGENT,
+            )
+            .unwrap();
         second.write();
         first.write();
         assert!(matches!(
@@ -1998,8 +2040,14 @@ mod tests {
             let (sent, stayed) = std::sync::mpsc::sync_channel(1);
             let (staying, staying_key) = (&table, &key);
             let staying = scope.spawn(move || {
-                sent.send(staying.stay(staying_key, home(), now, 0, AGENT))
-                    .unwrap()
+                sent.send(staying.stay(
+                    staying_key,
+                    home(),
+                    now,
+                    "/slack/dev/channel".parse().unwrap(),
+                    AGENT,
+                ))
+                .unwrap()
             });
             let pending = stayed.recv_timeout(Duration::from_secs(2));
             assert!(table.writing_for_test());

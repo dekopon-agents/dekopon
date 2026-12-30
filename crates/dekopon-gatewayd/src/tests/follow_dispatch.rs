@@ -5,8 +5,8 @@ async fn unmentioned_follow_uses_the_dispatch_filter_only_with_a_resident_ticket
     let directory = temporary();
     let mut document = document(directory.path());
     document["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
-    document["routes"][0]["transport"] = json!("discord");
-    document["routes"][0]["conversation"] = json!({"kind": ["channel"]});
+    document["routes"] =
+        json!({"/discord/discord/channel": document["routes"]["/fauxlack/dev/dm"]});
     document["sessions"] = json!({"memory": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
     let config = resolved(directory.path(), &document).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
@@ -96,8 +96,7 @@ async fn a_stop_word_dispatch_banishes_during_a_stalled_follow_write() {
     let directory = temporary();
     let mut config = document(directory.path());
     config["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
-    config["routes"][0]["transport"] = json!("discord");
-    config["routes"][0]["conversation"] = json!({"kind": ["channel"]});
+    config["routes"] = json!({"/discord/discord/channel": config["routes"]["/fauxlack/dev/dm"]});
     config["sessions"] = json!({"memory": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
     let config = resolved(directory.path(), &config).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
@@ -235,8 +234,8 @@ impl DiscordFollow {
         let directory = temporary();
         let mut document = document(directory.path());
         document["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
-        document["routes"][0]["transport"] = json!("discord");
-        document["routes"][0]["conversation"] = json!({"kind": ["channel"]});
+        document["routes"] =
+            json!({"/discord/discord/channel": document["routes"]["/fauxlack/dev/dm"]});
         document["sessions"] = json!({"memory": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
         let config = resolved(directory.path(), &document).await;
         let routes =

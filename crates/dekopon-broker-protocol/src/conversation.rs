@@ -50,9 +50,6 @@ impl fmt::Display for ConversationKind {
     }
 }
 
-const THREAD_ROUTES_AS_PARENT: &str = "a thread routes as its parent conversation, so write \
-                                       `channel`, which also matches its threads";
-
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RouteKind {
@@ -62,13 +59,11 @@ pub enum RouteKind {
 }
 
 impl RouteKind {
-    const WORDS: &[&str] = &["directMessage", "groupDirectMessage", "channel"];
-
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::DirectMessage => "directMessage",
-            Self::GroupDirectMessage => "groupDirectMessage",
+            Self::DirectMessage => "dm",
+            Self::GroupDirectMessage => "group",
             Self::Channel => "channel",
         }
     }
@@ -77,38 +72,6 @@ impl RouteKind {
 impl fmt::Display for RouteKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for RouteKind {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct Word;
-
-        impl serde::de::Visitor<'_> for Word {
-            type Value = RouteKind;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a route kind")
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                match value {
-                    "directMessage" => Ok(RouteKind::DirectMessage),
-                    "groupDirectMessage" => Ok(RouteKind::GroupDirectMessage),
-                    "channel" => Ok(RouteKind::Channel),
-                    "thread" => Err(E::custom(THREAD_ROUTES_AS_PARENT)),
-                    other => Err(E::unknown_variant(other, RouteKind::WORDS)),
-                }
-            }
-        }
-
-        deserializer.deserialize_str(Word)
     }
 }
 
@@ -313,209 +276,36 @@ impl ChatTransportKind {
         }
     }
 
-    pub(crate) const fn has_container(self) -> bool {
-        !matches!(self, Self::Telegram)
-    }
+    pub const ALL: [Self; 7] = [
+        Self::Fauxlack,
+        Self::Slack,
+        Self::Discord,
+        Self::Telegram,
+        Self::Whatsapp,
+        Self::Github,
+        Self::Local,
+    ];
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ConversationKindMatch {
-    Any,
-    Kinds(Vec<RouteKind>),
-}
-
-impl ConversationKindMatch {
-    #[must_use]
-    pub fn contains(&self, kind: ConversationKind) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Kinds(kinds) => kinds.contains(&kind.route_kind()),
-        }
-    }
-}
-
-impl Serialize for ConversationKindMatch {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        match self {
-            Self::Any => serializer.serialize_str("any"),
-            Self::Kinds(kinds) => kinds.serialize(serializer),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for ConversationKindMatch {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct KindMatch;
-
-        impl<'de> serde::de::Visitor<'de> for KindMatch {
-            type Value = ConversationKindMatch;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("the word `any` or a list of conversation kinds")
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                match value {
-                    "any" => return Ok(ConversationKindMatch::Any),
-                    "thread" => return Err(E::custom(THREAD_ROUTES_AS_PARENT)),
-                    _ => {}
-                }
-                Err(E::custom(format!(
-                    "`kind` is the word `any` or a list, so write `kind: [{value}]` rather than \
-                     `kind: {value}`"
-                )))
-            }
-
-            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                let mut kinds = Vec::new();
-                while let Some(kind) = sequence.next_element::<RouteKind>()? {
-                    kinds.push(kind);
-                }
-                Ok(ConversationKindMatch::Kinds(kinds))
-            }
-        }
-
-        deserializer.deserialize_any(KindMatch)
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct ConversationMatch {
-    pub kind: ConversationKindMatch,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub container: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ids: Option<Vec<String>>,
-}
-
-impl ConversationMatch {
-    #[must_use]
-    pub fn matches(&self, conversation: &Conversation) -> bool {
-        self.kind.contains(conversation.kind)
-            && self
-                .container
-                .as_deref()
-                .is_none_or(|container| conversation.container.as_deref() == Some(container))
-            && self
-                .ids
-                .as_ref()
-                .is_none_or(|ids| ids.iter().any(|id| id == &conversation.id))
-    }
-
-    #[must_use]
-    pub fn validate(&self, transport: ChatTransportKind) -> Vec<ConversationMatchProblem> {
-        let mut problems = Vec::new();
-        if let ConversationKindMatch::Kinds(kinds) = &self.kind {
-            if kinds.is_empty() {
-                problems.push(ConversationMatchProblem::EmptyKindList);
-            }
-            for (index, kind) in kinds.iter().enumerate() {
-                if kinds[..index].contains(kind) {
-                    problems.push(ConversationMatchProblem::DuplicateKind { kind: *kind });
-                }
-                if !transport.routes(*kind) {
-                    problems.push(ConversationMatchProblem::ImpossibleKind {
-                        kind: *kind,
-                        transport,
-                    });
-                }
-            }
-        }
-        if let Some(container) = &self.container {
-            if transport.has_container() {
-                if !canonical_container_for(transport, container) {
-                    problems.push(ConversationMatchProblem::NonCanonicalContainer {
-                        container: container.clone(),
-                    });
-                }
-            } else {
-                problems.push(ConversationMatchProblem::ContainerNotSupported { transport });
-            }
-        }
-        match &self.ids {
-            Some(ids) if ids.is_empty() => problems.push(ConversationMatchProblem::EmptyIds),
-            Some(ids) => {
-                for id in ids {
-                    if thread_form(transport, id) {
-                        problems.push(ConversationMatchProblem::ThreadFormId { id: id.clone() });
-                    } else if !canonical_id_for(transport, id) {
-                        problems.push(ConversationMatchProblem::NonCanonicalId { id: id.clone() });
-                    }
-                }
-            }
-            None => {}
-        }
-        problems
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum ConversationMatchProblem {
-    #[error("`kind` is an empty list, which matches nothing; write `kind: any` or list the kinds")]
-    EmptyKindList,
-    #[error("`kind` lists {kind} twice")]
-    DuplicateKind { kind: RouteKind },
-    #[error("`kind` lists {kind}, which a {transport} transport never produces")]
-    ImpossibleKind {
-        kind: RouteKind,
-        transport: ChatTransportKind,
-    },
-    #[error("`ids` is an empty list, which matches nothing; omit `ids` to match every id")]
-    EmptyIds,
-    #[error("`container` is set, and a {transport} conversation has no container")]
-    ContainerNotSupported { transport: ChatTransportKind },
-    #[error("`container` {container:?} is not a canonical container for this transport")]
-    NonCanonicalContainer { container: String },
-    #[error("`ids` entry {id:?} is not a canonical conversation id for this transport")]
-    NonCanonicalId { id: String },
-    #[error(
-        "`ids` entry {id:?} names a thread; a selector names the parent conversation, which \
-         carries its threads"
-    )]
-    ThreadFormId { id: String },
-}
-
-fn thread_form(transport: ChatTransportKind, value: &str) -> bool {
-    transport != ChatTransportKind::Local
-        && value.split_once(':').is_some_and(|(parent, thread)| {
-            !thread.is_empty() && canonical_id_for(transport, parent)
-        })
-}
-
-fn canonical_id_for(transport: ChatTransportKind, value: &str) -> bool {
+pub(crate) fn canonical_id_for(transport: ChatTransportKind, kind: RouteKind, value: &str) -> bool {
     bounded_scope_part(value)
         && match transport {
+            ChatTransportKind::Fauxlack if kind == RouteKind::DirectMessage => {
+                SubjectKind::FauxlackUser.admits_id(value)
+            }
+            ChatTransportKind::Slack if kind == RouteKind::DirectMessage => {
+                SubjectKind::SlackUser.admits_id(value)
+            }
             ChatTransportKind::Fauxlack | ChatTransportKind::Slack => lowercase_token(value),
             ChatTransportKind::Discord => canonical_unsigned_decimal(value),
-            ChatTransportKind::Telegram => canonical_signed_decimal(value),
-            ChatTransportKind::Whatsapp => canonical_meta_decimal(value),
+            ChatTransportKind::Telegram => match kind {
+                RouteKind::DirectMessage => canonical_positive_service_decimal(value),
+                RouteKind::Channel => canonical_negative_decimal(value),
+                RouteKind::GroupDirectMessage => false,
+            },
+            ChatTransportKind::Whatsapp => SubjectKind::WhatsappNumber.admits_id(value),
             ChatTransportKind::Github => canonical_github_id(value),
             ChatTransportKind::Local => lowercase_scope_value(value),
-        }
-}
-
-fn canonical_container_for(transport: ChatTransportKind, value: &str) -> bool {
-    bounded_scope_part(value)
-        && match transport {
-            ChatTransportKind::Fauxlack | ChatTransportKind::Slack => lowercase_token(value),
-            ChatTransportKind::Discord => canonical_unsigned_decimal(value),
-            ChatTransportKind::Whatsapp => canonical_whatsapp_container(value),
-            ChatTransportKind::Github => SubjectKind::GithubRepo.admits_tenant(value),
-            ChatTransportKind::Local => lowercase_scope_value(value),
-            ChatTransportKind::Telegram => false,
         }
 }
 
@@ -590,12 +380,6 @@ pub(crate) fn canonical_negative_decimal(value: &str) -> bool {
         .is_ok_and(|number| number < 0 && number.to_string() == value)
 }
 
-pub(crate) fn canonical_signed_decimal(value: &str) -> bool {
-    value
-        .parse::<i64>()
-        .is_ok_and(|number| number != 0 && number.to_string() == value)
-}
-
 pub(crate) fn canonical_meta_decimal(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
@@ -652,11 +436,8 @@ where
 }
 
 #[cfg(test)]
-mod local_selector_tests {
-    use super::{
-        ChatTransportKind, Conversation, ConversationKind, ConversationKindMatch,
-        ConversationMatch, ConversationMatchProblem, RouteKind,
-    };
+mod tests {
+    use super::{ChatTransportKind, Conversation, ConversationKind};
 
     #[test]
     fn github_thread_is_bound_to_its_subject_owner_and_repo() {
@@ -682,138 +463,5 @@ mod local_selector_tests {
             }
             .key()
         );
-        let selector = ConversationMatch {
-            kind: ConversationKindMatch::Kinds(vec![RouteKind::Channel]),
-            container: Some("a".into()),
-            ids: Some(vec!["a.x".into()]),
-        };
-        assert!(selector.validate(ChatTransportKind::Github).is_empty());
-        assert!(selector.matches(&conversation));
-        assert!(!selector.matches(&Conversation {
-            id: "a.other".into(),
-            ..conversation.clone()
-        }));
-        assert!(
-            ConversationMatch {
-                ids: Some(vec!["a.a.github.io".into()]),
-                ..selector.clone()
-            }
-            .validate(ChatTransportKind::Github)
-            .is_empty()
-        );
-        assert!(
-            !ConversationMatch {
-                ids: Some(vec!["a.x/y".into()]),
-                ..selector
-            }
-            .validate(ChatTransportKind::Github)
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_local_id_containing_a_colon_is_one_id_rather_than_a_thread_form() {
-        let selector = ConversationMatch {
-            kind: ConversationKindMatch::Kinds(vec![RouteKind::Channel]),
-            container: None,
-            ids: Some(vec!["team:dev".to_owned(), "plain".to_owned()]),
-        };
-
-        assert_eq!(selector.validate(ChatTransportKind::Local), Vec::new());
-        assert_eq!(
-            ConversationMatch {
-                kind: ConversationKindMatch::Kinds(vec![RouteKind::Channel]),
-                container: None,
-                ids: Some(vec!["c0123abc:1712345678.000100".to_owned()]),
-            }
-            .validate(ChatTransportKind::Slack),
-            vec![ConversationMatchProblem::ThreadFormId {
-                id: "c0123abc:1712345678.000100".to_owned()
-            }],
-            "a transport that does thread is still refused the parent:thread form"
-        );
-    }
-
-    #[test]
-    fn a_route_naming_thread_is_refused_with_the_parent_kind_fix() {
-        for document in [
-            serde_json::json!({"kind": ["thread"]}),
-            serde_json::json!({"kind": ["channel", "thread"]}),
-            serde_json::json!({"kind": "thread"}),
-        ] {
-            let error = serde_json::from_value::<ConversationMatch>(document.clone())
-                .expect_err("a route never names thread");
-            assert!(
-                error
-                    .to_string()
-                    .contains("a thread routes as its parent conversation, so write `channel`"),
-                "{document}: {error}"
-            );
-        }
-        let unknown = serde_json::from_value::<ConversationMatch>(serde_json::json!({
-            "kind": ["room"]
-        }))
-        .expect_err("an unknown word is refused");
-        assert!(unknown.to_string().contains("unknown variant"), "{unknown}");
-    }
-
-    #[test]
-    fn a_channel_route_matches_the_channel_and_its_threads() {
-        let selector = ConversationMatch {
-            kind: ConversationKindMatch::Kinds(vec![RouteKind::Channel]),
-            container: None,
-            ids: Some(vec!["c1".to_owned()]),
-        };
-        let thread = Conversation {
-            kind: ConversationKind::Thread,
-            container: None,
-            id: "c1".to_owned(),
-            thread: Some("1712345678.000100".to_owned()),
-        };
-        assert!(selector.matches(&thread));
-        assert!(selector.matches(&Conversation {
-            kind: ConversationKind::Channel,
-            thread: None,
-            ..thread.clone()
-        }));
-        assert!(!selector.matches(&Conversation {
-            id: "c2".to_owned(),
-            ..thread
-        }));
-    }
-
-    #[test]
-    fn a_transport_routes_a_kind_it_produces_or_one_that_routes_as_it() {
-        let only = |kind| ConversationMatch {
-            kind: ConversationKindMatch::Kinds(vec![kind]),
-            container: None,
-            ids: None,
-        };
-        assert!(
-            only(RouteKind::Channel)
-                .validate(ChatTransportKind::Github)
-                .is_empty()
-        );
-        assert_eq!(
-            only(RouteKind::DirectMessage).validate(ChatTransportKind::Github),
-            vec![ConversationMatchProblem::ImpossibleKind {
-                kind: RouteKind::DirectMessage,
-                transport: ChatTransportKind::Github,
-            }]
-        );
-        assert!(
-            only(RouteKind::DirectMessage)
-                .validate(ChatTransportKind::Whatsapp)
-                .is_empty()
-        );
-        for kind in [RouteKind::GroupDirectMessage, RouteKind::Channel] {
-            assert_eq!(
-                only(kind).validate(ChatTransportKind::Whatsapp),
-                vec![ConversationMatchProblem::ImpossibleKind {
-                    kind,
-                    transport: ChatTransportKind::Whatsapp,
-                }]
-            );
-        }
     }
 }

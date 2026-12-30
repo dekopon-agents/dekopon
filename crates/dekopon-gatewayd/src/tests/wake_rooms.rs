@@ -8,7 +8,6 @@ use crate::{
     transport::SlackRoomText,
     wake::{Anchor, Delivery, Probe, Resolved, Verdict, WakeStore, store::Schedule},
 };
-use dekopon_broker_protocol::RouteKind;
 use std::time::SystemTime;
 
 const ROOT: &str = "1700000000.000001";
@@ -34,7 +33,7 @@ impl Chat {
         let level = match self {
             Self::PrivateThread | Self::PublicThread => {
                 route.follow = true;
-                route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
+                route.path = "/slack/dev/channel".parse().unwrap();
                 MemoryLevel::Thread
             }
             Self::Group(level) => level,

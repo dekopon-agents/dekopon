@@ -909,7 +909,7 @@ forbid(principal, action == Dekopon::Action::"gateway-actions.deliver-wake", res
                         .replace(AGENT, agent)
                         .as_bytes(),
                 );
-                for route in config["routes"].as_array_mut().unwrap() {
+                for route in config["routes"].as_object_mut().unwrap().values_mut() {
                     route["agent"] = json!(agent);
                 }
             }

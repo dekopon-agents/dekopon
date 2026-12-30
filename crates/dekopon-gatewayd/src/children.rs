@@ -1040,20 +1040,11 @@ pub(crate) mod tests {
         document["models"]["vendor/model"] = document["models"]["local-qwen"].clone();
         document["models"]["second-model"] = document["models"]["local-qwen"].clone();
         document["models"]["second-model"]["description"] = json!("quick lookups");
-        document["routes"][0]["model"] = json!("local-qwen");
-        document["routes"][0]["conversation"]["ids"] = json!(["first"]);
-        document["routes"].as_array_mut().unwrap().push(json!({
-            "transport": "dev",
-            "conversation": {"kind": ["directMessage"], "ids": ["second"]},
-            "agent": "writer",
-            "model": "second-model"
-        }));
-        document["routes"].as_array_mut().unwrap().push(json!({
-            "transport": "dev",
-            "conversation": {"kind": ["directMessage"], "ids": ["third"]},
-            "agent": "helper",
-            "model": "second-model"
-        }));
+        document["routes"] = json!({
+         "/fauxlack/dev/channel":{"agent":"reviewer","model":"local-qwen"},
+         "/fauxlack/dev/dm":{"agent":"writer","model":"second-model"},
+         "/fauxlack/dev/dm/third":{"agent":"helper","model":"second-model","id":"uthird"}
+        });
         let config = crate::tests::load(directory.path(), &document)
             .await
             .unwrap();
@@ -1072,11 +1063,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn route(routes: &RoutingTable, agent: &str) -> BoundRoute {
-        let id = if agent == "writer" { "second" } else { "first" };
         routes
-            .find("dev", &direct(id), &SUBJECT.parse().unwrap())
+            .routes()
+            .find(|r| r.agent.as_str() == agent)
             .unwrap()
-            .1
             .clone()
     }
 

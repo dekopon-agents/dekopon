@@ -8,8 +8,7 @@ use std::{
 
 use dekopon_broker::{
     Access, Attestation, ChatPartition, ChatScopeClaim, ChatTransportKind, ClosedLogins,
-    Conversation, ConversationKind, ConversationKindMatch, LoginProblem, SessionAccess, Trigger,
-    Unknown,
+    Conversation, ConversationKind, LoginProblem, SessionAccess, Trigger, Unknown,
 };
 use dekopon_brokerd::{AccessSnapshot, sample_conversation};
 use dekopon_core::{
@@ -82,15 +81,12 @@ pub(super) async fn run(args: &Args) -> Result<(), AccessError> {
     }
 }
 
-// Wildcard rows must not accidentally select an earlier explicit route or a mapped space.
+// Wildcard rows must not accidentally select a named chat or a mapped space.
 fn unused_part(routes: &CheckedRoutes, snapshot: &AccessSnapshot, chats: &ChatPartition) -> String {
-    let mut used = BTreeSet::new();
-    for (route, _) in routes.routes() {
-        used.extend(route.conversation.container.as_deref());
-    }
+    let mut used = BTreeSet::<&str>::new();
     for id in routes
         .routes()
-        .flat_map(|(route, _)| route.conversation.ids.iter().flatten())
+        .filter_map(|(route, _)| route.id.as_ref())
         .chain(&chats.ids)
     {
         used.insert(id);
@@ -119,26 +115,13 @@ fn unused_part(routes: &CheckedRoutes, snapshot: &AccessSnapshot, chats: &ChatPa
     n.to_string()
 }
 
-fn write_route(out: &mut impl Write, index: usize, route: &ResolvedRoute) -> io::Result<()> {
-    let selector = &route.conversation;
+fn write_route(out: &mut impl Write, route: &ResolvedRoute) -> io::Result<()> {
     writeln!(
         out,
-        "routes[{index}] {} -> {}  kind={} container={} ids={}",
-        route.transport,
+        "{} -> {}  id={}",
+        route.path,
         route.agent,
-        match &selector.kind {
-            ConversationKindMatch::Any => "any".to_owned(),
-            ConversationKindMatch::Kinds(kinds) => kinds
-                .iter()
-                .map(|k| k.as_str())
-                .collect::<Vec<_>>()
-                .join(","),
-        },
-        selector.container.as_deref().unwrap_or("*"),
-        selector
-            .ids
-            .as_ref()
-            .map_or_else(|| "*".to_owned(), |ids| ids.join(","))
+        route.id.as_deref().unwrap_or("*")
     )
 }
 
@@ -162,14 +145,14 @@ fn report(
         unused: &unused,
     };
     let mut gaps = Gaps::default();
-    for (index, (route, transport)) in routes.routes().enumerate() {
-        write_route(out, index, route)?;
+    for (route, transport) in routes.routes() {
+        write_route(out, route)?;
         if let Some(events) = &route.github_events {
             for &event in events {
-                listing.route(out, &mut gaps, (index, route, transport), Some(event))?;
+                listing.route(out, &mut gaps, (route, transport), Some(event))?;
             }
         } else {
-            listing.route(out, &mut gaps, (index, route, transport), None)?;
+            listing.route(out, &mut gaps, (route, transport), None)?;
         }
     }
     Ok(gaps)
@@ -270,7 +253,7 @@ impl Listing<'_> {
         &self,
         out: &mut impl Write,
         gaps: &mut Gaps,
-        (index, route, transport): (usize, &ResolvedRoute, &TransportConfig),
+        (route, transport): (&ResolvedRoute, &TransportConfig),
         event: Option<GithubEventName>,
     ) -> Result<(), AccessError> {
         let event = event
@@ -295,71 +278,69 @@ impl Listing<'_> {
             let Some(grant) = &peer.attestor else {
                 continue;
             };
-            let mut visit = |subjects: AttestedSubject,
-                             pairing: Pairing|
-             -> Result<(), AccessError> {
-                let subject = subjects.name();
-                if !grant.permits(&subjects) {
-                    return Ok(());
-                }
-                for kind in ConversationKind::ALL {
-                    if !route.conversation.kind.contains(kind)
-                        || !transport.chat_kind().produces(kind)
-                    {
-                        continue;
+            let mut visit =
+                |subjects: AttestedSubject, pairing: Pairing| -> Result<(), AccessError> {
+                    let subject = subjects.name();
+                    if !grant.permits(&subjects) {
+                        return Ok(());
                     }
-                    for case in self.conversations(route, transport, kind, subject, chats) {
-                        let chat = &case.conversation;
-                        if !chat.is_canonical_for(transport.chat_kind(), subject)
-                            || self.routes.selected(&route.transport, chat, subject) != Some(index)
-                        {
+                    for kind in ConversationKind::ALL {
+                        if !route.path.holds(kind) {
                             continue;
                         }
-                        let claim = Attestation {
-                            comment: None,
-                            subjects: subjects.clone(),
-                            agent: route.agent.clone(),
-                            scope: Some(ChatScopeClaim {
-                                transport: route.transport.parse()?,
-                                kind: transport.chat_kind(),
-                                conversation: chat.clone(),
-                                level: None,
-                                participant: None,
-                                github: None,
-                                delivery: None,
-                                trigger: Trigger::Message,
-                            }),
-                            invocation: None,
-                        };
-                        let session = broker.preview_session(
-                            chats,
-                            &peer.context,
-                            grant,
-                            &claim,
-                            &case.unknown,
-                        )?;
-                        let (place, person) = (case.place(), case.person(&subjects, unused));
-                        gaps.record(
-                            &route.agent,
-                            &format!("{} {place}{event}", route.transport),
-                            &person,
-                            &session,
-                        );
-                        write!(
-                            out,
-                            "  {place}  {person} -> {} via {} (uid {uid})",
-                            session
-                                .principal
-                                .as_ref()
-                                .map_or("unresolved", |p| p.as_str()),
-                            peer.context.principal()
-                        )?;
-                        write_session(out, &session, pairing)?;
-                        any = true;
+                        for case in self.conversations(route, transport, kind, subject, chats) {
+                            let chat = &case.conversation;
+                            if !chat.is_canonical_for(transport.chat_kind(), subject)
+                                || self.routes.selected(&route.transport, chat, subject)
+                                    != Some(&route.path)
+                            {
+                                continue;
+                            }
+                            let claim = Attestation {
+                                comment: None,
+                                subjects: subjects.clone(),
+                                agent: route.agent.clone(),
+                                scope: Some(ChatScopeClaim {
+                                    transport: route.transport.parse()?,
+                                    kind: transport.chat_kind(),
+                                    conversation: chat.clone(),
+                                    level: None,
+                                    participant: None,
+                                    github: None,
+                                    delivery: None,
+                                    trigger: Trigger::Message,
+                                }),
+                                invocation: None,
+                            };
+                            let session = broker.preview_session(
+                                chats,
+                                &peer.context,
+                                grant,
+                                &claim,
+                                &case.unknown,
+                            )?;
+                            let (place, person) = (case.place(), case.person(&subjects, unused));
+                            gaps.record(
+                                &route.agent,
+                                &format!("{} {place}{event}", route.transport),
+                                &person,
+                                &session,
+                            );
+                            write!(
+                                out,
+                                "  {place}  {person} -> {} via {} (uid {uid})",
+                                session
+                                    .principal
+                                    .as_ref()
+                                    .map_or("unresolved", |p| p.as_str()),
+                                peer.context.principal()
+                            )?;
+                            write_session(out, &session, pairing)?;
+                            any = true;
+                        }
                     }
-                }
-                Ok(())
-            };
+                    Ok(())
+                };
             if transport.chat_kind() == ChatTransportKind::Github {
                 let repositories = github::Repositories::new(route, broker, grant, chats, unused)?;
                 for pair in repositories.pairs() {
@@ -552,10 +533,9 @@ impl Listing<'_> {
             mut conversation,
             mut unknown,
         } = Case::sample(transport, kind, subject, unused);
-        let selector = &route.conversation;
         if matches!(transport, TransportConfig::CheckWebhook { .. }) {
             // A check runs only on its one fixed direct message.
-            return if kind == ConversationKind::DirectMessage && selector.matches(&conversation) {
+            return if kind == ConversationKind::DirectMessage {
                 vec![Case {
                     conversation,
                     unknown,
@@ -565,15 +545,9 @@ impl Listing<'_> {
             };
         }
         let mut cases = Vec::new();
-        let variable_container = chat == ChatTransportKind::Local
-            || (chat == ChatTransportKind::Discord && kind != ConversationKind::DirectMessage);
-        if variable_container {
-            if let Some(container) = &selector.container {
-                conversation.container = Some(container.clone());
-            } else if chat == ChatTransportKind::Discord {
-                conversation.container = Some(unused.to_owned());
-                unknown.push(Unknown::Container);
-            }
+        if chat == ChatTransportKind::Discord && kind != ConversationKind::DirectMessage {
+            conversation.container = Some(unused.to_owned());
+            unknown.push(Unknown::Container);
         }
         if chat == ChatTransportKind::Whatsapp
             || chat == ChatTransportKind::Github
@@ -585,8 +559,12 @@ impl Listing<'_> {
             }];
         }
         let mut ids = BTreeSet::new();
-        if let Some(selected) = &selector.ids {
-            ids.extend(selected.iter().map(String::as_str));
+        let claimed = route
+            .id
+            .as_deref()
+            .filter(|_| kind != ConversationKind::DirectMessage);
+        if let Some(id) = claimed {
+            ids.insert(id);
         } else {
             ids.extend(chats.ids.iter().map(String::as_str));
         }
@@ -595,7 +573,7 @@ impl Listing<'_> {
                 let mut mapped = conversation.clone();
                 mapped.container = space.tenant().map(str::to_owned);
                 mapped.id = space.id().to_owned();
-                if selector.matches(&mapped) {
+                if claimed.is_none_or(|id| id == mapped.id) {
                     cases.push(Case {
                         conversation: mapped,
                         unknown: unknown
@@ -605,15 +583,14 @@ impl Listing<'_> {
                             .collect(),
                     });
                 }
-            } else if selector.ids.is_none() && space.tenant() == conversation.container.as_deref()
-            {
+            } else if claimed.is_none() && space.tenant() == conversation.container.as_deref() {
                 ids.insert(space.id());
             }
         }
         for id in ids
             .into_iter()
             .map(Some)
-            .chain(selector.ids.is_none().then_some(None))
+            .chain(claimed.is_none().then_some(None))
         {
             let mut base = conversation.clone();
             let mut unknown = unknown.clone();
@@ -627,7 +604,7 @@ impl Listing<'_> {
                 };
                 unknown.push(Unknown::Id);
             }
-            if chat == ChatTransportKind::Local && selector.container.is_none() {
+            if chat == ChatTransportKind::Local {
                 let mut with_container = base.clone();
                 with_container.container = Some(unused.to_owned());
                 let mut fields = unknown.clone();

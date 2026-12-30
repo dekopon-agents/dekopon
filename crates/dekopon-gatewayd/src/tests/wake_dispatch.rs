@@ -58,7 +58,7 @@ impl Serving {
         asked: impl Future<Output = ()> + Send + 'static,
     ) -> Self {
         let mut input = document(directory);
-        input["routes"][0]["steering"] = json!("queue");
+        input["routes"]["/fauxlack/dev/dm"]["steering"] = json!("queue");
         let mut runner = Arc::into_inner(runner_with(broker, models, 4)).unwrap();
         runner.wakes = Some(store);
         let gateway = Self::gateway(directory, &input, Arc::new(runner), driver, replay).await;
@@ -803,9 +803,8 @@ fn room_document(directory: &Path) -> Value {
         "appTokenEnv": "APP",
         "botTokenEnv": "BOT",
     });
-    input["routes"][0]["conversation"] =
-        json!({"kind": ["directMessage", "channel", "groupDirectMessage"]});
-    input["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
+    input["routes"] = json!({"/slack/dev": input["routes"]["/fauxlack/dev/dm"]});
+    input["routes"]["/slack/dev"]["memory"] = json!({"mode": "persistent", "summaries": "off"});
     input["sessions"] = json!({
         "memory": {"path": directory.join("journal")},
         "assets": {"path": directory.join("assets")},
@@ -1960,7 +1959,9 @@ async fn an_interrupted_wait_leaves_one_report_even_if_stop_cuts_the_script() {
         let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
         match history {
             History::Memory => {}
-            History::OneShot => room.document["routes"][0]["memory"] = json!({"mode": "oneShot"}),
+            History::OneShot => {
+                room.document["routes"]["/slack/dev"]["memory"] = json!({"mode": "oneShot"})
+            }
             History::Journal => room.remembers(),
         }
         let serving = room.serve().await;
@@ -2024,7 +2025,7 @@ async fn stop_reports_a_waited_foreground_job_when_both_slots_are_full() {
         answer("still on it"),
     ]);
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
-    room.document["routes"][0]["memory"] = json!({"mode": "oneShot"});
+    room.document["routes"]["/slack/dev"]["memory"] = json!({"mode": "oneShot"});
     let runner = Arc::get_mut(&mut room.runner).unwrap();
     runner.jobs = Arc::new(
         crate::jobs::Jobs::new(2, Arc::clone(&runner.thread_owner))

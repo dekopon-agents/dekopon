@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use dekopon_config::LocalCatalog;
-use dekopon_gatewayd::{GatewaydConfig, LivenessConfig, WorkingReaction};
+use dekopon_gatewayd::{GatewaydConfig, WorkingReaction};
 
 fn example(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -41,21 +41,14 @@ fn the_example_gateway_configuration_agrees_with_its_broker_and_its_catalog() {
 
     let transport = config.transports.first().expect("one transport");
     assert_eq!(transport.kind(), "slackSocketMode");
-    assert!(matches!(
-        transport,
-        dekopon_gatewayd::TransportConfig::SlackSocketMode {
-            liveness: LivenessConfig {
-                reaction: Some(dekopon_gatewayd::ReactionConfig {
-                    working: Some(WorkingReaction::Auto),
-                    ..
-                }),
-                ..
-            },
-            ..
-        }
-    ));
-    let route = config.routes.first().expect("one route");
-    assert_eq!(route.transport, transport.name());
+    let route = config
+        .routes
+        .get("/slack/workspace-slack/dm")
+        .expect("one route");
+    assert_eq!(
+        route.indicators.reaction.working,
+        Some(WorkingReaction::Auto)
+    );
     assert_eq!(route.limits.max_steps, None);
     assert_eq!(route.limits.max_capability_calls, None);
     assert!(matches!(
@@ -78,7 +71,7 @@ fn the_example_gateway_configuration_agrees_with_its_broker_and_its_catalog() {
 
     let catalog = LocalCatalog::load(example("dekopon.yaml")).expect("the example catalog loads");
     let agent = catalog
-        .agent(&route.agent)
+        .agent(route.agent.as_ref().unwrap())
         .expect("the routed agent exists in the catalog");
     assert!(agent.spec.enabled, "a disabled agent routes to nothing");
     let class = agent
@@ -177,7 +170,8 @@ fn gateway_check_refuses_unknown_recall_and_keeps_the_journal_migration() {
         ("oneShot", json!(null)),
     ] {
         let mut config: serde_json::Value = serde_yaml::from_str(&read("gatewayd.yaml")).unwrap();
-        config["routes"][0]["memory"] = json!({"mode": mode, "recall": recall});
+        config["routes"]["/slack/workspace-slack/dm"]["memory"] =
+            json!({"mode": mode, "recall": recall});
         write_gateway_fixture(&path, &config.to_string());
         let output = gateway_check(&path, None);
         assert!(!output.status.success());
@@ -264,8 +258,8 @@ models:
     timeoutMs: 1000
     classes: [reasoning]
 routes:
-  - {transport: chat, conversation: {kind: [directMessage]}, agent: conditional-writer}
-  - {transport: chat, conversation: {kind: [channel]}, agent: reviewer}
+  /discord/chat/dm: {agent: conditional-writer}
+  /discord/chat/channel: {agent: reviewer}
 metering:
   budgets:
     reviewer: {meters: [{kind: fixed, limit: 100, period: 1d}]}
@@ -393,6 +387,7 @@ async fn the_chart_sample_gateway_passes_check_and_opens_its_state_on_the_claim(
         "server": "acme",
         "bot": "udekopon",
     }]);
+    document["routes"] = serde_json::json!({"/fauxlack/workspace-slack/dm":document["routes"]["/slack/workspace-slack/dm"]});
     document["fauxlack"] = serde_json::json!({
         "socketPath": temporary.path().join("fauxlack.sock"),
         "servers": [{
@@ -429,14 +424,11 @@ fn the_message_trigger_fragment_passes_check_on_a_channel_route() {
             .expect("the fragment is a mapping");
     let mut config: serde_json::Value =
         serde_yaml::from_str(&read("gatewayd.yaml")).expect("example gateway config");
-    let route = config["routes"][0]
+    config["routes"] = serde_json::json!({"/slack/workspace-slack/channel": config["routes"]["/slack/workspace-slack/dm"]});
+    config["routes"]["/slack/workspace-slack/channel"]
         .as_object_mut()
-        .expect("the example has a route");
-    route.insert(
-        "conversation".to_owned(),
-        serde_json::json!({ "kind": ["channel"] }),
-    );
-    route.extend(fragment);
+        .unwrap()
+        .extend(fragment);
 
     let temporary = tempfile::tempdir().expect("fixture root");
     let path = temporary.path().join("gatewayd.yaml");
@@ -522,7 +514,7 @@ fn gateway_diff_reports_model_swaps_and_slack_token_env_restarts_in_directories(
         (
             agent.replace("seen: off", "seen: on"),
             0,
-            json!({"restart_required": [], "swap": ["indicators"]}),
+            json!({"restart_required": [], "swap": ["routes"]}),
         ),
         (
             agent.replace("DEKOPON_GATEWAYD_SLACK_APP_TOKEN", "ANOTHER_APP_TOKEN"),
@@ -663,11 +655,12 @@ fn check_prints_each_route_warning_once_and_exits_successfully() {
     let path = root.path().join("gatewayd.yaml");
     write_gateway_fixture(&root.path().join("dekopon.yaml"), &read("dekopon.yaml"));
     let mut config: serde_json::Value = serde_yaml::from_str(&read("gatewayd.yaml")).unwrap();
-    let route = &mut config["routes"][0];
+    config["routes"] =
+        json!({"/slack/workspace-slack/channel": config["routes"]["/slack/workspace-slack/dm"]});
+    let route = &mut config["routes"]["/slack/workspace-slack/channel"];
     route["limits"] = json!({"maxSteps":0,"maxCapabilityCalls":0,"maxDurationMs":0,"scriptTimeoutMs":0,"backgroundJobMaxRuntimeMs":0});
     route["memory"] = json!({"maxTurns":0,"idleTimeoutMs":0,"maxBytes":0,"hotTurns":0,"forgetAfterMs":0,
         "capture":{"maxItemBytes":0},"summaries":{"parts":[0],"maxInputBytes":0}});
-    route["conversation"]["kind"] = json!(["channel"]);
     route["trigger"] = json!({"match":"^"});
     route["githubEvents"] = json!(["pull_request"]);
     write_gateway_fixture(&path, &config.to_string());
@@ -681,7 +674,7 @@ fn check_prints_each_route_warning_once_and_exits_successfully() {
     assert!(output.status.success(), "{stdout}");
     let lines: Vec<_> = stdout
         .lines()
-        .filter(|line| line.starts_with("warning\troutes[0] "))
+        .filter(|line| line.starts_with("warning\t/slack/workspace-slack/channel"))
         .collect();
     let keys = [
         "limits.maxSteps",
@@ -707,5 +700,52 @@ fn check_prints_each_route_warning_once_and_exits_successfully() {
             1,
             "{stdout}"
         );
+    }
+}
+
+#[test]
+fn check_shows_inherited_values_and_their_sources_in_both_formats() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("gatewayd.yaml");
+    write_gateway_fixture(&root.path().join("dekopon.yaml"), &read("dekopon.yaml"));
+    let mut config: serde_json::Value = serde_yaml::from_str(&read("gatewayd.yaml")).unwrap();
+    let agent = config["routes"]["/slack/workspace-slack/dm"]["agent"].take();
+    let folder = "/slack/workspace-slack/dm";
+    config["routes"] = json!({
+        "/": {"agent":agent,"limits":{"maxSteps":42},"githubEvents":["pull_request"]},
+        "/slack/workspace-slack": {"id":"ignored"},
+        (folder): {"limits":{"maxDurationMs":9000}}
+    });
+    write_gateway_fixture(&path, &config.to_string());
+    let json = gateway_check(&path, None);
+    assert!(json.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let warnings = report["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .filter(|w| w.starts_with('/'))
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1, "{report}");
+    assert!(warnings[0].starts_with("/slack/workspace-slack sets id"));
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"))
+        .arg("check")
+        .arg(&path)
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for (key, value, source) in [
+        ("limits.maxSteps", 42, "/"),
+        ("limits.maxDurationMs", 9000, folder),
+    ] {
+        assert!(report["settings"].as_array().unwrap().contains(&json!({
+            "folder":folder,"key":key,"value":value,"setBy":source
+        })));
+        let expected = format!("setting\t{folder}\t{key}\t{value}\t{source}");
+        assert!(stdout.lines().any(|line| line == expected), "{stdout}");
     }
 }

@@ -14,6 +14,7 @@ use sha2::{Sha256, digest::Update};
 use thiserror::Error;
 
 use crate::conversation::ConversationKey;
+use dekopon_broker_protocol::FolderPath;
 
 const DOMAIN: &[u8] = b"dekopon-gatewayd-prompt-cache-key-v1";
 
@@ -87,12 +88,17 @@ impl CacheKeySecret {
         finish(CONVERSATION_PREFIX, mac)
     }
 
-    pub(crate) fn for_route(&self, agent: &AgentId, transport: &str, route_index: usize) -> String {
+    pub(crate) fn for_route(
+        &self,
+        agent: &AgentId,
+        transport: &str,
+        folder: &FolderPath,
+    ) -> String {
         let mut mac = self.lane(ROUTE_PREFIX);
         for part in [
             agent.as_str().as_bytes(),
             transport.as_bytes(),
-            &(route_index as u64).to_be_bytes(),
+            folder.to_string().as_bytes(),
         ] {
             absorb(&mut mac, part);
         }

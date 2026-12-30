@@ -25,12 +25,9 @@ pub(super) async fn slack_routes(root: &Path, chat: Chat) -> Arc<RoutingTable> {
         {"name":"dev","kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"},
         {"name":"github","kind":"githubWebhook","bind":"127.0.0.1:9080","secretEnv":"PATH"}
     ]);
-    doc["routes"] = json!([
-        {"agent":"writer","model":"second-model","transport":"dev","conversation":{"kind":"any"},"memory":{"mode":"persistent"}},
-        {"agent":"writer","model":"local-qwen","transport":"github","conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget"]},"githubEvents":["workflow_run"],"memory":{"mode":"oneShot"}}
-    ]);
+    doc["routes"] = json!({"/slack/dev":{"agent":"writer","model":"second-model","memory":{"mode":"persistent"}},"/github/github/channel/repo":{"agent":"writer","model":"local-qwen","id":"acme.widget","githubEvents":["workflow_run"],"memory":{"mode":"oneShot"}}});
     if chat == Chat::Queued {
-        doc["routes"][0]["steering"] = json!("queue");
+        doc["routes"]["/slack/dev"]["steering"] = json!("queue");
     }
     doc["sessions"] =
         json!({"memory":{"path":root.join("journal")},"assets":{"path":root.join("assets")}});

@@ -72,9 +72,12 @@ impl Settings {
             transport["receives"] = receives.clone();
         }
         config["transports"].as_array_mut().unwrap().push(transport);
-        let mut route = json!({"transport":"github","agent":"triage","conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget","acme.other"]},"memory":{"mode":"oneShot"}});
+        let mut route = json!({"agent":"triage","memory":{"mode":"oneShot"}});
         route["githubEvents"] = json!(self.route_events.unwrap_or(&["workflow_run"]));
-        config["routes"].as_array_mut().unwrap().push(route);
+        for repo in ["widget", "other"] {
+            route["id"] = json!(format!("acme.{repo}"));
+            config["routes"][format!("/github/github/channel/{repo}")] = route.clone();
+        }
     }
 }
 

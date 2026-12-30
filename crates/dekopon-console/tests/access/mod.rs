@@ -26,9 +26,9 @@ transports:
 models:
   chat: {kind: openaiCompatible, model: local, endpoint: "http://127.0.0.1:11434/v1", timeoutMs: 120000, classes: [reasoning]}
 routes:
-  - {transport: discord, conversation: {kind: [channel]}, agent: tracker-bot}
-  - {transport: slack, conversation: {kind: [channel]}, agent: tracker-bot}
-  - {transport: slack, conversation: {kind: [directMessage]}, agent: plain-bot}
+  /discord/discord/channel: {agent: tracker-bot}
+  /slack/slack/channel: {agent: tracker-bot}
+  /slack/slack/dm: {agent: plain-bot}
 "#;
 
 const CATALOG: &str = "
@@ -560,7 +560,9 @@ async fn a_call_no_open_login_is_listed_for_fails_the_check_as_the_broker_refuse
     let output = deployment.check();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let report = stdout(&output);
-    let (_, without_a_login) = report.split_once("slack -> plain-bot").expect("route");
+    let (_, without_a_login) = report
+        .split_once("/slack/slack/dm -> plain-bot")
+        .expect("route");
     assert!(
         without_a_login.contains("tools=cli-probe.upper, http-probe.fetch"),
         "{report}"

@@ -42,7 +42,8 @@ fn open_with(
     }
     let broker = broker_back(directory.path(), scripted);
     let mut room = Room::new(directory, broker, models, (4, 16));
-    room.document["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
+    room.document["routes"]["/slack/dev"]["memory"] =
+        json!({"mode": "persistent", "summaries": "off"});
     room.remembers();
     let running = crate::session::Folder::new(Some(Arc::clone(&room.durable)));
     Arc::get_mut(&mut room.runner).unwrap().running = running;
@@ -426,7 +427,7 @@ async fn a_subscriber_cannot_steer_a_writers_watch_turn() {
         2,
     );
     let mut room = open(temporary(), Arc::new(Arc::clone(&model)));
-    room.document["routes"][0]["steering"] = json!("abort");
+    room.document["routes"]["/slack/dev"]["steering"] = json!("abort");
     let now = SystemTime::now();
     let mut watch = subscriptions::request(
         subscriptions::subscription_target("acme/widget", 17),
@@ -496,18 +497,16 @@ async fn a_watch_honors_requested_wakes_only_after_the_model_reads_its_owner() {
         let (broker, mut observed) = stub_broker(directory.path(), replies).await;
         let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&model)), (4, 16));
         room.remembers();
-        room.document["routes"][0]["steering"] = json!(setting);
+        room.document["routes"]["/slack/dev"]["steering"] = json!(setting);
         room.document["transports"]
             .as_array_mut()
             .unwrap()
             .push(json!({
                 "kind":"githubWebhook", "name":"github", "bind":"127.0.0.1:9080", "secretEnv":"PATH"
             }));
-        room.document["routes"].as_array_mut().unwrap().push(json!({
-            "agent":"reviewer", "transport":"github", "githubEvents":["workflow_run"],
-            "conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget"]},
-            "memory":{"mode":"oneShot"}
-        }));
+        room.document["routes"]["/github/github/channel/widget"] = json!({"agent":"reviewer","id":"acme.widget","githubEvents":["workflow_run"],
+                    "memory":{"mode":"oneShot"}
+        });
         watching(&room);
         let serving = room.serve().await;
         model.wait_until_entered().await;
@@ -603,11 +602,11 @@ async fn a_person_who_wrote_into_a_cut_watch_turn_can_continue_only_with_history
             let model =
                 InterruptibleModel::at_request([script_call(FILED), script_call("sleep 60")], 2);
             let mut room = open(temporary(), Arc::new(Arc::clone(&model)));
-            room.document["routes"][0]["steering"] = json!("abort");
+            room.document["routes"]["/slack/dev"]["steering"] = json!("abort");
             if history {
                 watching(&room);
             } else {
-                room.document["routes"][0]["memory"] = json!({"mode":"oneShot"});
+                room.document["routes"]["/slack/dev"]["memory"] = json!({"mode":"oneShot"});
                 let target =
                     Anchor::from_inbound(&wakes::slack_message("follow"), &route(model_config()))
                         .unwrap();
@@ -646,7 +645,7 @@ async fn a_person_who_wrote_into_a_cut_watch_turn_can_continue_only_with_history
             let models = ModelScript::new([answer("checked")]);
             let mut next = open(directory, Arc::new(Arc::clone(&models)));
             if !history {
-                next.document["routes"][0]["memory"] = json!({"mode":"oneShot"});
+                next.document["routes"]["/slack/dev"]["memory"] = json!({"mode":"oneShot"});
             }
             let serving = next.serve().await;
             let line = if history {
@@ -928,10 +927,11 @@ async fn a_cut_github_event_goes_on_with_its_finished_steps_and_nothing_is_poste
     let routed = |room: &mut Room| {
         room.document["transports"][0] = json!({"kind": "githubWebhook", "name": "dev",
             "bind": "127.0.0.1:9080", "secretEnv": "PATH"});
-        room.document["routes"][0]["conversation"] =
-            json!({"kind": ["channel"], "container": "owner", "ids": ["owner.repo"]});
-        room.document["routes"][0]["githubEvents"] = json!(["issues"]);
-        room.document["routes"][0]["memory"] = json!({"mode": "oneShot"});
+        room.document["routes"] =
+            json!({"/github/dev/channel/repo": room.document["routes"]["/slack/dev"]});
+        room.document["routes"]["/github/dev/channel/repo"]["id"] = json!("owner.repo");
+        room.document["routes"]["/github/dev/channel/repo"]["githubEvents"] = json!(["issues"]);
+        room.document["routes"]["/github/dev/channel/repo"]["memory"] = json!({"mode":"oneShot"});
     };
     for how in [End::Kill, End::Stop] {
         let working = Working::on(routed, vec![event()]).await;
@@ -979,7 +979,7 @@ async fn a_subagents_question_cut_by_a_restart_is_told_only_to_the_person_who_wr
         let turns = [script_call(FILED), script_call("sleep 60")];
         let model = InterruptibleModel::at_request(turns, 2);
         let mut room = open(temporary(), Arc::new(Arc::clone(&model)));
-        room.document["routes"][0]["steering"] = json!("abort");
+        room.document["routes"]["/slack/dev"]["steering"] = json!("abort");
         let serving = room.serve().await;
         serving.send(question).await;
         model.wait_until_entered().await;
@@ -1391,7 +1391,7 @@ async fn a_route_timeout_posts_once_for_an_unread_job_across_restarts() {
         for expected in [1, 0] {
             let model = InterruptibleModel::new([answer("checked")]);
             let mut room = open(directory, Arc::new(Arc::clone(&model)));
-            room.document["routes"][0]["limits"] = json!({"maxDurationMs": 2000});
+            room.document["routes"]["/slack/dev"]["limits"] = json!({"maxDurationMs": 2000});
             let serving = room.serve().await;
             model.wait_until_entered().await;
             tokio::time::pause();

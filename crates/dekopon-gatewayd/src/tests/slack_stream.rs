@@ -55,7 +55,7 @@ impl Turn {
                 channel: CHANNEL.to_owned(),
                 thread_ts: thread.map(str::to_owned),
             },
-            transport: "scientist-slack".to_owned(),
+            transport: "workspace-slack".to_owned(),
             detail: ProgressDetail::Plain,
             settings: LivenessSettings {
                 progress,

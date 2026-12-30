@@ -653,7 +653,7 @@ impl Mailbox {
             .rfind(|part| part.plan.voice != Voice::Mail)
             && let Lands::NextTurn(who) = &entry.plan.lands
             && tail.plan.starts() == Some(who)
-            && tail.route.route_index == entry.route.route_index
+            && tail.route.path == entry.route.path
             && same_conversation(&tail.message.conversation, &entry.message.conversation)
             && arrivals::merge(tail, &entry.message)
         {
@@ -1060,7 +1060,7 @@ impl Running {
             }
             let compatible = native
                 && separate == independent(&part.route, &part.message)
-                && self.route.route_index == part.route.route_index
+                && self.route.path == part.route.path
                 && self.participation == TurnParticipation::of(&part.message);
             let post = part.plan.post();
             let untagged = part.untagged();
@@ -3628,7 +3628,7 @@ async fn run_admitted(
         prompt.max_steps = tracing::field::Empty,
         prompt.max_capability_calls = tracing::field::Empty,
         generation.digest = serving.digest,
-        agent = %route.agent,
+        agent = %route.agent, folder = %route.path,
         gen_ai.agent.name = %route.agent,
         gen_ai.operation.name = "invoke_agent",
         gen_ai.conversation.id = tracing::field::Empty,
@@ -4614,7 +4614,7 @@ async fn session_turn(
                 name: "gateway.follow",
                 { audit.event = "gateway.follow",
                 operation = "refused",
-                route = route.route_index,
+                folder = %route.path,
                 reason = "inactive" },
                 "gateway.follow"
             );
@@ -4678,7 +4678,7 @@ async fn session_turn(
                         name: "gateway.session.rejected",
                         { audit.event = "gateway.session.rejected",
                         transport = message.transport.as_str(),
-                        route = route.route_index,
+                        folder = %route.path,
                         conversation.kind = message.conversation.kind.as_str(),
                         conversation.container = message
                             .conversation
@@ -4728,7 +4728,7 @@ async fn session_turn(
                     tracing::info!(
                         name: "gateway.session.rejected",
                         transport = message.transport.as_str(),
-                        route = route.route_index,
+                        folder = %route.path,
                         conversation.kind = message.conversation.kind.as_str(),
                         conversation.container = message
                             .conversation
@@ -4987,7 +4987,7 @@ async fn session_turn(
         tracing::info!(
             name: "gateway.session.rejected",
             transport = message.transport.as_str(),
-            route = route.route_index,
+            folder = %route.path,
             conversation.kind = message.conversation.kind.as_str(),
             conversation.container = message
                 .conversation
@@ -6026,7 +6026,7 @@ async fn session_turn(
                             crate::follow::FollowHome::Conversation,
                         )
                     },
-                    route.route_index,
+                    route.path.clone(),
                 )
             })
         })
@@ -7563,7 +7563,7 @@ async fn session_turn(
     if delivered {
         let answered = completed_outcome.is_answer();
         if let Some((table, key, target)) = leave {
-            let index = route.route_index;
+            let folder = route.path.clone();
             let invited = match target {
                 crate::follow::LeaveTarget::Route => {
                     table.ticket(&key, SystemTime::now()).invitation()
@@ -7588,13 +7588,13 @@ async fn session_turn(
                         { audit.event = "gateway.follow",
                         operation = "self-left",
                         cause = "leave",
-                        route = index },
+                        folder = %folder },
                         "gateway.follow"
                     ),
                     _ => dekopon_core::warn_event!(
                         audit.event = "gateway.follow",
                         operation = "refused",
-                        route = index,
+                        folder = %folder,
                         reason = "persistence",
                         "gateway.follow"
                     ),
@@ -7608,7 +7608,7 @@ async fn session_turn(
         {
             let table = Arc::clone(table);
             let follow_key = route.follow_key(&message.conversation);
-            let index = route.route_index;
+            let folder = route.path.clone();
             let expected = invitation.id;
             match offload(move || table.refresh(&follow_key, SystemTime::now(), Some(expected)))
                 .await
@@ -7617,13 +7617,13 @@ async fn session_turn(
                     name: "gateway.follow",
                     { audit.event = "gateway.follow",
                     operation = "refreshed",
-                    route = index },
+                    folder = %folder },
                     "gateway.follow"
                 ),
                 _ => dekopon_core::warn_event!(
                     audit.event = "gateway.follow",
                     operation = "refused",
-                    route = index,
+                    folder = %folder,
                     reason = "persistence",
                     "gateway.follow"
                 ),

@@ -70,7 +70,7 @@ async fn steering_defaults_to_boundary_and_each_mode_survives_route_binding() {
     ] {
         let mut document = document(directory.path());
         if let Some(value) = value {
-            document["routes"][0]["steering"] = json!(value);
+            document["routes"]["/fauxlack/dev/dm"]["steering"] = json!(value);
         }
         let resolved = load(directory.path(), &document)
             .await
@@ -85,7 +85,7 @@ async fn steering_defaults_to_boundary_and_each_mode_survives_route_binding() {
     }
     for value in ["Abort", "unknown"] {
         let mut document = document(directory.path());
-        document["routes"][0]["steering"] = json!(value);
+        document["routes"]["/fauxlack/dev/dm"]["steering"] = json!(value);
         assert!(matches!(
             load(directory.path(), &document).await,
             Err(ConfigError::Decode { .. })
@@ -96,10 +96,10 @@ async fn steering_defaults_to_boundary_and_each_mode_survives_route_binding() {
 #[tokio::test]
 async fn persistent_memory_defaults_survive_route_binding() {
     let directory = temporary();
-    for kinds in [json!(["directMessage"]), json!("any")] {
+    for path in ["/fauxlack/dev/dm", "/fauxlack/dev"] {
         let mut document = document(directory.path());
-        document["routes"][0]["memory"] = json!({"mode": "persistent"});
-        document["routes"][0]["conversation"] = json!({"kind": kinds});
+        document["routes"]["/fauxlack/dev/dm"]["memory"] = json!({"mode": "persistent"});
+        document["routes"] = json!({(path):document["routes"]["/fauxlack/dev/dm"]});
         let resolved = load(directory.path(), &document)
             .await
             .expect("persistent route");
@@ -130,13 +130,11 @@ async fn persistent_memory_defaults_survive_route_binding() {
 async fn journal_less_persistent_memory_warns_once_and_has_no_durable_policy() {
     let directory = temporary();
     let mut input = document(directory.path());
-    input["routes"][0]["memory"] = json!({"forgetAfterMs":100,"forgetting":"on"});
-    input["routes"][0]["limits"] = json!({"maxDurationMs":100,"scriptTimeoutMs":200});
-    let second_route = input["routes"][0].clone();
-    input["routes"]
-        .as_array_mut()
-        .expect("routes fixture")
-        .push(second_route);
+    input["routes"]["/fauxlack/dev/dm"]["memory"] = json!({"forgetAfterMs":100,"forgetting":"on"});
+    input["routes"]["/fauxlack/dev/dm"]["limits"] =
+        json!({"maxDurationMs":100,"scriptTimeoutMs":200});
+    let second_route = input["routes"]["/fauxlack/dev/dm"].clone();
+    input["routes"]["/fauxlack/dev/channel"] = second_route;
     let resolved = load(directory.path(), &input)
         .await
         .expect("window-only configuration");
@@ -173,7 +171,7 @@ async fn memory_knobs_resolve_on_routes_with_agent_retention() {
     input["sessions"] = json!({"assets": {"path": "assets"}, "memory": {"path":"journal",
         "agents": {"reviewer": {"retention": {"maxBytes": 4096}}}
     }});
-    input["routes"][0]["memory"] = json!({"hotTurns": 3, "summaries": {"parts": [100, 400]},
+    input["routes"]["/fauxlack/dev/dm"]["memory"] = json!({"hotTurns": 3, "summaries": {"parts": [100, 400]},
             "capture": {"maxItemBytes": 4096}});
     let config = load(directory.path(), &input).await.unwrap();
     assert_eq!(
@@ -207,7 +205,7 @@ async fn memory_knobs_resolve_on_routes_with_agent_retention() {
         }
         MemoryPolicy::OneShot => panic!("persistent route"),
     }
-    input["routes"][0]["memory"] = json!({"mode": "persistent", "hotTurns": 2, "summaries": "off",
+    input["routes"]["/fauxlack/dev/dm"]["memory"] = json!({"mode": "persistent", "hotTurns": 2, "summaries": "off",
         "forgetting": "on", "selection": {"decider": {"capability": "decide.choose", "backend": "openrouter-luna",
             "model": "openai/gpt-6-luna-decisions", "requireProbabilities": false}}});
     let config = load(directory.path(), &input)
@@ -234,7 +232,7 @@ async fn memory_knobs_resolve_on_routes_with_agent_retention() {
             .as_ref()
             .is_some_and(|knobs| knobs.summaries.is_none())
     );
-    input["routes"][0]["memory"] = json!({"mode": "oneShot"});
+    input["routes"]["/fauxlack/dev/dm"]["memory"] = json!({"mode": "oneShot"});
     let config = load(directory.path(), &input)
         .await
         .expect("one-shot route");
@@ -297,7 +295,7 @@ fn a_model_api_key_variable_is_absent_or_usable_and_never_silently_empty() {
 async fn foreground_script_and_job_deadlines_do_not_set_the_watch_probe_deadline() {
     let directory = temporary();
     let mut config = document(directory.path());
-    config["routes"][0]["limits"] = json!({
+    config["routes"]["/fauxlack/dev/dm"]["limits"] = json!({
         "scriptTimeoutMs": 330_000,
         "backgroundJobMaxRuntimeMs": 600_000
     });
@@ -324,7 +322,8 @@ async fn a_memory_path_enables_stored_turns_and_resolves_relative_to_the_config(
     let directory = temporary();
     let mut document = document(directory.path());
     document["sessions"] = json!({"memory": {"path": "journal"}, "assets": {"path": "assets"}});
-    document["routes"][0]["memory"] = json!({"mode": "persistent", "forgetAfterMs": 86_400_000});
+    document["routes"]["/fauxlack/dev/dm"]["memory"] =
+        json!({"mode": "persistent", "forgetAfterMs": 86_400_000});
     let resolved = load(directory.path(), &document)
         .await
         .expect("a journaled persistent route resolves");
@@ -343,7 +342,7 @@ async fn a_memory_path_enables_stored_turns_and_resolves_relative_to_the_config(
     assert!(knobs.summaries.is_none());
     assert_eq!(knobs.selection, crate::config::memory::Selection::Ladder);
 
-    document["routes"][0]["memory"]["summaries"] = json!({});
+    document["routes"]["/fauxlack/dev/dm"]["memory"]["summaries"] = json!({});
     let resolved = load(directory.path(), &document)
         .await
         .expect("route opts into summaries");
@@ -384,17 +383,18 @@ fn the_broker_socket_falls_back_to_the_documented_discovery_default() {
 async fn one_shot_routes_warn_only_about_written_history_settings() {
     let root = temporary();
     let mut doc = document(root.path());
-    doc["routes"][0]["memory"] = json!({"mode":"oneShot","idleTimeoutMs":100,"summaries":{}});
+    doc["routes"]["/fauxlack/dev/dm"]["memory"] =
+        json!({"mode":"oneShot","idleTimeoutMs":100,"summaries":{}});
     let config = resolved(root.path(), &doc).await;
     assert_eq!(config.routes[0].memory, MemoryPolicy::OneShot);
     assert!(matches!(
         config.warnings.into_iter().collect::<Vec<_>>().as_slice(),
         [
-            crate::Warning::Unused {
+            crate::FolderWarning::Unused {
                 key: "memory.idleTimeoutMs",
                 ..
             },
-            crate::Warning::Unused {
+            crate::FolderWarning::Unused {
                 key: "memory.summaries",
                 ..
             }

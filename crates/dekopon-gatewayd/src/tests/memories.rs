@@ -455,8 +455,7 @@ async fn a_later_speaker_sees_in_the_rooms_history_what_an_earlier_turn_listed()
         let mut route = room_route();
         if private_thread {
             route.follow = true;
-            route.conversation.kind =
-                ConversationKindMatch::Kinds(vec![dekopon_broker_protocol::RouteKind::Channel]);
+            route.path = "/slack/dev/channel".parse().unwrap();
         }
         for (user, id, text) in [
             ("u1", root, "alice asks"),

@@ -7,7 +7,7 @@ use crate::{
 };
 use dekopon_broker_protocol::SessionRefusal;
 
-const TRANSPORT: &str = "scientist-slack";
+const TRANSPORT: &str = "workspace-slack";
 const ALICE: &str = "u0alice";
 const BOB: &str = "u0bob";
 const CAROL: &str = "u0carol";
@@ -111,9 +111,8 @@ impl Chat {
     ) -> Self {
         let directory = temporary();
         let mut doc = document(directory.path());
-        doc["routes"][0]["transport"] = json!(TRANSPORT);
-        doc["routes"][0]["conversation"] = json!({"kind": "any"});
-        doc["routes"][0]["memory"] = memory;
+        doc["routes"] = json!({(format!("/slack/{TRANSPORT}")): doc["routes"]["/fauxlack/dev/dm"]});
+        doc["routes"][format!("/slack/{TRANSPORT}")]["memory"] = memory;
         doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode",
             "appTokenEnv": "APP", "botTokenEnv": "BOT"});
         doc["sessions"] = json!({

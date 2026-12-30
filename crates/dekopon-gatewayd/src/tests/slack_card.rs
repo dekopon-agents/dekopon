@@ -69,7 +69,7 @@ impl Job {
                 channel: channel.to_owned(),
                 thread_ts: thread.map(str::to_owned),
             },
-            transport: "scientist-slack".to_owned(),
+            transport: "workspace-slack".to_owned(),
             detail,
             settings: LivenessSettings {
                 progress,
@@ -1194,8 +1194,9 @@ async fn link_and_thumbs_up_turns_share_the_mapped_prefix_and_leave_their_instru
 
     let directory = temporary();
     let mut doc = reaction_document(directory.path(), json!({"mode":"persistent"}));
-    let route = &mut doc["routes"][0];
-    route["conversation"] = json!({"kind":["channel"]});
+    doc["routes"] =
+        json!({"/slack/workspace-slack/channel": doc["routes"]["/slack/workspace-slack"]});
+    let route = &mut doc["routes"]["/slack/workspace-slack/channel"];
     route["trigger"] = json!({"match":"/pull/", "instructions":"Review the linked PR."});
     route["indicators"] = json!({"progress":"card"});
     let config = resolved(directory.path(), &doc).await;

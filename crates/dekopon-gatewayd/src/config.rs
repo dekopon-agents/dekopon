@@ -11,10 +11,9 @@ use std::{
 
 use dekopon_agent::prompt::HistoryLimits;
 use dekopon_broker_protocol::{
-    BrokerClient, BrokerSocketDiscovery, ChatTransportKind, ClientError, ConversationKind,
-    ConversationKindMatch, ConversationMatch, ConversationMatchProblem, DEFAULT_IO_TIMEOUT,
-    DEFAULT_MAX_FRAME_BYTES, FrameLimits, ProtocolError, ResolvedBrokerSocket, RouteKind,
-    gateway_control::ConfigFile,
+    BrokerClient, BrokerSocketDiscovery, ChatIds, ChatTransportKind, ClientError, ConversationKind,
+    DEFAULT_IO_TIMEOUT, DEFAULT_MAX_FRAME_BYTES, FolderPath, FrameLimits, ProtocolError,
+    ResolvedBrokerSocket, gateway_control::ConfigFile,
 };
 use dekopon_concurrency::offload;
 use dekopon_core::{
@@ -26,6 +25,9 @@ use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use serde::Deserialize;
 use thiserror::Error;
 
+mod folders;
+pub(crate) use folders::checked;
+pub use folders::{CheckedSetting, FolderProblem, FolderSettings, FolderWarning};
 mod listeners;
 pub(crate) mod memory;
 mod sources;
@@ -112,7 +114,8 @@ pub enum ProgressSurface {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct LivenessConfig {
-    pub reaction: Option<ReactionConfig>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub reaction: ReactionConfig,
     pub progress: Option<ProgressSurface>,
     pub stream: Option<bool>,
     #[serde(
@@ -143,23 +146,15 @@ pub struct LivenessSettings {
     pub stream: bool,
 }
 
-impl LivenessSettings {
-    fn overlay(&mut self, value: &LivenessConfig) {
-        if let Some(reaction) = value.reaction {
-            self.working = reaction.working.unwrap_or(self.working);
-            self.seen = reaction.seen.unwrap_or(self.seen);
-        }
-        self.progress = value.progress.unwrap_or(self.progress);
-        self.stream = value.stream.unwrap_or(self.stream);
-    }
-}
-
 impl LivenessConfig {
     #[must_use]
     pub fn settings(&self) -> LivenessSettings {
-        let mut settings = LivenessSettings::default();
-        settings.overlay(self);
-        settings
+        LivenessSettings {
+            working: self.reaction.working.unwrap_or_default(),
+            seen: self.reaction.seen.unwrap_or_default(),
+            progress: self.progress.unwrap_or_default(),
+            stream: self.stream.unwrap_or_default(),
+        }
     }
 }
 
@@ -258,8 +253,8 @@ pub struct GatewaydConfig {
     pub models: Vec<ModelConfig>,
     #[serde(default, rename = "extraCABundles")]
     pub extra_ca_bundles: Vec<PathBuf>,
-    #[serde(default)]
-    pub routes: Vec<RouteConfig>,
+    #[serde(default, deserialize_with = "folders::read")]
+    pub routes: BTreeMap<String, FolderSettings>,
     #[serde(default)]
     pub stop_words: Option<Vec<String>>,
     #[serde(default)]
@@ -324,15 +319,11 @@ pub enum TransportConfig {
         name: String,
         server: String,
         bot: String,
-        #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
-        liveness: LivenessConfig,
     },
     SlackSocketMode {
         name: String,
         app_token_env: String,
         bot_token_env: String,
-        #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
-        liveness: LivenessConfig,
         #[serde(default)]
         endpoint: Option<String>,
     },
@@ -341,8 +332,6 @@ pub enum TransportConfig {
         bot_token_env: String,
         #[serde(default)]
         message_content: bool,
-        #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
-        liveness: LivenessConfig,
         #[serde(default)]
         endpoint: Option<String>,
     },
@@ -356,8 +345,6 @@ pub enum TransportConfig {
         waba_id: String,
         phone_number_id: String,
         graph_api_version: String,
-        #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
-        liveness: LivenessConfig,
         #[serde(default)]
         graph_endpoint: Option<String>,
     },
@@ -383,8 +370,6 @@ pub enum TransportConfig {
     TelegramLongPoll {
         name: String,
         bot_token_env: String,
-        #[serde(default, rename = "indicators", deserialize_with = "null_as_default")]
-        liveness: LivenessConfig,
         #[serde(default)]
         endpoint: Option<String>,
     },
@@ -461,20 +446,17 @@ impl TransportConfig {
                 name: _,
                 server: _,
                 bot: _,
-                liveness: _,
             } => Vec::new(),
             Self::SlackSocketMode {
                 name: _,
                 app_token_env,
                 bot_token_env,
-                liveness: _,
                 endpoint: _,
             } => vec![app_token_env, bot_token_env],
             Self::DiscordGateway {
                 name: _,
                 bot_token_env,
                 message_content: _,
-                liveness: _,
                 endpoint: _,
             } => vec![bot_token_env],
             Self::WhatsappCloudApi {
@@ -487,7 +469,6 @@ impl TransportConfig {
                 waba_id: _,
                 phone_number_id: _,
                 graph_api_version: _,
-                liveness: _,
                 graph_endpoint: _,
             } => vec![app_secret_env, verify_token_env, access_token_env],
             Self::GithubWebhook {
@@ -506,20 +487,8 @@ impl TransportConfig {
             Self::TelegramLongPoll {
                 name: _,
                 bot_token_env,
-                liveness: _,
                 endpoint: _,
             } => vec![bot_token_env],
-        }
-    }
-
-    const fn liveness(&self) -> Option<&LivenessConfig> {
-        match self {
-            Self::Fauxlack { liveness, .. }
-            | Self::SlackSocketMode { liveness, .. }
-            | Self::DiscordGateway { liveness, .. }
-            | Self::TelegramLongPoll { liveness, .. }
-            | Self::WhatsappCloudApi { liveness, .. } => Some(liveness),
-            Self::GithubWebhook { .. } | Self::CheckWebhook { .. } => None,
         }
     }
 
@@ -798,26 +767,6 @@ impl ModelConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct ConversationMatchConfig {
-    pub kind: ConversationKindMatch,
-    #[serde(default)]
-    pub container: Option<String>,
-    #[serde(default)]
-    pub ids: Option<Vec<String>>,
-}
-
-impl ConversationMatchConfig {
-    fn selector(&self) -> ConversationMatch {
-        ConversationMatch {
-            kind: self.kind.clone(),
-            container: self.container.clone(),
-            ids: self.ids.clone(),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RouteLimits {
@@ -918,38 +867,6 @@ pub(crate) struct MessageTrigger {
     pub(crate) instructions: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct RouteConfig {
-    #[serde(default)]
-    pub(crate) wake_on_thumbs_up: bool,
-    #[serde(default)]
-    pub(crate) trigger: Option<MessageTriggerConfig>,
-    pub transport: String,
-    pub conversation: ConversationMatchConfig,
-    #[serde(default, deserialize_with = "github_events_present")]
-    pub github_events: Option<Vec<GithubEvent>>,
-    #[serde(default)]
-    pub subjects: Option<Vec<Subject>>,
-    pub agent: AgentId,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub(crate) failover: Option<Vec<FailoverStepConfig>>,
-    #[serde(default)]
-    pub(crate) failover_sticky: Option<FailoverStickyConfig>,
-    #[serde(default)]
-    pub limits: RouteLimits,
-    #[serde(default)]
-    pub(crate) progress_detail: ProgressDetail,
-    #[serde(default)]
-    pub(crate) steering: Steering,
-    #[serde(default)]
-    pub memory: MemoryConfig,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub indicators: LivenessConfig,
-}
-
 pub use dekopon_core::github::GithubEventName as GithubEvent;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1028,7 +945,10 @@ fn receives_present<'de, D: serde::Deserializer<'de>>(
 fn github_events_present<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<GithubEvent>>, D::Error> {
-    Vec::deserialize(deserializer).map(Some)
+    let events = Option::<Vec<GithubEvent>>::deserialize(deserializer)?;
+    events
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("githubEvents requires a list"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1062,8 +982,8 @@ pub struct ResolvedRoute {
     pub(crate) trigger: Option<MessageTrigger>,
     pub transport: String,
     pub github_events: Option<Vec<GithubEvent>>,
-    pub conversation: ConversationMatch,
-    pub subjects: Option<Vec<Subject>>,
+    pub path: FolderPath,
+    pub id: Option<String>,
     pub agent: AgentId,
     pub model: Option<String>,
     pub failover: Option<RouteFailover>,
@@ -1304,7 +1224,10 @@ impl InProcess {
 
 #[derive(Debug)]
 pub struct ResolvedConfig {
-    pub(crate) warnings: BTreeSet<Warning>,
+    pub(crate) origins: folders::Origins,
+    pub(crate) agents: BTreeMap<FolderPath, AgentId>,
+    pub(crate) chat_ids: ChatIds,
+    pub(crate) warnings: BTreeSet<FolderWarning>,
     pub(crate) service: InProcess,
     pub(crate) fauxlack_socket: Option<PathBuf>,
     pub source: PathBuf,
@@ -1354,7 +1277,7 @@ impl ResolvedConfig {
     pub(crate) fn route_warnings<'a>(
         &'a self,
         routes: &'a crate::routes::RoutingTable,
-    ) -> impl Iterator<Item = &'a Warning> {
+    ) -> impl Iterator<Item = &'a FolderWarning> {
         self.warnings.union(&routes.warnings)
     }
 
@@ -1365,9 +1288,9 @@ impl ResolvedConfig {
     }
 
     pub(crate) fn emit_effective_indicators(&self) {
-        for (index, route) in self.routes.iter().enumerate() {
+        for route in &self.routes {
             for (kind, resolved) in &route.indicators {
-                tracing::info!(name: "gateway.indicators.effective", route = index, transport = %route.transport.chars().take(64).collect::<String>(),
+                tracing::info!(name: "gateway.indicators.effective", folder = %route.path, transport = %route.transport.chars().take(64).collect::<String>(),
                     kind = kind.as_str(), working = ?resolved.settings.working,
                     seen = ?resolved.settings.seen, progress = ?resolved.settings.progress,
                     stream = resolved.settings.stream, "gateway.indicators.effective");
@@ -1453,8 +1376,8 @@ pub(crate) fn load_settings(
 }
 
 const MERGE_RULES: MergeRules = MergeRules {
-    merged_by_name: &["models"],
-    concatenated: &["transports", "routes"],
+    merged_by_name: &["models", "routes"],
+    concatenated: &["transports"],
 };
 
 fn load_fragments(
@@ -1473,8 +1396,6 @@ fn load_fragments(
         );
     };
     let mut parsed = Vec::with_capacity(sources.0.len());
-    let mut defined = BTreeMap::<String, PathBuf>::new();
-    let mut referenced = Vec::<(PathBuf, String)>::new();
     let mut model_files = BTreeMap::<String, PathBuf>::new();
     let mut refusals = Vec::new();
     for (path, bytes) in &sources.0 {
@@ -1488,11 +1409,15 @@ fn load_fragments(
                 continue;
             }
         };
-        for transport in names_under(&mapping, "transports", "name") {
-            defined.insert(transport, path.clone());
-        }
-        for transport in names_under(&mapping, "routes", "transport") {
-            referenced.push((path.clone(), transport));
+        if mapping
+            .get("routes")
+            .is_some_and(|value| !value.is_mapping())
+        {
+            refusals.push(ConfigError::DecodeFragment {
+                path: path.clone(),
+                source: serde::de::Error::custom(format!("routes: expected {}", folders::MAP)),
+            });
+            continue;
         }
         if let Some(value) = mapping.get("models") {
             let Some(models) = value.as_mapping() else {
@@ -1509,15 +1434,6 @@ fn load_fragments(
         parsed.push((path.clone(), mapping));
     }
     let incomplete = !refusals.is_empty();
-    let stray = referenced
-        .into_iter()
-        .filter(|(path, transport)| defined.get(transport).is_some_and(|owner| owner != path))
-        .map(|(path, transport)| format!("{transport} in {}", path.display()))
-        .collect::<Vec<_>>();
-    if !stray.is_empty() {
-        let refusal = ConfigError::RouteOutsideTransportFragment { routes: stray };
-        refusals.push(refusal);
-    }
     let (merged, refusal) = fragments::merge_reporting(parsed, &MERGE_RULES);
     if let Some(refusal) = refusal {
         refusals.push(refusal.into());
@@ -1561,8 +1477,8 @@ fn load_fragments(
 fn locate_route_refusal(sources: &SourceSnapshot) -> Option<ConfigError> {
     #[derive(Deserialize)]
     struct FragmentRoutes {
-        #[serde(default, rename = "routes")]
-        _routes: Vec<RouteConfig>,
+        #[serde(default, rename = "routes", deserialize_with = "folders::read")]
+        _routes: BTreeMap<String, FolderSettings>,
     }
     sources.0.iter().find_map(|(path, bytes)| {
         serde_yaml::from_slice::<FragmentRoutes>(bytes)
@@ -1588,16 +1504,6 @@ fn decode_from(path: Option<&Path>, document: &[u8]) -> Result<GatewaydConfig, C
     let config = serde_yaml::from_slice(document).map_err(decode_error)?;
     serde_yaml::from_slice::<serde_yaml::Mapping>(document).map_err(decode_error)?;
     Ok(config)
-}
-
-fn names_under(mapping: &serde_yaml::Mapping, list: &str, field: &str) -> Vec<String> {
-    mapping
-        .get(list)
-        .and_then(serde_yaml::Value::as_sequence)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item.get(field)?.as_str().map(str::to_owned))
-        .collect()
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -1749,9 +1655,6 @@ impl GatewaySources {
                     let after = split_reload_fields(after, category);
                     if before.resident != after.resident {
                         changes.restart_required.push(category);
-                    }
-                    if before.indicators != after.indicators {
-                        changes.swap.push("indicators");
                     }
                     if before.journal_projection != after.journal_projection {
                         changes.swap.push("journalProjection");
@@ -1933,7 +1836,6 @@ fn metering_structure(value: Option<&serde_yaml::Value>) -> Option<serde_yaml::V
 #[derive(Default)]
 struct ReloadFields {
     resident: Option<serde_yaml::Value>,
-    indicators: Option<serde_yaml::Value>,
     journal_projection: Option<serde_yaml::Value>,
     max_concurrent: Option<serde_yaml::Value>,
 }
@@ -1973,31 +1875,12 @@ fn split_reload_fields(value: Option<&serde_yaml::Value>, category: &str) -> Rel
         }
         return ReloadFields {
             resident: Some(serde_yaml::Value::Mapping(resident)),
-            indicators: None,
             journal_projection: projection,
             max_concurrent,
         };
     }
-    let Some(items) = value.as_sequence() else {
-        return ReloadFields {
-            resident: Some(value.clone()),
-            ..ReloadFields::default()
-        };
-    };
-    let mut resident = items.clone();
-    let mut indicators = Vec::new();
-    for item in &mut resident {
-        if let Some(mapping) = item.as_mapping_mut() {
-            indicators.push(
-                mapping
-                    .remove("indicators")
-                    .unwrap_or(serde_yaml::Value::Null),
-            );
-        }
-    }
     ReloadFields {
-        resident: Some(serde_yaml::Value::Sequence(resident)),
-        indicators: Some(serde_yaml::Value::Sequence(indicators)),
+        resident: Some(value.clone()),
         ..ReloadFields::default()
     }
 }
@@ -2229,10 +2112,6 @@ fn resolve_with_service(
         problems.push(ConfigProblem::NoModels);
     }
     let mut warnings = BTreeSet::new();
-    if config.routes.is_empty() {
-        warnings.insert(Warning::NobodyAnswered);
-    }
-
     let mut service = service.clone();
     let resident = service.fauxlack.take();
     let mut fauxlack_socket = None;
@@ -2247,7 +2126,6 @@ fn resolve_with_service(
     // A reload keeps the world that is running, with everything posted in it.
     service.fauxlack = resident.or(declared);
     let mut transports_incomplete = config.transports.is_empty();
-    let mut transport_names = BTreeSet::new();
     let mut transport_kinds: BTreeMap<String, ChatTransportKind> = BTreeMap::new();
     let mut transports = Vec::with_capacity(config.transports.len());
     let mut listeners = Vec::new();
@@ -2256,11 +2134,11 @@ fn resolve_with_service(
     for mut transport in config.transports {
         let name = transport.name().to_owned();
         if name.trim().is_empty() {
-            problems.push(ConfigProblem::UnnamedTransport);
             transports_incomplete = true;
+            problems.push(ConfigProblem::UnnamedTransport);
             continue;
         }
-        if !transport_names.insert(name.clone()) {
+        if transport_kinds.contains_key(&name) {
             problems.push(ConfigProblem::DuplicateTransport { name });
             continue;
         }
@@ -2347,7 +2225,6 @@ fn resolve_with_service(
         }
     }
 
-    let mut models_incomplete = config.models.is_empty();
     let mut model_names = BTreeSet::new();
     for model in &config.models {
         let name = model.name().to_owned();
@@ -2359,7 +2236,6 @@ fn resolve_with_service(
         }
         if name.trim().is_empty() {
             problems.push(ConfigProblem::UnnamedModel);
-            models_incomplete = true;
             continue;
         }
         model_names.insert(name.clone());
@@ -2426,14 +2302,50 @@ fn resolve_with_service(
         }
     }
 
+    let mut written = folders::Folders::new();
+    for (name, settings) in config.routes {
+        match name.parse::<FolderPath>() {
+            Ok(path) => {
+                written.insert(path, settings);
+            }
+            Err(source) => problems.push(FolderProblem::Path { path: name, source }.into()),
+        }
+    }
+    let chat_ids = match ChatIds::read(written.iter().map(|(path, f)| (path, f.id.as_deref()))) {
+        Ok(ids) => ids,
+        Err(errors) => {
+            problems.extend(
+                errors
+                    .into_iter()
+                    .map(|e| ConfigProblem::from(FolderProblem::ChatId(e))),
+            );
+            ChatIds::default()
+        }
+    };
+    let agents = written
+        .iter()
+        .filter_map(|(path, f)| Some((path.clone(), f.agent.clone()?)))
+        .collect();
+    let mut origins = folders::Origins::new();
+    let mut effective = BTreeMap::new();
+    for path in written.keys() {
+        let (settings, set_by) = folders::inherit(path, &written).into_parts();
+        origins.insert(path.clone(), set_by);
+        effective.insert(path.clone(), settings);
+    }
+    let agent_ids: BTreeSet<_> = effective
+        .iter()
+        .filter(|(p, _)| p.connection().is_some())
+        .filter_map(|(_, f)| f.agent.clone())
+        .collect();
+    if written.is_empty() {
+        warnings.insert(FolderWarning::NobodyAnswered);
+    }
+    let agent_names = agent_ids.iter().map(ToString::to_string).collect();
     let mut metering_problems = Vec::new();
     let metering = crate::metering::resolve(
         config.metering,
-        &config
-            .routes
-            .iter()
-            .map(|route| route.agent.to_string())
-            .collect(),
+        &agent_names,
         &model_names,
         &mut metering_problems,
     );
@@ -2441,11 +2353,7 @@ fn resolve_with_service(
     let mut proxy_problems = Vec::new();
     let proxy = crate::proxy::resolve(
         config.proxy,
-        &config
-            .routes
-            .iter()
-            .map(|route| route.agent.to_string())
-            .collect(),
+        &agent_names,
         &config.models,
         resolve_path,
         &mut proxy_problems,
@@ -2463,11 +2371,6 @@ fn resolve_with_service(
         }
     };
 
-    let agent_ids = config
-        .routes
-        .iter()
-        .map(|route| route.agent.clone())
-        .collect();
     if config.sessions.retired_journal.is_some() {
         problems.push(ConfigProblem::RetiredJournal);
     }
@@ -2522,177 +2425,99 @@ fn resolve_with_service(
         });
     }
     let strategies = config.tool_output.resolve(&mut problems);
-    let mut routes = Vec::with_capacity(config.routes.len());
-    for (index, mut route) in config.routes.into_iter().enumerate() {
-        if !transports_incomplete && !transport_names.contains(&route.transport) {
-            problems.push(ConfigProblem::UnknownRouteTransport { route: index });
-        }
-        let conversation = route.conversation.selector();
-        if let Some(chat_kind) = transport_kinds.get(&route.transport) {
-            for problem in conversation.validate(*chat_kind) {
-                problems.push(ConfigProblem::InvalidRouteConversation {
-                    route: index,
-                    problem,
-                });
-            }
-        }
-        let github_route =
-            transport_kinds.get(&route.transport) == Some(&ChatTransportKind::Github);
-        let unused = |key, because| Warning::Unused {
-            route: index,
-            key,
-            because,
-        };
-        if github_route && route.github_events.is_none() {
-            warnings.insert(Warning::NoEvents { route: index });
-        }
-        if !github_route && route.github_events.take().is_some() {
-            warnings.insert(unused("githubEvents", "only GitHub delivers these events"));
-        }
-        let mut indicators = BTreeMap::new();
-        if let Some(transport) = transports.iter().find(|t| t.name() == route.transport) {
-            let resolved = Arc::new(resolve_liveness(
-                transport,
-                &route.indicators,
-                &mut warnings,
-                index,
-            ));
-            for kind in ConversationKind::ALL.into_iter().filter(|kind| {
-                transport.chat_kind().produces(*kind) && conversation.kind.contains(*kind)
-            }) {
-                indicators.insert(kind, Arc::clone(&resolved));
-            }
-        }
-        let slack = transport_kinds.get(&route.transport) == Some(&ChatTransportKind::Slack);
-        if route.wake_on_thumbs_up && !slack {
-            warnings.insert(unused("wakeOnThumbsUp", "only Slack wakes on reactions"));
-        }
-        let trigger = route.trigger.take().and_then(|trigger| {
-            let usable = slack && conversation.kind.contains(ConversationKind::Channel);
-            if !usable {
-                warnings.insert(unused(
-                    "trigger",
-                    "only top-level Slack channel posts can trigger a turn",
-                ));
-            }
-            match regex::RegexBuilder::new(&trigger.pattern)
-                .size_limit(256 * 1024)
-                .build()
-            {
-                Ok(pattern) => {
-                    if pattern.is_match("") {
-                        warnings.insert(Warning::LooseTrigger { route: index });
-                    }
-                    usable.then_some(MessageTrigger {
-                        pattern,
-                        instructions: trigger.instructions,
-                    })
-                }
-                Err(error) => {
-                    problems.push(ConfigProblem::InvalidMessageTrigger {
-                        route: index,
-                        reason: error.to_string(),
-                    });
-                    None
-                }
-            }
-        });
-        // This is a transport precondition, not agent authorization.
-        let follow = stored && transports.iter().any(|transport| {
-            matches!(transport, TransportConfig::SlackSocketMode { name, .. } if name == &route.transport)
-                || matches!(transport, TransportConfig::DiscordGateway { name, message_content: true, .. } if name == &route.transport)
-        });
-        let direct_message_only =
-            conversation.kind == ConversationKindMatch::Kinds(vec![RouteKind::DirectMessage]);
-        if route.subjects.is_some() && !direct_message_only {
-            problems.push(ConfigProblem::SubjectsOnNonDmRoute { route: index });
-        }
-        if route
-            .subjects
-            .as_ref()
-            .is_some_and(|subjects| subjects.is_empty())
+    let mut triggers = BTreeMap::new();
+    let mut outputs = BTreeMap::new();
+    let mut routes = Vec::new();
+    for (path, mut route) in effective {
+        let own = &written[&path];
+        let sources = &origins[&path];
+        if let Some(trigger) =
+            folders::review(&path, own, &model_names, &mut problems, &mut warnings)
         {
-            problems.push(ConfigProblem::EmptyRouteSubjects { route: index });
+            triggers.insert(path.clone(), trigger);
         }
-        if route
-            .subjects
-            .iter()
-            .flatten()
-            .any(|subject| subject.kind().is_id_form())
-        {
-            problems.push(ConfigProblem::IdFormRouteSubject { route: index });
-        }
-        if let Some(model) = &route.model
-            && !models_incomplete
-            && !model_names.contains(model)
-        {
-            problems.push(ConfigProblem::UnknownRouteModel { route: index });
-        }
-        for (step, entry) in route.failover.iter().flatten().enumerate() {
-            if !model_names.contains(&entry.model) {
-                problems.push(ConfigProblem::UnknownFailoverModel { route: index, step });
-            }
-        }
-        let (model, failover) = models_in_order(route.model, route.failover, route.failover_sticky);
-        let tool_output = strategies.route(index, &mut route.limits, &mut problems);
-        let limits = &route.limits;
+        let github_route = path.service() == Some(ChatTransportKind::Github);
         let mut memory = route.memory;
-        for (key, zero) in [
-            ("limits.maxSteps", limits.max_steps == Some(0)),
-            (
-                "limits.maxCapabilityCalls",
-                limits.max_capability_calls == Some(0),
-            ),
-            ("limits.maxDurationMs", limits.max_duration_ms == Some(0)),
-            (
-                "limits.scriptTimeoutMs",
-                limits.script_timeout_ms == Some(0),
-            ),
-            (
-                "limits.backgroundJobMaxRuntimeMs",
-                limits.background_job_max_runtime_ms == Some(0),
-            ),
-        ] {
-            if zero {
-                warnings.insert(Warning::Zero { route: index, key });
-            }
-        }
-        // `job.deadline_ms` is recorded as an OpenTelemetry int64.
-        if let Some(milliseconds) = limits.background_job_max_runtime_ms
-            && (i64::try_from(milliseconds).is_err()
-                || Instant::now()
-                    .checked_add(Duration::from_millis(milliseconds))
-                    .is_none())
-        {
-            problems.push(ConfigProblem::UnrepresentableJobTimeout {
-                agent: route.agent.to_string(),
-                job_timeout_ms: milliseconds,
-            });
-        }
-        if github_route && memory.mode == Some(MemoryMode::Persistent) {
-            warnings.insert(unused("memory.mode", "GitHub always runs one-shot turns"));
-        }
-        let max_turns = memory.max_turns.unwrap_or(DEFAULT_CONVERSATION_MAX_TURNS);
         let one_shot = github_route || memory.mode == Some(MemoryMode::OneShot);
-        let group_dm = conversation
-            .kind
-            .contains(ConversationKind::GroupDirectMessage)
-            && transport_kinds
-                .get(&route.transport)
-                .is_some_and(|kind| kind.produces(ConversationKind::GroupDirectMessage));
-        warnings.extend(memory.doubts(index, one_shot, group_dm));
+        warnings.extend(own.memory.doubts(
+            &path,
+            one_shot,
+            path.holds(ConversationKind::GroupDirectMessage),
+        ));
+        let max_turns = memory.max_turns.unwrap_or(DEFAULT_CONVERSATION_MAX_TURNS);
         let knobs = resolve_knobs(
             &mut memory,
             config.sessions.memory.journal_projection,
             max_turns,
             &model_names,
             |problem| {
-                problems.push(ConfigProblem::MemoryPolicy {
-                    route: Some(index),
-                    problem,
-                })
+                let authored = match &problem {
+                    PolicyProblem::Parts | PolicyProblem::UnknownModel => {
+                        own.memory.summaries.is_some()
+                    }
+                    PolicyProblem::Decider(_) => own.memory.selection.is_some(),
+                    PolicyProblem::Bound(_)
+                    | PolicyProblem::UnknownAgent(_)
+                    | PolicyProblem::Retention(_) => true,
+                };
+                if authored {
+                    problems.push(ConfigProblem::MemoryPolicy {
+                        route: Some(path.to_string()),
+                        problem,
+                    });
+                }
             },
         );
+        let owner = sources.get("limits.toolOutput");
+        let tool_output = Arc::clone(
+            outputs
+                .entry(owner.cloned())
+                .or_insert_with(|| strategies.route(&path, &mut route.limits, &mut problems)),
+        );
+        let Some(connection) = path.connection() else {
+            continue;
+        };
+        let transport = connection.name();
+        if !transports_incomplete && transport_kinds.get(transport) != Some(&connection.service()) {
+            problems.push(
+                FolderProblem::UnknownConnection {
+                    folder: path.clone(),
+                    service: connection.service(),
+                }
+                .into(),
+            );
+        }
+        let Some(agent) = route.agent else {
+            if let FolderPath::Chat(..) = path {
+                warnings.insert(FolderWarning::NoAgent { folder: path });
+            }
+            continue;
+        };
+        if github_route && route.github_events.is_none() {
+            let first = path
+                .upward()
+                .filter(|p| p.connection().is_some() && written.contains_key(p))
+                .last()
+                .unwrap_or_else(|| path.clone());
+            warnings.insert(FolderWarning::NoEvents { folder: first });
+        }
+        let slack = connection.service() == ChatTransportKind::Slack;
+        let trigger = sources
+            .get("trigger")
+            .filter(|_| slack && path.holds(ConversationKind::Channel))
+            .and_then(|owner| triggers.get(owner))
+            .cloned();
+        let resolved = Arc::new(resolve_liveness(connection.service(), route.indicators));
+        let indicators = ConversationKind::ALL
+            .into_iter()
+            .filter(|kind| path.holds(*kind))
+            .map(|kind| (kind, Arc::clone(&resolved)))
+            .collect();
+        let follow = stored && transports.iter().any(|t| {
+            matches!(t, TransportConfig::SlackSocketMode { name, .. } if name == transport)
+                || matches!(t, TransportConfig::DiscordGateway { name, message_content: true, .. } if name == transport)
+        });
+        let (model, failover) = models_in_order(route.model, route.failover, route.failover_sticky);
         let mut memory_knobs = None;
         let memory = if one_shot {
             MemoryPolicy::OneShot
@@ -2706,7 +2531,7 @@ fn resolve_with_service(
                     let selected = name
                         .and_then(|name| config.models.iter().find(|model| model.name() == name));
                     warnings.extend(summaries.doubts(
-                        index,
+                        sources.get("memory.summaries").unwrap_or(&path),
                         selected,
                         &metering,
                         config.sessions.memory.summaries.queue,
@@ -2734,25 +2559,33 @@ fn resolve_with_service(
         };
         let thread_models = config
             .private_thread_models
-            .get(&route.agent)
-            .filter(|_| slack && conversation.kind.contains(ConversationKind::DirectMessage))
+            .get(&agent)
+            .filter(|_| slack && path.holds(ConversationKind::DirectMessage))
             .cloned()
             .unwrap_or_default();
         routes.push(ResolvedRoute {
             tool_output,
             thread_models,
-            listen_model: config.listen_models.get(&route.agent).cloned(),
-            wake_on_thumbs_up: slack && route.wake_on_thumbs_up,
-            transport: route.transport,
-            github_events: route.github_events,
-            conversation,
-            subjects: route.subjects,
-            agent: route.agent,
+            listen_model: config.listen_models.get(&agent).cloned(),
+            wake_on_thumbs_up: slack && route.wake_on_thumbs_up.unwrap_or_default(),
+            transport: transport.to_owned(),
+            github_events: if github_route {
+                route.github_events
+            } else {
+                None
+            },
+            id: if matches!(path, FolderPath::Chat(..)) {
+                route.id
+            } else {
+                None
+            },
+            path,
+            agent,
             model,
             failover,
             limits: route.limits,
-            progress_detail: route.progress_detail,
-            steering: route.steering,
+            progress_detail: route.progress_detail.unwrap_or_default(),
+            steering: route.steering.unwrap_or_default(),
             memory,
             memory_knobs,
             indicators,
@@ -2924,6 +2757,9 @@ fn resolve_with_service(
                 transports,
                 models: config.models,
                 routes,
+                origins,
+                chat_ids,
+                agents,
                 stop_words,
                 sessions: config.sessions,
                 journal,
@@ -2946,46 +2782,24 @@ fn resolve_with_service(
     }
 }
 
-fn resolve_liveness(
-    transport: &TransportConfig,
-    route: &LivenessConfig,
-    warnings: &mut BTreeSet<Warning>,
-    index: usize,
-) -> ResolvedLiveness {
-    let mut unsupported = |key, because| {
-        warnings.insert(Warning::Unused {
-            route: index,
-            key,
-            because,
-        });
-    };
-    let Some(config) = transport.liveness() else {
-        if route != &LivenessConfig::default() {
-            unsupported("indicators", "webhooks have no chat indicators");
-        }
+fn resolve_liveness(service: ChatTransportKind, route: LivenessConfig) -> ResolvedLiveness {
+    if matches!(
+        service,
+        ChatTransportKind::Github | ChatTransportKind::Local
+    ) {
         return ResolvedLiveness::default();
-    };
-    let mut settings = LivenessSettings::default();
-    let mut strangers = StrangerReply::default();
-    for layer in [config, route] {
-        settings.overlay(layer);
-        if let Some(value) = &layer.strangers {
-            strangers.clone_from(value);
-        }
     }
+    let mut settings = route.settings();
+    let mut strangers = route.strangers.unwrap_or_default();
     if let StrangerReply::Reply(text) = &strangers
         && text.trim().is_empty()
     {
         strangers = StrangerReply::Silent;
     }
-    if matches!(transport, TransportConfig::WhatsappCloudApi { .. }) && settings.stream {
-        unsupported("indicators.stream", "WhatsApp messages cannot be edited");
+    if service == ChatTransportKind::Whatsapp {
         settings.stream = false;
     }
-    if settings.progress == ProgressSurface::Card
-        && !matches!(transport, TransportConfig::SlackSocketMode { .. })
-    {
-        unsupported("indicators.progress", "only Slack can draw the card");
+    if service != ChatTransportKind::Slack {
         settings.progress = ProgressSurface::Off;
     }
     ResolvedLiveness {
@@ -3149,11 +2963,6 @@ pub enum ConfigError {
     EmptyConfigDirectory { path: PathBuf },
     #[error(transparent)]
     Fragments(#[from] FragmentError),
-    #[error(
-        "routes must sit in the fragment that defines their transport; move: {}",
-        routes.join("; ")
-    )]
-    RouteOutsideTransportFragment { routes: Vec<String> },
     #[error("configured path has no parent")]
     MissingParent,
     #[error("loaded catalog has an invalid agent identity")]
@@ -3247,36 +3056,10 @@ fn resolve_directory(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-#[derive(Clone, Debug, Eq, Error, Ord, PartialEq, PartialOrd)]
-pub enum Warning {
-    #[error("routes[{route}] ignores {key} because {because}")]
-    Unused {
-        route: usize,
-        key: &'static str,
-        because: &'static str,
-    },
-    #[error("routes[{route}] sets {key} to 0, which allows none")]
-    Zero { route: usize, key: &'static str },
-    #[error(
-        "routes[{route}] trigger.match fits empty text, so most likely every message starts a turn"
-    )]
-    LooseTrigger { route: usize },
-    #[error("routes[{route}] names disabled agent {agent}, so it gets no answer")]
-    DisabledAgent { route: usize, agent: AgentId },
-    #[error(
-        "routes[{route}] has no model and agent {agent} has no model class, so it gets no answer"
-    )]
-    NoModel { route: usize, agent: AgentId },
-    #[error("routes[{route}] has no githubEvents, so no delivery reaches its agent")]
-    NoEvents { route: usize },
-    #[error("routes[{route}] summaries on {model:?} don't count toward that model's token limit")]
-    UncountedSummaries { route: usize, model: String },
-    #[error("no routes are configured, so nobody gets an answer")]
-    NobodyAnswered,
-}
-
 #[derive(Debug, Error)]
 pub enum ConfigProblem {
+    #[error(transparent)]
+    Folder(#[from] FolderProblem),
     #[error(
         "transport {name}: kind fauxlack needs the top-level key fauxlack, which declares its servers"
     )]
@@ -3319,9 +3102,9 @@ pub enum ConfigProblem {
     AssetsPathInsideJournal,
     #[error("sessions.assets.path contains sessions.memory.path")]
     AssetsPathContainsJournal,
-    #[error("memory policy for route {route:?}: {problem}")]
+    #[error("memory policy for {}: {problem}",route.as_deref().unwrap_or("sessions"))]
     MemoryPolicy {
-        route: Option<usize>,
+        route: Option<String>,
         problem: PolicyProblem,
     },
     #[error(transparent)]
@@ -3355,8 +3138,6 @@ pub enum ConfigProblem {
     InvalidModelTimeout { name: String },
     #[error("model {name:?} description must be one line")]
     MultilineModelDescription { name: String },
-    #[error("routes[{route}]: invalid trigger.match: {reason}")]
-    InvalidMessageTrigger { route: usize, reason: String },
     #[error(
         "stopWords must not be empty and no word may be blank; omit the key to keep the default list"
     )]
@@ -3384,10 +3165,6 @@ pub enum ConfigProblem {
     InvalidWhatsappCallback { name: String },
     #[error("WhatsApp transport {name:?} must pin a Graph API version such as v23.0")]
     InvalidWhatsappGraphVersion { name: String },
-    #[error("routes[{route}] names an unknown transport")]
-    UnknownRouteTransport { route: usize },
-    #[error("routes[{route}] names an unknown model")]
-    UnknownRouteModel { route: usize },
     #[error("privateThreadModels names unrouted agent {agent}")]
     UnknownThreadModelAgent { agent: AgentId },
     #[error("privateThreadModels.{agent} repeats model {model:?}")]
@@ -3400,11 +3177,9 @@ pub enum ConfigProblem {
     UnknownListenModel { agent: AgentId, model: String },
     #[error("listenModels.{agent} names model {model:?}, whose modalities list no audio format")]
     DeafListenModel { agent: AgentId, model: String },
-    #[error("routes[{route}].failover[{step}] names an unknown model")]
-    UnknownFailoverModel { route: usize, step: usize },
-    #[error("{}toolOutput strategy {strategy:?} field {field}: {problem}", route.map_or_else(String::new, |index| format!("route {index} limits.")))]
+    #[error("{}toolOutput strategy {strategy:?} field {field}: {problem}", route.as_ref().map_or_else(String::new, |path| format!("{path} limits.")))]
     ToolOutput {
-        route: Option<usize>,
+        route: Option<String>,
         strategy: String,
         field: String,
         problem: tool_output::Problem,
@@ -3418,27 +3193,6 @@ pub enum ConfigProblem {
     MaxConcurrentTooLarge,
     #[error("sessions.maxJobs must be positive; omit it for the {DEFAULT_MAX_JOBS} default")]
     InvalidMaxJobs,
-    #[error(
-        "route for agent {agent:?} sets limits.backgroundJobMaxRuntimeMs to {job_timeout_ms}, a deadline this host or its job records cannot represent"
-    )]
-    UnrepresentableJobTimeout { agent: String, job_timeout_ms: u64 },
-    #[error("routes[{route}]: conversation selector is invalid: {problem}")]
-    InvalidRouteConversation {
-        route: usize,
-        problem: ConversationMatchProblem,
-    },
-    #[error(
-        "routes[{route}]: `subjects:` is accepted only beside `conversation: {{ kind: [directMessage] }}`; a per-person channel route is an access-control list by another name, and authority is the broker's subject mapping and policy"
-    )]
-    SubjectsOnNonDmRoute { route: usize },
-    #[error(
-        "routes[{route}]: `subjects:` is empty, which answers nobody; omit it to answer every subject"
-    )]
-    EmptyRouteSubjects { route: usize },
-    #[error(
-        "routes[{route}]: `subjects:` names an id-form subject; a route matches the name form, so name the repository or login"
-    )]
-    IdFormRouteSubject { route: usize },
     #[error(
         "sessions.maxConversations must be greater than zero; a zero ceiling evicts every conversation immediately and turns a persistent route into an expensive one-shot one"
     )]
@@ -3668,7 +3422,7 @@ mod tests {
 
     fn stranger_document(transport: &str, route: &str) -> String {
         format!(
-            "{PREAMBLE}transports:\n  - name: dev\n    kind: fauxlack\n    server: acme\n    bot: udekopon\n    indicators: {{ {transport} }}\nroutes:\n  - transport: dev\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    indicators: {{ {route} }}\n"
+            "{PREAMBLE}transports:\n  - name: dev\n    kind: fauxlack\n    server: acme\n    bot: udekopon\nroutes:\n  /fauxlack:\n    indicators: {{ {transport} }}\n  /fauxlack/dev/dm:\n    agent: reviewer\n    indicators: {{ {route} }}\n"
         )
     }
 
@@ -3727,11 +3481,10 @@ mod tests {
     kind: slackSocketMode
     appTokenEnv: A
     botTokenEnv: B
+routes:
+  /slack/slack:
     indicators:
       strangers: {reply: Members only.}
-routes:
-  - transport: slack
-    conversation: { kind: [directMessage, channel] }
     agent: reviewer
 ",
         )
@@ -3749,28 +3502,16 @@ routes:
 
     #[tokio::test]
     async fn a_route_naming_thread_fails_load_where_it_stands_and_names_the_parent_kind() {
-        let document = stranger_document("", "")
-            .replace("kind: [directMessage]", "kind: [directMessage, thread]");
+        let document = stranger_document("", "").replace("/dev/dm", "/dev/thread");
         let [(file, file_errors), (directory, directory_errors)] =
             load_stranger_document(&document).await;
         assert!(file.is_none() && directory.is_none());
-        for (errors, file) in [
-            (&file_errors, "gateway.yaml"),
-            (&directory_errors, "fragments/gateway.yaml"),
-        ] {
+        for errors in [&file_errors, &directory_errors] {
             assert!(
-                matches!(errors.as_slice(), [ConfigError::Decode { path: Some(path), .. }]
-                    if path.ends_with(file)),
+                matches!(errors.as_slice(), [ConfigError::Invalid{problems,..}] if problems.iter().any(|e|matches!(e,super::ConfigProblem::Folder(super::FolderProblem::Path{..})))),
                 "{errors:?}"
             );
-        }
-        for error in file_errors.iter().chain(&directory_errors) {
-            let chain = dekopon_core::error_chain(error);
-            assert!(chain.contains("routes[0].conversation.kind[1]"), "{chain}");
-            assert!(
-                chain.contains("a thread routes as its parent conversation, so write `channel`"),
-                "{chain}"
-            );
+            assert!(errors[0].to_string().contains("/fauxlack/dev/thread"));
         }
     }
 
@@ -3784,11 +3525,10 @@ routes:
     kind: slackSocketMode
     appTokenEnv: A
     botTokenEnv: B
+routes:
+  /slack/slack/channel:
     indicators:
       strangers: silent
-routes:
-  - transport: slack
-    conversation: { kind: [channel] }
     agent: reviewer
 ",
         )
@@ -3926,7 +3666,7 @@ routes:
 
     fn output_config(settings: &str, limits: &str) -> Result<super::ResolvedConfig, ConfigError> {
         resolved(&format!(
-            "{settings}\ntransports: [{{name: dev, kind: fauxlack, server: acme, bot: udekopon}}]\nroutes:\n  - transport: dev\n    conversation: {{kind: [directMessage]}}\n    agent: reviewer\n    limits: {{{limits}}}\n"
+            "{settings}\ntransports: [{{name: dev, kind: fauxlack, server: acme, bot: udekopon}}]\nroutes:\n  /fauxlack/dev/dm:\n    agent: reviewer\n    limits: {{{limits}}}\n"
         ))
     }
 
@@ -3970,7 +3710,7 @@ routes:
         for field in ["text.footer.typo", "text.header", "budget.lines"] {
             assert!(
                 problems.iter().any(|problem| matches!(problem,
-                    super::ConfigProblem::ToolOutput { strategy, route: Some(0), field: name, .. }
+                    super::ConfigProblem::ToolOutput { strategy, route: Some(_), field: name, .. }
                         if strategy == "pi" && name == field
                 )),
                 "{error}"
@@ -4015,7 +3755,7 @@ routes:
             let Err(ConfigError::Invalid { problems, .. }) = result else {
                 panic!("accepted {field}")
             };
-            assert!(problems.iter().any(|p| matches!(p, super::ConfigProblem::ToolOutput { route:Some(0), strategy, field:key, .. } if strategy == name && key == &format!("text.{field}"))));
+            assert!(problems.iter().any(|p| matches!(p, super::ConfigProblem::ToolOutput { route: Some(_), strategy, field:key, .. } if strategy == name && key == &format!("text.{field}"))));
         }
     }
 
@@ -4062,7 +3802,7 @@ routes:
             let ConfigError::Invalid { problems, .. } = &error else {
                 panic!("{error}")
             };
-            assert!(problems.iter().any(|p|matches!(p,ToolOutput{route:Some(0),strategy,field:key,..} if strategy==name && key==field)),"{error}");
+            assert!(problems.iter().any(|p|matches!(p,ToolOutput{route: Some(_),strategy,field:key,..} if strategy==name && key==field)),"{error}");
             if name == "gemini" {
                 for known in ["codex", "pi", "claude"] {
                     assert!(error.to_string().contains(known));
@@ -4125,11 +3865,11 @@ routes:
     kind: fauxlack
     server: acme
     bot: udekopon
+routes:
+  /fauxlack:
     indicators:
       reaction: { seen: off }
-routes:
-  - transport: dev
-    conversation: { kind: [directMessage] }
+  /fauxlack/dev/dm:
     agent: reviewer
     indicators: { reaction: { seen: off, working: on } }
 ",
@@ -4148,10 +3888,10 @@ routes:
     kind: fauxlack
     server: acme
     bot: udekopon
-    indicators: { reaction: { seen: on } }
 routes:
-  - transport: dev
-    conversation: { kind: [directMessage] }
+  /fauxlack:
+    indicators: { reaction: { seen: on } }
+  /fauxlack/dev/dm:
     agent: reviewer
     indicators: { reaction: { seen: null } }
 ";
@@ -4211,8 +3951,7 @@ routes:
     server: acme
     bot: udekopon
 routes:
-  - transport: dev
-    conversation: { kind: [directMessage] }
+  /fauxlack/dev/dm:
     agent: reviewer
 ",
         )
@@ -4225,7 +3964,7 @@ routes:
         );
         assert_eq!(events.len(), 1);
         let record = &events[0];
-        assert_eq!(record.field("route"), Some("0"));
+        assert_eq!(record.field("folder"), Some("/fauxlack/dev/dm"));
         assert_eq!(record.field("seen"), Some("Off"));
         assert_eq!(record.field("working"), Some("Off"));
         assert_eq!(
@@ -4250,8 +3989,8 @@ routes:
     #[expect(clippy::too_many_lines, reason = "one long test scenario")]
     fn every_transport_env_name_and_endpoint_is_checked_in_a_fixed_order() {
         use super::{
-            ConfigProblem, DISCORD_ENDPOINT, LivenessConfig, SLACK_ENDPOINT, TELEGRAM_ENDPOINT,
-            TransportConfig, WHATSAPP_GRAPH_ENDPOINT,
+            ConfigProblem, DISCORD_ENDPOINT, SLACK_ENDPOINT, TELEGRAM_ENDPOINT, TransportConfig,
+            WHATSAPP_GRAPH_ENDPOINT,
         };
         const TRANSPORTS: &str = "transports:
   - name: dev
@@ -4283,8 +4022,7 @@ routes:
     bind: 127.0.0.1:9080
     secretEnv: GITHUB_SECRET
 routes:
-  - transport: dev
-    conversation: { kind: [directMessage] }
+  /fauxlack/dev/dm:
     agent: reviewer
 ";
         let config = resolved(TRANSPORTS).expect("every transport resolves");
@@ -4296,7 +4034,6 @@ routes:
                 TransportConfig::DiscordGateway {
                     endpoint: Some(discord),
                     message_content: false,
-                    liveness: LivenessConfig { progress: None, .. },
                     ..
                 },
                 TransportConfig::TelegramLongPoll { endpoint: Some(telegram), .. },
@@ -4402,8 +4139,7 @@ routes:
     graphApiVersion: v23
     graphEndpoint: https://evil.test
 routes:
-  - transport: dev
-    conversation: { kind: [directMessage] }
+  /fauxlack/dev/dm:
     agent: reviewer
 ",
         )
@@ -4432,7 +4168,7 @@ routes:
     #[test]
     fn message_trigger_compiles_without_follow_and_rejects_invalid_patterns() {
         let slack = "transports:\n  - name: chat\n    kind: slackSocketMode\n    appTokenEnv: APP\n    botTokenEnv: BOT\n";
-        let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel] }\n    agent: reviewer\n    trigger: { match: 'review-me' }\n";
+        let route = "routes:\n  /slack/chat/channel:\n    agent: reviewer\n    trigger: { match: 'review-me' }\n";
         let config = resolved(&format!("{slack}{route}")).unwrap();
         let trigger = config.routes[0].trigger.as_ref().unwrap();
         assert!(trigger.pattern.is_match("please review-me"));
@@ -4441,7 +4177,7 @@ routes:
             assert!(matches!(
                 resolved(&format!("{slack}{}", route.replace("review-me", invalid))),
                 Err(ConfigError::Invalid { problems, .. }) if problems.iter().any(|p|
-                    matches!(p, super::ConfigProblem::InvalidMessageTrigger { route: 0, .. }))
+                    matches!(p, super::ConfigProblem::Folder(super::FolderProblem::Trigger{..})))
             ));
         }
     }
@@ -4451,7 +4187,7 @@ routes:
         let slack = "transports:\n  - name: chat\n    kind: slackSocketMode\n    appTokenEnv: APP\n    botTokenEnv: BOT\n";
         let route = |kind: &str, level: &str| {
             format!(
-                "{slack}routes:\n  - transport: chat\n    conversation: {{ kind: [{kind}] }}\n    agent: reviewer\n    memory: {{ mode: persistent{level} }}\n"
+                "{slack}routes:\n  /slack/chat/{kind}:\n    agent: reviewer\n    memory: {{ mode: persistent{level} }}\n"
             )
         };
         let level = |document: String| {
@@ -4461,23 +4197,20 @@ routes:
                 .unwrap()
                 .level
         };
+        assert_eq!(level(route("group", "")), super::MemoryLevel::Thread);
         assert_eq!(
-            level(route("groupDirectMessage", "")),
-            super::MemoryLevel::Thread
-        );
-        assert_eq!(
-            level(route("groupDirectMessage", ", level: channel")),
+            level(route("group", ", level: channel")),
             super::MemoryLevel::Channel
         );
         assert_eq!(
-            level(route("directMessage", ", level: thread")),
+            level(route("dm", ", level: thread")),
             super::MemoryLevel::Thread
         );
-        let config = resolved(&route("directMessage", ", level: channel")).unwrap();
+        let config = resolved(&route("dm", ", level: channel")).unwrap();
         assert!(matches!(
             config.warnings.first(),
-            Some(super::Warning::Unused {
-                route: 0,
+            Some(super::FolderWarning::Unused {
+                folder: _,
                 key: "memory.level",
                 ..
             })
@@ -4488,7 +4221,7 @@ routes:
     fn follow_transport_support_is_derived_and_obsolete_key_is_refused() {
         let journal = "sessions:\n  memory: { path: journal }\n  assets: { path: assets }\n";
         let discord = "transports:\n  - name: chat\n    kind: discordGateway\n    botTokenEnv: BOT\n    messageContent: true\n";
-        let route = "routes:\n  - transport: chat\n    conversation: { kind: [channel] }\n    agent: reviewer\n";
+        let route = "routes:\n  /discord/chat/channel:\n    agent: reviewer\n";
         assert!(
             resolved(&format!("{journal}{discord}{route}"))
                 .unwrap()
@@ -4515,9 +4248,9 @@ routes:
     #[test]
     fn only_slack_draws_the_progress_card() {
         use dekopon_broker_protocol::ConversationKind;
-        let progress = |transport: &str| {
+        let progress = |service: &str, transport: &str| {
             let config = resolved(&format!(
-                "transports:\n  - name: chat\n{transport}    indicators: {{ progress: card }}\nroutes:\n  - transport: chat\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n"
+                "transports:\n  - name: chat\n{transport}routes:\n  /{service}/chat/dm:\n    indicators: {{ progress: card }}\n    agent: reviewer\n"
             )).unwrap();
             let settings = config.routes[0].indicators[&ConversationKind::DirectMessage].settings;
             (settings.progress, config.warnings.len())
@@ -4526,9 +4259,13 @@ routes:
         let telegram = "    kind: telegramLongPoll\n    botTokenEnv: A\n";
         let discord = "    kind: discordGateway\n    botTokenEnv: A\n";
         let fauxlack = "    kind: fauxlack\n    server: acme\n    bot: udekopon\n";
-        assert_eq!(progress(slack), (ProgressSurface::Card, 0));
-        for transport in [telegram, discord, fauxlack] {
-            assert_eq!(progress(transport), (ProgressSurface::Off, 1));
+        assert_eq!(progress("slack", slack), (ProgressSurface::Card, 0));
+        for (service, transport) in [
+            ("telegram", telegram),
+            ("discord", discord),
+            ("fauxlack", fauxlack),
+        ] {
+            assert_eq!(progress(service, transport), (ProgressSurface::Off, 1));
         }
     }
 
@@ -4538,7 +4275,7 @@ routes:
         use dekopon_broker_protocol::ConversationKind;
 
         for (working, expected) in [("on", WorkingReaction::On), ("auto", WorkingReaction::Auto)] {
-            let config = resolved(&format!("transports:\n  - name: wa\n    kind: whatsappCloudApi\n    appSecretEnv: C\n    verifyTokenEnv: D\n    accessTokenEnv: E\n    bind: 0.0.0.0:9080\n    callbackPath: /hook\n    wabaId: '1'\n    phoneNumberId: '2'\n    graphApiVersion: v23.0\nroutes:\n  - transport: wa\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    indicators: {{ reaction: {{ working: {working} }} }}\n")).expect("WhatsApp supports working reactions");
+            let config = resolved(&format!("transports:\n  - name: wa\n    kind: whatsappCloudApi\n    appSecretEnv: C\n    verifyTokenEnv: D\n    accessTokenEnv: E\n    bind: 0.0.0.0:9080\n    callbackPath: /hook\n    wabaId: '1'\n    phoneNumberId: '2'\n    graphApiVersion: v23.0\nroutes:\n  /whatsapp/wa/dm:\n    agent: reviewer\n    indicators: {{ reaction: {{ working: {working} }} }}\n")).expect("WhatsApp supports working reactions");
             let settings = config.routes[0].indicators[&ConversationKind::DirectMessage].settings;
             assert_eq!(settings.working, expected);
             assert_eq!(settings.seen, SeenReaction::Off);
@@ -4555,8 +4292,7 @@ routes:
              \x20   bot: udekopon\n\
              stopWords: [\"  STOP \", Basta]\n\
              routes:\n\
-             \x20 - transport: dev\n\
-             \x20   conversation: { kind: [directMessage] }\n\
+             \x20 /fauxlack/dev/dm:\n\
              \x20   agent: reviewer\n",
         )
         .expect("a well-formed configuration resolves");
@@ -4579,8 +4315,7 @@ routes:
          \x20   server: acme\n\
          \x20   bot: udekopon\n\
          routes:\n\
-         \x20 - transport: dev\n\
-         \x20   conversation: { kind: [directMessage] }\n\
+         \x20 /fauxlack/dev/dm:\n\
          \x20   agent: reviewer\n";
 
     fn router_document(kind: &str, blocks: &str) -> String {
@@ -4891,8 +4626,7 @@ routes:
              \x20   server: acme\n\
              \x20   bot: udekopon\n\
              routes:\n\
-             \x20 - transport: dev\n\
-             \x20   conversation: { kind: [directMessage] }\n\
+             \x20 /fauxlack/dev/dm:\n\
              \x20   agent: reviewer\n\
              \x20   limits: { scriptTimeoutMs: 240000, maxDurationMs: 300000 }\n",
         )
@@ -4919,9 +4653,9 @@ routes:
          routes:\n";
 
     fn failover_document(routes: &[&str]) -> String {
-        routes.iter().fold(FAILOVER_MODELS.to_owned(), |document, keys| {
+        routes.iter().enumerate().fold(FAILOVER_MODELS.to_owned(), |document, (i,keys)| {
             format!(
-                "{document}  - transport: dev\n    conversation: {{ kind: [directMessage] }}\n    agent: reviewer\n    {}\n",
+                "{document}  /fauxlack/dev/dm/chat{i}:\n    id: u{i}\n    agent: reviewer\n    {}\n",
                 keys.replace('\n', "\n    ")
             )
         })
@@ -5050,8 +4784,8 @@ routes:
             failover_problems(&["failover: [{model: ghost}, {model: m}, {model: phantom}]\nfailoverSticky: conversation"])
             .as_slice(),
             [
-                super::ConfigProblem::UnknownFailoverModel { route: 0, step: 0 },
-                super::ConfigProblem::UnknownFailoverModel { route: 0, step: 2 },
+                super::ConfigProblem::Folder(super::FolderProblem::UnknownModel{..}),
+                super::ConfigProblem::Folder(super::FolderProblem::UnknownModel{..}),
             ]
         ));
     }
@@ -5112,7 +4846,7 @@ routes:
         );
         assert!(problems.iter().any(|problem| matches!(
             problem,
-            super::ConfigProblem::UnknownFailoverModel { route: 0, step: 0 }
+            super::ConfigProblem::Folder(super::FolderProblem::UnknownModel { .. })
         )));
     }
 
@@ -5126,8 +4860,8 @@ routes:
         ));
         assert!(matches!(
             problems.unwrap().warnings.first(),
-            Some(super::Warning::Unused {
-                route: 0,
+            Some(super::FolderWarning::Unused {
+                folder: _,
                 key: "memory.summaries.attachments.images",
                 ..
             })

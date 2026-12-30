@@ -8,8 +8,8 @@ use std::{
 
 use arc_swap::ArcSwap;
 use dekopon_broker_protocol::{
-    BrokerClient, ChatTransportKind, ClientError, Conversation, ConversationKind, Generation,
-    GenerationOutcome,
+    BrokerClient, ChatTransportKind, ClientError, Conversation, ConversationKind, FolderPath,
+    Generation, GenerationOutcome,
     gateway_control::{ConfigFile, ServingConfig},
 };
 use dekopon_concurrency::offload;
@@ -1456,7 +1456,7 @@ impl Gateway {
         // whose person still owns jobs, and a channel stop word like the bot mention plus stop would
         // otherwise be dropped as unaddressed; only this sender's running or pending work may be stopped.
         let generation = self.active.load();
-        let route = generation.routes.route_index(&message);
+        let route = generation.routes.route(&message);
         let stop = self.stop_word(&generation, &message);
         let missed = message.tracking.missed().is_some();
         if let Some(line) = message.tracking.line()
@@ -1468,9 +1468,7 @@ impl Gateway {
                         || message.is_slack_group_dm()),
             );
         }
-        let followable = route
-            .map(|(_, route)| route)
-            .filter(|route| route.supports_follow(&message.conversation));
+        let followable = route.filter(|route| route.supports_follow(&message.conversation));
         if let Some(cause) = stop {
             let mut effects = StopEffects::new(message.tracking.line());
             let stopped_at = follow::message_time(&message);
@@ -1561,7 +1559,7 @@ impl Gateway {
                 .get(&message.transport)
                 .is_some_and(|identity| identity.is_addressed(&message.text))
         });
-        let Some((route_id, route)) = route else {
+        let Some(route) = route else {
             unrouted(message, addressed);
             return;
         };
@@ -1580,7 +1578,11 @@ impl Gateway {
             && message.trigger_instructions.is_none()
         {
             if route.supports_follow(&message.conversation) {
-                self.lapse_follow(sessions, route.follow_key(&message.conversation), route_id);
+                self.lapse_follow(
+                    sessions,
+                    route.follow_key(&message.conversation),
+                    route.path.clone(),
+                );
             }
             if !own_thread {
                 if stop.is_none() {
@@ -1847,7 +1849,7 @@ impl Gateway {
             effects.leave = Some(Leave {
                 table: Arc::clone(table),
                 key: route.follow_key(conversation),
-                route: route.route_index,
+                route: route.path.clone(),
                 target: LeaveAction::Bids(stopped_at),
             });
         }
@@ -1887,7 +1889,7 @@ impl Gateway {
     ) {
         let generation = self.active.load();
         let stopped_at = follow::receipt_time(received_at);
-        for route in generation.routes.follow_routes(transport, conversation) {
+        if let Some(route) = generation.routes.follow_route(transport, conversation) {
             let mut effects = StopEffects::new(None);
             self.stop_bids(
                 &mut effects,
@@ -1947,13 +1949,13 @@ impl Gateway {
         effects.leave = Some(Leave::new(
             Arc::clone(table),
             key,
-            route.route_index,
+            route.path.clone(),
             cause,
             LeaveAction::Invitation(invitation),
         ));
     }
 
-    fn lapse_follow(&self, sessions: &mut JoinSet<()>, key: String, route: usize) {
+    fn lapse_follow(&self, sessions: &mut JoinSet<()>, key: String, route: FolderPath) {
         let Some(table) = self.runner.follow.as_ref() else {
             return;
         };
@@ -2460,7 +2462,7 @@ enum LeaveAction {
 struct Leave {
     table: Arc<follow::FollowTable>,
     key: String,
-    route: usize,
+    route: FolderPath,
     target: LeaveAction,
 }
 
@@ -2468,7 +2470,7 @@ impl Leave {
     fn new(
         table: Arc<follow::FollowTable>,
         key: String,
-        route: usize,
+        route: FolderPath,
         cause: follow::LeaveCause,
         target: LeaveAction,
     ) -> Self {
@@ -2477,7 +2479,7 @@ impl Leave {
             { audit.event = "gateway.follow",
             operation = "banished",
             cause = cause.label(),
-            route },
+            folder = %route },
             "gateway.follow"
         );
         Self {
@@ -2498,7 +2500,7 @@ impl Leave {
             dekopon_core::warn_event!(
                 audit.event = "gateway.follow",
                 operation = "refused",
-                route = self.route,
+                folder = %self.route,
                 reason = "persistence",
                 class = error.label(),
                 "gateway.follow"

@@ -652,8 +652,8 @@ async fn discord_turns(events: Vec<Value>) -> (Vec<String>, Vec<String>) {
     let directory = temporary();
     let mut document = document(directory.path());
     document["transports"][0] = json!({"name": "community-discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
-    document["routes"][0]["transport"] = json!("community-discord");
-    document["routes"][0]["conversation"] = json!({"kind": ["channel", "directMessage"]});
+    document["routes"] =
+        json!({"/discord/community-discord": document["routes"]["/fauxlack/dev/dm"]});
     let config = resolved(directory.path(), &document).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let (broker, _observed) =

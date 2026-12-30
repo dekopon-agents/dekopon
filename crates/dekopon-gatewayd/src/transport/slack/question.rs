@@ -585,8 +585,7 @@ impl SlackReplier {
             }
         };
         let Some((task, route)) = task.and_then(|task| {
-            let (_, route) =
-                routes.find(&press.transport, &task.conversation, press.subject.name())?;
+            let route = routes.find(&press.transport, &task.conversation, press.subject.name())?;
             (route.agent == task.agent).then_some((task, route))
         }) else {
             return Some(Resolution {

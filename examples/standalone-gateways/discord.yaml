@@ -19,8 +19,7 @@ models:
     timeoutMs: 120000
     classes: [reasoning]
 routes:
-  - transport: discord
-    conversation: {kind: [directMessage]}
+  /discord/discord/dm:
     agent: starter
     memory: {mode: persistent}
 sessions:

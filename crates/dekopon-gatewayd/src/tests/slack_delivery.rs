@@ -493,7 +493,7 @@ async fn a_lost_question_is_quoted_only_to_a_turn_that_shares_its_history() {
                     runner(broker, Arc::clone(&models), 4)
                 }
             };
-            route.transport = "scientist-slack".to_owned();
+            route.transport = "workspace-slack".to_owned();
             let http = spawn_http_mock(move |path, body| {
                 if path == "/api/chat.postMessage" && body.contains("dekopon-answer-0") {
                     json!({"ok": false, "error": error})

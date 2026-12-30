@@ -58,13 +58,7 @@ pub(crate) fn document(directory: &Path) -> Value {
                 "classes": ["reasoning"]
             }
         },
-        "routes": [
-            {
-                "transport": "dev",
-                "conversation": { "kind": ["directMessage"] },
-                "agent": "reviewer"
-            }
-        ]
+        "routes": {"/fauxlack/dev/dm":{"agent":"reviewer"}}
     })
 }
 
@@ -133,9 +127,7 @@ pub(crate) fn check_fixture(root: &Path, agent: &str, fragments: &[(&str, Value)
         "transports": [
             { "name": "chat", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_CHECK_NEVER_SET" }
         ],
-        "routes": [
-            { "transport": "chat", "conversation": { "kind": ["directMessage"] }, "agent": agent }
-        ]
+        "routes": {"/discord/chat/dm":{"agent":agent}}
     });
     let host = json!({
         "apiVersion": config::CONFIG_API_VERSION,

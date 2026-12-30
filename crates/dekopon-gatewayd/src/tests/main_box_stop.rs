@@ -94,9 +94,12 @@ fn slack_document(directory: &Path, routed: &[&str]) -> Value {
     let mut doc = document(directory);
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-    doc["routes"][0] = json!({"transport": TRANSPORT, "conversation": {"kind": routed},
+    doc["routes"] = json!({});
+    for kind in routed {
+        doc["routes"][format!("/slack/{TRANSPORT}/{kind}")] = json!({
         "agent": "reviewer", "memory": {"mode": "oneShot"},
-        "limits": {"backgroundJobMaxRuntimeMs": 3_600_000}});
+"limits": {"backgroundJobMaxRuntimeMs": 3_600_000}});
+    }
     doc["sessions"] = json!({"wakes": {}});
     doc
 }
@@ -161,7 +164,7 @@ async fn a_stop_in_the_main_box_ends_every_thread_of_its_person_and_counts_them(
             script_call("sleep 3600"),
         ]);
         let runner = runner_with_jobs(broker, Arc::clone(&models), slots, 2);
-        let routes = slack_routes(directory.path(), &["directMessage"]).await;
+        let routes = slack_routes(directory.path(), &["dm"]).await;
         let mut desk = Desk::new(&runner, &routes);
         let starts_a_job = direct(ALICE, FIRST, FIRST, "start a job");
         let owner = JobOwner::of(&starts_a_job);
@@ -264,7 +267,7 @@ async fn a_stop_inside_a_thread_leaves_the_persons_other_thread_running() {
     let model = BlockedModel::new("second answer");
     let models = Arc::new(Arc::clone(&model)) as Arc<dyn ModelFactory>;
     let runner = runner_with(broker, models, 4);
-    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let routes = slack_routes(directory.path(), &["dm"]).await;
     let mut desk = Desk::new(&runner, &routes);
     desk.hear(direct(ALICE, SECOND, SECOND, "review two"));
     model.wait_until_entered().await;
@@ -290,7 +293,7 @@ async fn each_thread_counts_once_and_only_one_whose_turn_cannot_say_so_gets_a_li
     let directory = temporary();
     let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
     let runner = runner(broker, ModelScript::forbidden(), 1);
-    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let routes = slack_routes(directory.path(), &["dm"]).await;
     runner.gate.resize(3);
     let admit = |ts, root, text| {
         runner.gate.admit(
@@ -384,7 +387,7 @@ async fn a_thread_that_already_holds_a_post_still_hears_a_main_box_stop() {
             2,
         );
         let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 1);
-        let routes = slack_routes(directory.path(), &["directMessage"]).await;
+        let routes = slack_routes(directory.path(), &["dm"]).await;
         let http = spawn_http_mock(
             |_, _| json!({"ok": true, "channel": ALICE.1, "ts": "1700000000.000100"}),
         );
@@ -471,7 +474,7 @@ async fn a_stop_in_the_main_box_reaches_a_message_waiting_for_a_place() {
         stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let model = InterruptibleModel::new([answer("someone else's answer")]);
     let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 1);
-    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let routes = slack_routes(directory.path(), &["dm"]).await;
     let mut desk = Desk::new(&runner, &routes);
     desk.hear(direct(BOB, FIRST, FIRST, "someone else's review"));
     model.wait_until_entered().await;
@@ -510,7 +513,7 @@ async fn a_choice_pressed_while_a_turn_runs_does_not_start_after_the_stop() {
     let directory = temporary();
     let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
     let runner = runner(broker, ModelScript::forbidden(), 1);
-    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let routes = slack_routes(directory.path(), &["dm"]).await;
     let admit = |message| {
         let receipts = crate::collection::Dispositions::new(Vec::new());
         runner.gate.admit(&route(model_config()), message, receipts)
@@ -598,7 +601,7 @@ async fn dropping_an_unstarted_continuation_retires_it_off_the_chat_thread() {
     let dir = temporary();
     let store = durable_store(dir.path());
     put_running(&store, "turn-1.jsonl", include_str!("cut-turn.jsonl"));
-    let routes = slack_routes(dir.path(), &["directMessage"]).await;
+    let routes = slack_routes(dir.path(), &["dm"]).await;
     let mut cut = crate::session::Start {
         histories: &crate::children::Histories::default(),
         folder: &crate::session::Folder::new(Some(Arc::clone(&store))),
@@ -629,7 +632,7 @@ async fn a_silent_stop_finishes_tracking_only_after_retiring_the_job() {
         runner.jobs =
             Arc::new(Jobs::new(1, Arc::clone(&runner.thread_owner)).with_folder(folder, None));
         let runner = Arc::new(runner);
-        let routes = slack_routes(directory.path(), &["directMessage"]).await;
+        let routes = slack_routes(directory.path(), &["dm"]).await;
         let job = held_job(&runner);
         assert_eq!(store.names("job-*"), ["job-1.jsonl"]);
         let mut desk = Desk::new(&runner, &routes);
@@ -676,7 +679,7 @@ async fn a_second_stop_is_quiet_while_the_job_is_still_ending() {
         let directory = temporary();
         let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
         let runner = runner(broker, ModelScript::forbidden(), 1);
-        let routes = slack_routes(directory.path(), &["directMessage"]).await;
+        let routes = slack_routes(directory.path(), &["dm"]).await;
         let job = held_job(&runner);
         let mut desk = Desk::new(&runner, &routes);
         first.stop(&mut desk, STOP);
@@ -697,7 +700,7 @@ async fn a_second_stop_still_answers_for_a_message_it_drops_while_the_job_is_end
         let directory = temporary();
         let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
         let runner = runner(broker, ModelScript::forbidden(), 1);
-        let routes = slack_routes(directory.path(), &["directMessage"]).await;
+        let routes = slack_routes(directory.path(), &["dm"]).await;
         let _job = held_job(&runner);
         let mut desk = Desk::new(&runner, &routes);
         StopBy::Button.stop(&mut desk, STOP);
@@ -728,7 +731,7 @@ async fn a_job_already_ending_is_not_counted_or_told_again() {
     let directory = temporary();
     let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
     let runner = runner(broker, ModelScript::forbidden(), 1);
-    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let routes = slack_routes(directory.path(), &["dm"]).await;
     let job = held_job(&runner);
     let mut desk = Desk::new(&runner, &routes);
     for ts in [STOP, "1700000000.000010"] {
@@ -760,7 +763,7 @@ async fn a_stop_word_with_nothing_to_stop_is_answered_only_where_it_opens_a_thre
         Fixed,
         Model,
     }
-    let every = ["directMessage", "channel", "groupDirectMessage"];
+    let every = ["dm", "channel", "group"];
     let channel_only = ["channel"];
     for (routed, message, heard) in [
         (&every[..], direct(ALICE, STOP, STOP, "stop"), Heard::Fixed),
@@ -820,7 +823,7 @@ async fn the_summary_limits_names_but_counts_every_answer_job_and_subagent() {
     let directory = temporary();
     let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
     let runner = runner(broker, ModelScript::forbidden(), 6);
-    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let routes = slack_routes(directory.path(), &["dm"]).await;
     let mut turns = Vec::new();
     for number in 1..=6 {
         let ts = format!("1700000000.{number:06}");
@@ -869,7 +872,7 @@ async fn slack_receives_one_short_literal_line_for_an_untrusted_request() {
     let directory = temporary();
     let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
     let runner = runner(broker, ModelScript::forbidden(), 1);
-    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let routes = slack_routes(directory.path(), &["dm"]).await;
     let start = "<!channel> *read* & https://example.invalid/";
     let text = format!("{start}\n{}", "界".repeat(5_000));
     let mut request = direct(ALICE, FIRST, FIRST, &text);
@@ -899,7 +902,7 @@ async fn a_main_box_stop_names_a_delayed_reminder_and_a_fired_probe_by_their_not
     let directory = temporary();
     let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
     let runner = runner(broker, ModelScript::forbidden(), 2);
-    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let routes = slack_routes(directory.path(), &["dm"]).await;
     let store = wakes::wake_store(directory.path());
     let route = journal_route();
     let anchor = |ts| Anchor::from_inbound(&direct(ALICE, ts, ts, "schedule"), &route).unwrap();
@@ -1011,7 +1014,7 @@ async fn a_withdrawn_report_names_its_finished_job_once_even_after_restart() {
     );
     runner.jobs = Arc::new(Jobs::new(1, Arc::clone(&runner.thread_owner)).with_ended_jobs(store));
     let runner = Arc::new(runner);
-    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let routes = slack_routes(directory.path(), &["dm"]).await;
     let mut arrivals = runner.jobs.take_arrivals();
     drop(held_job(&runner));
     let Some(crate::jobs::Arrived::Finished(notice, _ticket)) = arrivals.recv().await else {
@@ -1048,8 +1051,9 @@ async fn a_main_box_stop_counts_every_job_in_one_restart_report_and_replies_once
     let path = directory.path();
     let (broker, _observed) = stub_broker(path, Vec::new()).await;
     let mut runner = Arc::into_inner(runner(broker, ModelScript::forbidden(), 1)).unwrap();
-    let mut doc = slack_document(path, &["directMessage"]);
-    doc["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
+    let mut doc = slack_document(path, &["dm"]);
+    doc["routes"]["/slack/fixture-slack/dm"]["memory"] =
+        json!({"mode": "persistent", "summaries": "off"});
     doc["sessions"]["memory"] = json!({"path": path.join("journal")});
     doc["sessions"]["assets"] = json!({"path": path.join("assets")});
     let config = resolved(path, &doc).await;
@@ -1108,7 +1112,7 @@ async fn a_main_box_stop_names_a_report_turn_by_job_number_and_command() {
     let directory = temporary();
     let (broker, _observed) = stub_broker(directory.path(), Vec::new()).await;
     let runner = runner(broker, ModelScript::forbidden(), 1);
-    let routes = slack_routes(directory.path(), &["directMessage"]).await;
+    let routes = slack_routes(directory.path(), &["dm"]).await;
     let mut arrivals = runner.jobs.take_arrivals();
     drop(held_job(&runner));
     let Some(crate::jobs::Arrived::Finished(notice, _)) = arrivals.recv().await else {
@@ -1148,7 +1152,7 @@ async fn native_stop_interrupts_immediately_and_progress_waits_only_for_a_durabl
         runner.jobs =
             Arc::new(Jobs::new(1, Arc::clone(&runner.thread_owner)).with_folder(folder, None));
         let runner = Arc::new(runner);
-        let routes = slack_routes(directory.path(), &["directMessage"]).await;
+        let routes = slack_routes(directory.path(), &["dm"]).await;
         let job = with_job.then(|| held_job(&runner));
         assert_eq!(store.names("job-*").len(), usize::from(with_job));
         let mut desk = Desk::new(&runner, &routes);

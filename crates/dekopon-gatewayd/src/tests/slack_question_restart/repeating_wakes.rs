@@ -20,10 +20,7 @@ async fn routes() -> Arc<RoutingTable> {
         {"name":transport,"kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"},
         {"name":"github","kind":"githubWebhook","bind":"127.0.0.1:9080","secretEnv":"PATH"}
     ]);
-    doc["routes"] = json!([
-        {"agent":"reviewer","transport":transport,"conversation":{"kind":"any"},"memory":{"mode":"persistent"}},
-        {"agent":"reviewer","transport":"github","conversation":{"kind":["channel"],"container":"acme","ids":["acme.widget"]},"githubEvents":["workflow_run"],"memory":{"mode":"oneShot"}}
-    ]);
+    doc["routes"] = json!({(format!("/slack/{transport}")):{"agent":"reviewer","memory":{"mode":"persistent"}},"/github/github/channel/repo":{"agent":"reviewer","id":"acme.widget","githubEvents":["workflow_run"],"memory":{"mode":"oneShot"}}});
     doc["sessions"] = json!({"memory":{"path":directory.path().join("journal")},"assets":{"path":directory.path().join("assets")}});
     Arc::new(
         RoutingTable::bind(

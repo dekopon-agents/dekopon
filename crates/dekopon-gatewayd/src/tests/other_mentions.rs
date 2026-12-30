@@ -121,9 +121,10 @@ async fn a_followed_discord_message_that_mentions_only_somebody_else_says_so_in_
         let directory = temporary();
         let mut document = document(directory.path());
         document["transports"][0] = json!({"name": "community-discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
-        document["routes"][0]["transport"] = json!("community-discord");
-        document["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-        document["routes"][0]["memory"] = json!({"mode": "oneShot"});
+        document["routes"] =
+            json!({"/discord/community-discord/channel": document["routes"]["/fauxlack/dev/dm"]});
+        document["routes"]["/discord/community-discord/channel"]["memory"] =
+            json!({"mode": "oneShot"});
         document["sessions"] = json!({"memory": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
         let config = resolved(directory.path(), &document).await;
         let routes =

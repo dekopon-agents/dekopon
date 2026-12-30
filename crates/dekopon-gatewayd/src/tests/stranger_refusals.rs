@@ -61,7 +61,7 @@ async fn every_unmapped_refusal_is_logged_even_when_replies_are_limited() {
     for (index, notice) in notices.iter().enumerate() {
         for (key, expected) in [
             ("transport", "dev"),
-            ("route", "0"),
+            ("folder", "/fauxlack/dev/dm"),
             ("conversation.kind", "directMessage"),
             ("conversation.container", ""),
             ("conversation.id", "dev"),
@@ -85,10 +85,10 @@ fn stranger_route(
     route_setting: serde_json::Value,
 ) -> crate::routes::BoundRoute {
     let mut document = document(Path::new("/tmp"));
-    document["transports"][0]["indicators"] = serde_json::json!({
+    document["routes"]["/fauxlack/dev"]["indicators"] = serde_json::json!({
         "strangers": transport,
     });
-    document["routes"][0]["indicators"] = serde_json::json!({
+    document["routes"]["/fauxlack/dev/dm"]["indicators"] = serde_json::json!({
         "strangers": route_setting,
     });
     let config =
@@ -298,7 +298,7 @@ async fn a_mapped_agent_denial_gets_the_anonymous_refusal_and_names_the_principa
     let rejection = &rejections[0];
     for (key, expected) in [
         ("transport", "dev"),
-        ("route", "0"),
+        ("folder", "/fauxlack/dev/dm"),
         ("conversation.kind", "directMessage"),
         ("conversation.container", ""),
         ("conversation.id", "dev"),
@@ -361,7 +361,7 @@ async fn a_mapped_empty_grant_gets_the_anonymous_refusal() {
     let rejection = &rejections[0];
     for (key, expected) in [
         ("transport", "dev"),
-        ("route", "0"),
+        ("folder", "/fauxlack/dev/dm"),
         ("conversation.kind", "directMessage"),
         ("conversation.container", ""),
         ("conversation.id", "dev"),
@@ -394,7 +394,7 @@ async fn a_refused_attestation_reads_as_a_refusal_rather_than_a_breakage() {
         .expect("fixture owns its runner")
         .thread_ownership
         .insert(
-            "scientist-slack".to_owned(),
+            "workspace-slack".to_owned(),
             Arc::clone(&ownership) as Arc<dyn ThreadOwnership>,
         );
     let message = owned_slack_message("hello", true);

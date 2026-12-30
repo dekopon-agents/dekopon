@@ -21,7 +21,7 @@ async fn room_config(
     directory: &Path,
     watch_jobs: bool,
 ) -> (crate::ResolvedConfig, Arc<RoutingTable>) {
-    followed_config(directory, watch_jobs, "groupDirectMessage", "oneShot").await
+    followed_config(directory, watch_jobs, "group", "oneShot").await
 }
 
 async fn followed_config(
@@ -31,16 +31,17 @@ async fn followed_config(
     memory: &str,
 ) -> (crate::ResolvedConfig, Arc<RoutingTable>) {
     let mut doc = document(directory);
-    doc["routes"][0]["transport"] = json!(TRANSPORT);
-    doc["routes"][0]["conversation"] = json!({"kind": [kind]});
-    doc["routes"][0]["memory"] = json!({"mode": memory});
+    doc["routes"] =
+        json!({(format!("/slack/{TRANSPORT}/{kind}")): doc["routes"]["/fauxlack/dev/dm"]});
+    doc["routes"][format!("/slack/{TRANSPORT}/{kind}")]["memory"] = json!({"mode": memory});
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
     doc["sessions"] = json!({"memory": {"path": directory.join("journal")},
         "assets": {"path": directory.join("assets")},
         "durable": {"path": directory.join("state").join("state.sqlite")}});
     if watch_jobs {
-        doc["routes"][0]["limits"] = json!({"backgroundJobMaxRuntimeMs": 10000});
+        doc["routes"][format!("/slack/{TRANSPORT}/{kind}")]["limits"] =
+            json!({"backgroundJobMaxRuntimeMs": 10000});
         doc["sessions"]["wakes"] = json!({});
     }
     let config = resolved(directory, &doc).await;
@@ -333,7 +334,7 @@ async fn another_persons_stop_ends_the_chats_turn_and_job_while_the_broker_is_si
             let route_kind = if kind == ConversationKind::Thread {
                 "channel"
             } else {
-                "groupDirectMessage"
+                "group"
             };
             let (_, routes) =
                 followed_config(directory.path(), true, route_kind, "persistent").await;
@@ -457,7 +458,7 @@ struct Chat {
 impl Chat {
     async fn followed(models: &Arc<ModelScript>) -> Self {
         let room = native_message(BOB, FIRST, FIRST, "").conversation;
-        Self::followed_in(models, "groupDirectMessage", &room).await
+        Self::followed_in(models, "group", &room).await
     }
 
     async fn followed_in(models: &Arc<ModelScript>, kind: &str, chat: &Conversation) -> Self {
@@ -838,7 +839,7 @@ async fn restart_during_report(stopper: Option<ReportStop>) {
     let (kind, route_kind) = match stopper {
         Some(ReportStop::ThumbsDown) => (ConversationKind::Thread, "channel"),
         Some(ReportStop::Word(_) | ReportStop::SettleBeforeWithdrawal) | None => {
-            (ConversationKind::GroupDirectMessage, "groupDirectMessage")
+            (ConversationKind::GroupDirectMessage, "group")
         }
     };
     let (config, routes) = followed_config(dir, true, route_kind, "persistent").await;
@@ -1037,7 +1038,7 @@ async fn whoever_speaks_next_in_a_followed_chat_hears_once_of_the_report_its_sto
         let route_kind = if kind == ConversationKind::Thread {
             "channel"
         } else {
-            "groupDirectMessage"
+            "group"
         };
         let mut chat = Chat::followed_in(&models, route_kind, &lead.conversation).await;
         send(&chat.sender, untagged(lead.clone()));
@@ -1578,8 +1579,7 @@ async fn a_bare_room_stop_cancels_its_senders_explicit_turn_with_or_without_an_i
 async fn private_thread_follow_keeps_neighbor_quiet_and_explicit_turn_native() {
     let directory = temporary();
     let mut doc = document(directory.path());
-    doc["routes"][0]["transport"] = json!(TRANSPORT);
-    doc["routes"][0]["conversation"] = json!({"kind": ["channel"]});
+    doc["routes"] = json!({"/slack/fixture-slack/channel": doc["routes"]["/fauxlack/dev/dm"]});
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
     doc["sessions"] = json!({"memory": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")},
@@ -1662,9 +1662,8 @@ async fn private_thread_follow_keeps_neighbor_quiet_and_explicit_turn_native() {
 async fn a_private_root_carries_room_text_but_no_follow_and_a_redelivered_root_no_invitation() {
     let directory = temporary();
     let mut doc = document(directory.path());
-    doc["routes"][0]["transport"] = json!(TRANSPORT);
-    doc["routes"][0]["conversation"] = json!({"kind": "any"});
-    doc["routes"][0]["memory"] = json!({"mode": "persistent"});
+    doc["routes"] = json!({"/slack/fixture-slack": doc["routes"]["/fauxlack/dev/dm"]});
+    doc["routes"]["/slack/fixture-slack"]["memory"] = json!({"mode": "persistent"});
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
     doc["sessions"] = json!({"memory": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")},
@@ -1887,11 +1886,7 @@ async fn answer_stay(listener: &UnixListener) {
 #[tokio::test]
 async fn an_immediate_same_sender_same_root_reinvite_waits_for_the_stop_to_be_saved() {
     for (kind, route_kind, memory) in [
-        (
-            ConversationKind::GroupDirectMessage,
-            "groupDirectMessage",
-            "oneShot",
-        ),
+        (ConversationKind::GroupDirectMessage, "group", "oneShot"),
         (ConversationKind::Thread, "channel", "persistent"),
     ] {
         let room = kind == ConversationKind::GroupDirectMessage;
@@ -2108,8 +2103,7 @@ fn turn_progress(
 #[tokio::test]
 async fn group_stop_owns_the_removal_even_when_the_job_finishes_during_cancellation() {
     let dir = temporary();
-    let (config, routes) =
-        followed_config(dir.path(), true, "groupDirectMessage", "persistent").await;
+    let (config, routes) = followed_config(dir.path(), true, "group", "persistent").await;
     let (broker, _) = stub_broker(dir.path(), Vec::new()).await;
     let runner = report_runner(&config, &routes, broker, Arc::new(ModelScript::forbidden())).await;
     let store = runner.offers().unwrap().durable_for_test().unwrap();
@@ -2152,8 +2146,7 @@ async fn group_stop_holds_the_reply_and_queued_checkpoint_until_the_invitation_i
     }
     for via in [Stop::Missed, Stop::Silent, Stop::Answered, Stop::Reaction] {
         let dir = temporary();
-        let (config, routes) =
-            followed_config(dir.path(), true, "groupDirectMessage", "persistent").await;
+        let (config, routes) = followed_config(dir.path(), true, "group", "persistent").await;
         let (broker, _) = stub_broker(dir.path(), Vec::new()).await;
         let runner =
             report_runner(&config, &routes, broker, Arc::new(ModelScript::forbidden())).await;

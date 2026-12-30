@@ -25,12 +25,12 @@ fn audio_route(base: &str, models: &[(&str, Value)]) -> crate::routes::BoundRout
             )
         })
         .collect();
-    config["routes"][0]["failover"] = models
+    config["routes"]["/fauxlack/dev/dm"]["failover"] = models
         .iter()
         .map(|(name, _)| json!({ "model": name }))
         .collect();
     if models.len() > 1 {
-        config["routes"][0]["failoverSticky"] = json!("conversation");
+        config["routes"]["/fauxlack/dev/dm"]["failoverSticky"] = json!("conversation");
     }
     let mut route = super::failover::chain(config);
     route.transport = "wa".to_owned();
@@ -280,7 +280,7 @@ fn listening_route_within(
             "modalities": [{"audio": ["ogg"]}], "generation": {"maxOutputTokens": 10_000}
         }
     });
-    config["routes"][0]["model"] = json!("agent");
+    config["routes"]["/fauxlack/dev/dm"]["model"] = json!("agent");
     config["listenModels"] = json!({"reviewer": "listener"});
     let mut route = super::failover::chain(config);
     route.transport = "wa".to_owned();

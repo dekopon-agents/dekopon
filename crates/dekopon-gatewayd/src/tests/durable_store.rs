@@ -1716,8 +1716,8 @@ async fn restored_ownership_follows_the_recall_policy_of_its_conversations_route
         }
         let mut input = document(directory.path());
         input["transports"][0] = json!({"name": "dev", "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-        input["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-        input["routes"][0]["memory"] = memory;
+        input["routes"] = json!({"/slack/dev/channel": input["routes"]["/fauxlack/dev/dm"]});
+        input["routes"]["/slack/dev/channel"]["memory"] = memory;
         input["sessions"] = json!({
             "durable": {"path": path},
             "memory": {"path": directory.path().join("journal")},
@@ -1947,9 +1947,9 @@ async fn restored_follows_keep_only_rows_a_journal_recall_follow_route_keyed() {
         let path = directory.path().join("state").join("state.sqlite");
         let mut input = document(directory.path());
         input["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
-        input["routes"][0]["transport"] = json!("discord");
-        input["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-        input["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
+        input["routes"] = json!({"/discord/discord/channel": input["routes"]["/fauxlack/dev/dm"]});
+        input["routes"]["/discord/discord/channel"]["memory"] =
+            json!({"mode": "persistent", "summaries": "off"});
         input["sessions"] = json!({
             "durable": {"path": path},
             "memory": {"path": directory.path().join("journal")},
@@ -1997,9 +1997,10 @@ async fn a_restored_follow_survives_a_selector_edit_and_not_an_agent_change() {
     let path = directory.path().join("state").join("state.sqlite");
     let mut input = document(directory.path());
     input["transports"][0] = json!({"name": "discord", "kind": "discordGateway", "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "messageContent": true});
-    input["routes"][0]["transport"] = json!("discord");
-    input["routes"][0]["conversation"] = json!({"kind": ["channel"], "ids": ["12345"]});
-    input["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
+    input["routes"] = json!({"/discord/discord/channel/team": input["routes"]["/fauxlack/dev/dm"]});
+    input["routes"]["/discord/discord/channel/team"]["id"] = json!("12345");
+    input["routes"]["/discord/discord/channel/team"]["memory"] =
+        json!({"mode": "persistent", "summaries": "off"});
     input["sessions"] = json!({
         "durable": {"path": path},
         "memory": {"path": directory.path().join("journal")},
@@ -2025,9 +2026,9 @@ async fn a_restored_follow_survives_a_selector_edit_and_not_an_agent_change() {
             )])
             .unwrap();
     }
-    input["routes"][0]["conversation"] = json!({"kind": "any"});
+    input["routes"] = json!({"/discord/discord":{"memory":{"mode":"persistent"}}});
     for (agent, active) in [("reviewer", true), ("planner", false)] {
-        input["routes"][0]["agent"] = json!(agent);
+        input["routes"]["/discord/discord"]["agent"] = json!(agent);
         let config = resolved(directory.path(), &input).await;
         let routes = RoutingTable::bind(&config, &catalog).unwrap();
         let (durable, _fatal, restored) = crate::acquire_store(&config, &routes).await.unwrap();

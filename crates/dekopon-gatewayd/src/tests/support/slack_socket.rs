@@ -118,7 +118,7 @@ pub(crate) fn app_mention(user: &str, ts: &str, thread_ts: Option<&str>, text: &
 
 pub(crate) fn slack(endpoint: &str) -> crate::transport::slack::SlackTransport {
     crate::transport::slack::SlackTransport::new(
-        "scientist-slack".to_owned(),
+        "workspace-slack".to_owned(),
         endpoint.to_owned(),
         "xapp-test-app-token".to_owned(),
         "xoxb-test-bot-token".to_owned(),

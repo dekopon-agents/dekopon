@@ -3148,10 +3148,7 @@ async fn register_event_recipe(directory: &Path, runner: &Arc<SessionRunner>) {
         {"name":message.transport,"kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"},
         {"name":"github","kind":"githubWebhook","bind":"127.0.0.1:9080","secretEnv":"PATH"}
     ]);
-    doc["routes"] = json!([
-        {"agent":"reviewer","transport":message.transport,"conversation":{"kind":"any"},"memory":{"mode":"persistent"}},
-        {"agent":"reviewer","transport":"github","conversation":{"kind":["channel"],"container":"owner","ids":["owner.repo"]},"githubEvents":["workflow_run"],"memory":{"mode":"oneShot"}}
-    ]);
+    doc["routes"] = json!({(format!("/{}/{}",message.transport_kind,message.transport)):{"agent":"reviewer","memory":{"mode":"persistent"}},"/github/github/channel/repo":{"agent":"reviewer","id":"owner.repo","githubEvents":["workflow_run"],"memory":{"mode":"oneShot"}}});
     doc["sessions"] = json!({"memory":{"path":directory.join("journal")},"assets":{"path":directory.join("assets")}});
     let config = resolved(directory, &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());

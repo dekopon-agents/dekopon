@@ -408,14 +408,14 @@ async fn inspect(State(state): State<Arc<Control>>, request: Request<Body>) -> R
         Err(status) => return status.into_response(),
     };
     let generation = state.generation.load();
-    let Some((_, route)) = generation
+    let Some(route) = generation
         .routes
         .find(
             scope.transport.as_str(),
             &scope.conversation,
             &scope.subject,
         )
-        .filter(|(_, route)| route.agent == scope.agent)
+        .filter(|route| route.agent == scope.agent)
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
