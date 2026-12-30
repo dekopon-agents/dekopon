@@ -1122,6 +1122,7 @@ fn answered_with_tool(turn: u32) -> ProgressEvent {
 
 fn step_started() -> ProgressEvent {
     ProgressEvent::StepStarted {
+        remark: None,
         doing: None,
         command: None,
     }

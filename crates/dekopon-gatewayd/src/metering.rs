@@ -511,8 +511,12 @@ impl ChatModel for ChatProviderGovernor {
                     news.admit(&selected)
                         .map_err(|StoreFailed| InferenceError::Unsaved(Unsaved))?;
                 }
-                if let Some(Reports::Answering { steers, .. }) = &self.reports {
+                if let Some(Reports::Answering {
+                    steers, progress, ..
+                }) = &self.reports
+                {
                     steers.script_delivery(ScriptDelivery::Admitted);
+                    progress.admitted();
                 }
                 Ok(())
             },

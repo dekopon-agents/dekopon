@@ -96,6 +96,7 @@ impl Job {
             panic!("a note carries its words");
         };
         self.sink.emit(ProgressEvent::StepStarted {
+            remark: None,
             doing: Some(text),
             command: None,
         });
@@ -103,6 +104,7 @@ impl Job {
 
     fn run(&self, script: &str) {
         self.sink.emit(ProgressEvent::StepStarted {
+            remark: None,
             doing: Some(ProgressNote::working("Reading")),
             command: StepCommand::of(script),
         });
@@ -114,6 +116,7 @@ impl Job {
 
     fn quick_step(&self, number: usize) {
         self.sink.emit(ProgressEvent::StepStarted {
+            remark: None,
             doing: Some(ProgressNote::working(&format!("Step {number}"))),
             command: None,
         });
@@ -713,6 +716,7 @@ async fn stopping_a_job_ticks_what_finished_and_marks_the_step_it_cut_short() {
         );
         assert_eq!(block_id(&end), block_id(&slack.of("chat.postMessage")[0]));
         assert!(title(&end).starts_with("Stopped at step 2 · "));
+        assert!(!title(&end).contains("restart"));
         assert_eq!(slack.of("chat.update").len(), 1);
         assert!(slack.of("chat.delete").is_empty());
     }
@@ -744,11 +748,13 @@ async fn a_step_without_words_is_named_by_its_first_command_and_a_note_renames_i
     let slack = taken();
     let job = Job::start(&slack);
     job.sink.emit(ProgressEvent::StepStarted {
+        remark: None,
         doing: None,
         command: StepCommand::of("rg total"),
     });
     job.end(StepOutcome::Finished);
     job.sink.emit(ProgressEvent::StepStarted {
+        remark: None,
         doing: None,
         command: StepCommand::of("rg total"),
     });
@@ -981,7 +987,7 @@ async fn a_throttled_last_edit_lands_after_the_wait_without_holding_the_answer()
 }
 
 #[tokio::test]
-async fn no_card_shows_without_steps_or_for_a_turn_nobody_addressed_or_with_detail_off() {
+async fn no_card_shows_for_a_quick_answer_a_turn_nobody_addressed_or_with_detail_off() {
     for (visibility, detail, steps) in [
         (Visibility::Normal, ProgressDetail::Plain, 0),
         (Visibility::Normal, ProgressDetail::Off, 2),
@@ -1736,4 +1742,407 @@ async fn both_checklists_keep_their_block_id_through_two_moves_and_completion() 
             ])
         );
     }
+}
+
+pub(super) fn hold(
+    model: &super::agent_spawn::Steps,
+    turn: AssistantTurn,
+) -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel();
+    model.then(move |_| {
+        held.recv_timeout(Duration::from_secs(30))
+            .expect("test releases the request");
+        turn
+    });
+    release
+}
+
+fn start_script(
+    slack: &ScriptedSlack,
+    broker: ResolvedBroker,
+    model: &Arc<super::agent_spawn::Steps>,
+    mode: ProgressSurface,
+    stream: bool,
+) -> tokio::task::JoinHandle<()> {
+    let mut route = route(model_config());
+    let mut inbound = owned_slack_message("Check the input", false);
+    inbound.liveness = Some(target(CHANNEL));
+    let mut liveness = liveness_with(mode);
+    Arc::get_mut(&mut liveness).unwrap().settings.stream = stream;
+    route.indicators.insert(inbound.conversation.kind, liveness);
+    tokio::spawn(run_session(
+        runner_with(broker, Arc::new(Arc::clone(model)), 1),
+        route,
+        inbound,
+        driver(&slack.base),
+    ))
+}
+
+#[tokio::test]
+async fn the_first_silent_request_opens_one_card_only_at_fifteen_seconds() {
+    for mode in [ProgressSurface::Card, ProgressSurface::Off] {
+        let directory = temporary();
+        let (broker, _requests) = stub_broker(directory.path(), progress_responses(&[])).await;
+        let model = Arc::new(super::agent_spawn::Steps::default());
+        let release = hold(&model, answer(ANSWER));
+        let slack = taken();
+        let session = start_script(&slack, broker, &model, mode, true);
+        yield_until("first request", || model.asked() == 1).await;
+        pass(Duration::from_secs(14)).await;
+        settle().await;
+        assert!(slack.of("chat.postMessage").is_empty());
+        pass(Duration::from_secs(1)).await;
+        settle().await;
+        let card = mode == ProgressSurface::Card;
+        assert_eq!(slack.of("chat.postMessage").len(), usize::from(card));
+        if card {
+            assert_eq!(
+                title(&last(&slack, "chat.postMessage")),
+                "Waiting for model · 15s"
+            );
+        }
+        release.send(()).unwrap();
+        session.await.unwrap();
+        assert_eq!(model.asked(), 1);
+        assert_eq!(slack.of("chat.update").len(), usize::from(card));
+        let thread = slack.thread();
+        assert_eq!(thread.len(), 1 + usize::from(card));
+        if card {
+            assert_eq!(
+                rows(&slack.of("chat.postMessage")[0]),
+                [row("Model response", "in_progress")]
+            );
+            assert!(title(&thread[0]).starts_with("Finished · "));
+            assert_eq!(rows(&thread[0]), [row("Model response", "complete")]);
+        }
+        assert_eq!(thread.last().unwrap()["text"], ANSWER);
+    }
+}
+
+#[tokio::test]
+async fn the_waiting_card_shows_the_completed_remark_only_beside_its_step_and_only_for_live_text() {
+    const REMARK: &str = "The first check could not read orders.csv";
+    const REBUILD: &str = "Rebuilding the input";
+    for (mode, stream, batch) in [
+        (ProgressSurface::Card, true, false),
+        (ProgressSurface::Card, true, true),
+        (ProgressSurface::Card, false, false),
+        (ProgressSurface::Off, true, false),
+    ] {
+        let directory = temporary();
+        let mut responses = progress_responses(&[REBUILD]);
+        let result = responses.pop().unwrap();
+        let (broker, running, finish) = parked_broker(directory.path(), responses, result).await;
+        let model = Arc::new(super::agent_spawn::Steps::default());
+        let mut first = tool_call(
+            "one",
+            "bash",
+            json!({"command":format!("chat-progress '{REBUILD}'"),"doing":REBUILD}),
+        );
+        let second = tool_call(
+            "two",
+            "bash",
+            json!({"command":"printf checked","doing":"Checking again"}),
+        );
+        let requests = if batch { 2 } else { 3 };
+        let (start, next) = if batch {
+            first.content = Some(format!("{REMARK}\n{}", "é".repeat(90)));
+            first.tool_calls.extend(second.tool_calls);
+            (hold(&model, first), None)
+        } else {
+            first.content = Some(REMARK.into());
+            (hold(&model, first), Some(hold(&model, second)))
+        };
+        let reply = hold(&model, answer(ANSWER));
+        let slack = taken();
+        let session = start_script(&slack, broker, &model, mode, stream);
+        yield_until("first request", || model.asked() == 1).await;
+        let card = mode == ProgressSurface::Card;
+        pass(CLOCK).await;
+        settle().await;
+        if card {
+            assert_eq!(
+                title(&last(&slack, "chat.postMessage")),
+                "Waiting for model · 15s"
+            );
+        }
+        start.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), running.notified())
+            .await
+            .unwrap();
+        pass(Duration::from_secs(4)).await;
+        settle().await;
+        if card {
+            let edit = last(&slack, "chat.update");
+            let prefix = if batch {
+                format!("{REMARK} {}… · {REBUILD}", "é".repeat(78 - REMARK.len()))
+            } else if stream {
+                format!("{REMARK} · {REBUILD}")
+            } else {
+                REBUILD.to_owned()
+            };
+            assert!(
+                title(&edit).starts_with(&format!("{prefix} · step 1 · ")),
+                "{edit}"
+            );
+            assert_eq!(rows(&edit), [row(REBUILD, "in_progress")]);
+        }
+        finish.notify_one();
+        if let Some(next) = next {
+            yield_until("second request", || model.asked() == 2).await;
+            if card {
+                let prefix = if stream {
+                    format!("{REMARK} · ")
+                } else {
+                    String::new()
+                };
+                for (seconds, wait) in [(4, ""), (11, "Waiting for model · ")] {
+                    pass(Duration::from_secs(seconds)).await;
+                    settle().await;
+                    let edit = last(&slack, "chat.update");
+                    assert!(
+                        title(&edit).starts_with(&format!("{prefix}{REBUILD} · {wait}step 1 · ")),
+                        "{edit}"
+                    );
+                    assert_eq!(rows(&edit), [row(REBUILD, "complete")]);
+                }
+            }
+            next.send(()).unwrap();
+        }
+        yield_until("last request", || model.asked() == requests).await;
+        pass(Duration::from_secs(4)).await;
+        settle().await;
+        if card {
+            let edit = last(&slack, "chat.update");
+            assert!(
+                title(&edit).starts_with("Checking again · step 2 · "),
+                "{edit}"
+            );
+            assert!(!edit.to_string().contains(REMARK));
+            assert!(!title(&edit).contains("Waiting"));
+            pass(Duration::from_secs(11)).await;
+            settle().await;
+            let wait = last(&slack, "chat.update");
+            assert!(title(&wait).contains("Waiting for model"), "{wait}");
+            assert!(title(&wait).ends_with('s'));
+        }
+        reply.send(()).unwrap();
+        session.await.unwrap();
+        pass(CLOCK).await;
+        settle().await;
+        assert_eq!(model.asked(), requests);
+        assert_eq!(slack.of("chat.postMessage").len(), 1 + usize::from(card));
+        assert_eq!(slack.thread().len(), 1 + usize::from(card));
+        assert_eq!(last(&slack, "chat.postMessage")["text"], ANSWER);
+        if !stream || !card {
+            assert!(
+                slack
+                    .calls
+                    .lock()
+                    .iter()
+                    .all(|(_, body)| !body.to_string().contains(REMARK))
+            );
+        }
+        if card {
+            let edits = slack.of("chat.update");
+            assert!(edits.len() <= if batch { 4 } else { 6 }, "{edits:?}");
+            assert!(edits.iter().all(|edit| edit["ts"] == "1700000000.000100"));
+            let end = edits.last().unwrap();
+            assert!(title(end).starts_with("2 steps · "));
+            assert_eq!(
+                rows(end),
+                [row(REBUILD, "complete"), row("Checking again", "complete")]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn silence_cannot_open_deferred_cards_or_turn_a_tool_or_stream_into_a_model_wait() {
+    for visibility in [
+        Visibility::FollowWork,
+        Visibility::FollowCard,
+        Visibility::QuietFollowCard,
+    ] {
+        let slack = taken();
+        let job = Job::with(
+            &driver(&slack.base),
+            CHANNEL,
+            ProgressSurface::Card,
+            visibility,
+            ProgressDetail::Plain,
+        );
+        job.sink.emit(ProgressEvent::ModelTurn { turn: 1, of: 4 });
+        job.sink.admitted();
+        settle().await;
+        pass(CLOCK).await;
+        settle().await;
+        assert!(slack.of("chat.postMessage").is_empty());
+        job.answer().await;
+        assert_eq!(slack.thread().len(), 1);
+    }
+    let slack = taken();
+    let job = Job::start(&slack);
+    job.sink.emit(ProgressEvent::ModelTurn { turn: 1, of: 4 });
+    job.sink.admitted();
+    settle().await;
+    pass(Duration::from_secs(10)).await;
+    job.sink.emit(ProgressEvent::TextDelta {
+        turn: 1,
+        text: dekopon_test_support::scripted_text(&[super::slack_stream::delta("hello")]),
+        cumulative_chars: 5,
+    });
+    pass(Duration::from_secs(6)).await;
+    settle().await;
+    assert!(slack.of("chat.postMessage").is_empty());
+    job.sink.emit(ProgressEvent::Answered {
+        turn: 1,
+        tool_calls: 1,
+        duration: Duration::from_secs(16),
+        first_delta: Some(Duration::from_secs(10)),
+    });
+    job.begin("Building").await;
+    slack.reached("chat.postMessage", 1).await;
+    settle().await;
+    pass(CLOCK).await;
+    slack.reached("chat.update", 1).await;
+    job.end(StepOutcome::Finished);
+    job.answer().await;
+    assert!(
+        slack
+            .calls
+            .lock()
+            .iter()
+            .all(|(_, body)| !body.to_string().contains("Waiting for model"))
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_helper_request_leaves_no_running_helper_or_guessed_outcome() {
+    helper_card(Ending::Dropped).await;
+}
+
+#[tokio::test]
+async fn a_closed_card_omits_helpers_still_running_on_answer_stop_or_restart() {
+    for ending in [Ending::Answer, Ending::Stop, Ending::Restart] {
+        helper_card(ending).await;
+    }
+}
+
+#[tokio::test]
+async fn a_helper_result_replaces_the_running_count_before_the_last_reference_drops() {
+    for ending in [Ending::Reported, Ending::Completed] {
+        helper_card(ending).await;
+    }
+}
+
+enum Ending {
+    Answer,
+    Stop,
+    Restart,
+    Dropped,
+    Reported,
+    Completed,
+}
+
+async fn helper_card(ending: Ending) {
+    use crate::children::tests::{Fixture, claim, direct, follow_up, task};
+    use dekopon_broker_protocol::ChatTransportKind;
+
+    let fixture = Fixture::new(false, Vec::new(), 1).await;
+    let slack = taken();
+    let mut job = Job::start(&slack);
+    let registration = fixture.register(
+        &claim("writer", ChatTransportKind::Local, direct("second"), None),
+        &fixture.tree(Duration::from_secs(60)),
+    );
+    let mut parent = fixture.call(&registration);
+    drop(registration);
+    let origin = &mut Arc::get_mut(&mut parent).unwrap().origin;
+    Arc::get_mut(&mut Arc::make_mut(origin).turn)
+        .unwrap()
+        .progress = Arc::downgrade(&job.sink);
+    fixture
+        .broker
+        .messaging
+        .store(true, std::sync::atomic::Ordering::Release);
+    let request = if matches!(ending, Ending::Completed) {
+        "[pause]"
+    } else {
+        "[wait]"
+    };
+    let mut run = Box::pin(
+        fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task(request)),
+    );
+    tokio::select! {
+        outcome = &mut run => panic!("helper ended early: {outcome:?}"),
+        () = fixture.script.entered() => {}
+    }
+    job.begin("Reviewing").await;
+    slack.reached("chat.postMessage", 1).await;
+    assert!(title(&last(&slack, "chat.postMessage")).ends_with("Helpers: 1 running"));
+    settle().await;
+    let child = fixture.live.histories.only_live_child();
+    match ending {
+        Ending::Dropped | Ending::Reported | Ending::Completed => {
+            let expected = if matches!(ending, Ending::Reported) {
+                assert!(child.stop());
+                assert!(matches!(
+                    run.as_mut().await,
+                    Err(crate::children::ChildRefusal::Stopped(_))
+                ));
+                "Helpers: 0 running, 1 did not finish"
+            } else {
+                if matches!(ending, Ending::Completed) {
+                    fixture.script.release.notify_one();
+                    assert_eq!(run.as_mut().await.unwrap(), "first");
+                }
+                "Helpers: 0 running"
+            };
+            drop(run);
+            fixture.drain().await;
+            pass(Duration::from_secs(4)).await;
+            settle().await;
+            let edit = last(&slack, "chat.update");
+            assert!(title(&edit).ends_with(expected), "{edit}");
+            if matches!(ending, Ending::Reported) {
+                let resume = follow_up(&fixture, &parent, child.id);
+                let result = fixture
+                    .children
+                    .run(parent, "local-qwen", resume)
+                    .await
+                    .unwrap();
+                assert_eq!(result, "child answer");
+                fixture.drain().await;
+            }
+            drop(child);
+            job.answer().await;
+            assert!(!title(&last(&slack, "chat.update")).contains("Helpers:"));
+        }
+        Ending::Answer | Ending::Stop | Ending::Restart => {
+            if matches!(ending, Ending::Answer) {
+                job.answer().await;
+            } else {
+                let by = if matches!(ending, Ending::Restart) {
+                    CancelSource::Restart
+                } else {
+                    CancelSource::User {
+                        via: CancelVia::NativeStop,
+                    }
+                };
+                assert!(job.cancellation.cancel(by));
+                job.policy.terminal(Terminal::Silent).await;
+            }
+            let edit = last(&slack, "chat.update");
+            assert!(!title(&edit).contains("Helpers:"), "{edit}");
+            drop(run);
+            fixture.drain().await;
+        }
+    }
+    assert_eq!(
+        fixture.script.stopped(),
+        !matches!(ending, Ending::Completed)
+    );
 }

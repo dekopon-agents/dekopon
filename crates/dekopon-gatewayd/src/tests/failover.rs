@@ -682,6 +682,7 @@ async fn stopping_the_turn_never_tries_the_next_model() {
 
 #[tokio::test]
 async fn failover_never_bypasses_the_local_budget() {
+    use super::slack_removals::{Reply, ScriptedSlack, target};
     use dekopon_model_token_governor::{Budget, MeterSpec, Metering, Tokens, UnixMillis};
 
     for (model, requests) in [("first", 0), ("second", 1)] {
@@ -697,7 +698,7 @@ async fn failover_never_bypasses_the_local_budget() {
             .as_array_mut()
             .unwrap()
             .push(json!({"model":"first"}));
-        let route = chain(config);
+        let mut route = chain(config);
         let budget = Budget::new(
             route.agent.clone(),
             Some(BTreeSet::from([model.to_owned()])),
@@ -709,17 +710,30 @@ async fn failover_never_bypasses_the_local_budget() {
         );
         Arc::get_mut(&mut runner).unwrap().metering =
             Arc::new(Metering::new(vec![budget], Metering::system_clock()));
-        let driver = Arc::new(RecordingDriver::default());
-        turn(
-            &runner,
-            &route,
-            message("question"),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
+        let mut inbound = owned_slack_message("Review", false);
+        inbound.liveness = Some(target("c0123abc"));
+        route.indicators.insert(
+            inbound.conversation.kind,
+            super::slack_card::liveness_with(ProgressSurface::Card),
+        );
+        let http = ScriptedSlack::start(|_, _| Reply::Taken);
+        turn(&runner, &route, inbound, slack(&http.base).driver()).await;
         assert_eq!(script.builds(), requests + 1);
         assert_eq!(script.requests(), requests);
-        assert!(driver.replies()[0].contains("10-token budget"));
+        assert!(
+            http.calls
+                .lock()
+                .iter()
+                .all(|(_, body)| !body.to_string().contains("switched"))
+        );
+        let thread = http.thread();
+        assert_eq!(thread.len(), 1, "{thread:?}");
+        assert!(
+            thread[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("10-token budget")
+        );
     }
 }
 
@@ -1144,4 +1158,93 @@ fn the_turn_contains_the_completion_then_the_tool_and_its_script() {
     assert!(first.end_time <= second.start_time);
     assert!(spans.named("prompt.session").is_empty());
     assert!(spans.named("prompt.script").is_empty());
+}
+
+#[tokio::test]
+async fn the_card_names_the_model_that_took_over_after_retries() {
+    use super::slack_removals::{Reply, ScriptedSlack, target};
+    use super::slack_removals::{pass, settle};
+    use tokio::io::AsyncWriteExt as _;
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+    let runner = runner_with(broker, Arc::new(ConfiguredModels::default()), 4);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut route = chain(settings(&format!(
+        "http://{}",
+        listener.local_addr().unwrap()
+    )));
+    let mut inbound = owned_slack_message("Review", false);
+    inbound.liveness = Some(target("c0123abc"));
+    route.indicators.insert(
+        inbound.conversation.kind,
+        super::slack_card::liveness_with(ProgressSurface::Card),
+    );
+    let http = ScriptedSlack::start(|_, _| Reply::Taken);
+    let session = tokio::spawn(run_session(
+        runner,
+        route,
+        inbound,
+        slack(&http.base).driver(),
+    ));
+    for (index, expected) in ["first", "first", "first", "second"]
+        .into_iter()
+        .enumerate()
+    {
+        let (mut client, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, _, body) = read_http_request_parts(&mut client).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["model"],
+            expected
+        );
+        if index == 1 {
+            pass(Duration::from_secs(14)).await;
+            settle().await;
+            assert!(http.of("chat.postMessage").is_empty());
+            pass(Duration::from_secs(1)).await;
+            settle().await;
+            let posts = http.of("chat.postMessage");
+            assert_eq!(posts.len(), 1, "{posts:?}");
+            let title = posts[0]["blocks"][0]["title"].as_str().unwrap();
+            assert!(
+                title.starts_with("Waiting for model · ") && title.ends_with('s'),
+                "{title}"
+            );
+        }
+        if index == 2 {
+            let thread = http.thread();
+            let title = thread[0]["blocks"][0]["title"].as_str().unwrap();
+            assert!(title.contains("Retrying"), "{title}");
+            pass(Duration::from_secs(15)).await;
+            settle().await;
+            let thread = http.thread();
+            assert_eq!(thread.len(), 1);
+            let title = thread[0]["blocks"][0]["title"].as_str().unwrap();
+            assert!(title.starts_with("Waiting for model · "), "{title}");
+        }
+        let reply = if expected == "second" {
+            pass(Duration::from_secs(4)).await;
+            settle().await;
+            let edits = http.of("chat.update");
+            let title = edits.last().unwrap()["blocks"][0]["title"]
+                .as_str()
+                .unwrap();
+            assert!(title.contains("second (switched from first)"), "{title}");
+            assert!(!title.contains("Waiting"));
+            done()
+        } else {
+            assert!(
+                http.calls
+                    .lock()
+                    .iter()
+                    .all(|(_, body)| !body.to_string().contains("switched"))
+            );
+            response(503, json!({}))
+        };
+        client.write_all(&reply).await.unwrap();
+    }
+    session.await.unwrap();
+    assert_eq!(http.thread().len(), 2);
 }

@@ -134,6 +134,8 @@ impl Launch<'_> {
         }
         let started = child.started.get_or_init(|| {
             super::report::Started::new(
+                (spawn.id, spawn.run),
+                Weak::clone(&parent.origin.turn.progress),
                 Arc::clone(self.tally),
                 spawn.effort.or(self.default_effort),
                 leg,
@@ -359,6 +361,7 @@ type Records = HashMap<HelperId, Record>;
 
 #[derive(Default)]
 pub(crate) struct HelperTurn {
+    pub(crate) progress: Weak<crate::progress::ProgressAdapter>,
     pub(crate) foreground: crate::session::Foreground,
     pub(crate) memory: Arc<str>,
     pub(crate) shared: bool,
@@ -375,6 +378,7 @@ impl HelperTurn {
     ) -> Self {
         Self {
             foreground,
+            progress: Weak::new(),
             memory: Arc::from(memory),
             shared: false,
             room: OnceLock::new(),

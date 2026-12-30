@@ -114,7 +114,9 @@ impl ProgressAdapter {
     fn update_card(&self, event: &ProgressEvent, count: usize) {
         match &self.counters.notes {
             Notes::Card(steps) => {
-                steps.send_if_modified(|steps| steps.observe(event, count));
+                steps.send_if_modified(|steps| {
+                    steps.observe(event, count, self.counters.live_answer)
+                });
             }
             Notes::Plan(plan) => {
                 plan.send_if_modified(|plan| Plan::observe(plan, event));
@@ -143,6 +145,18 @@ impl ProgressAdapter {
         self.models.lock().meter = Some(Meter::new(footer));
     }
 
+    pub(crate) fn admitted(&self) {
+        if let Notes::Card(steps) = &self.counters.notes {
+            let switch = self
+                .models
+                .lock()
+                .switched
+                .as_ref()
+                .map(|change| super::switch(&change.to, &change.from));
+            steps.send_modify(|steps| steps.admitted(switch));
+        }
+    }
+
     pub(crate) fn attempt(
         &self,
         outcome: dekopon_model::inference::AttemptOutcome,
@@ -150,6 +164,9 @@ impl ProgressAdapter {
         wait: Option<std::time::Duration>,
         effort: Option<dekopon_core::Effort>,
     ) {
+        if let Notes::Card(steps) = &self.counters.notes {
+            steps.send_if_modified(Steps::end_attempt);
+        }
         if let Some(meter) = &mut self.models.lock().meter {
             meter.attempt(outcome, timing, wait, effort);
         } else {
@@ -166,6 +183,16 @@ impl ProgressAdapter {
             meter.listened(outcome, timing);
         } else {
             self.tally.call(outcome, timing);
+        }
+    }
+
+    pub(crate) fn helper(
+        &self,
+        helper: (crate::children::HelperId, u64),
+        progress: super::HelperProgress,
+    ) {
+        if let Notes::Card(steps) = &self.counters.notes {
+            steps.send_if_modified(|steps| steps.helper(helper, progress));
         }
     }
 
@@ -211,6 +238,9 @@ impl ProgressSink for ProgressAdapter {
     }
 
     fn text_overflow(&self, turn: u32, delta: &ModelText, text: &ModelText) {
+        if let Notes::Card(steps) = &self.counters.notes {
+            steps.send_if_modified(Steps::model_activity);
+        }
         self.text.send_if_modified(|stream| {
             let live_answer = self.counters.live_answer;
             if stream.card.is_none() && !live_answer {

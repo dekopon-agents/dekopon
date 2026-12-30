@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use dekopon_agent::{
     BrokerLeg,
@@ -11,7 +14,7 @@ use dekopon_process::SubagentReport;
 use dekopon_shell::CapabilityInvoker as _;
 
 use super::{ChildRefusal, HelperId, ModelFailure, Subagent};
-use crate::progress::Tally;
+use crate::progress::{HelperProgress, ProgressAdapter, Tally};
 
 pub(crate) fn subagent_span(
     agent: &dekopon_core::AgentId,
@@ -110,17 +113,41 @@ impl<'a> Ending<'a> {
 }
 
 pub(super) struct Started {
+    helper: (HelperId, u64),
+    progress: Weak<ProgressAdapter>,
     tally: Arc<Tally>,
     effort: &'static str,
     messaging: bool,
 }
 
+impl Drop for Started {
+    fn drop(&mut self) {
+        self.progress(HelperProgress::Ended);
+    }
+}
+
 impl Started {
-    pub(super) fn new(tally: Arc<Tally>, effort: Option<Effort>, leg: &BrokerLeg) -> Self {
-        Self {
+    pub(super) fn new(
+        helper: (HelperId, u64),
+        progress: Weak<ProgressAdapter>,
+        tally: Arc<Tally>,
+        effort: Option<Effort>,
+        leg: &BrokerLeg,
+    ) -> Self {
+        let started = Self {
+            helper,
+            progress,
             tally,
             effort: effort.map_or("default", Effort::label),
             messaging: leg.is_granted(MESSAGE_CAPABILITY),
+        };
+        started.progress(HelperProgress::Started);
+        started
+    }
+
+    pub(super) fn progress(&self, event: HelperProgress) {
+        if let Some(progress) = self.progress.upgrade() {
+            progress.helper(self.helper, event);
         }
     }
 
@@ -136,6 +163,12 @@ impl Started {
         elapsed: Duration,
     ) {
         let ending = Ending::of(outcome);
+        let completed = outcome.as_ref().is_ok_and(|result| result.limit.is_none());
+        self.progress(if completed {
+            HelperProgress::Ended
+        } else {
+            HelperProgress::Unfinished
+        });
         let usage = self.tally.usage();
         tracing::Span::current().record("subagent.elapsed_ms", elapsed.as_millis() as u64);
         let failures = child.notes.lock().failures.summary();
@@ -226,9 +259,7 @@ impl Started {
                 text: line,
                 reason: reason.into(),
             },
-            None if outcome.as_ref().is_ok_and(|result| result.limit.is_none()) => {
-                SubagentReport::Completed(line)
-            }
+            None if completed => SubagentReport::Completed(line),
             None => SubagentReport::Interrupted(line),
         });
     }

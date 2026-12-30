@@ -73,6 +73,12 @@ pub(crate) fn step_count(steps: usize) -> Option<String> {
     }
 }
 
+pub(crate) enum HelperProgress {
+    Started,
+    Ended,
+    Unfinished,
+}
+
 pub(crate) fn switch(to: &str, from: &str) -> String {
     format!("{to} (switched from {from})")
 }
@@ -322,7 +328,8 @@ impl Visibility {
 
     fn card_start(self) -> Option<CardStart> {
         match self {
-            Self::Normal | Self::FollowWork => Some(CardStart::Step),
+            Self::Normal => Some(CardStart::Step),
+            Self::FollowWork => Some(CardStart::Work),
             Self::FollowCard | Self::QuietFollowCard => Some(CardStart::Note),
             Self::Quiet | Self::FollowActivity | Self::QuietFollowWork => None,
         }
@@ -401,7 +408,9 @@ impl ProgressPolicy {
                     && inputs.driver.slack().is_some()
                     && let Some(start) = inputs.visibility.card_start() =>
             {
-                Notes::Card(watch::channel(Steps::new(inputs.detail, start)).0)
+                Notes::Card(
+                    watch::channel(Steps::new(inputs.detail, start, inputs.turn.resumes())).0,
+                )
             }
             ProgressSurface::Card => Notes::Hidden,
             ProgressSurface::Off if inputs.driver.slack().is_some() => {

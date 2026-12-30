@@ -78,7 +78,7 @@ impl Posted {
         self.dirty |= self.retry != until && matches!(self.list, List::Cards(_));
         self.retry = until;
     }
-    fn next(&self, chat: &Chat) -> Option<Instant> {
+    pub fn next(&self, chat: &Chat) -> Option<Instant> {
         if self.pace.given_up() || chat.inputs.target.is_none() {
             return None;
         }
@@ -95,7 +95,7 @@ impl Posted {
             }
             List::Cards(steps) => {
                 let steps = steps.borrow();
-                if steps.cards() == 0 {
+                if steps.cards() == 0 && self.messages.is_empty() {
                     return None;
                 }
                 let every = self
@@ -114,23 +114,15 @@ impl Posted {
         };
         Some(self.pace.next(every))
     }
-    pub async fn ready(&mut self, chat: &Chat) {
-        loop {
-            let next = self.next(chat);
-            tokio::select! {
-                biased;
-                () = due(next) => return,
-                changed = async {
-                    match &mut self.list {
-                        List::Hidden => std::future::pending().await,
-                        List::Checklist(plan) => plan.changed().await,
-                        List::Cards(steps) => steps.changed().await,
-                    }
-                } => match changed {
-                    Ok(()) => self.dirty = true,
-                    Err(_closed) => return std::future::pending().await,
-                },
-            }
+    pub async fn changed(&mut self) {
+        let changed = match &mut self.list {
+            List::Hidden => std::future::pending().await,
+            List::Checklist(plan) => plan.changed().await,
+            List::Cards(steps) => steps.changed().await,
+        };
+        match changed {
+            Ok(()) => self.dirty = true,
+            Err(_closed) => std::future::pending().await,
         }
     }
     fn text(
@@ -155,7 +147,7 @@ impl Posted {
                         plan.answered();
                         plan.stop();
                     }
-                    Phase::Stopped => plan.stop(),
+                    Phase::Stopped | Phase::Interrupted => plan.stop(),
                     Phase::Working | Phase::Retrying(_) => {}
                 }
                 Some(ProgressText::Plan {
@@ -167,7 +159,7 @@ impl Posted {
             List::Checklist(_) => None,
             List::Cards(steps) => {
                 let steps = steps.borrow();
-                if index >= steps.cards() {
+                if index >= steps.cards().max(self.messages.len()) {
                     return None;
                 }
                 let card = steps.card(index, phase);
@@ -194,7 +186,9 @@ impl Posted {
             if let Some((message, _)) = self.messages.get(index) {
                 match phase {
                     Phase::Working | Phase::Retrying(_) => slack.edit(message, &text).await?,
-                    Phase::Stopped | Phase::Finished => slack.settle(message, &text).await?,
+                    Phase::Stopped | Phase::Interrupted | Phase::Finished => {
+                        slack.settle(message, &text).await?
+                    }
                 }
                 Ok(None)
             } else {
@@ -309,7 +303,7 @@ impl Posted {
                 }
                 return;
             }
-            List::Cards(steps) => steps.borrow().cards(),
+            List::Cards(steps) => steps.borrow().cards().max(self.messages.len()),
         };
         let Some(phase) = ending else {
             for (message, _) in &self.messages {
