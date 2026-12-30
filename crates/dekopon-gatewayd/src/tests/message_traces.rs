@@ -3,13 +3,22 @@ use super::*;
 #[test]
 fn conversation_ids_separate_private_histories_and_skip_refused_turns() {
     let other = "drn:tel:number::16035550100";
+    let journal = temporary();
     let spans = Messages::of(traced(async {
         let directory = temporary();
         let mut replies = listings(2, &["cli-probe.upper"]);
         replies.extend(listings(1, &[]));
         let (broker, _) = stub_broker(directory.path(), replies).await;
-        let models = ModelScript::new([answer("first"), answer("second")]);
-        let runner = runner(broker, models, 4);
+        let vendor = memory::vendor(vec![
+            memory::router_answer("first"),
+            memory::router_answer("second"),
+        ])
+        .await;
+        let runner = journaled_runner(
+            broker,
+            Arc::new(memory::Router::new(&vendor)),
+            journal.path(),
+        );
         let driver = Arc::new(RecordingDriver::default());
         for sender in [SUBJECT, other, SUBJECT] {
             run_settled(
@@ -22,14 +31,24 @@ fn conversation_ids_separate_private_histories_and_skip_refused_turns() {
         }
         assert_eq!(driver.replies(), ["first", "second", UNAUTHORIZED_REPLY]);
     }));
-    let ids = spans
-        .named("gateway.session")
-        .into_iter()
-        .map(|span| attribute(span, "gen_ai.conversation.id"))
-        .collect::<Vec<_>>();
-    let stem = |sender| private_conversation_key("dev", "dev", sender).journal_stem();
-    assert_eq!(ids, [Some(stem(SUBJECT)), Some(stem(other)), None]);
-    assert_ne!(ids[0], ids[1]);
+    let sessions = spans.named("gateway.session");
+    let calls = spans.named("model.complete");
+    assert_eq!(sessions.len(), 3);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(attribute(sessions[2], "gen_ai.conversation.id"), None);
+    let stems = [SUBJECT, other]
+        .map(|sender| private_conversation_key("dev", "dev", sender).journal_stem());
+    assert_ne!(stems[0], stems[1]);
+    for ((session, call), stem) in sessions.into_iter().zip(calls).zip(stems) {
+        let path = journal.path().join(&stem).with_extension("jsonl");
+        assert_eq!(journal_records(&path).len(), 1);
+        for span in [session, call] {
+            assert_eq!(
+                attribute(span, "gen_ai.conversation.id").as_deref(),
+                Some(stem.as_str())
+            );
+        }
+    }
 }
 
 #[test]
