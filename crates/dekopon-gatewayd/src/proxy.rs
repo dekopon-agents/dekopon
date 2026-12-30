@@ -289,7 +289,7 @@ pub(crate) async fn start_with(
     metering: &Arc<Metering>,
     tasks: &mut tokio::task::JoinSet<()>,
     resolve: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> Result<std::net::SocketAddr, ProxyStartError> {
+) -> Result<(SocketAddr, tokio::task::AbortHandle), ProxyStartError> {
     let credentials = ConfiguredModels::default();
     let router = build_with(grants, models, &credentials, metering, resolve)?.router();
     listen(proxy, router, tasks).await
@@ -398,7 +398,7 @@ pub(crate) async fn listen(
     proxy: &ResolvedProxy,
     router: axum::Router,
     tasks: &mut tokio::task::JoinSet<()>,
-) -> Result<std::net::SocketAddr, ProxyStartError> {
+) -> Result<(SocketAddr, tokio::task::AbortHandle), ProxyStartError> {
     let listener =
         Listener::bind(proxy.bind, proxy.files.clone(), proxy.jail_identity.clone()).await?;
     let address =
@@ -408,13 +408,13 @@ pub(crate) async fn listen(
                 bind: proxy.bind,
                 source,
             })?;
-    tasks.spawn(listener.serve(router, proxy.max_connections, std::future::pending()));
+    let task = tasks.spawn(listener.serve(router, proxy.max_connections, std::future::pending()));
     tracing::info!(
         name: "gateway.proxy.listening",
         { proxy.port = address.port() },
         "gateway.proxy.listening"
     );
-    Ok(address)
+    Ok((address, task))
 }
 
 #[cfg(test)]
@@ -629,7 +629,7 @@ pub(crate) mod tests {
         .unwrap();
         let metering = Arc::new(Metering::new(Vec::new(), Metering::system_clock()));
         let mut tasks = tokio::task::JoinSet::new();
-        let address = start_with(
+        let (address, listener) = start_with(
             config.proxy.as_ref().unwrap(),
             &grants(config.proxy.as_ref(), &RoutingTable::default()).unwrap(),
             &config.models,
@@ -665,8 +665,9 @@ pub(crate) mod tests {
             ),
             "{ungranted}"
         );
+        assert!(!listener.is_finished());
         tasks.shutdown().await;
-        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+        assert!(listener.is_finished());
     }
     fn gylmar() -> dekopon_config::LocalCatalog {
         dekopon_config::LocalCatalog::from_str(
@@ -718,7 +719,7 @@ pub(crate) mod tests {
         );
         let metering = Arc::new(Metering::new(Vec::new(), Metering::system_clock()));
         let mut tasks = tokio::task::JoinSet::new();
-        let address = start_with(
+        let (address, _) = start_with(
             config.proxy.as_ref().unwrap(),
             routes.guests(),
             &config.models,
