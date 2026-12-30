@@ -460,9 +460,11 @@ impl ProgressPolicy {
         let chat = Arc::new(Chat::new(inputs, counters));
         let mut worker = JoinSet::new();
         let turn = Arc::clone(&chat);
+        let tally = Arc::clone(&adapter.tally);
         worker.spawn(
             async move {
-                let delivered = turn::run(&turn, events_rx, text_rx, terminal_rx, sign).await;
+                let delivered =
+                    turn::run(&turn, &tally, events_rx, text_rx, terminal_rx, sign).await;
                 turn.calls.record_skips();
                 delivered
             }

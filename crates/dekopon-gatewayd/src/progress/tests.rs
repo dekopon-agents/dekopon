@@ -3740,7 +3740,8 @@ async fn an_idle_turn_wakes_at_most_twice_in_fifteen_seconds() {
     let polls = Arc::new(AtomicU32::new(0));
     let count = Arc::clone(&polls);
     let worker = tokio::spawn(async move {
-        let run = super::turn::run(&chat, rx, text_rx, done, None);
+        let tally = super::Tally::default();
+        let run = super::turn::run(&chat, &tally, rx, text_rx, done, None);
         tokio::pin!(run);
         std::future::poll_fn(|cx| {
             count.fetch_add(1, Ordering::Relaxed);
