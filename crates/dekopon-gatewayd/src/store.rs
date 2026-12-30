@@ -43,6 +43,20 @@ const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const FOLLOW_STOP: &str = "follow-stop/";
 const FIRST_SERVED: &str = "first-served";
 
+#[derive(Default)]
+pub(crate) struct FollowStops(BTreeMap<String, (SystemTime, bool)>);
+
+impl FollowStops {
+    pub(crate) fn covering(&mut self, key: &str, asked: SystemTime) -> Option<SystemTime> {
+        let (at, needed) = self.0.get_mut(key)?;
+        if asked > *at {
+            return None;
+        }
+        *needed = true;
+        Some(*at)
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("a saved helper conversation could not be encoded or decoded")]
@@ -463,27 +477,34 @@ impl DurableStore {
 
     pub(crate) fn recover_follow_stops(
         &self,
-        mut apply: impl FnMut(&str, u64) -> bool,
+        apply: impl FnOnce(&mut FollowStops),
     ) -> Result<(), StoreError> {
-        let mut read = || -> Result<(), StoreError> {
+        let read = || -> Result<(), StoreError> {
             let mut connection = self.connection.lock();
             let prune = !self.has_failed();
             let tx = connection.transaction()?;
             let mut query = tx.prepare("SELECT name, value FROM meta WHERE name GLOB ?1")?;
             let mut rows = query.query([format!("{FOLLOW_STOP}*")])?;
-            let mut stale = Vec::new();
+            let mut stops = FollowStops::default();
             while let Some(row) = rows.next()? {
                 let name: String = row.get(0)?;
-                let at =
+                let nanos =
                     serde_json::from_str(&row.get::<_, String>(1)?).map_err(io::Error::from)?;
-                if !apply(name.trim_start_matches(FOLLOW_STOP), at) && prune {
-                    stale.push(name);
-                }
+                let at = UNIX_EPOCH + Duration::from_nanos(nanos);
+                stops
+                    .0
+                    .insert(name.trim_start_matches(FOLLOW_STOP).to_owned(), (at, false));
             }
             drop(rows);
             drop(query);
-            for name in stale {
-                tx.execute("DELETE FROM meta WHERE name = ?1", [name])?;
+            apply(&mut stops);
+            for (key, (_, needed)) in stops.0 {
+                if prune && !needed {
+                    tx.execute(
+                        "DELETE FROM meta WHERE name = ?1",
+                        [format!("{FOLLOW_STOP}{key}")],
+                    )?;
+                }
             }
             tx.commit()?;
             Ok(())
@@ -906,7 +927,12 @@ fn save_follow_stop(
         "INSERT INTO meta (name, value) VALUES (?1, ?2)
          ON CONFLICT(name) DO UPDATE SET value = excluded.value
          WHERE CAST(meta.value AS INTEGER) < CAST(excluded.value AS INTEGER)",
-        params![format!("{FOLLOW_STOP}{key}"), millis(at).to_string()],
+        params![
+            format!("{FOLLOW_STOP}{key}"),
+            at.duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos())
+                .to_string()
+        ],
     )?;
     Ok(())
 }

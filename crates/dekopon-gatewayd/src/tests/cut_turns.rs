@@ -17,6 +17,19 @@ const BEFORE_ANSWER: &str =
 const GO_ON: &str = "[gateway: go on with the request above.";
 
 impl World {
+    async fn wait_for_stop_commit(&self) {
+        self.until("the silent Stop commits", |world| {
+            let (_snapshot, db) = store_copy(&world.directory.path().join("state"));
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE name GLOB 'follow-stop/*')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        })
+        .await;
+    }
+
     fn rows(&self) -> BTreeMap<String, String> {
         let dir = self.directory.path().join("state");
         if self.config["sessions"]["durable"].is_null() {
@@ -2381,17 +2394,7 @@ async fn a_silent_stop_before_the_first_follow_survives_a_restart() {
                     "reaction": "thumbsdown", "item": {"type": "message", "channel": channel, "ts": ts(&post)}}),
             );
         }
-        world
-            .until("the silent Stop commits", |world| {
-                let (_snapshot, db) = store_copy(&world.directory.path().join("state"));
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM meta WHERE name GLOB 'follow-stop/*')",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap()
-            })
-            .await;
+        world.wait_for_stop_commit().await;
         first.end().await;
         assert_eq!(world.running().len(), 1);
         world.see(|chats| chats.scripted.push_back(script_call("follow stay")));
@@ -2410,25 +2413,33 @@ async fn a_silent_stop_before_the_first_follow_survives_a_restart() {
 
 #[tokio::test]
 async fn a_later_tag_can_follow_after_a_restart_and_retires_the_stop() {
-    let world = World::new().await;
-    let first = world.start().await;
-    let root = world.followed(ROOM).await;
-    world.say(&said(ROOM, Some(&root), COLLEAGUE, "stop"));
-    world.settled().await;
-    world
-        .asleep_in(&said(ROOM, Some(&root), ASKER, "<@U0BOTBOT> watch again"))
-        .await;
-    first.stop().await;
-    let store = durable_store(world.directory.path());
-    assert_eq!(store.meta_for_test("follow-stop/").len(), 1);
-    assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
-    drop(store);
-    let second = world.start().await;
-    world.answers(3).await;
-    second.stop().await;
-    let store = durable_store(world.directory.path());
-    assert!(store.meta_for_test("follow-stop/").is_empty());
-    assert_eq!(store.restore(SystemTime::now()).unwrap().follows.len(), 1);
+    for missed in [false, true] {
+        let world = World::new().await;
+        let first = world.start().await;
+        let root = world.followed(ROOM).await;
+        let stop = said(ROOM, Some(&root), COLLEAGUE, "stop");
+        let later = said(ROOM, Some(&root), ASKER, "<@U0BOTBOT> watch again");
+        if missed {
+            world.script_the_cut();
+            world.lose_connection(Loss::Refreshed, &[stop, later]).await;
+            world.asleep(3).await;
+        } else {
+            world.say(&stop);
+            world.settled().await;
+            world.asleep_in(&later).await;
+        }
+        first.stop().await;
+        let store = durable_store(world.directory.path());
+        assert_eq!(store.meta_for_test("follow-stop/").len(), 1);
+        assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+        drop(store);
+        let second = world.start().await;
+        world.answers(3).await;
+        second.stop().await;
+        let store = durable_store(world.directory.path());
+        assert!(store.meta_for_test("follow-stop/").is_empty());
+        assert_eq!(store.restore(SystemTime::now()).unwrap().follows.len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -2445,11 +2456,9 @@ async fn a_stop_at_the_turn_opening_wins_over_a_late_invitation_and_an_older_sto
         &anchor.agent,
         &anchor.conversation,
     );
-    let began = Duration::from_millis(opening["beganMs"].as_u64().unwrap());
+    let received: SystemTime = serde_json::from_value(opening["receivedAt"].clone()).unwrap();
     let store = durable_store(world.directory.path());
-    store
-        .stop_bids(&key, SystemTime::UNIX_EPOCH + began)
-        .unwrap();
+    store.stop_bids(&key, received).unwrap();
     store.stop_bids(&key, SystemTime::UNIX_EPOCH).unwrap();
     drop(store);
     world.append(&[json!({"mayFollow": "afterAnswer"}), json!({"follow": key})]);
@@ -2461,7 +2470,11 @@ async fn a_stop_at_the_turn_opening_wins_over_a_late_invitation_and_an_older_sto
     assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
     assert_eq!(
         store.meta_for_test("follow-stop/"),
-        [began.as_millis().to_string()]
+        [received
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            .to_string()]
     );
     drop(store);
     assert!(world.running().is_empty());
@@ -2471,4 +2484,104 @@ async fn a_stop_at_the_turn_opening_wins_over_a_late_invitation_and_an_older_sto
             .meta_for_test("follow-stop/")
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn a_redelivered_stop_preserves_a_newer_tag_through_restart() {
+    let world = World::new().await;
+    let seed = world.start().await;
+    let root = world.followed(ROOM).await;
+    seed.stop().await;
+
+    let first = world.start().await;
+    world.caught_up(2).await;
+    world.see(|chats| {
+        chats.refused.insert(
+            ("conversations.info", ROOM),
+            Refusal::Once("internal_error"),
+        )
+    });
+    let stop = said(ROOM, Some(&root), COLLEAGUE, "stop");
+    world.send_event("lost", stop.clone());
+    world
+        .until("the first lookup fails", |world| {
+            world.see(|chats| chats.refused.is_empty())
+        })
+        .await;
+    world
+        .asleep_in(&said(ROOM, Some(&root), ASKER, "<@U0BOTBOT> watch again"))
+        .await;
+    world.say(&stop);
+    world.wait_for_stop_commit().await;
+    first.stop().await;
+    assert_eq!(world.running().len(), 1);
+    let store = durable_store(world.directory.path());
+    assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+    drop(store);
+
+    let second = world.start().await;
+    world.answers(3).await;
+    second.stop().await;
+    in_order(&world.shown(), &["watch again", GO_ON]);
+    let store = durable_store(world.directory.path());
+    assert_eq!(store.restore(SystemTime::now()).unwrap().follows.len(), 1);
+}
+
+#[tokio::test]
+async fn a_waiting_tag_is_answered_without_following_after_a_stop_and_restart() {
+    for (channel, how) in [
+        (ROOM, End::Kill),
+        (PRIVATE, End::Stop),
+        (CHANNEL, End::Kill),
+    ] {
+        let mut world = World::new().await;
+        world.config["routes"][0]["steering"] = json!("queue");
+        world.config["sessions"]["maxConcurrent"] = json!(1);
+        let first = world.begin(how).await;
+        let root = world.followed(channel).await;
+        let post = world.see(|chats| ts(chats.messages.last().unwrap()).to_owned());
+        let thread = Some(root.as_str());
+        let working = if channel == PRIVATE {
+            said(DIRECT, None, ASKER, "hold the only place")
+        } else {
+            said(channel, thread, ASKER, INVITE)
+        };
+        world.asleep_in(&working).await;
+        world.say(&said(
+            channel,
+            thread,
+            COLLEAGUE,
+            "<@U0BOTBOT> waiting here",
+        ));
+        if channel == ROOM {
+            world.say(&said(channel, thread, THIRD, "stop"));
+        } else {
+            world.send_event("leave", json!({"type": "reaction_added", "user": THIRD, "item_user": BOT,
+                "reaction": "thumbsdown", "item": {"type": "message", "channel": channel, "ts": post}}));
+        }
+        world.wait_for_stop_commit().await;
+        first.end().await;
+        assert_eq!(world.running().len(), 1);
+        let second = world.start().await;
+        world.answers(4).await;
+        second.stop().await;
+        assert!(
+            world
+                .turns_since(3)
+                .iter()
+                .any(|turn| turn.contains("waiting here"))
+        );
+        let store = durable_store(world.directory.path());
+        assert!(
+            store.restore(SystemTime::now()).unwrap().follows.is_empty(),
+            "{channel}"
+        );
+        drop(store);
+        world.start().await.stop().await;
+        assert!(
+            durable_store(world.directory.path())
+                .meta_for_test("follow-stop/")
+                .is_empty()
+        );
+    }
 }

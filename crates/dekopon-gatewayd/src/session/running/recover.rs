@@ -456,26 +456,26 @@ impl Start<'_> {
             .collect();
         found.retain(|(file, _, _)| !taken_up.contains(&file.record.name));
         found.sort_by_key(|(_, _, cut)| cut.opening.began_ms);
-        let mut chats = BTreeMap::<_, Vec<_>>::new();
-        for (_, _, cut) in &mut found {
-            let anchor = &cut.opening.anchor;
-            let key = crate::routes::follow_key(
-                anchor.transport.as_str(),
-                &anchor.agent,
-                &anchor.conversation,
-            );
-            chats.entry(key).or_default().push(cut);
-        }
         store
-            .recover_follow_stops(|key, at| {
-                let mut used = false;
-                for cut in chats.remove(key).unwrap_or_default() {
-                    if cut.opening.began_ms <= at {
+            .recover_follow_stops(|stops| {
+                for (_, _, cut) in &mut found {
+                    let anchor = &cut.opening.anchor;
+                    let key = crate::routes::follow_key(
+                        anchor.transport.as_str(),
+                        &anchor.agent,
+                        &anchor.conversation,
+                    );
+                    let asked = cut.opening.received_at.unwrap_or_else(|| cut.began());
+                    if stops.covering(&key, asked).is_some() {
                         cut.take(Line::MayFollow(MayFollow::Stopped));
-                        used = true;
                     }
                 }
-                used
+                for (transport, chat) in marks {
+                    chat.restore_follow_stops(|conversation, asked| {
+                        let route = self.routes.follow_routes(transport, conversation).next()?;
+                        stops.covering(&route.follow_key(conversation), asked)
+                    });
+                }
             })
             .inspect_err(|_| self.folder.leave_files())?;
         turns.cut = found

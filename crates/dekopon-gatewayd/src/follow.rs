@@ -28,6 +28,22 @@ const MAX_TICKETS: usize = 1024;
 pub(crate) const LEAVE: &str = dekopon_agent::BrokerLeg::LEAVE;
 pub(crate) const STAY: &str = dekopon_agent::BrokerLeg::STAY;
 
+pub(crate) fn receipt_time(received: tokio::time::Instant) -> SystemTime {
+    SystemTime::now()
+        .checked_sub(received.elapsed())
+        .unwrap_or(UNIX_EPOCH)
+}
+
+pub(crate) fn message_time(message: &InboundMessage) -> SystemTime {
+    // All lines read in one catch-up share a receipt, so order them by their original timestamps.
+    if message.tracking.missed().is_some()
+        && let Some(sent) = message.tracking.line().and_then(|line| line.sent())
+    {
+        return sent;
+    }
+    receipt_time(message.received_at)
+}
+
 pub(crate) struct Overheard<'a>(pub &'a InboundMessage);
 
 impl Arrival for Overheard<'_> {
@@ -646,11 +662,16 @@ impl FollowTable {
     }
 
     pub(crate) fn suspend(&self, key: &str) -> bool {
-        self.suspend_if(key, |_| true)
+        self.suspend_if(key, None, |_| true)
     }
 
+    #[cfg(test)]
     pub(crate) fn suspend_invitation(&self, key: &str, invitation: u64) -> bool {
-        self.suspend_if(key, |entry| {
+        self.suspend_invitation_at(key, invitation, SystemTime::now())
+    }
+
+    pub(crate) fn suspend_invitation_at(&self, key: &str, invitation: u64, at: SystemTime) -> bool {
+        self.suspend_if(key, Some(at), |entry| {
             if entry.invitation.0 == invitation {
                 entry.cancel.cancel();
                 true
@@ -661,10 +682,15 @@ impl FollowTable {
     }
 
     pub(crate) fn suspend_lapsed(&self, key: &str, now: SystemTime) -> bool {
-        self.suspend_if(key, |entry| entry.marker.until_ms <= millis(now))
+        self.suspend_if(key, None, |entry| entry.marker.until_ms <= millis(now))
     }
 
-    fn suspend_if(&self, key: &str, eligible: impl FnOnce(&Marked) -> bool) -> bool {
+    fn suspend_if(
+        &self,
+        key: &str,
+        stopped_at: Option<SystemTime>,
+        eligible: impl FnOnce(&Marked) -> bool,
+    ) -> bool {
         let mut leaving = self.leaving.lock();
         let mut resident = self.resident.lock();
         if !resident.get(key).is_some_and(eligible) {
@@ -678,7 +704,7 @@ impl FollowTable {
             Leaving {
                 invitation: marked.invitation,
                 home: marked.home,
-                stopped_at: marked.signal.is_cancelled().then(SystemTime::now),
+                stopped_at,
                 save: Save::Running(watch::Sender::new(())),
             },
         );

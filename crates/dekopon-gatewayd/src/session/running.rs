@@ -191,6 +191,8 @@ pub(super) struct Opening {
     pub(super) began_ms: u64,
     pub(super) origin: Origin,
     pub(super) model: ModelKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    received_at: Option<SystemTime>,
     #[serde(default)]
     pub(super) room: SlackRoom,
     #[serde(default)]
@@ -1037,6 +1039,9 @@ impl Opening {
         let anchor = Anchor::for_job(message, route)?;
         Some(Self {
             began_ms: journal::millis(SystemTime::now()),
+            received_at: route
+                .supports_follow(&message.conversation)
+                .then(|| crate::follow::message_time(message)),
             origin: Origin::of(route, message),
             model: route_model_key(&route.model),
             room: anchor.room(),

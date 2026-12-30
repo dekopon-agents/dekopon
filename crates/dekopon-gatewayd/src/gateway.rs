@@ -108,6 +108,7 @@ pub(crate) struct StopEffects {
     retired: jobs::Retire,
     edits: Vec<serde_json::Value>,
     leave: Option<Leave>,
+    waiting: Option<Arc<transport::marks::Marks>>,
     pub(crate) saving: watch::Sender<()>,
     line: Option<Arc<transport::marks::Line>>,
 }
@@ -118,6 +119,7 @@ impl StopEffects {
             retired: jobs::Retire::default(),
             edits: Vec::new(),
             leave: None,
+            waiting: None,
             saving: watch::Sender::new(()),
             line,
         }
@@ -140,6 +142,12 @@ impl StopEffects {
         }
         let write = offload(move || {
             drop(self.retired);
+            // A queued request has no turn file. Its read-back mark must survive a kill at commit.
+            if let Some(marks) = self.waiting {
+                match marks.flush() {
+                    Ok(()) | Err(StoreFailed) => {}
+                }
+            }
             if let Some(leave) = self.leave {
                 leave.persist();
             }
@@ -1462,6 +1470,7 @@ impl Gateway {
             .filter(|route| route.supports_follow(&message.conversation));
         if let Some(cause) = stop {
             let mut effects = StopEffects::new(message.tracking.line());
+            let stopped_at = follow::message_time(&message);
             let mut room_stop = false;
             let mut for_chat = false;
             if let Some(route) = followable {
@@ -1472,10 +1481,10 @@ impl Gateway {
                     route,
                     message.transport_kind,
                     &message.conversation,
-                    message.received_at,
+                    (message.received_at, stopped_at),
                 );
                 if room_stop {
-                    for_chat = self.stop_follow(&mut effects, route, &message, cause);
+                    for_chat = self.stop_follow(&mut effects, route, &message, cause, stopped_at);
                 }
             }
             let opens_thread = match cause {
@@ -1503,7 +1512,7 @@ impl Gateway {
             };
             let stopped = self.stop(&request, scope, &mut effects);
             if let Some(route) = followable.filter(|_| !room_stop) {
-                for_chat = self.stop_follow(&mut effects, route, &message, cause);
+                for_chat = self.stop_follow(&mut effects, route, &message, cause, stopped_at);
             }
             let transport = &request.transport;
             if !missed && main_box {
@@ -1819,7 +1828,7 @@ impl Gateway {
         route: &crate::routes::BoundRoute,
         kind: ChatTransportKind,
         conversation: &Conversation,
-        received_at: tokio::time::Instant,
+        (received_at, stopped_at): (tokio::time::Instant, SystemTime),
     ) {
         if self
             .runner
@@ -1827,11 +1836,16 @@ impl Gateway {
             .stop_bids((&route.transport, kind), conversation, received_at)
             && let Some(table) = &self.runner.follow
         {
+            effects.waiting = self
+                .drivers
+                .get(&route.transport)
+                .and_then(|driver| driver.catchup_marks())
+                .cloned();
             effects.leave = Some(Leave {
                 table: Arc::clone(table),
                 key: route.follow_key(conversation),
                 route: route.route_index,
-                target: LeaveAction::Bids(SystemTime::now()),
+                target: LeaveAction::Bids(stopped_at),
             });
         }
     }
@@ -1842,6 +1856,7 @@ impl Gateway {
         route: &crate::routes::BoundRoute,
         message: &InboundMessage,
         cause: follow::LeaveCause,
+        stopped_at: SystemTime,
     ) -> bool {
         match self.follow_at_stop(&route.follow_key(&message.conversation), message) {
             FollowAtStop::Absent => false,
@@ -1852,7 +1867,7 @@ impl Gateway {
                     route,
                     &message.conversation,
                     &message.subject,
-                    (invitation, cause),
+                    (invitation, cause, stopped_at),
                 );
                 true
             }
@@ -1868,6 +1883,7 @@ impl Gateway {
         received_at: tokio::time::Instant,
     ) {
         let generation = self.active.load();
+        let stopped_at = follow::receipt_time(received_at);
         for route in generation.routes.follow_routes(transport, conversation) {
             let mut effects = StopEffects::new(None);
             self.stop_bids(
@@ -1875,7 +1891,7 @@ impl Gateway {
                 route,
                 ChatTransportKind::Slack,
                 conversation,
-                received_at,
+                (received_at, stopped_at),
             );
             let invitation = invitation.or_else(|| {
                 let (invitation, since) = self
@@ -1886,7 +1902,7 @@ impl Gateway {
                 (since <= received_at).then_some(invitation)
             });
             if let Some(invitation) = invitation {
-                let ended = (invitation, follow::LeaveCause::Reaction);
+                let ended = (invitation, follow::LeaveCause::Reaction, stopped_at);
                 self.stop_group_follow(&mut effects, route, conversation, subject, ended);
             }
             if let Some(done) = effects.finish() {
@@ -1901,7 +1917,7 @@ impl Gateway {
         route: &crate::routes::BoundRoute,
         conversation: &Conversation,
         subject: &dekopon_core::AttestedSubject,
-        (invitation, cause): (u64, follow::LeaveCause),
+        (invitation, cause, stopped_at): (u64, follow::LeaveCause, SystemTime),
     ) {
         let Some(table) = self.runner.follow.as_ref() else {
             return;
@@ -1913,10 +1929,13 @@ impl Gateway {
             subject: subject.name().canonical(),
             via: dekopon_agent::CancelVia::StopReply,
         };
-        let Some(untold) =
-            self.runner
-                .end_invitation(table, &key, invitation, &request, &effects.saving)
-        else {
+        let Some(untold) = self.runner.end_invitation(
+            table,
+            (&key, invitation),
+            stopped_at,
+            &request,
+            &effects.saving,
+        ) else {
             return;
         };
         effects

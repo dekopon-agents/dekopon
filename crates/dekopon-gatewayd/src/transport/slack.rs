@@ -1250,7 +1250,7 @@ impl SlackChannelKind {
         }
     }
 
-    const fn conversation_kind(self, threaded: bool) -> ConversationKind {
+    pub(super) const fn conversation_kind(self, threaded: bool) -> ConversationKind {
         match (self, threaded) {
             (Self::Im, _) => ConversationKind::DirectMessage,
             (Self::Mpim, _) => ConversationKind::GroupDirectMessage,

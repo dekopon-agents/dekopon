@@ -834,7 +834,15 @@ impl Bid {
             return Self::Nothing;
         }
         match &message.message_id {
-            MessageId::Native(_) | MessageId::QuestionAnswer(_) if stop.is_some() => Self::Stopped,
+            MessageId::Native(_) | MessageId::QuestionAnswer(_)
+                if stop.is_some()
+                    || message
+                        .tracking
+                        .line()
+                        .is_some_and(|line| line.follow_stopped()) =>
+            {
+                Self::Stopped
+            }
             MessageId::Native(_)
                 if message.addressed == Some(true) && message.trigger_instructions.is_none() =>
             {
@@ -2793,13 +2801,13 @@ impl SessionRunner {
     pub(crate) fn end_invitation(
         &self,
         table: &crate::follow::FollowTable,
-        key: &str,
-        invitation: u64,
+        (key, invitation): (&str, u64),
+        stopped_at: SystemTime,
         stop: &CancelRequest,
         saving: &watch::Sender<()>,
     ) -> Option<crate::jobs::UntoldStops> {
         // The invitation goes first: once it's gone its turns start no more jobs, so the jobs found next are all of them.
-        if !table.suspend_invitation(key, invitation) {
+        if !table.suspend_invitation_at(key, invitation, stopped_at) {
             return None;
         }
         self.gate.stop_invitation(key, invitation, stop, saving);
@@ -7495,8 +7503,13 @@ async fn session_turn(
             };
             let saving = watch::Sender::new(());
             if let Some(id) = invited
-                && let Some(stopped) =
-                    runner.end_invitation(&table, &key, id, &CancelRequest::of(message), &saving)
+                && let Some(stopped) = runner.end_invitation(
+                    &table,
+                    (&key, id),
+                    SystemTime::now(),
+                    &CancelRequest::of(message),
+                    &saving,
+                )
             {
                 running::in_file(move || drop(stopped)).await;
                 release_thread_ownership(runner, message).await;
