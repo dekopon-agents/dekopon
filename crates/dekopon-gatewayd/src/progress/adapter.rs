@@ -145,6 +145,18 @@ impl ProgressAdapter {
         self.models.lock().meter = Some(Meter::new(footer));
     }
 
+    pub(crate) fn admitted(&self) {
+        if let Notes::Card(steps) = &self.counters.notes {
+            let switch = self
+                .models
+                .lock()
+                .switched
+                .as_ref()
+                .map(|change| super::switch(&change.to, &change.from));
+            steps.send_modify(|steps| steps.admitted(switch));
+        }
+    }
+
     pub(crate) fn attempt(
         &self,
         outcome: dekopon_model::inference::AttemptOutcome,
@@ -152,6 +164,9 @@ impl ProgressAdapter {
         wait: Option<std::time::Duration>,
         effort: Option<dekopon_core::Effort>,
     ) {
+        if let Notes::Card(steps) = &self.counters.notes {
+            steps.send_if_modified(Steps::end_attempt);
+        }
         if let Some(meter) = &mut self.models.lock().meter {
             meter.attempt(outcome, timing, wait, effort);
         } else {
@@ -171,16 +186,17 @@ impl ProgressAdapter {
         }
     }
 
-    pub(crate) fn helper(&self, progress: super::HelperProgress) {
+    pub(crate) fn helper(
+        &self,
+        helper: (crate::children::HelperId, u64),
+        progress: super::HelperProgress,
+    ) {
         if let Notes::Card(steps) = &self.counters.notes {
-            steps.send_modify(|steps| steps.helper(progress));
+            steps.send_if_modified(|steps| steps.helper(helper, progress));
         }
     }
 
     pub(crate) fn switched(&self, from: &str, to: &str) {
-        if let Notes::Card(steps) = &self.counters.notes {
-            steps.send_modify(|steps| steps.switched(super::switch(to, from)));
-        }
         self.models.lock().switched = Some(Switch {
             from: from.to_owned(),
             to: to.to_owned(),

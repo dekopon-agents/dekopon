@@ -682,6 +682,7 @@ async fn stopping_the_turn_never_tries_the_next_model() {
 
 #[tokio::test]
 async fn failover_never_bypasses_the_local_budget() {
+    use super::slack_removals::{Reply, ScriptedSlack, target};
     use dekopon_model_token_governor::{Budget, MeterSpec, Metering, Tokens, UnixMillis};
 
     for (model, requests) in [("first", 0), ("second", 1)] {
@@ -697,7 +698,7 @@ async fn failover_never_bypasses_the_local_budget() {
             .as_array_mut()
             .unwrap()
             .push(json!({"model":"first"}));
-        let route = chain(config);
+        let mut route = chain(config);
         let budget = Budget::new(
             route.agent.clone(),
             Some(BTreeSet::from([model.to_owned()])),
@@ -709,17 +710,30 @@ async fn failover_never_bypasses_the_local_budget() {
         );
         Arc::get_mut(&mut runner).unwrap().metering =
             Arc::new(Metering::new(vec![budget], Metering::system_clock()));
-        let driver = Arc::new(RecordingDriver::default());
-        turn(
-            &runner,
-            &route,
-            message("question"),
-            Arc::clone(&driver) as Arc<dyn ChatDriver>,
-        )
-        .await;
+        let mut inbound = owned_slack_message("Review", false);
+        inbound.liveness = Some(target("c0123abc"));
+        route.indicators.insert(
+            inbound.conversation.kind,
+            super::slack_card::liveness_with(ProgressSurface::Card),
+        );
+        let http = ScriptedSlack::start(|_, _| Reply::Taken);
+        turn(&runner, &route, inbound, slack(&http.base).driver()).await;
         assert_eq!(script.builds(), requests + 1);
         assert_eq!(script.requests(), requests);
-        assert!(driver.replies()[0].contains("10-token budget"));
+        assert!(
+            http.calls
+                .lock()
+                .iter()
+                .all(|(_, body)| !body.to_string().contains("switched"))
+        );
+        let thread = http.thread();
+        assert_eq!(thread.len(), 1, "{thread:?}");
+        assert!(
+            thread[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("10-token budget")
+        );
     }
 }
 
@@ -1185,16 +1199,30 @@ async fn the_card_names_the_model_that_took_over_after_retries() {
             serde_json::from_str::<Value>(&body).unwrap()["model"],
             expected
         );
-        if index == 0 {
-            pass(Duration::from_secs(15)).await;
-            http.reached("chat.postMessage", 1).await;
-            let post = &http.of("chat.postMessage")[0];
+        if index == 1 {
+            pass(Duration::from_secs(14)).await;
+            settle().await;
+            assert!(http.of("chat.postMessage").is_empty());
+            pass(Duration::from_secs(1)).await;
+            settle().await;
+            let posts = http.of("chat.postMessage");
+            assert_eq!(posts.len(), 1, "{posts:?}");
+            let title = posts[0]["blocks"][0]["title"].as_str().unwrap();
             assert!(
-                post["text"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("Waiting for model")
+                title.starts_with("Waiting for model · ") && title.ends_with('s'),
+                "{title}"
             );
+        }
+        if index == 2 {
+            let thread = http.thread();
+            let title = thread[0]["blocks"][0]["title"].as_str().unwrap();
+            assert!(title.contains("Retrying"), "{title}");
+            pass(Duration::from_secs(15)).await;
+            settle().await;
+            let thread = http.thread();
+            assert_eq!(thread.len(), 1);
+            let title = thread[0]["blocks"][0]["title"].as_str().unwrap();
+            assert!(title.starts_with("Waiting for model · "), "{title}");
         }
         let reply = if expected == "second" {
             pass(Duration::from_secs(4)).await;

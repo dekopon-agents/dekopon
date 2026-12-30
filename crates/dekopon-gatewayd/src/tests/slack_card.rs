@@ -1973,6 +1973,7 @@ async fn silence_cannot_open_deferred_cards_or_turn_a_tool_or_stream_into_a_mode
             ProgressDetail::Plain,
         );
         job.sink.emit(ProgressEvent::ModelTurn { turn: 1, of: 4 });
+        job.sink.admitted();
         settle().await;
         pass(CLOCK).await;
         settle().await;
@@ -1983,6 +1984,7 @@ async fn silence_cannot_open_deferred_cards_or_turn_a_tool_or_stream_into_a_mode
     let slack = taken();
     let job = Job::start(&slack);
     job.sink.emit(ProgressEvent::ModelTurn { turn: 1, of: 4 });
+    job.sink.admitted();
     settle().await;
     pass(Duration::from_secs(10)).await;
     job.sink.emit(ProgressEvent::TextDelta {
@@ -2017,12 +2019,39 @@ async fn silence_cannot_open_deferred_cards_or_turn_a_tool_or_stream_into_a_mode
 
 #[tokio::test]
 async fn a_dropped_helper_request_leaves_no_running_helper_or_guessed_outcome() {
-    use crate::children::tests::{Fixture, claim, direct, task};
+    helper_card(Ending::Dropped).await;
+}
+
+#[tokio::test]
+async fn a_closed_card_omits_helpers_still_running_on_answer_stop_or_restart() {
+    for ending in [Ending::Answer, Ending::Stop, Ending::Restart] {
+        helper_card(ending).await;
+    }
+}
+
+#[tokio::test]
+async fn a_helper_result_replaces_the_running_count_before_the_last_reference_drops() {
+    for ending in [Ending::Reported, Ending::Completed] {
+        helper_card(ending).await;
+    }
+}
+
+enum Ending {
+    Answer,
+    Stop,
+    Restart,
+    Dropped,
+    Reported,
+    Completed,
+}
+
+async fn helper_card(ending: Ending) {
+    use crate::children::tests::{Fixture, claim, direct, follow_up, task};
     use dekopon_broker_protocol::ChatTransportKind;
 
     let fixture = Fixture::new(false, Vec::new(), 1).await;
     let slack = taken();
-    let job = Job::start(&slack);
+    let mut job = Job::start(&slack);
     let registration = fixture.register(
         &claim("writer", ChatTransportKind::Local, direct("second"), None),
         &fixture.tree(Duration::from_secs(60)),
@@ -2033,7 +2062,20 @@ async fn a_dropped_helper_request_leaves_no_running_helper_or_guessed_outcome() 
     Arc::get_mut(&mut Arc::make_mut(origin).turn)
         .unwrap()
         .progress = Arc::downgrade(&job.sink);
-    let mut run = Box::pin(fixture.children.run(parent, "local-qwen", task("[wait]")));
+    fixture
+        .broker
+        .messaging
+        .store(true, std::sync::atomic::Ordering::Release);
+    let request = if matches!(ending, Ending::Completed) {
+        "[pause]"
+    } else {
+        "[wait]"
+    };
+    let mut run = Box::pin(
+        fixture
+            .children
+            .run(Arc::clone(&parent), "local-qwen", task(request)),
+    );
     tokio::select! {
         outcome = &mut run => panic!("helper ended early: {outcome:?}"),
         () = fixture.script.entered() => {}
@@ -2041,9 +2083,66 @@ async fn a_dropped_helper_request_leaves_no_running_helper_or_guessed_outcome() 
     job.begin("Reviewing").await;
     slack.reached("chat.postMessage", 1).await;
     assert!(title(&last(&slack, "chat.postMessage")).ends_with("Helpers: 1 running"));
-    drop(run);
-    fixture.drain().await;
-    assert!(fixture.script.stopped());
-    job.answer().await;
-    assert!(title(&last(&slack, "chat.update")).ends_with("Helpers: 0 running"));
+    settle().await;
+    let child = fixture.live.histories.only_live_child();
+    match ending {
+        Ending::Dropped | Ending::Reported | Ending::Completed => {
+            let expected = if matches!(ending, Ending::Reported) {
+                assert!(child.stop());
+                assert!(matches!(
+                    run.as_mut().await,
+                    Err(crate::children::ChildRefusal::Stopped(_))
+                ));
+                "Helpers: 0 running, 1 did not finish"
+            } else {
+                if matches!(ending, Ending::Completed) {
+                    fixture.script.release.notify_one();
+                    assert_eq!(run.as_mut().await.unwrap(), "first");
+                }
+                "Helpers: 0 running"
+            };
+            drop(run);
+            fixture.drain().await;
+            pass(Duration::from_secs(4)).await;
+            settle().await;
+            let edit = last(&slack, "chat.update");
+            assert!(title(&edit).ends_with(expected), "{edit}");
+            if matches!(ending, Ending::Reported) {
+                let resume = follow_up(&fixture, &parent, child.id);
+                let result = fixture
+                    .children
+                    .run(parent, "local-qwen", resume)
+                    .await
+                    .unwrap();
+                assert_eq!(result, "child answer");
+                fixture.drain().await;
+            }
+            drop(child);
+            job.answer().await;
+            assert!(!title(&last(&slack, "chat.update")).contains("Helpers:"));
+        }
+        Ending::Answer | Ending::Stop | Ending::Restart => {
+            if matches!(ending, Ending::Answer) {
+                job.answer().await;
+            } else {
+                let by = if matches!(ending, Ending::Restart) {
+                    CancelSource::Restart
+                } else {
+                    CancelSource::User {
+                        via: CancelVia::NativeStop,
+                    }
+                };
+                assert!(job.cancellation.cancel(by));
+                job.policy.terminal(Terminal::Silent).await;
+            }
+            let edit = last(&slack, "chat.update");
+            assert!(!title(&edit).contains("Helpers:"), "{edit}");
+            drop(run);
+            fixture.drain().await;
+        }
+    }
+    assert_eq!(
+        fixture.script.stopped(),
+        !matches!(ending, Ending::Completed)
+    );
 }

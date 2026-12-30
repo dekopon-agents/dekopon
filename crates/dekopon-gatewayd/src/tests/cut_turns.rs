@@ -352,6 +352,30 @@ async fn an_unconfirmed_restart_notice_is_still_owed() {
 }
 
 #[tokio::test]
+async fn a_refused_continuation_never_announces_pickup() {
+    let mut world = World::new().await;
+    world.config["routes"][0]["indicators"] = json!({"progress":"card"});
+    world
+        .cut_in(End::Stop, &said(DIRECT, None, ASKER, "Review"))
+        .await;
+    world.age(&world.running()[0], 60);
+    world.config["metering"]["budgets"]["reviewer"]["meters"] =
+        json!([{"kind": "rolling", "limit": 10, "period": "1h"}]);
+    let second = world.start().await;
+    world.wait_for_posts(3).await;
+    world.settled().await;
+    second.stop().await;
+    assert_eq!(world.asked().len(), 2);
+    let posts = world.posted();
+    assert!(
+        posts.last().unwrap().contains("10-token budget"),
+        "{posts:?}"
+    );
+    assert!(!posts.join(" ").contains("Resumed"), "{posts:?}");
+    assert_eq!(posts.len(), 3, "{posts:?}");
+}
+
+#[tokio::test]
 async fn restart_closes_the_old_card_and_pickup_belongs_to_the_running_continuation() {
     for age in [60, 3700] {
         let mut world = World::new().await;

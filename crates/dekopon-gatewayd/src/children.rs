@@ -1422,7 +1422,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn follow_up(fixture: &Fixture, parent: &ParentCall, id: HelperId) -> Assignment {
+    pub(crate) fn follow_up(fixture: &Fixture, parent: &ParentCall, id: HelperId) -> Assignment {
         let Some(Destination::Ended(spawn)) = fixture.live.histories.lookup(id, parent, None)
         else {
             panic!("missing {id}")

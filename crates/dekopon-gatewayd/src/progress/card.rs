@@ -78,7 +78,7 @@ impl Posted {
         self.dirty |= self.retry != until && matches!(self.list, List::Cards(_));
         self.retry = until;
     }
-    fn next(&self, chat: &Chat) -> Option<Instant> {
+    pub fn next(&self, chat: &Chat) -> Option<Instant> {
         if self.pace.given_up() || chat.inputs.target.is_none() {
             return None;
         }
@@ -114,23 +114,15 @@ impl Posted {
         };
         Some(self.pace.next(every))
     }
-    pub async fn ready(&mut self, chat: &Chat) {
-        loop {
-            let next = self.next(chat);
-            tokio::select! {
-                biased;
-                () = due(next) => return,
-                changed = async {
-                    match &mut self.list {
-                        List::Hidden => std::future::pending().await,
-                        List::Checklist(plan) => plan.changed().await,
-                        List::Cards(steps) => steps.changed().await,
-                    }
-                } => match changed {
-                    Ok(()) => self.dirty = true,
-                    Err(_closed) => return std::future::pending().await,
-                },
-            }
+    pub async fn changed(&mut self) {
+        let changed = match &mut self.list {
+            List::Hidden => std::future::pending().await,
+            List::Checklist(plan) => plan.changed().await,
+            List::Cards(steps) => steps.changed().await,
+        };
+        match changed {
+            Ok(()) => self.dirty = true,
+            Err(_closed) => std::future::pending().await,
         }
     }
     fn text(

@@ -134,6 +134,7 @@ impl Launch<'_> {
         }
         let started = child.started.get_or_init(|| {
             super::report::Started::new(
+                (spawn.id, spawn.run),
                 Weak::clone(&parent.origin.turn.progress),
                 Arc::clone(self.tally),
                 spawn.effort.or(self.default_effort),

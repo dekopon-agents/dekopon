@@ -4890,22 +4890,11 @@ async fn a_background_spawn_and_pickup_share_only_the_requested_pictures() {
 
 #[tokio::test]
 async fn the_card_counts_only_known_helper_outcomes_and_never_posts_helper_text() {
-    use super::slack_removals::{Reply, ScriptedSlack, pass, settle, target};
+    use super::slack_removals::{Reply, ScriptedSlack, pass, settle};
     use dekopon_model_token_governor::{MeterKind, Refusal, Retry};
     let directory = temporary();
     let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
     let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
-    let mut bound = route(&room.routes, "writer");
-    let mut inbound = room.inbound.clone();
-    inbound.reply = ReplyTarget::Slack {
-        channel: "c0123abc".into(),
-        thread_ts: Some("1700000000.000001".into()),
-    };
-    inbound.liveness = Some(target("c0123abc"));
-    let mut live = super::slack_card::liveness_with(ProgressSurface::Card);
-    Arc::get_mut(&mut live).unwrap().settings.stream = true;
-    bound.indicators.insert(inbound.conversation.kind, live);
-    bound.progress_detail = ProgressDetail::Plain;
     writer
         .then(|_| script_call(&format!("{SPAWN} & {SPAWN}; wait")))
         .then(|_| answer("Done."));
@@ -4929,14 +4918,7 @@ async fn the_card_counts_only_known_helper_outcomes_and_never_posts_helper_text(
     }));
     reviewer.then(|_| answer("Partial review."));
     let http = ScriptedSlack::start(|_, _| Reply::Taken);
-    let session = tokio::spawn(run_session_serving(
-        Arc::clone(&room.runner),
-        bound,
-        (inbound, Default::default()),
-        slack(&http.base).driver(),
-        room.generation.load().serving(Some(&room.calls)),
-        |_, _| None,
-    ));
+    let session = start_card(&room, &http);
     yield_until("both helpers running", || {
         reviewer.asked() == 3 || session.is_finished()
     })
@@ -4966,14 +4948,78 @@ async fn the_card_counts_only_known_helper_outcomes_and_never_posts_helper_text(
     let thread = http.thread();
     assert_eq!(thread.len(), 2);
     let title = thread[0]["blocks"][0]["title"].as_str().unwrap();
-    assert!(
-        title.ends_with("Helpers: 0 running, 1 did not finish"),
-        "{title}"
-    );
+    assert!(title.ends_with("Helpers: 1 did not finish"), "{title}");
     assert!(
         http.calls
             .lock()
             .iter()
             .all(|(_, body)| !body.to_string().contains("Private helper remark"))
     );
+}
+
+fn start_card(
+    room: &AskingRoom,
+    http: &super::slack_removals::ScriptedSlack,
+) -> tokio::task::JoinHandle<()> {
+    use super::slack_removals::target;
+    let mut bound = route(&room.routes, "writer");
+    let mut inbound = room.inbound.clone();
+    inbound.reply = ReplyTarget::Slack {
+        channel: "c0123abc".into(),
+        thread_ts: Some("1700000000.000001".into()),
+    };
+    inbound.liveness = Some(target("c0123abc"));
+    let mut live = super::slack_card::liveness_with(ProgressSurface::Card);
+    Arc::get_mut(&mut live).unwrap().settings.stream = true;
+    bound.indicators.insert(inbound.conversation.kind, live);
+    bound.progress_detail = ProgressDetail::Plain;
+    tokio::spawn(run_session_serving(
+        Arc::clone(&room.runner),
+        bound,
+        (inbound, Default::default()),
+        slack(&http.base).driver(),
+        room.generation.load().serving(Some(&room.calls)),
+        |_, _| None,
+    ))
+}
+
+#[tokio::test]
+async fn a_main_box_stop_counts_a_still_draining_helper_once_on_the_closing_card() {
+    use super::slack_removals::{Reply, ScriptedSlack, pass, settle};
+    let directory = temporary();
+    let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+    let room = AskingRoom::open(directory.path(), &writer, &reviewer, "Review").await;
+    writer.then(|_| script_call(SPAWN));
+    let release = super::slack_card::hold(&reviewer, answer("Checked."));
+    let http = ScriptedSlack::start(|_, _| Reply::Taken);
+    let session = start_card(&room, &http);
+    yield_until("helper running", || reviewer.asked() == 1).await;
+    settle().await;
+    pass(Duration::from_secs(4)).await;
+    settle().await;
+    let title = || {
+        http.thread()[0]["blocks"][0]["title"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(title().ends_with("Helpers: 1 running"));
+    let mut stop = crate::transport::CancelRequest::of(&room.inbound);
+    stop.via = CancelVia::MainBox;
+    assert_eq!(
+        room.runner.gate.cancel(&stop).running,
+        CancelOutcome::Cancelled
+    );
+    yield_until("card closed", || title().starts_with("Stopped")).await;
+    let closed = title();
+    release.send(()).unwrap();
+    session.await.unwrap();
+    room.runner.thread_owner.drain().await;
+    room.serving
+        .finish(&[("POST", "/v1/subagents/local-qwen")])
+        .await;
+    assert_eq!(title(), closed);
+    assert!(closed.ends_with("Helpers: 1 did not finish"), "{closed}");
+    assert!(!closed.contains("running") && !closed.contains("restart"));
+    assert_eq!((writer.asked(), reviewer.asked()), (1, 1));
 }

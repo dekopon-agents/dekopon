@@ -111,6 +111,7 @@ impl<'a> Ending<'a> {
 }
 
 pub(super) struct Started {
+    helper: (HelperId, u64),
     progress: Weak<ProgressAdapter>,
     tally: Arc<Tally>,
     effort: &'static str,
@@ -119,27 +120,32 @@ pub(super) struct Started {
 
 impl Drop for Started {
     fn drop(&mut self) {
-        if let Some(progress) = self.progress.upgrade() {
-            progress.helper(HelperProgress::Ended);
-        }
+        self.progress(HelperProgress::Ended);
     }
 }
 
 impl Started {
     pub(super) fn new(
+        helper: (HelperId, u64),
         progress: Weak<ProgressAdapter>,
         tally: Arc<Tally>,
         effort: Option<Effort>,
         leg: &BrokerLeg,
     ) -> Self {
-        if let Some(progress) = progress.upgrade() {
-            progress.helper(HelperProgress::Started);
-        }
-        Self {
+        let started = Self {
+            helper,
             progress,
             tally,
             effort: effort.map_or("default", Effort::label),
             messaging: leg.is_granted(MESSAGE_CAPABILITY),
+        };
+        started.progress(HelperProgress::Started);
+        started
+    }
+
+    pub(super) fn progress(&self, event: HelperProgress) {
+        if let Some(progress) = self.progress.upgrade() {
+            progress.helper(self.helper, event);
         }
     }
 
@@ -156,9 +162,11 @@ impl Started {
     ) {
         let ending = Ending::of(outcome);
         let completed = outcome.as_ref().is_ok_and(|result| result.limit.is_none());
-        if !completed && let Some(progress) = self.progress.upgrade() {
-            progress.helper(HelperProgress::Unfinished);
-        }
+        self.progress(if completed {
+            HelperProgress::Ended
+        } else {
+            HelperProgress::Unfinished
+        });
         let usage = self.tally.usage();
         tracing::Span::current().record("subagent.elapsed_ms", elapsed.as_millis() as u64);
         let failures = child.notes.lock().failures.summary();

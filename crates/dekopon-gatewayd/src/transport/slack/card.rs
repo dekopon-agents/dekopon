@@ -1,10 +1,14 @@
-use std::time::Duration;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use dekopon_agent::{CommandWord, ProgressEvent, ProgressNote, StepCommand, StepOutcome};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::plan::Plan;
+use crate::children::HelperId;
 use crate::progress::{HelperProgress, ProgressDetail, retry_line, step_count};
 
 const STEPS_PER_CARD: usize = 50;
@@ -120,10 +124,28 @@ enum Pickup {
     Resumed,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 struct Helpers {
-    running: usize,
-    unfinished: usize,
+    running: HashMap<HelperId, u64>,
+    unfinished: HashSet<HelperId>,
+}
+
+impl Helpers {
+    fn title(&self, phase: Phase) -> Option<String> {
+        let unfinished = self.unfinished.len();
+        match phase {
+            Phase::Working | Phase::Retrying(_) => {
+                let mut title = format!("Helpers: {} running", self.running.len());
+                if unfinished > 0 {
+                    title.push_str(&format!(", {unfinished} did not finish"));
+                }
+                Some(title)
+            }
+            Phase::Finished | Phase::Stopped | Phase::Interrupted => {
+                (unfinished > 0).then(|| format!("Helpers: {unfinished} did not finish"))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -164,18 +186,38 @@ impl Steps {
         }
     }
 
-    pub(crate) fn helper(&mut self, progress: HelperProgress) {
+    pub(crate) fn helper(&mut self, (id, run): (HelperId, u64), progress: HelperProgress) -> bool {
         let helpers = self.helpers.get_or_insert_default();
         match progress {
-            HelperProgress::Started => helpers.running += 1,
-            HelperProgress::Ended => helpers.running -= 1,
-            HelperProgress::Unfinished => helpers.unfinished += 1,
+            HelperProgress::Started => {
+                helpers.unfinished.remove(&id);
+                helpers.running.insert(id, run);
+            }
+            HelperProgress::Ended | HelperProgress::Unfinished => {
+                if helpers.running.get(&id) != Some(&run) {
+                    return false;
+                }
+                helpers.running.remove(&id);
+                if let HelperProgress::Unfinished = progress {
+                    helpers.unfinished.insert(id);
+                }
+            }
         }
+        true
     }
 
-    pub(crate) fn switched(&mut self, label: String) {
-        self.switched = Some(label);
+    pub(crate) fn admitted(&mut self, switch: Option<String>) {
+        self.switched = switch;
+        if matches!(self.pickup, Pickup::Pending) {
+            self.pickup = Pickup::Resumed;
+        }
         self.model_activity();
+    }
+
+    pub(crate) fn end_attempt(&mut self) -> bool {
+        let waiting = matches!(self.inference, Inference::Waiting);
+        self.inference = Inference::Idle;
+        waiting
     }
 
     pub(crate) fn model_activity(&mut self) -> bool {
@@ -207,21 +249,12 @@ impl Steps {
         live_answer: bool,
     ) -> bool {
         match event {
-            ProgressEvent::ModelTurn { .. } => {
-                let resumed = matches!(self.pickup, Pickup::Pending);
-                if resumed {
-                    self.pickup = Pickup::Resumed;
-                }
-                self.model_activity() || resumed
+            ProgressEvent::TextDelta { .. } | ProgressEvent::RetryAnswered => {
+                !matches!(self.inference, Inference::Idle) && self.model_activity()
             }
-            ProgressEvent::TextDelta { .. } | ProgressEvent::RetryAnswered => self.model_activity(),
             ProgressEvent::Retrying { .. }
             | ProgressEvent::Steered { .. }
-            | ProgressEvent::Answered { .. } => {
-                let waiting = matches!(self.inference, Inference::Waiting);
-                self.inference = Inference::Idle;
-                waiting
-            }
+            | ProgressEvent::Answered { .. } => self.end_attempt(),
             ProgressEvent::StepStarted {
                 doing,
                 command,
@@ -284,6 +317,7 @@ impl Steps {
                 false
             }
             ProgressEvent::Started { .. }
+            | ProgressEvent::ModelTurn { .. }
             | ProgressEvent::ToolFinished { .. }
             | ProgressEvent::Attachment { .. }
             | ProgressEvent::KeepAlive { .. } => false,
@@ -365,6 +399,7 @@ impl Steps {
             };
         }
         let phase = match phase {
+            Phase::Retrying(_) if matches!(self.inference, Inference::Waiting) => Phase::Working,
             Phase::Finished if self.failed => Phase::Stopped,
             phase @ (Phase::Working
             | Phase::Retrying(_)
@@ -387,7 +422,10 @@ impl Steps {
             plan
         });
         Card {
-            helpers: self.helpers.clone(),
+            helpers: self
+                .helpers
+                .as_ref()
+                .and_then(|helpers| helpers.title(phase)),
             switched: self.switched.clone(),
             resumed: matches!(self.pickup, Pickup::Resumed)
                 && matches!(phase, Phase::Working | Phase::Retrying(_) | Phase::Finished),
@@ -536,7 +574,7 @@ enum Heading {
 // Two cards are equal when only the clock in their titles would differ.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Card {
-    helpers: Option<Helpers>,
+    helpers: Option<String>,
     switched: Option<String>,
     resumed: bool,
     heading: Heading,
@@ -578,10 +616,7 @@ impl Card {
             title.push_str(&format!(" · {switch}"));
         }
         if let Some(helpers) = &self.helpers {
-            title.push_str(&format!(" · Helpers: {} running", helpers.running));
-            if helpers.unfinished > 0 {
-                title.push_str(&format!(", {} did not finish", helpers.unfinished));
-            }
+            title.push_str(&format!(" · {helpers}"));
         }
         title
     }

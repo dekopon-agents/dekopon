@@ -16,6 +16,7 @@ use dekopon_process::{CancelHandle, CancelSignal, SubagentDetails, SubagentSumma
 use tokio::sync::watch;
 
 use super::{HelperId, LAST_CALL};
+use crate::progress::HelperProgress;
 use crate::session::{MAILBOX_CAPACITY, MAX_INTERRUPTS};
 
 #[derive(PartialEq)]
@@ -72,7 +73,8 @@ pub(super) struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.child.stop();
+        self.child
+            .cancel_with(CancelledBy::Stop, HelperProgress::Ended);
     }
 }
 
@@ -248,10 +250,17 @@ impl Subagent {
     }
 
     pub(super) fn cancel(&self, cause: CancelledBy) -> bool {
+        self.cancel_with(cause, HelperProgress::Unfinished)
+    }
+
+    fn cancel_with(&self, cause: CancelledBy, outcome: HelperProgress) -> bool {
         let mut state = self.state.lock();
         match *state {
             State::Open { .. } | State::LastCall => {
                 *state = State::Stopped(state.pending(), cause);
+                if let Some(started) = self.started.get() {
+                    started.progress(outcome);
+                }
                 self.stop.cancel();
                 self.end.cancel();
                 self.interrupt.send_replace(true);

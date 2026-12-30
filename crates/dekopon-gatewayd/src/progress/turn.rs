@@ -215,6 +215,7 @@ impl Turn<'_> {
                 .min();
             let edits = self.edits_used();
             let post = write && (!self.posted.checklist() || edits < MAX_EDITS);
+            let draw = self.posted.next(chat);
             let answer = write && (self.answer.opened() || !post || !self.posted.pending());
             tokio::select! {
                 biased;
@@ -246,12 +247,13 @@ impl Turn<'_> {
                         self.schedule_note();
                     }
                 }
-                () = self.posted.ready(chat), if post => {
+                () = due(draw), if post => {
                     self.posted.show(chat, self.started.elapsed()).await;
                     if self.posted.showing_card() {
                         self.clear_note().await;
                     }
                 }
+                () = self.posted.changed(), if post => {}
                 () = self.answer.ready(), if answer => self.answer.draw(self.started.elapsed()).await,
             }
             if edits < MAX_EDITS && self.edits_used() >= MAX_EDITS {
