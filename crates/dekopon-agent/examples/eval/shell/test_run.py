@@ -7,13 +7,18 @@ import run
 
 class BenchmarkTests(unittest.TestCase):
     def test_only_complete_successful_output_matches(self):
-        name = "02-pr-checks-jq"
-        _, expected = run.fixtures.TASKS[name]
-        sample = {"exit": 0, "output": "none failing", "truncated": False}
-        self.assertTrue(run.correct(name, sample, expected))
-        for change in [{"exit": 1}, {"truncated": True}, {"output": "none failing?"}]:
-            with self.subTest(change=change):
-                self.assertFalse(run.correct(name, {**sample, **change}, expected))
+        for name, output, wrong in [
+            ("02-pr-checks-jq", "none failing", "none failing?"),
+            ("07-python-four-children", "170", "171"),
+            ("08-python-compute", "150 7149", "150 7148"),
+        ]:
+            with self.subTest(task=name):
+                _, expected = run.fixtures.TASKS[name]
+                sample = {"exit": 0, "output": output, "truncated": False}
+                self.assertTrue(run.correct(name, sample, expected))
+                for change in [{"exit": 1}, {"truncated": True}, {"output": wrong}]:
+                    with self.subTest(change=change):
+                        self.assertFalse(run.correct(name, {**sample, **change}, expected))
 
     def test_late_warmup_and_other_script_do_not_count(self):
         def row(trace, peak, **fields):

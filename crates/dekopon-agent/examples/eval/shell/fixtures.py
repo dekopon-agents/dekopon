@@ -212,10 +212,6 @@ when {{ context.agent == "bench" && context has transport && context.transport =
     }))
 
 
-def python_output(text):
-    return {"ok": True, "stdout": text + "\n", "stdoutTruncated": False, "result": None}
-
-
 # Each command creates one store to parse arguments and one to execute, except help.
 TASKS = {
     "01-pr-view": ({"gh": 2}, {"number": 42, "state": "OPEN", "title": PR["title"], "headRefOid": SHA}),
@@ -226,8 +222,8 @@ TASKS = {
     "04-slack-post": ({"slack": 2}, {"channel": "C0BENCH", "ts": "1712345679.000200"}),
     "05-web-search-jq": ({"exa": 2}, "\n".join(f"Widget {i} https://example.com/{i}" for i in range(8))),
     "06-web-page-grep-head": ({"exa": 2}, search_results()),
-    "07-python-four-children": ({"python": 2, "gh": 8}, python_output("170")),
-    "08-python-compute": ({"python": 2}, python_output("150 7149")),
+    "07-python-four-children": ({"python": 2, "gh": 8}, "170"),
+    "08-python-compute": ({"python": 2}, "150 7149"),
     "09-text-tools-only": ({}, "0 00\n0 21\n0 42\n0 63\n0 70"),
     "10-database-read": ({"turso": 2}, [["a", "one"], ["b", "two"], ["c", "three"]]),
     "11-two-plugins-piped": ({"gh": 2, "ripgrep": 2}, "\n".join(
