@@ -1096,7 +1096,7 @@ async fn handle(
             if !claim_is_valid(Some(&attestation), None) {
                 return refuse_invalid_claim(&mut stream, limits).await;
             }
-            let span = tracing::info_span!("broker.aws.sign", subject = %attestation.subjects, agent = %attestation.agent, secret = %target.login, server.address = %target.host, url.path = %target.path, otel.status_code = tracing::field::Empty, error.cause = tracing::field::Empty);
+            let span = tracing::info_span!("broker.aws.sign", policy.error_ids = tracing::field::Empty, policy.ids = tracing::field::Empty, policy.allowed = tracing::field::Empty, subject = %attestation.subjects, agent = %attestation.agent, secret = %target.login, server.address = %target.host, url.path = %target.path, otel.status_code = tracing::field::Empty, error.cause = tracing::field::Empty);
             adopt_trace_parent(&span, trace_parent);
             let signing = broker.sign_aws_post(
                 (context, peer.attestor.as_ref()),

@@ -1866,6 +1866,7 @@ fn only_meter_amounts_can_change_without_a_restart() {
         yaml.replace("initial: full", "initial: 400"),
         yaml.replace("kind: fixed", "kind: rolling"),
         yaml.replace("[local]", "[other]"),
+        yaml.replace("kind: fixed", "kind: fixed, meteredModels: [local]"),
         format!("{yaml}        - {{kind: fixed, limit: 100, period: 1h}}"),
         format!("{yaml}    other: {{meters: [{{kind: fixed, limit: 100, period: 1h}}]}}"),
     ] {

@@ -29,7 +29,7 @@ pub enum AwsRefusal {
     Caller,
     Missing,
     Role,
-    Agent,
+    Policy,
     Host,
     Service,
     Region,
@@ -48,7 +48,9 @@ impl AwsRefusal {
             Self::Caller => "check the gateway attestor and agent.prompt policy",
             Self::Missing => "check login in the model and the secret map",
             Self::Role => "check signedJwt exchange.roleArn and gatewayAws in the secret map",
-            Self::Agent => "check gatewayAws.agents in the secret map",
+            Self::Policy => {
+                "Policy refused this model login. Ask the operator to check secret.use for model selection in this chat."
+            }
             Self::Host => "check destinations in the secret map",
             Self::Service => "check gatewayAws.service in the secret map",
             Self::Region => "check gatewayAws.region in the secret map",

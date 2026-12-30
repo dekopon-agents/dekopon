@@ -418,7 +418,7 @@ async fn asset_parts_never_take_more_than_half_the_queue() {
     let mut owned = JoinSet::new();
     dispatcher.start(
         resources.current,
-        resources.models,
+        (resources.models, resources.metering),
         resources.thread_owner,
         resources.shell_threads,
         &mut owned,

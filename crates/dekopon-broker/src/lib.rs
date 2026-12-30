@@ -2032,22 +2032,15 @@ impl Broker {
         (secret, sink): (&SecretDrn, SecretSinkKind),
         selection: SecretSelection,
     ) -> EvaluatedDecision {
-        Self::evaluate(
-            &self.policy,
-            PolicyRequest {
-                principal: context.principal().clone(),
-                target: PolicyTarget::SecretUse {
-                    secret: secret.clone(),
-                    capability: capability.clone(),
-                    provider: set.provider.clone(),
-                    sink,
-                    selection,
-                },
-                context: policy_context(context),
+        self.authorize_in_context(
+            context,
+            PolicyTarget::SecretUse {
+                secret: secret.clone(),
+                capability: capability.clone(),
+                provider: set.provider.clone(),
+                sink,
+                selection,
             },
-            None,
-            context.space.as_ref(),
-            context.chat_scope().and_then(|scope| scope.github.as_ref()),
         )
     }
 
@@ -2056,13 +2049,24 @@ impl Broker {
         context: &AuthenticatedContext,
         agent: &AgentId,
     ) -> EvaluatedDecision {
+        self.authorize_in_context(
+            context,
+            PolicyTarget::AgentPrompt {
+                agent: agent.clone(),
+            },
+        )
+    }
+
+    fn authorize_in_context(
+        &self,
+        context: &AuthenticatedContext,
+        target: PolicyTarget,
+    ) -> EvaluatedDecision {
         Self::evaluate(
             &self.policy,
             PolicyRequest {
                 principal: context.principal().clone(),
-                target: PolicyTarget::AgentPrompt {
-                    agent: agent.clone(),
-                },
+                target,
                 context: policy_context(context),
             },
             None,

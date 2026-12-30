@@ -18,11 +18,11 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
-pub use budget::{Budget, GuestRefusal, Refusal, Reservation, Retry, WaitingRefusal};
+pub use budget::{Budget, GuestRefusal, Refusal, Retry, WaitingRefusal};
 pub use ledger::{AdmittedCall, Ledger, NotAdmitted, RowId, SaveAdmitted, SaveSettled, Unsaved};
 pub use meter::{Meter, MeterKind, MeterSpec, MeterStatus, Opening, Tokens, UnixMillis, Verdict};
 pub use metering::{
     Admission, Call, Clock, DEFAULT_OUTPUT_RESERVE, Estimate, HistoryRow, IMAGE_TOKENS, InputHint,
-    Metering, Openings, Outcome, REASONING_OUTPUT_RESERVE, Sizes, Unadmitted, Via,
+    Metering, Openings, Outcome, REASONING_OUTPUT_RESERVE, Sizes, Via,
 };
 pub use usage::{Cost, ModelUsage};

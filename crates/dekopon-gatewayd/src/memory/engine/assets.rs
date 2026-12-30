@@ -126,8 +126,7 @@ pub(super) fn load_input(
 }
 
 pub(super) fn complete(
-    client: &dyn ChatModel,
-    call: Call,
+    summary: &SummaryCall<'_>,
     task: &SlotTask,
     input: SummaryInput,
     previous: &[Slot],
@@ -192,7 +191,7 @@ pub(super) fn complete(
     tracing::Span::current().record("asset.input.bytes", bytes as u64);
     let system = ModelMessage::system(instructions);
     capture(&[system.clone(), visible], task.part);
-    complete_request(client, call, &[system, message], bytes, images, limit)
+    complete_request(summary, &[system, message], bytes, images, limit)
 }
 
 fn capture(messages: &[ModelMessage], part: NonZeroU8) {

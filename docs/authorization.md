@@ -215,6 +215,7 @@ default, the provider must name the login, service (`s3`) and region (`us-east-1
 ```
 
 For Bedrock, grant the role `bedrock:InvokeModelWithResponseStream` on the inference profile and each model it routes to.
+A `secret.use` permit without a `context.selection` restriction can let a plugin and a model spend the same login.
 
 ### Logins an agent picks
 

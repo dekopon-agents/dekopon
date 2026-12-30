@@ -165,6 +165,7 @@ fn goes_unnamed(
 ) -> bool {
     match selection {
         SecretSelection::Default => CommandKind::Http.sends(binding),
+        SecretSelection::Model => false,
         SecretSelection::Proposed | SecretSelection::Egress => match unnamed {
             CommandLogin::LonePick(lone) => *lone == binding,
             CommandLogin::Named

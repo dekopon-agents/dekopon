@@ -498,6 +498,27 @@ fn bedrock_broker(
             .join("\n"),
     )
     .unwrap();
+    let permit = EXAMPLE
+        .split_once("# Broker policy\n")
+        .unwrap()
+        .1
+        .lines()
+        .map_while(|line| line.strip_prefix("# "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let policies = format!(
+        r#"@id("allow-prompt") permit(principal,action == Dekopon::Action::"agent.prompt",resource);
+        @id("upper") permit(principal,action == Dekopon::Action::"cli-probe.upper",resource);
+        {permit}
+        {}
+        {}"#,
+        permit
+            .replace("starter", "reviewer")
+            .replace("@id(\"inference\")", "@id(\"child\")"),
+        permit
+            .replace("alice", "bob")
+            .replace("@id(\"inference\")", "@id(\"second\")")
+    );
     let source = &mut secrets[0]["source"];
     source["privateKey"] = json!(write("identity.pem", RSA_FIXTURE));
     source["jwksUri"] = json!(key_list(root));
@@ -506,8 +527,7 @@ fn bedrock_broker(
     let socket = root.join("broker.sock");
     let broker = json!({
         "apiVersion":dekopon_brokerd::CONFIG_API_VERSION,"socketPath":socket,
-        "policiesPath":write("policies.cedar",br#"@id("allow-prompt") permit(principal,action == Dekopon::Action::"agent.prompt",resource);
-        @id("upper") permit(principal,action == Dekopon::Action::"cli-probe.upper",resource);"#),
+        "policiesPath":write("policies.cedar", policies.as_bytes()),
         "providers":[private_provider(root,"cli-probe-provider.wasm")],
         "identities":[{"uid":crate::current_uid(),"principal":"dekopon-gatewayd","actor":{"type":"service","principal":"dekopon-gatewayd"},"attestor":{"namespaces":["drn:fauxlack:*:acme:*"]}}],
         "principals":{
@@ -584,6 +604,88 @@ fn throttling_sts(send: mpsc::Sender<Value>) -> axum::Router {
     axum::Router::new().route("/", axum::routing::post(handle))
 }
 
+async fn child_inherits_chat_permit(broker: ResolvedBroker, trades: &mut mpsc::Receiver<Value>) {
+    use crate::children::{
+        ChildRefusal, Children, ModelFailure,
+        tests::{Fixture, claim, task},
+    };
+    use dekopon_broker_protocol::{ChatTransportKind, TraceParent};
+    use dekopon_core::AttestedSubject;
+    let server = LoopbackServer::once(&answer_stream());
+    let runner =
+        crate::session::BEDROCK_LOOPBACK.sync_scope(server.url(), || signing_runner(broker));
+    let mut fixture = Fixture::new(false, Vec::new(), 4).await;
+    fixture.children = Arc::new(Children::new(Arc::clone(&fixture.live), &runner));
+    let example: Value = serde_yaml::from_str(EXAMPLE).unwrap();
+    let model = &example["models"][0];
+    let target = dekopon_model::bedrock::target(
+        model["login"].as_str().unwrap().parse().unwrap(),
+        model["region"].as_str().unwrap(),
+        model["model"].as_str().unwrap(),
+    );
+    Arc::get_mut(&mut fixture.routes).unwrap().models.insert(
+        "bedrock".into(),
+        Arc::new(serde_json::from_value(model.clone()).unwrap()),
+    );
+    let client = fixture.children.client().unwrap();
+    for (transport, kind, allowed) in [
+        ("pretend", ConversationKind::Channel, false),
+        ("other", ConversationKind::DirectMessage, false),
+        ("pretend", ConversationKind::DirectMessage, true),
+    ] {
+        let channel = kind == ConversationKind::Channel;
+        let mut caller = claim(
+            "reviewer",
+            ChatTransportKind::Fauxlack,
+            Conversation {
+                kind,
+                container: Some("acme".into()),
+                id: if channel { "cfirst" } else { "dalice" }.into(),
+                thread: channel.then(|| "m1".into()),
+            },
+            None,
+        );
+        caller.subjects =
+            AttestedSubject::one("drn:fauxlack:user:acme:ualice".parse().unwrap()).unwrap();
+        caller.scope.as_mut().unwrap().transport = transport.parse().unwrap();
+        let tree = fixture.tree(Duration::from_secs(60));
+        let parent = fixture.register(&caller, &tree);
+        let signed = client
+            .sign_aws_post(
+                &caller,
+                TraceParent::new([1; 16], [1; 8], 1).unwrap(),
+                target.clone(),
+                [0; 32],
+            )
+            .await
+            .unwrap();
+        let reply = fixture
+            .children
+            .run(fixture.call(&parent), "bedrock", task("Answer briefly"))
+            .await;
+        if allowed {
+            signed.unwrap();
+            assert_eq!(reply.unwrap(), "Tool finished.");
+            assert_eq!(
+                trades.try_recv().unwrap()["act"]["sub"],
+                "drn:agent:reviewer"
+            );
+        } else {
+            assert_eq!(signed.unwrap_err(), AwsRefusal::Policy);
+            let Err(ChildRefusal::Model {
+                failure: ModelFailure::Other(line),
+                ..
+            }) = reply
+            else {
+                panic!("{reply:?}")
+            };
+            assert!(line.contains(AwsRefusal::Policy.advice()), "{line}");
+        }
+        assert!(trades.try_recv().is_err());
+    }
+    server.join();
+}
+
 #[tokio::test]
 async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
     use dekopon_model_proxy::tls::{Listener, server_only_config};
@@ -615,7 +717,8 @@ async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
     let sts = tokio::spawn(listener.serve(app, 4, shutdown_on(stopped)));
     let (document, socket) = bedrock_broker(&root, &authority, &cert);
     let (stop_broker, stopped) = tokio::sync::oneshot::channel();
-    let (_, broker) = serve_chat_broker(document, socket, stopped).await;
+    let (resolved, broker) = serve_chat_broker(document, socket, stopped).await;
+    child_inherits_chat_permit(resolved, &mut trades).await;
     write(
         "catalog.yaml",
         include_bytes!("../../../../examples/native-readonly/catalog.yaml"),
@@ -779,7 +882,7 @@ async fn bedrock_retry_signs_the_exact_profile_path_again_and_explains_a_refusal
         vec![
             probe_listing(),
             signature(),
-            signing_response(Err(AwsRefusal::Path)),
+            signing_response(Err(AwsRefusal::Policy)),
         ],
     )
     .await;
@@ -804,7 +907,7 @@ async fn bedrock_retry_signs_the_exact_profile_path_again_and_explains_a_refusal
     )
     .await;
     first.join();
-    assert_eq!(driver.replies(), [AwsRefusal::Path.advice()]);
+    assert_eq!(driver.replies(), [AwsRefusal::Policy.advice()]);
     let wire = server.request_text();
     let (head, body) = wire.split_once("\r\n\r\n").unwrap();
     let BrokerRequest::Capabilities {

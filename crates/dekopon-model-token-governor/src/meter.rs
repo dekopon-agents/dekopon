@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     fmt,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -195,14 +195,18 @@ enum State {
 }
 
 // The rows a budget still keeps can't say when a session opened or what credit stood before them.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Opening {
     Session {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metered_models: Option<BTreeSet<String>>,
         length_ms: i64,
         opened_ms: UnixMillis,
     },
     Credit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metered_models: Option<BTreeSet<String>>,
         at_ms: UnixMillis,
         per_ms: i128,
         short_token_ms: i128,
@@ -211,6 +215,8 @@ pub enum Opening {
 
 #[derive(Clone, Debug)]
 pub struct Meter {
+    pub(crate) models: Option<BTreeSet<String>>,
+    pub(crate) reserved: Tokens,
     spec: MeterSpec,
     state: State,
     last_seen: i64,
@@ -260,13 +266,20 @@ impl Meter {
         Self {
             spec,
             state,
+            models: None,
+            reserved: Tokens(0),
             last_seen: since.0,
         }
     }
 
+    pub(crate) fn covers(&self, model: &str) -> bool {
+        self.models
+            .as_ref()
+            .is_none_or(|names| names.contains(model))
+    }
+
     pub(crate) fn unrecorded(spec: MeterSpec, now: UnixMillis) -> Self {
         let since = match spec {
-            // Credit configured now opens now: earlier rows would refill or drain `initial`.
             MeterSpec::Credit { .. } => now,
             MeterSpec::Fixed { .. } | MeterSpec::Rolling { .. } | MeterSpec::Session { .. } => {
                 UnixMillis(i64::MIN)
@@ -275,18 +288,20 @@ impl Meter {
         Self::new(spec, since)
     }
 
-    pub(crate) fn resumed(spec: MeterSpec, opening: Opening) -> Option<Self> {
+    pub(crate) fn resumed(&self, opening: &Opening) -> Option<Self> {
+        let spec = self.spec;
         match (spec, opening) {
             (
                 MeterSpec::Session { length, .. },
                 Opening::Session {
+                    metered_models,
                     length_ms,
                     opened_ms,
                 },
-            ) if positive_millis(length) == length_ms => {
-                let mut meter = Self::new(spec, opened_ms);
+            ) if metered_models == &self.models && positive_millis(length) == *length_ms => {
+                let mut meter = Self::new(spec, *opened_ms);
                 meter.state = State::Session {
-                    length: length_ms,
+                    length: *length_ms,
                     open: Some((opened_ms.0, 0)),
                 };
                 Some(meter)
@@ -299,14 +314,15 @@ impl Meter {
                     ..
                 },
                 Opening::Credit {
+                    metered_models,
                     at_ms,
                     per_ms,
                     short_token_ms,
                 },
-            ) => {
+            ) if metered_models == &self.models => {
                 let per = i128::from(positive_millis(per));
-                let short = short_token_ms.saturating_mul(per) / per_ms.max(1);
-                let mut meter = Self::new(spec, at_ms);
+                let short = short_token_ms.saturating_mul(per) / (*per_ms).max(1);
+                let mut meter = Self::new(spec, *at_ms);
                 meter.state = State::Credit {
                     capacity: capacity.0,
                     refill: refill.0,
@@ -330,6 +346,7 @@ impl Meter {
         match &self.state {
             State::Fixed { .. } | State::Rolling { .. } => None,
             State::Session { length, open } => open.map(|(opened, _)| Opening::Session {
+                metered_models: self.models.clone(),
                 length_ms: *length,
                 opened_ms: UnixMillis(opened),
             }),
@@ -340,6 +357,7 @@ impl Meter {
                 at,
                 ..
             } => Some(Opening::Credit {
+                metered_models: self.models.clone(),
                 at_ms: UnixMillis(*at),
                 per_ms: *per,
                 short_token_ms: i128::from(*capacity) * *per - *scaled,

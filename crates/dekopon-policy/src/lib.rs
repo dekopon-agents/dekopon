@@ -538,6 +538,7 @@ pub enum SecretSelection {
     Default,
     Proposed,
     Egress,
+    Model,
 }
 
 impl SecretSelection {
@@ -547,6 +548,7 @@ impl SecretSelection {
             Self::Default => "default",
             Self::Proposed => "proposed",
             Self::Egress => "egress",
+            Self::Model => "model",
         }
     }
 }

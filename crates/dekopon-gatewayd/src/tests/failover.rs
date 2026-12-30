@@ -699,13 +699,17 @@ async fn failover_never_bypasses_the_local_budget() {
             .unwrap()
             .push(json!({"model":"first"}));
         let mut route = chain(config);
-        let budget = Budget::new(
+        let meter = |limit| MeterSpec::Rolling {
+            limit: Tokens(limit),
+            period: Duration::from_secs(3600),
+        };
+        let budget = Budget::from_meters(
             route.agent.clone(),
-            Some(BTreeSet::from([model.to_owned()])),
-            &[MeterSpec::Rolling {
-                limit: Tokens(10),
-                period: Duration::from_secs(3600),
-            }],
+            None,
+            [
+                (meter(1_000_000), None),
+                (meter(10), Some(BTreeSet::from([model.to_owned()]))),
+            ],
             UnixMillis::now(),
         );
         Arc::get_mut(&mut runner).unwrap().metering =

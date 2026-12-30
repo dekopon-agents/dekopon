@@ -148,50 +148,6 @@ struct Observed {
 }
 
 #[must_use]
-pub struct Unadmitted {
-    call: Call,
-    estimate: Estimate,
-    observed: Observed,
-    outcome: Outcome,
-    error_kind: Option<&'static str>,
-}
-
-impl Unadmitted {
-    pub fn observe_text(&mut self, bytes: usize) {
-        self.observed.text_bytes = self.observed.text_bytes.saturating_add(bytes);
-    }
-
-    pub fn finish(
-        mut self,
-        usage: Option<ModelUsage>,
-        text_bytes: usize,
-        outcome: Outcome,
-        error_kind: Option<&'static str>,
-    ) {
-        self.observed.usage = usage;
-        self.observed.text_bytes = self.observed.text_bytes.max(text_bytes);
-        self.outcome = outcome;
-        self.error_kind = error_kind;
-    }
-}
-
-impl Drop for Unadmitted {
-    fn drop(&mut self) {
-        let (outcome, kind) = if std::thread::panicking() {
-            (Outcome::Failed, Some("panicked"))
-        } else {
-            (self.outcome, self.error_kind)
-        };
-        record(
-            &self.call,
-            self.estimate,
-            &Charge::of(outcome, self.estimate, &self.observed),
-            kind,
-        );
-    }
-}
-
-#[must_use]
 pub struct Admission {
     call: Call,
     estimate: Estimate,
@@ -242,13 +198,13 @@ impl Metering {
             .is_none_or(|budget| budget.lock().covers(model))
     }
 
-    pub fn unadmitted(call: Call, estimate: Estimate) -> Unadmitted {
-        Unadmitted {
-            call,
-            estimate,
-            observed: Observed::default(),
-            outcome: Outcome::Cancelled,
-            error_kind: Some("cancelled"),
+    #[must_use]
+    pub fn limit(&self, agent: &AgentId, model: &str) -> Option<Tokens> {
+        let budget = self.budgets.get(agent)?.lock();
+        if budget.covers(model) {
+            budget.limit(model)
+        } else {
+            None
         }
     }
 
@@ -258,7 +214,7 @@ impl Metering {
         estimate: Estimate,
     ) -> Result<Admission, NotAdmitted> {
         let held = self.hold(&call, estimate, |budget, now| {
-            budget.reserve(now, estimate.total())
+            budget.reserve(&call.model, now, estimate.total())
         })?;
         Ok(self.admission(call, estimate, held))
     }
@@ -269,7 +225,7 @@ impl Metering {
         estimate: Estimate,
     ) -> Result<Admission, NotAdmitted> {
         let held = self.hold(&call, estimate, |budget, _| {
-            Ok(budget.reserve_past_limit(estimate.total()))
+            Ok(budget.reserve_past_limit(&call.model, estimate.total()))
         })?;
         Ok(self.admission(call, estimate, held))
     }
@@ -330,7 +286,9 @@ impl Metering {
                 row: Some(row),
             })),
             Err(unsaved) => {
-                budget.lock().settle(reservation, at, Tokens(0));
+                budget
+                    .lock()
+                    .settle(&call.model, reservation, at, Tokens(0));
                 Err(NotAdmitted::Unsaved(unsaved))
             }
         }
@@ -358,12 +316,18 @@ impl Metering {
         now: UnixMillis,
         openings: &Openings,
         rows: &[HistoryRow],
+        before: UnixMillis,
     ) -> Openings {
         self.budgets
             .iter()
             .filter_map(|(agent, budget)| {
                 let budget = budget.lock();
-                let next = budget.openings_after(now, of(openings, agent), &covered(&budget, rows));
+                let next = budget.openings_after(
+                    now,
+                    of(openings, agent),
+                    &covered(&budget, rows),
+                    before,
+                );
                 (!next.is_empty()).then(|| (agent.clone(), next))
             })
             .collect()
@@ -406,7 +370,7 @@ impl Metering {
         };
         let at = {
             let mut budget = budget.lock();
-            budget.settle(held.reservation, self.now(), actual)
+            budget.settle(&call.model, held.reservation, self.now(), actual)
         };
         if let (Some(ledger), Some(row)) = (&self.ledger, held.row) {
             (ledger.settled)(row, at, actual);
@@ -420,10 +384,10 @@ fn of<'a>(openings: &'a Openings, agent: &AgentId) -> &'a [Opening] {
     openings.get(agent).map_or(&[], Vec::as_slice)
 }
 
-fn covered(budget: &Budget, rows: &[HistoryRow]) -> Vec<(UnixMillis, Tokens)> {
+fn covered<'a>(budget: &Budget, rows: &'a [HistoryRow]) -> Vec<(UnixMillis, Tokens, &'a str)> {
     rows.iter()
         .filter(|row| &row.agent == budget.agent() && budget.covers(&row.model))
-        .map(|row| (row.at, row.tokens))
+        .map(|row| (row.at, row.tokens, row.model.as_str()))
         .collect()
 }
 
@@ -481,7 +445,11 @@ impl Admission {
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        self.finish(Outcome::Cancelled, None);
+        if std::thread::panicking() {
+            self.finish(Outcome::Failed, Some("panicked"));
+        } else {
+            self.finish(Outcome::Cancelled, None);
+        }
     }
 }
 

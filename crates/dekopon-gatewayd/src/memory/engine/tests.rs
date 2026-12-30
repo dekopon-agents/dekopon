@@ -214,6 +214,7 @@ fn resources(
             assets: Arc::new(AssetStore::new(16, Duration::from_secs(3600))),
             journal,
             current: CurrentGeneration::boot(Arc::new(routes), Arc::default()),
+            metering: Arc::new(Metering::new(vec![], Metering::system_clock())),
             models: Arc::new(ModelCache::new(Arc::new(Factory(Arc::clone(&script))))),
             counts: Arc::default(),
             thread_owner: crate::threads::Owner::new(16),
@@ -1140,6 +1141,7 @@ pub(crate) fn live_resources(journal: Arc<Journal>, endpoint: &str, timeout_ms: 
         assets: Arc::new(AssetStore::new(16, Duration::from_secs(3600))),
         journal,
         current: CurrentGeneration::boot(Arc::new(routes), Arc::default()),
+        metering: Arc::new(Metering::new(vec![], Metering::system_clock())),
         models: Arc::new(ModelCache::new(Arc::new(
             crate::session::ConfiguredModels::default(),
         ))),
@@ -2205,4 +2207,58 @@ async fn passive_quotes_stay_out_of_generated_accounts_and_keep_their_source_on_
     };
     assert!(account.contains("Generated account of mixed material"));
     assert!(account.contains(&quote.by.header()) && account.ends_with("ask"));
+}
+
+#[tokio::test]
+async fn a_summary_spends_both_limits_and_the_next_part_stops_before_the_model() {
+    use dekopon_model_token_governor::{Budget, MeterSpec, UnixMillis};
+    let (_dir, journal) = journal();
+    journal.append_record(STEM, &fixture(), Vec::new()).unwrap();
+    let (mut resources, script) = resources(
+        Arc::clone(&journal),
+        [Action::TextWithUsage(
+            "summary",
+            ModelUsage {
+                input_tokens: Some(990),
+                output_tokens: Some(10),
+                ..ModelUsage::default()
+            },
+        )],
+        true,
+    );
+    let agent: AgentId = "reviewer".parse().unwrap();
+    let meter = |limit| MeterSpec::Rolling {
+        limit: Tokens(limit),
+        period: Duration::from_secs(3600),
+    };
+    let budget = Budget::from_meters(
+        agent.clone(),
+        None,
+        [
+            (meter(10_000), None),
+            (meter(1000), Some(["summary".into()].into())),
+        ],
+        UnixMillis::now(),
+    );
+    resources.metering = Arc::new(Metering::new(vec![budget], Metering::system_clock()));
+    let resources = Arc::new(resources);
+    for part in 1..=2 {
+        run(
+            Arc::clone(&resources),
+            Queued {
+                task: SlotTask {
+                    part: NonZeroU8::new(part).unwrap(),
+                    ..task()
+                },
+                since: Instant::now(),
+            },
+            watch::channel(false).1,
+        )
+        .await;
+    }
+    assert_eq!(script.calls.load(Ordering::Relaxed), 1);
+    assert!(failed(&slots(&journal)[1], SummaryFailure::ModelFailed));
+    for (_, status) in resources.metering.statuses(&agent).unwrap() {
+        assert_eq!(status.used, Tokens(1000));
+    }
 }

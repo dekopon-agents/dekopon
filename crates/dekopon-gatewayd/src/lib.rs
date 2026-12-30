@@ -503,7 +503,7 @@ async fn serve_with_service(
     if let Some((sender, dispatcher)) = engine {
         dispatcher.start(
             generation.clone(),
-            models,
+            (models, metering),
             Arc::clone(&thread_owner),
             runner_threads,
             &mut owned_tasks,
@@ -952,13 +952,7 @@ pub struct CheckedRoutes {
 }
 
 impl CheckedRoutes {
-    pub fn aws_logins(
-        &self,
-    ) -> Vec<(
-        &str,
-        Option<&dekopon_core::AgentId>,
-        dekopon_broker_protocol::aws::AwsTarget,
-    )> {
+    pub fn aws_logins(&self) -> Vec<(&str, dekopon_broker_protocol::aws::AwsTarget)> {
         let mut logins = Vec::new();
         for config in self.routes.models.values() {
             if let config::ModelConfig::Bedrock {
@@ -970,26 +964,7 @@ impl CheckedRoutes {
             } = config.as_ref()
             {
                 let target = dekopon_model::bedrock::target(login.clone(), region, model);
-                let agents = self
-                    .routes
-                    .routes()
-                    .iter()
-                    .filter(|route| {
-                        route.binds(name)
-                            || memory::generation::plan(route, None)
-                                .is_some_and(|plan| plan.model == *name)
-                    })
-                    .map(|route| &route.agent)
-                    .collect::<std::collections::BTreeSet<_>>();
-                if agents.is_empty() {
-                    logins.push((name.as_str(), None, target));
-                } else {
-                    logins.extend(
-                        agents
-                            .into_iter()
-                            .map(|agent| (name.as_str(), Some(agent), target.clone())),
-                    );
-                }
+                logins.push((name.as_str(), target));
             }
         }
         logins

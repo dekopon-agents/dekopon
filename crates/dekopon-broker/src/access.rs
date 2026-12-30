@@ -217,6 +217,7 @@ impl Broker {
         }
         let usable = |binding: &SecretUseBinding, selection| match selection {
             SecretSelection::Default => true,
+            SecretSelection::Model => false,
             SecretSelection::Proposed | SecretSelection::Egress => !binding.sends_nothing(),
         };
         let mut closed = ClosedLogins {

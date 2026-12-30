@@ -77,21 +77,25 @@ impl Pod {
     }
 
     fn start(&self) -> Gateway {
+        let resolved = ResolvedMetering {
+            budgets: vec![ResolvedBudget {
+                agent: "reviewer".parse().unwrap(),
+                models: Some(BTreeSet::from(["local".to_owned()])),
+                meters: self.meters.iter().map(|spec| (*spec, None)).collect(),
+            }],
+        };
+        self.start_with(&resolved)
+    }
+
+    fn start_with(&self, resolved: &ResolvedMetering) -> Gateway {
         let settings = DurableSettings {
             path: self.path(),
             sync: SyncMode::Normal,
         };
         let acquired = DurableStore::acquire(&settings).unwrap();
-        let resolved = ResolvedMetering {
-            budgets: vec![ResolvedBudget {
-                agent: "reviewer".parse().unwrap(),
-                models: Some(BTreeSet::from(["local".to_owned()])),
-                meters: self.meters.clone(),
-            }],
-        };
         let clock = Arc::clone(&self.clock);
         let now = Arc::new(move || UnixMillis(clock.load(Ordering::Relaxed)));
-        let metering = at_boot(&resolved, now, Some(Arc::clone(&acquired.store))).unwrap();
+        let metering = at_boot(resolved, now, Some(Arc::clone(&acquired.store))).unwrap();
         Gateway {
             metering: Arc::new(metering),
             acquired,
@@ -533,5 +537,170 @@ async fn check_says_when_budgets_are_only_in_memory_and_names_the_store_for_the_
             ),
             "{problems:?}"
         );
+    }
+}
+
+fn with_meters(meters: Value) -> ResolvedMetering {
+    let mut problems = Vec::new();
+    let config = json!({"budgets":{"reviewer":{"meters":meters}}});
+    let resolved = crate::metering::resolve(
+        Some(serde_json::from_value(config).unwrap()),
+        &BTreeSet::from(["reviewer".into()]),
+        &BTreeSet::from(["local".into(), "other".into()]),
+        &mut problems,
+    );
+    assert_eq!(problems, []);
+    resolved
+}
+
+#[test]
+fn reservations_and_recovery_charge_only_matching_meters() {
+    let pod = Pod::new(&[]);
+    let resolved = with_meters(json!([
+        {"kind":"rolling","limit":1000,"period":"5h"},
+        {"kind":"session","limit":100,"length":"1h","meteredModels":["local"]}
+    ]));
+    let gateway = pod.start_with(&resolved);
+    let agent = "reviewer".parse().unwrap();
+    assert_eq!(gateway.metering.limit(&agent, "local"), Some(Tokens(100)));
+    assert_eq!(gateway.metering.limit(&agent, "other"), Some(Tokens(1000)));
+    let mut summary = call("reviewer", "local");
+    summary.via = Via::Summary;
+    let open = gateway.metering.admit(summary, estimate(100)).unwrap();
+    let check = |gateway: &Gateway| {
+        let Err(NotAdmitted::OverBudget(local)) = gateway.admit(1) else {
+            panic!("local must stop")
+        };
+        assert_eq!((local.limit, local.remaining), (Tokens(100), 0));
+        let Err(NotAdmitted::OverBudget(general)) = gateway.admit_as("reviewer", "other", 901)
+        else {
+            panic!("local spend must also count toward the shared limit")
+        };
+        assert_eq!((general.limit, general.remaining), (Tokens(1000), 900));
+        let mut proxy = call("reviewer", "other");
+        proxy.via = Via::Proxy { session: None };
+        gateway
+            .metering
+            .admit(proxy, estimate(900))
+            .unwrap()
+            .settle(Outcome::NotSent);
+    };
+    check(&gateway);
+    let killed = pod.killed();
+    open.settle(Outcome::NotSent);
+    assert_eq!(gateway.used(), [0, 0]);
+    gateway.spend(100);
+    check(&gateway);
+    drop(gateway);
+    for store in [&pod, &killed] {
+        for _ in 0..2 {
+            let restarted = store.start_with(&resolved);
+            assert_eq!(restarted.used(), [100, 100]);
+            check(&restarted);
+        }
+        let gateway = store.start_with(&resolved);
+        let other = gateway.admit_as("reviewer", "other", 200).unwrap();
+        other.observe_usage(ModelUsage {
+            input_tokens: Some(180),
+            output_tokens: Some(20),
+            ..ModelUsage::default()
+        });
+        drop(other);
+        assert_eq!(gateway.used(), [300, 100]);
+        drop(gateway);
+        assert_eq!(store.start_with(&resolved).used(), [300, 100]);
+        store.wait(HOUR);
+        let restarted = store.start_with(&resolved);
+        assert_eq!(restarted.used(), [300, 0]);
+        restarted.admit(100).unwrap().settle(Outcome::NotSent);
+    }
+}
+
+#[test]
+fn adding_a_filtered_meter_keeps_old_credit_debt_and_replays_retained_calls() {
+    let pod = Pod::new(&[credit(1000, 100, 1000), rolling(10000)]);
+    let gateway = pod.start();
+    gateway.spend(1900);
+    pod.wait(11 * HOUR);
+    gateway.spend(50);
+    assert_eq!(gateway.rows(), 1);
+    drop(gateway);
+    pod.wait(6 * MINUTE);
+    let resolved = with_meters(json!([
+        {"kind":"credit","capacity":100,"per":"1h","refill":100,"initial":"full","meteredModels":["local"]},
+        {"kind":"credit","capacity":1000,"per":"1h","refill":100,"initial":"full"},
+        {"kind":"rolling","limit":10000,"period":"5h"}
+    ]));
+    for _ in 0..2 {
+        let gateway = pod.start_with(&resolved);
+        assert_eq!(gateway.used(), [40, 840, 50]);
+        assert!(matches!(gateway.admit(61), Err(NotAdmitted::OverBudget(_))));
+        gateway
+            .admit_as("reviewer", "other", 160)
+            .unwrap()
+            .settle(Outcome::NotSent);
+    }
+}
+
+#[tokio::test]
+async fn check_reports_each_unknown_model_with_its_meter() {
+    use crate::metering::MeteringProblem;
+    let root = catalog_root();
+    let mut config = document(root.path());
+    config["metering"] = json!({"budgets":{"reviewer":{"meters":[
+        {"kind":"rolling","limit":100,"period":"5h","meteredModels":["missing"]},
+        {"kind":"fixed","limit":100,"period":"1d","meteredModels":["absent"]},
+        {"kind":"session","limit":100,"length":"2h","meteredModels":[]}
+    ]}}});
+    let report = crate::check(write_config(root.path(), &config), None, None).await;
+    let [crate::GatewaydError::Config(ConfigError::Invalid { problems, .. })] =
+        report.problems.as_slice()
+    else {
+        panic!("{:?}", report.problems)
+    };
+    assert!(
+        matches!(
+            problems.as_slice(),
+            [
+                ConfigProblem::Metering(MeteringProblem::UnknownModel {
+                    meter: Some(0),
+                    model: 0,
+                    ..
+                }),
+                ConfigProblem::Metering(MeteringProblem::UnknownModel {
+                    meter: Some(1),
+                    model: 0,
+                    ..
+                }),
+                ConfigProblem::Metering(MeteringProblem::EmptyModels { meter: Some(2), .. })
+            ]
+        ),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn compacted_credit_follows_the_model_filter_when_meters_change_order() {
+    let pod = Pod::new(&[]);
+    let general = json!({"kind":"credit","capacity":1000,"per":"1h","refill":100,"initial":"full"});
+    let mut local = general.clone();
+    local["meteredModels"] = json!(["local"]);
+    let gateway = pod.start_with(&with_meters(json!([general, local])));
+    let other = gateway.admit_as("reviewer", "other", 200).unwrap();
+    other.observe_usage(ModelUsage {
+        input_tokens: Some(200),
+        output_tokens: Some(0),
+        ..ModelUsage::default()
+    });
+    other.settle(Outcome::Succeeded);
+    gateway.spend(1900);
+    pod.wait(11 * HOUR);
+    assert_eq!(gateway.used(), [1000, 800]);
+    drop(gateway);
+    let reversed = with_meters(json!([local, general]));
+    for _ in 0..2 {
+        let gateway = pod.start_with(&reversed);
+        assert_eq!(gateway.rows(), 0);
+        assert_eq!(gateway.used(), [800, 1000]);
     }
 }

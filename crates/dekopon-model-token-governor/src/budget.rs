@@ -9,12 +9,11 @@ pub struct Budget {
     agent: AgentId,
     models: Option<BTreeSet<String>>,
     meters: Vec<Meter>,
-    reserved: Tokens,
 }
 
 #[must_use]
 #[derive(Debug)]
-pub struct Reservation {
+pub(crate) struct Reservation {
     tokens: Tokens,
 }
 
@@ -26,11 +25,28 @@ impl Budget {
         specs: &[MeterSpec],
         now: UnixMillis,
     ) -> Self {
+        Self::from_meters(agent, models, specs.iter().map(|spec| (*spec, None)), now)
+    }
+
+    #[must_use]
+    pub fn from_meters(
+        agent: AgentId,
+        models: Option<BTreeSet<String>>,
+        specs: impl IntoIterator<Item = (MeterSpec, Option<BTreeSet<String>>)>,
+        now: UnixMillis,
+    ) -> Self {
+        let meters = specs
+            .into_iter()
+            .map(|(spec, models)| {
+                let mut meter = Meter::new(spec, now);
+                meter.models = models;
+                meter
+            })
+            .collect();
         Self {
             agent,
             models,
-            meters: specs.iter().map(|spec| Meter::new(*spec, now)).collect(),
-            reserved: Tokens(0),
+            meters,
         }
     }
 
@@ -44,36 +60,54 @@ impl Budget {
         self.models
             .as_ref()
             .is_none_or(|models| models.contains(model))
+            && self.meters.iter().any(|meter| meter.covers(model))
     }
 
-    pub fn reserve(&mut self, now: UnixMillis, estimate: Tokens) -> Result<Reservation, Refusal> {
-        if let Some(refusal) = self.explain(now, estimate) {
+    pub(crate) fn reserve(
+        &mut self,
+        model: &str,
+        now: UnixMillis,
+        estimate: Tokens,
+    ) -> Result<Reservation, Refusal> {
+        if let Some(refusal) = self.explain(model, now, estimate) {
             return Err(refusal);
         }
-        Ok(self.reserve_past_limit(estimate))
+        Ok(self.reserve_past_limit(model, estimate))
     }
 
-    pub fn reserve_past_limit(&mut self, estimate: Tokens) -> Reservation {
-        self.reserved = self.reserved.saturating_add(estimate);
+    pub(crate) fn reserve_past_limit(&mut self, model: &str, estimate: Tokens) -> Reservation {
+        for meter in self.meters.iter_mut().filter(|meter| meter.covers(model)) {
+            meter.reserved = meter.reserved.saturating_add(estimate);
+        }
         Reservation { tokens: estimate }
     }
 
-    pub fn settle(
+    pub(crate) fn settle(
         &mut self,
+        model: &str,
         reservation: Reservation,
         at: UnixMillis,
         actual: Tokens,
     ) -> UnixMillis {
-        self.reserved = Tokens(self.reserved.0.saturating_sub(reservation.tokens.0));
-        self.charge(at, actual)
+        // Charge every matching meter at the one time the ledger can replay after a clock rollback.
+        let at = self
+            .meters
+            .iter()
+            .filter(|meter| meter.covers(model))
+            .fold(at, |at, meter| at.max(meter.last_seen()));
+        for meter in self.meters.iter_mut().filter(|meter| meter.covers(model)) {
+            meter.reserved = Tokens(meter.reserved.0.saturating_sub(reservation.tokens.0));
+            meter.charge(at, actual);
+        }
+        at
     }
 
-    // The time returned is the one charged, which a clock set back does not move back.
-    pub(crate) fn charge(&mut self, at: UnixMillis, actual: Tokens) -> UnixMillis {
-        self.meters.iter_mut().fold(at, |charged, meter| {
-            meter.charge(at, actual);
-            charged.max(meter.last_seen())
-        })
+    pub(crate) fn limit(&self, model: &str) -> Option<Tokens> {
+        self.meters
+            .iter()
+            .filter(|meter| meter.covers(model))
+            .map(|meter| meter.spec().limit())
+            .min()
     }
 
     pub(crate) fn reload_limits(&mut self, now: UnixMillis, specs: &[MeterSpec]) {
@@ -86,10 +120,10 @@ impl Budget {
     }
 
     #[must_use]
-    pub fn explain(&self, now: UnixMillis, want: Tokens) -> Option<Refusal> {
+    pub(crate) fn explain(&self, model: &str, now: UnixMillis, want: Tokens) -> Option<Refusal> {
         let mut worst: Option<(&Meter, Retry)> = None;
-        for meter in &self.meters {
-            let retry = match meter.verdict(now, self.reserved, want) {
+        for meter in self.meters.iter().filter(|meter| meter.covers(model)) {
+            let retry = match meter.verdict(now, meter.reserved, want) {
                 Verdict::Allow => continue,
                 Verdict::Never => Retry::Never,
                 Verdict::Wait(wait) => Retry::After(wait),
@@ -112,7 +146,7 @@ impl Budget {
                 limit: status.limit,
                 remaining: status
                     .remaining
-                    .saturating_sub(i64::try_from(self.reserved.0).unwrap_or(i64::MAX)),
+                    .saturating_sub(i64::try_from(meter.reserved.0).unwrap_or(i64::MAX)),
                 requested: want,
                 retry,
             }
@@ -140,9 +174,9 @@ impl Budget {
         &mut self,
         now: UnixMillis,
         openings: &[Opening],
-        history: &[(UnixMillis, Tokens)],
+        history: &[(UnixMillis, Tokens, &str)],
     ) {
-        self.meters = self.replayed(now, openings, history);
+        self.meters = self.replayed(now, openings, history, UnixMillis(i64::MAX));
     }
 
     #[must_use]
@@ -150,9 +184,10 @@ impl Budget {
         &self,
         now: UnixMillis,
         openings: &[Opening],
-        history: &[(UnixMillis, Tokens)],
+        history: &[(UnixMillis, Tokens, &str)],
+        before: UnixMillis,
     ) -> Vec<Opening> {
-        self.replayed(now, openings, history)
+        self.replayed(now, openings, history, before)
             .iter()
             .filter_map(Meter::opening)
             .collect()
@@ -162,30 +197,44 @@ impl Budget {
         &self,
         now: UnixMillis,
         openings: &[Opening],
-        history: &[(UnixMillis, Tokens)],
+        history: &[(UnixMillis, Tokens, &str)],
+        before: UnixMillis,
     ) -> Vec<Meter> {
-        let mut openings = openings.to_vec();
+        let mut openings = openings.iter().collect::<Vec<_>>();
         let mut history = history.to_vec();
-        history.sort_by_key(|(at, _)| *at);
+        history.sort_by_key(|(at, _, _)| *at);
+        let end = history.partition_point(|(at, _, _)| *at < before);
         self.meters
             .iter()
             .map(|meter| {
-                let spec = *meter.spec();
                 let resumed = openings.iter().enumerate().find_map(|(index, opening)| {
-                    Meter::resumed(spec, *opening).map(|meter| (index, meter))
+                    meter.resumed(opening).map(|meter| (index, meter))
                 });
-                let mut meter = match resumed {
+                let mut restored = match resumed {
                     Some((index, meter)) => {
                         openings.remove(index);
                         meter
                     }
-                    None => Meter::unrecorded(spec, now),
+                    None => {
+                        let since = if meter.models.is_some() {
+                            history
+                                .iter()
+                                .find(|(_, _, model)| meter.covers(model))
+                                .map_or(now, |(at, _, _)| now.min(*at))
+                        } else {
+                            now
+                        };
+                        Meter::unrecorded(*meter.spec(), since)
+                    }
                 };
-                let opened = meter.last_seen();
-                for (at, spent) in history.iter().filter(|(at, _)| *at >= opened) {
-                    meter.charge(*at, *spent);
+                restored.models.clone_from(&meter.models);
+                let opened = restored.last_seen();
+                for &(at, spent, model) in &history[..end] {
+                    if at >= opened && meter.covers(model) {
+                        restored.charge(at, spent);
+                    }
                 }
-                meter
+                restored
             })
             .collect()
     }

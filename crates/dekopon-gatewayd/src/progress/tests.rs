@@ -3030,7 +3030,7 @@ fn stopped_turns_keep_specific_model_failures_and_the_default_reply() {
     use dekopon_broker_protocol::aws::AwsRefusal;
     for reason in [
         AwsRefusal::Host,
-        AwsRefusal::Agent,
+        AwsRefusal::Policy,
         AwsRefusal::Path,
         AwsRefusal::Region,
         AwsRefusal::Service,

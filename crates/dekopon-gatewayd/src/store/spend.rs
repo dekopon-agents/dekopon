@@ -27,9 +27,9 @@ impl DurableStore {
             [now.0],
         )?;
         let since = now.saturating_sub(metering.lookback(now));
-        let old = settled_before(&transaction, since)?;
-        let openings = carry_forward(&transaction, metering, now, since, &old)?;
-        let rows = settled_before(&transaction, UnixMillis(i64::MAX))?;
+        let mut rows = settled_before(&transaction, UnixMillis(i64::MAX))?;
+        let openings = carry_forward(&transaction, metering, now, since, &rows)?;
+        rows.retain(|row| row.at >= since);
         transaction.commit()?;
         Ok((openings, rows))
     }
@@ -102,7 +102,7 @@ fn carry_forward(
     metering: &Metering,
     now: UnixMillis,
     since: UnixMillis,
-    old: &[HistoryRow],
+    rows: &[HistoryRow],
 ) -> Result<Openings, StoreError> {
     let stored = transaction
         .prepare_cached("SELECT agent, meters FROM budget_openings")?
@@ -117,7 +117,7 @@ fn carry_forward(
             ))
         })
         .collect::<Result<Openings, StoreError>>()?;
-    let openings = metering.openings_after(now, &stored, old);
+    let openings = metering.openings_after(now, &stored, rows, since);
     for agent in stored.keys().filter(|agent| !openings.contains_key(agent)) {
         transaction.execute(
             "DELETE FROM budget_openings WHERE agent = ?1",
