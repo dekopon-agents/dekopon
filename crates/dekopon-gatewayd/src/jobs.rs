@@ -313,7 +313,7 @@ struct Row {
     started: Instant,
     turn_received_at: Instant,
     invitation: Option<crate::follow::RunningInvitation>,
-    ended_by_invitation: bool,
+    ended_by_invitation: Option<Retire>,
     cancel: Option<CancelHandle>,
     stop: Option<Stop>,
     waiters: usize,
@@ -519,7 +519,7 @@ impl Table {
             started,
             turn_received_at,
             invitation: None,
-            ended_by_invitation: false,
+            ended_by_invitation: None,
             cancel: None,
             stop: None,
             waiters: 0,
@@ -531,9 +531,10 @@ impl Table {
 
     fn trim_results(&mut self) {
         let runs = &self.runs;
+        let held = |row: &Row| row.waiters > 0 || row.ended_by_invitation.is_some();
         self.rows.retain(|row| match row.state {
             RowState::Running { .. } => true,
-            RowState::Finished { .. } => row.waiters > 0 || !row.owner.keeper.has_ended(runs),
+            RowState::Finished { .. } => held(row) || !row.owner.keeper.has_ended(runs),
         });
         while self.rows.len() > FINISHED_JOBS {
             let finished =
@@ -542,13 +543,13 @@ impl Table {
                     .enumerate()
                     .filter_map(|(index, row)| match row.state {
                         RowState::Running { .. } => None,
-                        RowState::Finished { ended, .. } => Some((index, ended, row.waiters)),
+                        RowState::Finished { ended, .. } => Some((index, ended, held(row))),
                     });
             if finished.clone().count() <= FINISHED_JOBS {
                 break;
             }
             let Some((index, ..)) = finished
-                .filter(|(_, _, waiters)| *waiters == 0)
+                .filter(|(_, _, held)| !held)
                 .min_by_key(|(_, ended, _)| *ended)
             else {
                 break;
@@ -831,13 +832,14 @@ impl Jobs {
     fn finish(&self, run: &JobRun, ended: Ended, permit: Permit) {
         let activity = run.tally.summary();
         let id = run.id;
-        let mut retired = Retire::default();
         let mut table = self.table.lock();
         let finished = (|| {
             let row = table.rows.iter_mut().find(|row| row.id == id)?;
             if row.stop.is_none() && row.invitation_ended() {
+                // The Stop must own the removal even if the job sees the suspension before cancel_invitation.
+                let mut retired = Retire::default();
                 row.stop_running(Stop::Cancelled, None, &mut retired);
-                row.ended_by_invitation = true;
+                row.ended_by_invitation = Some(retired);
             }
             let outcome = |row: &Row| match (row.stop, ended.ending) {
                 (Some(Stop::Killed), _) => JobOutcome::Killed,
@@ -925,7 +927,6 @@ impl Jobs {
         let noticed = finished
             .as_ref()
             .is_some_and(|(_, (_, noticed), ..)| *noticed);
-        drop(retired);
         self.ended.notify_all();
         if let Some((result, (waited, _), text, after, (turn_received_at, invitation))) = finished {
             let outcome = result.outcome;
@@ -1191,11 +1192,12 @@ impl Jobs {
                 continue;
             }
             invited.insert(row.id);
-            let ended_by_invitation = std::mem::take(&mut row.ended_by_invitation);
-            let Some(caught) = row
-                .caught_by_stop(None, &mut untold.retired)
-                .or(ended_by_invitation.then_some(Caught::Running))
-            else {
+            let caught = if let Some(retired) = row.ended_by_invitation.take() {
+                untold.retired.append(retired);
+                Caught::Running
+            } else if let Some(caught) = row.caught_by_stop(None, &mut untold.retired) {
+                caught
+            } else {
                 continue;
             };
             match caught {

@@ -2104,6 +2104,42 @@ fn turn_progress(
 }
 
 #[tokio::test]
+async fn group_stop_owns_the_removal_even_when_the_job_finishes_during_cancellation() {
+    let dir = temporary();
+    let (config, routes) =
+        followed_config(dir.path(), true, "groupDirectMessage", "persistent").await;
+    let (broker, _) = stub_broker(dir.path(), Vec::new()).await;
+    let runner = report_runner(&config, &routes, broker, Arc::new(ModelScript::forbidden())).await;
+    let store = runner.offers().unwrap().durable_for_test().unwrap();
+    let table = runner.follow.as_ref().unwrap();
+    let route = &routes.routes()[0];
+    let msg = native_message(BOB, FIRST, FIRST, "check");
+    let key = route.follow_key(&msg.conversation);
+    table
+        .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
+        .unwrap();
+    let id = invitation(table, &key);
+    let scope = table.running_invitation(key.clone(), id).unwrap();
+    let job = room_job(&runner, route, &followed(msg, id), Some(&scope));
+    let request = crate::transport::CancelRequest::of(&native_message(ALICE, STOP, FIRST, "stop"));
+    let (ending, retired) = while_locked(store, crate::store::DurableStore::hold_for_test, async {
+        assert!(table.suspend_invitation(&key, id));
+        let ending = tokio::task::spawn_blocking(move || drop(job.run));
+        until("the job saw the suspended invitation", || {
+            job.signal.is_cancelled()
+        })
+        .await;
+        let stops = runner.jobs.cancel_invitation(&key, id, &request);
+        (ending, runner.jobs.keep_untold_stops(stops))
+    })
+    .await;
+    ending.await.unwrap();
+    assert_eq!(store.names("job-*"), ["job-1.jsonl"]);
+    drop(retired);
+    assert!(store.names("job-*").is_empty());
+}
+
+#[tokio::test]
 async fn group_stop_holds_the_reply_and_queued_checkpoint_until_the_invitation_is_gone() {
     #[derive(PartialEq)]
     enum Stop {
