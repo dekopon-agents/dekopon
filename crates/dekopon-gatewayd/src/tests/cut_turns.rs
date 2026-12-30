@@ -218,7 +218,7 @@ async fn a_confirmed_restart_notice_survives_abandoned_cleanup() {
     dekopon_test_support::supply_worker();
     for (during, resumed) in [(During::Script, "answer 3"), (During::Answer, "answer 4")] {
         let mut world = World::granted(Grant::PicturesOnly).await;
-        world.config["routes"]["/slack/fixture-slack"]["indicators"] = json!({
+        world.config["routes"][SLACK_FOLDER]["indicators"] = json!({
             "reaction": {"working": "on"}
         });
         world.see(|chats| chats.parked.insert(("reactions.remove", "")));
@@ -299,7 +299,7 @@ async fn a_confirmed_restart_notice_survives_abandoned_cleanup() {
 async fn a_streamed_restart_notice_survives_a_stalled_formatting_edit() {
     let mut world = World::new().await;
     world.config["models"]["local-qwen"]["stream"] = json!(true);
-    world.config["routes"]["/slack/fixture-slack"]["indicators"] = json!({"stream": true});
+    world.config["routes"][SLACK_FOLDER]["indicators"] = json!({"stream": true});
     let partial = "The release includes several changes. ".repeat(8);
     world.see(|chats| {
         chats.scripted.push_back(answer(&partial));
@@ -367,7 +367,7 @@ async fn an_unconfirmed_restart_notice_is_still_owed() {
 #[tokio::test]
 async fn a_refused_continuation_never_announces_pickup() {
     let mut world = World::new().await;
-    world.config["routes"]["/slack/fixture-slack"]["indicators"] = json!({"progress":"card"});
+    world.config["routes"][SLACK_FOLDER]["indicators"] = json!({"progress":"card"});
     world
         .cut_in(End::Stop, &said(DIRECT, None, ASKER, "Review"))
         .await;
@@ -392,7 +392,7 @@ async fn a_refused_continuation_never_announces_pickup() {
 async fn restart_closes_the_old_card_and_pickup_belongs_to_the_running_continuation() {
     for age in [60, 3700] {
         let mut world = World::new().await;
-        world.config["routes"]["/slack/fixture-slack"]["indicators"] = json!({"progress":"card"});
+        world.config["routes"][SLACK_FOLDER]["indicators"] = json!({"progress":"card"});
         let cards = || {
             world.see(|chats| {
                 chats
@@ -609,7 +609,7 @@ async fn another_agent_in_the_chat_neither_goes_on_nor_sees_the_cut_turn() {
     let reviewer = fs::read_to_string(&catalog).unwrap();
     let writer = reviewer.replace("name: reviewer", "name: writer");
     fs::write(&catalog, format!("{reviewer}---\n{writer}")).unwrap();
-    world.config["routes"]["/slack/fixture-slack"]["agent"] = json!("writer");
+    world.config["routes"][SLACK_FOLDER]["agent"] = json!("writer");
     let second = world.start().await;
     world.answers(1).await;
     assert_eq!(world.posted(), [WHEN_TOLD]);
@@ -781,7 +781,7 @@ async fn only_a_late_preview_taken_by_the_model_marks_its_post_after_a_cut() {
             Finish::Answered => (false, true),
         };
         let mut world = World::new().await;
-        world.config["routes"]["/slack/fixture-slack"]["steering"] = json!("boundary");
+        world.config["routes"][SLACK_FOLDER]["steering"] = json!("boundary");
         let first = world.begin(End::Kill).await;
         let root = world.followed(ROOM).await;
         world.see(|chats| {
@@ -930,7 +930,7 @@ async fn a_cut_request_in_a_shared_chat_goes_on_in_the_same_history() {
 #[tokio::test]
 async fn a_line_written_while_dekopon_was_down_joins_the_turn_that_goes_on() {
     let mut world = World::new().await;
-    world.config["routes"]["/slack/fixture-slack"]["steering"] = json!("boundary");
+    world.config["routes"][SLACK_FOLDER]["steering"] = json!("boundary");
     let request = said(DIRECT, None, ASKER, "file the release notes");
     world.cut_in(End::Kill, &request).await;
     world.post(&said(DIRECT, Some(ts(&request)), ASKER, "and tag it 1.2"));
@@ -1043,7 +1043,7 @@ async fn a_request_nothing_kept_is_asked_for_again() {
     for (memory, durable) in [(true, false), (false, true)] {
         let mut world = World::new().await;
         if !memory {
-            world.config["routes"]["/slack/fixture-slack"]["memory"] = json!({"mode": "oneShot"});
+            world.config["routes"][SLACK_FOLDER]["memory"] = json!({"mode": "oneShot"});
         }
         if !durable {
             world.config["sessions"]
@@ -1100,7 +1100,7 @@ async fn a_picture_the_cut_turn_made_is_still_there_to_send() {
 #[tokio::test]
 async fn a_record_the_cut_turn_forgot_does_not_come_back_from_its_file() {
     let mut world = World::new().await;
-    world.config["routes"]["/slack/fixture-slack"]["memory"]["forgetting"] = json!("on");
+    world.config["routes"][SLACK_FOLDER]["memory"]["forgetting"] = json!("on");
     let first = world.begin(End::Kill).await;
     forget_during_script(&world).await;
     first.end().await;
@@ -1802,7 +1802,7 @@ async fn jobs_stay_in_memory_without_both_durable_sessions_and_chat_history() {
     for durable in [false, true] {
         let mut world = World::new().await;
         if durable {
-            world.config["routes"]["/slack/fixture-slack"]["memory"] = json!({"mode": "oneShot"});
+            world.config["routes"][SLACK_FOLDER]["memory"] = json!({"mode": "oneShot"});
         } else {
             world.config["sessions"]
                 .as_object_mut()
@@ -1937,7 +1937,7 @@ async fn saving_an_answer_after_a_kill_retires_the_jobs_that_turn_read() {
 async fn a_failed_resumption_keeps_the_message_and_file_that_joined_its_job_report() {
     dekopon_test_support::supply_worker();
     let mut world = World::new().await;
-    world.config["routes"]["/slack/fixture-slack"]["steering"] = json!("boundary");
+    world.config["routes"][SLACK_FOLDER]["steering"] = json!("boundary");
     let request = said(DIRECT, None, ASKER, "file the release notes");
     let first = world.begin(End::Kill).await;
     world.see(|chats| {
@@ -2339,7 +2339,7 @@ async fn a_group_stop_survives_a_kill_while_the_inviting_turn_is_still_open() {
 async fn a_stop_reply_survives_a_restart_before_another_members_tag_is_answered() {
     for how in [End::Kill, End::Stop] {
         let mut world = World::new().await;
-        world.config["routes"]["/slack/fixture-slack"]["steering"] = json!("queue");
+        world.config["routes"][SLACK_FOLDER]["steering"] = json!("queue");
         let first = world.begin(how).await;
         let request = said(ROOM, None, ASKER, "<@U0BOTBOT> file the notes");
         world.asleep_in(&request).await;
@@ -2535,7 +2535,7 @@ async fn a_waiting_tag_is_answered_without_following_after_a_stop_and_restart() 
         (CHANNEL, End::Kill),
     ] {
         let mut world = World::new().await;
-        world.config["routes"]["/slack/fixture-slack"]["steering"] = json!("queue");
+        world.config["routes"][SLACK_FOLDER]["steering"] = json!("queue");
         world.config["sessions"]["maxConcurrent"] = json!(1);
         let first = world.begin(how).await;
         let root = world.followed(channel).await;

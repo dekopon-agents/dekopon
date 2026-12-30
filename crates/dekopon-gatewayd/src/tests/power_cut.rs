@@ -150,7 +150,7 @@ async fn full_sync_survives_power_loss() {
             waiting_quote(&world, ts(&request));
         }
         if matches!(cut, Cut::Forget) {
-            world.config["routes"]["/fauxlack/dev/dm"]["memory"]["forgetting"] = json!("on");
+            world.config["routes"][SLACK_FOLDER]["memory"]["forgetting"] = json!("on");
         }
         let mut blocked = None;
         let child = world.start_child().await;
