@@ -18,16 +18,8 @@ pub(crate) fn journal_route_for(agent: &dekopon_core::AgentId) -> crate::routes:
 
 pub(crate) fn route(model: ModelConfig) -> crate::routes::BoundRoute {
     crate::routes::BoundRoute {
-        route_index: 0,
+        path: "/fauxlack/dev/dm".parse().unwrap(),
         transport: "dev".to_owned(),
-        conversation: ConversationMatch {
-            kind: ConversationKindMatch::Kinds(vec![
-                dekopon_broker_protocol::RouteKind::DirectMessage,
-            ]),
-            container: None,
-            ids: None,
-        },
-        subjects: None,
         github_events: None,
         agent: "reviewer".parse().expect("valid agent fixture"),
         description: "Reviews things".to_owned(),

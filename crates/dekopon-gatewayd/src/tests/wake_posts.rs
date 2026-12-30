@@ -63,7 +63,8 @@ fn room(directory: tempfile::TempDir, models: &Arc<ModelScript>) -> Room {
         broker = broker_back(directory.path(), Vec::new());
     }
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(models)), (4, 16));
-    room.document["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
+    room.document["routes"]["/slack/dev"]["memory"] =
+        json!({"mode": "persistent", "summaries": "off"});
     room
 }
 

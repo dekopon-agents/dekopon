@@ -638,9 +638,10 @@ impl QuietGateway {
         let mut input = document(directory);
         input["transports"][0] = json!({"name": transport, "kind": "slackSocketMode",
             "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-        input["routes"][0]["transport"] = json!(transport);
-        input["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-        input["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
+        input["routes"] =
+            json!({(format!("/slack/{transport}/channel")): input["routes"]["/fauxlack/dev/dm"]});
+        input["routes"][format!("/slack/{transport}/channel")]["memory"] =
+            json!({"mode": "persistent", "summaries": "off"});
         input["sessions"] = json!({"memory": {"path": directory.join("journal")},
             "assets": {"path": directory.join("assets")},
             "durable": {"path": directory.join("state").join("state.sqlite")}});

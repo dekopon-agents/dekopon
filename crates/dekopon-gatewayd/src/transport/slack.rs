@@ -650,11 +650,7 @@ impl SlackTransport {
             thread: Some(root.unwrap_or(ts).to_owned()),
         };
         let active = generation.load();
-        let Some(route) = active
-            .routes
-            .follow_routes(&self.name, &conversation)
-            .next()
-        else {
+        let Some(route) = active.routes.follow_route(&self.name, &conversation) else {
             return Ok(());
         };
         let Some(first) = observed else {
@@ -759,7 +755,7 @@ impl SlackTransport {
         let subject = Subject::slack_user(team, user).map_err(TransportError::Subject)?;
         let trigger_instructions = (!explicitly_addressed && kind == ConversationKind::Channel)
             .then(|| {
-                let (_, route) = generation.as_ref()?.routes.find(&self.name, &conversation, &subject)?;
+                let route = generation.as_ref()?.routes.find(&self.name, &conversation, &subject)?;
                 let trigger = route.trigger.as_ref()?;
                 trigger.pattern.is_match(&bound_inbound(top_text)).then(|| {
                     let frame = "[gateway: message matched a route trigger. Use only the poster's authority.]";
@@ -770,12 +766,9 @@ impl SlackTransport {
             })
             .flatten();
         let ambient = trigger_instructions.is_some();
-        let follow_route = generation.as_ref().and_then(|active| {
-            active
-                .routes
-                .follow_routes(&self.name, &conversation)
-                .next()
-        });
+        let follow_route = generation
+            .as_ref()
+            .and_then(|active| active.routes.follow_route(&self.name, &conversation));
         let projection = project_message(event, top_text);
         // Use the original receipt so a redelivered stop cannot cancel newer work.
         let catchup = observed.as_ref().and_then(|first| first.catchup);
@@ -4652,7 +4645,7 @@ mod driver_tests {
                 super::marks::Service::Slack,
                 "slack",
             )),
-            name: "scientist-slack".to_owned(),
+            name: "workspace-slack".to_owned(),
             endpoint: endpoint.to_owned(),
             bot_token: Redacted::new("xoxb-test-bot-token".to_owned()),
             http: credential_client(SLACK_REQUEST_TIMEOUT)
@@ -4686,7 +4679,7 @@ mod driver_tests {
 
     fn transport(endpoint: &str) -> SlackTransport {
         SlackTransport::new(
-            "scientist-slack".to_owned(),
+            "workspace-slack".to_owned(),
             endpoint.to_owned(),
             "xapp-test-app-token".to_owned(),
             "xoxb-test-bot-token".to_owned(),
@@ -5109,7 +5102,7 @@ mod driver_tests {
             })
             .collect();
         assert_eq!(degraded.len(), 1, "{}", capture.events_text());
-        assert_eq!(degraded[0].field("transport"), Some("scientist-slack"));
+        assert_eq!(degraded[0].field("transport"), Some("workspace-slack"));
         assert_eq!(degraded[0].field("error.type"), Some(code));
         let records = capture.text();
         for token in ["xoxb-test-bot-token", "xapp-test-app-token"] {
@@ -5868,8 +5861,7 @@ mod driver_tests {
     async fn question_generation(directory: &std::path::Path) -> crate::gateway::CurrentGeneration {
         slack_generation(
             directory,
-            json!([{"transport": "scientist-slack", "conversation": {"kind": "any"},
-                "agent": "reviewer", "memory": {"mode": "oneShot"}}]),
+            json!({"/slack/workspace-slack":{"agent":"reviewer","memory":{"mode":"oneShot"}}}),
         )
         .await
     }
@@ -6018,10 +6010,10 @@ mod driver_tests {
     async fn a_stop_closes_a_question_slack_may_have_posted_and_its_press_says_so() {
         let directory = crate::tests::temporary();
         let mut doc = crate::tests::document(directory.path());
-        doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
+        doc["transports"][0] = json!({"name": "workspace-slack", "kind": "slackSocketMode",
             "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-        doc["routes"][0] = json!({"transport": "scientist-slack", "conversation": {"kind": "any"},
-            "agent": "reviewer", "memory": {"mode": "oneShot"}});
+        doc["routes"] =
+            json!({"/slack/workspace-slack":{"agent":"reviewer","memory":{"mode":"oneShot"}}});
         let (runner, routes) = crate::tests::idle_routing_loop_from(directory.path(), doc).await;
         for while_posting in [true, false] {
             let installed = Arc::new(std::sync::OnceLock::<Arc<SlackReplier>>::new());
@@ -6031,7 +6023,7 @@ mod driver_tests {
                 if while_posting && path == "/api/chat.postMessage" {
                     driver.get().unwrap().cancel_questions(
                         &super::CancelRequest {
-                            transport: "scientist-slack".to_owned(),
+                            transport: "workspace-slack".to_owned(),
                             place: crate::transport::StopPlace::Key(CONVERSATION.to_owned()),
                             subject: SUBJECT.to_owned(),
                             via: CancelVia::Button,
@@ -6050,7 +6042,7 @@ mod driver_tests {
             if !while_posting {
                 let mut dispatcher = crate::tests::Dispatcher::new(&runner, &routes).with_drivers(
                     std::collections::BTreeMap::from([(
-                        "scientist-slack".to_owned(),
+                        "workspace-slack".to_owned(),
                         Arc::clone(&transport.replier) as Arc<dyn ChatDriver>,
                     )]),
                 );
@@ -6081,10 +6073,10 @@ mod driver_tests {
     async fn one_reply_permit_tells_the_count_every_thread_and_the_closed_question() {
         let directory = crate::tests::temporary();
         let mut doc = crate::tests::document(directory.path());
-        doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
+        doc["transports"][0] = json!({"name": "workspace-slack", "kind": "slackSocketMode",
             "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-        doc["routes"][0] = json!({"transport": "scientist-slack", "conversation": {"kind": "any"},
-            "agent": "reviewer", "memory": {"mode": "oneShot"}});
+        doc["routes"] =
+            json!({"/slack/workspace-slack":{"agent":"reviewer","memory":{"mode":"oneShot"}}});
         let (runner, routes) = crate::tests::idle_routing_loop_from(directory.path(), doc).await;
         let mut busy: Vec<_> = std::iter::from_fn(|| runner.gate.refusal()).collect();
         drop(busy.pop());
@@ -6131,7 +6123,7 @@ mod driver_tests {
             .expect("a direct message is routable");
         let mut dispatcher = crate::tests::Dispatcher::new(&runner, &routes).with_drivers(
             std::collections::BTreeMap::from([(
-                "scientist-slack".to_owned(),
+                "workspace-slack".to_owned(),
                 Arc::clone(&transport.replier) as Arc<dyn ChatDriver>,
             )]),
         );
@@ -6216,7 +6208,7 @@ mod driver_tests {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 transport.replier.cancel_questions(
                     &super::CancelRequest {
-                        transport: "scientist-slack".to_owned(),
+                        transport: "workspace-slack".to_owned(),
                         place: crate::transport::StopPlace::Key(CONVERSATION.to_owned()),
                         subject: stopped_by.to_owned(),
                         via: CancelVia::Button,
@@ -8723,7 +8715,7 @@ mod driver_tests {
         routes: Value,
     ) -> crate::gateway::CurrentGeneration {
         let mut doc = crate::tests::document(directory);
-        doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
+        doc["transports"][0] = json!({"name": "workspace-slack", "kind": "slackSocketMode",
             "appTokenEnv": "APP", "botTokenEnv": "BOT"});
         doc["routes"] = routes;
         doc["sessions"] = json!({"memory": {"path": directory.join("journal")},
@@ -8746,12 +8738,10 @@ mod driver_tests {
         let directory = crate::tests::temporary();
         let generation = slack_generation(
             directory.path(),
-            json!([
-                {"transport": "scientist-slack", "conversation": {"kind": ["groupDirectMessage"]},
-                    "agent": "reviewer", "memory": {"mode": "oneShot"}},
-                {"transport": "scientist-slack", "conversation": {"kind": ["channel"]},
-                    "agent": "reviewer", "memory": {"mode": "oneShot"}, "trigger": {"match": "stop"}},
-            ]),
+json!({
+ "/slack/workspace-slack/group":{"agent":"reviewer","memory":{"mode":"oneShot"}},
+ "/slack/workspace-slack/channel":{"agent":"reviewer","memory":{"mode":"oneShot"},"trigger":{"match":"stop"}}
+}),
         )
         .await;
         let mut transport = transport(UNREACHABLE).with_generation(generation.clone());
@@ -8831,9 +8821,7 @@ mod driver_tests {
         let directory = crate::tests::temporary();
         let generation = slack_generation(
             directory.path(),
-            json!([{"transport": "scientist-slack",
-                "conversation": {"kind": ["groupDirectMessage", "channel"]},
-                "agent": "reviewer", "memory": {"mode": "oneShot"}}]),
+            json!({"/slack/workspace-slack":{"agent":"reviewer","memory":{"mode":"oneShot"}}}),
         )
         .await;
         let table = Arc::new(crate::follow::FollowTable::restored(
@@ -8910,9 +8898,7 @@ mod driver_tests {
             let directory = crate::tests::temporary();
             let generation = slack_generation(
                 directory.path(),
-                json!([{"transport": "scientist-slack",
-                    "conversation": {"kind": ["groupDirectMessage", "channel"]},
-                    "agent": "reviewer", "memory": {"mode": "oneShot"}}]),
+                json!({"/slack/workspace-slack":{"agent":"reviewer","memory":{"mode":"oneShot"}}}),
             )
             .await;
             let table = Arc::new(crate::follow::FollowTable::restored(

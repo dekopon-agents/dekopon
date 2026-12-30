@@ -79,6 +79,7 @@ pub(super) async fn signing_fixture(root: &Path, audience: &str) -> (ConfirmedKe
     (signer, verifier(&path, audience))
 }
 
+const SECOND: &str = "drn:slack:user:t0123abc:usecond";
 const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
 const CAPABILITY: &str = "gateway-control.agent.inspect";
 const SECRET: &str = "drn:secret:control/assertion";
@@ -101,17 +102,10 @@ pub(super) async fn routes_with_authored_prompt(
     });
     document["privateThreadModels"] = json!({"reviewer":["second-model"]});
     document["models"]["second-model"] = document["models"]["local-qwen"].clone();
-    document["routes"][0]["model"] = json!("local-qwen");
-    document["routes"][0]["conversation"] = json!({
-        "kind": ["directMessage", "groupDirectMessage", "channel"], "ids": ["first"]
+    document["routes"] = json!({
+     "/slack/dev":{"agent":"reviewer","model":"local-qwen","wakeOnThumbsUp":true},
+     "/slack/dev/dm/second":{"agent":"writer","model":"second-model","id":"usecond"}
     });
-    document["routes"][0]["wakeOnThumbsUp"] = json!(true);
-    document["routes"].as_array_mut().unwrap().push(json!({
-        "transport": "dev",
-        "conversation": {"kind": ["directMessage"], "ids": ["second"]},
-        "agent": "writer",
-        "model": "second-model"
-    }));
     let config = crate::tests::load(directory.path(), &document)
         .await
         .unwrap();
@@ -130,7 +124,13 @@ pub(super) async fn routes_with_authored_prompt(
 pub(super) fn scope(agent: &str, conversation: &str) -> Scope {
     Scope {
         principal: "alice".parse().unwrap(),
-        subject: SUBJECT.parse().unwrap(),
+        subject: if conversation == "second" {
+            SECOND
+        } else {
+            SUBJECT
+        }
+        .parse()
+        .unwrap(),
         agent: agent.parse().unwrap(),
         transport: "dev".parse().unwrap(),
         transport_kind: ChatTransportKind::Local,
@@ -806,7 +806,11 @@ async fn mounted_broker(
         "broker".parse().unwrap(),
         PolicyEngine::new(&cedar, &world).unwrap(),
         constraints,
-        IdentityDirectory::new([(SUBJECT.parse().unwrap(), actor)]).unwrap(),
+        IdentityDirectory::new([
+            (SUBJECT.parse().unwrap(), actor.clone()),
+            (SECOND.parse().unwrap(), actor),
+        ])
+        .unwrap(),
         BrokerLimits::default(),
     )
     .unwrap()
@@ -1001,19 +1005,16 @@ impl Subagents {
 }
 
 fn parent_scope(agent: &str, parent: &crate::children::tests::Parent) -> Scope {
-    Scope {
-        invocation: parent.invocation.clone(),
-        ..scope(agent, if agent == "writer" { "second" } else { "first" })
-    }
+    crate::children::tests::scope_of(&local_claim(agent), "alice", &parent.invocation)
 }
 
 fn local_claim(agent: &str) -> dekopon_broker_protocol::Attestation {
-    crate::children::tests::claim(
-        agent,
-        ChatTransportKind::Local,
-        crate::children::tests::direct(if agent == "writer" { "second" } else { "first" }),
-        None,
-    )
+    let mut chat =
+        crate::children::tests::direct(if agent == "writer" { "second" } else { "first" });
+    if agent == "reviewer" {
+        chat.kind = ConversationKind::Channel;
+    }
+    crate::children::tests::claim(agent, ChatTransportKind::Local, chat, None)
 }
 
 #[tokio::test]

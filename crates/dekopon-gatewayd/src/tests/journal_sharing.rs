@@ -17,7 +17,7 @@ async fn space_shared_replay_keeps_the_window_when_speakers_grants_differ() {
         let driver = Arc::new(RecordingDriver::default());
         let runner = runner(broker, Arc::clone(&models), 4);
         let mut route = persistent_route(model_config(), window());
-        route.transport = "scientist-slack".to_owned();
+        route.transport = "workspace-slack".to_owned();
         let (capture, _guard) = capture_spans();
         let first = owned_slack_message("first question", false);
         let mut second = owned_slack_message("second question", false);
@@ -63,7 +63,7 @@ async fn a_direct_message_keeps_its_senders_journal_stem() {
     let models = ModelScript::new([answer("ok")]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
     let mut route = persistent_route(model_config(), window());
-    route.transport = "scientist-slack".to_owned();
+    route.transport = "workspace-slack".to_owned();
     let mut inbound = owned_slack_message("question", false);
     inbound.conversation.kind = ConversationKind::DirectMessage;
     inbound.conversation.id = "d0123abc".to_owned();
@@ -76,7 +76,7 @@ async fn a_direct_message_keeps_its_senders_journal_stem() {
     .await;
     assert_eq!(
         journal_files(journal.path(), &route),
-        ["caa35952f392e5650b91e28ac0688094d289949d453cdcac3f235a0313ff182e.jsonl"]
+        ["e193c73b912f59d4d12d84bf054c0904647d789ca47fbfb673415d3fd57579c4.jsonl"]
     );
 }
 
@@ -101,7 +101,7 @@ async fn two_senders_in_a_thread_share_one_journal_and_replay_only_under_matchin
         let models = ModelScript::new([answer("first answer"), answer("second answer")]);
         let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
         let mut route = persistent_route(model_config(), window());
-        route.transport = "scientist-slack".to_owned();
+        route.transport = "workspace-slack".to_owned();
         let first = owned_slack_message("first question", false);
         let mut second = owned_slack_message("second question", false);
         second.subject = dekopon_core::AttestedSubject::one(
@@ -151,7 +151,7 @@ async fn an_empty_asker_grant_does_not_evict_the_space_window() {
     let driver = Arc::new(RecordingDriver::default());
     let runner = runner(broker, Arc::clone(&models), 4);
     let mut route = persistent_route(model_config(), window());
-    route.transport = "scientist-slack".to_owned();
+    route.transport = "workspace-slack".to_owned();
     let (capture, _guard) = capture_spans();
     for text in ["first question", "refused question", "next question"] {
         run_session(

@@ -9,7 +9,7 @@ use dekopon_core::AgentId;
 use serde::Deserialize;
 use thiserror::Error;
 
-use super::{MemoryConfig, Warning};
+use super::{FolderWarning, MemoryConfig};
 
 pub(crate) const ATTACHMENT_QUEUE_DIVISOR: usize = 2;
 
@@ -248,19 +248,22 @@ pub struct ResolvedSummaries {
 impl ResolvedSummaries {
     pub(crate) fn doubts(
         &self,
-        route: usize,
+        folder: &dekopon_broker_protocol::FolderPath,
         model: Option<&super::ModelConfig>,
         metering: &crate::metering::ResolvedMetering,
         queue: NonZeroUsize,
-    ) -> Vec<Warning> {
+    ) -> Vec<FolderWarning> {
         let mut doubts = Vec::new();
         if let Some(model) = model
             && metering.models.contains_key(model.name())
         {
-            doubts.push(Warning::UncountedSummaries {
-                route,
+            doubts.push(FolderWarning::UncountedSummaries {
+                folder: folder.clone(),
                 model: model.name().to_owned(),
             });
+        }
+        if *folder == dekopon_broker_protocol::FolderPath::Root {
+            return doubts;
         }
         let enabled = match (self.attachments.images, self.attachments.documents) {
             (Toggle::Off, Toggle::Off) => false,
@@ -268,8 +271,8 @@ impl ResolvedSummaries {
             | (Toggle::Off, Toggle::Summarize) => true,
         };
         if enabled && queue.get() < ATTACHMENT_QUEUE_DIVISOR {
-            doubts.push(Warning::Unused {
-                route,
+            doubts.push(FolderWarning::Unused {
+                folder: folder.clone(),
                 key: "memory.summaries.attachments",
                 because: "sessions.memory.summaries.queue leaves no room for attachments",
             });
@@ -280,8 +283,8 @@ impl ResolvedSummaries {
                 if let Some(model) = model
                     && !model.accepts_images()
                 {
-                    doubts.push(Warning::Unused {
-                        route,
+                    doubts.push(FolderWarning::Unused {
+                        folder: folder.clone(),
                         key: "memory.summaries.attachments.images",
                         because: "the summary model cannot see images",
                     });
@@ -390,10 +393,16 @@ pub fn resolve_settings(
 }
 
 impl MemoryConfig {
-    pub(super) fn doubts(&self, route: usize, one_shot: bool, group_dm: bool) -> Vec<Warning> {
+    pub(super) fn doubts(
+        &self,
+        folder: &dekopon_broker_protocol::FolderPath,
+        one_shot: bool,
+        group_dm: bool,
+    ) -> Vec<FolderWarning> {
         let mut doubts = Vec::new();
-        let unused = |key| Warning::Unused {
-            route,
+        let specific = *folder != dekopon_broker_protocol::FolderPath::Root;
+        let unused = |key| FolderWarning::Unused {
+            folder: folder.clone(),
             key,
             because: "one-shot turns keep no history",
         };
@@ -409,12 +418,15 @@ impl MemoryConfig {
             ),
         ] {
             match bound {
-                Some(0) => doubts.push(Warning::Zero { route, key }),
-                Some(_) if one_shot => doubts.push(unused(key)),
+                Some(0) => doubts.push(FolderWarning::Zero {
+                    folder: folder.clone(),
+                    key,
+                }),
+                Some(_) if specific && one_shot => doubts.push(unused(key)),
                 Some(_) | None => {}
             }
         }
-        if one_shot {
+        if specific && one_shot {
             for (key, present) in [
                 ("memory.level", self.level.is_some()),
                 ("memory.summaries", self.summaries.is_some()),
@@ -425,23 +437,23 @@ impl MemoryConfig {
                     doubts.push(unused(key));
                 }
             }
-        } else if !group_dm && self.level == Some(super::MemoryLevel::Channel) {
-            doubts.push(Warning::Unused {
-                route,
+        } else if specific && !group_dm && self.level == Some(super::MemoryLevel::Channel) {
+            doubts.push(FolderWarning::Unused {
+                folder: folder.clone(),
                 key: "memory.level",
                 because: "only group direct messages have threads to pool",
             });
         }
         if let Some(SummariesConfig::On(parts)) = &self.summaries {
             if parts.max_input_bytes == 0 {
-                doubts.push(Warning::Zero {
-                    route,
+                doubts.push(FolderWarning::Zero {
+                    folder: folder.clone(),
                     key: "memory.summaries.maxInputBytes",
                 });
             }
             if parts.parts.contains(&0) {
-                doubts.push(Warning::Zero {
-                    route,
+                doubts.push(FolderWarning::Zero {
+                    folder: folder.clone(),
                     key: "memory.summaries.parts",
                 });
             }

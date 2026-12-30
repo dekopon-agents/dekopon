@@ -64,11 +64,10 @@ async fn fixture(models: Arc<dyn ModelFactory>, maximum: usize) -> Fixture {
     let mut doc = document(directory.path());
     doc["transports"][0] =
         json!({"kind":"githubWebhook","name":"github","bind":"127.0.0.1:9080","secretEnv":"PATH"});
-    doc["routes"][0]["transport"] = json!("github");
-    doc["routes"][0]["memory"] = json!({"mode":"oneShot"});
-    doc["routes"][0]["conversation"] =
-        json!({"kind":["channel"],"container":"owner","ids":["owner.repo"]});
-    doc["routes"][0]["githubEvents"] = json!([
+    doc["routes"] = json!({"/github/github/channel/repo": doc["routes"]["/fauxlack/dev/dm"]});
+    doc["routes"]["/github/github/channel/repo"]["id"] = json!("owner.repo");
+    doc["routes"]["/github/github/channel/repo"]["memory"] = json!({"mode":"oneShot"});
+    doc["routes"]["/github/github/channel/repo"]["githubEvents"] = json!([
         "pull_request",
         "workflow_run",
         "issue_comment",
@@ -898,11 +897,12 @@ async fn an_event_a_reload_stopped_listing_is_dropped_from_the_deliveries_that_w
     let mut document = document(fixture._directory.path());
     document["transports"][0] =
         json!({"kind":"githubWebhook","name":"github","bind":"127.0.0.1:9080","secretEnv":"PATH"});
-    document["routes"][0]["transport"] = json!("github");
-    document["routes"][0]["memory"] = json!({"mode":"oneShot"});
-    document["routes"][0]["conversation"] =
-        json!({"kind":["channel"],"container":"owner","ids":["owner.repo"]});
-    document["routes"][0]["githubEvents"] = json!(["pull_request_review"]);
+    document["routes"] =
+        json!({"/github/github/channel/repo": document["routes"]["/fauxlack/dev/dm"]});
+    document["routes"]["/github/github/channel/repo"]["id"] = json!("owner.repo");
+    document["routes"]["/github/github/channel/repo"]["memory"] = json!({"mode":"oneShot"});
+    document["routes"]["/github/github/channel/repo"]["githubEvents"] =
+        json!(["pull_request_review"]);
     let config = resolved(fixture._directory.path(), &document).await;
     fixture.generation.replace_routes_for_test(Arc::new(
         RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap(),

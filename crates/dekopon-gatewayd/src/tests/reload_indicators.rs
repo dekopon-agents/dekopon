@@ -14,12 +14,20 @@ async fn check_reload(
     config["broker"]["serverUid"] = json!(crate::current_uid());
     spec["name"] = json!("dev");
     config["transports"] = json!([spec]);
-    let mut route = config["routes"][0].clone();
-    route["conversation"]["ids"] = json!([active]);
+    let service = match config["transports"][0]["kind"].as_str().unwrap() {
+        "discordGateway" => "discord",
+        "telegramLongPoll" => "telegram",
+        "whatsappCloudApi" => "whatsapp",
+        _ => unreachable!(),
+    };
+    let parent = format!("/{service}/dev/dm");
+    let mut route = config["routes"]["/fauxlack/dev/dm"].clone();
+    route["id"] = json!(active);
     let mut other = route.clone();
-    other["conversation"]["ids"] = json!([quiet]);
+    other["id"] = json!(quiet);
     other["indicators"] = json!({"reaction":{"working":"off"}});
-    config["routes"] = json!([route, other]);
+    config["routes"] =
+        json!({(format!("{parent}/active")):route,(format!("{parent}/quiet")):other});
     let path = write_config(root.path(), &config);
     let (candidate, mut prepared) = crate::boot_candidate(&path).await.unwrap();
     let mut transport = prepared.transports.pop().unwrap();
@@ -41,7 +49,7 @@ async fn check_reload(
         (4, active, Some("off"), 1),
     ] {
         if let Some(mode) = change {
-            config["transports"][0]["indicators"] = json!({"reaction":{"working":mode}});
+            config["routes"][&parent]["indicators"] = json!({"reaction":{"working":mode}});
             write_config(root.path(), &config);
             let before = gateway.digest_for_test();
             reconcile_to_observe(&mut gateway, &mut broker).await;
@@ -75,7 +83,7 @@ async fn discord_typing_continues_across_reaction_reloads() {
         [DISCORD_CHANNEL, "222222222222222223"],
         &http,
         async |id, chat| {
-            let event = discord_message(&id.to_string(), chat, None, DISCORD_USER, false, "hello");
+            let event = discord_message(&id.to_string(), chat, None, chat, false, "hello");
             socket
                 .push
                 .send(discord_dispatch(u64::from(id) + 1, "MESSAGE_CREATE", event))
@@ -104,7 +112,7 @@ async fn telegram_typing_continues_across_reaction_reloads() {
             let message = telegram_chat_message(
                 chat.parse().unwrap(),
                 "private",
-                7,
+                chat.parse().unwrap(),
                 false,
                 i64::from(id),
                 "hello",

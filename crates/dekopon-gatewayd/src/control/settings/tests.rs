@@ -169,6 +169,7 @@ async fn assert_refuses_unlisted_models(router: &Router, classic: &Scope, signer
     let mut disabled = threaded.clone();
     disabled.agent = "writer".parse().unwrap();
     disabled.conversation.id = "second".to_owned();
+    disabled.subject = scope("writer", "second").subject;
     let alternate = br#"{"set":{"threadModel":"second-model"}}"#.as_slice();
     let unlisted = br#"{"set":{"threadModel":"local-qwen","progressDetail":"off"}}"#.as_slice();
     for (scope, body) in [

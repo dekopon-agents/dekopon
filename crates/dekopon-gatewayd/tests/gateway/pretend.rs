@@ -843,7 +843,7 @@ async fn a_reload_keeps_the_pretend_chat_and_a_changed_one_waits_for_a_restart()
     let path = fixture.directory.path().join("dekopon-gatewayd.json");
     let mut document: Value =
         serde_json::from_slice(&fs::read(&path).expect("settings")).expect("JSON");
-    document["routes"][0]["limits"] = json!({"maxSteps": 3});
+    document["routes"]["/fauxlack/acme-chat/dm"]["limits"] = json!({"maxSteps": 3});
     write_owner_only(&path, &serde_json::to_vec(&document).expect("JSON"));
     assert!(audit.wait_for_gateway_event("gateway.reload.applied").await);
     answered(&fixture, &[&post[..], &["second"]].concat(), "two").await;

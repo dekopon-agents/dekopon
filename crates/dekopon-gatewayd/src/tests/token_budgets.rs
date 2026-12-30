@@ -747,7 +747,8 @@ async fn check_collects_unknown_zero_unsupported_and_summary_model_limits() {
     let root = catalog_root();
     let mut input = document(root.path());
     input["sessions"] = json!({"memory":{"path":"journal"},"assets":{"path":"assets"}});
-    input["routes"][0]["memory"] = json!({"mode":"persistent","summaries":{"model":"local-qwen"}});
+    input["routes"]["/fauxlack/dev/dm"]["memory"] =
+        json!({"mode":"persistent","summaries":{"model":"local-qwen"}});
     input["metering"]["models"] = json!({
         "absent":{"meters":[{"kind":"rolling","period":"30d","limit":0}]},
         "local-qwen":{"meters":[{"kind":"session","length":"5h","limit":10},
@@ -775,11 +776,11 @@ async fn check_collects_unknown_zero_unsupported_and_summary_model_limits() {
         (None, json!({})),
         (Some("local-qwen"), json!({})),
     ] {
-        input["routes"][0]["model"] = json!(model);
-        input["routes"][0]["memory"]["summaries"] = summary;
+        input["routes"]["/fauxlack/dev/dm"]["model"] = json!(model);
+        input["routes"]["/fauxlack/dev/dm"]["memory"]["summaries"] = summary;
         let report = crate::check(write_config(root.path(), &input), None, None).await;
         assert!(report.problems.is_empty(), "{report:?}");
-        assert_eq!(report.warnings.iter().filter(|w| matches!(w, crate::CheckWarning::Route(crate::Warning::UncountedSummaries {route:0,model}) if model=="local-qwen")).count(),1);
+        assert_eq!(report.warnings.iter().filter(|w| matches!(w, crate::CheckWarning::Route(crate::FolderWarning::UncountedSummaries {folder:_,model}) if model=="local-qwen")).count(),1);
     }
 }
 

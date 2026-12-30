@@ -2,7 +2,7 @@ use super::*;
 use crate::config::MemoryLevel;
 use crate::memory::journal::{JournalMemoryTools, records::Audience, tools::Admission};
 use dekopon_agent::memory_tools::{MemoryRead, MemoryTools as _, Target};
-use dekopon_broker_protocol::{RouteKind, SessionRefusal};
+use dekopon_broker_protocol::SessionRefusal;
 use dekopon_test_support::LoopbackServer;
 
 #[derive(Default)]
@@ -54,7 +54,7 @@ pub(super) fn room_route() -> crate::routes::BoundRoute {
             ..window()
         },
     );
-    route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::GroupDirectMessage]);
+    route.path = "/slack/dev/group".parse().unwrap();
     route
 }
 
@@ -1080,7 +1080,7 @@ async fn verify_invited_private_thread_audience(mode: crate::config::memory::Jou
     let mut route = room_route();
     route.memory_knobs.as_mut().unwrap().journal_projection = mode;
     route.follow = true;
-    route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
+    route.path = "/slack/dev/channel".parse().unwrap();
     let driver = Arc::new(RoomDriver::default());
     for (sender, id, root) in [
         ("u1", "1700000000.000001", "1700000000.000001"),
@@ -3276,7 +3276,7 @@ async fn shared_tool_batches(turn: SharedTurn) -> Vec<WireRequest> {
     }
     if matches!(turn, SharedTurn::PrivateThread) {
         route.follow = true;
-        route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
+        route.path = "/slack/dev/channel".parse().unwrap();
     }
     let mut messages = [
         first,
@@ -3663,10 +3663,9 @@ async fn an_unregistered_group_row_lands_and_dedupes_in_its_own_thread_stem() {
 async fn a_private_thread_on_a_journal_route_is_a_room_only_when_invited_or_followed() {
     let directory = temporary();
     let mut doc = document(directory.path());
-    doc["routes"][0]["transport"] = json!("scientist-slack");
-    doc["routes"][0]["conversation"] = json!({"kind": ["channel"]});
-    doc["routes"][0]["memory"] = json!({"mode": "persistent"});
-    doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
+    doc["routes"] = json!({"/slack/workspace-slack/channel": doc["routes"]["/fauxlack/dev/dm"]});
+    doc["routes"]["/slack/workspace-slack/channel"]["memory"] = json!({"mode": "persistent"});
+    doc["transports"][0] = json!({"name": "workspace-slack", "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
     doc["sessions"] = json!({"memory": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")}});
@@ -3728,7 +3727,7 @@ async fn a_private_thread_on_a_journal_route_is_a_room_only_when_invited_or_foll
     runner.follow = Some(table);
     let runner = Arc::new(runner);
     let mut route = persistent_route(model_config(), window());
-    route.transport = "scientist-slack".to_owned();
+    route.transport = "workspace-slack".to_owned();
     route.follow = true;
     let shared = ConversationKey::of(
         &route.agent,
@@ -3779,10 +3778,9 @@ async fn private_channel_message(
 async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_room_turn() {
     let directory = temporary();
     let mut doc = document(directory.path());
-    doc["routes"][0]["transport"] = json!("scientist-slack");
-    doc["routes"][0]["conversation"] = json!({"kind": "any"});
-    doc["routes"][0]["memory"] = json!({"mode": "persistent"});
-    doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
+    doc["routes"] = json!({"/slack/workspace-slack": doc["routes"]["/fauxlack/dev/dm"]});
+    doc["routes"]["/slack/workspace-slack"]["memory"] = json!({"mode": "persistent"});
+    doc["transports"][0] = json!({"name": "workspace-slack", "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
     doc["sessions"] = json!({"memory": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")}});
@@ -3845,7 +3843,7 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
     runner.follow = Some(Arc::clone(&table));
     let runner = Arc::new(runner);
     let mut route = persistent_route(model_config(), window());
-    route.transport = "scientist-slack".to_owned();
+    route.transport = "workspace-slack".to_owned();
     route.follow = true;
     let driver = Arc::new(RoomDriver::default());
     run_session(
@@ -3992,7 +3990,7 @@ async fn another_speaker_carries_on_a_private_thread_that_ran_out_of_time() {
     .await;
     let mut runner = journaled_runner(broker, Arc::new(ModelScript::forbidden()), journal.path());
     let mut route = room_route();
-    route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
+    route.path = "/slack/dev/channel".parse().unwrap();
     route.max_duration = Some(Duration::from_secs(30));
     let root = "1700000000.000001";
     let in_thread = |user: &str, id: &str, text: &str| {
@@ -5746,7 +5744,7 @@ async fn a_job_notice_sends_its_images_under_the_rooms_numbers() {
         let mut start = said("u1", ROOT, ROOT, "draw");
         if kind == ConversationKind::Thread {
             route.follow = true;
-            route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
+            route.path = "/slack/dev/channel".parse().unwrap();
             start.conversation.kind = kind;
             start.slack_private_follow = true;
         }
@@ -6000,7 +5998,7 @@ async fn a_restarted_room_keeps_every_number_across_speakers_and_refetches_uploa
 async fn a_followed_private_thread_keeps_a_posted_file_after_idle_and_restart() {
     let mut route = room_route();
     route.follow = true;
-    route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
+    route.path = "/slack/dev/channel".parse().unwrap();
     let mut room = SharedRoom::new(
         route,
         [alice(), bob()]
@@ -6982,7 +6980,7 @@ pub(super) fn shared_room<const N: usize>(
     let mut route = level_route(level);
     if kind == ConversationKind::Thread {
         route.follow = true;
-        route.conversation.kind = ConversationKindMatch::Kinds(vec![RouteKind::Channel]);
+        route.path = "/slack/dev/channel".parse().unwrap();
         for post in &mut posts {
             post.conversation.kind = kind;
             post.slack_private_follow = true;
@@ -7249,7 +7247,7 @@ async fn a_finished_jobs_turn_is_remembered_outside_shared_rooms() {
         ConversationKind::DirectMessage,
     ] {
         let mut route = level_route(MemoryLevel::Thread);
-        route.conversation.kind = ConversationKindMatch::Any;
+        route.path = "/slack/dev".parse().unwrap();
         let posts = [
             said("u1", ROOT, ROOT, "The release is r-7313. Count."),
             said("u1", "1700000000.000003", ROOT, "Fix the second one."),

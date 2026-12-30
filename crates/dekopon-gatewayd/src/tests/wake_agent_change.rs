@@ -11,8 +11,8 @@ fn save(directory: &Path, schedule: impl FnOnce(&WakeStore)) {
 
 fn routed_to(directory: &Path, agent: &str) -> Value {
     let mut input = room_document(directory);
-    input["routes"][0]["agent"] = json!(agent);
-    input["routes"][0]["memory"] = json!({"mode": "persistent", "summaries": "off"});
+    input["routes"]["/slack/dev"]["agent"] = json!(agent);
+    input["routes"]["/slack/dev"]["memory"] = json!({"mode": "persistent", "summaries": "off"});
     input
 }
 
@@ -72,7 +72,7 @@ async fn a_watch_without_history_remembers_runs_and_owes_only_the_failed_post_ac
     });
     let broker = broker_back(directory.path(), Vec::new());
     let mut document = room_document(directory.path());
-    document["routes"][0]["memory"] = json!({"mode":"oneShot"});
+    document["routes"]["/slack/dev"]["memory"] = json!({"mode":"oneShot"});
     let models = ModelScript::new([answer("checked"), answer("closed")]);
     let mut room = restart(directory, document.clone(), broker, &models).await;
     let serving = room.serve().await;
@@ -350,8 +350,8 @@ async fn a_reminder_whose_person_has_no_route_there_is_named_in_the_log_and_not_
     });
     let broker = broker_back(directory.path(), Vec::new());
     let mut document = routed_to(directory.path(), "planner");
-    document["routes"][0]["conversation"] = json!({"kind": ["directMessage"]});
-    document["routes"][0]["subjects"] = json!(["drn:slack:user:t0123abc:u9xyz"]);
+    document["routes"] = json!({"/slack/dev/dm/alice": document["routes"]["/slack/dev"]});
+    document["routes"]["/slack/dev/dm/alice"]["id"] = json!("u9xyz");
     let (capture, _guard) = capture_spans();
     let mut room = restart(directory, document, broker, &ModelScript::forbidden()).await;
     let named = [

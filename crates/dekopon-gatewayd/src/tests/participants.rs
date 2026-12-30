@@ -31,7 +31,7 @@ pub(super) fn speaker(index: usize, text: &str) -> InboundMessage {
 
 pub(super) fn shared_route() -> BoundRoute {
     let mut route = persistent_route(model_config(), window());
-    route.transport = "scientist-slack".to_owned();
+    route.transport = "workspace-slack".to_owned();
     route
 }
 
@@ -849,7 +849,7 @@ async fn the_agent_hears_which_jobs_a_joined_participant_stopped() {
             route(model_config())
         };
         let route = BoundRoute {
-            transport: "scientist-slack".to_owned(),
+            transport: "workspace-slack".to_owned(),
             background_job_max_runtime: Duration::from_secs(3600),
             ..memory
         };

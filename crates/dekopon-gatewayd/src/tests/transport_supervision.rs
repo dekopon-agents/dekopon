@@ -256,9 +256,7 @@ async fn serve_while(
         .as_array_mut()
         .unwrap()
         .push(json!({"name":"peer","kind":"fauxlack","server":"acme","bot":"upeer"}));
-    let mut route = config["routes"][0].clone();
-    route["transport"] = json!("peer");
-    config["routes"].as_array_mut().unwrap().push(route);
+    config["routes"]["/fauxlack/peer/dm"] = config["routes"]["/fauxlack/dev/dm"].clone();
     let config = resolved(directory.path(), &config).await;
     let routes =
         Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("routes"));
@@ -366,7 +364,7 @@ async fn a_service_refused_at_start_stays_down_while_a_healthy_one_answers() {
     assert_eq!(healthy.replies(), ["still here"]);
     let down = down();
     assert_eq!(down.len(), 1);
-    assert_eq!(down[0].field("transport"), Some("scientist-slack"));
+    assert_eq!(down[0].field("transport"), Some("workspace-slack"));
     assert_eq!(
         down[0].field("error"),
         Some("chat service returned an error: invalid_auth")

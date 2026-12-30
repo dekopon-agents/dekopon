@@ -19,8 +19,7 @@ models:
     timeoutMs: 120000
     classes: [reasoning]
 routes:
-  - transport: slack
-    conversation: {kind: [directMessage]}
+  /slack/slack/dm:
     wakeOnThumbsUp: false
     agent: starter
     # steering: queue

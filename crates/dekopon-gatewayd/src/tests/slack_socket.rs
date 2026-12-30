@@ -158,11 +158,10 @@ async fn only_verified_slack_conversations_reach_the_dispatcher_when_lookup_lack
 
     let directory = temporary();
     let mut doc = document(directory.path());
-    doc["routes"][0]["transport"] = json!("scientist-slack");
-    doc["routes"][0]["conversation"] = json!({"kind": ["channel", "directMessage"]});
-    doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
+    doc["routes"] = json!({"/slack/workspace-slack": doc["routes"]["/fauxlack/dev/dm"]});
+    doc["routes"]["/slack/workspace-slack"]["memory"] = json!({"mode": "oneShot"});
     doc["transports"][0] = json!({
-        "name": "scientist-slack", "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT",
+        "name": "workspace-slack", "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT",
     });
     let config = resolved(directory.path(), &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
@@ -171,9 +170,9 @@ async fn only_verified_slack_conversations_reach_the_dispatcher_when_lookup_lack
     let models = ModelScript::new([answer("Direct answer.")]);
     let runner = runner(broker, models, 1);
     let mut dispatcher = Dispatcher::new(&runner, &routes)
-        .with_identities(BTreeMap::from([("scientist-slack".to_owned(), identity)]))
+        .with_identities(BTreeMap::from([("workspace-slack".to_owned(), identity)]))
         .with_drivers(BTreeMap::from([(
-            "scientist-slack".to_owned(),
+            "workspace-slack".to_owned(),
             transport.driver(),
         )]));
     let (capture, _guard) = capture_spans();

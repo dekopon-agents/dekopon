@@ -736,11 +736,11 @@ pub(crate) mod tests {
         let mut doc = crate::tests::document(directory.path());
         doc["transports"][0] = json!({"kind":"githubWebhook", "name":"github",
             "bind":"127.0.0.1:9080", "secretEnv":"PATH"});
-        doc["routes"][0]["transport"] = json!("github");
-        doc["routes"][0]["memory"] = json!({"mode":"oneShot"});
-        doc["routes"][0]["conversation"] = json!({"kind":["channel"],
-            "container":"owner", "ids":["owner.repo"]});
-        doc["routes"][0]["githubEvents"] = json!(["pull_request", "workflow_run"]);
+        doc["routes"] = json!({"/github/github/channel/repo": doc["routes"]["/fauxlack/dev/dm"]});
+        doc["routes"]["/github/github/channel/repo"]["id"] = json!("owner.repo");
+        doc["routes"]["/github/github/channel/repo"]["memory"] = json!({"mode":"oneShot"});
+        doc["routes"]["/github/github/channel/repo"]["githubEvents"] =
+            json!(["pull_request", "workflow_run"]);
         let resolved = crate::tests::load(directory.path(), &doc)
             .await
             .expect("config");

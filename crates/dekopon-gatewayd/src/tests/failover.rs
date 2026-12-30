@@ -16,8 +16,9 @@ fn settings(base: &str) -> Value {
             "endpoint": format!("{base}/v1"), "stream": false, "timeoutMs": 60_000
         });
     }
-    config["routes"][0]["failover"] = json!([{"model":"first"},{"model":"second"}]);
-    config["routes"][0]["failoverSticky"] = json!("conversation");
+    config["routes"]["/fauxlack/dev/dm"]["failover"] =
+        json!([{"model":"first"},{"model":"second"}]);
+    config["routes"]["/fauxlack/dev/dm"]["failoverSticky"] = json!("conversation");
     config
 }
 
@@ -89,7 +90,7 @@ async fn failover_keeps_the_tool_result_after_three_attempts_and_names_the_answe
     .await;
     let runner = runner_with(broker, Arc::new(ConfiguredModels::default()), 4);
     let mut config = settings(&base);
-    config["routes"][0]["failoverSticky"] = json!({"idleTimeoutMs":120_000});
+    config["routes"]["/fauxlack/dev/dm"]["failoverSticky"] = json!({"idleTimeoutMs":120_000});
     let mut route = chain(config);
     route.limits.max_steps = 2;
     let slack_http = spawn_http_mock(slack_handler(Vec::new()));
@@ -233,9 +234,9 @@ async fn assert_failed_renewal(token_base: &str, steps: Value, backup_calls: usi
         "authFile":auth_file, "timeoutMs":60_000
     });
     if steps.as_array().unwrap().len() == 1 {
-        config["routes"][0]["failoverSticky"] = Value::Null;
+        config["routes"]["/fauxlack/dev/dm"]["failoverSticky"] = Value::Null;
     }
-    config["routes"][0]["failover"] = steps;
+    config["routes"]["/fauxlack/dev/dm"]["failover"] = steps;
     let models = ConfiguredModels::default();
     let login = json!({
         "version":1, "access":"synthetic", "refresh":"synthetic",
@@ -374,7 +375,7 @@ async fn a_failed_turn_returns_the_chat_to_the_first_model_and_a_stopped_one_doe
             }
         });
         let mut config = settings(&base);
-        config["routes"][0]["failoverSticky"] = sticky.clone();
+        config["routes"]["/fauxlack/dev/dm"]["failoverSticky"] = sticky.clone();
         let route = chain(config);
         let driver = Arc::new(RecordingDriver::default());
         for _ in 0..4 {
@@ -701,7 +702,7 @@ async fn failover_never_bypasses_the_local_budget() {
         ]);
         let mut runner = runner(broker, Arc::clone(&script), 4);
         let mut config = settings("http://127.0.0.1:1");
-        config["routes"][0]["failover"]
+        config["routes"]["/fauxlack/dev/dm"]["failover"]
             .as_array_mut()
             .unwrap()
             .push(json!({"model":"first"}));
@@ -754,15 +755,15 @@ fn private_route(base: &str, transport: &str, choices: &[&str]) -> BoundRoute {
         "kind":"slackSocketMode", "name":transport,
         "appTokenEnv":"SLACK_APP_TOKEN", "botTokenEnv":"SLACK_BOT_TOKEN"
     });
-    config["routes"][0]["transport"] = json!(transport);
-    config["routes"][0]["conversation"]["kind"] = json!("any");
+    config["routes"] =
+        json!({(format!("/slack/{transport}")): config["routes"]["/fauxlack/dev/dm"]});
     config["privateThreadModels"] = json!({"reviewer":choices});
     config["models"]["alternate"] = config["models"]
         .as_object_mut()
         .unwrap()
         .remove("second")
         .unwrap();
-    config["routes"][0]["failover"][1]["model"] = json!("alternate");
+    config["routes"][format!("/slack/{transport}")]["failover"][1]["model"] = json!("alternate");
     chain(config)
 }
 
@@ -975,7 +976,9 @@ async fn router_turn(failed: Vec<u8>, models: &[&str]) -> RouterTurn {
             )
         })
         .collect();
-    let route = config["routes"][0].as_object_mut().unwrap();
+    let route = config["routes"]["/fauxlack/dev/dm"]
+        .as_object_mut()
+        .unwrap();
     if let [only] = models {
         route.remove("failover");
         route.remove("failoverSticky");
@@ -1296,12 +1299,13 @@ async fn explicit_primary_is_tried_once_but_a_standalone_list_keeps_repeats() {
             }
         });
         let mut input = settings(&base);
-        let route = &mut input["routes"][0];
+        let route = &mut input["routes"]["/fauxlack/dev/dm"];
         route.as_object_mut().unwrap().remove("failoverSticky");
+        route.as_object_mut().unwrap().remove("failover");
         if let Some(name) = primary {
             route["model"] = json!(name);
         }
-        route["failover"] = Value::Array(
+        input["routes"]["/"]["failover"] = Value::Array(
             backups
                 .into_iter()
                 .map(|name| json!({"model":name}))

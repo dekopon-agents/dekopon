@@ -197,10 +197,8 @@ async fn session_spans_keep_the_generation_activated_for_each_turn() {
     let root = catalog_root();
     let mut config = document(root.path());
     config["broker"]["serverUid"] = json!(crate::current_uid());
-    config["routes"][0]["conversation"]["kind"] = json!(["directMessage", "groupDirectMessage"]);
-    let mut channel_route = config["routes"][0].clone();
-    channel_route["conversation"]["kind"] = json!(["channel"]);
-    config["routes"].as_array_mut().unwrap().push(channel_route);
+    config["routes"]["/fauxlack/dev/group"] = config["routes"]["/fauxlack/dev/dm"].clone();
+    config["routes"]["/fauxlack/dev/channel"] = config["routes"]["/fauxlack/dev/dm"].clone();
     let path = write_config(root.path(), &config);
     let (candidate, _) = crate::boot_candidate(&path).await.unwrap();
     let mut broker = BrokerFixture::answering(
@@ -240,8 +238,8 @@ async fn session_spans_keep_the_generation_activated_for_each_turn() {
     let mut sessions = tokio::task::JoinSet::new();
     gateway.start_with_generation_for_test(&mut sessions, &old_generation, message("old"));
     sessions.join_next().await.unwrap().unwrap();
-    config["routes"][0]["steering"] = json!("boundary");
-    for route in config["routes"].as_array_mut().unwrap() {
+    config["routes"]["/fauxlack/dev/dm"]["steering"] = json!("boundary");
+    for route in config["routes"].as_object_mut().unwrap().values_mut() {
         route["indicators"] = json!({"reaction":{"working":"on"}});
     }
     write_config(root.path(), &config);
@@ -297,7 +295,7 @@ async fn unsafe_reload_refusal_and_monitor_failure_are_not_activation() {
     let mut gateway = reloading_gateway(runner, path.clone(), candidate, BTreeMap::new());
     let old_digest = gateway.digest_for_test();
     const SENTINEL: &str = "vendor-config-secret-sentinel-397";
-    config["routes"][0]["agent"] = json!(SENTINEL);
+    config["routes"]["/fauxlack/dev/dm"]["agent"] = json!(SENTINEL);
     write_config(root.path(), &config);
     let (capture, _guard) = capture_spans();
     gateway.reconcile().await;
@@ -314,8 +312,8 @@ async fn unsafe_reload_refusal_and_monitor_failure_are_not_activation() {
             .events_where("dekopon_gatewayd", &[("message", "gateway.reload.applied")])
             .is_empty()
     );
-    config["routes"][0]["agent"] = json!("reviewer");
-    config["routes"][0]["steering"] = json!("boundary");
+    config["routes"]["/fauxlack/dev/dm"]["agent"] = json!("reviewer");
+    config["routes"]["/fauxlack/dev/dm"]["steering"] = json!("boundary");
     write_config(root.path(), &config);
     let _broker = BrokerFixture::answering(root.path(), []);
     gateway.reconcile().await;
@@ -368,7 +366,7 @@ async fn repeated_invalid_gateway_sources_emit_once_until_edit_or_repair() {
     let mut gateway = reloading_gateway(runner, path, candidate, BTreeMap::new());
     let active = gateway.digest_for_test();
     let (capture, _guard) = capture_spans();
-    config["routes"][0]["agent"] = json!("unknown-first");
+    config["routes"]["/fauxlack/dev/dm"]["agent"] = json!("unknown-first");
     write_config(root.path(), &config);
     for _ in 0..3 {
         gateway.reconcile().await;
@@ -384,7 +382,7 @@ async fn repeated_invalid_gateway_sources_emit_once_until_edit_or_repair() {
     let first_rejected = first[0].field("rejected_generation.digest").unwrap();
     assert_eq!(first_rejected.len(), 64);
     assert!(first_rejected.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    config["routes"][0]["agent"] = json!("unknown-second");
+    config["routes"]["/fauxlack/dev/dm"]["agent"] = json!("unknown-second");
     write_config(root.path(), &config);
     gateway.reconcile().await;
     let second = refused();
@@ -395,7 +393,7 @@ async fn repeated_invalid_gateway_sources_emit_once_until_edit_or_repair() {
     );
     let second_rejected = second[1].field("rejected_generation.digest").unwrap();
     assert_ne!(first_rejected, second_rejected);
-    config["routes"][0]["agent"] = json!("reviewer");
+    config["routes"]["/fauxlack/dev/dm"]["agent"] = json!("reviewer");
     write_config(root.path(), &config);
     let mut broker = BrokerFixture::answering(
         root.path(),
@@ -423,7 +421,7 @@ async fn repeated_invalid_gateway_sources_emit_once_until_edit_or_repair() {
         recovered[0].field("rejected_generation.digest"),
         Some(second_rejected)
     );
-    config["routes"][0]["agent"] = json!("unknown-second");
+    config["routes"]["/fauxlack/dev/dm"]["agent"] = json!("unknown-second");
     write_config(root.path(), &config);
     gateway.reconcile().await;
     assert_eq!(refused().len(), 3);
@@ -499,7 +497,7 @@ async fn each_broker_failure_is_reported_once_and_holds_the_gateways_change_unti
     let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
     let mut gateway = reloading_gateway(runner, path, candidate, BTreeMap::new());
     let held = gateway.digest_for_test();
-    config["routes"][0]["steering"] = json!("boundary");
+    config["routes"]["/fauxlack/dev/dm"]["steering"] = json!("boundary");
     write_config(root.path(), &config);
     let (capture, _guard) = capture_spans();
     gateway.reconcile().await;
@@ -604,10 +602,10 @@ async fn gateway_refusal_identifies_each_unknown_route_without_echoing_its_value
     let (candidate, _) = crate::boot_candidate(&path).await.unwrap();
     let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
     let mut gateway = reloading_gateway(runner, path, candidate, BTreeMap::new());
-    let mut second = config["routes"][0].clone();
+    let mut second = config["routes"]["/fauxlack/dev/dm"].clone();
     second["agent"] = json!("unknown-second-sentinel");
-    config["routes"][0]["agent"] = json!("unknown-first-sentinel");
-    config["routes"].as_array_mut().unwrap().push(second);
+    config["routes"]["/fauxlack/dev/dm"]["agent"] = json!("unknown-first-sentinel");
+    config["routes"]["/fauxlack/dev/channel"] = second;
     write_config(root.path(), &config);
     let (capture, _guard) = capture_spans();
     gateway.reconcile().await;
@@ -615,8 +613,8 @@ async fn gateway_refusal_identifies_each_unknown_route_without_echoing_its_value
         capture.events_where("dekopon_gatewayd", &[("message", "gateway.reload.refused")]);
     assert_eq!(refused.len(), 1);
     let reason = refused[0].field("error").unwrap();
-    assert!(reason.contains("routes[0]"), "{reason}");
-    assert!(reason.contains("routes[1]"), "{reason}");
+    assert!(reason.contains("/fauxlack/dev/dm"), "{reason}");
+    assert!(reason.contains("/fauxlack/dev/channel"), "{reason}");
     assert!(!reason.contains("unknown-first-sentinel"));
     assert!(!reason.contains("unknown-second-sentinel"));
 }

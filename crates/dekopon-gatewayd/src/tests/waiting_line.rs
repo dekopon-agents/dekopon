@@ -1189,7 +1189,7 @@ async fn a_plain_stop_in_a_fresh_slack_thread_reaches_the_request_that_waits() {
             generation,
             Arc::default(),
             Arc::new(BTreeMap::from([(
-                "scientist-slack".to_owned(),
+                "workspace-slack".to_owned(),
                 Arc::clone(&driver) as Arc<dyn ChatDriver>,
             )])),
         );
@@ -1243,7 +1243,7 @@ async fn a_message_whose_trigger_a_reload_removed_leaves_the_line_without_a_turn
         triggered.generation.clone(),
         Arc::default(),
         Arc::new(BTreeMap::from([(
-            "scientist-slack".to_owned(),
+            "workspace-slack".to_owned(),
             Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
         )])),
     );

@@ -284,7 +284,7 @@ async fn slack_follow_mute_and_lapse_close_the_ticket_without_a_model_call() {
         let gateway = crate::gateway::Gateway::new(
             Arc::new(running),
             Arc::clone(&fixture.routes),
-            Arc::new(BTreeMap::from([("scientist-slack".into(), identity)])),
+            Arc::new(BTreeMap::from([("workspace-slack".into(), identity)])),
             Arc::default(),
             Arc::default(),
         );
@@ -374,7 +374,7 @@ async fn slack_follow_human_thumbs_down_leaves_once_ignoring_bots_and_other_auth
     for event in [&first, &second] {
         assert!(
             matches!(event, TransportEvent::FollowLeave { transport, conversation, .. }
-            if transport == "scientist-slack" && conversation.key() == "c0123abc:1700000000.000001")
+            if transport == "workspace-slack" && conversation.key() == "c0123abc:1700000000.000001")
         );
     }
     let calls = http.calls();
@@ -478,7 +478,7 @@ async fn a_successful_leave_releases_the_agent_thread_for_every_sender() {
     runner.follow = Some(Arc::clone(&table));
     let ownership = Arc::new(RecordingThreadOwnership::default());
     runner.thread_ownership.insert(
-        "scientist-slack".to_owned(),
+        "workspace-slack".to_owned(),
         Arc::clone(&ownership) as Arc<dyn ThreadOwnership>,
     );
     let driver = Arc::new(RecordingDriver::default());
@@ -551,7 +551,7 @@ async fn leaving_a_private_thread_without_an_invitation_revokes_the_sender_claim
     runner.follow = Some(Arc::clone(&table));
     let ownership = Arc::new(RecordingThreadOwnership::default());
     runner.thread_ownership.insert(
-        "scientist-slack".to_owned(),
+        "workspace-slack".to_owned(),
         Arc::clone(&ownership) as Arc<dyn ThreadOwnership>,
     );
     let driver = Arc::new(RecordingDriver::default());
@@ -605,7 +605,7 @@ async fn a_lapse_while_a_line_waits_records_the_leave_on_that_lines_trace() {
     assert!(expected.is_valid());
     let mut incoming = owned_slack_message("later", false);
     incoming.addressed = Some(false);
-    incoming.transport = "scientist-slack".to_owned();
+    incoming.transport = "workspace-slack".to_owned();
     incoming.receive_span = received.clone();
     let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
     sender
@@ -635,7 +635,7 @@ async fn a_lapse_while_a_line_waits_records_the_leave_on_that_lines_trace() {
         Arc::clone(&fixture.routes),
         Arc::default(),
         Arc::new(BTreeMap::from([(
-            "scientist-slack".to_owned(),
+            "workspace-slack".to_owned(),
             Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
         )])),
         Arc::default(),

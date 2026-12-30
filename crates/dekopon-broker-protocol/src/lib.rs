@@ -30,16 +30,16 @@ pub mod aws;
 mod conversation;
 #[cfg(unix)]
 mod descriptor;
+mod folder;
 pub mod gateway_control;
 #[cfg(unix)]
 pub use descriptor::DescriptorStream;
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
-pub use conversation::{
-    Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
-    ConversationMatchProblem, RouteKind,
-};
+pub use folder::{ChatIdProblem, ChatIds, Chats, Connection, FolderPath, FolderPathError};
+
+pub use conversation::{Conversation, ConversationKind, RouteKind};
 use dekopon_core::{
     AgentId, AttestedSubject, CapabilityId, InvocationId, MemoryName, PrincipalId, ProviderId,
     SecretUseProposal, TraceId, TraceIdError, TransportId, github::GithubLogin,
@@ -263,7 +263,7 @@ pub struct InvocationRequest {
     pub input: Value,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ChatTransportKind {
     Fauxlack,

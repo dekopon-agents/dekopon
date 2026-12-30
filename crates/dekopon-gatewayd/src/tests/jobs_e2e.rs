@@ -2221,7 +2221,8 @@ fn running(rows: &[JobSummary]) -> bool {
 pub(super) async fn job_routes(directory: &Path, job_timeout_ms: Option<u64>) -> Arc<RoutingTable> {
     let mut document = document(directory);
     if let Some(milliseconds) = job_timeout_ms {
-        document["routes"][0]["limits"] = json!({ "backgroundJobMaxRuntimeMs": milliseconds });
+        document["routes"]["/fauxlack/dev/dm"]["limits"] =
+            json!({ "backgroundJobMaxRuntimeMs": milliseconds });
     }
     document["sessions"] = json!({ "wakes": {} });
     let config = resolved(directory, &document).await;

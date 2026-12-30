@@ -328,7 +328,7 @@ async fn trigger_starts_one_poster_authorized_turn_that_can_choose_to_follow() {
                 Arc::new(running),
                 Arc::clone(&fixture.routes),
                 Arc::default(),
-                Arc::new(BTreeMap::from([("scientist-slack".into(), driver)])),
+                Arc::new(BTreeMap::from([("workspace-slack".into(), driver)])),
                 Arc::default(),
             );
             let mut sessions = tokio::task::JoinSet::new();

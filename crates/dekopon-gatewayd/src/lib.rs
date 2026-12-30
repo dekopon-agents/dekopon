@@ -60,12 +60,12 @@ use tokio::task::JoinSet;
 use tracing::Instrument as _;
 
 pub use config::{
-    CONFIG_API_VERSION, ConfigApiVersion, ConfigError, ConfigProblem, ConversationMatchConfig,
-    DEFAULT_FORGET_AFTER, DEFAULT_STOP_WORDS, GatewayChanges, GatewaydConfig,
-    HARD_MAX_CONFIG_BYTES, Listener, ListenerOwner, LivenessConfig, LivenessSettings, MemoryConfig,
-    MemoryLevel, MemoryMode, MemoryPolicy, MemoryWindow, ProgressSurface, ReactionConfig,
-    ResolvedConfig, ResolvedJournal, ResolvedRoute, ResolvedTelemetry, SeenReaction,
-    TelemetryConfig, TransportConfig, Warning, WorkingReaction,
+    CONFIG_API_VERSION, CheckedSetting, ConfigApiVersion, ConfigError, ConfigProblem,
+    DEFAULT_FORGET_AFTER, DEFAULT_STOP_WORDS, FolderProblem, FolderSettings, FolderWarning,
+    GatewayChanges, GatewaydConfig, HARD_MAX_CONFIG_BYTES, Listener, ListenerOwner, LivenessConfig,
+    LivenessSettings, MemoryConfig, MemoryLevel, MemoryMode, MemoryPolicy, MemoryWindow,
+    ProgressSurface, ReactionConfig, ResolvedConfig, ResolvedJournal, ResolvedRoute,
+    ResolvedTelemetry, SeenReaction, TelemetryConfig, TransportConfig, WorkingReaction,
 };
 pub use probe::{NotProbed, ProbeError, ProbeProblem, ProbeScope};
 pub use routes::{RouteError, RouteProblem};
@@ -674,13 +674,11 @@ async fn acquire_store(
         .await
         .map_err(task)??;
     let answering = |anchor: &store::AnchorRow| {
-        routes
-            .find(
-                anchor.transport.as_str(),
-                &anchor.conversation,
-                &anchor.subject,
-            )
-            .map(|(_, route)| route)
+        routes.find(
+            anchor.transport.as_str(),
+            &anchor.conversation,
+            &anchor.subject,
+        )
     };
     let mut skipped = 0usize;
     for (_, row) in rows.wakes {
@@ -751,7 +749,7 @@ async fn acquire_store(
             .is_some_and(|(transport, subject)| {
                 routes
                     .find(transport.as_str(), &claim.conversation(), &subject)
-                    .is_some_and(|(_, route)| route.stores_memory())
+                    .is_some_and(|route| route.stores_memory())
             });
         if durable {
             restored.ownership.push((key, claim));
@@ -874,13 +872,14 @@ fn guest_model_warnings(config: &ResolvedConfig) -> impl Iterator<Item = CheckWa
 pub struct CheckReport {
     pub problems: Vec<GatewaydError>,
     pub warnings: Vec<CheckWarning>,
+    pub settings: Vec<CheckedSetting>,
     pub(crate) raw: config::RawCandidate,
 }
 
 #[derive(Debug, Error)]
 pub enum CheckWarning {
     #[error(transparent)]
-    Route(#[from] Warning),
+    Route(#[from] FolderWarning),
     #[error("baseline routes did not bind, so every model is probed")]
     BaselineRoutes {
         #[source]
@@ -1022,10 +1021,10 @@ impl CheckedRoutes {
         transport: &str,
         conversation: &dekopon_broker_protocol::Conversation,
         subject: &dekopon_core::Subject,
-    ) -> Option<usize> {
+    ) -> Option<&dekopon_broker_protocol::FolderPath> {
         self.routes
             .find(transport, conversation, subject)
-            .map(|(index, _)| index)
+            .map(|route| &route.path)
     }
 }
 
@@ -1269,6 +1268,10 @@ async fn load_candidate_with_service(
                 report.warnings.push(CheckWarning::MemoryWithoutJournal);
             }
             if mode == config::LoadMode::Check {
+                match config::checked(&config.origins, &settings) {
+                    Ok(rows) => report.settings = rows,
+                    Err(error) => report.problems.push(GatewaydError::Config(error)),
+                }
                 report.warnings.extend(
                     config
                         .route_warnings(routes)

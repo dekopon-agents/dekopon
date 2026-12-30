@@ -28,7 +28,7 @@ pub(super) fn inbound(chat: Chat, text: &str) -> InboundMessage {
 
 fn inbound_at(chat: Chat, root: &str, id: &str, text: &str) -> InboundMessage {
     let mut inbound = room_message("u1", id, root, text);
-    inbound.transport = "scientist-slack".into();
+    inbound.transport = "workspace-slack".into();
     inbound.assets.clear();
     let (kind, room) = match chat {
         Chat::Direct => (ConversationKind::DirectMessage, false),
@@ -57,15 +57,13 @@ fn inbound_at(chat: Chat, root: &str, id: &str, text: &str) -> InboundMessage {
     inbound
 }
 
-async fn routes_to(agent: &str, route: Value) -> RoutingTable {
+async fn routes_to(agent: &str, (suffix, mut route): (&str, Value)) -> RoutingTable {
     let directory = temporary();
     let mut doc = document(directory.path());
-    doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
+    doc["transports"][0] = json!({"name": "workspace-slack", "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
-    doc["routes"][0] = json!({"transport": "scientist-slack", "agent": agent});
-    for (key, value) in route.as_object().unwrap() {
-        doc["routes"][0][key] = value.clone();
-    }
+    route["agent"] = json!(agent);
+    doc["routes"] = json!({(format!("/slack/workspace-slack{suffix}")):route});
     doc["sessions"] = json!({"memory": {"path": directory.path().join("journal")},
         "assets": {"path": directory.path().join("assets")}});
     let catalog = dekopon_config::LocalCatalog::from_str(
@@ -77,11 +75,7 @@ async fn routes_to(agent: &str, route: Value) -> RoutingTable {
 }
 
 pub(super) async fn any_chat(agent: &str) -> RoutingTable {
-    routes_to(
-        agent,
-        json!({"conversation": {"kind": "any"}, "memory": {"mode": "persistent"}}),
-    )
-    .await
+    routes_to(agent, ("", json!({"memory":{"mode":"persistent"}}))).await
 }
 
 pub(super) fn question_posts(http: &HttpMock) -> Vec<Value> {
@@ -541,9 +535,8 @@ async fn a_question_that_cannot_go_on_after_a_restart_lapses() {
         .unwrap()
         .truncate(1);
     let same = any_chat("reviewer").await;
-    let private =
-        |subject: &str| json!({"conversation": {"kind": ["directMessage"]}, "subjects": [subject]});
-    let person = "drn:slack:user:t0123abc:u1";
+    let private = |id: &str| ("/dm/person", json!({"id":id}));
+    let person = "u1";
     let cases = [
         ("unchanged", &message, &same, true),
         (
@@ -569,13 +562,13 @@ async fn a_question_that_cannot_go_on_after_a_restart_lapses() {
         (
             "no route for this chat",
             &message,
-            &routes_to("reviewer", json!({"conversation": {"kind": ["channel"]}})).await,
+            &routes_to("reviewer", ("/channel", json!({}))).await,
             false,
         ),
         (
             "somebody else's route",
             &message,
-            &routes_to("reviewer", private("drn:slack:user:t0123abc:u2")).await,
+            &routes_to("reviewer", private("u2")).await,
             false,
         ),
     ];
@@ -749,7 +742,7 @@ impl Answering {
             Arc::clone(&self.routes),
             Arc::default(),
             Arc::new(BTreeMap::from([(
-                "scientist-slack".to_owned(),
+                "workspace-slack".to_owned(),
                 transport.driver(),
             )])),
             Arc::default(),

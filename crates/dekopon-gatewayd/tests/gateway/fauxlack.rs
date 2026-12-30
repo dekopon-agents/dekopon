@@ -49,10 +49,16 @@ permit(principal == Dekopon::Principal::"{principal}", action == Dekopon::Action
 
 pub(super) fn configure_gateway(config: &mut Value, servers: &[String]) {
     config["transports"] = Value::Array(servers.iter().map(|server| json!({"name": format!("{server}-chat"), "kind": "fauxlack", "server": server, "bot": "udekopon"})).collect());
-    config["routes"] = Value::Array(servers.iter().flat_map(|server| [
-        json!({"transport": format!("{server}-chat"), "agent": AGENT, "conversation": {"kind": ["channel"], "container": server, "ids": ["cteam", "crandom"]}, "memory": {"mode": "oneShot"}}),
-        json!({"transport": format!("{server}-chat"), "agent": AGENT, "conversation": {"kind": ["directMessage", "groupDirectMessage"]}, "memory": {"mode": "oneShot"}}),
-    ]).collect());
+    config["routes"] = json!({});
+    for server in servers {
+        for kind in ["dm", "group", "channel/team", "channel/random"] {
+            let path = format!("/fauxlack/{server}-chat/{kind}");
+            config["routes"][&path] = json!({"agent":AGENT,"memory":{"mode":"oneShot"}});
+            if let Some(label) = kind.strip_prefix("channel/") {
+                config["routes"][&path]["id"] = json!(format!("c{label}"));
+            }
+        }
+    }
 }
 
 async fn boot_fauxlack(chat: &Fauxlack, responses: Vec<Value>, servers: &[&str]) -> Fixture {
@@ -726,7 +732,7 @@ async fn a_resident_fauxlack_attachment_answers_after_an_observed_route_reload()
     );
     let path = fixture.directory.path().join("dekopon-gatewayd.json");
     let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    document["routes"][0]["limits"] = json!({"maxSteps": 3});
+    document["routes"]["/fauxlack/acme-chat/channel/team"]["limits"] = json!({"maxSteps": 3});
     write_owner_only(&path, &serde_json::to_vec(&document).unwrap());
     assert!(
         audit.wait_for_gateway_event("gateway.reload.applied").await,

@@ -17,8 +17,7 @@ models:
     timeoutMs: 120000
     classes: [reasoning]
 routes:
-  - transport: telegram
-    conversation: {kind: [directMessage]}
+  /telegram/telegram/dm:
     agent: starter
     memory: {mode: persistent}
 sessions:

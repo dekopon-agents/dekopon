@@ -73,13 +73,10 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     document["catalogPath"] = json!(catalog);
     document["broker"]["serverUid"] = json!(crate::current_uid());
     document["sessions"]["wakes"] = json!({"minWatchIntervalMs":300_000});
-    let mut other_route = document["routes"][0].clone();
+    let mut other_route = document["routes"]["/fauxlack/dev/dm"].clone();
     other_route["agent"] = json!("other");
-    other_route["conversation"]["ids"] = json!(["other"]);
-    document["routes"]
-        .as_array_mut()
-        .unwrap()
-        .insert(0, other_route);
+    other_route["id"] = json!("uother");
+    document["routes"]["/fauxlack/dev/dm/other"] = other_route;
     let path = write_config(root.path(), &document);
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
     let response = || ResponseEnvelope {
@@ -206,6 +203,10 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
         assert_eq!(other.len(), 2);
         let mut other_message = message("unrelated");
         other_message.conversation.id = "other".into();
+        other_message.subject = dekopon_core::AttestedSubject::one(
+            dekopon_core::Subject::slack_user("t0123abc", "uother").unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             gateway
                 .route_for_test(&other_message)
@@ -274,7 +275,7 @@ async fn two_reloads_reuse_the_credential_owner_and_a_new_auth_path_retires_the_
         &first,
         &configured.chatgpt_credential(Some(&first_path)).unwrap()
     ));
-    document["routes"][0]["steering"] = json!("boundary");
+    document["routes"]["/fauxlack/dev/dm"]["steering"] = json!("boundary");
     write_config(root.path(), &document);
     reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(Arc::ptr_eq(
@@ -334,7 +335,11 @@ async fn a_message_waiting_when_its_route_is_removed_never_runs() {
     assert_eq!(capture.events_where("dekopon_gatewayd", &lost).len(), 1);
 }
 
-async fn assert_warning_per_generation(root: &Path, mut doc: Value, expected: crate::Warning) {
+async fn assert_warning_per_generation(
+    root: &Path,
+    mut doc: Value,
+    expected: crate::FolderWarning,
+) {
     use dekopon_broker_protocol::{BrokerResponse, GenerationOutcome, ProtocolVersion};
     use dekopon_test_support::BrokerFixture;
     let socket = temporary();
@@ -383,34 +388,56 @@ async fn assert_warning_per_generation(root: &Path, mut doc: Value, expected: cr
 
 #[tokio::test]
 async fn check_and_applied_generations_agree_on_route_warnings() {
-    use crate::Warning;
+    use crate::FolderWarning;
     let root = catalog_root();
     let root = root.path();
     for key in ["limits.maxSteps", "memory.maxBytes"] {
         let (section, field) = key.split_once('.').unwrap();
         let mut doc = document(root);
-        doc["routes"][0][section][field] = json!(0);
-        assert_warning_per_generation(root, doc, Warning::Zero { route: 0, key }).await;
+        doc["routes"]["/fauxlack/dev/dm"][section][field] = json!(0);
+        assert_warning_per_generation(
+            root,
+            doc,
+            FolderWarning::Zero {
+                folder: "/fauxlack/dev/dm".parse().unwrap(),
+                key,
+            },
+        )
+        .await;
     }
     let mut slack = document(root);
     slack["transports"][0] =
         json!({"kind":"slackSocketMode","name":"dev","appTokenEnv":"PATH","botTokenEnv":"PATH"});
-    slack["routes"][0]["conversation"]["kind"] = json!(["channel"]);
-    slack["routes"][0]["trigger"] = json!({"match":".*"});
-    assert_warning_per_generation(root, slack, Warning::LooseTrigger { route: 0 }).await;
+    slack["routes"] = json!({"/slack/dev/channel": slack["routes"]["/fauxlack/dev/dm"]});
+    slack["routes"]["/slack/dev/channel"]["trigger"] = json!({"match":".*"});
+    assert_warning_per_generation(
+        root,
+        slack,
+        FolderWarning::LooseTrigger {
+            folder: "/slack/dev/channel".parse().unwrap(),
+        },
+    )
+    .await;
     let mut github = document(root);
     github["transports"][0] =
         json!({"kind":"githubWebhook","name":"dev","bind":"127.0.0.1:9080","secretEnv":"PATH"});
-    github["routes"][0]["conversation"] =
-        json!({"kind":["channel"],"container":"owner","ids":["owner.repo"]});
-    assert_warning_per_generation(root, github.clone(), Warning::NoEvents { route: 0 }).await;
-    github["routes"][0]["githubEvents"] = json!(["pull_request"]);
-    github["routes"][0]["memory"] = json!({"mode":"persistent"});
+    github["routes"] = json!({"/github/dev/channel/repo": github["routes"]["/fauxlack/dev/dm"]});
+    github["routes"]["/github/dev/channel/repo"]["id"] = json!("owner.repo");
+    assert_warning_per_generation(
+        root,
+        github.clone(),
+        FolderWarning::NoEvents {
+            folder: "/github/dev/channel/repo".parse().unwrap(),
+        },
+    )
+    .await;
+    github["routes"]["/github/dev/channel/repo"]["githubEvents"] = json!(["pull_request"]);
+    github["routes"]["/github/dev/channel/repo"]["memory"] = json!({"mode":"persistent"});
     assert_warning_per_generation(
         root,
         github,
-        Warning::Unused {
-            route: 0,
+        FolderWarning::Unused {
+            folder: "/github/dev/channel/repo".parse().unwrap(),
             key: "memory.mode",
             because: "GitHub always runs one-shot turns",
         },
@@ -434,33 +461,34 @@ async fn check_and_applied_generations_agree_on_route_warnings() {
     ] {
         let mut doc = limited.clone();
         doc["sessions"]["memory"]["summaries"]["queue"] = json!(queue);
-        doc["routes"][0]["memory"]["summaries"]["attachments"][kind] = json!("summarize");
+        doc["routes"]["/fauxlack/dev/dm"]["memory"]["summaries"]["attachments"][kind] =
+            json!("summarize");
         assert_warning_per_generation(
             root,
             doc,
-            Warning::Unused {
-                route: 0,
+            FolderWarning::Unused {
+                folder: "/fauxlack/dev/dm".parse().unwrap(),
                 key,
                 because,
             },
         )
         .await;
     }
-    limited["routes"][0]["memory"] = json!({"summaries":{}});
+    limited["routes"]["/fauxlack/dev/dm"]["memory"] = json!({"summaries":{}});
     limited["metering"]["models"] =
         json!({"local-qwen":{"meters":[{"kind":"fixed","period":"1d","limit":1000}]}});
     assert_warning_per_generation(
         root,
         limited,
-        Warning::UncountedSummaries {
-            route: 0,
+        FolderWarning::UncountedSummaries {
+            folder: "/fauxlack/dev/dm".parse().unwrap(),
             model: "local-qwen".into(),
         },
     )
     .await;
     let mut empty = document(root);
     empty.as_object_mut().unwrap().remove("routes");
-    assert_warning_per_generation(root, empty, Warning::NobodyAnswered).await;
+    assert_warning_per_generation(root, empty, FolderWarning::NobodyAnswered).await;
     let agent = "reviewer".parse::<dekopon_core::AgentId>().unwrap();
     write_source(
         root.join("dekopon.yaml"),
@@ -469,12 +497,63 @@ async fn check_and_applied_generations_agree_on_route_warnings() {
     assert_warning_per_generation(
         root,
         document(root),
-        Warning::DisabledAgent {
-            route: 0,
+        FolderWarning::DisabledAgent {
+            folder: "/fauxlack/dev/dm".parse().unwrap(),
             agent: agent.clone(),
         },
     )
     .await;
     write_source(root.join("dekopon.yaml"), catalog_text(true, None));
-    assert_warning_per_generation(root, document(root), Warning::NoModel { route: 0, agent }).await;
+    assert_warning_per_generation(
+        root,
+        document(root),
+        FolderWarning::NoModel {
+            folder: "/fauxlack/dev/dm".parse().unwrap(),
+            agent,
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn doubtful_folders_warn_once_per_generation_even_with_three_descendants() {
+    use crate::FolderWarning;
+    let root = catalog_root();
+    let mut doc = document(root.path());
+    doc["routes"] = json!({
+        "/fauxlack/dev":{"agent":"reviewer","indicators":{"progress":"card"}},
+        "/fauxlack/dev/dm":{},"/fauxlack/dev/group":{},"/fauxlack/dev/channel":{}
+    });
+    let folder = "/fauxlack/dev".parse().unwrap();
+    assert_warning_per_generation(
+        root.path(),
+        doc.clone(),
+        FolderWarning::Unused {
+            folder,
+            key: "indicators.progress",
+            because: "only Slack can draw the card",
+        },
+    )
+    .await;
+    doc["routes"]["/fauxlack/dev"] = json!({"agent":"reviewer","id":"u1"});
+    assert_warning_per_generation(
+        root.path(),
+        doc.clone(),
+        FolderWarning::Unused {
+            folder: "/fauxlack/dev".parse().unwrap(),
+            key: "id",
+            because: "only a single chat has an id",
+        },
+    )
+    .await;
+    doc["routes"] =
+        json!({"/fauxlack/dev/channel":{"agent":"reviewer"},"/fauxlack/dev/dm/alone":{"id":"u1"}});
+    assert_warning_per_generation(
+        root.path(),
+        doc,
+        FolderWarning::NoAgent {
+            folder: "/fauxlack/dev/dm/alone".parse().unwrap(),
+        },
+    )
+    .await;
 }

@@ -659,8 +659,7 @@ impl World {
             "appTokenEnv": "CARGO_PKG_NAME", "botTokenEnv": "CARGO_PKG_VERSION", "endpoint": base}]);
         config["models"]["local-qwen"]["endpoint"] = json!(format!("{base}/v1"));
         config["models"]["local-qwen"]["stream"] = json!(false);
-        config["routes"][0] = json!({"transport": "fixture-slack", "conversation": {"kind": "any"},
-            "agent": "reviewer", "memory": {"mode": "persistent", "summaries": "off"}});
+        config["routes"] = json!({"/slack/fixture-slack":{"agent":"reviewer","memory":{"mode":"persistent","summaries":"off"}}});
         config["sessions"] = json!({
             "memory": {"path": directory.path().join("journal")},
             "assets": {"path": directory.path().join("assets")},
@@ -1374,7 +1373,7 @@ async fn two_marked_group_threads_each_get_a_turn() {
 #[tokio::test]
 async fn a_long_readback_reaches_the_model_once_per_line_in_shared_history() {
     let mut world = World::new().await;
-    world.config["routes"][0]["memory"]["maxTurns"] = json!(2);
+    world.config["routes"]["/slack/fixture-slack"]["memory"]["maxTurns"] = json!(2);
     let first = world.start().await;
     let root = world.followed(ROOM).await;
     first.stop().await;
@@ -1521,7 +1520,7 @@ async fn a_stopped_look_leaves_its_mark_for_the_next_gateway() {
 async fn a_waiting_slack_request_and_followed_line_survive_shutdown_and_sigkill() {
     for how in [End::Stop, End::Kill] {
         let mut world = World::new().await;
-        world.config["routes"][0]["steering"] = json!("queue");
+        world.config["routes"]["/slack/fixture-slack"]["steering"] = json!("queue");
         let first = world.begin(how).await;
         let root = world.followed(ROOM).await;
         world.see(|chat| chat.parked.insert(("model", "")));
@@ -1936,7 +1935,7 @@ async fn the_first_tag_waiting_for_a_place_is_read_back_after_shutdown() {
 #[tokio::test]
 async fn a_cut_turn_and_the_steer_it_took_go_on_as_one_turn() {
     let mut world = World::new().await;
-    world.config["routes"][0]["steering"] = json!("abort");
+    world.config["routes"]["/slack/fixture-slack"]["steering"] = json!("abort");
     let first = world.start().await;
     let root = world.seed_direct().await;
     world.see(|chats| chats.parked.insert(("model", "")));
@@ -2064,7 +2063,7 @@ async fn catchup_uses_current_admission_for_strangers_bots_and_unfollowed_thread
 #[tokio::test]
 async fn a_turn_ending_during_shutdown_cannot_start_the_waiting_request() {
     let mut world = World::new().await;
-    world.config["routes"][0]["steering"] = json!("queue");
+    world.config["routes"]["/slack/fixture-slack"]["steering"] = json!("queue");
     let first = world.boot_waiting_for(Duration::from_millis(50));
     world.connected(1).await;
     let root = world.seed_direct().await;

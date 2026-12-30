@@ -229,10 +229,12 @@ pub struct CheckArgs {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 #[value(rename_all = "lower")]
 pub enum CheckFormat {
-    #[value(help = "One line per problem, warning, or changed category.")]
+    #[value(
+        help = "One line per problem, warning, folder setting and its source, or changed category."
+    )]
     Table,
     #[value(
-        help = r#"Check returns "ok", "problems", and "warnings". Diff returns "restart_required" and "swap"."#
+        help = r#"Check returns "ok", "problems", "warnings", and "settings". Diff returns "restart_required" and "swap"."#
     )]
     Json,
 }

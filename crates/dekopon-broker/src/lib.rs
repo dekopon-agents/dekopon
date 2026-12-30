@@ -82,8 +82,7 @@ use dekopon_broker_protocol::gateway_control::{
 };
 pub use dekopon_broker_protocol::{
     Attestation, AvailableCapability, ChatScopeClaim, ChatTransportKind, Conversation,
-    ConversationKind, ConversationKindMatch, ConversationMatch, ConversationMatchProblem,
-    DeliveryIdentity, InvocationRequest, RouteKind, Trigger,
+    ConversationKind, DeliveryIdentity, InvocationRequest, RouteKind, Trigger,
 };
 use dekopon_capability::{
     AuthorizationError, ChatSlot, ChatSlotValues, ContinuityPolicy, ExecutionConstraints,

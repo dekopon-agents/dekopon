@@ -9,11 +9,10 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
     let directory = catalog_root();
     let mut doc = document(directory.path());
     doc["transports"][0] = json!({"kind": "githubWebhook", "name": "github", "bind": "127.0.0.1:9080", "secretEnv": "CC07_S2_ABSENT_SECRET"});
-    doc["routes"][0]["transport"] = json!("github");
-    doc["routes"][0]["conversation"] =
-        json!({"kind": ["channel"], "container": "owner", "ids": ["owner.repo"]});
-    doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
-    doc["routes"][0]["githubEvents"] = json!(["pull_request"]);
+    doc["routes"] = json!({"/github/github/channel/repo": doc["routes"]["/fauxlack/dev/dm"]});
+    doc["routes"]["/github/github/channel/repo"]["id"] = json!("owner.repo");
+    doc["routes"]["/github/github/channel/repo"]["memory"] = json!({"mode": "oneShot"});
+    doc["routes"]["/github/github/channel/repo"]["githubEvents"] = json!(["pull_request"]);
     let path = write_config(directory.path(), &doc);
     if std::env::var_os("CC07_S2_BLANK_BOOT_CHILD").is_some() {
         let (candidate, report) =
@@ -90,17 +89,17 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
         }
     }
     let mut bad = doc.clone();
-    bad["routes"][0]
+    bad["routes"]["/github/github/channel/repo"]
         .as_object_mut()
         .unwrap()
         .remove("githubEvents");
     let config = load(directory.path(), &bad).await.unwrap();
     assert!(matches!(
         config.warnings.first(),
-        Some(crate::Warning::NoEvents { route: 0 })
+        Some(crate::FolderWarning::NoEvents { .. })
     ));
     for events in [json!([]), json!(["pull_request", "pull_request"])] {
-        bad["routes"][0]["githubEvents"] = events;
+        bad["routes"]["/github/github/channel/repo"]["githubEvents"] = events;
         assert!(
             load(directory.path(), &bad)
                 .await
@@ -129,8 +128,9 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
     }
     for setting in ["all", "failed"] {
         let mut bad = doc.clone();
-        bad["routes"][0]["githubEvents"] = json!(["workflow_run"]);
-        bad["routes"][0]["githubRunsWithoutPullRequest"] = json!(setting);
+        bad["routes"]["/github/github/channel/repo"]["githubEvents"] = json!(["workflow_run"]);
+        bad["routes"]["/github/github/channel/repo"]["githubRunsWithoutPullRequest"] =
+            json!(setting);
         assert!(matches!(
             load(directory.path(), &bad).await,
             Err(ConfigError::Decode { .. })
@@ -138,16 +138,16 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
     }
     for events in [json!(null), json!(["unknown"])] {
         let mut bad = doc.clone();
-        bad["routes"][0]["githubEvents"] = events;
+        bad["routes"]["/github/github/channel/repo"]["githubEvents"] = events;
         assert!(load(directory.path(), &bad).await.is_err());
     }
     let mut bad = doc.clone();
-    bad["routes"][0]["conversation"]["ids"] = json!(["Owner.repo"]);
+    bad["routes"]["/github/github/channel/repo"]["id"] = json!("Owner.repo");
     assert!(reports(
         &load(directory.path(), &bad).await.unwrap_err(),
         |problem| matches!(
             problem,
-            ConfigProblem::InvalidRouteConversation { route: 0, .. }
+            ConfigProblem::Folder(crate::FolderProblem::ChatId(_))
         )
     ));
     let mut bad = doc.clone();
@@ -174,36 +174,36 @@ async fn github_config_checks_structure_before_boot_secret_and_mount() {
         |p| matches!(p, ConfigProblem::GithubBindNotShared { name } if name == "github")
     ));
     let mut bad = doc.clone();
-    bad["routes"][0]["transport"] = json!("dev");
+    bad["routes"] =
+        json!({"/fauxlack/dev/channel":{"agent":"reviewer","githubEvents":["pull_request"]}});
     bad["transports"].as_array_mut().unwrap().push(json!({
         "name": "dev", "kind": "fauxlack", "server": "acme", "bot": "udekopon"
     }));
-    bad["routes"][0]["conversation"] = json!({"kind":["channel"]});
     let config = load(directory.path(), &bad).await.unwrap();
     assert!(config.routes[0].github_events.is_none());
     assert!(matches!(
         config.warnings.first(),
-        Some(crate::Warning::Unused {
+        Some(crate::FolderWarning::Unused {
             key: "githubEvents",
             ..
         })
     ));
     let mut bad = doc.clone();
-    bad["routes"][0]["memory"] = json!({"mode": "persistent"});
+    bad["routes"]["/github/github/channel/repo"]["memory"] = json!({"mode": "persistent"});
     let config = load(directory.path(), &bad).await.unwrap();
     assert_eq!(config.routes[0].memory, MemoryPolicy::OneShot);
     assert!(matches!(
         config.warnings.first(),
-        Some(crate::Warning::Unused {
+        Some(crate::FolderWarning::Unused {
             key: "memory.mode",
             ..
         })
     ));
     let mut bad = doc.clone();
-    bad["routes"][0]["conversation"]["ids"] = json!(["owner"]);
+    bad["routes"]["/github/github/channel/repo"]["id"] = json!("owner");
     assert!(reports(
         &load(directory.path(), &bad).await.unwrap_err(),
-        |p| matches!(p, ConfigProblem::InvalidRouteConversation { .. })
+        |p| matches!(p, ConfigProblem::Folder(crate::FolderProblem::ChatId(_)))
     ));
 }
 
@@ -266,14 +266,13 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
     config["broker"]["serverUid"] = json!(crate::current_uid());
     config["transports"][0] = json!({"kind":"githubWebhook", "name":"github",
         "bind":address.to_string(), "secretEnv":"PATH"});
-    config["routes"][0]["transport"] = json!("github");
-    config["routes"][0]["memory"] = json!({"mode":"oneShot"});
-    config["routes"][0]["conversation"] = json!({"kind":["channel"],
-        "container":"owner", "ids":["owner.repo"]});
-    config["routes"][0]["githubEvents"] = json!(["pull_request"]);
-    let mut control = config["routes"][0].clone();
-    control["conversation"]["ids"] = json!(["owner.control"]);
-    config["routes"].as_array_mut().unwrap().push(control);
+    config["routes"] = json!({"/github/github/channel/repo": config["routes"]["/fauxlack/dev/dm"]});
+    config["routes"]["/github/github/channel/repo"]["id"] = json!("owner.repo");
+    config["routes"]["/github/github/channel/repo"]["memory"] = json!({"mode":"oneShot"});
+    config["routes"]["/github/github/channel/repo"]["githubEvents"] = json!(["pull_request"]);
+    let mut control = config["routes"]["/github/github/channel/repo"].clone();
+    control["id"] = json!("owner.control");
+    config["routes"]["/github/github/channel/control"] = control;
     let path = write_config(root.path(), &config);
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
     let response = || ResponseEnvelope {
@@ -314,7 +313,8 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
         control_before.subject.name().canonical(),
         "drn:github:repo:owner:control"
     );
-    config["routes"][0]["githubEvents"] = json!(["pull_request", "workflow_run"]);
+    config["routes"]["/github/github/channel/repo"]["githubEvents"] =
+        json!(["pull_request", "workflow_run"]);
     write_config(root.path(), &config);
     reconcile_to_observe(&mut gateway, &mut broker).await;
     let added =
@@ -330,7 +330,7 @@ async fn signed_github_ingress_uses_the_published_routes_after_event_edits() {
     )
     .await;
     assert_eq!(before_remove.message_id.to_string(), "pr-before-remove");
-    config["routes"][0]["githubEvents"] = json!(["workflow_run"]);
+    config["routes"]["/github/github/channel/repo"]["githubEvents"] = json!(["workflow_run"]);
     write_config(root.path(), &config);
     reconcile_to_observe(&mut gateway, &mut broker).await;
     assert_eq!(
@@ -420,14 +420,14 @@ async fn github_signed_mount_dedupes_in_process_but_accepts_after_restart_and_ev
     drop(probe);
     let mut doc = document(directory.path());
     doc["transports"][0] = json!({"kind": "githubWebhook", "name": "github", "bind": address.to_string(), "secretEnv": "PATH"});
-    doc["routes"][0]["transport"] = json!("github");
-    doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
-    doc["routes"][0]["conversation"] =
-        json!({"kind": ["channel"], "container": "owner", "ids": ["owner.repo"]});
-    doc["routes"][0]["githubEvents"] = json!(["pull_request"]);
-    let mut second = doc["routes"][0].clone();
+    doc["routes"] = json!({"/github/github/channel/repo": doc["routes"]["/fauxlack/dev/dm"]});
+    doc["routes"]["/github/github/channel/repo"]["id"] = json!("owner.repo");
+    doc["routes"]["/github/github/channel/repo"]["memory"] = json!({"mode": "oneShot"});
+    doc["routes"]["/github/github/channel/repo"]["githubEvents"] = json!(["pull_request"]);
+    let mut second = doc["routes"]["/github/github/channel/repo"].clone();
     second["githubEvents"] = json!(["workflow_run"]);
-    doc["routes"].as_array_mut().unwrap().push(second);
+    second.as_object_mut().unwrap().remove("id");
+    doc["routes"]["/github/github/channel"] = second;
     let resolved = load(directory.path(), &doc).await.unwrap();
     let catalog =
         dekopon_config::LocalCatalog::load(directory.path().join("dekopon.yaml")).unwrap();

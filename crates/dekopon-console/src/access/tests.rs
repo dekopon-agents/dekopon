@@ -3,11 +3,11 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 use super::*;
 
 const ROUTES: &str = "
-  - transport: chat
-    conversation: {kind: [channel], container: team, ids: [coding]}
+  /slack/chat/channel/coding:
+    id: coding
     agent: reviewer
-  - transport: chat
-    conversation: {kind: [channel], container: team, ids: [support]}
+  /slack/chat/channel/support:
+    id: support
     agent: reviewer
 ";
 
@@ -123,13 +123,10 @@ when { context has conversation && context.conversation.id == "coding" };
     let text = output(&routes, &snapshot);
     let peer = &snapshot.peers[&501];
     let mut lines = text.lines();
-    for (index, room) in ["coding", "support"].into_iter().enumerate() {
+    for room in ["coding", "support"] {
         assert_eq!(
             lines.next(),
-            Some(
-                format!("routes[{index}] chat -> reviewer  kind=channel container=team ids={room}")
-                    .as_str()
-            )
+            Some(format!("/slack/chat/channel/{room} -> reviewer  id={room}").as_str())
         );
         for (user, principal) in [("u1", "alice"), ("u2", "bob")] {
             for kind in [ConversationKind::Channel, ConversationKind::Thread] {
@@ -228,12 +225,10 @@ unless { context.request.url.path like "/public/*" };
 async fn a_dm_subject_selector_takes_precedence_over_the_fallback() {
     let (routes, snapshot) = fixture(
         "
-  - transport: chat
-    conversation: {kind: [directMessage]}
-    subjects: [drn:slack:user:team:u1]
+  /slack/chat/dm/alice:
+    id: u1
     agent: reviewer
-  - transport: chat
-    conversation: {kind: [directMessage]}
+  /slack/chat/dm:
     agent: reviewer
 ",
         r#"
@@ -244,7 +239,9 @@ unless { context has conversation && context.conversation has thread && context.
     )
     .await;
     let text = output(&routes, &snapshot);
-    let (first, fallback) = text.split_once("routes[1]").expect("both routes");
+    let (fallback, first) = text
+        .split_once("/slack/chat/dm/alice")
+        .expect("both routes");
     assert!(
         first.contains("-> alice ") && !first.contains("-> bob "),
         "{text}"
@@ -261,11 +258,11 @@ unless { context has conversation && context.conversation has thread && context.
 async fn wildcard_chats_show_space_exceptions_and_thread_limited_tools() {
     let (routes, snapshot) = fixture(
         "
-  - transport: chat
-    conversation: {kind: [channel], ids: [c0, '1']}
+  /slack/chat/channel/zero: {id: c0, agent: reviewer}
+  /slack/chat/channel/one:
+    id: '1'
     agent: reviewer
-  - transport: chat
-    conversation: {kind: [channel]}
+  /slack/chat/channel:
     agent: reviewer
 ",
         r#"
@@ -275,7 +272,9 @@ unless { context has conversation && context.conversation has thread && context.
 "#,
     ).await;
     let text = output(&routes, &snapshot);
-    let (_, wildcard) = text.split_once("routes[1]").expect("fallback");
+    let (wildcard, _) = text
+        .split_once("/slack/chat/channel/one")
+        .expect("fallback");
     assert!(
         wildcard.contains("team/*  drn:slack:user:team:u1"),
         "{wildcard}"
@@ -293,8 +292,7 @@ unless { context has conversation && context.conversation has thread && context.
 }
 
 const FALLBACK: &str = "
-  - transport: chat
-    conversation: {kind: [channel]}
+  /slack/chat/channel:
     agent: reviewer
 ";
 
@@ -328,7 +326,9 @@ when { context has conversation && (context.conversation.id == "coding" || conte
     );
     let (routes, snapshot) = fixture(&format!("{ROUTES}{FALLBACK}"), policy).await;
     let text = output(&routes, &snapshot);
-    let (_, rest) = text.split_once("routes[2]").expect("fallback");
+    let (rest, _) = text
+        .split_once("/slack/chat/channel/coding")
+        .expect("fallback");
     assert!(
         !rest.contains("team/coding ") && !rest.contains("team/support "),
         "{text}"
@@ -372,8 +372,8 @@ when { context has conversation && context.conversation has thread && context.co
 }
 
 const GITHUB_ROUTES: &str = "
-  - transport: chat
-    conversation: {kind: [channel], ids: [owner.repo]}
+  /github/chat/channel/widget:
+    id: owner.repo
     githubEvents: [issues]
     memory: {mode: oneShot}
     agent: reviewer
@@ -443,8 +443,8 @@ when { context has github && (context.github.event == "pull_request" || context.
 }
 
 #[tokio::test]
-async fn a_repository_id_on_a_wildcard_route_needs_a_name_and_skips_earlier_routes() {
-    let fallback = GITHUB_ROUTES.replace(", ids: [owner.repo]", "");
+async fn a_repository_id_on_a_wildcard_route_needs_a_name_and_skips_named_chats() {
+    let fallback = GITHUB_ROUTES.replace("/widget:\n    id: owner.repo", ":");
     let text = github(
         &format!("{GITHUB_ROUTES}{fallback}"),
         r#""drn:github:repo:owner:*", "drn:github:repo-id::42""#,
@@ -452,7 +452,9 @@ async fn a_repository_id_on_a_wildcard_route_needs_a_name_and_skips_earlier_rout
         POLICY,
     )
     .await;
-    let (named, wildcard) = text.split_once("routes[1]").expect("two routes");
+    let (wildcard, named) = text
+        .split_once("/github/chat/channel/widget")
+        .expect("two routes");
     assert!(
         named.contains("prompt=allowed  tools=http-probe.fetch"),
         "{text}"
@@ -497,7 +499,7 @@ when { context has conversation && (["coding","ops"].contains(context.conversati
 #[tokio::test]
 async fn a_check_lists_only_its_subject_on_its_fixed_conversation() {
     let (routes, snapshot) = configured(
-        "  - transport: chat\n    conversation: {kind: [directMessage]}\n    agent: reviewer\n",
+        "  /local/chat/dm: {agent: reviewer}\n",
         POLICY,
         "kind: checkWebhook, bind: '127.0.0.1:9091', secretEnv: EXAMPLE_HOOK, \
          subject: 'drn:tel:number::15550100000'",

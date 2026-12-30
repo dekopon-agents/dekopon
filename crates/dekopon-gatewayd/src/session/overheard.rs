@@ -1,4 +1,5 @@
 use dekopon_agent::arrival::companion;
+use dekopon_broker_protocol::FolderPath;
 use participants::DrainMode;
 
 use super::*;
@@ -472,7 +473,7 @@ impl Mailbox {
 pub(crate) struct Ready {
     pub(crate) chat: AdmissionKey,
     pub(crate) follow: String,
-    pub(crate) route: usize,
+    pub(crate) route: FolderPath,
     pub(crate) span: tracing::Span,
 }
 
@@ -747,7 +748,7 @@ impl SessionGate {
                         ready.entry(key.clone()).or_insert_with(|| Ready {
                             chat: key.clone(),
                             follow: follow.to_owned(),
-                            route: line.route.route_index,
+                            route: line.route.path.clone(),
                             span: line.message.receive_span.clone(),
                         });
                     }
@@ -806,7 +807,7 @@ impl Invites {
     // It holds the same lock as an answer's follow does, so a stop finds the right or the follow.
     pub(crate) fn stay(
         &self,
-        route: usize,
+        route: &FolderPath,
         invite: impl FnOnce(Option<tokio::time::Instant>) -> Result<PendingFollow, FollowError>,
     ) -> Result<PendingFollow, FollowError> {
         let mut floor = self.gate.in_flight.lock();

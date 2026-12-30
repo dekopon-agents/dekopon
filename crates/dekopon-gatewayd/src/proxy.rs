@@ -496,7 +496,7 @@ pub(crate) mod tests {
              \x20 claude-opus: {{kind: anthropic, model: claude-opus-4-1, apiKeyEnv: ANTHROPIC_API_KEY}}\n\
              \x20 glm-flash: {{kind: openrouter, model: z-ai/glm-4.5-air, apiKeyEnv: OPENROUTER_API_KEY, timeoutMs: 1000}}\n\
              routes:\n\
-             - {{transport: dev, conversation: {{kind: [directMessage]}}, agent: gylmar}}\n\
+             \x20 /fauxlack/dev/dm: {{agent: gylmar}}\n\
              proxy:\n\
              \x20 bind: 127.0.0.1:0\n\
              \x20 tls: {{certFile: {dir}/tls.crt, keyFile: {dir}/tls.key, clientCaFile: {dir}/ca.crt}}\n\
@@ -684,8 +684,8 @@ pub(crate) mod tests {
         let pki = pki();
         let document = document(pki.directory.path(), INHERITING)
             .replace(
-                "[directMessage]}, agent: gylmar}",
-                "[directMessage]}, agent: gylmar, model: glm-flash}\n- {transport: dev, conversation: {kind: [directMessage]}, agent: gylmar, model: local}",
+                 "dm: {agent: gylmar}",
+                 "dm: {agent: gylmar, model: glm-flash}\n  /fauxlack/dev/channel: {agent: gylmar, model: local}",
             );
         let config = resolved(&document).unwrap();
         let Err(error) = RoutingTable::bind(&config, &gylmar()) else {
@@ -708,8 +708,8 @@ pub(crate) mod tests {
     async fn the_started_listener_serves_an_inheriting_guest_its_agents_model_only() {
         let pki = pki();
         let config = resolved(&document(pki.directory.path(), INHERITING).replace(
-            "[directMessage]}, agent: gylmar}",
-            "[directMessage]}, agent: gylmar, model: glm-flash}",
+            "dm: {agent: gylmar}",
+            "dm: {agent: gylmar, model: glm-flash}",
         ))
         .unwrap();
         let routes = RoutingTable::bind(&config, &gylmar()).unwrap();
@@ -755,8 +755,8 @@ pub(crate) mod tests {
             "  guests:\n    'dekopon:gylmar-vm': {agent: gylmar, models: [glm-flash]}\n    'dekopon:gylmar-ci': {agent: gylmar}\n",
         )
         .replace(
-            "[directMessage]}, agent: gylmar}",
-            "[directMessage]}, agent: gylmar, model: glm-flash}",
+            "dm: {agent: gylmar}",
+            "dm: {agent: gylmar, model: glm-flash}",
         );
         let path = directory.join("gatewayd.yaml");
         crate::tests::write_source(&path, config);

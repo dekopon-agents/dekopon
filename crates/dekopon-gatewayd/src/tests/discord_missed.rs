@@ -324,9 +324,9 @@ impl World {
             "botTokenEnv":"CARGO_PKG_VERSION", "endpoint":base, "messageContent": true}]);
         config["models"]["local-qwen"]["endpoint"] = json!(format!("{base}/v1"));
         config["models"]["local-qwen"]["stream"] = json!(false);
-        config["routes"][0] = json!({"transport":TRANSPORT, "conversation":{"kind":"any"},
+        config["routes"] = json!({(format!("/discord/{TRANSPORT}")):{
             "agent":"reviewer", "steering":"queue",
-            "memory":{"mode":"persistent","summaries":"off"}});
+"memory":{"mode":"persistent","summaries":"off"}}});
         config["sessions"] = json!({
             "memory":{"path":directory.path().join("journal")},
             "assets":{"path":directory.path().join("assets")},
@@ -580,9 +580,7 @@ async fn discord_shutdown_preserves_the_second_drivers_marks_after_a_checkpoint_
             "name": "first", "kind": "slackSocketMode", "endpoint": http.base,
             "appTokenEnv": "CARGO_PKG_NAME", "botTokenEnv": "CARGO_PKG_VERSION"
         }));
-    world.config["routes"].as_array_mut().unwrap().push(json!({
-        "transport": "first", "conversation": {"kind": "any"}, "agent": "reviewer"
-    }));
+    world.config["routes"]["/slack/first"] = json!({"agent":"reviewer"});
     let first = world.start().await;
     let store = first.store.upgrade().unwrap();
     world
@@ -1064,7 +1062,7 @@ async fn cut_joined_request(world: &mut World) -> (Value, Value) {
     world.seed(THREAD).await;
     seed.stop().await;
     let before = world.marks();
-    world.config["routes"][0]["steering"] = json!("boundary");
+    world.config["routes"][format!("/discord/{TRANSPORT}")]["steering"] = json!("boundary");
     let first = world.start().await;
     world.discord.chats.lock().park_model = true;
     world.next_id += 1;
@@ -1134,7 +1132,7 @@ async fn discord_keeps_taken_lines_across_a_second_cut_during_delayed_history() 
     let mut world = World::new(vec![vec![]; 5]).await;
     let (joined, waiter) = cut_joined_request(&mut world).await;
     world.store(&row(snowflake(&joined) - 1, THREAD, "older waiter", true));
-    world.config["routes"][0]["steering"] = json!("queue");
+    world.config["routes"][format!("/discord/{TRANSPORT}")]["steering"] = json!("queue");
     {
         let mut chats = world.discord.chats.lock();
         chats.reads.clear();
@@ -1653,7 +1651,7 @@ async fn recover_waiters(answered: Option<&str>) {
 async fn discord_skips_an_answered_request_when_the_next_turn_is_interrupted() {
     dekopon_test_support::supply_worker();
     let mut world = World::new(vec![vec![], vec![]]).await;
-    world.config["routes"][0]["steering"] = json!("boundary");
+    world.config["routes"][format!("/discord/{TRANSPORT}")]["steering"] = json!("boundary");
     let first = world.start().await;
     let older = world.post(TAGGED, "list the ingredients", true);
     let answered = world.post(TAGGED, "how many servings", true);

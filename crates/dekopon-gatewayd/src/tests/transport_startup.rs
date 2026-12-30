@@ -16,7 +16,7 @@ async fn routes_are_not_blamed_for_a_transport_list_that_failed_itself() {
     assert!(
         !reports(&error, |problem| matches!(
             problem,
-            ConfigProblem::UnknownRouteTransport { .. }
+            ConfigProblem::Folder(crate::FolderProblem::UnknownConnection { .. })
         )),
         "the route did not make the list empty: {error}"
     );
@@ -33,7 +33,7 @@ async fn routes_are_not_blamed_for_a_transport_list_that_failed_itself() {
     assert!(
         !reports(&error, |problem| matches!(
             problem,
-            ConfigProblem::UnknownRouteTransport { .. }
+            ConfigProblem::Folder(crate::FolderProblem::UnknownConnection { .. })
         )),
         "the route named the transport the operator meant to name: {error}"
     );
@@ -43,14 +43,7 @@ async fn routes_are_not_blamed_for_a_transport_list_that_failed_itself() {
         { "name": "dev", "kind": "fauxlack", "server": "acme", "bot": "udekopon" },
         { "name": "dev", "kind": "fauxlack", "server": "acme", "bot": "upeer" }
     ]);
-    duplicate["routes"]
-        .as_array_mut()
-        .expect("routes array")
-        .push(json!({
-            "transport": "typo",
-            "conversation": {"kind": ["channel"]},
-            "agent": "reviewer"
-        }));
+    duplicate["routes"]["/fauxlack/typo/channel"] = json!({"agent":"reviewer"});
     let error = load(directory.path(), &duplicate)
         .await
         .expect_err("a duplicate transport name and an unknown one are two problems");
@@ -60,7 +53,7 @@ async fn routes_are_not_blamed_for_a_transport_list_that_failed_itself() {
     )));
     assert!(reports(&error, |problem| matches!(
         problem,
-        ConfigProblem::UnknownRouteTransport { .. }
+        ConfigProblem::Folder(crate::FolderProblem::UnknownConnection { .. })
     )));
 }
 
@@ -101,7 +94,7 @@ async fn every_missing_transport_credential_is_named_before_anything_connects() 
             "endpoint": format!("http://{}", telegram.local_addr().expect("bound address"))
         }
     ]);
-    document["routes"][0]["transport"] = json!("support-slack");
+    document["routes"] = json!({"/slack/support-slack/dm": document["routes"]["/fauxlack/dev/dm"]});
     let path = write_config(directory.path(), &document);
 
     let error = crate::run(&path, futures_util::stream::pending(), Duration::ZERO, 32)
@@ -152,7 +145,14 @@ async fn bootable_with(
     let (broker, observed) = stub_broker(directory, responses).await;
     let mut document = document(directory);
     document["broker"]["serverUid"] = json!(broker.server_uid);
-    document["routes"][0]["transport"] = transports[0]["name"].clone();
+    let name = transports[0]["name"].as_str().unwrap();
+    let service = if transports[0]["kind"] == "fauxlack" {
+        "fauxlack"
+    } else {
+        "slack"
+    };
+    document["routes"] =
+        json!({(format!("/{service}/{name}/dm")): document["routes"]["/fauxlack/dev/dm"]});
     document["transports"] = transports;
     (write_config(directory, &document), observed)
 }

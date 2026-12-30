@@ -422,7 +422,7 @@ async fn canary_result(model: &str, passes: bool) {
     let mut document = document(root.path());
     document["models"] = json!({"router": openrouter_model(model, 5_000)});
     document["models"]["router"]["effort"] = json!("xhigh");
-    document["routes"][0]["model"] = json!("router");
+    document["routes"]["/fauxlack/dev/dm"]["model"] = json!("router");
     document["probe"] = json!({});
     let path = write_config(root.path(), &document);
     let report = probed(&path, &crate::ProbeScope::Every, &vendor).await;
@@ -487,7 +487,7 @@ async fn probe_budget_change_reprobes_on_check_and_reload_without_changing_servi
     model["generation"] = json!({"maxOutputTokens": 4096});
     model["apiKeyEnv"] = json!("PATH");
     document["models"] = json!({"router": model});
-    document["routes"][0]["model"] = json!("router");
+    document["routes"]["/fauxlack/dev/dm"]["model"] = json!("router");
     let path = write_config(root.path(), &document);
     let baseline = root.path().join("baseline.json");
     fs::copy(&path, &baseline).unwrap();
@@ -568,7 +568,7 @@ async fn rebinding_an_unchanged_model_is_probed_but_unchanged_bindings_are_not()
         "first": openrouter_model("vendor/first", 5_000),
         "second": openrouter_model("vendor/second", 5_000)
     });
-    document["routes"][0]["model"] = json!("first");
+    document["routes"]["/fauxlack/dev/dm"]["model"] = json!("first");
     let path = write_config(root.path(), &document);
     let live = root.path().join("live.json");
     fs::copy(&path, &live).unwrap();
@@ -581,7 +581,7 @@ async fn rebinding_an_unchanged_model_is_probed_but_unchanged_bindings_are_not()
     let report = probed(&path, &scope, &vendor).await;
     assert!(report.problems.is_empty(), "{report:?}");
     assert!(vendor.requests.lock().is_empty());
-    document["routes"][0]["model"] = json!("second");
+    document["routes"]["/fauxlack/dev/dm"]["model"] = json!("second");
     write_config(root.path(), &document);
     let report = probed(&path, &scope, &vendor).await;
     assert!(report.problems.is_empty(), "{report:?}");
@@ -643,7 +643,7 @@ async fn a_canary_deadline_names_the_model_and_routes() {
     let root = catalog_root();
     let mut document = document(root.path());
     document["models"] = json!({"router": openrouter_model("vendor/deadline", 100)});
-    document["routes"][0]["model"] = json!("router");
+    document["routes"]["/fauxlack/dev/dm"]["model"] = json!("router");
     let path = write_config(root.path(), &document);
     let report = probed(&path, &crate::ProbeScope::Every, &vendor).await;
     let [crate::GatewaydError::Probe(problem)] = report.problems.as_slice() else {
@@ -672,7 +672,7 @@ async fn a_text_only_model_passes_the_tool_canary_without_an_image() {
     let mut model = openrouter_model("vendor/text-only", 5_000);
     model.as_object_mut().unwrap().remove("modalities");
     document["models"] = json!({"router": model});
-    document["routes"][0]["model"] = json!("router");
+    document["routes"]["/fauxlack/dev/dm"]["model"] = json!("router");
     let path = write_config(root.path(), &document);
     let report = probed(&path, &crate::ProbeScope::Every, &vendor).await;
     assert!(report.problems.is_empty(), "{report:?}");
@@ -730,14 +730,14 @@ async fn an_unloadable_baseline_catalog_probes_even_when_candidate_routes_fail()
     let root = catalog_root();
     let mut document = document(root.path());
     document["models"] = json!({"router": openrouter_model("vendor/refused", 5_000)});
-    document["routes"][0]["model"] = json!("router");
+    document["routes"]["/fauxlack/dev/dm"]["model"] = json!("router");
     let path = write_config(root.path(), &document);
     document["catalogPath"] = json!(root.path().join("missing-catalog.yaml"));
     let live = root.path().join("live.json");
     fs::copy(&path, &live).unwrap();
     fs::write(&live, serde_json::to_vec(&document).unwrap()).unwrap();
     document["catalogPath"] = json!(root.path().join("dekopon.yaml"));
-    document["routes"][0]["agent"] = json!("missing-agent");
+    document["routes"]["/fauxlack/dev/dm"]["agent"] = json!("missing-agent");
     write_config(root.path(), &document);
     let report = probed(&path, &crate::ProbeScope::ChangedFrom(live), &vendor).await;
     assert!(

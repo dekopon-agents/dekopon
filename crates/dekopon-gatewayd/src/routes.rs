@@ -6,7 +6,7 @@ use std::{
 
 use dekopon_agent::{meta::ReactionsView, prompt::PromptLimits};
 use dekopon_broker_protocol::{
-    ChatTransportKind, Conversation, ConversationKind, ConversationMatch,
+    ChatIds, ChatTransportKind, Connection, Conversation, ConversationKind, FolderPath,
 };
 use dekopon_config::{LocalCatalog, Skill};
 use dekopon_core::{
@@ -17,8 +17,8 @@ use thiserror::Error;
 
 use crate::{
     config::{
-        GithubEvent, MemoryKnobs, MemoryPolicy, ModelConfig, ResolvedConfig, ResolvedLiveness,
-        ResolvedRoute, Steering, Warning, render_problems,
+        FolderWarning, GithubEvent, MemoryKnobs, MemoryPolicy, ModelConfig, ResolvedConfig,
+        ResolvedLiveness, ResolvedRoute, Steering, render_problems,
     },
     follow::FollowTable,
     progress::ProgressDetail,
@@ -28,10 +28,8 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub(crate) struct BoundRoute {
-    pub route_index: usize,
+    pub path: FolderPath,
     pub transport: String,
-    pub conversation: ConversationMatch,
-    pub subjects: Option<Vec<Subject>>,
     pub github_events: Option<Vec<GithubEvent>>,
     pub agent: AgentId,
     pub description: String,
@@ -186,46 +184,14 @@ pub(crate) fn follow_key(transport: &str, agent: &AgentId, conversation: &Conver
     )
 }
 
-#[derive(Clone, Debug)]
-enum Entry {
-    Silent {
-        transport: String,
-        conversation: ConversationMatch,
-        subjects: Option<Vec<Subject>>,
-    },
-    Serving(Box<BoundRoute>),
-}
-
-impl Entry {
-    fn selector(&self) -> (&str, &ConversationMatch, Option<&[Subject]>) {
-        match self {
-            Self::Silent {
-                transport,
-                conversation,
-                subjects,
-            } => (transport, conversation, subjects.as_deref()),
-            Self::Serving(route) => (
-                &route.transport,
-                &route.conversation,
-                route.subjects.as_deref(),
-            ),
-        }
-    }
-
-    fn answer(&self) -> Option<&BoundRoute> {
-        match self {
-            Self::Silent { .. } => None,
-            Self::Serving(route) => Some(route),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RoutingTable {
     receives: BTreeMap<String, BTreeMap<String, Vec<GithubEvent>>>,
-    routes: Vec<Entry>,
+    routes: BTreeMap<FolderPath, Option<BoundRoute>>,
+    connections: BTreeMap<String, Connection>,
+    chat_ids: ChatIds,
     pub(crate) models: BTreeMap<String, Arc<ModelConfig>>,
-    pub(crate) warnings: BTreeSet<Warning>,
+    pub(crate) warnings: BTreeSet<FolderWarning>,
     guests: crate::proxy::Grants,
     descriptions: BTreeMap<String, String>,
 }
@@ -236,27 +202,20 @@ impl RoutingTable {
     }
 
     pub(crate) fn routes(&self) -> impl Iterator<Item = &BoundRoute> {
-        self.routes.iter().filter_map(Entry::answer)
+        self.routes.values().flatten()
     }
 
     pub(crate) const fn guests(&self) -> &crate::proxy::Grants {
         &self.guests
     }
 
-    pub(crate) fn follow_routes<'a>(
-        &'a self,
-        transport: &'a str,
-        conversation: &'a Conversation,
-    ) -> impl Iterator<Item = &'a BoundRoute> {
-        self.routes
-            .iter()
-            .find(|entry| {
-                let (name, selector, _) = entry.selector();
-                name == transport && selector.matches(conversation)
-            })
-            .and_then(Entry::answer)
-            .into_iter()
-            .filter(move |route| route.supports_follow(conversation))
+    pub(crate) fn follow_route(
+        &self,
+        transport: &str,
+        conversation: &Conversation,
+    ) -> Option<&BoundRoute> {
+        self.land(transport, conversation, None)
+            .filter(|route| route.supports_follow(conversation))
     }
 
     pub(crate) fn has_persistent_memory(&self) -> bool {
@@ -290,43 +249,47 @@ impl RoutingTable {
             .iter()
             .map(|model| (model.name().to_owned(), Arc::new(model.clone())))
             .collect();
-        let mut routes = Vec::with_capacity(config.routes.len());
-        let mut problems = Vec::new();
-        let mut warnings = BTreeSet::new();
-        for (route_index, route) in config.routes.iter().enumerate() {
+        let mut routes = BTreeMap::new();
+        let mut connections = BTreeMap::new();
+        for path in config.origins.keys() {
+            if let Some(connection) = path.connection() {
+                connections.insert(connection.name().to_owned(), connection.clone());
+                routes.insert(path.clone(), None);
+            }
+        }
+        let (mut problems, mut warnings) = check_agents(config, catalog);
+        for route in &config.routes {
             let Some(agent) = catalog.agent(&route.agent) else {
-                problems.push(RouteProblem::UnknownAgent { route: route_index });
                 continue;
+            };
+            let source = |key: &str| {
+                config
+                    .origins
+                    .get(&route.path)
+                    .and_then(|keys| keys.get(key))
+                    .unwrap_or(&route.path)
             };
             let selected = match (&route.model, agent.spec.model_class.as_deref()) {
                 (Some(name), _) => by_name
                     .get(name)
-                    .ok_or(RouteProblem::UnknownModel { route: route_index })
+                    .ok_or_else(|| RouteProblem::UnknownModel {
+                        route: route.path.clone(),
+                    })
                     .map(Some),
                 (None, Some(class)) => {
-                    model_for_class(&by_name, route_index, &route.agent, class).map(Some)
+                    model_for_class(&by_name, route.path.clone(), &route.agent, class).map(Some)
                 }
                 (None, None) => Ok(None),
             };
             let model = match selected {
                 Ok(Some(model)) if agent.spec.enabled => model,
                 Ok(_) => {
-                    warnings.insert(if agent.spec.enabled {
-                        Warning::NoModel {
-                            route: route_index,
+                    if agent.spec.enabled {
+                        warnings.insert(FolderWarning::NoModel {
+                            folder: source("agent").clone(),
                             agent: route.agent.clone(),
-                        }
-                    } else {
-                        Warning::DisabledAgent {
-                            route: route_index,
-                            agent: route.agent.clone(),
-                        }
-                    });
-                    routes.push(Entry::Silent {
-                        transport: route.transport.clone(),
-                        conversation: route.conversation.clone(),
-                        subjects: route.subjects.clone(),
-                    });
+                        });
+                    }
                     continue;
                 }
                 Err(problem) => {
@@ -348,66 +311,71 @@ impl RoutingTable {
                         config.sessions.max_conversations,
                     ))),
                     None => {
-                        problems.push(RouteProblem::UnknownModel { route: route_index });
+                        problems.push(RouteProblem::UnknownModel {
+                            route: route.path.clone(),
+                        });
                         continue;
                     }
                 },
             };
             if let Some(summaries) = route.class_summaries() {
                 warnings.extend(summaries.doubts(
-                    route_index,
+                    source("memory.summaries"),
                     Some(model),
                     &config.metering,
                     config.memory.summaries.queue,
                 ));
             }
-            let (thread_models, listen_model) = match side_models(route_index, route, &by_name) {
+            let (thread_models, listen_model) = match side_models(route, &by_name) {
                 Ok(models) => models,
                 Err(problem) => {
                     problems.push(problem);
                     continue;
                 }
             };
-            routes.push(Entry::Serving(Box::new(BoundRoute {
-                thread_models: Arc::new(thread_models),
-                listen_model,
-                route_index,
-                transport: route.transport.clone(),
-                conversation: route.conversation.clone(),
-                subjects: route.subjects.clone(),
-                github_events: route.github_events.clone(),
-                agent: route.agent.clone(),
-                description: agent.spec.description.clone(),
-                model_class: agent.spec.model_class.clone(),
-                instructions: match (&config.system_instructions, &agent.spec.instructions) {
-                    (Some(shared), Some(agent)) => Some(format!("{shared}\n\n{agent}")),
-                    (shared, agent) => shared.as_ref().or(agent.as_ref()).cloned(),
-                },
-                private_prompt_overrides: config.private_prompt_overrides,
-                skills: Arc::from(catalog.agent_skills(&route.agent).to_vec()),
-                model: Arc::clone(model),
-                failover,
-                limits: PromptLimits {
-                    max_steps: route.limits.max_steps(),
-                    max_capability_calls: route.limits.max_capability_calls(),
-                },
-                max_duration: Some(route.limits.max_duration()),
-                script_timeout: route.limits.script_timeout(),
-                tool_output: Arc::clone(&route.tool_output),
-                background_job_max_runtime: route.limits.background_job_max_runtime(),
-                progress_detail: route.progress_detail,
-                steering: route.steering,
-                memory: route.memory,
-                memory_knobs: route.memory_knobs.clone(),
-                indicators: route.indicators.clone(),
-                follow: route.follow,
-                wake_on_thumbs_up: route.wake_on_thumbs_up,
-                trigger: route.trigger.clone(),
-            })));
+            routes.insert(
+                route.path.clone(),
+                Some(BoundRoute {
+                    thread_models: Arc::new(thread_models),
+                    listen_model,
+                    path: route.path.clone(),
+                    transport: route.transport.clone(),
+                    github_events: route.github_events.clone(),
+                    agent: route.agent.clone(),
+                    description: agent.spec.description.clone(),
+                    model_class: agent.spec.model_class.clone(),
+                    instructions: match (&config.system_instructions, &agent.spec.instructions) {
+                        (Some(shared), Some(agent)) => Some(format!("{shared}\n\n{agent}")),
+                        (shared, agent) => shared.as_ref().or(agent.as_ref()).cloned(),
+                    },
+                    private_prompt_overrides: config.private_prompt_overrides,
+                    skills: Arc::from(catalog.agent_skills(&route.agent).to_vec()),
+                    model: Arc::clone(model),
+                    failover,
+                    limits: PromptLimits {
+                        max_steps: route.limits.max_steps(),
+                        max_capability_calls: route.limits.max_capability_calls(),
+                    },
+                    max_duration: Some(route.limits.max_duration()),
+                    script_timeout: route.limits.script_timeout(),
+                    tool_output: Arc::clone(&route.tool_output),
+                    background_job_max_runtime: route.limits.background_job_max_runtime(),
+                    progress_detail: route.progress_detail,
+                    steering: route.steering,
+                    memory: route.memory,
+                    memory_knobs: route.memory_knobs.clone(),
+                    indicators: route.indicators.clone(),
+                    follow: route.follow,
+                    wake_on_thumbs_up: route.wake_on_thumbs_up,
+                    trigger: route.trigger.clone(),
+                }),
+            );
         }
         let mut table = Self {
             receives: Self::github_receipts(config),
             routes,
+            connections,
+            chat_ids: config.chat_ids.clone(),
             models: by_name,
             warnings,
             guests: crate::proxy::Grants::new(),
@@ -440,13 +408,11 @@ impl RoutingTable {
         self.routes()
             .filter(|route| route.binds(model))
             .any(|route| {
-                !baseline.routes().any(|old| {
-                    old.transport == route.transport
-                        && old.conversation == route.conversation
-                        && old.subjects == route.subjects
-                        && old.agent == route.agent
-                        && old.binds(model)
-                })
+                !baseline
+                    .routes
+                    .get(&route.path)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|old| old.agent == route.agent && old.binds(model))
             })
     }
 
@@ -465,11 +431,9 @@ impl RoutingTable {
         event: GithubEvent,
     ) -> Option<&BoundRoute> {
         self.find(transport, conversation, subject)
-            .map(|(_, route)| route)
             .filter(|route| route.lists(event))
     }
 
-    // A person can't name the repository's numeric id, so a route pinned to a subject still counts.
     pub(crate) fn hears(&self, repository: &RepoFullName, event: GithubEvent) -> bool {
         let Some((owner, _)) = repository.as_str().split_once('/') else {
             return false;
@@ -488,29 +452,14 @@ impl RoutingTable {
         else {
             return false;
         };
-        let mut answered = BTreeSet::new();
-        self.routes.iter().any(|entry| {
-            let (transport, selector, subjects) = entry.selector();
-            if self.receives.contains_key(transport)
-                || !selector.matches(&conversation)
-                || answered.contains(transport)
-            {
-                return false;
-            }
-            if subjects.is_none() {
-                answered.insert(transport);
-            }
-            entry
-                .answer()
-                .is_some_and(|route| route.lists(GithubEvent::WorkflowRun))
-        })
+        self.connections
+            .keys()
+            .filter(|transport| !self.receives.contains_key(*transport))
+            .filter_map(|transport| self.land(transport, &conversation, None))
+            .any(|route| route.lists(GithubEvent::WorkflowRun))
     }
 
     pub fn route(&self, message: &InboundMessage) -> Option<&BoundRoute> {
-        self.route_index(message).map(|(_, route)| route)
-    }
-
-    pub(crate) fn route_index(&self, message: &InboundMessage) -> Option<(usize, &BoundRoute)> {
         self.find(
             &message.transport,
             &message.conversation,
@@ -519,7 +468,7 @@ impl RoutingTable {
                 |origin| origin.destination.name(),
             ),
         )
-        .filter(|(_, route)| {
+        .filter(|route| {
             message
                 .reaction_agent()
                 .is_none_or(|agent| route.accepts_reaction(agent))
@@ -540,7 +489,6 @@ impl RoutingTable {
                 .as_ref()
                 .map_or_else(|| anchor.subject(), |origin| origin.destination.name()),
         )
-        .map(|(_, route)| route)
     }
 
     pub(crate) fn find(
@@ -548,15 +496,21 @@ impl RoutingTable {
         transport: &str,
         conversation: &Conversation,
         subject: &Subject,
-    ) -> Option<(usize, &BoundRoute)> {
-        let entry = self.routes.iter().find(|entry| {
-            let (name, selector, subjects) = entry.selector();
-            name == transport
-                && selector.matches(conversation)
-                && subjects.is_none_or(|subjects| subjects.contains(subject))
-        })?;
-        let route = entry.answer()?;
-        Some((route.route_index, route))
+    ) -> Option<&BoundRoute> {
+        self.land(transport, conversation, Some(subject))
+    }
+
+    fn land(
+        &self,
+        transport: &str,
+        conversation: &Conversation,
+        person: Option<&Subject>,
+    ) -> Option<&BoundRoute> {
+        self.chat_ids
+            .deepest(self.connections.get(transport)?, conversation, person)?
+            .upward()
+            .find_map(|path| self.routes.get(&path))?
+            .as_ref()
     }
 
     pub fn len(&self) -> usize {
@@ -564,11 +518,33 @@ impl RoutingTable {
     }
 }
 
+fn check_agents(
+    config: &ResolvedConfig,
+    catalog: &LocalCatalog,
+) -> (Vec<RouteProblem>, BTreeSet<FolderWarning>) {
+    let mut problems = Vec::new();
+    let mut warnings = BTreeSet::new();
+    for (path, id) in &config.agents {
+        match catalog.agent(id) {
+            None => problems.push(RouteProblem::UnknownAgent {
+                route: path.clone(),
+            }),
+            Some(agent) if !agent.spec.enabled => {
+                warnings.insert(FolderWarning::DisabledAgent {
+                    folder: path.clone(),
+                    agent: id.clone(),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    (problems, warnings)
+}
 type NamedModels = BTreeMap<String, Arc<ModelConfig>>;
 
 fn model_for_class<'a>(
     models: &'a NamedModels,
-    route: usize,
+    route: FolderPath,
     agent: &AgentId,
     class: &str,
 ) -> Result<&'a Arc<ModelConfig>, RouteProblem> {
@@ -584,7 +560,7 @@ fn model_for_class<'a>(
         }),
         [model] => Ok(*model),
         _ => Err(RouteProblem::AmbiguousModelClass {
-            route,
+            route: Box::new(route),
             agent: agent.to_string(),
             class: class.to_owned(),
             models: matches
@@ -596,7 +572,6 @@ fn model_for_class<'a>(
 }
 
 fn side_models(
-    route_index: usize,
     route: &ResolvedRoute,
     by_name: &NamedModels,
 ) -> Result<(NamedModels, Option<Arc<ModelConfig>>), RouteProblem> {
@@ -604,7 +579,9 @@ fn side_models(
         by_name
             .get(name)
             .cloned()
-            .ok_or(RouteProblem::UnknownModel { route: route_index })
+            .ok_or_else(|| RouteProblem::UnknownModel {
+                route: route.path.clone(),
+            })
     };
     let thread_models = route
         .thread_models
@@ -625,23 +602,23 @@ pub struct RouteError {
 pub enum RouteProblem {
     #[error(transparent)]
     Proxy(crate::proxy::ProxyProblem),
-    #[error("routes[{route}] names an agent which is not in the catalog")]
-    UnknownAgent { route: usize },
-    #[error("routes[{route}] names a model which is not configured")]
-    UnknownModel { route: usize },
+    #[error("{route} names an agent which is not in the catalog")]
+    UnknownAgent { route: FolderPath },
+    #[error("{route} names a model which is not configured")]
+    UnknownModel { route: FolderPath },
     #[error(
-        "routes[{route}]: agent {agent:?} needs model class {class:?}, which no configured model offers"
+        "{route}: agent {agent:?} needs model class {class:?}, which no configured model offers"
     )]
     NoModelForClass {
-        route: usize,
+        route: FolderPath,
         agent: String,
         class: String,
     },
     #[error(
-        "routes[{route}]: agent {agent:?} requests class {class:?} offered by {models:?}. Set model on the route"
+        "{route}: agent {agent:?} requests class {class:?} offered by {models:?}. Set model on the folder"
     )]
     AmbiguousModelClass {
-        route: usize,
+        route: Box<FolderPath>,
         agent: String,
         class: String,
         models: Vec<String>,

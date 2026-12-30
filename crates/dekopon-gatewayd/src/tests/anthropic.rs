@@ -124,7 +124,7 @@ async fn tool_turn() {
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let mut settings = document(directory.path());
     settings["models"] = json!({"direct": config()});
-    settings["routes"][0]["model"] = json!("direct");
+    settings["routes"]["/fauxlack/dev/dm"]["model"] = json!("direct");
     let mut route = failover::chain(settings);
     assert!(route.model.accepts_images());
     let reserve = route.model.output_reserve().0;
@@ -291,8 +291,9 @@ async fn anthropic_low_credit_continues_the_same_turn_on_the_next_model() {
     settings["models"]["local-qwen"]["endpoint"] = json!(format!("{}/v1", second.url()));
     settings["models"]["local-qwen"]["stream"] = json!(false);
     settings["models"]["direct"] = config();
-    settings["routes"][0]["failover"] = json!([{"model":"direct"},{"model":"local-qwen"}]);
-    settings["routes"][0]["failoverSticky"] = json!("conversation");
+    settings["routes"]["/fauxlack/dev/dm"]["failover"] =
+        json!([{"model":"direct"},{"model":"local-qwen"}]);
+    settings["routes"]["/fauxlack/dev/dm"]["failoverSticky"] = json!("conversation");
     let route = failover::chain(settings);
     let models = Models::new(&route.model, &first, |_| Some("fixture-anthropic".into()));
     let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
@@ -323,8 +324,9 @@ async fn anthropic_as_a_fallback_receives_journaled_tool_arguments_as_objects() 
     let mut settings = document(directory.path());
     settings["models"]["local-qwen"]["endpoint"] = json!(format!("{}/v1", first.url()));
     settings["models"]["direct"] = config();
-    settings["routes"][0]["failover"] = json!([{"model":"local-qwen"},{"model":"direct"}]);
-    settings["routes"][0]["failoverSticky"] = json!("conversation");
+    settings["routes"]["/fauxlack/dev/dm"]["failover"] =
+        json!([{"model":"local-qwen"},{"model":"direct"}]);
+    settings["routes"]["/fauxlack/dev/dm"]["failoverSticky"] = json!("conversation");
     let mut route = failover::chain(settings);
     let window = window();
     route.memory = MemoryPolicy::Persistent(window);

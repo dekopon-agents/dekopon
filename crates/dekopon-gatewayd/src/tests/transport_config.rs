@@ -9,7 +9,8 @@ async fn removed_progress_settings_refuse_startup() {
         "name": "workspace-slack", "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"
     });
-    document["routes"][0]["transport"] = slack["name"].clone();
+    document["routes"] =
+        json!({"/slack/workspace-slack/dm": document["routes"]["/fauxlack/dev/dm"]});
     document["transports"][0] = slack.clone();
     let config = load(directory.path(), &document).await.unwrap();
     for resolved in config.routes[0].indicators.values() {
@@ -39,7 +40,7 @@ async fn removed_progress_settings_refuse_startup() {
         if key == "experience" {
             transport[key] = value;
         } else {
-            transport["indicators"] = json!({key:value});
+            document["routes"]["/slack/workspace-slack/dm"]["indicators"] = json!({key:value});
         }
         document["transports"][0] = transport;
         let error = load(directory.path(), &document).await.expect_err(&reason);

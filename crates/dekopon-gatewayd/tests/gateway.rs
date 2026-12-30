@@ -148,11 +148,7 @@ fn gateway_config_with(
                 "name": "dev",
                 "kind": "fauxlack",
                 "server": "acme",
-                "bot": "udekopon",
-                "indicators": {
-                    "reaction": {"working": "on", "seen": "on"},
-                    "stream": stream
-                }
+                "bot":"udekopon"
             }
         ],
         "fauxlack": {"socketPath": directory.join(SOCKET), "servers": team["servers"]},
@@ -164,14 +160,13 @@ fn gateway_config_with(
             "timeoutMs": 30_000,
             "classes": ["reasoning"]
         }},
-        "routes": [{
-            "transport": "dev",
-            "conversation": {"kind": ["directMessage"]},
+        "routes": {"/fauxlack/dev/dm":{
+            "indicators":{"reaction":{"working":"on","seen":"on"},"stream":stream},
             "agent": AGENT,
             "limits": {"maxSteps": 4, "maxCapabilityCalls": 4},
             "progressDetail": progress_detail,
             "memory": {"mode": "persistent"}
-        }],
+        }},
         "sessions": {"maxConcurrent": 2},
         "shutdownGraceMs": 30_000
     })
@@ -741,7 +736,7 @@ async fn boot_any_kind(responses: Vec<Value>) -> Fixture {
         "plain",
         true,
         &Timing {
-            route_conversation: Some(json!({"kind": "any"})),
+            all_chats: true,
             ..Timing::default()
         },
     )
@@ -793,7 +788,7 @@ struct Timing {
     asset_grant: Option<dekopon_capability::AssetConstraints>,
     jobs: bool,
     spawn_provider: Option<PathBuf>,
-    route_conversation: Option<Value>,
+    all_chats: bool,
     grant_progress: Option<bool>,
     fetch_host: Option<String>,
     script_timeout_ms: Option<u64>,
@@ -1097,13 +1092,13 @@ async fn boot_with(
     let gateway_path = directory.path().join("dekopon-gatewayd.json");
     let mut config = gateway_config_with(directory.path(), uid, &endpoint, progress_detail, stream);
     if let Some(steering) = timing.steering {
-        config["routes"][0]["steering"] = json!(steering);
+        config["routes"]["/fauxlack/dev/dm"]["steering"] = json!(steering);
     }
     if let Some(grace) = timing.shutdown_grace_ms {
         config["shutdownGraceMs"] = json!(grace);
     }
-    if let Some(conversation) = &timing.route_conversation {
-        config["routes"][0]["conversation"] = conversation.clone();
+    if timing.all_chats {
+        config["routes"] = json!({"/fauxlack/dev": config["routes"]["/fauxlack/dev/dm"]});
     }
     if let Some(max_concurrent) = timing.max_concurrent_sessions {
         config["sessions"]["maxConcurrent"] = json!(max_concurrent);
@@ -1120,7 +1115,7 @@ async fn boot_with(
     if !timing.fauxlack_servers.is_empty() {
         fauxlack::configure_gateway(&mut config, &timing.fauxlack_servers);
         if timing.fauxlack_memory {
-            for route in config["routes"].as_array_mut().unwrap() {
+            for route in config["routes"].as_object_mut().unwrap().values_mut() {
                 route["memory"] = json!({"mode":"persistent"});
             }
         }
@@ -1134,7 +1129,9 @@ async fn boot_with(
             config["sessions"]["wakes"]["minWatchIntervalMs"] = json!(4_000);
         }
     }
-    configure_limits(&mut config["routes"][0], timing);
+    for route in config["routes"].as_object_mut().unwrap().values_mut() {
+        configure_limits(route, timing);
+    }
     write_owner_only(
         &gateway_path,
         &serde_json::to_vec(&config).expect("gateway config serializes"),
@@ -1766,6 +1763,7 @@ async fn a_healthy_chat_outlives_a_refused_peer_and_a_refused_chat_alone_exits_n
     drop(child);
 
     config["transports"] = json!([slack("dev")]);
+    config["routes"] = json!({"/slack/dev/dm":config["routes"]["/fauxlack/dev/dm"]});
     write_owner_only(
         &path,
         &serde_json::to_vec(&config).expect("config serializes"),
@@ -1817,7 +1815,7 @@ fn configure_store(directory: &Path, config: &mut Value) {
     config["sessions"]["durable"] = json!({"path": state.join("state.sqlite")});
     config["sessions"]["memory"] = json!({"path": directory.join("journal")});
     config["sessions"]["assets"] = json!({"path": directory.join("assets")});
-    for route in config["routes"].as_array_mut().unwrap() {
+    for route in config["routes"].as_object_mut().unwrap().values_mut() {
         route["memory"] = json!({"mode": "persistent", "summaries": "off"});
     }
     fs::create_dir_all(&state).unwrap();

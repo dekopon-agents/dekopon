@@ -1429,7 +1429,7 @@ async fn configured_windows_cut_the_script_and_spool_only_when_requested() {
         json!("last"),
         json!({"strategy":"codex","budget":{"tokens":2000},"keep":{"head":{"tokens":1000},"tail":{"tokens":1000}},"spool":false})
     ].into_iter().enumerate() {
-        input["routes"][0]["limits"] = json!({"toolOutput":choice});
+        input["routes"]["/fauxlack/dev/dm"]["limits"] = json!({"toolOutput":choice});
         let config = load(dir.path(),&input).await.unwrap();
         let (tool,copies) = with_output(Workspace::Writes,LINES,Arc::clone(&config.routes[0].tool_output)).await;
         let (preview,receipt) = tool.split_once("\n[incomplete: 102,400 bytes, 3,000 lines; ").unwrap();

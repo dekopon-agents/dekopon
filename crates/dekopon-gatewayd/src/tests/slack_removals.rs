@@ -237,7 +237,7 @@ fn begin(
             channel: channel.to_owned(),
             thread_ts: Some(ROOT.to_owned()),
         },
-        transport: "scientist-slack".to_owned(),
+        transport: "workspace-slack".to_owned(),
         detail: ProgressDetail::Plain,
         settings: LivenessSettings {
             working: WorkingReaction::On,

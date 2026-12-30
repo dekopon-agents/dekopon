@@ -4009,7 +4009,7 @@ async fn a_thread_reply_recalls_its_stopped_channel_root() {
     let model = InterruptibleModel::new([answer("recalled")]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
     let mut route = persistent_route(model_config(), window());
-    route.conversation.kind = ConversationKindMatch::Any;
+    route.path = "/slack/dev".parse().unwrap();
     let root = threaded(ConversationKind::Channel, ROOT, "summarize the report");
     stop_first_turn(&runner, &route, root, model.wait_until_entered())
         .await
@@ -4032,7 +4032,7 @@ async fn a_thread_reply_recalls_its_channel_root_that_ran_out_of_time() {
     let (broker, _) = stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
     let mut runner = journaled_runner(broker, Arc::new(ModelScript::forbidden()), journal.path());
     let mut route = persistent_route(model_config(), window());
-    route.conversation.kind = ConversationKindMatch::Any;
+    route.path = "/slack/dev".parse().unwrap();
     route.max_duration = Some(Duration::from_secs(30));
     let driver = Arc::new(RecordingDriver::default());
     let (model, session) = begin_parked_turn(

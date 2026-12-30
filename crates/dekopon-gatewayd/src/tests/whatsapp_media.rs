@@ -468,7 +468,7 @@ async fn an_unsupported_whatsapp_message_gets_one_refusal_only_when_routed() {
                 "callbackPath": "/wa", "wabaId": "123", "phoneNumberId": "456",
                 "graphApiVersion": "v25.0"
             });
-            doc["routes"][0]["transport"] = json!("wa");
+            doc["routes"] = json!({"/whatsapp/wa/dm": doc["routes"]["/fauxlack/dev/dm"]});
             let routes = if routed {
                 let config = resolved(directory.path(), &doc).await;
                 Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap())

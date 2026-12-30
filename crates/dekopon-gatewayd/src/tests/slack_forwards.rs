@@ -22,10 +22,9 @@ async fn the_captured_late_forward_sequence_reaches_one_turn_through_the_serving
         .expect("connected Slack transport");
     let directory = temporary();
     let mut doc = document(directory.path());
-    doc["routes"][0]["transport"] = json!("scientist-slack");
-    doc["routes"][0]["conversation"] = json!({"kind": ["directMessage"]});
-    doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
-    doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
+    doc["routes"] = json!({"/slack/workspace-slack/dm": doc["routes"]["/fauxlack/dev/dm"]});
+    doc["routes"]["/slack/workspace-slack/dm"]["memory"] = json!({"mode": "oneShot"});
+    doc["transports"][0] = json!({"name": "workspace-slack", "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
     let config = resolved(directory.path(), &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
     let (broker, _observed) =
@@ -39,7 +38,7 @@ async fn the_captured_late_forward_sequence_reaches_one_turn_through_the_serving
     let driver = Arc::new(RecordingDriver::default());
     let mut drivers: BTreeMap<String, Arc<dyn ChatDriver>> = BTreeMap::new();
     drivers.insert(
-        "scientist-slack".into(),
+        "workspace-slack".into(),
         Arc::clone(&driver) as Arc<dyn ChatDriver>,
     );
     let (sender, receiver) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 4);

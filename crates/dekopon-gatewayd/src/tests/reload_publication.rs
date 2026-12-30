@@ -94,7 +94,7 @@ async fn gateway_publishes_its_change_beside_the_active_broker_generation() {
         let published = observed && (gateway_edit || !same_broker_digest);
         let root = catalog_root();
         let mut document = document(root.path());
-        document["routes"][0]["steering"] = json!("abort");
+        document["routes"]["/fauxlack/dev/dm"]["steering"] = json!("abort");
         document["broker"]["serverUid"] = json!(crate::current_uid());
         let path = write_config(root.path(), &document);
         let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
@@ -117,7 +117,7 @@ async fn gateway_publishes_its_change_beside_the_active_broker_generation() {
         let runner = runner(candidate.config.broker.clone(), ModelScript::forbidden(), 4);
         let mut gateway = reloading_gateway(runner, path.clone(), candidate, BTreeMap::new());
         if gateway_edit {
-            document["routes"][0]["steering"] = json!("boundary");
+            document["routes"]["/fauxlack/dev/dm"]["steering"] = json!("boundary");
             document["stopWords"] = json!(["halt"]);
             write_config(root.path(), &document);
         }
@@ -259,7 +259,7 @@ async fn dispatched_message_starts_on_its_captured_generation_after_route_remova
     drivers.insert("dev".to_owned(), Arc::new(RecordingDriver::default()));
     let mut gateway = reloading_gateway(runner, path.clone(), candidate, drivers);
     let dispatched = gateway.generation_for_test();
-    document["routes"][0]["conversation"]["kind"] = json!(["channel"]);
+    document["routes"] = json!({"/fauxlack/dev/channel": document["routes"]["/fauxlack/dev/dm"]});
     write_config(root.path(), &document);
     reconcile_to_observe(&mut gateway, &mut broker).await;
     assert!(gateway.route_for_test(&message("not routed now")).is_none());
@@ -325,7 +325,9 @@ async fn yaml_mapping_key_order_does_not_publish_a_new_gateway_generation() {
     let root_mapping = config.as_mapping_mut().unwrap();
     let version = root_mapping.remove("apiVersion").unwrap();
     root_mapping.insert("apiVersion".into(), version);
-    let route = config["routes"][0].as_mapping_mut().unwrap();
+    let route = config["routes"]["/fauxlack/dev/dm"]
+        .as_mapping_mut()
+        .unwrap();
     let agent = route.remove("agent").unwrap();
     route.insert("agent".into(), agent);
     fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
@@ -380,7 +382,7 @@ async fn every_agent_in_one_catalog_file_is_served_and_reloaded() {
     fs::write(&catalog, format!("{first}---\n{second}")).unwrap();
     let mut document = document(root.path());
     document["broker"]["serverUid"] = json!(crate::current_uid());
-    document["routes"][0]["agent"] = json!("second");
+    document["routes"]["/fauxlack/dev/dm"]["agent"] = json!("second");
     let path = write_config(root.path(), &document);
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
     let unchanged = || ResponseEnvelope {
@@ -535,7 +537,7 @@ async fn each_daemon_applies_its_own_half_while_the_other_refuses_a_bad_edit() {
         gateway.route_for_test(&message("now")).unwrap().steering
     };
 
-    config["routes"][0]["steering"] = json!("boundary");
+    config["routes"]["/fauxlack/dev/dm"]["steering"] = json!("boundary");
     write_config(root.path(), &config);
     publish_file(&policy, b"permit(principal, action, resource");
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -565,7 +567,7 @@ async fn each_daemon_applies_its_own_half_while_the_other_refuses_a_bad_edit() {
     let mut expected = inspect().await;
     assert_eq!(expected.broker, granted.files);
 
-    config["routes"][0]["agent"] = json!("unknown-agent");
+    config["routes"]["/fauxlack/dev/dm"]["agent"] = json!("unknown-agent");
     write_config(root.path(), &config);
     gateway.reconcile().await;
     assert_eq!(count("dekopon_gatewayd", "gateway.reload.refused"), 1);
@@ -586,7 +588,7 @@ async fn each_daemon_applies_its_own_half_while_the_other_refuses_a_bad_edit() {
     assert_eq!(steering(&gateway), crate::config::Steering::Boundary);
     assert_eq!(call("grant-removed").await, InvocationOutcome::Denied);
 
-    config["routes"][0]["agent"] = json!("reviewer");
+    config["routes"]["/fauxlack/dev/dm"]["agent"] = json!("reviewer");
     write_config(root.path(), &config);
     gateway.reconcile().await;
     assert_ne!(gateway.digest_for_test(), held);

@@ -120,7 +120,8 @@ an agent that answers direct messages. Keep durable storage for catch-up.
    address, `app.slack.com/client/T…/C…`, for the workspace and the channel. A route that names a
    channel covers its threads.
 
-Reinstall the app in each workspace whenever you change its scopes and check **Event Subscriptions**.
+Check every installation before upgrading, since routes now cover every workspace on the app.
+Reinstall after scope changes and check **Event Subscriptions**.
 A reinstall can keep earlier grants, so call `auth.test` and check `team_id` and the
 [`x-oauth-scopes` header](https://docs.slack.dev/authentication/installing-with-oauth/).
 For canvases, bind a login to the [Slack provider](https://github.com/dekopon-agents/dekopon-provider-slack#readme)

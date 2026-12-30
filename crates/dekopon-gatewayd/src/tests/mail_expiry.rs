@@ -44,7 +44,7 @@ impl Settings {
     }
 
     fn route_to(&mut self, agent: &str) -> PathBuf {
-        self.document["routes"][0]["agent"] = json!(agent);
+        self.document["routes"]["/fauxlack/dev/dm"]["agent"] = json!(agent);
         write_config(self.root.path(), &self.document)
     }
 

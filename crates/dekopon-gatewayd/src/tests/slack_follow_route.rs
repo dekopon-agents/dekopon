@@ -69,7 +69,7 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
             Arc::clone(&fixture.routes),
             Arc::default(),
             Arc::new(BTreeMap::from([(
-                "scientist-slack".to_owned(),
+                "workspace-slack".to_owned(),
                 Arc::clone(&driver) as Arc<dyn ChatDriver>,
             )])),
             Arc::default(),
@@ -128,7 +128,7 @@ fn follow_gateway(
         Arc::clone(&fixture.routes),
         Arc::default(),
         Arc::new(BTreeMap::from([(
-            "scientist-slack".to_owned(),
+            "workspace-slack".to_owned(),
             Arc::clone(driver) as Arc<dyn ChatDriver>,
         )])),
         Arc::default(),

@@ -74,7 +74,12 @@ async fn a_slack_mention_resumes_with_authorized_stay_and_survives_restart() {
     let home = follow_home(&message);
     let invoker = crate::follow::FollowInvoker::new(
         leg,
-        Some((Arc::clone(&table), key.clone(), home.clone(), 0)),
+        Some((
+            Arc::clone(&table),
+            key.clone(),
+            home.clone(),
+            "/slack/dev/channel".parse().unwrap(),
+        )),
     );
     let pending = invoker.pending_follows();
     let result = tokio::task::spawn_blocking(move || {

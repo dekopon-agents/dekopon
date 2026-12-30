@@ -187,9 +187,9 @@ async fn start_broker(
 
 async fn invited_group(directory: &Path) -> (CurrentGeneration, Arc<FollowTable>, String) {
     let mut doc = document(directory);
-    doc["routes"][0]["transport"] = json!(TRANSPORT);
-    doc["routes"][0]["conversation"] = json!({"kind": ["groupDirectMessage"]});
-    doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
+    doc["routes"] =
+        json!({(format!("/slack/{TRANSPORT}/group")): doc["routes"]["/fauxlack/dev/dm"]});
+    doc["routes"][format!("/slack/{TRANSPORT}/group")]["memory"] = json!({"mode": "oneShot"});
     doc["transports"][0] = json!({"name": TRANSPORT, "kind": "slackSocketMode",
         "appTokenEnv": "APP", "botTokenEnv": "BOT"});
     doc["sessions"] = json!({"memory": {"path": directory.join("journal")},

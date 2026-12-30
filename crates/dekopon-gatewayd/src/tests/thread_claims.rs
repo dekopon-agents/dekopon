@@ -13,7 +13,7 @@ async fn a_freshly_authorized_agent_message_claims_its_exact_sender_thread() {
         .expect("fixture owns its runner")
         .thread_ownership
         .insert(
-            "scientist-slack".to_owned(),
+            "workspace-slack".to_owned(),
             Arc::clone(&ownership) as Arc<dyn ThreadOwnership>,
         );
     let message = owned_slack_message("<@u0botbot> help", false);
@@ -49,7 +49,7 @@ async fn a_revoked_sender_loses_owned_thread_continuation() {
         .expect("fixture owns its runner")
         .thread_ownership
         .insert(
-            "scientist-slack".to_owned(),
+            "workspace-slack".to_owned(),
             Arc::clone(&ownership) as Arc<dyn ThreadOwnership>,
         );
     let message = owned_slack_message("anything else?", true);

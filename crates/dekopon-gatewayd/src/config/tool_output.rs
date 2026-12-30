@@ -55,7 +55,7 @@ pub enum Problem {
 
 struct Check<'a> {
     name: &'a str,
-    route: Option<usize>,
+    route: Option<&'a dekopon_broker_protocol::FolderPath>,
     problems: &'a mut Vec<ConfigProblem>,
 }
 
@@ -63,7 +63,7 @@ impl Check<'_> {
     fn error(&mut self, field: &str, problem: Problem) {
         self.problems.push(ConfigProblem::ToolOutput {
             strategy: self.name.to_owned(),
-            route: self.route,
+            route: self.route.map(ToString::to_string),
             field: field.to_owned(),
             problem,
         });
@@ -281,7 +281,7 @@ impl Strategies {
 
     pub(super) fn route(
         &self,
-        index: usize,
+        index: &dekopon_broker_protocol::FolderPath,
         limits: &mut super::RouteLimits,
         problems: &mut Vec<ConfigProblem>,
     ) -> Arc<Strategy> {

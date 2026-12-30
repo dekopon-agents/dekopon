@@ -23,7 +23,6 @@ models:
     timeoutMs: 120000
     classes: [reasoning]
 routes:
-  - transport: support-whatsapp
-    conversation: { kind: [directMessage] }
+  /whatsapp/support-whatsapp/dm:
     agent: image-editor
     # A handle-aware image provider attaches; a separately granted asset.send delivers PNG/JPEG.

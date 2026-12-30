@@ -523,7 +523,7 @@ impl ConversationStore {
 
     pub(crate) fn route_cache_key(&self, route: &BoundRoute) -> String {
         self.cache_keys
-            .for_route(&route.agent, &route.transport, route.route_index)
+            .for_route(&route.agent, &route.transport, &route.path)
     }
 
     #[cfg(test)]

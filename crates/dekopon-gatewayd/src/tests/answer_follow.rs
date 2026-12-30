@@ -276,10 +276,9 @@ impl Room {
     ) -> Self {
         let slack_itself = uploads.is_some();
         let mut doc = document(directory);
-        doc["routes"][0]["transport"] = json!("scientist-slack");
-        doc["routes"][0]["conversation"] = json!({"kind": "any"});
-        doc["routes"][0]["memory"] = json!({"mode": "persistent"});
-        doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode",
+        doc["routes"] = json!({"/slack/workspace-slack": doc["routes"]["/fauxlack/dev/dm"]});
+        doc["routes"]["/slack/workspace-slack"]["memory"] = json!({"mode": "persistent"});
+        doc["transports"][0] = json!({"name": "workspace-slack", "kind": "slackSocketMode",
             "appTokenEnv": "APP", "botTokenEnv": "BOT"});
         doc["sessions"] = json!({"memory": {"path": directory.join("journal")},
             "assets": {"path": directory.join("assets")},
@@ -322,7 +321,7 @@ impl Room {
         if let Some(ownership) = transport.thread_ownership() {
             runner
                 .thread_ownership
-                .insert("scientist-slack".to_owned(), ownership);
+                .insert("workspace-slack".to_owned(), ownership);
         }
         let runner = Arc::new(runner);
         let driver = Arc::new(RoomDriver::default());
@@ -334,8 +333,8 @@ impl Room {
         let gateway = Gateway::serving(
             Arc::clone(&runner),
             generation,
-            Arc::new(BTreeMap::from([("scientist-slack".to_owned(), identity)])),
-            Arc::new(BTreeMap::from([("scientist-slack".to_owned(), chat)])),
+            Arc::new(BTreeMap::from([("workspace-slack".to_owned(), identity)])),
+            Arc::new(BTreeMap::from([("workspace-slack".to_owned(), chat)])),
         );
         Self {
             _broker: broker_directory,
@@ -1795,7 +1794,12 @@ async fn a_stop_that_lands_while_follow_stay_runs_wins() {
     let turn = gate.invites(&tag, &admission.cancellation());
     let invoker = crate::follow::FollowInvoker::new(
         StopsWhileItRuns(gate.clone(), tag),
-        Some((Arc::clone(&table), key.clone(), FollowHome::Memory, 0)),
+        Some((
+            Arc::clone(&table),
+            key.clone(),
+            FollowHome::Memory,
+            "/slack/dev/channel".parse().unwrap(),
+        )),
     )
     .in_turn(turn);
     let result = tokio::task::spawn_blocking(move || {

@@ -23,8 +23,7 @@ models:
     timeoutMs: 120000
     classes: [reasoning]
 routes:
-  - transport: pretend
-    conversation: {kind: [directMessage]}
+  /fauxlack/pretend/dm:
     agent: starter
     memory: {mode: persistent}
 sessions:

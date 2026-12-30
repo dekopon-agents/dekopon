@@ -48,11 +48,8 @@ async fn enabled_routes(directory: &Path) -> Arc<RoutingTable> {
 
 pub(super) fn reaction_document(directory: &Path, memory: Value) -> Value {
     let mut doc = document(directory);
-    doc["transports"][0] = json!({"name":"scientist-slack","kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"});
-    doc["routes"][0] = json!({
-        "transport":"scientist-slack", "conversation":{"kind":"any"},
-        "agent":"reviewer", "wakeOnThumbsUp":true, "memory":memory
-    });
+    doc["transports"][0] = json!({"name":"workspace-slack","kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"});
+    doc["routes"] = json!({"/slack/workspace-slack":{"agent":"reviewer","wakeOnThumbsUp":true,"memory":memory}});
     doc["sessions"] = json!({"memory":{"path":directory.join("journal")},
         "assets":{"path":directory.join("assets")}});
     doc
@@ -108,7 +105,7 @@ async fn thumbs_up_revisits_only_the_selected_answer_once_as_the_reactor() {
     ]);
     let running = runner(broker, Arc::clone(&models), 4);
     let mut dispatcher = Dispatcher::new(&running, &routes).with_drivers(BTreeMap::from([(
-        "scientist-slack".into(),
+        "workspace-slack".into(),
         transport.driver(),
     )]));
     for _ in 0..2 {
@@ -282,11 +279,11 @@ async fn a_thumbs_up_on_a_deleted_answer_starts_no_turn() {
 async fn non_slack_routes_report_every_unsupported_reaction_wake() {
     let directory = temporary();
     let mut doc = document(directory.path());
-    doc["routes"][0]["wakeOnThumbsUp"] = json!(true);
-    doc["routes"] = json!([doc["routes"][0], doc["routes"][0]]);
+    doc["routes"]["/fauxlack/dev/dm"]["wakeOnThumbsUp"] = json!(true);
+    doc["routes"]["/fauxlack/dev/channel"] = doc["routes"]["/fauxlack/dev/dm"].clone();
     let config = load(directory.path(), &doc).await.unwrap();
     for index in [0, 1] {
-        assert!(config.warnings.iter().any(|warning| matches!(warning, crate::Warning::Unused {route,key:"wakeOnThumbsUp",..} if *route == index)));
+        assert!(config.warnings.iter().any(|warning|matches!(warning,crate::FolderWarning::Unused{folder,key:"wakeOnThumbsUp",..} if folder==&config.routes[index].path)));
         assert!(!config.routes[index].wake_on_thumbs_up);
     }
 }

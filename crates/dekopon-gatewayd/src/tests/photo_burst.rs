@@ -26,7 +26,7 @@ async fn whatsapp_routes(directory: &Path) -> Arc<RoutingTable> {
         "verifyTokenEnv": "VERIFY", "accessTokenEnv": "ACCESS", "bind": "127.0.0.1:9080",
         "callbackPath": "/wa", "wabaId": "123", "phoneNumberId": "456", "graphApiVersion": "v25.0"
     });
-    doc["routes"][0]["transport"] = json!("wa");
+    doc["routes"] = json!({"/whatsapp/wa/dm": doc["routes"]["/fauxlack/dev/dm"]});
     doc["models"]["local-qwen"]["modalities"] = json!(["image"]);
     let config = resolved(directory, &doc).await;
     Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap())

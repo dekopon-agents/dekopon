@@ -43,10 +43,9 @@ async fn shown_and_inspected(place: Place) -> [Value; 2] {
     } else {
         json!({"name":"dev", "kind":"slackSocketMode", "appTokenEnv":"APP", "botTokenEnv":"BOT"})
     };
-    config["routes"][0] = json!({
-        "transport":"dev", "conversation":{"kind":"any"}, "agent":"reviewer",
-        "wakeOnThumbsUp":place.wakes, "memory":{"mode":"oneShot"}
-    });
+    config["routes"] = json!({(format!("/{}/dev",place.kind)):{"agent":"reviewer",
+            "wakeOnThumbsUp":place.wakes, "memory":{"mode":"oneShot"}
+    }});
     config["sessions"] =
         json!({"memory":{"path":root.join("journal")}, "assets":{"path":root.join("assets")}});
     let config = resolved(root, &config).await;

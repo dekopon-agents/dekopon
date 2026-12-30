@@ -24,13 +24,13 @@ impl SlackFollowFixture {
     pub(crate) async fn with_pull_request_links(enabled: bool) -> Self {
         let directory = temporary();
         let mut doc = document(directory.path());
-        doc["routes"][0]["transport"] = json!("scientist-slack");
-        doc["routes"][0]["conversation"] = json!({"kind": ["channel"]});
+        doc["routes"] =
+            json!({"/slack/workspace-slack/channel": doc["routes"]["/fauxlack/dev/dm"]});
         if enabled {
-            doc["routes"][0]["trigger"] = json!({"match": r"https://github\.com/[^/]+/[^/]+/pull/[0-9]+", "instructions": "Review the linked PR."});
+            doc["routes"]["/slack/workspace-slack/channel"]["trigger"] = json!({"match": r"https://github\.com/[^/]+/[^/]+/pull/[0-9]+", "instructions": "Review the linked PR."});
         }
-        doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
-        doc["transports"][0] = json!({"name": "scientist-slack", "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
+        doc["routes"]["/slack/workspace-slack/channel"]["memory"] = json!({"mode": "oneShot"});
+        doc["transports"][0] = json!({"name": "workspace-slack", "kind": "slackSocketMode", "appTokenEnv": "APP", "botTokenEnv": "BOT"});
         doc["sessions"] = json!({"memory": {"path": directory.path().join("journal")}, "assets": {"path": directory.path().join("assets")}});
         let config = resolved(directory.path(), &doc).await;
         let routes =

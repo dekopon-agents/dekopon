@@ -3238,8 +3238,8 @@ pub(crate) mod tests {
         job.jobs.thread_owner.shutdown().await;
 
         let mut document = crate::tests::document(directory.path());
-        document["routes"][0]["agent"] = serde_json::json!("writer");
-        document["routes"][0]["memory"] =
+        document["routes"]["/fauxlack/dev/dm"]["agent"] = serde_json::json!("writer");
+        document["routes"]["/fauxlack/dev/dm"]["memory"] =
             serde_json::json!({"mode": "persistent", "summaries": "off"});
         document["sessions"] = serde_json::json!({"memory":{"path":directory.path().join("journal")},"assets":{"path":directory.path().join("assets")}});
         let config = crate::tests::resolved(directory.path(), &document).await;

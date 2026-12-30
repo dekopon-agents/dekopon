@@ -6,11 +6,11 @@ use tokio::io::{AsyncWriteExt as _, duplex};
 
 use super::{
     Attestation, BrokerRequest, BrokerResponse, ChatScopeClaim, ChatTransportKind,
-    ComponentFailure, Conversation, ConversationKind, ConversationKindMatch, ConversationMatch,
-    ConversationMatchProblem, DeliveryIdentity, FrameLimits, InvocationOutcome, InvocationRequest,
-    InvocationResult, OpenMemory, PROTOCOL_VERSION, ProtocolError, ProtocolVersion,
-    ProviderFailureDetail, RequestEnvelope, ResponseEnvelope, RetiredWorkspace, RouteKind,
-    RunOutcome, StorageAccess, TraceParent, TraceParentError, Trigger, read_frame, write_frame,
+    ComponentFailure, Conversation, ConversationKind, DeliveryIdentity, FrameLimits,
+    InvocationOutcome, InvocationRequest, InvocationResult, OpenMemory, PROTOCOL_VERSION,
+    ProtocolError, ProtocolVersion, ProviderFailureDetail, RequestEnvelope, ResponseEnvelope,
+    RetiredWorkspace, RunOutcome, StorageAccess, TraceParent, TraceParentError, Trigger,
+    read_frame, write_frame,
 };
 
 #[tokio::test]
@@ -1423,189 +1423,6 @@ fn the_api_channel_is_the_thread_only_where_a_thread_is_a_channel() {
 }
 
 #[test]
-fn a_conversation_selector_reports_every_problem_at_once() {
-    let fauxlack = ConversationMatch {
-        kind: ConversationKindMatch::Kinds(vec![
-            RouteKind::DirectMessage,
-            RouteKind::GroupDirectMessage,
-            RouteKind::Channel,
-        ]),
-        container: Some("acme".into()),
-        ids: Some(vec!["cteam".into()]),
-    };
-    assert!(fauxlack.validate(ChatTransportKind::Fauxlack).is_empty());
-    assert_eq!(
-        ConversationMatch {
-            container: Some("Acme".into()),
-            ids: Some(vec!["Cteam".into(), "cteam:m1".into()]),
-            ..fauxlack
-        }
-        .validate(ChatTransportKind::Fauxlack),
-        vec![
-            ConversationMatchProblem::NonCanonicalContainer {
-                container: "Acme".into()
-            },
-            ConversationMatchProblem::NonCanonicalId { id: "Cteam".into() },
-            ConversationMatchProblem::ThreadFormId {
-                id: "cteam:m1".into()
-            },
-        ]
-    );
-    let bad = ConversationMatch {
-        kind: ConversationKindMatch::Kinds(vec![
-            RouteKind::Channel,
-            RouteKind::Channel,
-            RouteKind::GroupDirectMessage,
-        ]),
-        container: Some("nine hundred".to_owned()),
-        ids: Some(vec!["123:456".to_owned(), "00123".to_owned()]),
-    };
-    let problems = bad.validate(ChatTransportKind::Discord);
-    assert_eq!(
-        problems,
-        vec![
-            ConversationMatchProblem::DuplicateKind {
-                kind: RouteKind::Channel
-            },
-            ConversationMatchProblem::ImpossibleKind {
-                kind: RouteKind::GroupDirectMessage,
-                transport: ChatTransportKind::Discord,
-            },
-            ConversationMatchProblem::NonCanonicalContainer {
-                container: "nine hundred".to_owned()
-            },
-            ConversationMatchProblem::ThreadFormId {
-                id: "123:456".to_owned()
-            },
-            ConversationMatchProblem::NonCanonicalId {
-                id: "00123".to_owned()
-            },
-        ]
-    );
-    assert!(
-        problems[3]
-            .to_string()
-            .contains("a selector names the parent conversation, which carries its threads")
-    );
-
-    assert_eq!(
-        ConversationMatch {
-            kind: ConversationKindMatch::Kinds(Vec::new()),
-            container: None,
-            ids: Some(Vec::new()),
-        }
-        .validate(ChatTransportKind::Slack),
-        vec![
-            ConversationMatchProblem::EmptyKindList,
-            ConversationMatchProblem::EmptyIds
-        ]
-    );
-    assert_eq!(
-        ConversationMatch {
-            kind: ConversationKindMatch::Any,
-            container: Some("t0123abc".to_owned()),
-            ids: None,
-        }
-        .validate(ChatTransportKind::Telegram),
-        vec![ConversationMatchProblem::ContainerNotSupported {
-            transport: ChatTransportKind::Telegram
-        }]
-    );
-    assert!(
-        ConversationMatch {
-            kind: ConversationKindMatch::Any,
-            container: None,
-            ids: None,
-        }
-        .validate(ChatTransportKind::Whatsapp)
-        .is_empty()
-    );
-
-    let bare = serde_json::from_value::<ConversationMatch>(json!({"kind": "channel"}))
-        .expect_err("a bare kind word is refused");
-    assert!(bare.to_string().contains("kind: [channel]"), "{bare}");
-    assert_eq!(
-        serde_json::from_value::<ConversationMatch>(json!({"kind": "any"})).expect("any decodes"),
-        ConversationMatch {
-            kind: ConversationKindMatch::Any,
-            container: None,
-            ids: None
-        }
-    );
-}
-
-#[test]
-fn a_selector_matches_kind_container_and_id_and_a_channel_carries_its_threads() {
-    let fauxlack = ConversationMatch {
-        kind: ConversationKindMatch::Kinds(vec![RouteKind::Channel]),
-        container: Some("acme".into()),
-        ids: Some(vec!["cteam".into()]),
-    };
-    assert!(fauxlack.matches(&conversation(
-        ConversationKind::Thread,
-        Some("acme"),
-        "cteam",
-        Some("m1")
-    )));
-    assert!(!fauxlack.matches(&conversation(
-        ConversationKind::Thread,
-        Some("other"),
-        "cteam",
-        Some("m1")
-    )));
-    let selector = ConversationMatch {
-        kind: ConversationKindMatch::Kinds(vec![RouteKind::Channel]),
-        container: Some("999".to_owned()),
-        ids: Some(vec!["123".to_owned()]),
-    };
-    assert!(selector.matches(&conversation(
-        ConversationKind::Channel,
-        Some("999"),
-        "123",
-        None
-    )));
-    assert!(selector.matches(&conversation(
-        ConversationKind::Thread,
-        Some("999"),
-        "123",
-        Some("456")
-    )));
-    assert!(!selector.matches(&conversation(
-        ConversationKind::Thread,
-        Some("999"),
-        "456",
-        Some("789")
-    )));
-    assert!(!selector.matches(&conversation(
-        ConversationKind::Channel,
-        Some("111"),
-        "123",
-        None
-    )));
-    assert!(!selector.matches(&conversation(
-        ConversationKind::DirectMessage,
-        None,
-        "123",
-        None
-    )));
-
-    let channels_only = ConversationMatch {
-        kind: ConversationKindMatch::Kinds(vec![RouteKind::Channel]),
-        container: None,
-        ids: None,
-    };
-    assert!(
-        channels_only.matches(&conversation(
-            ConversationKind::Thread,
-            Some("999"),
-            "123",
-            Some("456")
-        )),
-        "a channel route carries the channel's threads"
-    );
-}
-
-#[test]
 fn claim_strings_are_rejected_during_deserialization_at_their_field_bound() {
     let scope = serde_json::json!({
         "transport": "chat", "kind": "fauxlack", "trigger": "message",
@@ -2974,7 +2791,9 @@ fn a_frame_limit_outside_the_hard_bounds_is_refused() {
 
 #[test]
 fn canonical_conversation_text_refuses_what_is_not_canonical() {
-    use super::conversation::{canonical_meta_decimal, canonical_signed_decimal};
+    use super::conversation::{
+        canonical_meta_decimal, canonical_negative_decimal, canonical_positive_service_decimal,
+    };
 
     for (text, signed) in [
         ("5", true),
@@ -2985,7 +2804,11 @@ fn canonical_conversation_text_refuses_what_is_not_canonical() {
         ("five", false),
         ("", false),
     ] {
-        assert_eq!(canonical_signed_decimal(text), signed, "{text:?}");
+        assert_eq!(
+            canonical_positive_service_decimal(text) || canonical_negative_decimal(text),
+            signed,
+            "{text:?}"
+        );
     }
     let too_long = "1".repeat(65);
     for (text, meta) in [
@@ -3006,16 +2829,6 @@ fn a_telegram_thread_conversation_requires_a_thread_part() {
     let with = conversation(ConversationKind::Thread, None, "-1001234", Some("7"));
     assert!(!without.is_canonical_for(ChatTransportKind::Telegram, &subject));
     assert!(with.is_canonical_for(ChatTransportKind::Telegram, &subject));
-}
-
-#[test]
-fn a_local_transport_has_no_thread_form() {
-    let selector = ConversationMatch {
-        kind: ConversationKindMatch::Any,
-        container: None,
-        ids: Some(vec!["room:thread".to_owned()]),
-    };
-    assert!(selector.validate(ChatTransportKind::Local).is_empty());
 }
 
 #[tokio::test]
@@ -3263,21 +3076,6 @@ fn an_upcall_result_names_every_number_the_child_cost() {
     );
 }
 
-#[test]
-fn a_trailing_colon_is_not_a_thread_form() {
-    let selector = ConversationMatch {
-        kind: ConversationKindMatch::Any,
-        container: None,
-        ids: Some(vec!["cteam:".to_owned()]),
-    };
-    assert_eq!(
-        selector.validate(ChatTransportKind::Slack),
-        vec![ConversationMatchProblem::NonCanonicalId {
-            id: "cteam:".to_owned()
-        }]
-    );
-}
-
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_refusing_broker_is_retried_until_the_connect_window_ends() {
@@ -3381,4 +3179,29 @@ fn a_question_about_more_requests_than_the_limit_is_refused() {
         ask(super::SendQuestion::MAX_REQUESTS + 1),
         Err(ProtocolError::TooManyAskedRequests)
     ));
+}
+
+#[test]
+fn folder_ids_follow_each_services_chat_or_sender_format() {
+    use super::{ChatIdProblem, ChatIds, FolderPath};
+    for (path, id) in [
+        ("/fauxlack/dev/dm/person", "user-name"),
+        ("/slack/dev/dm/person", "u12345678901234567890123456789012"),
+        ("/slack/dev/group/room", "G123"),
+        ("/discord/dev/channel/room", "042"),
+        ("/telegram/dev/dm/person", "-42"),
+        ("/telegram/dev/channel/room", "42"),
+        ("/whatsapp/dev/dm/person", "1234567890123456"),
+        ("/github/dev/channel/project", "owner/repo"),
+        ("/local/dev/channel/room", "space here"),
+    ] {
+        let folder: FolderPath = path.parse().unwrap();
+        assert_eq!(
+            ChatIds::read([(&folder, Some(id))]).unwrap_err(),
+            [ChatIdProblem::NotCanonical {
+                folder,
+                id: id.into()
+            }]
+        );
+    }
 }

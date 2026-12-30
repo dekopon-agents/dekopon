@@ -65,8 +65,8 @@ impl Check {
         let mut doc = document(directory.path());
         doc["transports"][0] = json!({"kind": "checkWebhook", "name": "check",
             "bind": "127.0.0.1:9", "secretEnv": "PATH", "subject": SUBJECT});
-        doc["routes"][0]["transport"] = json!("check");
-        doc["routes"][0]["memory"] = json!({"mode": "oneShot"});
+        doc["routes"] = json!({"/local/check/dm": doc["routes"]["/fauxlack/dev/dm"]});
+        doc["routes"]["/local/check/dm"]["memory"] = json!({"mode": "oneShot"});
         let config = resolved(directory.path(), &doc).await;
         let routes =
             Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
@@ -350,7 +350,7 @@ async fn a_check_webhook_without_its_secret_variable_is_refused() {
     let mut doc = document(directory.path());
     doc["transports"][0] = json!({"kind": "checkWebhook", "name": "check",
         "bind": "127.0.0.1:9090", "subject": SUBJECT});
-    doc["routes"][0]["transport"] = json!("check");
+    doc["routes"] = json!({"/local/check/dm": doc["routes"]["/fauxlack/dev/dm"]});
     assert!(matches!(
         load(directory.path(), &doc).await,
         Err(ConfigError::Decode { .. })

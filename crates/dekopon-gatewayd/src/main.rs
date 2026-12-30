@@ -211,6 +211,7 @@ struct CheckOutput {
     ok: bool,
     problems: Vec<String>,
     warnings: Vec<String>,
+    settings: Vec<dekopon_gatewayd::CheckedSetting>,
 }
 
 #[cfg(unix)]
@@ -236,6 +237,7 @@ async fn run_check(check: &cli::CheckArgs) -> ExitCode {
             .iter()
             .map(|warning| error_chain(warning))
             .collect(),
+        settings: report.settings,
     };
     match check.output {
         cli::CheckFormat::Table => {
@@ -244,6 +246,18 @@ async fn run_check(check: &cli::CheckArgs) -> ExitCode {
             }
             for warning in &output.warnings {
                 println!("warning\t{warning}");
+            }
+            for setting in &output.settings {
+                match serde_json::to_string(&setting.value) {
+                    Ok(value) => println!(
+                        "setting\t{}\t{}\t{value}\t{}",
+                        setting.folder, setting.key, setting.set_by
+                    ),
+                    Err(error) => {
+                        eprintln!("dekopon-gatewayd: could not render check output: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
             if output.ok {
                 println!("ok");

@@ -25,8 +25,8 @@ use dekopon_agent::{
 };
 use dekopon_broker_protocol::{
     Attestation, AvailableCapability, BrokerRequest, BrokerSocketDiscovery, Conversation,
-    ConversationKind, ConversationKindMatch, ConversationMatch, DescriptorStream, FrameLimits,
-    InvocationOutcome, InvocationResult, RequestEnvelope, ResponseEnvelope,
+    ConversationKind, DescriptorStream, FrameLimits, InvocationOutcome, InvocationResult,
+    RequestEnvelope, ResponseEnvelope,
 };
 use dekopon_config::LocalCatalog;
 use dekopon_core::{AgentId, Subject};

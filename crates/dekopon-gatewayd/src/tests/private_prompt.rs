@@ -280,7 +280,7 @@ async fn the_private_prompt_switch_follows_the_generation_that_admitted_each_tur
     let root = catalog_root();
     let mut document = document(root.path());
     document["broker"]["serverUid"] = json!(crate::current_uid());
-    document["routes"][0]["memory"] = json!({"mode": "persistent"});
+    document["routes"]["/fauxlack/dev/dm"]["memory"] = json!({"mode": "persistent"});
     let path = write_config(root.path(), &document);
     let (candidate, _prepared) = crate::boot_candidate(&path).await.unwrap();
     let _broker = BrokerFixture::scripted(root.path(), |request, _| {

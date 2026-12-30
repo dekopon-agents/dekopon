@@ -2,13 +2,13 @@ use super::*;
 
 #[tokio::test(start_paused = true)]
 async fn attachment_warnings_use_the_summary_model_and_queue_share() {
-    use crate::Warning;
+    use crate::FolderWarning;
     use crate::config::memory::{AttachmentSummaries, Toggle};
     let directory = temporary();
     let mut input = document(directory.path());
     input["sessions"] = json!({"assets":{"path":"assets"},
         "memory":{"path":"journal","summaries":{"queue":1}}});
-    input["routes"][0]["memory"] = json!({"mode":"persistent",
+    input["routes"]["/fauxlack/dev/dm"]["memory"] = json!({"mode":"persistent",
         "summaries":{"attachments":{"images":"summarize"}}});
     let config = load(directory.path(), &input).await.unwrap();
     let table = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
@@ -16,30 +16,32 @@ async fn attachment_warnings_use_the_summary_model_and_queue_share() {
     assert!(matches!(
         doubts.as_slice(),
         [
-            Warning::Unused {
+            FolderWarning::Unused {
                 key: "memory.summaries.attachments",
                 ..
             },
-            Warning::Unused {
+            FolderWarning::Unused {
                 key: "memory.summaries.attachments.images",
                 ..
             }
         ]
     ));
-    input["routes"][0]["memory"]["summaries"]["attachments"] = json!({"documents":"summarize"});
+    input["routes"]["/fauxlack/dev/dm"]["memory"]["summaries"]["attachments"] =
+        json!({"documents":"summarize"});
     let config = load(directory.path(), &input).await.unwrap();
     assert!(matches!(
         config.warnings.first(),
-        Some(Warning::Unused {
+        Some(FolderWarning::Unused {
             key: "memory.summaries.attachments",
             ..
         })
     ));
     input["sessions"]["memory"]["summaries"]["queue"] = json!(2);
-    input["routes"][0]["memory"]["summaries"]["attachments"] = json!({"images":"summarize"});
+    input["routes"]["/fauxlack/dev/dm"]["memory"]["summaries"]["attachments"] =
+        json!({"images":"summarize"});
     input["models"]["summary"] = json!({"kind":"openaiCompatible","endpoint":"http://127.0.0.1:9",
         "model":"summary","timeoutMs":1000,"modalities":["image"]});
-    input["routes"][0]["memory"]["summaries"]["model"] = json!("summary");
+    input["routes"]["/fauxlack/dev/dm"]["memory"]["summaries"]["model"] = json!("summary");
     let config = load(directory.path(), &input).await.unwrap();
     let table = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
     assert_eq!(config.route_warnings(&table).count(), 0);
@@ -48,12 +50,12 @@ async fn attachment_warnings_use_the_summary_model_and_queue_share() {
     let config = load(directory.path(), &input).await.unwrap();
     assert!(matches!(
         config.warnings.first(),
-        Some(Warning::Unused {
+        Some(FolderWarning::Unused {
             key: "memory.summaries.attachments.images",
             ..
         })
     ));
-    input["routes"][0]["memory"]["summaries"] = json!({});
+    input["routes"]["/fauxlack/dev/dm"]["memory"]["summaries"] = json!({});
     let config = load(directory.path(), &input).await.unwrap();
     assert_eq!(
         config.routes[0]
@@ -76,7 +78,7 @@ async fn summaries_refuse_unknown_models_and_parts_past_a_rung() {
     let directory = temporary();
     let mut input = document(directory.path());
     input["sessions"] = json!({"memory": {"path": "journal"}, "assets": {"path": "assets"}});
-    input["routes"][0]["memory"] =
+    input["routes"]["/fauxlack/dev/dm"]["memory"] =
         json!({"mode": "persistent", "summaries": {"model": "missing", "parts": [100, 200]}});
     let error = load(directory.path(), &input)
         .await
@@ -92,7 +94,7 @@ async fn summaries_refuse_unknown_models_and_parts_past_a_rung() {
         "kind": "anthropic", "model": "claude-sonnet-4-5",
         "apiKeyEnv": "ANTHROPIC_API_KEY"
     });
-    input["routes"][0]["memory"]["summaries"]["model"] = json!("direct-claude");
+    input["routes"]["/fauxlack/dev/dm"]["memory"]["summaries"]["model"] = json!("direct-claude");
     assert!(
         load(directory.path(), &input).await.is_ok(),
         "known direct model resolves"
@@ -101,7 +103,7 @@ async fn summaries_refuse_unknown_models_and_parts_past_a_rung() {
         json!([]),
         Value::Array((1..=256).map(|_| json!(10)).collect()),
     ] {
-        input["routes"][0]["memory"]["summaries"]["parts"] = parts;
+        input["routes"]["/fauxlack/dev/dm"]["memory"]["summaries"]["parts"] = parts;
         let error = load(directory.path(), &input)
             .await
             .expect_err("parts outside 1..=255");
@@ -166,16 +168,17 @@ async fn deleted_and_invalid_memory_keys_refuse_at_config_load() {
         ));
     }
     input["sessions"] = json!({"memory": {"path": "journal"}, "assets": {"path": "assets"}});
-    input["routes"][0]["memory"] = json!({"mode": "persistent", "policy": {}});
+    input["routes"]["/fauxlack/dev/dm"]["memory"] = json!({"mode": "persistent", "policy": {}});
     assert!(matches!(
         load(directory.path(), &input).await,
         Err(ConfigError::Decode { .. })
     ));
-    input["routes"][0]["memory"] = json!({"mode": "persistent", "maxTurns": 4, "hotTurns": 5});
+    input["routes"]["/fauxlack/dev/dm"]["memory"] =
+        json!({"mode": "persistent", "maxTurns": 4, "hotTurns": 5});
     let loaded = load(directory.path(), &input).await.unwrap();
     assert!(loaded.warnings.is_empty());
     assert_eq!(loaded.routes[0].memory_knobs.as_ref().unwrap().hot_turns, 4);
-    input["routes"][0]["memory"] = json!({"mode": "persistent", "selection": {"decider": {
+    input["routes"]["/fauxlack/dev/dm"]["memory"] = json!({"mode": "persistent", "selection": {"decider": {
         "capability": " ", "backend": "b", "model": "m", "requireProbabilities": true}}});
     let error = load(directory.path(), &input)
         .await
@@ -194,7 +197,7 @@ async fn retired_route_and_session_keys_are_unknown_even_when_null() {
     let directory = temporary();
     for (parent, keys) in [
         (
-            "/routes/0",
+            "/routes/~1fauxlack~1dev~1dm",
             &[
                 "providerAttachments",
                 "chatAssetInputs",
@@ -205,8 +208,11 @@ async fn retired_route_and_session_keys_are_unknown_even_when_null() {
                 "follow",
             ][..],
         ),
-        ("/routes/0/memory", &["scope", "recall"]),
-        ("/routes/0/limits", &["jobTimeoutMs", "spoolOverBytes"]),
+        ("/routes/~1fauxlack~1dev~1dm/memory", &["scope", "recall"]),
+        (
+            "/routes/~1fauxlack~1dev~1dm/limits",
+            &["jobTimeoutMs", "spoolOverBytes"],
+        ),
         ("/sessions", &["indicators"]),
         (
             "/sessions/memory/agents/reviewer",
@@ -215,8 +221,8 @@ async fn retired_route_and_session_keys_are_unknown_even_when_null() {
     ] {
         for key in keys {
             let mut input = document(directory.path());
-            input["routes"][0]["memory"] = json!({});
-            input["routes"][0]["limits"] = json!({});
+            input["routes"]["/fauxlack/dev/dm"]["memory"] = json!({});
+            input["routes"]["/fauxlack/dev/dm"]["limits"] = json!({});
             input["sessions"] = json!({"memory":{"agents":{"reviewer":{}}}});
             input.pointer_mut(parent).unwrap()[key] = Value::Null;
             let error = load(directory.path(), &input).await.unwrap_err();
@@ -244,17 +250,17 @@ async fn invalid_configurations_fail_closed_at_startup() {
         json!({"/transports/0/kind": "carrierPigeon"}),
         json!({"/models/local-qwen/temperature": 0.7}),
         json!({"/models/local-qwen/name": "local-qwen"}),
-        json!({"/routes/0/providerAttachments": {"maxPerReply": 1, "maxBytes": 8}}),
-        json!({"/routes/0/providerAttachments": {"maxPerReply": 0}}),
-        json!({"/routes/0/chatAssetInputs": ["Not A Capability"]}),
-        json!({"/routes/0/conversation": {"kind": ["semaphore"]}}),
+        json!({"/routes/~1fauxlack~1dev~1dm/providerAttachments": {"maxPerReply": 1, "maxBytes": 8}}),
+        json!({"/routes/~1fauxlack~1dev~1dm/providerAttachments": {"maxPerReply": 0}}),
+        json!({"/routes/~1fauxlack~1dev~1dm/chatAssetInputs": ["Not A Capability"]}),
+        json!({"/routes/~1fauxlack~1dev~1dm/conversation": {"kind": ["semaphore"]}}),
         // Serde's internally tagged unit variants silently accept and discard extra keys, so a
         // channel field beside directMessage would decode cleanly while being ignored.
-        json!({"/routes/0/conversation": {"kind": ["directMessage"], "channel": "c0123abc"}}),
-        json!({"/routes/0/conversation": {"kind": "channel"}}),
+        json!({"/routes/~1fauxlack~1dev~1dm/conversation": {"kind": ["directMessage"], "channel": "c0123abc"}}),
+        json!({"/routes/~1fauxlack~1dev~1dm/conversation": {"kind": "channel"}}),
         json!({"/transports/0/liveness": {"conversations": {"channelish": {"stream": true}}}}),
-        json!({"/routes/0/memory": {"mode": "amnesiac"}}),
-        json!({"/routes/0/memory": {"mode": "oneShot", "scope": "privateConversation"}}),
+        json!({"/routes/~1fauxlack~1dev~1dm/memory": {"mode": "amnesiac"}}),
+        json!({"/routes/~1fauxlack~1dev~1dm/memory": {"mode": "oneShot", "scope": "privateConversation"}}),
     ] {
         let error = load(directory.path(), &mutate(&patch))
             .await
@@ -268,7 +274,7 @@ async fn invalid_configurations_fail_closed_at_startup() {
         json!({"/imageGenerator": {
             "model": "gpt-image-1", "apiKeyEnv": "OPENAI_IMAGE_API_KEY", "timeoutMs": 120_000
         }}),
-        json!({"/routes/0/imageGenerator": true}),
+        json!({"/routes/~1fauxlack~1dev~1dm/imageGenerator": true}),
     ] {
         let error = load(directory.path(), &mutate(&patch))
             .await
@@ -284,28 +290,30 @@ async fn invalid_configurations_fail_closed_at_startup() {
             json!({"/transports": [fixture["transports"][0], fixture["transports"][0]]}),
             |problem| matches!(problem, ConfigProblem::DuplicateTransport { .. }),
         ),
-        (json!({"/routes/0/transport": "nowhere"}), |problem| {
-            matches!(problem, ConfigProblem::UnknownRouteTransport { .. })
-        }),
-        (json!({"/routes/0/model": "gpt-nonexistent"}), |problem| {
-            matches!(problem, ConfigProblem::UnknownRouteModel { .. })
-        }),
+        (
+            json!({"/routes":{"/fauxlack/nowhere":{"agent":"reviewer"}}}),
+            |problem| {
+                matches!(
+                    problem,
+                    ConfigProblem::Folder(crate::FolderProblem::UnknownConnection { .. })
+                )
+            },
+        ),
+        (
+            json!({"/routes/~1fauxlack~1dev~1dm/model": "gpt-nonexistent"}),
+            |problem| {
+                matches!(
+                    problem,
+                    ConfigProblem::Folder(crate::FolderProblem::UnknownModel { .. })
+                )
+            },
+        ),
         (json!({"/sessions": {"maxConcurrent": 0}}), |problem| {
             matches!(problem, ConfigProblem::InvalidSessionLimits)
         }),
         (
             json!({"/sessions": {"maxConcurrent": tokio::sync::Semaphore::MAX_PERMITS + 1}}),
             |problem| matches!(problem, ConfigProblem::MaxConcurrentTooLarge),
-        ),
-        (
-            json!({"/routes/0/conversation": {"kind": ["channel"]},
-            "/routes/0/subjects": ["drn:tel:number::16034700182"]}),
-            |problem| matches!(problem, ConfigProblem::SubjectsOnNonDmRoute { .. }),
-        ),
-        (
-            json!({"/routes/0/conversation": {"kind": ["directMessage"]},
-            "/routes/0/subjects": ["drn:github:user-id::583231"]}),
-            |problem| matches!(problem, ConfigProblem::IdFormRouteSubject { .. }),
         ),
         (
             json!({"/sessions": {"wakes": {"maxSubscriptionsPerAgent": 0, "subscriptionExpiryMs": 0}}}),
@@ -354,33 +362,16 @@ async fn invalid_configurations_fail_closed_at_startup() {
             .expect_err("invalid config");
         assert!(reports(&error, expected), "{patch}: {error:?}");
     }
-    let invalid = mutate(&json!({"/routes/0/conversation": {"kind": [], "ids": []}}));
-    let error = load(directory.path(), &invalid)
-        .await
-        .expect_err("empty match lists");
-    let ConfigError::Invalid { problems, .. } = error else {
-        panic!("semantic refusal: {error:?}");
-    };
-    assert!(problems.len() >= 2);
-    assert!(
-        problems
-            .iter()
-            .all(|problem| matches!(problem, ConfigProblem::InvalidRouteConversation { .. }))
-    );
 }
 
 #[tokio::test]
 async fn an_unrepresentable_job_timeout_and_invalid_session_limit_fail_together() {
     let directory = temporary();
     let mut document = document(directory.path());
-    let mut second = document["routes"][0].clone();
-    second["conversation"] = json!({"kind": ["channel"]});
-    document["routes"][0]["limits"] = json!({"backgroundJobMaxRuntimeMs": 0});
+    let mut second = document["routes"]["/fauxlack/dev/dm"].clone();
+    document["routes"]["/fauxlack/dev/dm"]["limits"] = json!({"backgroundJobMaxRuntimeMs": 0});
     second["limits"] = json!({"backgroundJobMaxRuntimeMs": u64::MAX});
-    document["routes"]
-        .as_array_mut()
-        .expect("routes")
-        .push(second);
+    document["routes"]["/fauxlack/dev/channel"] = second;
     document["sessions"] = json!({"maxJobs": 0});
 
     let error = load(directory.path(), &document)
@@ -396,16 +387,17 @@ async fn an_unrepresentable_job_timeout_and_invalid_session_limit_fail_together(
     )));
     assert!(reports(&error, |problem| matches!(
         problem,
-        ConfigProblem::UnrepresentableJobTimeout { job_timeout_ms, .. } if *job_timeout_ms == u64::MAX
+        ConfigProblem::Folder(crate::FolderProblem::JobRuntime { ms: u64::MAX, .. })
     )));
     assert!(
         error
             .to_string()
-            .contains("limits.backgroundJobMaxRuntimeMs to 18446744073709551615")
+            .contains("/fauxlack/dev/channel: limits.backgroundJobMaxRuntimeMs")
     );
 
     let mut document = self::document(directory.path());
-    document["routes"][0]["limits"] = json!({"backgroundJobMaxRuntimeMs": 21_600_000});
+    document["routes"]["/fauxlack/dev/dm"]["limits"] =
+        json!({"backgroundJobMaxRuntimeMs": 21_600_000});
     let config = load(directory.path(), &document)
         .await
         .expect("a six-hour job deadline loads");
@@ -421,7 +413,7 @@ async fn an_oversized_configuration_is_refused_before_it_is_parsed() {
     let directory = temporary();
     let path = directory.path().join("dekopon-gatewayd.json");
     let mut document = document(directory.path());
-    document["routes"][0]["agent"] = json!("reviewer");
+    document["routes"]["/fauxlack/dev/dm"]["agent"] = json!("reviewer");
     let padding = "p".repeat(crate::HARD_MAX_CONFIG_BYTES + 16);
     document["models"]["local-qwen"]["model"] = json!(padding);
     fs::write(
@@ -485,7 +477,7 @@ fn an_exported_but_blank_credential_is_refused_by_name() {
 async fn a_leftover_improvement_suggestions_key_is_refused() {
     let directory = temporary();
     let mut document = document(directory.path());
-    document["routes"][0]["improvementSuggestions"] = json!(true);
+    document["routes"]["/fauxlack/dev/dm"]["improvementSuggestions"] = json!(true);
 
     let error = load(directory.path(), &document)
         .await
@@ -514,7 +506,7 @@ async fn unused_memory_still_reports_every_bad_summary_and_decider_field() {
     use crate::config::memory::PolicyProblem;
     let root = temporary();
     let mut doc = document(root.path());
-    doc["routes"][0]["memory"] = json!({"maxTurns":0,"summaries":{"parts":[],"model":"missing"},
+    doc["routes"]["/fauxlack/dev/dm"]["memory"] = json!({"maxTurns":0,"summaries":{"parts":[],"model":"missing"},
         "selection":{"decider":{"model":"","backend":" ","capability":"","requireProbabilities":false}}});
     for sessions in [
         json!({}),
@@ -529,7 +521,7 @@ async fn unused_memory_still_reports_every_bad_summary_and_decider_field() {
             .iter()
             .filter_map(|p| {
                 if let ConfigProblem::MemoryPolicy {
-                    route: Some(0),
+                    route: Some(_),
                     problem,
                 } = p
                 {
