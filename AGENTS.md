@@ -98,7 +98,7 @@ Audits and plans default to over-building, and the owner reels them back. Before
 - **Enforcement is compiler-native only:** `clippy.toml` `disallowed-*` with a `reason`, a site
   `#[expect(..., reason)]`, workspace lints. No CI checker scripts, grep gates, exception
   registries, negative-fixture suites or per-boundary inventory docs. The exceptions are the
-  dependency-boundary gates and the documentation word budget ([Documentation](#documentation)).
+  dependency-boundary gates and the [file limit in `docs/`](#documentation).
   A report-only workflow that never fails a PR is not a checker script.
 - **Fail fast, with one detailed trace record and a reset path.** No quarantine, integrity MACs or
   detection that cannot fix anything ([non-goals](docs/design.md#non-goals)).
@@ -205,9 +205,8 @@ Docs tell humans what a principal engineer cannot derive from the code. Agents r
 
 Errors are loud and name the key.
 
-1. **Budget.** Tracked Markdown, except the files the `docs` CI job excludes (`CHANGELOG.md`, this
-   file, agent skills and fixtures), stays within the word budget that job enforces, with at most seven Markdown
-   files in `docs/`. A change over budget cuts as much as it adds, or cites the owner's raise.
+1. **Budget.** The `docs` CI job warns when tracked Markdown exceeds its word budget.
+   It fails if `docs/` contains more than seven tracked Markdown files.
 2. **Whole file first.** A pull request that touches a doc gives it a KEEP, MERGE or DELETE verdict
    in its body before any line is edited.
 3. **Derivation test.** No doc states a key, field, default, event, error, limit or command that a

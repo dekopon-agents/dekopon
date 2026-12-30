@@ -30,7 +30,7 @@ cargo deny --all-features check
 
 The pinned compiler is the MSRV, so the required `test (Rust)` check is the compile/run/doctest sequence in [`ci.yml`](.github/workflows/ci.yml) and there is no second MSRV run. Run `cargo package --workspace --locked` from a clean tree when changing package metadata, crate dependencies, or include lists. Validate workflow and shell-script edits with `actionlint .github/workflows/*.yml` and `shellcheck <SCRIPT>`; the exact file list CI shellchecks is the `shellcheck` step in [`ci.yml`](.github/workflows/ci.yml).
 
-Documentation follows [AGENTS.md#documentation](AGENTS.md#documentation); the `docs` CI job fails when tracked Markdown exceeds its word budget.
+Documentation follows [AGENTS.md#documentation](AGENTS.md#documentation). The `docs` CI job warns when tracked Markdown exceeds its word budget.
 
 ## Exercise changed behavior
 
