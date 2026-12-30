@@ -1382,10 +1382,16 @@ impl<'a> Evaluator<'a> {
         self.flush_shared_stderr()
     }
 
+    fn shared_stderr(&mut self) -> Option<&mut StderrCapture> {
+        let capture = self.stderr_capture.last_mut()?;
+        match capture.flush {
+            Flush::OnClose => None,
+            Flush::WithStdout { depth } => (depth == self.captures.len()).then_some(capture),
+        }
+    }
+
     fn flush_shared_stderr(&mut self) -> Result<(), FatalError> {
-        if let Some(capture) = self.stderr_capture.last_mut()
-            && let Flush::WithStdout { depth } = capture.flush
-            && depth == self.captures.len()
+        if let Some(capture) = self.shared_stderr()
             && !capture.held.is_empty()
         {
             let output = StageOut::at(capture.destination.clone());
@@ -2040,7 +2046,8 @@ impl<'a> Evaluator<'a> {
                     writer,
                 ));
             }
-            if !producers.is_empty() {
+            let defer_stderr = !producers.is_empty() && self.shared_stderr().is_none();
+            if defer_stderr {
                 self.stderr_capture
                     .push(self.capture_stderr(&Sink::Diagnostics));
             }
@@ -2061,7 +2068,7 @@ impl<'a> Evaluator<'a> {
             });
             record_command_outcome(compound_span.as_ref(), &executed);
             drop(_entered_compound);
-            let diagnostics = (!producers.is_empty())
+            let diagnostics = defer_stderr
                 .then(|| self.stderr_capture.pop())
                 .flatten()
                 .map(StderrCapture::finish)
