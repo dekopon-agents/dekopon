@@ -2051,3 +2051,200 @@ async fn a_stop_cancels_a_job_started_by_an_earlier_turns_initial_watch_probe() 
     .expect("the stop cancelled the baseline probe job");
     finish_gateway(sender, task).await;
 }
+
+fn room_job(
+    runner: &SessionRunner,
+    route: &crate::routes::BoundRoute,
+    msg: &InboundMessage,
+    invitation: Option<&crate::follow::RunningInvitation>,
+) -> crate::jobs::Admitted {
+    let tree = dekopon_process::TreeContext::new(
+        dekopon_process::Limits::default(),
+        dekopon_process::CallBudget::new(1),
+        runner.shell_threads.clone(),
+    );
+    runner
+        .jobs
+        .admit_from(
+            crate::jobs::Starter {
+                trace: None,
+                tree: &tree,
+                job: None,
+                invitation,
+                history: None,
+            },
+            (crate::jobs::JobOwner::of(msg), msg.received_at.into_std()),
+            crate::wake::Anchor::for_job(msg, route).unwrap(),
+            (Arc::from("check"), Default::default()),
+        )
+        .unwrap()
+}
+
+fn turn_progress(
+    turn: &crate::session::SessionAdmission,
+    msg: InboundMessage,
+    driver: Arc<dyn ChatDriver>,
+) -> (
+    crate::progress::ProgressPolicy,
+    Arc<crate::progress::ProgressAdapter>,
+) {
+    crate::progress::ProgressPolicy::start(crate::progress::ProgressInputs {
+        turn: Arc::default(),
+        driver,
+        target: None,
+        reply: msg.reply,
+        transport: msg.transport,
+        detail: ProgressDetail::Plain,
+        settings: Default::default(),
+        cancellation: turn.cancellation(),
+        max_duration: None,
+        visibility: crate::progress::Visibility::Normal,
+        sign: None,
+    })
+}
+
+#[tokio::test]
+async fn group_stop_holds_the_reply_and_queued_checkpoint_until_the_invitation_is_gone() {
+    #[derive(PartialEq)]
+    enum Stop {
+        Missed,
+        Silent,
+        Answered,
+        Reaction,
+    }
+    for via in [Stop::Missed, Stop::Silent, Stop::Answered, Stop::Reaction] {
+        let dir = temporary();
+        let (config, routes) =
+            followed_config(dir.path(), true, "groupDirectMessage", "persistent").await;
+        let (broker, _) = stub_broker(dir.path(), Vec::new()).await;
+        let runner =
+            report_runner(&config, &routes, broker, Arc::new(ModelScript::forbidden())).await;
+        let store = runner.offers().unwrap().durable_for_test().unwrap();
+        let table = runner.follow.as_ref().unwrap();
+        let route = &routes.routes()[0];
+        let msg = native_message(BOB, FIRST, FIRST, "check");
+        let key = route.follow_key(&msg.conversation);
+        table
+            .stay_and_write(&key, FollowHome::Retained, SystemTime::now())
+            .unwrap();
+        let id = invitation(table, &key);
+        let scope = table.running_invitation(key.clone(), id).unwrap();
+        let msg = followed(msg, id);
+        let job = room_job(&runner, route, &msg, Some(&scope));
+        let own = (via == Stop::Answered).then(|| {
+            room_job(
+                &runner,
+                route,
+                &native_message(ALICE, SECOND, FIRST, "own check"),
+                None,
+            )
+        });
+        assert!(!store.names("job-*").is_empty());
+        let generation =
+            CurrentGeneration::boot(Arc::clone(&routes), Arc::new(vec!["stop".into()]));
+        generation.set_follow(Some(Arc::clone(table)));
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let ts = format!("{}.{:06}", now.as_secs(), now.subsec_micros());
+        let (mut slack, identity) = slack_events(
+            generation.clone(),
+            vec![events_envelope(
+                "stop",
+                group_event(ALICE, &ts, Some(FIRST), "stop"),
+            )],
+        )
+        .await;
+        let marks = Arc::clone(slack.driver().catchup_marks().unwrap());
+        marks.restore(Arc::clone(store)).await.unwrap();
+        let stop = next_message(&mut slack).await;
+        if via == Stop::Missed {
+            stop.tracking
+                .missed_at(crate::transport::marks::Service::Slack, SystemTime::now());
+        }
+        let driver = Arc::new(RecordingDriver::default());
+        let reaction = (via == Stop::Reaction).then(|| {
+            let crate::session::Admit::Admitted(turn, ..) = runner.gate.admit(
+                route,
+                msg.clone(),
+                crate::collection::Dispositions::new(Vec::new()),
+            ) else {
+                panic!("followed turn should start")
+            };
+            let worker = turn_progress(&turn, msg, Arc::clone(&driver) as Arc<dyn ChatDriver>);
+            (turn, worker)
+        });
+        let gateway = Gateway::serving(
+            Arc::clone(&runner),
+            generation,
+            Arc::new(BTreeMap::from([(TRANSPORT.to_owned(), identity)])),
+            Arc::new(BTreeMap::from([(
+                TRANSPORT.to_owned(),
+                Arc::clone(&driver) as Arc<dyn ChatDriver>,
+            )])),
+        );
+        let mut tasks = tokio::task::JoinSet::new();
+        let mark = || {
+            store
+                .read_meta::<Value>("slack-marks/fixture-slack")
+                .unwrap()
+                .unwrap()["chats"][ROOM]["threads"][FIRST]
+                .clone()
+        };
+        while_locked(table, FollowTable::hold_writes_for_test, async {
+            let mut flush = std::pin::pin!(marks.checkpoint());
+            {
+                let _guard = store.hold_for_test();
+                assert!(futures_util::FutureExt::now_or_never(flush.as_mut()).is_none());
+                if via == Stop::Reaction {
+                    gateway.thumbs_down(
+                        &mut tasks,
+                        (TRANSPORT, &stop.conversation, &stop.subject),
+                        Some(id),
+                        stop.received_at,
+                    );
+                } else {
+                    gateway.dispatch(&mut tasks, stop);
+                }
+                assert!(job.signal.is_cancelled());
+                if let Some(own) = &own {
+                    assert!(own.signal.is_cancelled());
+                }
+            }
+            flush.await.unwrap();
+            until("jobs have been removed", || store.names("job-*").is_empty()).await;
+            assert_eq!(store.restore(SystemTime::now()).unwrap().follows.len(), 1);
+            if via != Stop::Reaction {
+                assert!(mark().as_str().unwrap() < ts.as_str());
+                marks.checkpoint().await.unwrap();
+                assert_ne!(mark(), ts);
+            }
+            if let Some((turn, _)) = &reaction {
+                assert!(turn.cancellation().signal().is_cancelled());
+            }
+            assert!(driver.replies().is_empty());
+        })
+        .await;
+        tasks.join_all().await;
+        marks.checkpoint().await.unwrap();
+        if via != Stop::Reaction {
+            assert_eq!(mark(), ts);
+        }
+        if let Some((_turn, (mut policy, _sink))) = reaction {
+            until("the cancelled turn replies", || {
+                !driver.replies().is_empty()
+            })
+            .await;
+            policy.terminal(crate::progress::Terminal::Silent).await;
+        }
+        if via == Stop::Answered || via == Stop::Reaction {
+            assert_eq!(driver.replies(), [crate::session::STOPPED_REPLY]);
+        } else {
+            assert!(driver.replies().is_empty());
+        }
+        let restored = store.restore(SystemTime::now()).unwrap();
+        assert!(restored.follows.is_empty());
+        assert!(restored.interrupted_jobs.is_empty());
+        assert!(store.names("job-*").is_empty());
+    }
+}

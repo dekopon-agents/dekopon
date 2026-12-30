@@ -195,13 +195,18 @@ impl<'a> Answer<'a> {
         };
         match answer.draw(slack, target).await {
             Drawn::Shown => {}
-            Drawn::StoppedByReader(through) => self.stopped_by_reader(target, through),
+            Drawn::StoppedByReader(through) => self.stopped_by_reader(target, through).await,
         }
     }
 
-    fn stopped_by_reader(&self, target: &LivenessTarget, through: Instant) {
-        if self.chat.inputs.cancellation.stop_from_stream()
-            && let Some(slack) = self.chat.inputs.driver.slack()
+    async fn stopped_by_reader(&self, target: &LivenessTarget, through: Instant) {
+        let cancellation = &self.chat.inputs.cancellation;
+        let Some(effects) = cancellation.stop_from_stream(through) else {
+            cancellation.retired().await;
+            return;
+        };
+        let done = effects.finish();
+        if let Some(slack) = self.chat.inputs.driver.slack()
             && let Err(error) = slack.reader_stopped(target, through)
         {
             dekopon_core::warn_event!(
@@ -210,6 +215,9 @@ impl<'a> Answer<'a> {
                 error: &error,
                 transport = %self.chat.inputs.transport
             );
+        }
+        if let Some(done) = done {
+            done.await;
         }
     }
 
@@ -296,7 +304,8 @@ impl<'a> Answer<'a> {
         {
             let shown = answer.showing();
             if let Replacement::StoppedByReader(stop) = answer.remove(slack).await {
-                self.stopped_by_reader(&stop.message.target, stop.through);
+                self.stopped_by_reader(&stop.message.target, stop.through)
+                    .await;
                 return self.stopped_preview(stop.message, shown);
             }
         }
@@ -324,6 +333,7 @@ impl<'a> Answer<'a> {
         mut delivery: Delivery,
         notice: Option<Terminal>,
     ) -> Delivery {
+        self.chat.inputs.cancellation.retired().await;
         if let Some(line) = delivery.owed.take() {
             self.deliver(OutboundReply::text(line)).await;
         }
@@ -463,7 +473,8 @@ impl<'a> Answer<'a> {
         finalizing: Finalizing,
         reply: OutboundReply,
     ) -> Delivery {
-        self.stopped_by_reader(&stop.message.target, stop.through);
+        self.stopped_by_reader(&stop.message.target, stop.through)
+            .await;
         match finalizing {
             Finalizing::Answer => self.stopped_preview(stop.message, showed),
             Finalizing::Restart(line) => {

@@ -1011,6 +1011,11 @@ impl FollowTable {
         Ok(())
     }
 
+    #[track_caller]
+    pub(crate) fn hold_writes_for_test(&self) -> dekopon_concurrency::MutexGuard<'_, ()> {
+        self.disk.lock()
+    }
+
     pub(crate) fn writing_for_test(&self) -> bool {
         self.disk.try_lock().is_none()
     }

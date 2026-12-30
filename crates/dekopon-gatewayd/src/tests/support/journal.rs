@@ -209,3 +209,22 @@ pub(crate) fn put_running(store: &crate::store::DurableStore, name: &str, lines:
         .unwrap();
     }
 }
+
+pub(crate) async fn while_locked<T: Send + Sync + 'static, U: 'static>(
+    owner: &Arc<T>,
+    lock: fn(&T) -> dekopon_concurrency::MutexGuard<'_, U>,
+    check: impl Future<Output = ()>,
+) {
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::sync_channel(1);
+    let owner = Arc::clone(owner);
+    let blocker = tokio::task::spawn_blocking(move || {
+        let _guard = lock(&owner);
+        locked.send(()).unwrap();
+        held.recv_timeout(Duration::from_secs(10)).unwrap();
+    });
+    ready.await.unwrap();
+    check.await;
+    release.send(()).unwrap();
+    blocker.await.unwrap();
+}

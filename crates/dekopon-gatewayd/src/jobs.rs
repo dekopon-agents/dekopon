@@ -248,24 +248,11 @@ pub(crate) struct UntoldStops {
 #[derive(Default)]
 pub(crate) struct Retire {
     files: BTreeMap<JobId, Arc<JobFile>>,
-    pub(crate) replies: Vec<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl Retire {
-    pub(crate) fn finish(self) -> impl Future<Output = ()> {
-        let write =
-            (!self.files.is_empty()).then(|| dekopon_concurrency::offload(move || drop(self)));
-        async move {
-            if let Some(write) = write
-                && let Err(error) = write.await
-            {
-                dekopon_core::warn_event!(
-                    event: "gateway_job_file_failed",
-                    class: dekopon_core::TaskOutcome::from(error).category(),
-                    operation = "retire"
-                );
-            }
-        }
+    pub(crate) fn append(&mut self, mut other: Self) {
+        self.files.append(&mut other.files);
     }
 
     pub(crate) fn is_empty(&self) -> bool {

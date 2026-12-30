@@ -39,6 +39,7 @@ use dekopon_process::{
 use dekopon_shell::{CapabilityInvoker as _, HostActionAnswer};
 use futures_util::StreamExt as _;
 use thiserror::Error;
+use tokio::sync::watch;
 use tracing::Instrument as _;
 
 use crate::{
@@ -1036,9 +1037,9 @@ impl Running {
 
     fn stop(&mut self, via: CancelVia, outcome: &mut StopOutcome) -> CancelOutcome {
         self.cancellation.cancel_with(StopBy::Owner(via), |status| {
-            let (waiting, release) = tokio::sync::oneshot::channel();
-            status.retiring = Some(waiting);
-            outcome.retiring.push(release);
+            status
+                .retiring
+                .get_or_insert_with(|| outcome.retiring.clone());
             if via == CancelVia::MainBox {
                 let answer = outcome
                     .cancelled
@@ -1189,7 +1190,7 @@ pub(crate) struct StoppedAnswer {
 
 pub(crate) struct StopOutcome {
     pub running: CancelOutcome,
-    pub retiring: Vec<tokio::sync::oneshot::Receiver<()>>,
+    retiring: watch::Receiver<()>,
     pub cancelled: BTreeMap<String, StoppedAnswer>,
     pub dropped: Vec<FollowUp>,
 }
@@ -1712,9 +1713,11 @@ impl SessionGate {
 
     #[cfg(test)]
     pub(crate) fn cancel(&self, request: &CancelRequest) -> StopOutcome {
-        let mut stopped = self.cancel_owner_work(request, crate::transport::OwnerStop::All);
-        stopped.retiring.clear();
-        stopped
+        self.cancel_owner_work(
+            request,
+            crate::transport::OwnerStop::All,
+            &watch::Sender::new(()),
+        )
     }
 
     pub(crate) fn stop_for_shutdown(&self) -> Vec<FollowUp> {
@@ -1777,7 +1780,18 @@ impl SessionGate {
         floor.sweep();
     }
 
+    #[cfg(test)]
     pub(crate) fn cancel_invitation(&self, key: &str, invitation: u64, stop: &CancelRequest) {
+        self.stop_invitation(key, invitation, stop, &watch::Sender::new(()));
+    }
+
+    fn stop_invitation(
+        &self,
+        key: &str,
+        invitation: u64,
+        stop: &CancelRequest,
+        saving: &watch::Sender<()>,
+    ) {
         let mut floor = self.in_flight.lock();
         floor.end_follow(key, invitation);
         for holder in floor.holders.values_mut() {
@@ -1788,14 +1802,15 @@ impl SessionGate {
                 if running.lead.cause.invitation() != Some((key, invitation)) {
                     continue;
                 }
-                let stopped = if stop.is_from(&running.lead.person, &running.native_conversation) {
-                    running.cancellation.cancel_for_owner(stop.via)
+                let by = if stop.is_from(&running.lead.person, &running.native_conversation) {
+                    StopBy::Owner(stop.via)
                 } else {
-                    running
-                        .cancellation
-                        .cancel(CancelSource::User { via: stop.via })
+                    StopBy::Other(CancelSource::User { via: stop.via })
                 };
-                if stopped {
+                let stopped = running.cancellation.cancel_with(by, |status| {
+                    status.retiring = Some(saving.subscribe());
+                });
+                if stopped == CancelOutcome::Cancelled {
                     tracing::info!(name: "gateway.follow", { audit.event = "gateway.follow", operation = "turn-stopped", stopper = %stop.subject, turn.owner = %running.lead.person, invitation }, "gateway.follow");
                 }
             }
@@ -1807,10 +1822,11 @@ impl SessionGate {
         &self,
         request: &CancelRequest,
         scope: crate::transport::OwnerStop,
+        saving: &watch::Sender<()>,
     ) -> StopOutcome {
         let mut outcome = StopOutcome {
             running: CancelOutcome::NoSession,
-            retiring: Vec::new(),
+            retiring: saving.subscribe(),
             cancelled: BTreeMap::new(),
             dropped: Vec::new(),
         };
@@ -2356,7 +2372,7 @@ enum StopBy {
 }
 
 struct SessionStatus {
-    retiring: Option<tokio::sync::oneshot::Sender<()>>,
+    retiring: Option<watch::Receiver<()>>,
     phase: SessionState,
     children: Vec<Weak<Subagent>>,
 }
@@ -2389,6 +2405,12 @@ pub(crate) struct SessionCancellation {
     handle: CancelHandle,
     signal: CancelSignal,
     model: tokio::sync::watch::Sender<bool>,
+    stream_jobs: Option<Arc<StreamJobs>>,
+}
+
+struct StreamJobs {
+    jobs: Arc<crate::jobs::Jobs>,
+    request: CancelRequest,
 }
 
 impl SessionCancellation {
@@ -2406,6 +2428,7 @@ impl SessionCancellation {
             handle,
             signal,
             model: tokio::sync::watch::channel(false).0,
+            stream_jobs: None,
         }
     }
 
@@ -2491,7 +2514,7 @@ impl SessionCancellation {
         let mut state = self.state.lock();
         if let SessionState::Completing(completion) = state.phase {
             if completion == Completion::StreamStopRequested {
-                self.stop_locked(state, StopBy::Stream);
+                self.stop_locked(state, StopBy::Stream, |_| {});
             } else {
                 state.phase = SessionState::Delivering;
             }
@@ -2512,13 +2535,35 @@ impl SessionCancellation {
         self.cancel_as(StopBy::Other(source)) == CancelOutcome::Cancelled
     }
 
+    #[cfg(test)]
     pub(crate) fn cancel_for_owner(&self, via: CancelVia) -> bool {
         self.cancel_as(StopBy::Owner(via)) == CancelOutcome::Cancelled
     }
 
-    #[must_use]
-    pub(crate) fn stop_from_stream(&self) -> bool {
-        self.cancel_as(StopBy::Stream) == CancelOutcome::Cancelled
+    pub(crate) async fn retired(&self) {
+        let retiring = self.state.lock().retiring.clone();
+        if let Some(mut pending) = retiring {
+            let _closed = dekopon_concurrency::wait("stop.retire", pending.changed()).await;
+        }
+    }
+
+    pub(crate) fn stop_from_stream(
+        &self,
+        through: tokio::time::Instant,
+    ) -> Option<crate::gateway::StopEffects> {
+        let mut effects = crate::gateway::StopEffects::new(None);
+        let stopped = self.cancel_with(StopBy::Stream, |status| {
+            status.retiring = Some(effects.saving.subscribe());
+            // Claim the rows before a simultaneous socket Stop can take them.
+            if let Some(stream) = &self.stream_jobs {
+                effects.stop_jobs(
+                    &stream.jobs,
+                    &stream.request,
+                    crate::transport::OwnerStop::Through(through.into_std()),
+                );
+            }
+        });
+        (stopped == CancelOutcome::Cancelled).then_some(effects)
     }
 
     fn cancel_as(&self, by: StopBy) -> CancelOutcome {
@@ -2537,6 +2582,7 @@ impl SessionCancellation {
                     && by == StopBy::Owner(CancelVia::NativeStop) =>
             {
                 *completion = Completion::StreamStopRequested;
+                caught(&mut state);
                 return CancelOutcome::FinishingStream;
             }
             SessionState::Completing(_) if by != StopBy::Stream => {
@@ -2548,11 +2594,11 @@ impl SessionCancellation {
             | SessionState::Completing(_) => {}
         }
         let passed_on = state.phase == SessionState::Completing(Completion::StreamStopRequested);
-        caught(&mut state);
-        self.stop_locked(state, by);
         if passed_on {
+            self.stop_locked(state, by, |_| {});
             CancelOutcome::AlreadyCancelled
         } else {
+            self.stop_locked(state, by, caught);
             CancelOutcome::Cancelled
         }
     }
@@ -2561,6 +2607,7 @@ impl SessionCancellation {
         &self,
         mut state: dekopon_concurrency::MutexGuard<'_, SessionStatus>,
         by: StopBy,
+        caught: impl FnOnce(&mut SessionStatus),
     ) {
         let source = match by {
             StopBy::Other(source) => source,
@@ -2571,6 +2618,7 @@ impl SessionCancellation {
         };
         state.phase = SessionState::Cancelled(source);
         self.handle.cancel();
+        caught(&mut state);
         drop(state);
         self.model.send_replace(true);
     }
@@ -2738,12 +2786,13 @@ impl SessionRunner {
         key: &str,
         invitation: u64,
         stop: &CancelRequest,
+        saving: &watch::Sender<()>,
     ) -> Option<crate::jobs::UntoldStops> {
         // The invitation goes first: once it's gone its turns start no more jobs, so the jobs found next are all of them.
         if !table.suspend_invitation(key, invitation) {
             return None;
         }
-        self.gate.cancel_invitation(key, invitation, stop);
+        self.gate.stop_invitation(key, invitation, stop, saving);
         Some(self.jobs.cancel_invitation(key, invitation, stop))
     }
 
@@ -5656,7 +5705,18 @@ async fn session_turn(
         transport: message.transport.clone(),
         detail,
         settings,
-        cancellation: cancellation.clone(),
+        cancellation: SessionCancellation {
+            stream_jobs: settings.stream.then(|| {
+                Arc::new(StreamJobs {
+                    jobs: Arc::clone(&runner.jobs),
+                    request: CancelRequest {
+                        via: CancelVia::NativeStop,
+                        ..CancelRequest::of(message)
+                    },
+                })
+            }),
+            ..cancellation.clone()
+        },
         max_duration: route.max_duration,
         visibility,
         sign,
@@ -7422,9 +7482,10 @@ async fn session_turn(
                 }
                 crate::follow::LeaveTarget::Invitation(id) => id,
             };
+            let saving = watch::Sender::new(());
             if let Some(id) = invited
                 && let Some(stopped) =
-                    runner.end_invitation(&table, &key, id, &CancelRequest::of(message))
+                    runner.end_invitation(&table, &key, id, &CancelRequest::of(message), &saving)
             {
                 running::in_file(move || drop(stopped)).await;
                 release_thread_ownership(runner, message).await;
@@ -7612,10 +7673,7 @@ async fn end_reply(
         Terminal::Failed(line) => Some(crate::summary::excerpt(line)),
         Terminal::Silent => None,
     };
-    let retiring = cancellation.state.lock().retiring.take();
-    if let Some(mut pending) = retiring {
-        dekopon_concurrency::wait("stop.retire", pending.closed()).await;
-    }
+    cancellation.retired().await;
     let delivery = progress.terminal(terminal).await;
     crate::summary::reply(answered, &delivery);
     runner
