@@ -13,6 +13,8 @@ use tokio::sync::Notify;
 use super::slack::{SlackChannelKind, canonical_timestamp, slack_instant, slack_timestamp};
 use crate::store::{DurableStore, StoreFailed};
 
+const SLACK_TICK: Duration = Duration::from_micros(1);
+
 pub(in crate::transport) const HORIZON: Duration = Duration::from_hours(24);
 
 pub(in crate::transport) fn oldest(now: SystemTime) -> String {
@@ -66,7 +68,7 @@ impl Kind {
     fn just_before(&self, stamp: &str) -> String {
         match self {
             Self::Slack(_) => slack_instant(stamp)
-                .and_then(|at| at.checked_sub(Duration::from_micros(1)))
+                .and_then(|at| at.checked_sub(SLACK_TICK))
                 .map_or_else(|| stamp.to_owned(), slack_timestamp),
             Self::Discord(_) => discord_before(stamp).unwrap_or_else(|| stamp.to_owned()),
         }
@@ -86,6 +88,8 @@ pub(in crate::transport) struct ChatMarks {
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Waiting {
+    #[serde(skip)]
+    stopped_at: Option<SystemTime>,
     before: String,
     newest: String,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -153,6 +157,7 @@ impl ChatMarks {
         let mark = match self.kind {
             Kind::Discord(_) => {
                 self.discord_waiting = Some(Waiting {
+                    stopped_at: None,
                     before: before.clone(),
                     newest: ts.to_owned(),
                     dealt: BTreeSet::new(),
@@ -293,6 +298,7 @@ struct Room {
 impl Room {
     fn waiting(&self, kind: &Kind) -> Option<Waiting> {
         Some(Waiting {
+            stopped_at: None,
             before: kind.just_before(self.pending.first()?),
             newest: self.pending.last()?.clone(),
             dealt: BTreeSet::new(),
@@ -373,6 +379,33 @@ impl Marks {
             })
             .await,
         )
+    }
+
+    pub(crate) fn restore_follow_stops(
+        &self,
+        mut covering: impl FnMut(&Conversation, SystemTime) -> Option<SystemTime>,
+    ) {
+        let mut state = self.state.lock();
+        let State { team, boot, .. } = &mut *state;
+        let Some(team) = team else { return };
+        for (channel, chat) in boot {
+            if let Kind::Slack(kind) = chat.kind {
+                for (root, waiting) in &mut chat.slack_waiting {
+                    let Some(asked) =
+                        slack_instant(&waiting.before).and_then(|at| at.checked_add(SLACK_TICK))
+                    else {
+                        continue;
+                    };
+                    let conversation = Conversation {
+                        kind: kind.conversation_kind(root != &waiting.newest),
+                        container: Some(team.to_ascii_lowercase()),
+                        id: channel.to_ascii_lowercase(),
+                        thread: Some(root.clone()),
+                    };
+                    waiting.stopped_at = covering(&conversation, asked);
+                }
+            }
+        }
     }
 
     pub(in crate::transport) fn snapshot_for_look(
@@ -745,6 +778,17 @@ impl Line {
 
     pub(crate) fn sent(&self) -> Option<SystemTime> {
         self.kind.sent(&self.ts)
+    }
+
+    pub(crate) fn follow_stopped(&self) -> bool {
+        self.marks
+            .state
+            .lock()
+            .boot
+            .get(&self.chat.channel)
+            .and_then(|chat| chat.slack_waiting.get(&self.root))
+            .and_then(|waiting| waiting.stopped_at)
+            .is_some_and(|stop| self.sent().is_some_and(|sent| sent <= stop))
     }
 
     pub(crate) fn is_after(&self, other: &Self) -> bool {

@@ -456,6 +456,28 @@ impl Start<'_> {
             .collect();
         found.retain(|(file, _, _)| !taken_up.contains(&file.record.name));
         found.sort_by_key(|(_, _, cut)| cut.opening.began_ms);
+        store
+            .recover_follow_stops(|stops| {
+                for (_, _, cut) in &mut found {
+                    let anchor = &cut.opening.anchor;
+                    let key = crate::routes::follow_key(
+                        anchor.transport.as_str(),
+                        &anchor.agent,
+                        &anchor.conversation,
+                    );
+                    let asked = cut.opening.received_at.unwrap_or_else(|| cut.began());
+                    if stops.covering(&key, asked).is_some() {
+                        cut.take(Line::MayFollow(MayFollow::Stopped));
+                    }
+                }
+                for (transport, chat) in marks {
+                    chat.restore_follow_stops(|conversation, asked| {
+                        let route = self.routes.follow_routes(transport, conversation).next()?;
+                        stops.covering(&route.follow_key(conversation), asked)
+                    });
+                }
+            })
+            .inspect_err(|_| self.folder.leave_files())?;
         turns.cut = found
             .iter()
             .filter(|(_, _, cut)| cut.over.is_none())
@@ -840,7 +862,7 @@ impl Start<'_> {
                 expected: None,
                 asked_at: None,
             };
-            if let Ok(follow) = table.invite(key, home, route.route_index, by, None) {
+            if let Ok(follow) = table.invite(key, home, route.route_index, by) {
                 follow.write();
             }
         }

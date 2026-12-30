@@ -890,7 +890,15 @@ impl Bid {
             return Self::Nothing;
         }
         match &message.message_id {
-            MessageId::Native(_) | MessageId::QuestionAnswer(_) if stop.is_some() => Self::Stopped,
+            MessageId::Native(_) | MessageId::QuestionAnswer(_)
+                if stop.is_some()
+                    || message
+                        .tracking
+                        .line()
+                        .is_some_and(|line| line.follow_stopped()) =>
+            {
+                Self::Stopped
+            }
             MessageId::Native(_)
                 if message.addressed == Some(true) && message.trigger_instructions.is_none() =>
             {
@@ -909,11 +917,14 @@ impl Bid {
         }
     }
 
-    fn stopped(&mut self, at: tokio::time::Instant) {
-        *self = match *self {
-            Self::Tag(asked) | Self::Request(asked) if asked <= at => Self::Stopped,
-            Self::Tag(_) | Self::Request(_) | Self::Stopped | Self::Nothing => *self,
-        };
+    fn stop(&mut self, at: tokio::time::Instant) -> bool {
+        match *self {
+            Self::Tag(asked) | Self::Request(asked) if asked <= at => {
+                *self = Self::Stopped;
+                true
+            }
+            Self::Tag(_) | Self::Request(_) | Self::Stopped | Self::Nothing => false,
+        }
     }
 }
 
@@ -2846,13 +2857,13 @@ impl SessionRunner {
     pub(crate) fn end_invitation(
         &self,
         table: &crate::follow::FollowTable,
-        key: &str,
-        invitation: u64,
+        (key, invitation): (&str, u64),
+        stopped_at: SystemTime,
         stop: &CancelRequest,
         saving: &watch::Sender<()>,
     ) -> Option<crate::jobs::UntoldStops> {
         // The invitation goes first: once it's gone its turns start no more jobs, so the jobs found next are all of them.
-        if !table.suspend_invitation(key, invitation) {
+        if !table.suspend_invitation_at(key, invitation, stopped_at) {
             return None;
         }
         self.gate.stop_invitation(key, invitation, stop, saving);
@@ -4203,7 +4214,7 @@ impl SessionSteers {
             }
             steers
                 .turn
-                .may_follow(|| steers.gate.may_follow(&steers.key, &steers.cancellation));
+                .may_follow(steers.gate.may_follow(&steers.key, &steers.cancellation));
         })
     }
 
@@ -6240,9 +6251,11 @@ async fn session_turn(
             }),
         opens,
     });
-    let may_follow = runner
-        .gate
-        .may_follow(&admission_key(message), &cancellation);
+    let may_follow = || {
+        runner
+            .gate
+            .may_follow(&admission_key(message), &cancellation)
+    };
     if let Some(opening) = running::Opening::of(route, message, may_follow, kept) {
         turn.opens_with(opening);
     }
@@ -7462,12 +7475,11 @@ async fn session_turn(
                 .gate
                 .follow_answer(&admission_key(message), &cancellation, |tagged_at| {
                     let by = crate::follow::Inviter::Answer { tagged_at };
-                    table.invite(&follow, home, index, by, Some(&turn)).ok()
+                    table.invite(&follow, home, index, by).ok()
                 });
-        if let Some(pending) = &followed {
-            let signal = pending.signal();
+        if followed.is_some() {
             let (file, key) = (Arc::clone(&turn), route.follow_key(&message.conversation));
-            running::in_file(move || file.follows(&key, &signal)).await;
+            running::in_file(move || file.follows(&key)).await;
         }
         deferred.follows.extend(followed);
     }
@@ -7560,8 +7572,13 @@ async fn session_turn(
             };
             let saving = watch::Sender::new(());
             if let Some(id) = invited
-                && let Some(stopped) =
-                    runner.end_invitation(&table, &key, id, &CancelRequest::of(message), &saving)
+                && let Some(stopped) = runner.end_invitation(
+                    &table,
+                    (&key, id),
+                    SystemTime::now(),
+                    &CancelRequest::of(message),
+                    &saving,
+                )
             {
                 running::in_file(move || drop(stopped)).await;
                 release_thread_ownership(runner, message).await;

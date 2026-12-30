@@ -667,7 +667,8 @@ impl SessionGate {
         (transport, kind): (&str, ChatTransportKind),
         conversation: &Conversation,
         at: tokio::time::Instant,
-    ) {
+    ) -> bool {
+        let mut changed = false;
         let key = chat_key(transport, kind, conversation);
         if let Some(Holder::Session(mailbox)) = self.in_flight.lock().holders.get_mut(&key) {
             for bid in mailbox
@@ -676,9 +677,10 @@ impl SessionGate {
                 .map(|turn| &mut turn.bid)
                 .chain(mailbox.line.iter_mut().map(|queued| &mut queued.bid))
             {
-                bid.stopped(at);
+                changed |= bid.stop(at);
             }
         }
+        changed
     }
 
     pub(super) fn follow_answer(
