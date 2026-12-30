@@ -8,7 +8,8 @@ and [security limits](security-model.md).
 Dekopon has three goals, in priority order. A change is judged by which goal it serves. A subsystem
 that serves none is a candidate for deletion, however well built.
 
-1. **Credentials the agent never holds.** A model can name a secret but can't read it. Secret values
+1. **Credentials the agent never holds.** The agent never holds a credential dekopon uses for it.
+   It can name one and can't read one. Their values
    stay in the broker, out of the model, shell, gateway, wire protocol, provider memory and
    telemetry. The broker's own HTTP engine adds a credential after the provider has built its
    request. The endpoint you authorize receives it, so you're trusting that endpoint.
