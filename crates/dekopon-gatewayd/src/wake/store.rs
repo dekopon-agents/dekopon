@@ -198,7 +198,7 @@ enum WakeKind {
 #[derive(Clone, Copy, Debug)]
 enum WatchLease {
     Idle,
-    Running,
+    Running { due: SystemTime },
 }
 
 impl Wake {
@@ -391,17 +391,20 @@ impl Wake {
 
     fn due_at(&self) -> Option<SystemTime> {
         if let WakeKind::Watch {
-            probe,
-            until,
-            lease,
+            lease: WatchLease::Running { .. },
             ..
-        } = &self.kind
+        } = self.kind
+        {
+            return None;
+        }
+        self.appointment()
+    }
+
+    fn appointment(&self) -> Option<SystemTime> {
+        if let WakeKind::Watch { probe, until, .. } = &self.kind
             && probe.purpose == WatchPurpose::Ordinary
         {
-            return match lease {
-                WatchLease::Idle => Some(self.next_at.min(*until)),
-                WatchLease::Running => None,
-            };
+            return Some(self.retry_at.unwrap_or(self.next_at.min(*until)));
         }
         let Some(subscription) = self.subscription() else {
             return Some(self.retry_at.unwrap_or(self.next_at));
@@ -417,7 +420,7 @@ impl Wake {
     }
 
     fn summary(&self, now: SystemTime) -> WakeSummary {
-        let due_at = self.due_at().unwrap_or(self.next_at);
+        let due_at = self.appointment().unwrap_or(self.next_at);
         let until = |at: SystemTime| at.duration_since(now).unwrap_or_default();
         WakeSummary {
             id: self.id,
@@ -2247,8 +2250,18 @@ impl WakeStore {
                                     return true;
                                 }
                                 WatchPurpose::Ordinary => {
-                                    *lease = WatchLease::Running;
-                                    now + *every
+                                    *lease = WatchLease::Running { due };
+                                    // Timer jitter must not cost a watch its last whole-second slot.
+                                    let next = if now < due + Duration::from_secs(1) {
+                                        due + *every
+                                    } else {
+                                        now + *every
+                                    };
+                                    let earliest = now + self.bounds.min_interval;
+                                    if next <= *until && next < earliest {
+                                        wake.retry_at = Some(earliest);
+                                    }
+                                    next
                                 }
                             };
                             ticks.push(Tick {
@@ -2310,10 +2323,14 @@ impl WakeStore {
                             wake.next_at -= repeat.every();
                             wake.retry_at = Some(at);
                         }
-                        WakeKind::Watch { lease, .. } => {
-                            *lease = WatchLease::Idle;
-                            wake.next_at = at;
-                        }
+                        WakeKind::Watch { lease, .. } => match *lease {
+                            WatchLease::Running { due } => {
+                                *lease = WatchLease::Idle;
+                                wake.next_at = due;
+                                wake.retry_at = Some(at);
+                            }
+                            WatchLease::Idle => wake.next_at = at,
+                        },
                         WakeKind::Once => wake.next_at = at,
                     }
                 }
