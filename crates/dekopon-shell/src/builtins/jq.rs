@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::{cell::Cell, collections::BTreeSet};
 
 use crate::interp::telemetry::StageObservation;
 use dekopon_process::pipe::{PipeReader, ReadOutcome};
@@ -702,7 +702,9 @@ fn update_path() -> jaq_core::native::Fun<data::JustLut<Val>> {
                     .paths((ctx, (input.clone(), Default::default())))
                     .map(|item| item.map(|(_, path)| path))
                     .collect::<Result<Vec<_>, _>>()?;
-                paths.into_iter().try_fold(input, |root, path| {
+                let mut removals = BTreeSet::new();
+                let multiple = paths.len() > 1;
+                let root = paths.into_iter().try_fold(input, |root, path| {
                     let keys: Vec<_> = path.iter().take(MAX_DEPTH + 1).collect();
                     if keys.len() > MAX_DEPTH {
                         return Err(jaq_json::Error::str(format_args!(
@@ -710,7 +712,19 @@ fn update_path() -> jaq_core::native::Fun<data::JustLut<Val>> {
                         ))
                         .into());
                     }
-                    update_at(root, &keys, &update)
+                    let defer = multiple && matches!(keys.first(), Some(Val::Num(_)));
+                    let removed = Cell::new(Vec::new());
+                    let root = update_at(root, &keys, &update, defer.then_some(&removed))?;
+                    let mut path = removed.into_inner();
+                    if !path.is_empty() {
+                        path.reverse();
+                        removals.insert(path);
+                    }
+                    Ok::<_, Exn<Val>>(root)
+                })?;
+                removals.into_iter().rev().try_fold(root, |root, path| {
+                    let keys: Vec<_> = path.iter().rev().collect();
+                    update_at(root, &keys, &|_| Box::new(std::iter::empty()), None)
                 })
             }))
         }),
@@ -721,16 +735,19 @@ fn update_at<'a>(
     root: Val,
     keys: &[&Val],
     update: &impl Fn(Val) -> jaq_core::ValXs<'a, Val>,
+    removed: Option<&Cell<Vec<Val>>>,
 ) -> jaq_json::ValX<'a> {
     let Some((&key, rest)) = keys.split_last() else {
         return Ok(update(root).next().transpose()?.unwrap_or(Val::Null));
     };
     check_key(&root, key)?;
+    let mut absolute = None;
     let missing = match (&root, key) {
         (Val::Null, _) => true,
         (Val::Obj(fields), _) => !fields.contains_key(key),
         (Val::Arr(items), Val::Num(number)) => number.as_isize().is_some_and(|i| {
             if i < 0 {
+                absolute = Some(Val::from(items.len() as isize + i));
                 i.unsigned_abs() > items.len()
             } else {
                 i.unsigned_abs() >= items.len()
@@ -747,14 +764,28 @@ fn update_at<'a>(
         }
         return Ok(insert_missing(root, key, value)?);
     }
-    root.map_index(key, Opt::Essential, |child| {
+    let key = absolute.as_ref().unwrap_or(key);
+    let root = root.map_index(key, Opt::Essential, |child| {
         if rest.is_empty() {
-            update(child).next()
+            update(child).next().or_else(|| {
+                removed?.set(vec![key.clone()]);
+                Some(Ok(Val::Null))
+            })
         } else {
-            Some(update_at(child, rest, update))
+            Some(update_at(child, rest, update, removed))
         }
         .into_iter()
-    })
+    })?;
+    if !rest.is_empty()
+        && let Some(removed) = removed
+    {
+        let mut path = removed.take();
+        if !path.is_empty() {
+            path.push(key.clone());
+            removed.set(path);
+        }
+    }
+    Ok(root)
 }
 
 fn insert_missing(root: Val, key: &Val, value: Val) -> jaq_json::ValR {

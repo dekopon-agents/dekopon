@@ -264,13 +264,70 @@ fn assignments_preserve_index_and_arithmetic_errors() {
     }
 }
 
-fn assert_deletion(source: &str, input: Value, expected: Value) {
-    let outcome = filter(source, input);
-    assert_eq!(outcome.exit_code.get(), 0, "{source}: {outcome:?}");
+#[test]
+fn empty_updates_keep_later_writes_on_the_selected_rows() {
+    assert_filter(
+        "(.[] | select(.id < 3)) |= if .id == 1 then empty else .counts.x += 1 end",
+        json!([{"id":1},{"id":2},{"id":3}]),
+        json!([{"id":2,"counts":{"x":1}},{"id":3}]),
+    );
+    assert_filter(
+        ".a[]? |= tonumber?",
+        json!({"a":["bad","2"]}),
+        json!({"a":[2]}),
+    );
+    assert_filter(
+        "(.[] | select(. <= 2)) |= if . == 1 then empty else null end",
+        json!([1, 2, 3, 4]),
+        json!([null, 3, 4]),
+    );
+}
+
+#[test]
+fn empty_updates_remove_each_selected_slot_once_in_each_array() {
+    assert_filter(
+        "(.[-1][0],.[1][-2],.[0][0]) |= empty",
+        json!([[1, 2], [3, 4]]),
+        json!([[2], [4]]),
+    );
+    for source in [
+        "(.[] | select(. <= 2)) |= empty",
+        "del(.[] | select(. <= 2))",
+        "def rows: .[] | select(. <= 2); del(rows)",
+    ] {
+        assert_filter(source, json!([1, 2, 3, 4]), json!([3, 4]));
+    }
+    for source in ["del(.a | .[])", "del(.a[]?)"] {
+        assert_filter(source, json!({"a":[1,2,3]}), json!({"a":[]}));
+    }
+    assert_filter(
+        "del(.. | select(. == null))",
+        json!({"a":[1,null,null,2]}),
+        json!({"a":[1,2]}),
+    );
+    for source in [
+        "(.a[].b[] | select(. < 3)) |= empty",
+        "del(.a[].b[] | select(. < 3))",
+    ] {
+        assert_filter(
+            source,
+            json!({"a":[{"b":[1,2,3]},{"b":[2,1,4]}]}),
+            json!({"a":[{"b":[3]},{"b":[4]}]}),
+        );
+    }
+}
+
+#[test]
+fn file_updates_evaluate_selected_rows_in_order_before_removing_slots() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        r#"echo '[1,2,3,4]' > rows
+jq 'try (.[0,2,3,1] |= if . == 1 then empty else error(tostring) end) catch .' rows"#,
+        &Invoker,
+    );
+    assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
     assert_eq!(
         serde_json::from_str::<Value>(&outcome.output).unwrap(),
-        expected,
-        "{source}"
+        json!("3"),
     );
 }
 
@@ -303,7 +360,7 @@ fn deletions_use_each_calls_original_positions_like_jq_1_7() {
             json!([[4]]),
         ),
     ] {
-        assert_deletion(source, input.clone(), expected);
+        assert_filter(source, input.clone(), expected);
     }
 }
 
@@ -322,18 +379,18 @@ fn deletions_resolve_disjoint_slices_and_indices_together() {
         ("del(.[1:3][0],.[-1])", json!([1, 3, 4])),
         ("del(.[1:][-2:],.[0])", json!([2, 3])),
     ] {
-        assert_deletion(source, json!([1, 2, 3, 4, 5]), expected);
+        assert_filter(source, json!([1, 2, 3, 4, 5]), expected);
     }
 }
 
 #[test]
 fn deletions_skip_optional_lookups_through_null() {
-    assert_deletion(
+    assert_filter(
         "del(.[][0]?)",
         json!([null, [1, 2, 3]]),
         json!([null, [2, 3]]),
     );
-    assert_deletion(
+    assert_filter(
         "del(.a[] | .b?)",
         json!({"a":[1,null,{"b":"hi"}],"ok":false,"o":{},"empty":[]}),
         json!({"a":[1,null,{}],"ok":false,"o":{},"empty":[]}),
