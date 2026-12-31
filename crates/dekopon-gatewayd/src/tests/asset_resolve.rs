@@ -1358,6 +1358,48 @@ async fn history_refills_share_one_total_fetch_deadline() {
     assert_eq!(tokio::time::Instant::now() - start, ASSET_FETCH_TIMEOUT);
 }
 
+#[tokio::test]
+async fn an_oversized_telegram_video_explains_the_refusal_before_any_fetch() {
+    let store = store(1 << 30);
+    let access = access("video");
+    let gate = Gate::open(b"");
+    let session = session(&store, &access, &gate);
+    let limit = 8 * 1024 * 1024;
+    let size = limit + 1;
+    let registered = store.assets_for_access(
+        &access,
+        vec![PendingAsset {
+            name: "clip.mp4".into(),
+            mime: "video/mp4".into(),
+            size: Some(size),
+            source: Some(AssetSourceRef::Telegram {
+                file_id: "clip".into(),
+            }),
+        }],
+        Instant::now(),
+    );
+    let id = registered.arrived[0];
+    let line = format!(
+        "\n  chat-asset:{id} — clip.mp4 (video/mp4, 8388609 bytes) — attached to this message — exceeds the 8388608-byte transfer limit. Ask for a smaller upload or an extract."
+    );
+    let note =
+        |budget| reference_note(&registered, NativeInputs::ALL, TextReader::AssetCat, budget);
+    assert_eq!(
+        note(crate::transport::MAX_INBOUND_TEXT_BYTES).text,
+        format!("{NOTE_HEADER}{line}]")
+    );
+    assert_eq!(note(line.len()).text, line);
+    assert_eq!(
+        session.resolve_input(id).await.err(),
+        Some(ChatAssetRefusal::AssetTooLarge {
+            asset: id,
+            size,
+            limit
+        })
+    );
+    assert_eq!(gate.fetches(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn documents_and_pictures_fetch_up_to_one_hundred_mib() {
     use dekopon_agent::attachment::{ChatAssetRefusal, ChatAssetSource as _};
