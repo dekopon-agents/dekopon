@@ -40,6 +40,7 @@ const VARIABLES: &[Variable] = variables! {
     "failed_attempts", "failed model calls", |line| Value::from(line.stats.failed);
     "retry_wait", "wait between retries", |line| seconds(line.stats.wait);
     "cache", "🔥 hit, ☃️ miss or ? unknown on the first model call, then any retry's", |line| Value::from(line.stats.cache());
+    "was_hot", "true if the first answer attempt hit the cache, false on a miss, undefined if unmeasured", |line| optional(line.stats.was_hot());
     "arrival", "chat service's timestamp to the gateway receiving the message", |line| measured(line.arrival);
     "prepare", "start of work to the first byte of the first model request", |line| measured(line.prepare);
     "first_token", "that byte to the first content the model sent, if it streams", |line| measured(line.first_token);
@@ -396,7 +397,7 @@ mod tests {
         assert_eq!(
             template(&all).unwrap().sample,
             "model=model-a;effort=high;steps=2;tokens=1234;work_time=10.0;queue_wait=180.0;retries=1;\
-             failed_attempts=1;retry_wait=2.0;cache=🔥 (retry ☃️);arrival=0.4;prepare=1.2;\
+             failed_attempts=1;retry_wait=2.0;cache=🔥 (retry ☃️);was_hot=True;arrival=0.4;prepare=1.2;\
              first_token=2.1;model_time=6.5;tool_time=2.0;total=190.4;cost=0.12;helper_cost=0.09"
         );
         let measured = template(
@@ -424,7 +425,7 @@ mod tests {
     #[test]
     fn a_bad_template_is_refused_with_every_unknown_name() {
         assert!(matches!(
-            template("{{ frist_token }} {% if totl > 1 %}{{ range }}{% endif %}"),
+            template("{{ was_hot }} {{ frist_token }} {% if totl > 1 %}{{ range }}{% endif %}"),
             Err(TemplateError::Unknown(names)) if names == ["frist_token", "range", "totl"]
         ));
         for bad in [
