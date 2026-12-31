@@ -3,6 +3,8 @@ use dekopon_core::private_file::{
     TemporarySweep, replace_private_file_with, sweep_stale_temporaries,
 };
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::{
     collections::HashSet,
     fs::{self, DirBuilder, File, OpenOptions},
@@ -196,6 +198,8 @@ pub(crate) struct Retention {
     #[cfg(test)]
     pub(super) after_publish_error: Option<io::ErrorKind>,
     #[cfg(test)]
+    pub(super) before_recency_save: Option<(SyncSender<()>, Receiver<()>)>,
+    #[cfg(test)]
     binding_publications: HashMap<StoredKey, usize>,
 }
 
@@ -213,6 +217,8 @@ impl Retention {
             publications: Vec::new(),
             #[cfg(test)]
             after_publish_error: None,
+            #[cfg(test)]
+            before_recency_save: None,
             #[cfg(test)]
             binding_publications: HashMap::new(),
             index: Index {
@@ -489,6 +495,11 @@ impl Retention {
             Recency::Touch => {
                 self.index.clock += 1;
                 file.used = self.index.clock;
+                #[cfg(test)]
+                if let Some((paused, resume)) = self.before_recency_save.take() {
+                    paused.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
                 self.persist()?;
             }
             Recency::Keep => (),
