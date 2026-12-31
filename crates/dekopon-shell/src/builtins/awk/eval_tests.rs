@@ -142,17 +142,26 @@ fn rules_fields_and_functions_run_over_a_real_reader() {
 }
 
 #[test]
-fn array_keys_compare_numerically_with_numbers_and_lexically_with_strings() {
-    for (condition, input, expected) in [
-        ("k>9", "2\n10\n10\n", "2\n"),
-        ("k>=10", "2\n10\n10\n", "2\n"),
-        ("k<10", "2\n10\n10\n", "1\n"),
-        (r#"k>"9""#, "2\n10\n10\n", "0\n"),
-        ("k==2", "2\n02\n02\n", "3\n"),
-        (r#"k=="2""#, "2\n02\n02\n", "1\n"),
+fn array_keys_keep_the_type_of_the_first_subscript() {
+    let fields = "{n[$1]++}";
+    let durations = "2\n10\n10\n";
+    let codes = "2\n02\n02\n";
+    for (setup, condition, input, expected) in [
+        (fields, "k>9", durations, "2\n"),
+        (fields, "k>=10", durations, "2\n"),
+        (fields, "k<10", durations, "1\n"),
+        (fields, r#"k>"9""#, durations, "0\n"),
+        (fields, "k==2", codes, "3\n"),
+        (fields, r#"k=="2""#, codes, "1\n"),
+        (r#"BEGIN{n["02"]=2;n["2"]=1}"#, "k==2", "", "1\n"),
+        ("{n[substr($1,1)]++}", "k==2", codes, "1\n"),
+        (r#"BEGIN{n["02"]} {n[$1]++}"#, "k==2", codes, "1\n"),
+        (r#"{n[$1]++} END{n["02"]++}"#, "k==2", codes, "4\n"),
+        (r#"{n[$1]++;delete n[$1];n["02"]=2}"#, "k!=2", "02\n", "2\n"),
+        (r#"BEGIN{split("1 1 1 1 1 1 1 1 1 1",n)}"#, "k>9", "", "1\n"),
     ] {
         let program =
-            format!("{{n[$1]++}} END{{for(k in n) if({condition}) total+=n[k]; print total+0}}");
+            format!("{setup} END{{for(k in n) if({condition}) total+=n[k]; print total+0}}");
         let (result, output) = run(&[&program], input.as_bytes(), Limits::default());
         assert_eq!(result, Ok(ExitCode::SUCCESS), "{program}");
         assert_eq!(output, expected.as_bytes(), "{program}");
