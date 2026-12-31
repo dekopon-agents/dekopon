@@ -283,12 +283,10 @@ fn emit_grep(
 
     emit: &mut impl FnMut(&[u8]) -> Result<bool, CommandFailure>,
 ) -> Result<bool, CommandFailure> {
-    let context = config.before > 0
-        || config.after > 0
-        || match config.context {
-            ContextFlag::Given => progress.file.is_some(),
-            ContextFlag::Absent => false,
-        };
+    let context = match config.context {
+        ContextFlag::Given => true,
+        ContextFlag::Absent => false,
+    };
     let apart = if progress.last_emitted > 0 {
         index > progress.last_emitted.saturating_add(1)
     } else {
