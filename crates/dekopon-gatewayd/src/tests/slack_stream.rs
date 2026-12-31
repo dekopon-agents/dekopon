@@ -1426,10 +1426,17 @@ fn asked_in_a_thread() -> InboundMessage {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ending {
     LastWrite,
-    SessionStop,
-    WorkerStop,
+    SessionStop(Notice),
+    WorkerStop(Notice),
     ModelFailure,
     Answer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Notice {
+    InPlace,
+    EditRefused,
+    TooLong,
 }
 
 #[test]
@@ -1440,8 +1447,20 @@ fn a_stop_on_the_last_write_summarizes_the_retained_preview_without_delivering_t
 
 #[test]
 fn a_stop_summarizes_the_visible_answer_whichever_side_finishes_first() {
-    check_stream_summary(Ending::WorkerStop);
-    check_stream_summary(Ending::SessionStop);
+    check_stream_summary(Ending::WorkerStop(Notice::InPlace));
+    check_stream_summary(Ending::SessionStop(Notice::InPlace));
+}
+
+#[test]
+fn a_worker_stop_with_a_separate_notice_summarizes_the_preview() {
+    check_stream_summary(Ending::WorkerStop(Notice::EditRefused));
+    check_stream_summary(Ending::WorkerStop(Notice::TooLong));
+}
+
+#[test]
+fn a_session_stop_with_a_separate_notice_summarizes_the_preview() {
+    check_stream_summary(Ending::SessionStop(Notice::EditRefused));
+    check_stream_summary(Ending::SessionStop(Notice::TooLong));
 }
 
 #[test]
@@ -1454,12 +1473,23 @@ fn check_stream_summary(ending: Ending) {
     use crate::session::{MODEL_DEADLINE_REPLY, STOPPED_REPLY};
 
     const STREAM_ID: &str = "1700000001.000100";
+    let notice = match ending {
+        Ending::SessionStop(notice) | Ending::WorkerStop(notice) => notice,
+        Ending::LastWrite | Ending::ModelFailure | Ending::Answer => Notice::InPlace,
+    };
+    let separate = notice != Notice::InPlace;
     let preview = "é".repeat(160);
-    let written = format!("{preview} {}", "x".repeat(80));
+    let tail = if notice == Notice::TooLong {
+        12_000
+    } else {
+        80
+    };
+    let written = format!("{preview} {}", "x".repeat(tail));
     let full = format!("{written} unseen");
     let (outcome, retained) = match ending {
         Ending::LastWrite => ("cancelled", format!("{preview}\n\n{STOPPED_REPLY}")),
-        Ending::SessionStop | Ending::WorkerStop => {
+        Ending::SessionStop(_) | Ending::WorkerStop(_) if separate => ("cancelled", preview),
+        Ending::SessionStop(_) | Ending::WorkerStop(_) => {
             ("cancelled", format!("{written}\n\n{STOPPED_REPLY}"))
         }
         Ending::ModelFailure => ("failed", format!("{written}\n\n{MODEL_DEADLINE_REPLY}")),
@@ -1495,10 +1525,15 @@ fn check_stream_summary(ending: Ending) {
         let release = Arc::new(tokio::sync::Notify::new());
         let waiting = Arc::clone(&release);
         let slack = slack_taking_files(move |method, _| match (method, ending) {
-            ("chat.startStream", Ending::SessionStop) => {
+            ("chat.startStream", Ending::SessionStop(_)) => {
                 Reply::TakenOnRelease(Arc::clone(&waiting))
             }
-            ("chat.stopStream", Ending::LastWrite) => Reply::Refused("stopped_by_user"),
+            ("chat.stopStream", _) if ending == Ending::LastWrite || separate => {
+                Reply::Refused("stopped_by_user")
+            }
+            ("chat.update", _) if notice == Notice::EditRefused => {
+                Reply::Refused("cant_update_message")
+            }
             _ => Reply::Taken,
         });
         let runner = runner_with(broker, Arc::new(model), 4);
@@ -1512,14 +1547,19 @@ fn check_stream_summary(ending: Ending) {
         );
         tokio::join!(session, async {
             slack.reached("chat.startStream", 1).await;
-            if matches!(ending, Ending::WorkerStop | Ending::SessionStop) {
+            if matches!(ending, Ending::WorkerStop(_) | Ending::SessionStop(_)) {
                 assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);
-                if ending == Ending::WorkerStop {
-                    slack.reached("chat.update", 1).await;
+                if let Ending::WorkerStop(_) = ending {
+                    let method = if separate {
+                        "chat.postMessage"
+                    } else {
+                        "chat.update"
+                    };
+                    slack.reached(method, 1).await;
                 }
             }
             show.send(()).unwrap();
-            if ending == Ending::SessionStop {
+            if let Ending::SessionStop(_) = ending {
                 yield_until("the session records the Stop", || {
                     !runner.pending_notices.lock().is_empty()
                 })
@@ -1528,17 +1568,28 @@ fn check_stream_summary(ending: Ending) {
             }
         });
         runner.thread_owner.drain().await;
-        assert_eq!(slack.of("chat.stopStream").len(), 1);
+        let stops = slack.of("chat.stopStream");
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0]["ts"], STREAM_ID);
         assert_eq!(
             slack.of("files.getUploadURLExternal").len(),
             usize::from(ending == Ending::Answer)
         );
-        assert!(slack.of("chat.postMessage").is_empty());
-        assert_eq!(slack.of("chat.update").len(), 1);
+        assert_eq!(slack.of("chat.postMessage").len(), usize::from(separate));
+        assert_eq!(
+            slack.of("chat.update").len(),
+            usize::from(notice != Notice::TooLong)
+        );
         let thread = slack.thread();
-        assert_eq!(thread.len(), 1);
-        assert_eq!(thread[0]["blocks"][0]["text"], retained);
-        assert_eq!(thread[0]["ts"], STREAM_ID);
+        if separate {
+            assert_eq!(thread.len(), 2);
+            assert_eq!(thread[0]["text"].as_str().unwrap().trim_end(), retained);
+            assert_eq!(thread[1]["text"], STOPPED_REPLY);
+        } else {
+            assert_eq!(thread.len(), 1);
+            assert_eq!(thread[0]["blocks"][0]["text"], retained);
+            assert_eq!(thread[0]["ts"], STREAM_ID);
+        }
     });
     let delivered = ending != Ending::LastWrite;
     let audits = spans
@@ -1555,10 +1606,15 @@ fn check_stream_summary(ending: Ending) {
     assert_eq!(field(row, "summary.outcome"), Some(&outcome.into()));
     assert_eq!(field(row, "summary.delivered"), Some(&delivered.into()));
     assert_eq!(field(row, "summary.reply_id"), Some(&STREAM_ID.into()));
-    let prefix: String = retained.replace('\n', " ").chars().take(199).collect();
+    let expected = if separate {
+        retained
+    } else {
+        let prefix: String = retained.replace('\n', " ").chars().take(199).collect();
+        format!("{prefix}…")
+    };
     assert_eq!(
         field(row, "summary.answered"),
-        Some(&format!("{prefix}…").into()),
+        Some(&expected.into()),
         "{ending:?}"
     );
 }

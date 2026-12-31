@@ -327,7 +327,10 @@ impl<'a> Answer<'a> {
         };
         let reply = OutboundReply::text(ended(partial.as_str(), &line));
         let mut delivery = self.finalize(reply, kind).await;
-        if self.chat.counters.live_answer && delivery.accepted() {
+        if self.chat.counters.live_answer
+            && delivery.accepted()
+            && delivery.retained_excerpt.is_none()
+        {
             delivery.retained_excerpt = self.sent.as_deref().map(crate::summary::excerpt);
         }
         delivery
@@ -361,12 +364,8 @@ impl<'a> Answer<'a> {
                 None => self.deliver(reply).await,
             };
             if kept.is_some() || told.accepted() {
-                let retained = match &kept {
-                    Some(message) if told.reply_id.as_ref() != Some(&message.id) => &partial,
-                    Some(_) | None => self.sent.as_deref().unwrap_or(&partial),
-                };
-                delivery.retained_excerpt = Some(crate::summary::excerpt(retained));
-                delivery.reply_id = kept.map(|message| message.id).or(told.reply_id.take());
+                delivery.reply_id = told.reply_id.take();
+                self.retain_preview(&mut delivery, kept, &partial);
                 delivery.words = Words::Stopped {
                     confirmed: partial.len(),
                 };
@@ -384,6 +383,17 @@ impl<'a> Answer<'a> {
             self.remember_restart(line).await;
         }
         delivery
+    }
+
+    fn retain_preview(&self, delivery: &mut Delivery, kept: Option<MessageRef>, shown: &str) {
+        let retained = match kept {
+            Some(message) if delivery.reply_id.as_ref() != Some(&message.id) => {
+                delivery.reply_id = Some(message.id);
+                shown
+            }
+            Some(_) | None => self.sent.as_deref().unwrap_or(shown),
+        };
+        delivery.retained_excerpt = Some(crate::summary::excerpt(retained));
     }
 
     pub async fn remember_restart(&mut self, line: PickUp) {
@@ -488,7 +498,13 @@ impl<'a> Answer<'a> {
             }
             Finalizing::Line => {
                 let line = crate::session::STOPPED_REPLY.to_owned();
-                self.edit_stopped_stream(&stop.message, reply, line).await
+                let mut delivery = self.edit_stopped_stream(&stop.message, reply, line).await;
+                if delivery.accepted()
+                    && let Some(shown) = showed
+                {
+                    self.retain_preview(&mut delivery, Some(stop.message), &shown);
+                }
+                delivery
             }
         }
     }
