@@ -939,20 +939,20 @@ pub(crate) fn replay_transcript(
     })?;
     reducer.finish(&ModelKey::new(crate::model::Backend::Codex, "transcript"))
 }
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "reshaped by the unit that next rewrites this"
-)]
+
 fn credential_failure(source: ChatGptError) -> InferenceError {
     match source {
-        source @ ChatGptError::TokenRefused {
-            status: 401 | 403, ..
-        } => AuthError::Credential(source).into(),
-        source @ ChatGptError::TokenRefused {
+        ChatGptError::TokenRefused {
             status,
             retry_after,
+            ref code,
             ..
         } => {
+            if matches!(status, 401 | 403)
+                || (status == 400 && code.as_deref() == Some("invalid_grant"))
+            {
+                return AuthError::Credential(source).into();
+            }
             let failure = ProviderFailure::credential(status, retry_after, source);
             if status == 429 {
                 crate::error::RateLimitError(failure).into()
@@ -960,7 +960,20 @@ fn credential_failure(source: ChatGptError) -> InferenceError {
                 failure.into()
             }
         }
-        source => TransportFailure::Credential(source).into(),
+        ChatGptError::Configuration(_)
+        | ChatGptError::NotLoggedIn { .. }
+        | ChatGptError::ReadAuth { .. }
+        | ChatGptError::ParseAuth { .. }
+        | ChatGptError::SerializeAuth { .. }
+        | ChatGptError::LockAuth { .. }
+        | ChatGptError::WriteAuth { .. }
+        | ChatGptError::RemoveAuth { .. }
+        | ChatGptError::Output { .. }
+        | ChatGptError::RefreshTask(_)
+        | ChatGptError::Request(_)
+        | ChatGptError::Protocol(_)
+        | ChatGptError::Login(_)
+        | ChatGptError::LoginTimeout => TransportFailure::Credential(source).into(),
     }
 }
 
@@ -1927,6 +1940,35 @@ mod tests {
             InferenceError::Protocol(ProtocolFailure::Decode(_))
         ));
         assert_redacted(&error, &trace, &["synthetic-access-initial"]);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_forced_refresh_stops_before_resending_the_model_request() {
+        let (_directory, server, client) = fixture(vec![
+            MockResponse::failure(401, serde_json::json!({})),
+            MockResponse::failure(
+                400,
+                serde_json::json!({"error":"invalid_grant","error_description":"fixture refusal"}),
+            ),
+            MockResponse::sse(include_str!("fixtures/codex-answer.sse")),
+        ]);
+        let mut call = crate::mock::ModelCall::default();
+        let error = call
+            .generate(&ModelClient::Codex(client), &control())
+            .await
+            .unwrap_err();
+        let base = server.base_url();
+        assert_eq!(
+            server.request_uris(),
+            [format!("{base}/responses"), format!("{base}/token")]
+        );
+        assert!(matches!(
+            error,
+            InferenceError::Authentication(AuthError::Credential(ChatGptError::TokenRefused {
+                status: 400, code: Some(code), ..
+            })) if code == "invalid_grant"
+        ));
+        assert!(!call.trace.text().contains("fixture refusal"));
     }
 
     #[tokio::test]
