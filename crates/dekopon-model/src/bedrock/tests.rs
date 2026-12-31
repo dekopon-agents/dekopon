@@ -578,6 +578,7 @@ async fn throttles_charge_only_started_attempts_and_the_retry_counts_all_input()
         let control = control();
         let messages = [ModelMessage::user("hello")];
         let mut observe = |_| ControlFlow::Continue(());
+        let mut usage = None;
         let mut run = std::pin::pin!(trace.export_attempts(client.generate_with_budget(
             GenerateRequest {
                 messages: &messages,
@@ -597,6 +598,7 @@ async fn throttles_charge_only_started_attempts_and_the_retry_counts_all_input()
                 admitted: &|| Ok(()),
                 report: &|_, _, _| {},
             }),
+            &mut usage,
         )));
         let used = || metering.statuses(&call.agent).unwrap()[0].1.used.0;
         let waiting = std::time::Instant::now();

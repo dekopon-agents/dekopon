@@ -15,6 +15,7 @@ use dekopon_concurrency::{OffloadError, OffloadTrace, offload};
 use dekopon_core::{AgentId, AssetNumber, TaskOutcome};
 use dekopon_model::{
     error::{InferenceError, TransportFailure},
+    inference::GenerateRequest,
     model::{AssistantTurn, ChatModel, CompletionOptions, ModelKey, ModelMessage},
     replay::ReplayMessage,
     text::Text,
@@ -873,7 +874,12 @@ fn complete_request(
     );
     let options = CompletionOptions::default().with_effort(call.effort);
     let mut meter = Metering::unadmitted(call, estimate);
-    let result = client.complete(messages, &[], &options, &mut |event| {
+    let request = GenerateRequest {
+        messages,
+        tools: &[],
+        options: &options,
+    };
+    let (result, usage) = client.complete_with_usage(request, &mut |event| {
         match event {
             dekopon_model::TurnEvent::TextDelta(text) => meter.observe_text(text.len()),
             dekopon_model::TurnEvent::Retrying { .. } | dekopon_model::TurnEvent::RetryAnswered => {
@@ -881,15 +887,13 @@ fn complete_request(
         }
         ControlFlow::Continue(())
     });
-    let (usage, bytes, outcome, kind) = match &result {
+    let (bytes, outcome, kind) = match &result {
         Ok(turn) => (
-            turn.usage,
             turn.content.as_ref().map_or(0, String::len),
             Outcome::Succeeded,
             None,
         ),
         Err(error) => (
-            None,
             0,
             if matches!(error, InferenceError::Cancelled) {
                 Outcome::Cancelled

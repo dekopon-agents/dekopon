@@ -5,6 +5,7 @@ use crate::{
     model::{AssistantTurn, ChatModel, CompletionOptions, ModelMessage, ModelTool},
     stream::TurnEvent,
 };
+use dekopon_model_token_governor::ModelUsage;
 use std::{ops::ControlFlow, sync::Arc, time::Duration};
 use tokio::{runtime::Handle, sync::watch};
 
@@ -64,7 +65,17 @@ impl ChatModel for BlockingModel {
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         budget: CallBudget<'_>,
     ) -> Result<AssistantTurn, InferenceError> {
-        self.generate(request, on_event, Some(budget))
+        self.generate(request, on_event, Some(budget), &mut None)
+    }
+
+    fn complete_with_usage(
+        &self,
+        request: GenerateRequest<'_>,
+        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+    ) -> (Result<AssistantTurn, InferenceError>, Option<ModelUsage>) {
+        let mut usage = None;
+        let result = self.generate(request, on_event, None, &mut usage);
+        (result, usage)
     }
 
     fn complete(
@@ -82,6 +93,7 @@ impl ChatModel for BlockingModel {
             },
             on_event,
             None,
+            &mut None,
         )
     }
 }
@@ -92,12 +104,13 @@ impl BlockingModel {
         request: GenerateRequest<'_>,
         on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         budget: Option<CallBudget<'_>>,
+        usage: &mut Option<ModelUsage>,
     ) -> Result<AssistantTurn, InferenceError> {
         let mut control = TurnControl::new(self.cancel.clone(), self.timeout)?;
         control.caller = self.caller.clone();
         self.runtime.block_on(
             self.client
-                .generate_with_budget(request, on_event, &control, budget),
+                .generate_with_budget(request, on_event, &control, budget, usage),
         )
     }
 }
