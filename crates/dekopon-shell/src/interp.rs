@@ -3069,6 +3069,22 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
+    fn expand_redirect_name(
+        &mut self,
+        word: &Word,
+        wrong_count: &str,
+    ) -> Result<String, CommandFailure> {
+        let Ok([name]) = <[String; 1]>::try_from(self.expand_word(word)?) else {
+            return Err(CommandFailure::usage(wrong_count));
+        };
+        if name.is_empty() {
+            return Err(CommandFailure::failed(
+                "dekopon-shell: empty redirection name, supply a nonempty file or buffer name",
+            ));
+        }
+        Ok(name)
+    }
+
     fn open_redirects(
         &mut self,
         redirects: &Redirects,
@@ -3081,13 +3097,11 @@ impl<'a> Evaluator<'a> {
                 None => input,
             },
             Some(InputRedirect::File(word)) => {
-                let names = self.expand_word(word)?;
-                let [name] = names.as_slice() else {
-                    return Err(CommandFailure::usage(
-                        "dekopon-shell: `<` needs exactly one file or buffer name; quote the name",
-                    ));
-                };
-                self.file_input(name).map_err(|error| match error {
+                let name = self.expand_redirect_name(
+                    word,
+                    "dekopon-shell: `<` needs exactly one file or buffer name; quote the name",
+                )?;
+                self.file_input(&name).map_err(|error| match error {
                     CommandFailure::Status { message, .. } => {
                         CommandFailure::failed(format!("`< {name}` did not run: {message}"))
                     }
@@ -3096,13 +3110,10 @@ impl<'a> Evaluator<'a> {
             }
         };
         let (stdout, stderr) = follow_redirects(&redirects.output, Sink::Value, |target| {
-            let expanded = self.expand_word(target)?;
-            let [name] = expanded.as_slice() else {
-                return Err(CommandFailure::usage(
-                    "dekopon-shell: a redirection target must expand to exactly one buffer name",
-                ));
-            };
-            Ok(name.clone())
+            self.expand_redirect_name(
+                target,
+                "dekopon-shell: a redirection target must expand to exactly one buffer name",
+            )
         })?;
         self.open_buffers(&[&stdout, &stderr])?;
         Ok(StageStreams {
