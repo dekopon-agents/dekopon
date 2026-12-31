@@ -100,6 +100,18 @@ impl<'a> Model<'a> {
         self.script.observed_messages.lock().len()
     }
 
+    fn assert_last_results(&self, expected: &[ModelMessage]) {
+        let requests = self.script.observed_messages.lock();
+        let results = requests
+            .last()
+            .unwrap()
+            .iter()
+            .filter(|message| message.role() == "tool")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(results, expected);
+    }
+
     fn last_shown(&self) -> String {
         let requests = self.script.observed_messages.lock();
         let last = requests.last().unwrap().last().unwrap();
@@ -357,21 +369,44 @@ fn a_drop_beside_a_decline_takes_effect_even_when_the_decline_is_refused() {
 
     for (arguments, refusal) in [
         (json!({}), REQUIRED_REPLY_RESULT),
-        (json!({"why": "x"}), "No calls in this batch ran."),
+        (
+            json!({"why": "x"}),
+            r#"model arguments for tool "decline_chat_reply" must be an empty object. The remaining calls in this batch were skipped."#,
+        ),
     ] {
         let chat = Chat::default();
         let model = Model::new(&chat, steps(both(arguments)));
         let inputs =
             SessionInputs::new("report", limits(8, 8)).with_decline_offer(DeclineOffer::EveryTurn);
         let (result, _) = run(&model, &RecordingRuntime::new(0), inputs);
-        assert_eq!(result.unwrap().answer, "Fine.");
-        let told = super::last_tool_results(&model.script);
-        let [dropped, declined] = told.as_slice() else {
-            panic!("each call is answered once: {told:?}")
-        };
-        assert_eq!(dropped, REPLY_DROPPED_RESULT);
-        assert!(declined.ends_with(refusal), "{declined}");
+        let outcome = result.unwrap();
+        assert_eq!(outcome.disposition, ReplyDisposition::Send);
+        assert_eq!(outcome.answer, "Fine.");
+        model.assert_last_results(&[
+            ModelMessage::tool("drop", REPLY_DROPPED_RESULT),
+            ModelMessage::tool("decline-call", refusal),
+        ]);
     }
+}
+
+#[test]
+fn a_valid_drop_runs_even_with_nothing_held_beside_a_malformed_drop_and_a_decline() {
+    let chat = Chat::default();
+    let bad = tool_call("bad", DROP_REPLY_TOOL_NAME, json!({"why": "x"}));
+    let batch = beside(beside(bad, decline(json!({}))), drop_reply(json!({})));
+    let model = Model::new(
+        &chat,
+        [(batch, During::Quiet), (answer("Fine."), During::Quiet)],
+    );
+    let inputs = SessionInputs::new("report", limits(8, 8)).with_optional_reply();
+    let (result, _) = run(&model, &RecordingRuntime::new(0), inputs);
+    assert_eq!(result.unwrap().answer, "Fine.");
+    let refusal = r#"model arguments for tool "drop_unsent_reply" must be an empty object. The remaining calls in this batch were skipped."#;
+    model.assert_last_results(&[
+        ModelMessage::tool("drop", "Nothing is waiting to be sent."),
+        ModelMessage::tool("bad", refusal),
+        ModelMessage::tool("decline-call", refusal),
+    ]);
 }
 
 #[test]
@@ -385,13 +420,17 @@ fn a_malformed_drop_beside_a_decline_ends_nothing() {
                 beside(decline(json!({})), drop_reply(json!({"why": "x"}))),
                 During::Quiet,
             ),
-            (drop_reply(json!({})), During::Quiet),
             (answer("Fine."), During::Quiet),
         ],
     );
     let inputs = SessionInputs::new("report", limits(8, 8)).with_optional_reply();
     let (result, _) = run(&model, &RecordingRuntime::new(0), inputs);
-    assert_eq!(result.unwrap().answer, "Fine.");
+    assert_eq!(result.unwrap().answer, "the report\n\nFine.");
+    let refusal = r#"model arguments for tool "drop_unsent_reply" must be an empty object. No calls in this batch ran."#;
+    model.assert_last_results(&[
+        ModelMessage::tool("decline-call", refusal),
+        ModelMessage::tool("drop", refusal),
+    ]);
 }
 
 #[test]
