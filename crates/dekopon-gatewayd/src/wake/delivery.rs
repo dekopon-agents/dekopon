@@ -375,6 +375,13 @@ impl DeliveryTicket {
         &self.files
     }
 
+    pub(crate) fn wait_for_agent(mut self) -> Result<(), StoreFailed> {
+        match (self.store.take(), self.delivered) {
+            (Some(store), Delivered::Wake(id)) => store.wait_for_agent(id),
+            (Some(_), Delivered::Job(_)) | (None, _) => Ok(()),
+        }
+    }
+
     pub(crate) fn park(mut self) {
         self.store = None;
     }

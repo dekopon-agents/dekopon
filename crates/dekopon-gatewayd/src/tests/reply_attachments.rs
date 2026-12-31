@@ -447,11 +447,15 @@ async fn slack_uploads_svg_with_its_extension_and_media_type() {
     assert_eq!(slack.completions()[0]["files"][0]["title"], "asset-1.svg");
 }
 
+fn notes_listing() -> ResponseEnvelope {
+    super::asset_ls::listing(&["cli-probe.upper", "asset.send"])
+}
+
 async fn queue_notes(directory: &Path) -> (ResolvedBroker, Vec<AssistantTurn>) {
     let (broker, _) = stub_broker_assets(
         directory,
         vec![
-            plain_response(super::asset_ls::listing(&["cli-probe.upper", "asset.send"])),
+            plain_response(notes_listing()),
             plain_response(upper_proposal("notes")),
             asset_response(b"notes", "text/plain"),
             plain_response(invoked("asset.send", json!({}))),
@@ -466,7 +470,7 @@ async fn queue_notes(directory: &Path) -> (ResolvedBroker, Vec<AssistantTurn>) {
     (broker, steps)
 }
 
-fn assert_notes_only(slack: &SlackStandIn) {
+fn assert_notes_share(slack: &SlackStandIn, caption: Option<&str>) {
     assert_eq!(slack.calls_to("/upload"), ["notes"]);
     let shares = slack.completions();
     assert_eq!(shares.len(), 1);
@@ -475,7 +479,7 @@ fn assert_notes_only(slack: &SlackStandIn) {
     assert_eq!(share["thread_ts"], "1700000000.000001");
     assert_eq!(share["files"], json!([{"id":"f-0","title":"asset-1.txt"}]));
     assert!(share.get("initial_comment").is_none());
-    assert!(shared_answer(share).is_null(), "{share}");
+    assert_eq!(shared_answer(share), json!(caption), "{share}");
     assert!(slack.calls_to("/api/chat.postMessage").is_empty());
 }
 
@@ -496,7 +500,7 @@ async fn a_decline_sends_the_queued_slack_file_once_without_a_caption() {
             crate::tests::slack(&slack.mock.base).driver(),
         )
         .await;
-        assert_notes_only(&slack);
+        assert_notes_share(&slack, None);
 
         let offered = models.tools.lock();
         assert_eq!(offered.len(), 3);
@@ -520,6 +524,41 @@ async fn a_decline_sends_the_queued_slack_file_once_without_a_caption() {
             )
         );
     }
+}
+
+async fn send_notes(
+    broker: ResolvedBroker,
+    steps: Vec<AssistantTurn>,
+    journal: &Path,
+    slack: &SlackStandIn,
+    steer: Option<&str>,
+) -> Arc<InterruptibleModel> {
+    let count = steps.len();
+    let models = InterruptibleModel::at_request(steps, 3);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal);
+    let mut route = journal_route();
+    route.steering = crate::config::Steering::Boundary;
+    route.limits.max_steps = 6;
+    let driver = crate::tests::slack(&slack.mock.base).driver();
+    let run = |message| {
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            message,
+            Arc::clone(&driver),
+        )
+    };
+    let active = tokio::spawn(run(owned_slack_message("Send the notes", true)));
+    models.wait_until_entered().await;
+    if let Some(steer) = steer {
+        let mut next = owned_slack_message(steer, true);
+        next.message_id = MessageId::Native("1700000000.000003".into());
+        run(next).await;
+    }
+    models.release();
+    active.await.unwrap();
+    assert_eq!(models.requests(), count);
+    models
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -548,35 +587,18 @@ async fn dropping_before_or_beside_a_decline_reports_and_sends_the_queued_slack_
             } else {
                 steps.extend([drop, decline_reply()]);
             }
-            let count = steps.len();
-            let models = InterruptibleModel::at_request(steps, 3);
             let journal = temporary();
-            let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
-            let mut route = journal_route();
-            route.steering = crate::config::Steering::Boundary;
-            route.limits.max_steps = 6;
-            let driver = crate::tests::slack(&slack.mock.base).driver();
-            let run = |message| {
-                run_session(
-                    Arc::clone(&runner),
-                    route.clone(),
-                    message,
-                    Arc::clone(&driver),
-                )
-            };
-            let active = tokio::spawn(run(owned_slack_message("Send the notes", true)));
-            models.wait_until_entered().await;
-            if held {
-                let mut next = owned_slack_message("Skip the caption", true);
-                next.message_id = MessageId::Native("1700000000.000003".into());
-                run(next).await;
-            }
-            models.release();
-            active.await.unwrap();
-            assert_eq!(models.requests(), count);
-            assert_notes_only(&slack);
+            let models = send_notes(
+                broker,
+                steps,
+                journal.path(),
+                &slack,
+                held.then_some("Skip the caption"),
+            )
+            .await;
+            assert_notes_share(&slack, None);
             if together {
-                let saved = only_saved_turn(journal.path(), &route);
+                let saved = only_saved_turn(journal.path(), &journal_route());
                 let items: Vec<Value> = serde_json::from_str(&saved).unwrap();
                 let drop = items
                     .iter()
@@ -584,7 +606,7 @@ async fn dropping_before_or_beside_a_decline_reports_and_sends_the_queued_slack_
                     .unwrap();
                 assert_eq!(drop["exchange"]["result"]["text"]["text"], receipt);
             } else {
-                let prompt = models.prompt(count - 1);
+                let prompt = models.prompt(models.requests() - 1);
                 let result = prompt.iter().rfind(|(role, _)| role == "tool").unwrap();
                 assert_eq!(result.1, receipt);
             }
@@ -1535,18 +1557,7 @@ async fn reopen_after_decline(post: bool, decline: AssistantTurn) -> Vec<String>
     }
     assert!(posted_texts(&service).is_empty());
 
-    let restarted = temporary();
-    let (broker, _) = stub_broker(restarted.path(), vec![post_listing()]).await;
-    let model = ModelScript::new([answer("next")]);
-    let mut next = owned_slack_message("What did you send?", false);
-    next.message_id = MessageId::Native("1700000000.000003".into());
-    run_session(
-        journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path()),
-        journal_route(),
-        next,
-        driver,
-    )
-    .await;
+    let model = reopen_after_share(journal.path(), post_listing(), driver).await;
     let prompt = model.prompt(0);
     assert!(
         prompt
@@ -1568,6 +1579,108 @@ async fn reopen_after_decline(post: bool, decline: AssistantTurn) -> Vec<String>
             _ => None,
         })
         .collect()
+}
+
+async fn reopen_after_share(
+    journal: &Path,
+    listing: ResponseEnvelope,
+    driver: Arc<dyn ChatDriver>,
+) -> Arc<ModelScript> {
+    let restarted = temporary();
+    let (broker, _) = stub_broker(restarted.path(), vec![listing]).await;
+    let model = ModelScript::new([answer("next")]);
+    let mut next = owned_slack_message("What did you send?", false);
+    next.message_id = MessageId::Native("1700000000.000004".into());
+    run_session(
+        journaled_runner(broker, Arc::new(Arc::clone(&model)), journal),
+        journal_route(),
+        next,
+        driver,
+    )
+    .await;
+    model
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reopening_a_file_share_replays_only_the_delivered_caption_and_completed_calls() {
+    use dekopon_model::replay::ReplayMessage;
+
+    let mut decline = decline_reply();
+    decline.content = Some("The figures are final.".into());
+    let mut both = decline.clone();
+    both.tool_calls
+        .extend(tool_call("drop", "drop_unsent_reply", json!({})).tool_calls);
+    let held = "Here are the draft figures.";
+    let caption = "Notes from today.";
+    for (hold, last, expected) in [
+        (false, decline.clone(), None),
+        (false, both, None),
+        (true, decline, Some(held)),
+        (false, answer(caption), Some(caption)),
+    ] {
+        let directory = temporary();
+        let journal = temporary();
+        let (broker, mut steps) = queue_notes(directory.path()).await;
+        steps.extend(hold.then(|| answer(held)));
+        let dropped = last
+            .tool_calls
+            .iter()
+            .any(|call| call.function.name == "drop_unsent_reply");
+        steps.push(last);
+        let service = SlackStandIn::start(None);
+        send_notes(
+            broker,
+            steps,
+            journal.path(),
+            &service,
+            hold.then_some("Thanks"),
+        )
+        .await;
+        assert_notes_share(&service, expected);
+
+        let driver = slack(&service.mock.base).driver();
+        let model = reopen_after_share(journal.path(), notes_listing(), driver).await;
+        let prompts = model.prompts.lock();
+        let prompt = &prompts[0];
+        let mut exchanges = Vec::new();
+        let mut answers = Vec::new();
+        for pair in prompt.windows(2) {
+            if let ModelMessage::Journal {
+                message: ReplayMessage::Assistant { calls, content, .. },
+            } = &pair[0]
+            {
+                answers.extend(content.iter().map(text_of));
+                if calls.is_empty() {
+                    continue;
+                }
+                let [call] = calls.as_slice() else {
+                    panic!("one call per step")
+                };
+                let ModelMessage::Journal {
+                    message: ReplayMessage::Tool { id, text },
+                } = &pair[1]
+                else {
+                    panic!("the call has a result")
+                };
+                assert_eq!(id, &call.id);
+                let arguments: Value = serde_json::from_str(&text_of(&call.arguments)).unwrap();
+                exchanges.push((call.name.as_str(), arguments, text_of(text)));
+            }
+        }
+        assert_eq!(exchanges.len(), 2 + usize::from(dropped));
+        let (name, args, result) = &exchanges[1];
+        assert_eq!(*name, "bash");
+        assert_eq!(args, &json!({"command":"asset send chat-asset:1"}));
+        assert!(result.contains("chat-asset:1 will be attached"), "{result}");
+        if dropped {
+            assert_eq!(exchanges[2].0, "drop_unsent_reply");
+            assert_eq!(
+                exchanges[2].2,
+                "No held text to drop. Queued files will still be sent."
+            );
+        }
+        assert_eq!(answers, expected.into_iter().collect::<Vec<_>>());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

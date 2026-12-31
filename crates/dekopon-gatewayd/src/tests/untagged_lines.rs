@@ -1490,7 +1490,7 @@ fn a_subagents_question_from_a_followed_turn_leaves_its_persons_next_line() {
     let mut asked = opening.clone();
     asked.message_id = MessageId::Subagent {
         origin: crate::session::JobOrigin::Live {
-            asked_at: opening.received_at,
+            asked_at: opening.asked_at(),
             cause: dekopon_agent::arrival::Cause::Following {
                 key: follow,
                 invitation: 0,

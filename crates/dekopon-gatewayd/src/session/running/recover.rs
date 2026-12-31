@@ -592,6 +592,7 @@ impl Start<'_> {
                         origin,
                         agent: anchor.agent().clone(),
                         at: self.now,
+                        received_at: cut.received_at(),
                         asked: cut.opening.asked,
                         bid: cut.bid(),
                         file: Arc::new(turns.defer(file)),

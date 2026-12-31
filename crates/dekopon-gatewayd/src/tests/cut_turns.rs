@@ -1372,6 +1372,237 @@ async fn a_persons_stop_ends_the_turn_that_went_on_for_good() {
     }
 }
 
+#[tokio::test]
+async fn a_missed_stop_cuts_the_askers_resumed_direct_message() {
+    stop_resumed(DIRECT, "conversations.history").await;
+}
+
+#[tokio::test]
+async fn a_missed_stop_cuts_the_askers_resumed_group_message() {
+    stop_resumed(ROOM, "conversations.history").await;
+}
+
+#[tokio::test]
+async fn a_missed_stop_cuts_the_askers_resumed_channel_thread() {
+    stop_resumed(CHANNEL, "conversations.replies").await;
+}
+
+async fn stop_resumed(channel: &'static str, read: &'static str) {
+    let world = World::new().await;
+    let first = world.start().await;
+    let root = if channel == DIRECT {
+        None
+    } else {
+        Some(world.followed(channel).await)
+    };
+    let request = said(
+        channel,
+        root.as_deref(),
+        ASKER,
+        "<@U0BOTBOT> file the notes",
+    );
+    world.asleep_in(&request).await;
+    first.stop().await;
+    let thread = Some(root.as_deref().unwrap_or_else(|| ts(&request)));
+    let posts = world.posted();
+    assert_eq!(posts.last().unwrap(), GOES_ON);
+    let asked = world.asked().len();
+    world.logs.clear();
+    world.post(&said(channel, thread, ASKER, "stop"));
+    world.see(|chats| {
+        chats.scripted.push_back(script_call(
+            "echo resumed-$((40+2)); sleep 4; echo finished-$((40+3))",
+        ));
+    });
+    let (second, table) = world.hold_history(channel, read).await;
+    world
+        .until("the resumed script starts", |world| {
+            world.written().contains("sleep 4")
+        })
+        .await;
+    world.observation_window().await;
+    world.see(|chats| chats.parked.clear());
+    world.caught_up(1).await;
+    world.turn_closed().await;
+    assert!(table.active_invitations(SystemTime::now()).is_empty());
+    drop(table);
+    second.stop().await;
+    let stopped = world.posted();
+    assert!(
+        stopped[posts.len()..]
+            .iter()
+            .all(|text| text == crate::session::STOPPED_REPLY),
+        "{stopped:?}"
+    );
+    let third = world.start().await;
+    world.caught_up(2).await;
+    assert_eq!(world.posted(), stopped);
+    assert_eq!(world.asked().len(), asked + 1);
+    let output = world.logs.events_where(
+        "dekopon_agent::audit",
+        &[("audit.event", "agent.tool.output")],
+    );
+    assert_eq!(output.len(), 1);
+    let text = output[0].field("output").unwrap();
+    assert!(
+        text.contains("resumed-42") && !text.contains("finished-43"),
+        "{text}"
+    );
+    if channel != DIRECT {
+        world.say(&said(channel, thread, ASKER, "<@U0BOTBOT> watch again"));
+        world.answers(stopped.len() + 1).await;
+        assert!(world.shown().contains("watch again"));
+        assert_eq!(
+            world.posted().last().unwrap(),
+            &format!("answer {}", asked + 2)
+        );
+    }
+    third.stop().await;
+}
+
+#[tokio::test]
+async fn a_missed_stop_cancels_the_resumed_scripts_background_job() {
+    let world = World::new().await;
+    let request = said(DIRECT, None, ASKER, "run both checks");
+    world.cut_in(End::Stop, &request).await;
+    world.logs.clear();
+    world.post(&said(DIRECT, Some(ts(&request)), ASKER, "stop"));
+    world.see(|chats| {
+        chats.scripted.push_back(script_call(
+            "{ echo started-$((40+2)); sleep 4; echo finished; } & sleep 30",
+        ));
+    });
+    let (second, _) = world.hold_history(DIRECT, "conversations.history").await;
+    world
+        .until("the resumed job writes its first line", |world| {
+            world.written().contains("started-42")
+        })
+        .await;
+    finish_missed_stop(&world, second).await;
+    let jobs = world
+        .logs
+        .events_where("job", &[("message", "job.finished")]);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].field("job.outcome"), Some("cancelled"));
+}
+
+#[tokio::test]
+async fn a_missed_stop_cancels_the_resumed_questions_retry_after_a_429() {
+    let world = World::with_repeats().await;
+    let request = said(DIRECT, None, ASKER, "review the build");
+    world.cut_in(End::Stop, &request).await;
+    world.logs.clear();
+    world.post(&said(DIRECT, Some(ts(&request)), ASKER, "stop"));
+    world.see(|chats| {
+        chats
+            .scripted
+            .push_back(script_call("wake every 1d 'Review the build.'"));
+        chats.refused.insert(
+            ("chat.postMessage", ""),
+            Refusal::RateLimited { seconds: 2 },
+        );
+    });
+    let (second, _) = world.hold_history(DIRECT, "conversations.history").await;
+    world
+        .until("Slack rate limits the question", |world| {
+            world.events("gateway.reply.rate.limited") == 1
+        })
+        .await;
+    finish_missed_stop(&world, second).await;
+}
+
+async fn finish_missed_stop(world: &World, second: Running) {
+    world.see(|chats| {
+        chats.refused.clear();
+        chats.parked.clear();
+    });
+    world.caught_up(1).await;
+    world.turn_closed().await;
+    second.stop().await;
+    assert_eq!(world.asked().len(), 3);
+    let posts = world.posted();
+    assert_eq!(posts[0], GOES_ON);
+    assert!(
+        posts[1..]
+            .iter()
+            .all(|text| text == crate::session::STOPPED_REPLY),
+        "{posts:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_missed_stop_withdraws_a_resumed_request_waiting_for_a_place() {
+    let mut world = World::new().await;
+    let first = world.start().await;
+    world
+        .asleep_in(&said(DIRECT, None, ASKER, "keep working"))
+        .await;
+    let waiting = said(DIRECT, None, ASKER, "withdraw this");
+    world.asleep_in(&waiting).await;
+    first.stop().await;
+    assert_eq!(world.running().len(), 2);
+    let posts = world.posted().len();
+    let asked = world.asked().len();
+    world.logs.clear();
+    world.config["sessions"]["maxConcurrent"] = json!(1);
+    world.post(&said(DIRECT, Some(ts(&waiting)), ASKER, "stop"));
+    world.see(|chats| chats.parked.insert(("model", "")));
+    let (second, _) = world.hold_history(DIRECT, "conversations.history").await;
+    world
+        .until("one turn runs and one waits for a place", |world| {
+            world.asked().len() == asked + 1
+                && !world
+                    .logs
+                    .events_where(
+                        "dekopon_gatewayd::audit",
+                        &[("audit.event", "gateway.admission"), ("outcome", "queued")],
+                    )
+                    .is_empty()
+        })
+        .await;
+    in_order(&world.shown(), &["keep working", GO_ON]);
+    world.see(|chats| chats.parked.remove(&("conversations.history", DIRECT)));
+    world.dispatched_while_parked(1).await;
+    world.see(|chats| chats.parked.clear());
+    world.answers(posts + 1).await;
+    world.turn_closed().await;
+    second.stop().await;
+    let third = world.start().await;
+    world.caught_up(2).await;
+    third.stop().await;
+    assert_eq!(world.asked().len(), asked + 1);
+    world.assert_answers(posts + 1);
+}
+
+#[tokio::test]
+async fn a_missed_stop_older_than_the_resumed_request_leaves_it_running() {
+    let world = World::new().await;
+    let first = world.start().await;
+    let root = world.seed_direct().await;
+    let stop = said_at(DIRECT, None, ASKER, "stop", &ago(60));
+    world
+        .asleep_in(&said(DIRECT, Some(&root), ASKER, "keep working"))
+        .await;
+    first.stop().await;
+    world.logs.clear();
+    world.post(&stop);
+    world.see(|chats| chats.parked.insert(("model", "")));
+    let (second, _) = world.hold_history(DIRECT, "conversations.history").await;
+    world
+        .until("the newer request resumes", |world| {
+            world.asked().len() == 4
+        })
+        .await;
+    world.see(|chats| chats.parked.remove(&("conversations.history", DIRECT)));
+    world.dispatched_while_parked(1).await;
+    world.see(|chats| chats.parked.clear());
+    world.answers(3).await;
+    second.stop().await;
+    assert_eq!(world.marks()["chats"][DIRECT]["top"], ts(&stop));
+    assert_eq!(world.posted(), ["answer 1", GOES_ON, "answer 4"]);
+    in_order(&world.shown(), &["keep working", GO_ON]);
+}
+
 const QUEUE_NOTE: &str = "The previous reply's attachment queue is empty after restart. Queue a retained, unsent file again if still needed. An earlier upload may have succeeded.]";
 const SEND_PICTURE: &str = "gpt-image send chat-asset:1";
 const UPLOAD_URL: &str = "files.getUploadURLExternal";
@@ -2856,13 +3087,29 @@ impl World {
         stay: bool,
     ) -> (Running, Arc<crate::follow::FollowTable>) {
         self.see(|chats| {
-            chats.calls.clear();
-            chats.parked.insert((read, channel));
             chats.parked.insert(("scripted", ""));
             if stay {
                 chats.scripted.push_back(script_call("follow stay"));
             }
             chats.scripted.push_back(answer("Filed."));
+        });
+        let (second, table) = self.hold_history(channel, read).await;
+        assert_eq!(table.active_invitations(SystemTime::now()).len(), 1);
+        self.until("the model resumes before Slack returns history", |world| {
+            world.asked().len() == 3
+        })
+        .await;
+        (second, table)
+    }
+
+    async fn hold_history(
+        &self,
+        channel: &'static str,
+        read: &'static str,
+    ) -> (Running, Arc<crate::follow::FollowTable>) {
+        self.see(|chats| {
+            chats.calls.clear();
+            chats.parked.insert((read, channel));
         });
         let pause = Arc::new(ResumePause::default());
         let second = self.boot_with_pause(Duration::ZERO, Some(Arc::clone(&pause)));
@@ -2876,12 +3123,7 @@ impl World {
         })
         .await;
         let table = pause.follows.get().unwrap().upgrade().unwrap();
-        assert_eq!(table.active_invitations(SystemTime::now()).len(), 1);
         pause.release.notify_one();
-        self.until("the model resumes before Slack returns history", |world| {
-            world.asked().len() == 3
-        })
-        .await;
         (second, table)
     }
 }

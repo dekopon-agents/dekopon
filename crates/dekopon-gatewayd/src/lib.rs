@@ -193,7 +193,8 @@ async fn serve_with_service(
         },
     ) = boot_candidate_with_service(config_path, service).await?;
     let config = &candidate.config;
-    let (durable, store_fatal, restored) = acquire_store(config, &generation.load().routes).await?;
+    let (durable, store_fatal, restored) =
+        acquire_store_for(config, Arc::clone(&generation.load().routes)).await?;
     #[cfg(test)]
     if let Some(store) = &durable {
         tests::observe_store(store);
@@ -437,10 +438,12 @@ async fn serve_with_service(
         Duration::from_millis(config.memory.retention.spool_sweep_after_ms.get()),
     ));
 
+    let inspect = gateway::reminder_signal();
     tracing::info!(
         name: "gateway.started",
         { transport.count = config.transports.len(),
-        route.count = candidate.routes.len() },
+        route.count = candidate.routes.len(),
+        reminders.signal = inspect.as_ref().map(|_| "SIGUSR1") },
         "gateway.started"
     );
 
@@ -515,7 +518,7 @@ async fn serve_with_service(
         }
     }
     let exit = gateway
-        .serve_until_stopped(receiver, stopped, shutdown_grace)
+        .serve_until_stopped(receiver, stopped, shutdown_grace, inspect)
         .await;
     readers.abort_all();
     owned_tasks.shutdown().await;
@@ -612,17 +615,24 @@ struct RestoredState {
     ownership: Vec<(store::ConversationKey, transport::ThreadClaim)>,
 }
 
+type AcquiredStore = (
+    Option<Arc<store::DurableStore>>,
+    Option<store::FatalWatch>,
+    RestoredState,
+);
+
+#[cfg(test)]
 async fn acquire_store(
     config: &ResolvedConfig,
     routes: &RoutingTable,
-) -> Result<
-    (
-        Option<Arc<store::DurableStore>>,
-        Option<store::FatalWatch>,
-        RestoredState,
-    ),
-    GatewaydError,
-> {
+) -> Result<AcquiredStore, GatewaydError> {
+    acquire_store_for(config, Arc::new(routes.clone())).await
+}
+
+async fn acquire_store_for(
+    config: &ResolvedConfig,
+    routes: Arc<RoutingTable>,
+) -> Result<AcquiredStore, GatewaydError> {
     let task = |source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source));
     let settings = config.durable.clone();
     let persistence = offload(move || store::Persistence::at_boot(settings.as_ref()))
@@ -672,30 +682,28 @@ async fn acquire_store(
         );
     }
     let reading = Arc::clone(&store);
-    let rows = offload(move || reading.restore(SystemTime::now()))
+    let serving = Arc::clone(&routes);
+    let rows = offload(move || reading.restore_for(SystemTime::now(), Some(&serving)))
         .await
         .map_err(task)??;
-    let answering = |anchor: &store::AnchorRow| {
-        routes.find_destination(
-            anchor.transport.as_str(),
-            &anchor.conversation,
-            &anchor.subject,
-            anchor.comment.as_deref(),
-        )
-    };
     let mut skipped = 0usize;
     for (_, row) in rows.wakes {
         restored.reserved = restored.reserved.max(Some(row.id));
-        let kept = match answering(&row.anchor) {
-            Some(route) if route.agent == row.anchor.agent => match &row.kind {
-                store::WakeRowKind::Subscription(_) => Some(row),
-                store::WakeRowKind::Once
+        let destination = routes.saved_destination(&row.anchor);
+        let kept = match (destination.answering(), &row.kind) {
+            (Some(route), _) if route.agent != row.anchor.agent => row.under_another_agent(),
+            (Some(_), store::WakeRowKind::Subscription(_)) => Some(row),
+            (
+                Some(route),
+                store::WakeRowKind::Once { .. }
                 | store::WakeRowKind::Watch(_)
                 | store::WakeRowKind::Repeat(_)
-                | store::WakeRowKind::Digest(_) => route.stores_memory().then_some(row),
-            },
-            Some(_) => row.under_another_agent(),
-            None => {
+                | store::WakeRowKind::Digest(_),
+            ) => route.stores_memory().then_some(row),
+            (None, store::WakeRowKind::Once { .. }) if destination.disabled(&row.anchor.agent) => {
+                Some(row)
+            }
+            (None, _) => {
                 dekopon_core::warn_event!(
                     event: "gateway_wake_restore_skipped",
                     class: "no-route",
@@ -710,7 +718,9 @@ async fn acquire_store(
         }
     }
     for (key, row) in rows.interrupted_jobs {
-        if answering(&row.anchor)
+        if routes
+            .saved_destination(&row.anchor)
+            .answering()
             .is_some_and(|route| route.agent == row.anchor.agent && route.stores_memory())
         {
             restored.jobs.push((key, row));
@@ -1486,7 +1496,7 @@ fn spawn_tick(
             broker.clone(),
             runtime.clone(),
             route.job_limits(),
-            std::time::Instant::now(),
+            follow::BidTime::now(),
         )
         .with_calls(live.map(|live| {
             (

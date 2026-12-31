@@ -133,8 +133,13 @@ impl Snapshot {
         let kept = |at_ms: u64| at_ms.saturating_add(retention_ms) > now_ms;
         let before = (self.wakes.len(), self.jobs.len(), self.follows.len());
         self.wakes.retain(|wake| match wake.kind {
-            WakeRowKind::Repeat(_) => true,
-            WakeRowKind::Once
+            WakeRowKind::Repeat(_)
+            | WakeRowKind::Once {
+                state: ReminderState::WaitingForAgent | ReminderState::Late,
+            } => true,
+            WakeRowKind::Once {
+                state: ReminderState::Scheduled,
+            }
             | WakeRowKind::Watch(_)
             | WakeRowKind::Digest(_)
             | WakeRowKind::Subscription(_) => kept(wake.next_at_ms),
@@ -203,11 +208,47 @@ pub(crate) struct WakeRow {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum WakeRowKind {
-    Once,
+    Once {
+        #[serde(default, skip_serializing_if = "ReminderState::scheduled")]
+        state: ReminderState,
+    },
     Watch(WatchRow),
     Repeat(RepeatRow),
     Digest(WatchRow),
     Subscription(Box<Subscription>),
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ReminderState {
+    #[default]
+    Scheduled,
+    WaitingForAgent,
+    Late,
+}
+
+impl ReminderState {
+    pub(crate) fn at_destination(
+        self,
+        destination: &crate::routes::Destination,
+        agent: &AgentId,
+    ) -> Self {
+        if destination.disabled(agent) {
+            Self::WaitingForAgent
+        } else if self != Self::Scheduled
+            && destination
+                .answering()
+                .is_some_and(|route| &route.agent == agent && route.stores_memory())
+        {
+            Self::Late
+        } else {
+            Self::Scheduled
+        }
+    }
+
+    fn scheduled(&self) -> bool {
+        *self == Self::Scheduled
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

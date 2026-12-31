@@ -1193,7 +1193,7 @@ async fn session_wakes(
     crate::wake::SessionWakes::new(
         (
             Anchor::from_inbound(message, &journal_route()).unwrap(),
-            std::time::Instant::now(),
+            message.asked_at(),
         ),
         dekopon_agent::IdSequence::for_session(),
         wakes::wake_store(directory),

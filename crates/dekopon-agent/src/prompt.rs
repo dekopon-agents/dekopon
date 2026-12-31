@@ -1962,7 +1962,6 @@ where
                 );
             }
         })?;
-        record.assistant(&turn);
         let mut rejections = Rejections {
             model_step: model_steps,
             consecutive: &mut rejected_steps,
@@ -1970,6 +1969,7 @@ where
             pending: Vec::new(),
         };
         if turn.tool_calls.len() > MAX_TOOL_CALLS_PER_STEP {
+            record.assistant(&turn, false);
             let error = PromptError::TooManyToolCalls {
                 actual: turn.tool_calls.len(),
                 maximum: MAX_TOOL_CALLS_PER_STEP,
@@ -2012,6 +2012,7 @@ where
                     tool_span(model_steps, call).record("error.type", reason),
                 );
             }
+            record.assistant(&turn, false);
             reject_empty_tool_call(model_steps, index + 1);
             return Err(PromptError::EmptyToolCallId);
         }
@@ -2023,28 +2024,43 @@ where
                 .iter()
                 .find(|call| call.function.name == DECLINE_REPLY_TOOL_NAME)
         {
-            let (drops, others): (Vec<_>, Vec<_>) = turn.tool_calls.iter().partition(|call| {
-                drop_offered
+            let mut drops = Vec::new();
+            let mut others = Vec::new();
+            for call in &turn.tool_calls {
+                if drop_offered
                     && call.function.name == DROP_REPLY_TOOL_NAME
                     && no_reply_arguments(call).is_ok()
-            });
-            for call in drops {
-                let span = tool_span(model_steps, call).entered();
-                finish_tool(SpanOutcome::Succeeded, &span);
-                rejections.accept(record);
-                let result = lease.unsent.drop_all(has_queued_files());
-                messages.push(ModelMessage::tool(call.id.clone(), result.to_owned()));
-                record.exchange(call, result, RecordedOutcome::Exit(0));
+                {
+                    drops.push((call, lease.unsent.drop_all(has_queued_files())));
+                } else {
+                    others.push(call);
+                }
             }
-            if let Some((invalid, error)) = others
+            let invalid = others
                 .iter()
                 .copied()
                 .filter(|call| {
                     call.function.name == DECLINE_REPLY_TOOL_NAME
                         || (drop_offered && call.function.name == DROP_REPLY_TOOL_NAME)
                 })
-                .find_map(|call| no_reply_arguments(call).err().map(|error| (call, error)))
-            {
+                .find_map(|call| no_reply_arguments(call).err().map(|error| (call, error)));
+            // The calls beside a decline never run, and one of them can be the subagent's answer.
+            let drops_the_answer = reply_mode.answers_a_subagent()
+                && others
+                    .iter()
+                    .any(|call| call.function.name != DECLINE_REPLY_TOOL_NAME);
+            let accepted = invalid.is_none()
+                && lease.permits_decline(reply_mode, to_report())
+                && !drops_the_answer;
+            record.assistant(&turn, accepted);
+            for (call, result) in drops {
+                let span = tool_span(model_steps, call).entered();
+                finish_tool(SpanOutcome::Succeeded, &span);
+                rejections.accept(record);
+                messages.push(ModelMessage::tool(call.id.clone(), result.to_owned()));
+                record.exchange(call, result, RecordedOutcome::Exit(0));
+            }
+            if let Some((invalid, error)) = invalid {
                 for &call in &others {
                     let (reason, outcome) = if std::ptr::eq(call, invalid) {
                         (error.telemetry_kind(), SpanOutcome::ExitedNonzero)
@@ -2061,12 +2077,7 @@ where
                 rejections.answer(messages, record, &others, rejection)?;
                 continue;
             }
-            // The calls beside a decline never run, and one of them can be the subagent's answer.
-            let drops_the_answer = reply_mode.answers_a_subagent()
-                && others
-                    .iter()
-                    .any(|call| call.function.name != DECLINE_REPLY_TOOL_NAME);
-            if lease.permits_decline(reply_mode, to_report()) && !drops_the_answer {
+            if accepted {
                 for call in others {
                     if !std::ptr::eq(call, decline) {
                         finish_tool(
@@ -2165,6 +2176,7 @@ where
             continue;
         }
 
+        record.assistant(&turn, false);
         let mut media = Vec::new();
         let undispatched = |messages: &mut Vec<ModelMessage>, from: usize| {
             messages.extend(turn.tool_calls[from..].iter().map(|call| {

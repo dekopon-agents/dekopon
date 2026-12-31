@@ -940,8 +940,7 @@ impl NoteLine {
         }
         match asset.check_fetch(native_inputs) {
             Ok(()) | Err(Unreadable::Listen)
-                if !asset.is_inbound()
-                    && AssetKind::of(&asset.mime) == AssetKind::Audio
+                if AssetKind::of(&asset.mime) == AssetKind::Audio
                     && asset
                         .file_size()
                         .is_some_and(|size| size > MAX_MODEL_MEDIA_BYTES) =>

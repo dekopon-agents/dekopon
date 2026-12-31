@@ -355,6 +355,34 @@ fn tonumber(value: Val) -> jaq_json::ValR {
     }
 }
 
+fn from_entries(entries: Val) -> jaq_json::ValR {
+    let keys = ["key", "Key", "name"].map(Val::utf8_str);
+    let fallback = Val::utf8_str("Name");
+    let [lower, upper] = ["value", "Value"].map(Val::utf8_str);
+    let mut object = jaq_json::Map::default();
+    for entry in entries.values() {
+        let entry = entry?;
+        let Val::Obj(fields) = entry else {
+            return Err(row_error(
+                &entry,
+                "is not an entry. Use an object with a string key.",
+            ));
+        };
+        let key = keys
+            .iter()
+            .filter_map(|field| fields.get(field))
+            .find(|key| key.as_bool())
+            .or_else(|| fields.get(&fallback))
+            .unwrap_or(&Val::Null);
+        if !matches!(key, Val::TStr(_)) {
+            return Err(row_error(key, "cannot be an object key. Use a string."));
+        }
+        let value = fields.get(&lower).or_else(|| fields.get(&upper));
+        object.insert(key.clone(), value.cloned().unwrap_or(Val::Null));
+    }
+    Ok(Val::obj(object))
+}
+
 fn join(value: Val, separator: Val) -> jaq_json::ValR {
     let mut result = Val::utf8_str("");
     for (index, field) in value.values().enumerate() {
@@ -520,6 +548,7 @@ pub(crate) fn stream(
             })),
             run((CALCULATED, v(0), |(_, value)| bome(Ok(calculated(value))))),
             run(("tonumber", v(0), |(_, value)| bome(tonumber(value)))),
+            run(("from_entries", v(0), |(_, value)| bome(from_entries(value)))),
             run(("join", v(1), |cv| unary(cv, join))),
             run(("@tsv", v(0), |(_, value)| {
                 bome(RowFormat::Tsv.format(value))
@@ -551,11 +580,8 @@ pub(crate) fn stream(
         ]
     });
     let code = if main.is_some() { "_main" } else { &filter };
-    let library = definitions().map(|mut def| {
-        // Rewrite del's argument where the caller still distinguishes whole-array iteration from indexed writes.
-        if def.name != "del" {
-            rewrite(&mut def.body, &arena, false);
-        }
+    let library = definitions()?.map(|mut def| {
+        rewrite(&mut def.body, &arena, false);
         def
     });
     let modules = Loader::new(library.chain(main.into_iter().flatten()))
@@ -764,7 +790,32 @@ fn insert_missing(root: Val, key: &Val, value: Val) -> jaq_json::ValR {
     }
 }
 
-fn definitions<'s>() -> impl Iterator<Item = Def<&'s str>> {
+const DELETIONS: &str = r"
+    def delpaths($paths):
+        def position($i): if $i < 0 then length + $i else $i end;
+        def absolute($path):
+            reduce $path[] as $key ({value: ., path: []};
+                select(.value != null)
+                | if (.value | isarray) and ($key | isobject) then
+                    (.value | position($key.start // 0)) as $start
+                    | {value: .value[$key], path: .path,
+                       offset: ((.offset // 0) + ([0, $start] | max))}
+                  elif (.value | isarray) and ($key | isnumber) then
+                    (.value | position($key)) as $i
+                    | select(0 <= $i and $i < (.value | length))
+                    | {value: .value[$i], path: (.path + [(.offset // 0) + $i])}
+                  else {value: .value[$key], path: (.path + [$key])} end)
+            | if .offset == null then [.path, .path]
+              else select(.value != [])
+                | {start: .offset, end: (.offset + (.value | length))} as $slice
+                | [.path + [.offset], .path + [$slice]]
+              end;
+        reduce ([$paths[] as $path | absolute($path)] | unique | reverse[]) as [$position, $path]
+            (.; getpath($path) |= empty);
+    def del(f): delpaths([path(f)]);
+";
+
+fn definitions<'s>() -> Result<impl Iterator<Item = Def<&'s str>>, CommandFailure> {
     let call = |name| Box::new(Term::Call(name, Vec::new()));
     let shortened = move |body| Term::BinOp(call(SHORTEN), BinaryOp::Pipe(None), Box::new(body));
     let write_json = Def {
@@ -777,11 +828,17 @@ fn definitions<'s>() -> impl Iterator<Item = Def<&'s str>> {
         args: vec!["$key"],
         body: Term::Call(HAS, vec![Term::Call(CHECK_KEY, vec![Term::Var("$key")])]),
     };
-    [write_json, has]
+    let deletions = load::parse(DELETIONS, |parser| parser.defs())
+        .ok_or_else(|| CommandFailure::failed("jq: invalid builtin deletion definitions"))?;
+    Ok([write_json, has]
         .into_iter()
-        .chain(jaq_core::defs().filter(|def| def.name != "join"))
+        .chain(
+            jaq_core::defs()
+                .filter(|def| !matches!(def.name, "join" | "from_entries" | "del" | "delpaths")),
+        )
         .chain(jaq_std::defs())
         .chain(jaq_json::defs().filter(|def| def.name != "tonumber"))
+        .chain(deletions)
         .map(move |def| match def.name {
             "abs" | "add" => Def {
                 body: calculation(def.body),
@@ -792,7 +849,7 @@ fn definitions<'s>() -> impl Iterator<Item = Def<&'s str>> {
                 ..def
             },
             _ => def,
-        })
+        }))
 }
 
 const TEXT_FORMAT: &str = "@text";
@@ -933,12 +990,7 @@ fn rewrite<'s>(term: &mut Term<&'s str>, arena: &'s Arena, format_numbers: bool)
             }
             visit(inner);
         }
-        Call(name, args) => {
-            args.iter_mut().for_each(visit);
-            if let ("del", [target]) = (*name, args.as_mut_slice()) {
-                rewrite_target(target);
-            }
-        }
+        Call(_, args) => args.iter_mut().for_each(visit),
         Path(inner, path) => {
             visit(inner);
             let format_index = |index: &mut Term<&'s str>| {

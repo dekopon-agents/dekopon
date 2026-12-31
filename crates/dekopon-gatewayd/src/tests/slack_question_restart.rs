@@ -166,7 +166,7 @@ fn pending(chat: Chat, question: Question) -> Box<Pending> {
         request_name: None,
         request: message.text.clone(),
         agent: "reviewer".parse().unwrap(),
-        received: std::time::Instant::now(),
+        received: crate::follow::BidTime::now(),
         room: message.slack_room_text.is_some(),
         private_follow: message.slack_private_follow,
         subject: message.subject.name().clone(),

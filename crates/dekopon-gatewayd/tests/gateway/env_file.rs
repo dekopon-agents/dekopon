@@ -67,6 +67,25 @@ fn output_text(output: &Output) -> String {
     )
 }
 
+#[tokio::test]
+async fn the_gateway_binary_requests_a_reminder_report_without_external_programs() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut reports = signal(SignalKind::user_defined1()).unwrap();
+    let output = finished(
+        gateway()
+            .env("PATH", "")
+            .args(["waiting-reminders", &std::process::id().to_string()]),
+    );
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), reports.recv())
+            .await
+            .unwrap(),
+        Some(())
+    );
+}
+
 #[test]
 fn every_precedence_combination_resolves_in_order() {
     const PAST_CLAP: i32 = 1;
