@@ -490,23 +490,25 @@ impl RoutingTable {
         })
     }
 
+    pub(crate) fn route_for_claim(
+        &self,
+        claim: &dekopon_broker_protocol::Attestation,
+    ) -> Option<&BoundRoute> {
+        let scope = claim.scope.as_ref()?;
+        let subject = claim
+            .comment
+            .as_ref()
+            .map_or_else(|| claim.subjects.name(), |origin| origin.destination.name());
+        self.find(scope.transport.as_str(), &scope.conversation, subject)
+            .filter(|route| route.agent == claim.agent && route.path.service() == Some(scope.kind))
+    }
+
     pub(crate) fn summary_models(
         &self,
         claim: Option<&dekopon_broker_protocol::Attestation>,
     ) -> &Mounted {
         claim
-            .and_then(|claim| {
-                let scope = claim.scope.as_ref()?;
-                let transport = scope.transport.as_str();
-                let subject = claim
-                    .comment
-                    .as_ref()
-                    .map_or_else(|| claim.subjects.name(), |origin| origin.destination.name());
-                self.find(transport, &scope.conversation, subject)
-                    .filter(|route| {
-                        route.agent == claim.agent && route.path.service() == Some(scope.kind)
-                    })
-            })
+            .and_then(|claim| self.route_for_claim(claim))
             .map_or(&self.root, |route| &route.mounted)
     }
 

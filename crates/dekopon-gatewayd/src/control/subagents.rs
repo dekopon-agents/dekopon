@@ -43,6 +43,25 @@ use super::{Control, Refused, clock, question::Question, refuse, text, verify, v
 
 const REFUSAL_BYTES: usize = 512;
 
+impl Control {
+    fn for_helper(&self, mut parent: Arc<ParentCall>) -> Arc<ParentCall> {
+        if parent.origin.caller.job().is_some() {
+            let current = self.generation.load();
+            if !Arc::ptr_eq(&current.routes, &parent.origin.routes) {
+                let call = Arc::make_mut(&mut parent);
+                let origin = Arc::make_mut(&mut call.origin);
+                origin.routes = Arc::clone(&current.routes);
+                origin.route.mounted = call
+                    .claim
+                    .as_ref()
+                    .and_then(|claim| current.routes.route_for_claim(claim))
+                    .map_or_else(Arc::default, |route| Arc::clone(&route.mounted));
+            }
+        }
+        parent
+    }
+}
+
 pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<Body>) -> Response {
     let asked_in = trace_parent(request.headers());
     let scope = match verify_get(&state, request, MODELS_OPERATION).await {
@@ -55,6 +74,7 @@ pub(super) async fn models(State(state): State<Arc<Control>>, request: Request<B
             "list models from a turn or a job".to_owned(),
         );
     };
+    let parent = state.for_helper(parent);
     let startable = match startable(&state, &parent, &scope, asked_in).await {
         Ok(startable) => startable,
         Err(error) => {
@@ -689,6 +709,8 @@ impl Sending {
                 selection.note()
             ));
         }
+        let registered = parent;
+        let parent = state.for_helper(Arc::clone(&registered));
         let histories = &state.calls.histories;
         let spawn = match histories
             .lookup(
@@ -720,7 +742,7 @@ impl Sending {
                 dekopon_concurrency::offload(move || {
                     if !calls
                         .parent(&scope)
-                        .is_some_and(|call| Arc::ptr_eq(&call, &parent))
+                        .is_some_and(|call| Arc::ptr_eq(&call, &registered))
                     {
                         return Err(Unsent::TurnEnded);
                     }
@@ -775,7 +797,7 @@ impl Sending {
         if !state
             .calls
             .parent(&self.scope)
-            .is_some_and(|live| Arc::ptr_eq(&live, &parent))
+            .is_some_and(|live| Arc::ptr_eq(&live, &registered))
         {
             return Err(Unsent::TurnEnded);
         }
@@ -914,7 +936,7 @@ pub(super) async fn spawn(State(state): State<Arc<Control>>, request: Request<Bo
     };
     match run_child(
         &state,
-        parent,
+        state.for_helper(parent),
         &scope,
         &model,
         Assignment::Start(task, body, selection),
