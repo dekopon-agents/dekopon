@@ -76,6 +76,38 @@ fn numbers_and_standard_filters_keep_their_json_values() {
 }
 
 #[test]
+fn flatten_preserves_empty_batches_and_stops_at_the_requested_depth() {
+    assert_filter(
+        "[.[] | flatten(1)]",
+        json!([[], [["red"], ["blue"]]]),
+        json!([[], ["red", "blue"]]),
+    );
+    assert_filter("flatten(1)", json!([[[1]], [], null]), json!([[1], null]));
+    assert_filter("flatten(2)", json!([[[]], []]), json!([]));
+}
+
+#[test]
+fn map_values_keeps_only_the_first_result_per_array_entry() {
+    let batches = json!([["red", "blue"], [], ["green"]]);
+    assert_filter("map_values(.[]?)", batches.clone(), json!(["red", "green"]));
+    assert_filter("map(.[]?)", batches, json!(["red", "blue", "green"]));
+    assert_filter(
+        r#"map_values(., error("unused"))"#,
+        json!([null, false]),
+        json!([null, false]),
+    );
+}
+
+#[test]
+fn flattened_batches_yield_one_value_each_in_order_like_jq_1_7() {
+    assert_filter(
+        "[.[] | flatten(1)] | map_values(.[]?)",
+        json!([[], [["red"], ["blue"]], [["green"]]]),
+        json!(["red", "green"]),
+    );
+}
+
+#[test]
 fn assignments_build_missing_objects_like_jq_1_7() {
     for input in [json!({}), json!(null), json!({"a": null})] {
         for source in [
