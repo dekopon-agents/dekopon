@@ -3,12 +3,12 @@ use std::sync::Arc;
 use dekopon_agent::attachment::{MessageError, ReplyAttachments};
 use dekopon_process::CancelSignal;
 
-use crate::transport::{ChatDriver, ReplyTarget, deadline::within};
+use crate::transport::{ChatDriver, deadline::within, slack::PostContext};
 
 pub(super) fn offer(
     attachments: ReplyAttachments,
     driver: &Arc<dyn ChatDriver>,
-    target: ReplyTarget,
+    context: PostContext,
     stop: CancelSignal,
 ) -> ReplyAttachments {
     let driver = Arc::clone(driver);
@@ -18,7 +18,7 @@ pub(super) fn offer(
         runtime.block_on(async {
             tokio::select! {
                 biased;
-                result = within(tree.remaining(), slack.act_on_message(&target, action)) => {
+                result = within(tree.remaining(), slack.act_on_message(&context, action)) => {
                     result.unwrap_or(Err(MessageError::Unclear { cause: "deadline" }))
                 }
                 () = stop.cancelled() => Err(MessageError::Unclear { cause: "cancelled" }),

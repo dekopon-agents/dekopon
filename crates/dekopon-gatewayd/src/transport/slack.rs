@@ -16,7 +16,7 @@ use super::{
 };
 
 use call::{Call, Failed, Pauses, Retry};
-pub(crate) use message::Sent;
+pub(crate) use message::{PostContext, Sent};
 use reactions::{Answer, Reaction};
 pub(crate) use reactions::{AnswerTurn, SlackTrigger};
 use removal::{Again, Mark, Removals, WorkingCards, request_error, timed_out};
@@ -204,7 +204,7 @@ impl SlackTransport {
                     Tracked::new(OWNED_THREAD_CAPACITY),
                 )),
                 answers: Mutex::new("slack.answers", Tracked::new(DEDUP_CAPACITY)),
-                posted: Mutex::new("slack.posted", Tracked::new(DEDUP_CAPACITY)),
+                posted: Mutex::new("slack.posted", message::Live::new()),
                 pauses: Arc::new(Pauses::new()),
                 removals: Removals::new(),
                 working_cards: WorkingCards::default(),
@@ -1295,6 +1295,7 @@ impl ChatTransport for SlackTransport {
     fn connect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
         Box::pin(async move {
             let (user_id, team_id) = self.auth_test().await?;
+            self.replier.posted.lock().installation = Some((team_id.clone(), user_id.clone()));
             self.identity = TransportIdentity {
                 user_id: Some(user_id),
                 handle: None,
@@ -1360,7 +1361,7 @@ pub(crate) struct SlackReplier {
     added_reactions: Arc<Mutex<Tracked<()>>>,
     working_threads: Arc<Mutex<Tracked<()>>>,
     answers: Mutex<Tracked<Answer>>,
-    posted: Mutex<Tracked<String>>,
+    posted: Mutex<message::Live>,
     pauses: Arc<Pauses>,
     removals: Removals,
     working_cards: WorkingCards,
@@ -2412,7 +2413,9 @@ impl TextPosts<'_> {
         sending.mark(Attempt::Confirmed);
         self.driver
             .remember_answer(channel, &timestamp, text, self.reply.slack_turn.as_ref());
-        self.driver.remember_posted(channel, thread_ts, &timestamp);
+        if sent.purpose == message::Purpose::Reply {
+            self.driver.remember_posted(channel, thread_ts, &timestamp);
+        }
         sent.messages.push(timestamp);
         Ok(())
     }
@@ -2451,6 +2454,9 @@ impl SlackReplier {
             Some(file) => self.find_share(target, file).await,
             None => None,
         };
+        if let (Some(ts), ReplyTarget::Slack { channel, thread_ts }) = (&share, target) {
+            self.remember_posted(channel, thread_ts.as_deref(), ts);
+        }
         sent.receipt.reply_id = sent.messages.first().cloned().or(share);
         result
     }
@@ -2506,6 +2512,7 @@ impl SlackReplier {
         sent: &mut Sent<'_>,
     ) -> Result<(), dekopon_agent::attachment::PostError> {
         use dekopon_agent::attachment::PostError;
+        sent.purpose = message::Purpose::Post;
         *sent.receipt = receipt::Receipt::of(&reply);
         let stop = ShareStop {
             signal: stop,
@@ -4646,7 +4653,7 @@ mod driver_tests {
                 Tracked::new(DEDUP_CAPACITY),
             )),
             answers: dekopon_concurrency::Mutex::new("slack.answers", Tracked::new(DEDUP_CAPACITY)),
-            posted: dekopon_concurrency::Mutex::new("slack.posted", Tracked::new(DEDUP_CAPACITY)),
+            posted: dekopon_concurrency::Mutex::new("slack.posted", super::message::Live::new()),
             pauses: Arc::new(super::Pauses::new()),
             removals: super::Removals::new(),
             working_cards: super::WorkingCards::default(),
@@ -6899,10 +6906,10 @@ mod driver_tests {
         replier.remember_posted(CHANNEL, None, INBOUND_TS);
         replier
             .act_on_message(
-                &ReplyTarget::Slack {
+                &super::PostContext::reply(ReplyTarget::Slack {
                     channel: CHANNEL.to_owned(),
                     thread_ts: None,
-                },
+                }),
                 dekopon_agent::attachment::MessageAction::Edit {
                     ts: INBOUND_TS,
                     text,

@@ -433,7 +433,7 @@ pub enum MessageError {
     #[error("stopped before asking Slack")]
     Stopped,
     #[error(
-        "the gateway has no record of posting that message in this conversation since it last started, and it edits and deletes only its own messages here"
+        "I have no record that this agent posted that message in this conversation. Check the timestamp returned by `chat slack message post`."
     )]
     NotOurs,
     #[error("that message is outside this conversation")]

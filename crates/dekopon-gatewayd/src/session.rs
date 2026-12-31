@@ -5732,11 +5732,12 @@ async fn session_turn(
         target.as_ref(),
         &message.reply,
     ));
-    let slack_turn = !is_digest
-        && driver.slack().is_some()
-        && matches!(message.reply, ReplyTarget::Slack { .. });
+    let slack_turn = driver
+        .slack()
+        .filter(|_| !is_digest && matches!(message.reply, ReplyTarget::Slack { .. }))
+        .map(|slack| slack.post_context(message, &route.agent, runner.durable.clone()));
     let post = match message.reply {
-        ReplyTarget::Slack { .. } if slack_turn => Some(PostService::Slack),
+        ReplyTarget::Slack { .. } if slack_turn.is_some() => Some(PostService::Slack),
         ReplyTarget::Discord { .. } => Some(PostService::Discord),
         ReplyTarget::WhatsApp { .. } => Some(PostService::WhatsApp),
         ReplyTarget::Slack { .. }
@@ -5787,24 +5788,13 @@ async fn session_turn(
         message.transport.to_string(),
     )
     .with_preflight(driver.attachment_preflight());
-    let attachments = if slack_turn {
-        slack_messages::offer(
-            attachments,
-            driver,
-            message.reply.clone(),
-            cancellation.signal(),
-        )
+    let attachments = if let Some(context) = &slack_turn {
+        slack_messages::offer(attachments, driver, context.clone(), cancellation.signal())
     } else {
         attachments
     };
     let attachments = Arc::new(if let Some(service) = post {
-        progress.with_posts(
-            service,
-            attachments,
-            Arc::clone(driver),
-            message.reply.clone(),
-            cancellation.signal(),
-        )
+        progress.with_posts(service, attachments, slack_turn, cancellation.signal())
     } else {
         attachments
     });

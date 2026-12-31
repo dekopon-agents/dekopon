@@ -266,7 +266,7 @@ async fn a_thumbs_up_on_a_deleted_answer_starts_no_turn() {
         .slack()
         .unwrap()
         .act_on_message(
-            &original.reply,
+            &crate::transport::slack::PostContext::reply(original.reply.clone()),
             dekopon_agent::attachment::MessageAction::Delete { ts: EARLY },
         )
         .await
