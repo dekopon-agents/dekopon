@@ -13,13 +13,13 @@ use hifijson::{
     value::{Value, parse_bounded},
 };
 use jaq_core::{
-    Compiler, Ctx, Exn, Vars, data,
+    Compiler, Ctx, Exn, ValT, Vars, data,
     load::{
         self, Arena, File, Loader,
         lex::StrPart,
         parse::{BinaryOp, Def, Pattern, Term},
     },
-    native::{bome, run, v},
+    native::{bome, run, unary, v},
     path::Part,
 };
 use jaq_json::{Num, Rc, Val};
@@ -355,6 +355,29 @@ fn tonumber(value: Val) -> jaq_json::ValR {
     }
 }
 
+fn join(value: Val, separator: Val) -> jaq_json::ValR {
+    let mut result = Val::utf8_str("");
+    for (index, field) in value.values().enumerate() {
+        let mut field = field?;
+        if index != 0 {
+            result = (result + separator.clone())?;
+        }
+        match field {
+            Val::Null => continue,
+            Val::Arr(_) | Val::Obj(_) => {
+                return Err(row_error(
+                    &field,
+                    "cannot be joined. Use an array of scalars.",
+                ));
+            }
+            Val::Num(_) => shorten(&mut field),
+            Val::Bool(_) | Val::TStr(_) | Val::BStr(_) => {}
+        }
+        result = (result + field.into_string())?;
+    }
+    Ok(result)
+}
+
 enum RowFormat {
     Csv,
     Tsv,
@@ -482,6 +505,7 @@ pub(crate) fn stream(
             })),
             run((CALCULATED, v(0), |(_, value)| bome(Ok(calculated(value))))),
             run(("tonumber", v(0), |(_, value)| bome(tonumber(value)))),
+            run(("join", v(1), |cv| unary(cv, join))),
             run(("@tsv", v(0), |(_, value)| {
                 bome(RowFormat::Tsv.format(value))
             })),
@@ -573,7 +597,7 @@ fn definitions<'s>() -> impl Iterator<Item = Def<&'s str>> {
         body: shortened(*call(WRITE_JSON)),
     };
     std::iter::once(write_json)
-        .chain(jaq_core::defs())
+        .chain(jaq_core::defs().filter(|def| def.name != "join"))
         .chain(jaq_std::defs())
         .chain(jaq_json::defs().filter(|def| def.name != "tonumber"))
         .map(move |def| match def.name {
