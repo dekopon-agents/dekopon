@@ -1,6 +1,68 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn telegram_group_messages_for_another_bot_neither_start_nor_stop_a_turn() {
+    let group = |id, text| telegram_chat_message(-42, "supergroup", 7, false, id, text);
+    let other = "@dekopon_bot_testbot count these";
+    let mut caption = group(2, other);
+    caption["caption"] = caption.as_object_mut().unwrap().remove("text").unwrap();
+    caption["is_topic_message"] = json!(true);
+    caption["message_thread_id"] = json!(99);
+    let http = spawn_http_mock(telegram_handler(vec![
+        json!({"update_id": 1, "message": group(1, other)}),
+        json!({"update_id": 2, "message": caption}),
+        json!({"update_id": 3, "message": group(3, "@Dekopon_Bot, count these")}),
+        json!({"update_id": 4, "message": group(4, "@dekopon_botstop")}),
+        json!({"update_id": 5, "message": telegram_message(7, false, 5, "hello")}),
+    ]));
+    let mut transport = telegram(&http.base);
+    let identity = transport.connect().await.expect("Telegram connects");
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    doc["transports"] = json!([{"name":"tg","kind":"telegramLongPoll","botTokenEnv":"BOT"}]);
+    doc["routes"] = json!({
+        "/telegram/tg/channel/team":{"id":"-42","agent":"reviewer"},
+        "/telegram/tg/dm":{"agent":"reviewer"}
+    });
+    let config = resolved(directory.path(), &doc).await;
+    let routes = Arc::new(
+        RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("routes bind"),
+    );
+    let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing(); 2]).await;
+    let model = InterruptibleModel::new([answer("counted"), answer("hi")]);
+    let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
+    let driver = Arc::new(RecordingDriver::default());
+    let mut dispatcher = Dispatcher::new(&runner, &routes)
+        .with_identities(BTreeMap::from([("tg".into(), identity)]))
+        .with_drivers(BTreeMap::from([(
+            "tg".into(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )]));
+    let stop = ["stop".to_owned()];
+    for source in ["text", "caption"] {
+        let message = next_message(&mut transport).await;
+        assert_eq!(message.text, other, "{source}");
+        assert!(routes.route(&message).is_some(), "{source}");
+        dispatcher.dispatch(&stop, message);
+        assert!(dispatcher.sessions.is_empty(), "{source}");
+    }
+    assert_eq!(model.requests(), 0);
+
+    dispatcher.dispatch(&stop, next_message(&mut transport).await);
+    model.wait_until_entered().await;
+    dispatcher.dispatch(&stop, next_message(&mut transport).await);
+    model.release();
+    dispatcher.finish_sessions().await;
+    assert_eq!(model.requests(), 1);
+    assert_eq!(driver.replies(), ["counted"]);
+
+    dispatcher.dispatch(&stop, next_message(&mut transport).await);
+    dispatcher.finish_sessions().await;
+    assert_eq!(model.requests(), 2);
+    assert_eq!(driver.replies(), ["counted", "hi"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn telegram_acknowledges_by_advancing_its_offset() {
     // Telegram has no separate acknowledgment call; the next poll's offset is the acknowledgment
     // and must advance past every update, including ones the daemon chose not to route.
