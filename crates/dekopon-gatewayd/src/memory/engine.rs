@@ -686,13 +686,6 @@ fn summarize(
             );
         }
     };
-    let previous: String = slots[..part]
-        .iter()
-        .filter_map(|slot| match slot {
-            Slot::Generated(text) => Some(text.as_str()),
-            Slot::Queued | Slot::Running | Slot::Error(_) => None,
-        })
-        .collect();
     let Ok(agent) = task
         .stem
         .split('/')
@@ -725,7 +718,14 @@ fn summarize(
                     );
                 }
             };
-            complete_summary(client.as_ref(), call, input, previous, task.part, *limit)
+            complete_summary(
+                client.as_ref(),
+                call,
+                input,
+                &slots[..part],
+                task.part,
+                *limit,
+            )
         }
     };
     finish(resources, task, completed, expected, next)
@@ -827,7 +827,7 @@ fn complete_summary(
     client: &dyn ChatModel,
     call: Call,
     mut input: Vec<Text>,
-    previous: String,
+    previous: &[Slot],
     part: NonZeroU8,
     limit: NonZeroU32,
 ) -> Completed {
@@ -835,6 +835,14 @@ fn complete_summary(
         "Write only new additive summary information for part {}. Do not repeat earlier parts.",
         part
     );
+    let previous = previous
+        .iter()
+        .filter_map(|slot| match slot {
+            Slot::Generated(text) => Some(text.as_str()),
+            Slot::Queued | Slot::Running | Slot::Error(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     input.insert(0, Text::Owned("Source:\n".to_owned()));
     input.push(Text::Owned(format!("\nEarlier parts:\n{previous}")));
     let input_bytes = input.iter().map(text_bytes).sum::<usize>();
@@ -1023,23 +1031,31 @@ fn input(snapshot: &Snapshot, head: &Head, cap: usize) -> Result<Vec<Text>, Jour
     let mut left = cap;
     for text_first in [true, false] {
         for (index, span) in head.header.spans.iter().enumerate() {
-            let selected = match span.field {
-                Field::User { .. }
-                | Field::Steer { .. }
-                | Field::Assistant { .. }
-                | Field::Plain { .. } => text_first,
-                Field::Arguments { .. } | Field::Result { .. } => !text_first,
+            let (label, prose, arguments) = match span.field {
+                Field::User { .. } => ("User: ", true, None),
+                Field::Steer { .. } => ("User steering: ", true, None),
+                Field::Assistant { .. } => ("Assistant: ", true, None),
+                Field::Plain { .. } => ("Assistant reasoning: ", true, None),
+                Field::Arguments { original_bytes, .. } => {
+                    ("Tool arguments: ", false, Some(original_bytes))
+                }
+                Field::Result { .. } => ("Tool result: ", false, None),
                 Field::Instruction { .. }
                 | Field::Quote(_)
                 | Field::Opaque { .. }
                 | Field::CallId
                 | Field::RejectedTool
-                | Field::Step => false,
+                | Field::Step => continue,
             };
             // Generated prose cannot carry the gateway's attribution for an unregistered speaker.
-            if !selected || left == 0 || span.quote_bytes.is_some() {
+            if prose != text_first || span.quote_bytes.is_some() {
                 continue;
             }
+            let overhead = label.len() + usize::from(!chosen.is_empty());
+            if left <= overhead {
+                continue;
+            }
+            let available = left - overhead;
             let offset = head
                 .body_at
                 .checked_add(span.rel_offset)
@@ -1050,37 +1066,32 @@ fn input(snapshot: &Snapshot, head: &Head, cap: usize) -> Result<Vec<Text>, Jour
             {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             }
-            let text = match span.field {
-                Field::Arguments { original_bytes, .. } if span.len > left as u64 => {
+            let text = match arguments {
+                Some(original_bytes) if span.len > available as u64 => {
                     Text::Owned(serde_json::json!({"cut": original_bytes}).to_string())
                 }
-                Field::Arguments { .. }
-                | Field::User { .. }
-                | Field::Steer { .. }
-                | Field::Assistant { .. }
-                | Field::Plain { .. }
-                | Field::Result { .. } => Text::File {
+                Some(_) | None => Text::File {
                     file: Arc::clone(&snapshot.file),
                     offset,
                     len: span.len,
                 }
-                .prefix(left as u64)?,
-                Field::Instruction { .. }
-                | Field::Quote(_)
-                | Field::Opaque { .. }
-                | Field::CallId
-                | Field::RejectedTool
-                | Field::Step => continue,
+                .prefix(available as u64)?,
             };
             let bytes = text_bytes(&text);
-            if bytes <= left {
-                left -= bytes;
-                chosen.push((index, text));
+            if bytes > 0 && bytes <= available {
+                left -= overhead + bytes;
+                chosen.push((index, label, text));
             }
         }
     }
-    chosen.sort_by_key(|(index, _text)| *index);
-    Ok(chosen.into_iter().map(|(_index, text)| text).collect())
+    chosen.sort_by_key(|(index, ..)| *index);
+    let mut input = Vec::new();
+    for (_, label, text) in chosen {
+        let separator = if input.is_empty() { "" } else { "\n" };
+        input.push(Text::Owned(format!("{separator}{label}")));
+        input.push(text);
+    }
+    Ok(input)
 }
 
 fn slot_line(task: &SlotTask, slot: Slot) -> SlotLine {
