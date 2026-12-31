@@ -30,7 +30,7 @@ Run both daemons' `check` before you deploy. The broker's tells you when a provi
 or storage and has no grant for it at all. It doesn't tell you that a host, a method, attachments or
 write access is missing, so try those.
 
-If `gateway.started` shows `reminders.signal=SIGUSR1`, run `kill -USR1 "$gateway_pid"` to list reminders waiting on disabled agents in the gateway log from `gateway.reminder.waiting` through `gateway.reminder.waiting.count`.
+If `gateway.started` shows `reminders.signal=SIGUSR1`, run `kubectl -n dekopon exec deployment/dekopon -c gateway -- dekopon-gatewayd waiting-reminders 1` or, on a host, `kill -USR1 "$gateway_pid"` to list reminders waiting on disabled agents in the gateway log through `gateway.reminder.waiting.count`.
 
 ## Kubernetes
 

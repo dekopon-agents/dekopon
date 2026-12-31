@@ -375,6 +375,57 @@ async fn work_too_big_for_the_whole_budget_says_so_and_ends() {
     serving.stop().await;
 }
 
+#[tokio::test]
+async fn a_resumed_reminder_keeps_its_deadline_on_both_budget_notices() {
+    for retry in [Retry::Never, Retry::After(WAIT)] {
+        let directory = temporary();
+        let due = {
+            let acquired = acquire(&directory.path().join("state/state.sqlite"));
+            let (store, _) = restored(&acquired, SystemTime::now());
+            once(&store, anchor(), "call mom", Room::past());
+            let at = store.next_at().unwrap();
+            assert_eq!(due(&store, at).len(), 1);
+            at
+        };
+        let broker = broker_back(directory.path(), Vec::new());
+        let models = ModelScript::results([refused(retry), Ok(answer("done"))]);
+        let (room, mut gateway) =
+            agent_change::with_settings(directory, broker, &models, false).await;
+        assert!(room.store.next_at().is_none());
+        agent_change::set_enabled(&room, true);
+        gateway.reconcile().await;
+        assert!(
+            gateway
+                .route_for_test(&wakes::slack_message("here"))
+                .is_some()
+        );
+        let serving = Serving::serve(gateway, std::future::pending());
+        let label = format!(
+            "Late reminder (due at {}, agent was disabled)\n",
+            humantime::format_rfc3339_millis(due)
+        );
+        let note = format!("{label}call mom");
+        match retry {
+            Retry::Never => {
+                let reason = refusal(retry).for_waiting_work().to_string();
+                room.posted_once_and_settled(&[&format!("Reminder: {note}\n\n{reason}")])
+                    .await;
+                assert_eq!(models.requests(), 1);
+            }
+            Retry::After(_) => {
+                room.posted_once_and_settled(&[&waiting_reminder(&note), &format!("{label}done")])
+                    .await;
+                assert_eq!(models.requests(), 2);
+                let prompt = request(&models, 1);
+                assert!(prompt.contains("It waited because a token budget was spent."));
+                assert!(prompt.contains(&label));
+            }
+        }
+        assert!(wakes::stored_wakes(&room.store).is_empty());
+        serving.stop().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reminder_whose_turn_did_work_before_the_budget_ran_out_is_not_run_again() {
     let work = tool_call("call-1", "bash", json!({"script": "echo worked"}));

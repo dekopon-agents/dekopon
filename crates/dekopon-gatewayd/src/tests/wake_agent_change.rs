@@ -559,7 +559,7 @@ async fn a_reminder_the_new_agent_may_not_deliver_is_named_in_the_log() {
     serving.stop().await;
 }
 
-async fn with_settings(
+pub(super) async fn with_settings(
     directory: tempfile::TempDir,
     broker: ResolvedBroker,
     models: &Arc<ModelScript>,
@@ -574,6 +574,10 @@ async fn with_settings(
     let config = resolved(directory.path(), &document).await;
     let routes = active_routes(&config);
     let mut room = restore_room(directory, document, broker, models, &config, &routes).await;
+    room.remembers();
+    Arc::get_mut(&mut room.runner).unwrap().running =
+        crate::session::Folder::new(Some(Arc::clone(&room.durable)));
+    let cut = Serving::recover(&room.runner, &routes);
     let path = config.source.clone();
     let candidate = crate::Candidate {
         sources: gateway_sources(&config).await,
@@ -589,11 +593,12 @@ async fn with_settings(
         candidate,
         BTreeMap::from([("dev".to_owned(), driver)]),
     )
-    .with_durable(None, None, room.replay.take());
+    .with_durable(None, None, room.replay.take())
+    .with_cut_turns(cut);
     (room, gateway)
 }
 
-fn set_enabled(room: &Room, enabled: bool) {
+pub(super) fn set_enabled(room: &Room, enabled: bool) {
     publish_file(
         &room.directory.path().join("dekopon.yaml"),
         catalog_text(enabled, Some("reasoning")).as_bytes(),
@@ -762,7 +767,9 @@ async fn a_disabled_reminder_resumes_once_on_reload_or_enabled_restart() {
 #[tokio::test]
 async fn enabling_before_the_deadline_delivers_an_ordinary_reminder_on_time() {
     let directory = temporary();
-    save(directory.path(), |store| later(store, anchor()));
+    save(directory.path(), |store| {
+        once(store, anchor(), "standup", SystemTime::now() + DAY);
+    });
     let models = ModelScript::new([answer("standup now")]);
     let broker = broker_back(directory.path(), Vec::new());
     let (room, mut gateway) = with_settings(directory, broker, &models, false).await;
@@ -774,10 +781,26 @@ async fn enabling_before_the_deadline_delivers_an_ordinary_reminder_on_time() {
             .route_for_test(&wakes::slack_message("here"))
             .is_some()
     );
-    assert!(SystemTime::now() < due);
+    let generation = gateway.generation_for_test();
+    let take = |now| {
+        room.store
+            .take_due_for(now, generation.routes_for_test())
+            .unwrap()
+            .fired
+    };
+    assert!(take(due - Duration::from_millis(1)).is_empty());
+    let wakes = take(due);
+    assert_eq!(wakes.len(), 1);
+    let gateway = gateway.with_durable(
+        None,
+        None,
+        Some(Replay {
+            wakes,
+            jobs: Vec::new(),
+        }),
+    );
     let serving = Serving::serve(gateway, std::future::pending());
     room.posted_once_and_settled(&["standup now"]).await;
-    assert!(SystemTime::now() >= due);
     serving.stop().await;
     assert_eq!(models.requests(), 1);
     assert!(wakes::stored_wakes(&room.store).is_empty());

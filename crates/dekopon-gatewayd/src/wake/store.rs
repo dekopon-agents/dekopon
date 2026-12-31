@@ -483,6 +483,14 @@ impl Wake {
         self.id
     }
 
+    fn reminder_notice(&self, note: &str) -> String {
+        if let WakeKind::Once(ReminderState::Late) = self.kind {
+            super::late_reminder(self.next_at) + note
+        } else {
+            note.to_owned()
+        }
+    }
+
     fn fired(&self) -> Option<Fired> {
         let pending = self.pending.as_ref()?;
         let origin = self.origin(pending);
@@ -498,7 +506,7 @@ impl Wake {
             id: self.id,
             text: pending.delivery.text.clone(),
             due: pending.delivery.due,
-            notice: pending.delivery.notice.clone(),
+            notice: self.reminder_notice(&pending.delivery.notice),
             request_name,
             origin,
             owed: pending.delivery.owed.clone(),
@@ -631,9 +639,6 @@ impl Wake {
                 .delivery
                 .due
                 .get_or_insert_with(|| CameDue::at(wake.next_at));
-            if state == ReminderState::WaitingForAgent {
-                pending.offer = Offer::At(wake.next_at);
-            }
         }
         if wake.run_as.is_some() {
             let space = wake.anchor.as_space()?;
@@ -860,14 +865,16 @@ pub(crate) struct Fired {
 
 impl Fired {
     pub(crate) fn waits_for_agent(&self, destination: &crate::routes::Destination) -> bool {
-        self.anchor.agent_disabled(destination)
-            && match self.origin {
-                WakeOrigin::Reminder(_) => true,
-                WakeOrigin::Scheduled
-                | WakeOrigin::Digest(_)
-                | WakeOrigin::Repeat(_)
-                | WakeOrigin::Subscription(_) => false,
+        match self.origin {
+            WakeOrigin::Reminder(ReminderState::WaitingForAgent) => true,
+            WakeOrigin::Reminder(ReminderState::Scheduled | ReminderState::Late) => {
+                self.anchor.agent_disabled(destination)
             }
+            WakeOrigin::Scheduled
+            | WakeOrigin::Digest(_)
+            | WakeOrigin::Repeat(_)
+            | WakeOrigin::Subscription(_) => false,
+        }
     }
 
     pub(crate) fn owes_turn(&self) -> bool {
@@ -918,12 +925,10 @@ impl Fired {
         let now = SystemTime::now();
         let due = self.due.map_or(now, CameDue::time);
         let mut opening = late_note(self.due, now);
-        let mut notice = self.notice;
         let mut owed = self.owed;
         if let WakeOrigin::Reminder(ReminderState::Late) = self.origin {
             let line = super::late_reminder(due);
             opening.push_str(&line);
-            notice.insert_str(0, &line);
             if let Owed::Post(post) = &mut owed
                 && !post.contains(&line)
             {
@@ -933,7 +938,7 @@ impl Fired {
         let mut message = self.anchor.inbound(
             (self.id, due),
             opening + &text,
-            (notice, owed),
+            (self.notice, owed),
             self.origin,
             self.turn,
         );
@@ -2479,7 +2484,7 @@ impl WakeStore {
             Delivered::Wake(id) => {
                 let wake = state.wakes.iter().find(|wake| wake.id == id)?;
                 let promised = Promised::Reminder {
-                    note: wake.note.clone(),
+                    note: wake.reminder_notice(&wake.note),
                     announced: if wake.is_digest() {
                         Announced::Silent
                     } else {
