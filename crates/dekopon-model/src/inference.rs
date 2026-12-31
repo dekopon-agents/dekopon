@@ -2,7 +2,8 @@ use crate::{
     codex::CodexClient,
     control::TurnControl,
     error::{
-        InferenceError, InferenceErrorKind, ProtocolFailure, RateLimitError, TransportFailure,
+        FailureClass, InferenceError, InferenceErrorKind, ProtocolFailure, RateLimitError,
+        TransportFailure,
     },
     http::StreamEnd,
     model::{AssistantTurn, CompletionOptions, ModelMessage, ModelTool, Spending},
@@ -421,6 +422,13 @@ impl ModelClient {
                 Err(error) if options.text_can_have_been_seen(sent_chars) => return Err(error),
                 Err(error) => error,
             };
+            if let Some(failure) = error.provider_failure()
+                && failure.status == Some(429)
+                && failure.retry_after.is_none()
+                && error.class() == Some(FailureClass::OutOfCredit)
+            {
+                return Err(error);
+            }
             let Some(delay) = retry_delay(&error, attempt.stream) else {
                 return Err(error);
             };
