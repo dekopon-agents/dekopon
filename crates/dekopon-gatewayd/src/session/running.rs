@@ -157,16 +157,10 @@ impl Bid {
         }
     }
 
-    fn again(may: MayFollow, at: SystemTime) -> Self {
-        let at = BidTime::Recovered {
-            at,
-            restored: tokio::time::Instant::now(),
-        };
-        match may {
-            MayFollow::Unasked => Self::Nothing,
-            MayFollow::WhenAsked => Self::Request(at),
-            MayFollow::AfterAnswer => Self::Tag(at),
-            MayFollow::Stopped => Self::Stopped,
+    const fn asked_at(self) -> Option<BidTime> {
+        match self {
+            Self::Request(time) | Self::Tag(time) => Some(time),
+            Self::Nothing | Self::Stopped => None,
         }
     }
 }
@@ -1034,21 +1028,22 @@ impl Opening {
         history: Option<History>,
     ) -> Option<Self> {
         let anchor = Anchor::for_job(message, route)?;
+        let resumed = message.message_id.resumed();
         Some(Self {
             began_ms: journal::millis(SystemTime::now()),
-            received_at: route
-                .supports_follow(&message.conversation)
-                .then(|| crate::follow::message_time(message)),
+            received_at: route.supports_follow(&message.conversation).then(|| {
+                match resumed.and_then(|turn| turn.bid.asked_at()) {
+                    Some(BidTime::Recovered { at, .. }) => at,
+                    Some(BidTime::Live(_)) | None => crate::follow::message_time(message),
+                }
+            }),
             origin: Origin::of(route, message),
             model: route_model_key(&route.model),
             room: anchor.room(),
             anchor: anchor.row(),
             asked: false,
             may_follow: may_follow(),
-            resumes: message
-                .message_id
-                .resumed()
-                .map(|resumed| resumed.file.record.name.clone()),
+            resumes: resumed.map(|turn| turn.file.record.name.clone()),
             liveness: message.liveness.clone(),
             trigger: message.trigger_instructions.clone(),
             posts: message.tracking.posts(),

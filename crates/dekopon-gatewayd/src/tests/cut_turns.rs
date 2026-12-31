@@ -2581,17 +2581,67 @@ async fn a_waiting_tag_is_answered_without_following_after_a_stop_and_restart() 
 }
 
 #[tokio::test]
+async fn a_missed_stop_still_ends_a_resumed_stay_after_a_second_kill() {
+    let world = World::new().await;
+    let first = world.begin(End::Kill).await;
+    let tag = said(ROOM, None, ASKER, INVITE);
+    world.see(|chats| chats.parked.insert(("model", "")));
+    world.say(&tag);
+    world
+        .until("the tag starts a turn", |world| world.asked().len() == 1)
+        .await;
+    first.end().await;
+
+    world.post(&said(ROOM, Some(ts(&tag)), COLLEAGUE, "stop"));
+    let read = ("conversations.history", ROOM);
+    world.see(|chats| {
+        chats.parked.insert(read);
+        chats.scripted.push_back(script_call("follow stay"));
+    });
+    let second = world.begin(End::Kill).await;
+    world
+        .until("the resumed turn has asked to stay", |world| {
+            world.asked().len() == 3 && world.written().contains(r#""follow":"#)
+        })
+        .await;
+    world.see(|chats| chats.parked.remove(&read));
+    world.wait_for_stop_commit().await;
+    second.end().await;
+    assert_eq!(world.posted(), [GOES_ON]);
+    world.see(|chats| chats.parked.clear());
+    let third = world.start().await;
+    world.answers(2).await;
+    third.stop().await;
+    assert_eq!(world.posted(), [GOES_ON, WHEN_TOLD]);
+    let store = durable_store(world.directory.path());
+    assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+}
+
+#[tokio::test]
 async fn a_missed_stop_prevents_a_resumed_answer_from_following() {
-    resumed_tag(false).await;
+    resumed_tag(Invitation::Answer).await;
 }
 
 #[tokio::test]
 async fn a_missed_stop_prevents_a_resumed_follow_stay() {
     dekopon_test_support::supply_worker();
-    resumed_tag(true).await;
+    resumed_tag(Invitation::ResumedStay).await;
 }
 
-async fn resumed_tag(stay: bool) {
+#[tokio::test]
+async fn a_missed_stop_ends_the_first_follow_requested_before_the_cut() {
+    resumed_tag(Invitation::FirstStay).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Invitation {
+    Answer,
+    ResumedStay,
+    FirstStay,
+}
+
+async fn resumed_tag(invitation: Invitation) {
+    let stay = invitation == Invitation::ResumedStay;
     for (channel, read) in [
         (ROOM, "conversations.history"),
         (CHANNEL, "conversations.replies"),
@@ -2599,17 +2649,36 @@ async fn resumed_tag(stay: bool) {
         for stopped in [false, true] {
             let world = World::new().await;
             let first = world.begin(End::Kill).await;
-            let root = world.followed(channel).await;
-            let thread = Some(root.as_str());
+            let (root, mut posts) = match invitation {
+                Invitation::FirstStay => {
+                    world.see(|chats| chats.scripted.push_back(script_call("follow stay")));
+                    (None, Vec::new())
+                }
+                Invitation::Answer | Invitation::ResumedStay => {
+                    (Some(world.followed(channel).await), vec!["answer 1"])
+                }
+            };
             world.see(|chats| chats.parked.insert(("model", "")));
-            world.say(&said(channel, thread, ASKER, "<@U0BOTBOT> file the notes"));
+            let tag = said(
+                channel,
+                root.as_deref(),
+                ASKER,
+                "<@U0BOTBOT> file the notes",
+            );
+            let thread = Some(root.as_deref().unwrap_or_else(|| ts(&tag)));
+            world.say(&tag);
             world
                 .until("the tagged request reaches the model", |world| {
                     world.asked().len() == 2
                 })
                 .await;
             first.end().await;
-            assert_eq!(world.posted(), ["answer 1"]);
+            assert_eq!(world.posted(), posts);
+            if invitation == Invitation::FirstStay {
+                assert!(world.written().contains(r#""follow":"#));
+                let store = durable_store(world.directory.path());
+                assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+            }
             let anchor: crate::store::AnchorRow =
                 serde_json::from_value(world.lines()[0]["turn"]["anchor"].clone()).unwrap();
             let key = crate::routes::follow_key(
@@ -2628,12 +2697,14 @@ async fn resumed_tag(stay: bool) {
             if stopped {
                 world.wait_for_stop_commit().await;
                 table.wait_for_group_stop(&key).await;
-                assert!(table.invited(&key).is_none());
+                assert!(table.invited(&key).is_none(), "{channel}");
             }
-            assert_eq!(world.posted(), ["answer 1", GOES_ON]);
+            posts.push(GOES_ON);
+            assert_eq!(world.posted(), posts);
             world.see(|chats| chats.parked.clear());
-            world.answers(3).await;
-            assert_eq!(world.posted(), ["answer 1", GOES_ON, "Filed."]);
+            posts.push("Filed.");
+            world.answers(posts.len()).await;
+            assert_eq!(world.posted(), posts);
             if stay {
                 assert_eq!(world.shown().contains("not following this chat"), stopped);
             }
@@ -2657,7 +2728,7 @@ async fn resumed_tag(stay: bool) {
                 world.say(&chatter);
                 world.acknowledged(&chatter).await;
                 world.settled().await;
-                world.assert_answers(3);
+                world.assert_answers(posts.len());
                 assert_eq!(world.asked().len(), 3 + usize::from(stay));
             }
             second.stop().await;
@@ -2671,7 +2742,7 @@ async fn resumed_tag(stay: bool) {
                 let third = world.start().await;
                 world.caught_up(2).await;
                 world.say(&said(channel, thread, THIRD, "<@U0BOTBOT> watch again"));
-                world.answers(4).await;
+                world.answers(posts.len() + 1).await;
                 third.stop().await;
                 let store = durable_store(world.directory.path());
                 assert_eq!(store.restore(SystemTime::now()).unwrap().follows.len(), 1);
