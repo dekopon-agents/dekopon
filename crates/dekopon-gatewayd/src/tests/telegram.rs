@@ -4,7 +4,16 @@ use super::*;
 async fn telegram_acknowledges_by_advancing_its_offset() {
     // Telegram has no separate acknowledgment call; the next poll's offset is the acknowledgment
     // and must advance past every update, including ones the daemon chose not to route.
+    let mut group = telegram_chat_message(-10, "group", 42, false, 1, "");
+    group["poll"] = json!({"question": "Lunch?"});
+    let mut service = telegram_message(42, false, 2, "");
+    service["pinned_message"] = json!({"message_id": 1});
+    let mut bot = telegram_message(7, true, 3, "");
+    bot["sticker"] = json!({"file_id": "wave"});
     let http = spawn_http_mock(telegram_handler(vec![
+        json!({"update_id": 97, "message": group}),
+        json!({"update_id": 98, "message": service}),
+        json!({"update_id": 99, "message": bot}),
         json!({"update_id": 100, "message": telegram_message(7, true, 1, "a bot said this")}),
         json!({"update_id": 101, "message": telegram_message(16034700182_i64, false, 2, "a person asked this")}),
     ]));
@@ -44,6 +53,58 @@ async fn telegram_acknowledges_by_advancing_its_offset() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn telegram_refuses_unreadable_dms_only_when_routed_and_advances_past_the_batch() {
+    let mut sticker = telegram_message(42, false, 1, "");
+    sticker["sticker"] = json!({"file_id": "wave"});
+    let mut poll = telegram_message(42, false, 2, "");
+    poll["poll"] = json!({"question": "Lunch?"});
+    let http = spawn_http_mock(telegram_handler(vec![
+        json!({"update_id": 200, "message": sticker}),
+        json!({"update_id": 201, "message": poll}),
+        json!({"update_id": 202, "message": telegram_message(42, false, 3, "hello")}),
+    ]));
+    let mut transport = telegram(&http.base);
+    transport.connect().await.expect("Telegram connects");
+
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    doc["transports"][0] = json!({"name":"tg", "kind":"telegramLongPoll", "botTokenEnv":"BOT"});
+    doc["routes"] = json!({"/telegram/tg/dm": doc["routes"]["/fauxlack/dev/dm"]});
+    let config = resolved(directory.path(), &doc).await;
+    let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
+    let (broker, mut observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("done")]);
+    let runner = runner(broker, Arc::clone(&models), 4);
+    let driver = Arc::new(RecordingDriver::default());
+    let drivers = BTreeMap::from([("tg".to_owned(), Arc::clone(&driver) as Arc<dyn ChatDriver>)]);
+    let empty = Arc::new(RoutingTable::default());
+    let mut unrouted = Dispatcher::new(&runner, &empty).with_drivers(drivers.clone());
+    let mut routed = Dispatcher::new(&runner, &routes).with_drivers(drivers);
+
+    let refusal = "Please resend as text or attach a photo.";
+    for count in 1..=2 {
+        let message = next_message(&mut transport).await;
+        assert_eq!(message.message_id, MessageId::Native(count.to_string()));
+        unrouted.dispatch(&[], message.clone());
+        unrouted.finish_sessions().await;
+        assert_eq!(driver.replies().len(), count - 1);
+        routed.dispatch(&[], message);
+        routed.finish_sessions().await;
+        assert_eq!(driver.replies(), vec![refusal; count]);
+        assert_eq!(models.requests(), 0);
+        assert!(observed.try_recv().is_err());
+    }
+    routed.dispatch(&[], next_message(&mut transport).await);
+    routed.finish_sessions().await;
+    assert_eq!(driver.replies(), [refusal, refusal, "done"]);
+    assert_eq!(models.requests(), 1);
+    assert!(models.prompt(0).last().unwrap().1.contains("hello"));
+    transport.poll_once().await.expect("next poll succeeds");
+    assert!(http.calls().last().unwrap().0.ends_with("offset=203"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn telegram_photos_and_documents_are_routed_as_assets() {
     let http = spawn_http_mock(telegram_handler(vec![
         json!({"update_id": 300, "message": {
@@ -63,6 +124,7 @@ async fn telegram_photos_and_documents_are_routed_as_assets() {
     transport.connect().await.expect("telegram connects");
 
     let photo = next_message(&mut transport).await;
+    assert_eq!(photo.refusal(), None);
     assert_eq!(photo.text, "what does this say?");
     assert_eq!(
         photo.assets,
@@ -77,6 +139,7 @@ async fn telegram_photos_and_documents_are_routed_as_assets() {
         "a photo is routed with its largest size"
     );
     let document = next_message(&mut transport).await;
+    assert_eq!(document.refusal(), None);
     assert!(document.text.is_empty());
     assert_eq!(document.assets[0].name, "spec.pdf");
     assert_eq!(document.assets[0].mime, "application/pdf");

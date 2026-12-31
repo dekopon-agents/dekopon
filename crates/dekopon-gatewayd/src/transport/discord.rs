@@ -1123,7 +1123,7 @@ impl DiscordTransport {
                 | None => true,
             };
         if unreadable {
-            return Err(InputRefusal::Unsupported);
+            return Err(InputRefusal::TEXT_OR_PHOTO);
         }
         let mut assets = pending_assets(
             &message["attachments"],
