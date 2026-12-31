@@ -299,6 +299,100 @@ async fn discord_keeps_explicit_posts_in_one_message() {
     );
 }
 
+async fn fetch_forwarded_photo(
+    quoted: bool,
+    refreshed: impl FnOnce(&str) -> Value,
+    downloads: &[&str],
+) -> Result<Vec<u8>, TransportError> {
+    const FORWARD: &str = "/api/v10/channels/100/messages/200";
+    let cdn = spawn_raw_http_mock(|path| match path {
+        "/fresh" => (200, "image/png", b"pixels".to_vec()),
+        _ => (403, "application/json", Vec::new()),
+    });
+    let mut forward = discord_message("200", "100", None, "42", false, "");
+    forward["message_reference"] = json!({"type": 1, "channel_id": "101", "message_id": "198"});
+    forward["message_snapshots"] = json!([{"message": {"content": "", "attachments": [{
+        "id": "600", "filename": "photo.png", "content_type": "image/png",
+        "size": 6, "url": format!("{}/expired", cdn.base)
+    }]}}]);
+    let event = if quoted {
+        let mut reply = discord_message("201", "100", None, "43", false, "Compare these");
+        reply["type"] = json!(19);
+        reply["attachments"] = discord_photo(&cdn.base);
+        reply["referenced_message"] = forward.clone();
+        reply
+    } else {
+        forward.clone()
+    };
+    forward["message_snapshots"][0]["message"]["attachments"] = refreshed(&cdn.base);
+    let socket =
+        spawn_discord_socket_mock(vec![discord_dispatch(2, "MESSAGE_CREATE", event)], None);
+    let gateway = discord_handler(socket.url.clone());
+    let http = spawn_http_mock(move |path, body| match path {
+        FORWARD => forward.clone(),
+        _ => gateway(path, body),
+    });
+    let mut transport = discord(&http.base);
+    transport.connect().await.expect("Discord connects");
+    let message = next_message(&mut transport).await;
+    assert_eq!(message.assets.len(), if quoted { 2 } else { 1 });
+    let photo = message.assets.last().expect("forwarded file");
+    assert_eq!(photo.name, "photo.png");
+    let result = transport
+        .asset_fetcher()
+        .expect("Discord has an asset fetcher")
+        .fetch(photo.source.as_ref().expect("photo has a source"), 6)
+        .await;
+    let paths =
+        |calls: Vec<(String, String)>| calls.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
+    assert_eq!(paths(http.calls()), ["/api/v10/gateway/bot", FORWARD]);
+    assert_eq!(paths(cdn.calls()), downloads);
+    result
+}
+
+async fn check_forwarded_photo(quoted: bool) {
+    let bytes = fetch_forwarded_photo(
+        quoted,
+        |cdn| json!([{"id": "600", "url": format!("{cdn}/fresh")}]),
+        &["/expired", "/fresh"],
+    )
+    .await
+    .expect("the visible forward supplies the fresh link");
+    assert_eq!(bytes, b"pixels");
+}
+
+#[tokio::test]
+async fn expired_forwarded_photo_refreshes_from_the_snapshot() {
+    check_forwarded_photo(false).await;
+}
+
+#[tokio::test]
+async fn expired_forwarded_photo_in_a_reply_refreshes_from_the_forward() {
+    check_forwarded_photo(true).await;
+}
+
+#[tokio::test]
+async fn expired_forwarded_photo_requires_the_same_file_and_an_allowed_url() {
+    for refreshed in [
+        |cdn: &str| json!([{"id": "601", "url": format!("{cdn}/other")}]),
+        |_: &str| json!([{"id": "600", "url": "https://example.invalid/photo"}]),
+    ] {
+        let result = fetch_forwarded_photo(false, refreshed, &["/expired"]).await;
+        assert!(matches!(result, Err(TransportError::Response)));
+    }
+}
+
+#[tokio::test]
+async fn expired_forwarded_photo_refreshes_only_once() {
+    let result = fetch_forwarded_photo(
+        false,
+        |cdn| json!([{"id": "600", "url": format!("{cdn}/still-expired")}]),
+        &["/expired", "/still-expired"],
+    )
+    .await;
+    assert!(matches!(result, Err(TransportError::Service { code }) if code == "http-403"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_discord_rate_limit_wait_releases_the_rest_lock() {
     let cdn = spawn_raw_http_mock(|path| match path {
