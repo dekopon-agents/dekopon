@@ -228,6 +228,59 @@ async fn two_posts_reach_the_asking_conversation_before_the_answer_and_take_the_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_decline_after_a_repeating_check_keeps_the_post_in_the_chat() {
+    for service in [Discord, WhatsApp] {
+        let directory = temporary();
+        let (broker, _) = host_action_responses(
+            directory.path(),
+            vec![
+                listing(&[service]),
+                proposal(service, "update"),
+                listing(&[service]),
+            ],
+            &[crate::wake::DELIVER_WAKE_CAPABILITY],
+        )
+        .await;
+        let model = ModelScript::new([
+            script_call(&format!("{} update", command(service))),
+            decline_reply(),
+            answer("next"),
+        ]);
+        let runner = runner(broker, Arc::clone(&model), 1);
+        let route = journal_route();
+        let next = ask(service, ConversationKind::DirectMessage);
+        let check = crate::wake::Anchor::from_inbound(&next, &route)
+            .unwrap()
+            .inbound(
+                (dekopon_agent::wake::WakeId(1), SystemTime::now()),
+                "Check again.".into(),
+                (String::new(), crate::wake::Owed::Turn),
+                crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready)),
+                crate::wake::WakeTurn::default(),
+            );
+        let http = spawn_http_mock(accepted);
+        let driver = driver(service, &http.base);
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            check,
+            Arc::clone(&driver),
+        )
+        .await;
+        let calls = http.calls();
+        assert_eq!(calls.len(), 1, "{service:?}: {calls:?}");
+        assert!(calls[0].1.contains("update"));
+        run_session(runner, route, next, driver).await;
+        let replies: Vec<_> = model
+            .prompt(2)
+            .into_iter()
+            .filter_map(|(role, text)| (role == "assistant").then_some(text))
+            .collect();
+        assert_eq!(replies, ["update"], "{service:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_post_needs_the_matching_grant_and_broker_success_even_when_all_commands_are_visible() {
     for service in ALL {
         let http = spawn_http_mock(accepted);
