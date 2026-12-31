@@ -194,7 +194,6 @@ fn emit(asked: &str, kind: Kind, activity: Activity) {
             $(if let Some(value) = $value {
                 fields.push(KeyValue::new($field, value.to_owned()));
             })*
-            // The native span event already includes the arrays, so only the log needs this event.
             dekopon_telemetry::event_with_arrays(name, fields, arrays, || match kind {
                 Kind::Message(_) => tracing::info!(name: MESSAGE, target: TARGET, parent: None, { $($field = $value,)* }, "{}", MESSAGE),
                 Kind::Job(..) => tracing::info!(name: JOB, target: TARGET, parent: None, { $($field = $value,)* }, "{}", JOB),

@@ -47,12 +47,10 @@ impl Plan {
         })
     }
 
-    // Says whether the person would see a difference.
     pub(crate) fn observe(shown: &mut Option<Self>, event: &ProgressEvent) -> bool {
         if let ProgressEvent::Note { text, .. } = event {
             return Self::note(shown, text);
         }
-        // A failure can still reach the person as an answer, which must not complete the plan.
         if let Some(plan) = shown {
             plan.observe_end(event);
         }

@@ -92,7 +92,7 @@ const _: () = assert!(
     MOVE_LISTING_PAGES * HISTORY_PAGE_LIMIT <= dekopon_broker_protocol::MAX_CARRIED_THREADS
 );
 const MOVE_SOURCE_REQUESTS: usize = 30;
-// The source's row came 60 ms before the destination's in the study.
+// Slack posted the source's row 60 ms before the destination's when we measured it.
 const MOVE_CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 const LATE_FORWARD_CAPACITY: usize = 256;
 
@@ -263,8 +263,6 @@ impl SlackTransport {
         )
         .await?;
         let url = body["url"].as_str().ok_or(TransportError::Response)?;
-        // The handshake and greeting share one deadline because a URL that accepts a connection but
-        // never completes TLS or never greets would otherwise hang this transport indefinitely.
         let socket = match timeout(self.deadline, open_socket(url)).await {
             Ok(socket) => socket?,
             Err(_) => {
@@ -656,7 +654,6 @@ impl SlackTransport {
         let Some(first) = observed else {
             return Ok(());
         };
-        // The first receipt decides, so a redelivered thumbs down cannot end a newer invitation.
         let invitation = generation
             .follow_table()
             .map(|table| table.ticket(&route.follow_key(&conversation), SystemTime::now()))
@@ -712,15 +709,15 @@ impl SlackTransport {
             return Ok(None);
         }
         let top_text = event["text"].as_str().unwrap_or_default();
-        // Slack sets thread_ts equal to the message's own ts on a post threaded later; treating
-        // that as a reply would self-parent it.
+        // Slack gives a post that is threaded later a `thread_ts` equal to its own `ts`, which read
+        // as a reply would make it its own parent.
         let thread_ts = event["thread_ts"]
             .as_str()
             .filter(|thread| *thread != ts)
             .map(str::to_owned);
         let root_ts = thread_ts.clone().unwrap_or_else(|| ts.to_owned());
-        // Keep the mention-text fallback: the plain message event can win Slack's dedup race before
-        // the authoritative app_mention event arrives.
+        // The text is searched too, because the plain message event can win Slack's dedup race
+        // before the authoritative `app_mention` arrives.
         let explicitly_addressed = event["type"].as_str() == Some("app_mention")
             || self.identity.is_addressed(&bound_inbound(top_text));
         if self.replier.marks.covered(channel, &root_ts, ts) {
@@ -734,8 +731,6 @@ impl SlackTransport {
             return Ok(None);
         };
         let kind = posted_in.conversation_kind(thread_ts.is_some());
-        // Image alt text is peer-chosen, so it alone never carries an unaddressed message into a
-        // room, where it could ride a follow or an inherited thread.
         if !explicitly_addressed
             && kind != ConversationKind::DirectMessage
             && !has_typed_content(event)
@@ -770,7 +765,6 @@ impl SlackTransport {
             .as_ref()
             .and_then(|active| active.routes.follow_route(&self.name, &conversation));
         let projection = project_message(event, top_text);
-        // Use the original receipt so a redelivered stop cannot cancel newer work.
         let catchup = observed.as_ref().and_then(|first| first.catchup);
         let received_at = observed
             .as_ref()
@@ -803,7 +797,6 @@ impl SlackTransport {
                     .stop_cause(Some(&self.identity), &projection.control, false)
                     .is_some()
             });
-        // The chat's queue decides whether anybody listens to an untagged line there.
         let followable = follow_route.is_some()
             && match kind {
                 ConversationKind::Thread | ConversationKind::GroupDirectMessage => true,
@@ -824,8 +817,8 @@ impl SlackTransport {
             }
         }
         let reply_thread = Some(root_ts.clone());
-        // The joined thread must come from reply_thread, not thread_ts, since Slack omits thread_ts
-        // on a thread's own opening message, which would misfile that first turn if read directly.
+        // Slack omits `thread_ts` on a thread's own opening message, so reading it here would
+        // misfile that first turn.
         conversation.thread.clone_from(&reply_thread);
         let subject = AttestedSubject::one(subject).map_err(TransportError::Subject)?;
         self.seen.insert(delivery_key);
@@ -853,8 +846,6 @@ impl SlackTransport {
             control_text: Some(projection.control),
             request_name: None,
             slack_private_follow: false,
-            // Any private-channel turn carries its room text, since its turn may start the follow
-            // that makes its thread a room, and that room's journal must begin with it.
             slack_room_text: (kind == ConversationKind::GroupDirectMessage
                 || posted_in == SlackChannelKind::PrivateChannel)
                 .then(|| match projection.before_preview {
@@ -926,8 +917,6 @@ impl SlackTransport {
         let Some(forward) = forward_attachment(message) else {
             return LateEvent::Held;
         };
-        // A late forward never reaches dispatch, so the message's combined files are bounded here as
-        // an on-time forward's would be.
         if record.files + forward["files"].as_array().map_or(0, Vec::len) > MAX_ATTACHMENTS {
             crate::collection::disposition(received, "input-limit");
             return LateEvent::Held;
@@ -1606,17 +1595,13 @@ fn warn_table_refused(code: &dekopon_core::RemoteText) {
     );
 }
 
-// Refusals of the blocks alone: the same text without them can still post.
 const BLOCK_REFUSALS: [&str; 3] = [
     "invalid_blocks",
     "invalid_blocks_format",
     "msg_blocks_too_long",
 ];
 const FORMATTING_DROPPED: &str = "(Slack couldn't show this formatted, so it went as plain text.)";
-// Even a plain post keeps room for the dropped-formatting line, so that line can't fail alone after
-// the text landed.
 pub(super) const ONE_MESSAGE_MAX_CHARS: usize = PLAIN_MAX_CHARS - FORMATTING_DROPPED.len() - 2;
-// The table block's limits; Slack documents none of its own for a markdown block's tables.
 const TABLE_MAX_CELL_CHARS: usize = 10_000;
 const TABLE_MAX_ROWS: usize = 100;
 const TABLE_MAX_COLUMNS: usize = 20;
@@ -1790,7 +1775,6 @@ impl Table {
             lines.push((offset, line));
             offset += line.len();
         }
-        // The splitter's own fences, so a table is found exactly where a cut treats text as prose.
         let fenced: Vec<_> = super::Fence::scan(text, usize::MAX, super::TextUnit::Scalar)
             .into_iter()
             .map(|fence| fence.opener.start..fence.end)
@@ -2638,7 +2622,6 @@ impl SlackReplier {
             driver: self,
             reply: &reply,
         };
-        // A share is a new message, so only text sent on its own can replace the kept one.
         if !uploaded.is_empty() && posts.fits_a_share() && reply.replaces.is_none() {
             if !stop.may_share() {
                 return Err(TransportError::AnswerStopped);
@@ -2992,7 +2975,6 @@ impl SlackReplier {
         if let Some(thread_ts) = thread_ts {
             body["thread_ts"] = json!(thread_ts);
         }
-        // Tells a refused post from one that may have landed, which is never sent again.
         let answer = self.change_message("chat.postMessage", &body).await?;
         self.posted_progress(target, thread_ts, &answer)
     }
@@ -3049,7 +3031,6 @@ impl SlackReplier {
         Ok(json!({
             "channel": channel_id,
             "text": match text {
-                // Slack reads markup here, and a command may hold a mention; block titles are plain.
                 ProgressText::Card { .. } => encode_slack_text(shown),
                 ProgressText::Line(_) | ProgressText::Plan { .. } => shown.to_owned(),
             },
@@ -3173,7 +3154,6 @@ impl SlackReplier {
         Ok(Some(page))
     }
 
-    // What the destination shows from before the marker; a reason means the listing stopped early.
     async fn list_moved(
         &self,
         destination: &str,
@@ -4138,8 +4118,8 @@ fn has_typed_content(message: &Value) -> bool {
         || !pending_assets(&message["files"]).is_empty()
 }
 
-// Image blocks reach the model as text only: the URL is never fetched or registered as an asset,
-// and the lines stay out of the control text so peer-chosen alt text cannot address or stop.
+// The URL is peer-chosen, so it reaches the model as text and is never fetched or registered as an
+// asset.
 fn image_lines(message: &Value) -> impl Iterator<Item = String> + '_ {
     message["attachments"]
         .as_array()
@@ -4403,7 +4383,6 @@ fn moved_row(row: &Value) -> Option<&str> {
         .filter(|ts| canonical_timestamp(ts) && row["subtype"] != "mpdm_move")
 }
 
-// Answers Slack documents as temporary; any other error code is Slack's final word.
 fn may_pass(code: &str) -> bool {
     code.starts_with("http-5")
         || matches!(
@@ -4477,8 +4456,6 @@ pub(crate) fn canonical_timestamp(value: &str) -> bool {
     })
 }
 
-/// Error codes Slack documents for the methods this driver calls. A logged cause keeps one of
-/// these, and only the length of any other `error`, which could be text Slack echoed back.
 const SLACK_ERRORS: &[&str] = &[
     "access_denied",
     "account_inactive",
@@ -4757,7 +4734,6 @@ mod driver_tests {
         )
     }
 
-    // Neither answers: a status of 0 closes the connection after reading the request, and 1 holds it.
     #[allow(
         clippy::let_underscore_must_use,
         reason = "a mock that cannot finish writing its canned response leaves the call under test \
@@ -6552,7 +6528,6 @@ mod driver_tests {
 
     #[tokio::test]
     async fn a_failed_conversation_lookup_logs_only_a_code_slack_documents() {
-        // A one-word error looks like a code and can still be text Slack echoed back.
         for (code, logged) in [
             ("channel_not_found", "channel_not_found"),
             ("lunch", "[5 bytes of remote text]"),
@@ -7214,7 +7189,6 @@ mod driver_tests {
                 .post_now(&answer_target(), two_kittens(), &stop, &mut sent)
                 .await
                 .unwrap_err();
-            // Only a partial post keeps its landed text in the turn's record.
             let expected = match posts {
                 0 => matches!(&stopped, PostError::Stopped),
                 _ => matches!(&stopped, PostError::Partial { failed } if *failed == [0, 1]),
@@ -9598,7 +9572,6 @@ json!({
         assert_eq!(moved.source, "g0source");
     }
 
-    // Only the deadline can end a lookup at the held call; the held answer frees its worker meanwhile.
     fn holding(held: &'static str) -> (SlackMock, impl FnOnce()) {
         let gate = Arc::new((Mutex::new(false), parking_lot::Condvar::new()));
         let waiting = Arc::clone(&gate);

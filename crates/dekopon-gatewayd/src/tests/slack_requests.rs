@@ -199,7 +199,6 @@ fn a_429_exports_its_wait_and_starts_one_cooldown_that_the_next_turn_counts() {
             })
             .await
             .expect("the first turn's status starts the cooldown");
-            // The turn still has its reaction to try once Slack has refused the status.
             tokio::time::sleep(Duration::from_millis(100)).await;
             model.release();
             turn.await.expect("the turn finishes");

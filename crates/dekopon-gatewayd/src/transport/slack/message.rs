@@ -194,7 +194,6 @@ impl SlackReplier {
     }
 }
 
-// Anyone can share the same file again elsewhere, so only a share in the upload's own thread counts.
 fn shares_in<'a>(
     shares: &'a Value,
     channel: &str,

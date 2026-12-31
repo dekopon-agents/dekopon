@@ -146,7 +146,6 @@ impl InboundMessage {
         discord::snowflake(id?)
     }
 
-    // A job's report arrives when the job ends, but a stop goes by when its work was asked for.
     pub(crate) fn asked_at(&self) -> tokio::time::Instant {
         use crate::session::JobOrigin;
         match &self.message_id {
@@ -208,7 +207,6 @@ impl InboundMessage {
         self.is_slack_group_dm() || self.slack_private_follow
     }
 
-    // A button's answer, a reminder or a job's notice carries no claim, but its thread can have one.
     pub(crate) fn thread_claim(&self) -> Option<ThreadClaim> {
         if let Some(continuation) = &self.thread_continuation {
             return Some(continuation.claim.clone());
@@ -298,7 +296,6 @@ pub(crate) enum MessageId {
     QuestionAnswer(QuestionAnswer),
     Github(Box<dekopon_core::github::GithubBatch>),
     Follow(String, u64),
-    // Nobody has decided yet whether the agent listens to this one.
     Untagged(String),
     Wake {
         id: WakeId,
@@ -409,7 +406,6 @@ impl MessageId {
         }
     }
 
-    // Nobody posted the words of these, so an answer has no message of its own to go under.
     pub(crate) const fn is_from_job(&self) -> bool {
         match self {
             Self::Job { .. } | Self::Subagent { .. } | Self::Resumed(_) => true,
@@ -1222,7 +1218,6 @@ pub(crate) trait ProgressMessage: Send + Sync {
         text: &ProgressText,
     ) -> Result<MessageRef, TransportError>;
     async fn edit(&self, message: &MessageRef, text: &ProgressText) -> Result<(), TransportError>;
-    // The last edit of a message that stays.
     async fn settle(
         &self,
         message: &MessageRef,
@@ -1256,8 +1251,6 @@ pub(crate) trait TextStream: Send + Sync {
     ) -> Result<(), TransportError>;
 }
 
-// A driver that holds a whole reply's attachments in memory at once stays within the decoded bytes
-// one invocation may already carry.
 pub(crate) const HELD_REPLY: Holding = Holding::AllAtOnce {
     bytes: dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES,
 };
@@ -1406,7 +1399,6 @@ pub(crate) trait ChatHistory: Send + Sync {
         Ok(MoveScan::default())
     }
 
-    // An error is an answer that may pass, so the caller asks again on a later turn.
     async fn moved_from(
         &self,
         _conversation: &Conversation,
@@ -1581,7 +1573,6 @@ fn refusal_fate(status: u16) -> PostFate {
 }
 
 impl TransportError {
-    // Whether the service can have taken the message whose post ended this way.
     pub(crate) fn fate(&self) -> PostFate {
         match self {
             Self::ReplyRefused { status, .. } => refusal_fate(*status),
@@ -1761,7 +1752,6 @@ impl TextUnit {
 
 pub(crate) struct Chunk {
     pub text: String,
-    // Bytes of the whole answer the chat holds once this chunk lands.
     pub confirms: usize,
 }
 

@@ -272,7 +272,7 @@ fn assert_slack_lookup_drops(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slack_envelope_is_acknowledged_before_its_session_posts_a_markdown_answer() {
     // Slack redelivers an unacknowledged event in about three seconds, far sooner than a session
-    // can finish, so acknowledging after the work would guarantee duplicate replies.
+    // can finish.
     let directory = temporary();
     let mut socket = spawn_socket_mock(vec![events_envelope(
         "envelope-1",

@@ -2145,7 +2145,6 @@ fn threaded(thread: &str) -> InboundMessage {
 
 const THREAD: &str = "1700000000.000001";
 
-// Every posted message takes the next ts, so the first is 1700000001.000000.
 fn numbered_slack() -> HttpMock {
     let count = AtomicUsize::new(0);
     spawn_http_mock(move |path, body| {
@@ -2324,7 +2323,6 @@ async fn earlier_answers_and_progress_messages_can_be_changed_in_a_thread() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_post_slack_shows_as_several_messages_returns_each_ts() {
-    // A table over Slack's row limit goes as plain text, which takes 4,000 characters a message.
     let cell = "x".repeat(20);
     let table = format!(
         "| left | right |\n| --- | --- |\n{}",

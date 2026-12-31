@@ -518,7 +518,6 @@ async fn spawn_charges_the_writer_for_the_review_and_denies_other_models() {
             .iter()
             .any(|tool| tool.name == "bash" && tool.description.contains("dekopon agent models"))
     );
-    // A subagent holds its parent's grants but has neither buttons nor a scheduler.
     for (model, offered) in [(&writer, true), (&reviewer, false)] {
         let tools = model.tools.lock();
         let bash = tools[0].iter().find(|tool| tool.name == "bash").unwrap();
@@ -1469,7 +1468,7 @@ impl AskingRoom {
             .only_live_child()
             .remaining(tokio::time::Instant::now().into_std())
             .unwrap();
-        // Cross the helper's cutoff and drain deadline while the script can still receive its reply.
+        // The helper must finish draining before the script stops accepting its reply.
         tokio::time::advance(remaining + Duration::from_secs(3)).await;
         tokio::time::resume();
         tokio::time::timeout(WALL_LIMIT.saturating_sub(started.elapsed()), turn)

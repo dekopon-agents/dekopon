@@ -111,7 +111,6 @@ impl Template {
     }
 }
 
-// One pass: replacing word by word would fill `{{agent}}` twice for an agent named `from`.
 fn fill(template: &str, names: [(&str, &str); 3]) -> String {
     let mut filled = String::with_capacity(template.len());
     let mut rest = template;

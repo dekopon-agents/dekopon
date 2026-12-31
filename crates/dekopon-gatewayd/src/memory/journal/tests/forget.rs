@@ -25,7 +25,6 @@ fn listed(result: &str) -> Vec<u64> {
         .collect()
 }
 
-// Ten records; #3 and #8 mention the deploy in their text, #5 only in its second summary part.
 fn ten_records(journal: &Journal, stem: &str) {
     let now = SystemTime::now();
     for index in 1..=10_u64 {

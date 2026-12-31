@@ -191,7 +191,6 @@ fn server(world: &Fauxlack, asked: Option<&str>) -> Result<Server, Invalid> {
     })
 }
 
-// By id first, then by a name only one of them has.
 fn named<'a, T>(
     entries: &'a BTreeMap<String, T>,
     asked: &str,

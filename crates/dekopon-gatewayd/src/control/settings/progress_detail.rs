@@ -76,7 +76,6 @@ impl Gateway {
         body_json(send(&self.router, Method::GET, token, "application/json", b"").await).await
     }
 
-    // The rows of the last card that a one-command turn drew.
     async fn card(&self, message: InboundMessage, person: &str, agent: &str) -> Vec<String> {
         let directory = temporary();
         let (broker, _requests) =

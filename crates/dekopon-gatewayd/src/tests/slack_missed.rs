@@ -56,7 +56,6 @@ fn ts(message: &Value) -> &str {
     message["ts"].as_str().unwrap()
 }
 
-// What the model reads after its own last words, standing instructions aside.
 fn latest(messages: &[Value]) -> String {
     let own = |message: &Value| matches!(message["role"].as_str(), Some("assistant" | "tool"));
     messages[messages.iter().rposition(own).map_or(0, |at| at + 1)..]
@@ -655,7 +654,6 @@ impl World {
         let broker = brokered(directory.path(), grant, Arc::clone(&slack));
         let mut config = document(directory.path());
         config["broker"]["serverUid"] = json!(crate::current_uid());
-        // Cargo sets both variables, so they stand in for tokens.
         config["transports"] = json!([{"name": "fixture-slack", "kind": "slackSocketMode",
             "appTokenEnv": "CARGO_PKG_NAME", "botTokenEnv": "CARGO_PKG_VERSION", "endpoint": base}]);
         config["models"]["local-qwen"]["endpoint"] = json!(format!("{base}/v1"));
@@ -1655,7 +1653,7 @@ impl World {
     }
 
     async fn wait_out_live_deadline(&self, answered: usize) {
-        // Slack acknowledges before admission, but reads the next frame only after it.
+        // The Slack reader acknowledges before admission, but reads the next frame only after it.
         self.socket_round_trip("admitted").await;
         let tick = Duration::from_millis(1);
         tokio::time::advance(Duration::from_secs(30) - tick).await;
@@ -2160,7 +2158,6 @@ impl World {
         let (asked, posts) = world.see(|chats| (chats.asked.len(), chats.posts.len()));
         world.see(|chats| chats.parked.insert(("model", "")));
         if renewed {
-            // A missed line rides the follow at once; a live one waits out thirty quiet seconds.
             let untagged = said(ROOM, Some(&root), ASKER, "take your time");
             world.lose_connection(Loss::Dropped, &[untagged]).await;
         } else {

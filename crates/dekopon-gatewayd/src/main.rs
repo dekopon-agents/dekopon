@@ -593,7 +593,6 @@ async fn execute(
 fn stop_signals() -> Result<impl Stream<Item = ()> + Send, AppError> {
     let mut terminate = signal(SignalKind::terminate()).map_err(AppError::Signal)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(AppError::Signal)?;
-    // Both streams stay open, so a second signal is kept whenever it comes.
     Ok(futures_util::stream::poll_fn(move |context| {
         if terminate.poll_recv(context).is_ready() || interrupt.poll_recv(context).is_ready() {
             Poll::Ready(Some(()))

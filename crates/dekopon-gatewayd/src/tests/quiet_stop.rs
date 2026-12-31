@@ -20,7 +20,6 @@ const LONGEST: Duration = Duration::from_secs(600);
 const QUIET: Duration = Duration::from_secs(30);
 const GRACE: Duration = Duration::from_secs(5);
 
-// One entry a request: it answers at once, or when the test lets it go.
 #[derive(Default)]
 struct Turns(Mutex<VecDeque<Option<threads::Receiver<()>>>>);
 
@@ -29,7 +28,6 @@ impl Turns {
         Arc::new(Self(Mutex::new(turns.into_iter().collect())))
     }
 
-    // A turn has its place before its own thread asks the model and takes an entry.
     async fn taken_down_to(&self, left: usize) {
         yield_until("the turn asks the model", || self.0.lock().len() == left).await;
     }

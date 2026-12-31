@@ -138,8 +138,6 @@ pub(crate) struct UndeliveredAnswer {
 }
 
 impl UndeliveredAnswer {
-    // The service's code when it gave one, from the documented list or as its length, else the
-    // cause.
     pub(crate) fn said(source: &TransportError, service: &str) -> String {
         if let TransportError::Service { code } = source {
             format!("{service} said {}", code.logged())

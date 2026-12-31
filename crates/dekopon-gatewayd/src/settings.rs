@@ -23,7 +23,6 @@ use crate::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Owner {
     Person(PrincipalId),
-    // Names the channel or group and never the thread, so one choice covers every thread in it.
     Room(String),
 }
 

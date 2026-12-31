@@ -35,7 +35,6 @@ pub(super) struct ScriptedSlack {
 }
 
 impl ScriptedSlack {
-    // `script` answers the nth call of a method, counted from one.
     pub(super) fn start(script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("mock endpoint binds");
         listener
@@ -118,7 +117,6 @@ impl ScriptedSlack {
         Self { base, calls, taken }
     }
 
-    // The thread as a reader sees it, from the calls Slack took.
     pub(super) fn thread(&self) -> Vec<Value> {
         let mut shown: Vec<(String, Value)> = Vec::new();
         for (method, body, posted) in self.taken.lock().iter() {
@@ -202,7 +200,6 @@ pub(super) async fn pass(time: Duration) {
     tokio::time::resume();
 }
 
-// Long enough for a call that was going to be made to reach the mock.
 pub(super) async fn settle() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 }
@@ -261,7 +258,6 @@ fn begin(
     (policy, sink)
 }
 
-// Returning is what frees the turn's place: the next turn waits for this acknowledgment.
 async fn answer_turn(mut policy: ProgressPolicy) {
     assert!(
         policy
@@ -333,7 +329,6 @@ async fn two_refused_calls_pause_their_method_until_the_later_wait_ends() {
         let line = ProgressText::for_test("Checking");
         let (first, second) = (progress_message("d0123abc"), progress_message("d0456def"));
 
-        // Both calls are out before either answer, and the first answer is handled before the second.
         tokio::join!(
             async {
                 progress

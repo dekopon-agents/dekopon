@@ -375,8 +375,6 @@ fn respond(
 
 fn chunks(body: &Value) -> Vec<Value> {
     let message = &body["choices"][0]["message"];
-    // The initial role chunk carries content null, which an accumulator must not treat as an empty
-    // answer; usage stays null on every chunk too.
     let mut chunks = vec![delta_chunk(
         json!({"role": "assistant", "content": null}),
         None,

@@ -1156,8 +1156,6 @@ fn read_sources(
     }
 }
 
-// A refused source is reported as the gateway's own refusal, which names the file wherever it is
-// shown; a catalog error is logged without its text.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "only refused sources are taken out; every other problem stays as the catalog reported it"
@@ -1441,7 +1439,6 @@ fn spawn_tick(
 ) -> Result<(), threads::Failure> {
     let store = Arc::clone(store);
     let wake = tick.id();
-    // No transport is named "wake", so a tick's admission key never collides with a session's.
     let Some(admission) = runner
         .gate
         .admit_probe(("wake".to_owned(), tick.id().to_string()))

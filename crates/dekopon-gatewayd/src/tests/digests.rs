@@ -703,7 +703,6 @@ async fn a_quiet_gateway_acts_on_a_digests_next_deadline_after_a_delivery() {
     };
     let (broker, _observed) = host_stub_broker(directory.path(), vec![listing(), listing()]).await;
     let digests = store(directory.path());
-    // The check is overdue, and the next deadline is the end date, five seconds away.
     let created = SystemTime::now() - DAY * 3 + Duration::from_secs(5);
     digest(&digests, space_anchor(), created, DAY).unwrap();
     let driver = Arc::new(RecordingDriver::default());

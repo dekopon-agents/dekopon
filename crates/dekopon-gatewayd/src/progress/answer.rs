@@ -413,7 +413,6 @@ impl<'a> Answer<'a> {
         }
     }
 
-    // A stop from outside the thread has shown nothing in it, so the turn's own posts are not enough.
     fn posts_answer_for(&self, cause: StopCause) -> bool {
         let seen_here = match cause {
             StopCause::Cancelled(CancelSource::User { via }) => match via {

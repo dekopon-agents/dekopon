@@ -48,7 +48,6 @@ impl Ending {
                     Self::Stopped
                 }
             }
-            // Even the longest failure must leave room for the paging hint, a cut step and elapsed time.
             Err(error) => Self::Failed(dekopon_core::display_with_limit(error, REPLY - 256)),
         }
     }

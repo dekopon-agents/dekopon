@@ -49,7 +49,6 @@ impl Outcome {
         }
     }
 
-    // A successful status settles nothing: Slack's own verdict is in the body.
     fn of_status(status: StatusCode) -> Option<Self> {
         if status == StatusCode::TOO_MANY_REQUESTS {
             Some(Self::RateLimited)
@@ -73,7 +72,6 @@ impl Request {
         self.outcome.get_or_insert(outcome);
     }
 
-    // A status already names the outcome, but not over a body that never finished arriving.
     async fn read<T>(
         &mut self,
         body: impl Future<Output = Result<T, reqwest::Error>>,
@@ -101,7 +99,6 @@ impl Drop for Request {
     }
 }
 
-// Holds the request's span open until the answer has been read.
 pub(super) struct Answer {
     request: Request,
     response: Response,
@@ -174,7 +171,6 @@ impl Answer {
         self.response.content_length()
     }
 
-    // For a file's bytes, which carry no verdict beyond the status and the end of the body.
     pub(super) fn accepted(&mut self) {
         self.request.settle(Outcome::Ok);
     }

@@ -1356,7 +1356,6 @@ fn the_agent_cap_cuts_the_earliest_completion_wherever_it_sits() {
     );
 }
 
-// A directory where the rewrite's temporary file goes fails that rewrite after its scan.
 fn block_rewrite(journal: &Journal, stem: &str) {
     std::fs::create_dir(journal.path(stem).with_extension("tmp")).unwrap();
 }

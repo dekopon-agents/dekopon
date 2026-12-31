@@ -846,7 +846,6 @@ impl Sending {
                 return Err(MessageRefusal::NoParent);
             }
         };
-        // The gateway drops the reply when no turn takes the question.
         dekopon_concurrency::wait("jobs.question", answer)
             .await
             .map_err(|_untaken| MessageRefusal::ParentBusy)

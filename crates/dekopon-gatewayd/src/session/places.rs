@@ -22,7 +22,6 @@ impl Floor {
         }
     }
 
-    // Only what may take a waiting place keeps one: an unaddressed line or a job notice rides along.
     fn asks(&self, thread: &Thread) -> bool {
         match self.holders.get(&thread.key) {
             Some(Holder::Session(mailbox)) => mailbox.line.iter().any(|entry| {
@@ -86,7 +85,6 @@ impl Thread {
         same_conversation(&self.conversation, &message.conversation)
     }
 
-    // Threads that share one history run one at a time.
     fn excludes(&self, key: &AdmissionKey, independent: bool, conversation: &Conversation) -> bool {
         self.key == *key
             && (!(self.independent && independent)
@@ -154,7 +152,6 @@ pub(super) fn takes_a_waiting_place(message: &InboundMessage) -> bool {
     }
 }
 
-// Refused at once, a subagent puts its question in its final answer instead.
 pub(super) fn refused_when_full(message: &InboundMessage) -> bool {
     match message.message_id {
         MessageId::Subagent { .. } => true,
@@ -195,7 +192,6 @@ impl Line {
         self.threads().any(|thread| thread.key == *key)
     }
 
-    // Whoever takes a turn or a request out of a chat calls this: what waited only for it goes too.
     pub(super) fn tidy(&self, holders: &mut BTreeMap<AdmissionKey, Holder>, key: &AdmissionKey) {
         if let Some(Holder::Session(mailbox)) = holders.get_mut(key) {
             mailbox.drop_undecided();
@@ -300,7 +296,6 @@ impl Line {
         self.waiters.remove(at)
     }
 
-    // Takes a waiter that no place was given to, with its thread's requests and what rides along.
     fn withdraw(
         &mut self,
         id: WaiterId,

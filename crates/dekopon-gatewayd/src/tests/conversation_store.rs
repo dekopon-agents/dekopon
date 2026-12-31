@@ -30,8 +30,6 @@ async fn a_session_that_never_reached_a_model_remembers_nothing() {
 
 #[test]
 fn an_idle_conversation_is_dropped_and_the_next_message_starts_fresh() {
-    // The clock is injected because pausing tokio's timer does not affect a blocking task's
-    // real-time clock, the only way to stay deterministic without a real sleep.
     let store = ConversationStore::new(8);
     let key = private_conversation_key("dev", "dev", SUBJECT);
     let allowed = granted(&["cli-probe.upper"]);
@@ -380,8 +378,6 @@ fn an_idle_replacement_is_not_overwritten_by_an_older_lease() {
 
 #[test]
 fn the_store_prints_counts_rather_than_conversations() {
-    // History and ConversationTurn both derive Debug, so a derived Debug on the store would put
-    // whole conversations into a log line.
     let store = ConversationStore::new(8);
     commit(
         &store,

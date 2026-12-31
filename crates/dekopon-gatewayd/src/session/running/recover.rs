@@ -291,7 +291,6 @@ impl Cut {
         )
     }
 
-    // The turn as its items and steers stood when it was cut, before a chat's own shape is given to it.
     fn captured(
         &mut self,
         history: &History,
@@ -410,7 +409,6 @@ impl Cut {
 
 enum Saved {
     InItsChat,
-    // What there is to give to a turn that goes on.
     Nowhere(Vec<Item>),
 }
 
@@ -434,6 +432,7 @@ impl Start<'_> {
             return Ok(turns);
         };
         let mut found = self.read(store, &mut turns);
+        // A second cut can retire the first file before read-back reaches its posts.
         for (_, _, cut) in &mut found {
             let anchor = &cut.opening.anchor;
             if let Some(chat) = marks.get(anchor.transport.as_str()) {
@@ -599,7 +598,6 @@ impl Start<'_> {
         };
         let owed = match cut.told {
             None => true,
-            // The stopping gateway couldn't know that this start would not take it up.
             Some(PickUp::ByItself) => line != PickUp::ByItself,
             Some(PickUp::WhenTold | PickUp::NothingKept) => false,
         };
@@ -729,7 +727,6 @@ impl Start<'_> {
         Saved::InItsChat
     }
 
-    // The same agent's route decides how much it remembers; another agent's never does.
     fn route(&self, cut: &Cut) -> Option<&BoundRoute> {
         let anchor = Anchor::restored(cut.opening.anchor.clone())?;
         self.routes.route_for_anchor(&anchor)

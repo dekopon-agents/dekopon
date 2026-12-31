@@ -147,7 +147,6 @@ impl Recorder {
         self.stalled_for(counter, STALL).await;
     }
 
-    // Shorter than STALL so the call still lands inside CALL_DEADLINE instead of timing out.
     async fn stalled_for(&self, counter: &AtomicU32, duration: Duration) {
         if self.counted(counter) {
             tokio::time::sleep(duration).await;

@@ -1654,7 +1654,6 @@ mod tests {
         assert_eq!(target.bound_to_one_message(&whole), whole);
         let text = target.bound_to_one_message(&format!("up:\n\n{whole}"));
         assert!(text.contains("truncated by the gateway"), "{text}");
-        // The stand-in answers one request, so a second post would fail.
         let (endpoint, server) = graph_mock(
             1,
             200,

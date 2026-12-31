@@ -2125,7 +2125,6 @@ fn a_daily_repeat_keeps_its_hour_however_late_it_is_picked_up_or_delivered() {
             rows[0]["nextAtMs"],
             serde_json::json!(crate::store::millis(next))
         );
-        // The delivery settles on today's clock, long after `next` has passed too.
         for delivery in fired {
             let removal = delivery
                 .ticket

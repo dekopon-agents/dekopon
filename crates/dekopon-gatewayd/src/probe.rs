@@ -93,7 +93,6 @@ impl ProbeProblem {
 pub enum ProbeError {
     #[error(transparent)]
     Credential(#[from] ModelCredentialError),
-    // The vendor's text is already in this display; chaining its sources repeats it.
     #[error("{0}")]
     Vendor(InferenceError),
     #[error("vendor canary returned an invalid tool call (HTTP 200)")]

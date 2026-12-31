@@ -912,7 +912,6 @@ async fn an_event_a_reload_stopped_listing_is_dropped_from_the_deliveries_that_w
     let events = opening_events(models.prompt(0));
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["delivery"], "review");
-    // Each conversation's own task records it, so the two come in either order.
     let mut removed: Vec<_> = admissions
         .0
         .lock()

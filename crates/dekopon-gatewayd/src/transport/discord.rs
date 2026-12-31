@@ -215,7 +215,6 @@ fn words(
         }
         (None, _) | (Some(_), None) => std::borrow::Cow::Borrowed(own),
     };
-    // The quote stays out of the control text, so "stop" as a reply is still only a stop word.
     match quote {
         None => (bound_inbound(&own), None),
         Some(quote) if own.trim().is_empty() => (bound_inbound(quote), Some(String::new())),
@@ -252,7 +251,6 @@ impl<'a> Quoted<'a> {
         match message.get("referenced_message") {
             None => Some(Self::ReplyToUnavailable),
             Some(Value::Null) => Some(Self::ReplyToDeleted),
-            // The chat already holds the agent's own answers.
             Some(original) if bot.is_some() && original["author"]["id"].as_str() == bot => None,
             Some(original) => Some(Self::Reply(original)),
         }
@@ -417,8 +415,6 @@ impl DiscordTransport {
             .map_err(super::request_failed)?;
         let body = decode(response).await?;
         let gateway = body["url"].as_str().ok_or(TransportError::Response)?;
-        // Validate the gateway URL before retaining it, since the bot token is sent to it on
-        // Identify and Resume.
         let gateway = gateway_url(gateway, self.endpoint == DISCORD_ENDPOINT)?;
         let limit = &body["session_start_limit"];
         let remaining = limit["remaining"]
@@ -696,9 +692,8 @@ impl DiscordTransport {
                         self.session_id = Some(session_id.to_owned());
                         self.identity = TransportIdentity {
                             user_id: Some(user_id.to_owned()),
-                            // Discord mentions are identifier-based and the structured mentions
-                            // array is authoritative; a mutable display name is never used as a
-                            // fallback.
+                            // Discord's structured mentions are the authority, so a display name
+                            // that anybody can change never counts as one.
                             handle: None,
                         };
                         Ok(PumpResult::Ready)
@@ -1121,7 +1116,6 @@ impl DiscordTransport {
         message_id: &str,
     ) -> Result<Content<'a>, InputRefusal> {
         let quoted = Quoted::of(message, self.identity.user_id.as_deref());
-        // A reply needs something of its sender's own to act on; a forward is what it quotes.
         let unreadable = is_blank(message)
             && match &quoted {
                 Some(Quoted::Forward(snapshot)) => is_blank(snapshot),
@@ -1139,7 +1133,6 @@ impl DiscordTransport {
         );
         let body = quoted.as_ref().and_then(Quoted::body);
         if let Some(body) = body {
-            // A snapshot has no ids of its own, so its files carry the received message's.
             let quoted_assets = pending_assets(
                 &body["attachments"],
                 &self.driver,
@@ -1251,8 +1244,6 @@ impl DiscordTransport {
         let message_id = id.to_string();
         record_conversation(&received, &conversation);
         received.record("message.id", message_id.as_str());
-        // The conversation id is minted once here and carried onto the button rather than
-        // re-derived, because a thread's channel id differs from its keyed parent-thread identity.
         let conversation_id = conversation.key();
         let direct = conversation.kind == ConversationKind::DirectMessage;
         let tracking = crate::message_status::Tracking::default();
@@ -1527,7 +1518,6 @@ enum Call {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Route {
     call: Call,
-    // The guild for `FetchRoles`, the channel for every other call.
     place: String,
 }
 
@@ -2320,9 +2310,8 @@ impl AssetFetcher for DiscordDriver {
         Box::pin(async move {
             match self.download_asset(&url, max_bytes).await {
                 Ok(bytes) => Ok(bytes),
-                // Discord attachment URLs are signed and expire, so the source message is refreshed
-                // only on statuses meaning the signature is stale; the bot token never reaches the
-                // CDN.
+                // Discord signs attachment URLs and lets them expire, so only a stale-signature
+                // status refreshes the message, and the bot token never reaches the CDN.
                 Err(TransportError::Service { code })
                     if matches!(code.as_str(), "http-401" | "http-403" | "http-404") =>
                 {
@@ -3683,7 +3672,6 @@ mod unit_tests {
         for long in [format!("up:\n\n{whole}"), "😀".repeat(2_049)] {
             let text = target.bound_to_one_message(&long);
             assert!(text.contains("truncated by the gateway"), "{text}");
-            // The stand-in answers one request, so a second post would fail.
             let (endpoint, server) =
                 loopback(vec![(200, r#"{"id":"300","channel_id":"100"}"#.to_owned())]);
             driver(&endpoint)

@@ -13,7 +13,6 @@ pub(super) struct Spent {
 impl Spent {
     fn of(outcome: AttemptOutcome, timing: AttemptTiming) -> Option<(Self, Option<ModelUsage>)> {
         let usage = match outcome {
-            // A call refused before it began to answer is not charged, so it leaves no gap.
             AttemptOutcome::Cancelled(None) | AttemptOutcome::Failed(None)
                 if timing.first_content.is_none() =>
             {
@@ -221,7 +220,6 @@ impl Tally {
             let mut sums = self.sums.lock();
             sums.pending_helpers = sums.pending_helpers.saturating_add(1);
         }
-        // The footer counts helpers as they run, even in jobs that outlive the summary.
         let footer = self
             .job
             .as_ref()

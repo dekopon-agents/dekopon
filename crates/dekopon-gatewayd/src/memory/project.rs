@@ -108,7 +108,6 @@ impl Projected {
         if first.header.id.0 != std::num::NonZeroU64::MIN {
             return false;
         }
-        // Outside Slack rooms only the gateway instruction records that the journal began mid-thread.
         let Some(span) = first.header.spans.first() else {
             return false;
         };
@@ -688,7 +687,6 @@ pub(crate) fn project_with_strategy(
         Some(first) if first.projection == input.projection => input.prior,
         Some(_) | None => &[],
     };
-    // A journal rewrite renumbers records between turns; only the turn still names the same one.
     let prior_of = |turn: TurnId| prior.iter().find(|prior| prior.turn == turn);
     let fresh = |index: usize, head: &Head| {
         if index >= hot_from {

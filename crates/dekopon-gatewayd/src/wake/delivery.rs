@@ -89,7 +89,6 @@ impl WakeTurn {
         *self.0.place.lock()
     }
 
-    // A start and a cancel can race; the first one stands and the other reads it.
     fn leave_the_line(&self, by: TurnState) -> TurnState {
         let mut place = self.0.place.lock();
         match *place {

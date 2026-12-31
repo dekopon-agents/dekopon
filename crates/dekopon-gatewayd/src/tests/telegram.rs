@@ -144,8 +144,6 @@ async fn telegram_liveness_and_replies_stay_inside_the_inbound_topic() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_telegram_answer_is_split_instead_of_being_rejected_whole() {
-    // Telegram's send-message call refuses text over 4,096 UTF-16 units, which is half the
-    // gateway's own outbound bound.
     let http = spawn_http_mock(
         |_path, _body| json!({"ok": true, "result": {"message_id": 7, "message_thread_id": 21, "chat": {"id": -1001}}}),
     );
@@ -156,8 +154,6 @@ async fn a_long_telegram_answer_is_split_instead_of_being_rejected_whole() {
         message_thread_id: None,
     };
 
-    // Counting Unicode scalar values instead of UTF-16 code units undercounts astral characters
-    // like emoji, which could produce a message Telegram still refuses as too long.
     let long = format!("{}\n{}", "a".repeat(2_000), "🦀".repeat(3_000));
     transport
         .driver()

@@ -164,7 +164,6 @@ impl Cell {
         Some(ticks)
     }
 
-    // CommonMark's flanking rules, which keep `snake_case` and `2 * 3` as they are.
     fn mark(&mut self, symbol: char, before: Option<char>, rest: &str) -> usize {
         let after = rest.trim_start_matches(symbol);
         let run = rest.len() - after.len();
@@ -293,7 +292,6 @@ impl Cell {
                 let Kind::Mark(start) = &piece.kind else {
                     return None;
                 };
-                // CommonMark's rule of three: in `**a*b**` the lone star closes nothing.
                 let mismatched = (start.closes || end.opens)
                     && (start.run + end.run).is_multiple_of(3)
                     && !(start.run.is_multiple_of(3) && end.run.is_multiple_of(3));
@@ -344,7 +342,6 @@ fn is_absolute(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok()
 }
 
-// Reads `(url)` or `(url "title")`, and says how much of `text` it took.
 fn destination(text: &str) -> Option<(String, usize)> {
     let inside = text.strip_prefix('(')?.trim_start();
     let mut url = String::new();

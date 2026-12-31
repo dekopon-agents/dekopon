@@ -390,7 +390,6 @@ impl Connection {
                                 tracing::debug!(name: "gateway.fauxlack.request.second", "gateway.fauxlack.request.second");
                             }
                         },
-                        // The command is gone, and the turn it asked for runs on.
                         Line::End => return Ok(()),
                         Line::TooLong => return Err(Refusal::LineTooLong.into()),
                     }

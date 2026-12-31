@@ -208,8 +208,6 @@ async fn a_one_shot_route_starts_from_an_empty_prompt_every_message() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_narrowed_grant_drops_the_history_it_was_built_under() {
-    // Narrowing a subject's grant must also drop history fetched under the wider one, or revoked
-    // output would keep being replayed from the window.
     let directory = temporary();
     let (broker, _observed) = stub_broker(
         directory.path(),

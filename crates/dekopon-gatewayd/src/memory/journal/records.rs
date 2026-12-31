@@ -779,7 +779,6 @@ impl Journal {
         })
     }
 
-    // A rewrite since the line was decided may have moved the record to another number.
     fn write_turn_side<L: Serialize>(
         &self,
         stem: &str,
@@ -1070,8 +1069,6 @@ impl Rewritten {
     }
 }
 
-// A record dropped from the middle moves every older survivor up one id, so ids stay contiguous
-// and the next record's id is unchanged.
 pub(super) fn rewrite_path(
     path: &std::path::Path,
     mut keep: impl FnMut(&Header) -> bool,
@@ -1171,8 +1168,6 @@ pub(super) fn rewrite_path(
     }
 }
 
-// A summary in flight under the old id is refused at write-back, so its slot is queued afresh:
-// record slots by a returned task, asset slots by the next turn's asset sweep.
 fn renumber(
     head: &mut Head,
     id: RecordId,

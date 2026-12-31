@@ -635,7 +635,6 @@ struct Answering {
     routes: Arc<RoutingTable>,
     models: Arc<ModelScript>,
     question: Value,
-    // The question's message as Slack holds it: an edit changes it only when Slack takes the edit.
     message: Arc<Mutex<Value>>,
     edits: Arc<Mutex<Vec<(String, usize)>>>,
     stopping: Arc<AtomicBool>,

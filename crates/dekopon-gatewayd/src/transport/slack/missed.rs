@@ -193,7 +193,6 @@ impl Readback for Chat {
     }
 
     fn release(mut self, timed_out: bool) -> (Self::Place, Vec<Value>) {
-        // A public channel's rows must not pass as private while its kind is unconfirmed.
         if timed_out
             && self
                 .reads

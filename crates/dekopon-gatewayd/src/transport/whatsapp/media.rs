@@ -342,7 +342,6 @@ pub(super) fn failure(reason: &'static str) -> TransportError {
     coded(reason.into())
 }
 
-// Meta took the call and its answer can't be read.
 pub(super) fn unreadable(reason: &'static str) -> TransportError {
     refused(reason);
     TransportError::Response

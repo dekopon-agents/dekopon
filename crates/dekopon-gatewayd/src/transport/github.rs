@@ -181,7 +181,6 @@ struct StateData {
     secret: Arc<Redacted<Vec<u8>>>,
     generation: CurrentGeneration,
     sender: Sender<TransportEvent, Refuse>,
-    // Serializes the acceptance decision with the only in-process dedupe owner.
     accepted: Arc<Mutex<SeenIds>>,
     refusals: Arc<Mutex<RefusalLog>>,
     concurrent: Arc<Semaphore<Refuse>>,
@@ -603,7 +602,6 @@ struct GithubDriver;
 #[async_trait]
 impl ChatDriver for GithubDriver {
     fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
-        // Replies are discarded, so a send would vanish rather than reach anyone.
         dekopon_agent::attachment::AttachmentLimit::NONE
     }
 

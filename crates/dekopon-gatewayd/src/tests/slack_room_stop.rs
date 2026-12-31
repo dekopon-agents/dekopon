@@ -79,7 +79,6 @@ fn followed(mut msg: InboundMessage, invitation: u64) -> InboundMessage {
     msg
 }
 
-// A line as Slack's reader hands it over, before the chat's queue decides.
 fn untagged(mut msg: InboundMessage) -> InboundMessage {
     msg.slack_private_follow = false;
     msg.addressed = Some(false);
@@ -87,7 +86,6 @@ fn untagged(mut msg: InboundMessage) -> InboundMessage {
     msg
 }
 
-// A public thread's line starts a turn only after half a minute's quiet.
 async fn quiet(gate: &crate::session::SessionGate) {
     until("the line waits", || gate.untagged_for_test() == 1).await;
     tokio::time::pause();

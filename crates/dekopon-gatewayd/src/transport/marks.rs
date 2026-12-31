@@ -98,7 +98,6 @@ struct Waiting {
 
 impl Waiting {
     fn close_at(&mut self, mark: &str) {
-        // An empty interval keeps settled IDs for a later rewind without moving the mark.
         mark.clone_into(&mut self.before);
         mark.clone_into(&mut self.newest);
     }
@@ -306,7 +305,6 @@ impl Room {
     }
 }
 
-// The same ordered pending set holds Slack timestamps and Discord snowflakes.
 fn discord_stamp(id: u64) -> String {
     format!("{id:020}")
 }
@@ -485,7 +483,6 @@ impl Marks {
         state.cut.insert(post);
     }
 
-    // Older posts of the chat wait in line by now, so moving the mark can't pass one of them.
     fn pass_cut(self: &Arc<Self>, chat: &ChatKey) {
         let passed: Vec<_> = {
             let state = self.state.lock();
@@ -741,7 +738,6 @@ impl Line {
         self.marks.changed(&mut state);
     }
 
-    // A live line held for read-back needs a mark before shutdown can drop the reader.
     pub(in crate::transport) fn held_for_look(&self) {
         let mut state = self.marks.state.lock();
         state.held.insert(self.chat.clone());

@@ -81,7 +81,6 @@ impl World {
         self.deliver(message);
     }
 
-    // Works on `message` until its second script is asleep.
     async fn asleep_in(&self, message: &Value) {
         let before = self.asked().len();
         self.script_the_cut();
@@ -144,7 +143,6 @@ impl World {
         })
     }
 
-    // Everything the model was shown the last time it was asked.
     fn shown(&self) -> String {
         self.see(|chats| shown(chats.asked.last().unwrap()))
     }
@@ -729,7 +727,6 @@ async fn a_cut_followed_line_goes_on_in_its_shared_history_and_no_line_is_posted
             let gateway = world.start().await;
             let root = world.followed(channel).await;
             gateway.stop().await;
-            // Read back, since a live line of a channel waits half a minute for the next one.
             world.script_the_cut();
             world.post(&said(channel, Some(&root), COLLEAGUE, "is the build green"));
             let first = world.begin(how).await;
@@ -826,7 +823,6 @@ async fn only_a_late_preview_taken_by_the_model_marks_its_post_after_a_cut() {
         );
         first.end().await;
         if !sent {
-            // seal_or_take records the steer before the next request, with no external wait between them.
             let written = world.written();
             let staged = written
                 .lines()
@@ -873,7 +869,6 @@ async fn only_a_late_preview_taken_by_the_model_marks_its_post_after_a_cut() {
 }
 
 impl World {
-    // The turn that went on is in the history that everyone in the chat shares.
     async fn next_speaker_reads(&self, channel: &str, root: &str, request: &str) {
         let posts = self.posted();
         self.say(&said(channel, Some(root), ASKER, "<@U0BOTBOT> and now"));
@@ -1405,7 +1400,6 @@ async fn cut_job_report(channel: &str, how: End) -> World {
         .await;
     assert_eq!(world.posted()[1], "started");
     assert_eq!(world.asked().len(), 3);
-    // The shell waits for EOF on the broker's stdout before it runs echo.
     drop(world.see(|chats| chats.build_stdout.take().unwrap()));
     world.asleep(5).await;
     assert!(world.shown().contains("built-23"), "{}", world.shown());
