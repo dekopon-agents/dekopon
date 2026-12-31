@@ -2381,9 +2381,18 @@ fn resolve_with_service(
         .collect();
     let mut origins = folders::Origins::new();
     let mut effective = BTreeMap::new();
+    let mut channel_level_sources = BTreeSet::new();
     for path in written.keys() {
         let (settings, set_by) =
             folders::inherit(path, &written, &config.models.implicit, &mut warnings);
+        if settings.agent.is_some()
+            && path.connection().is_some()
+            && path.holds(ConversationKind::Channel)
+            && settings.memory.mode != Some(MemoryMode::OneShot)
+            && let Some(owner) = set_by.keys.get("memory.level")
+        {
+            channel_level_sources.insert(owner.clone());
+        }
         origins.insert(path.clone(), set_by);
         effective.insert(path.clone(), settings);
     }
@@ -2468,7 +2477,8 @@ fn resolve_with_service(
         warnings.extend(own.memory.doubts(
             &path,
             one_shot,
-            path.holds(ConversationKind::GroupDirectMessage),
+            path.holds(ConversationKind::GroupDirectMessage)
+                && !channel_level_sources.contains(&path),
         ));
         let max_turns = memory.max_turns.unwrap_or(DEFAULT_CONVERSATION_MAX_TURNS);
         let knobs = resolve_knobs(
@@ -4228,6 +4238,149 @@ routes:
 
     const SLACK_CHAT: &str = "transports:\n  - {name: chat, kind: slackSocketMode, appTokenEnv: APP, botTokenEnv: BOT}\n";
 
+    const CHANNEL_SCOPE: &str = "memory.level: channel pools chat history only in group DMs. Threads in the same channel keep separate histories but can share a workspace.";
+
+    #[tokio::test]
+    async fn inherited_memory_level_warns_once_and_reaches_the_claim_for_each_thread() {
+        use super::MemoryLevel::{Channel, Thread};
+        use crate::routes::RoutingTable;
+        use crate::tests::{
+            ModelScript, catalog, listings, owned_slack_message, runner, stub_broker, temporary,
+        };
+        use dekopon_broker_protocol::{BrokerRequest, ConversationLevel};
+
+        let parent = "/slack/chat/channel";
+        for (mode, second, levels) in [
+            ("persistent", "", [Channel, Channel]),
+            ("oneShot", "", [Channel, Channel]),
+            ("persistent", ", level: thread", [Channel, Thread]),
+            ("oneShot", ", level: thread", [Channel, Thread]),
+        ] {
+            let config = resolved(&format!(
+                "{SLACK_CHAT}routes:
+  {parent}: {{memory: {{mode: {mode}, level: channel}}}}
+  {parent}/one: {{agent: reviewer, id: c1, memory: {{mode: persistent}}}}
+  {parent}/two: {{agent: reviewer, id: c2, memory: {{mode: persistent{second}}}}}
+"
+            ))
+            .unwrap();
+            let table = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+            let directory = temporary();
+            let (broker, mut observed) = stub_broker(directory.path(), listings(4, &[])).await;
+            let runner = runner(broker, ModelScript::forbidden(), 1);
+            for (id, level) in ["c1", "c2"].into_iter().zip(levels) {
+                let mut message = owned_slack_message("hello", false);
+                message.transport = "chat".into();
+                message.conversation.id = id.into();
+                let route = table.route(&message).unwrap();
+                assert_eq!(route.memory.window().unwrap().level, level);
+                let mut keys = Vec::new();
+                for thread in ["1700000000.000001", "1700000000.000003"] {
+                    message.conversation.thread = Some(thread.into());
+                    keys.push(route.session_key(&message.conversation));
+                    crate::session::connect(&runner, route, &message)
+                        .await
+                        .unwrap();
+                    let BrokerRequest::Capabilities {
+                        attestation: Some(claim),
+                        ..
+                    } = observed.try_recv().unwrap().request
+                    else {
+                        panic!("expected a chat claim")
+                    };
+                    let scope = claim.scope.unwrap();
+                    assert_eq!(scope.conversation, message.conversation);
+                    assert_eq!(
+                        scope.level,
+                        Some(match level {
+                            Channel => ConversationLevel::Channel,
+                            Thread => ConversationLevel::Thread,
+                        })
+                    );
+                }
+                assert_ne!(keys[0], keys[1]);
+            }
+            let prefix = if mode == "oneShot" {
+                "One-shot turns keep no history, but persistent children can inherit this level. "
+            } else {
+                ""
+            };
+            assert_eq!(
+                config
+                    .route_warnings(&table)
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                [format!("{parent}: {prefix}{CHANNEL_SCOPE}")]
+            );
+        }
+    }
+
+    #[test]
+    fn inherited_memory_level_warns_at_a_mixed_connection_but_skips_group_only_and_root() {
+        let reviewer = crate::tests::catalog_text(true, Some("reasoning"));
+        let planner = reviewer.replace("name: reviewer", "name: planner");
+        let catalog = dekopon_config::LocalCatalog::from_str(
+            std::path::Path::new("dekopon.yaml"),
+            &format!("{reviewer}---\n{planner}"),
+        )
+        .unwrap();
+        let channel = "/slack/chat/channel/brief: {agent: planner, id: c1}";
+        for (parent, child, warn) in [
+            ("/slack/chat", channel, true),
+            ("/slack/chat", "", false),
+            (
+                "/slack/chat",
+                "/slack/chat/channel/brief: {agent: planner, id: c1, memory: {level: thread}}",
+                false,
+            ),
+            ("/", channel, false),
+        ] {
+            let config = resolved(&format!(
+                "{SLACK_CHAT}routes:
+  {parent}: {{memory: {{level: channel}}}}
+  /slack/chat/group: {{agent: reviewer}}
+  {child}
+"
+            ))
+            .unwrap();
+            let table = crate::routes::RoutingTable::bind(&config, &catalog).unwrap();
+            let warnings: Vec<_> = config
+                .route_warnings(&table)
+                .map(ToString::to_string)
+                .collect();
+            if warn {
+                assert_eq!(table.routes().count(), 2);
+                assert!(table.routes().all(
+                    |route| route.memory.window().unwrap().level == super::MemoryLevel::Channel
+                ));
+                assert_eq!(warnings, [format!("{parent}: {CHANNEL_SCOPE}")]);
+            } else {
+                assert!(warnings.is_empty(), "{warnings:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_shot_memory_level_mentions_persistent_children_even_at_thread_level() {
+        let config = resolved(&format!(
+            "{SLACK_CHAT}routes:
+  /slack/chat/channel: {{memory: {{mode: oneShot, level: thread}}}}
+  /slack/chat/channel/brief: {{agent: reviewer, id: c1, memory: {{mode: persistent}}}}
+"
+        ))
+        .unwrap();
+        assert_eq!(
+            config
+                .warnings
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "/slack/chat/channel: one-shot turns keep no history, but persistent children can inherit memory.level: thread"
+            ]
+        );
+    }
+
     #[test]
     fn inherited_broad_trigger_warns_once_at_its_parent() {
         for parent in ["/", "/slack/chat"] {
@@ -4292,11 +4445,9 @@ routes:
             )
         };
         let level = |document: String| {
-            resolved(&document).unwrap().routes[0]
-                .memory
-                .window()
-                .unwrap()
-                .level
+            let config = resolved(&document).unwrap();
+            assert!(config.warnings.is_empty());
+            config.routes[0].memory.window().unwrap().level
         };
         assert_eq!(level(route("group", "")), super::MemoryLevel::Thread);
         assert_eq!(
@@ -4310,9 +4461,8 @@ routes:
         let config = resolved(&route("dm", ", level: channel")).unwrap();
         assert!(matches!(
             config.warnings.first(),
-            Some(super::FolderWarning::Unused {
-                folder: _,
-                key: "memory.level",
+            Some(super::FolderWarning::ChannelMemory {
+                one_shot: false,
                 ..
             })
         ));

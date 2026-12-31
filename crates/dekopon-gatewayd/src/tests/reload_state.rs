@@ -409,6 +409,21 @@ async fn check_and_applied_generations_agree_on_route_warnings() {
     slack["transports"][0] =
         json!({"kind":"slackSocketMode","name":"dev","appTokenEnv":"PATH","botTokenEnv":"PATH"});
     slack["routes"] = json!({"/slack/dev/channel": slack["routes"]["/fauxlack/dev/dm"]});
+    let mut inherited = slack.clone();
+    inherited["routes"] = json!({
+        "/slack/dev": {"memory": {"level": "channel"}},
+        "/slack/dev/group": {"agent": "reviewer"},
+        "/slack/dev/channel/brief": {"agent": "reviewer", "id": "c1"}
+    });
+    assert_warning_per_generation(
+        root,
+        inherited,
+        FolderWarning::ChannelMemory {
+            folder: "/slack/dev".parse().unwrap(),
+            one_shot: false,
+        },
+    )
+    .await;
     slack["routes"]["/slack/dev/channel"]["trigger"] = json!({"match":".*"});
     assert_warning_per_generation(
         root,

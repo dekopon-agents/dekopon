@@ -397,7 +397,7 @@ impl MemoryConfig {
         &self,
         folder: &dekopon_broker_protocol::FolderPath,
         one_shot: bool,
-        group_dm: bool,
+        group_only: bool,
     ) -> Vec<FolderWarning> {
         let mut doubts = Vec::new();
         let specific = *folder != dekopon_broker_protocol::FolderPath::Root;
@@ -428,7 +428,6 @@ impl MemoryConfig {
         }
         if specific && one_shot {
             for (key, present) in [
-                ("memory.level", self.level.is_some()),
                 ("memory.summaries", self.summaries.is_some()),
                 ("memory.selection", self.selection.is_some()),
                 ("memory.forgetting", self.forgetting.is_some()),
@@ -437,12 +436,22 @@ impl MemoryConfig {
                     doubts.push(unused(key));
                 }
             }
-        } else if specific && !group_dm && self.level == Some(super::MemoryLevel::Channel) {
-            doubts.push(FolderWarning::Unused {
-                folder: folder.clone(),
-                key: "memory.level",
-                because: "only group direct messages have threads to pool",
-            });
+        }
+        if specific && let Some(level) = self.level {
+            match level {
+                super::MemoryLevel::Channel if one_shot || !group_only => {
+                    doubts.push(FolderWarning::ChannelMemory {
+                        folder: folder.clone(),
+                        one_shot,
+                    });
+                }
+                super::MemoryLevel::Thread if one_shot => {
+                    doubts.push(FolderWarning::OneShotLevel {
+                        folder: folder.clone(),
+                    });
+                }
+                super::MemoryLevel::Thread | super::MemoryLevel::Channel => {}
+            }
         }
         if let Some(SummariesConfig::On(parts)) = &self.summaries {
             if parts.max_input_bytes == 0 {

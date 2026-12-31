@@ -483,6 +483,15 @@ pub enum FolderWarning {
         folder: FolderPath,
         key: &'static str,
     },
+    #[error(
+        "{folder}: {}memory.level: channel pools chat history only in group DMs. Threads in the same channel keep separate histories but can share a workspace.",
+        if *one_shot { "One-shot turns keep no history, but persistent children can inherit this level. " } else { "" }
+    )]
+    ChannelMemory { folder: FolderPath, one_shot: bool },
+    #[error(
+        "{folder}: one-shot turns keep no history, but persistent children can inherit memory.level: thread"
+    )]
+    OneShotLevel { folder: FolderPath },
     #[error("{folder}: trigger.match fits empty text, so most likely every message starts a turn")]
     LooseTrigger { folder: FolderPath },
     #[error("{folder} has no agent, and neither has any folder above it, so it gets no answer")]
