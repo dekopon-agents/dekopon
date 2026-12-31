@@ -16,7 +16,7 @@ NAMES = {
     "changes": "classify CI changes", "lint": "format and lint", "release_check": "check release CLIs",
     "examples": "provider examples", "quality_checks": "quality checks (stable)",
     "builder": "Rust test builder", "test": "test (Rust)", "arm": "broker-host components (Linux ARM64)",
-    "docs_check": "documentation checks", "package": "package crates", "cli": "CLI smoke tests",
+    "package": "package crates", "cli": "CLI smoke tests",
     "deny": "dependency policy", "chart_checks": "Render, package and install the chart",
     "chart": "helm chart", "otel": "OTLP OpenObserve smoke test",
     **{key: f"Rust tests ({key})" for key in GROUPS},
@@ -53,8 +53,8 @@ def graph(event, flags):
     if event == "merge_group":
         jobs["quality"] = tuple(jobs)
         return jobs
-    rust, build, chart, docs, otel = (flags.get("run_" + key) != "false"
-                                      for key in ("rust", "build", "chart", "docs", "otel"))
+    rust, build, chart, otel = (flags.get("run_" + key) != "false"
+                                for key in ("rust", "build", "chart", "otel"))
     if rust:
         jobs.update({key: ("changes",) for key in ("quality_checks", "builder", "arm", *GROUPS, *ARM)})
         jobs["examples"] = ("changes", "release_check")
@@ -66,15 +66,13 @@ def graph(event, flags):
         jobs["cli"] = ("changes",)
     if build:
         jobs["deny"] = ("changes", "arm")
-    if docs:
-        jobs["docs_check"] = ("changes", "package")
     if chart:
         jobs["chart_checks"] = ("changes",)
         jobs["chart"] = ("chart_checks", "cli")
     if otel:
         jobs["otel"] = ("changes", "chart_checks")
     jobs["quality"] = ("changes", "lint", "release_check", "examples", "quality_checks", "test",
-                       "arm", *ARM, "chart", "docs_check")
+                       "arm", *ARM, "chart")
     return jobs
 
 

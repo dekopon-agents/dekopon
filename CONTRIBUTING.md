@@ -27,8 +27,7 @@ providers under `examples/providers/` are a separate workspace that these comman
 [Provider contract or host](docs/development.md#provider-contract-or-host).
 [`ci.yml`](.github/workflows/ci.yml) is the whole list of checks.
 
-Documentation follows [AGENTS.md#documentation](AGENTS.md#documentation). The `docs` CI job warns
-when tracked Markdown exceeds its word budget.
+Documentation follows [AGENTS.md#documentation](AGENTS.md#documentation).
 
 ## Change guidelines
 

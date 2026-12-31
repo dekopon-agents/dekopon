@@ -88,8 +88,7 @@ Audits and plans default to over-building, and the owner reels them back. Before
 - **Enforcement is compiler-native only:** `clippy.toml` `disallowed-*` with a `reason`, a site
   `#[expect(..., reason)]`, workspace lints. No CI checker scripts, grep gates, exception
   registries, negative-fixture suites or per-boundary inventory docs. The exceptions are the
-  dependency-boundary gates and the file limit in `docs/`. A report-only workflow that never fails a PR
-  is not a checker script.
+  dependency-boundary gates. A report-only workflow that never fails a PR is not a checker script.
 - **Fail fast, with one detailed trace record and a reset path.** No quarantine, integrity MACs or
   detection that cannot fix anything ([non-goals](docs/design.md#non-goals)).
 - **Calibrate severity to the reference deployment:** the maintainer's Raspberry Pi, a small ARM64
@@ -157,9 +156,8 @@ fits.
   When a gate needs fixtures, run `ci/fetch-external-provider-components.sh examples/providers`.
   Refetch after a fixture bump before bisecting.
 - Before a push, run CI's own steps for what you touched, with `--locked`. Root Cargo commands do
-  not cover the [provider workspaces](docs/development.md#provider-contract-or-host). Markdown-only
-  work runs the word-budget step of the `docs` job in `.github/workflows/ci.yml`, which warns on
-  excess words. Also run Rust checks for Markdown that Rust tests read (`READ_BY_RUST` in
+  not cover the [provider workspaces](docs/development.md#provider-contract-or-host).
+  Run Rust checks for Markdown that Rust tests read (`READ_BY_RUST` in
   `.github/scripts/classify_ci_changes.py`).
 - For Rust changes include rustdoc with `-D warnings` and `cargo deny`. For SDK or WIT changes
   rebuild and byte-compare the checked components.

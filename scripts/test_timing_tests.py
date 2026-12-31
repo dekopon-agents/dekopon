@@ -14,8 +14,8 @@ import ci_timing as timing
 from test_profile_tests import profile
 
 
-FULL = {f"run_{key}": "true" for key in ("rust", "chart", "build", "docs", "otel")}
-DOCS = dict(dict.fromkeys(FULL, "false"), run_docs="true")
+FULL = {f"run_{key}": "true" for key in ("rust", "chart", "build", "otel")}
+MARKDOWN = dict.fromkeys(FULL, "false")
 
 
 def stamp(seconds):
@@ -157,13 +157,14 @@ class ReplayTests(unittest.TestCase):
             self.assertIn(message, result.stdout)
             self.assertIn("estimated wall time unavailable", result.stdout)
 
-    def test_docs_and_queue_ignore_unselected_tests_even_on_dispatch_spike(self):
+    def test_markdown_and_queue_ignore_unselected_tests_even_on_dispatch_spike(self):
         self.groups = {}
-        for event, flags in (("pull_request", DOCS), ("merge_group", FULL)):
+        for event, flags in (("pull_request", MARKDOWN), ("merge_group", FULL)):
             self.run_data["event"] = event
             os.environ.update(GITHUB_EVENT_NAME=event, FLAGS=json.dumps(flags))
             rows = jobs(self.run_data, {"lint": 95}, flags, dispatch=350)
-            self.assertEqual(len(rows), 5 if event == "pull_request" else 4)
+            self.assertCountEqual([row["name"] for row in rows],
+                                  [timing.NAMES[key] for key in ("changes", "lint", "release_check", "quality")])
             result = self.report(rows)
             for text in ("dispatch wait 350s", "96s · lint → quality", "No Rust tests selected"):
                 self.assertIn(text, result)
