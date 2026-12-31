@@ -1171,6 +1171,53 @@ fn slurp_collects_multiple_documents() {
 }
 
 #[test]
+fn raw_input_matches_jq_1_7_by_line_and_as_one_string() {
+    for (text, lines) in [
+        ("a\n\n\"雪\"\n\n", vec!["a", "", "\"雪\"", ""]),
+        ("a\n\n\"雪\"", vec!["a", "", "\"雪\""]),
+        ("", vec![]),
+        ("a\r\nb", vec!["a\r", "b"]),
+    ] {
+        for (line_flags, slurp_flags) in [("-R", "-Rs"), ("--raw-input", "--raw-input --slurp")] {
+            for (separator, file) in [("|", ""), ("> draft.txt;", " draft.txt")] {
+                let run = |flags: &str| {
+                    let script = format!("printf '%s' '{text}' {separator} jq {flags} .{file}");
+                    let outcome =
+                        Interpreter::new(Limits::default(), shell_threads()).run(&script, &Invoker);
+                    assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+                    outcome.output
+                };
+                let actual = run(line_flags)
+                    .lines()
+                    .map(|line| serde_json::from_str::<String>(line).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, lines);
+                let whole = serde_json::from_str::<String>(&run(slurp_flags)).unwrap();
+                assert_eq!(whole.as_bytes(), text.as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_input_keeps_utf8_and_cr_across_chunks() {
+    for offset in [1, 2, 4] {
+        let prefix = "x".repeat(dekopon_process::pipe::CHUNK_BYTES - offset);
+        let text = format!("{prefix}雪\r\n");
+        for (flags, expected) in [("-R", format!("{prefix}雪\r")), ("-Rs", text.clone())] {
+            let script = format!("printf '%s' '{text}' | jq {flags} .");
+            let outcome =
+                Interpreter::new(Limits::default(), shell_threads()).run(&script, &Invoker);
+            assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
+            assert_eq!(
+                serde_json::from_str::<String>(&outcome.output).unwrap(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn the_interpreter_forwards_a_jq_result_while_the_producer_is_still_open() {
     struct HeldProducer {
         release: Mutex<mpsc::Receiver<()>>,
@@ -1227,25 +1274,31 @@ fn the_interpreter_forwards_a_jq_result_while_the_producer_is_still_open() {
                 .expect("signal first jq result");
         }
     }
-    let (release, released) = mpsc::sync_channel(1);
-    let (observed, first) = mpsc::sync_channel(1);
-    let invoker = HeldProducer {
-        release: Mutex::new(released),
-        observed,
-    };
-    let [permit] = shell_threads().reserve().unwrap();
-    std::thread::scope(|scope| {
-        let run = permit.spawn(scope, JQ_TEST, || Interpreter::new(Limits::default(), shell_threads()).run(
-            "{ printf '1\\n'; hold; printf '2\\n'; } | jq . | { read first; progress \"$first\"; cat; }",
-            &invoker,
-        )).unwrap();
-        let arrived = first.recv_timeout(Duration::from_secs(3));
-        release.send(()).expect("release producer");
-        let outcome = run.join().expect("join interpreter");
-        assert_eq!(arrived.expect("jq output before input closes"), "1");
-        assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
-        assert_eq!(outcome.output, "2");
-    });
+    for (filter, before, after) in [(".", "1", "2"), ("-Rr '. + \"!\"'", "1!", "2!")] {
+        let (release, released) = mpsc::sync_channel(1);
+        let (observed, first) = mpsc::sync_channel(1);
+        let invoker = HeldProducer {
+            release: Mutex::new(released),
+            observed,
+        };
+        let script = format!(
+            "{{ printf '1\\n'; hold; printf '2\\n'; }} | jq {filter} | {{ read first; progress \"$first\"; cat; }}"
+        );
+        let [permit] = shell_threads().reserve().unwrap();
+        std::thread::scope(|scope| {
+            let run = permit
+                .spawn(scope, JQ_TEST, || {
+                    Interpreter::new(Limits::default(), shell_threads()).run(&script, &invoker)
+                })
+                .unwrap();
+            let arrived = first.recv_timeout(Duration::from_secs(3));
+            release.send(()).expect("release producer");
+            let outcome = run.join().expect("join interpreter");
+            assert_eq!(arrived.expect("jq output before input closes"), before);
+            assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
+            assert_eq!(outcome.output, after);
+        });
+    }
 }
 
 #[test]
@@ -1529,11 +1582,12 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
     let help = help.output;
     let (_, refused) = help.split_once("Refused:").expect("refused filters");
     assert!(
-        !refused.contains("@tsv") && !refused.contains("@csv"),
+        !refused.contains("@tsv") && !refused.contains("@csv") && !refused.contains("-R"),
         "{help}"
     );
     let largest = r#"echo '[{"value":1e3},{"value":5}]' | jq 'max_by(.value)'"#;
     let row = r#"echo '[1,"a"]' | jq -r '@tsv'"#;
+    let draft = "echo a > draft.txt; jq -Rs . draft.txt";
     let negate = "jq -n '100000000000000000001 | -.'";
     let cases = [
         (largest, largest, 0, Exactly(r#"{"value":1e3}"#)),
@@ -1589,7 +1643,8 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
         ),
         ("-e", "jq -e -n 1", 2, Saying("not yet supported: -e")),
         ("-j", "jq -j -n 1", 2, Saying("not yet supported: -j")),
-        ("-R", "echo a | jq -R .", 2, Saying("not yet supported: -R")),
+        ("--raw-input", "echo a | jq -R .", 0, Exactly("\"a\"")),
+        ("jq -Rs . draft.txt", draft, 0, Exactly(r#""a\n""#)),
         ("-S", "jq -S -n 1", 2, Saying("not yet supported: -S")),
         (
             "input",
@@ -1660,6 +1715,6 @@ fn help_names_each_way_this_jq_differs_and_each_example_still_does() {
     let refused = run("jq --argjson s 1 .");
     assert_eq!(
         refused.output,
-        "jq: option not yet supported: --argjson (supported: -r -c -n -s --arg NAME VALUE)"
+        "jq: option not yet supported: --argjson (supported: -r -R -c -n -s --arg NAME VALUE)"
     );
 }

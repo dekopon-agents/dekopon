@@ -939,6 +939,9 @@ const SEVERAL: &[(&str, &str, u8)] = &[
     ("jq -s length cut-off.txt seven", "jq: fs: cut-off.txt: read failed at byte 8\n1", 1),
     ("jq -s length gone.json lost.json", "jq: gone.json: fs cat: 'gone.json': not-found: no such file or directory\njq: lost.json: fs cat: 'lost.json': not-found: no such file or directory", 1),
     ("jq . seven eight", "7\n8", 0),
+    ("jq -R . seven empty.txt eight", "\"78\"", 0),
+    ("jq -Rs . seven empty.txt eight", "\"78\"", 0),
+    ("jq -Rs . cut-off.txt seven", "jq: fs: cut-off.txt: read failed at byte 8\n\"7\"", 1),
     ("jq .a a.json --arg x y big.json", "1\n2", 0),
     ("echo '{\"a\":3}' > buf; jq .a buf a.json", "3\n1", 0),
 ];
