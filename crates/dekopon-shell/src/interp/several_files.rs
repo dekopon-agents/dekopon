@@ -137,7 +137,12 @@ impl Evaluator<'_> {
         input: StageInput,
         output: &mut StageOut,
     ) -> Result<ExitCode, CommandFailure> {
-        let files = if options.reads_input() { files } else { &[] };
+        use builtins::jq::Input;
+        let (files, separate) = match options.input {
+            Input::Null => (&[][..], false),
+            Input::Json { .. } => (files, true),
+            Input::Raw { .. } => (files, false),
+        };
         let mut whole = StageOut::collecting();
         let failed = self.each_file(command, files, input, |evaluator, file, input| {
             let before = whole.collected();
@@ -148,10 +153,11 @@ impl Evaluator<'_> {
                 whole.roll_back(before);
                 return Err(failure);
             }
-            let (_, mut target) = WriteTarget::split(evaluator);
-            // Without it, a number at the end of one file and one at the start of the next become
-            // one number.
-            whole.write(&mut target, b"\n")?;
+            if separate {
+                let (_, mut target) = WriteTarget::split(evaluator);
+                // Adjacent JSON numbers in different files would otherwise become one number.
+                whole.write(&mut target, b"\n")?;
+            }
             Ok(ControlFlow::Continue(()))
         })?;
         let documents = whole.into_collected();
