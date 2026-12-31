@@ -1,6 +1,35 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_first_prompt_explains_why_an_oversized_telegram_clip_cannot_transfer() {
+    let http = spawn_http_mock(telegram_handler(vec![
+        json!({"update_id": 300, "message": {
+            "message_id": 9, "from": {"id": 123, "is_bot": false},
+            "chat": {"id": 42, "type": "private"}, "caption": "Inspect this clip.",
+            "video": {"file_id": "clip", "file_name": "clip.mp4",
+                      "mime_type": "video/mp4", "file_size": 9437184}
+        }}),
+    ]));
+    let mut transport = telegram(&http.base);
+    transport.connect().await.unwrap();
+    let directory = temporary();
+    let (broker, _observed) =
+        stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let models = ModelScript::new([answer("Please send a smaller clip.")]);
+    run_session(
+        runner(broker, Arc::clone(&models), 4),
+        route(model_config()),
+        next_message(&mut transport).await,
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    let prompt = &models.prompt(0)[1].1;
+    assert!(prompt.contains("Inspect this clip."), "{prompt}");
+    assert!(prompt.contains("clip.mp4 (video/mp4, 9437184 bytes) — attached to this message — exceeds the 8388608-byte transfer limit"), "{prompt}");
+    assert!(!prompt.contains("a command can take"), "{prompt}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn telegram_voice_audio_video_and_animation_become_assets() {
     let cases: [(&str, &str, &str, &[u8]); 4] = [
         (

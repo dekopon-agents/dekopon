@@ -914,6 +914,7 @@ enum NoteLine {
     Shown,
     Cat,
     Untyped,
+    OverLimit { size: u64, limit: u64 },
     Refused(Unreadable),
 }
 
@@ -926,6 +927,14 @@ pub(crate) struct InventoryNote {
 
 impl NoteLine {
     fn for_asset(asset: &AssetRef, native_inputs: NativeInputs, reader: TextReader) -> Self {
+        if asset.is_inbound()
+            && let Some(size) = asset.size
+        {
+            let limit = byte_limit(&asset.mime, asset.source.as_ref());
+            if size > limit {
+                return Self::OverLimit { size, limit };
+            }
+        }
         match asset.check_fetch(native_inputs) {
             Ok(()) => Self::Shown,
             Err(Unreadable::Unsupported) if asset.is_untyped() => Self::Untyped,
@@ -940,7 +949,7 @@ impl NoteLine {
     fn is_shown(self) -> bool {
         match self {
             Self::Shown => true,
-            Self::Cat | Self::Untyped | Self::Refused(_) => false,
+            Self::Cat | Self::Untyped | Self::OverLimit { .. } | Self::Refused(_) => false,
         }
     }
 
@@ -960,6 +969,9 @@ impl NoteLine {
         };
         let mut line = match self {
             Self::Shown => format!("\n  chat-asset:{id} — {name} ({mime}, {size}){arrived}"),
+            Self::OverLimit { size, limit } => format!(
+                "\n  chat-asset:{id} — {name} ({mime}, {size} bytes){arrived} — exceeds the {limit}-byte transfer limit. Ask for a smaller upload or an extract."
+            ),
             Self::Cat => format!(
                 "\n  chat-asset:{id} — {name} ({mime}, {size}) — read with `asset cat chat-asset:{id}`{arrived}"
             ),

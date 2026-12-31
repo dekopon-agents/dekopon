@@ -121,6 +121,46 @@ fn a_note_without_room_for_its_header_lists_the_newest_arrivals_in_order() {
 }
 
 #[test]
+fn the_file_list_offers_commands_only_within_the_uploads_transfer_limit() {
+    let telegram = |id: u64, size| AssetRef {
+        source: Some(AssetSourceRef::Telegram {
+            file_id: id.to_string(),
+        }),
+        ..asset(id, "clip.mp4", "video/mp4", size)
+    };
+    let mib = 1024 * 1024;
+    let registered = Registered {
+        inventory: vec![
+            telegram(1, Some(8 * mib)),
+            telegram(2, None),
+            asset(3, "clip.mp4", "video/mp4", Some(9 * mib)),
+            asset(4, "photo.png", "image/png", Some(15 * mib)),
+            asset(5, "over.pdf", "application/pdf", Some(100 * mib + 1)),
+            asset(6, "page.pdf", "application/pdf", Some(1024)),
+        ],
+        arrived: vec![6],
+    };
+    let note = reference_note(
+        &registered,
+        NativeInputs::ALL,
+        TextReader::AssetCat,
+        MAX_INBOUND_TEXT_BYTES,
+    );
+    assert_eq!(
+        note.text,
+        format!(
+            "{NOTE_HEADER}\
+             \n  chat-asset:1 — video (video/mp4, 8.0 MB) — not readable here; a command can take it as chat-asset:1\
+             \n  chat-asset:2 — video (video/mp4, size unknown) — not readable here; a command can take it as chat-asset:2\
+             \n  chat-asset:3 — video (video/mp4, 9.0 MB) — not readable here; a command can take it as chat-asset:3\
+             \n  chat-asset:4 — photo.png (image/png, 15.0 MB) — too large to look at (over 8.0 MB); a command can take it as chat-asset:4\
+             \n  chat-asset:5 — over.pdf (application/pdf, 104857601 bytes) — exceeds the 104857600-byte transfer limit. Ask for a smaller upload or an extract.\
+             \n  chat-asset:6 — page.pdf (application/pdf, 1 KB) — attached to this message{NOTE_FOOTER}]"
+        )
+    );
+}
+
+#[test]
 fn a_file_the_chat_gave_no_type_is_offered_to_the_viewer_and_to_commands() {
     let file = asset(1, "notes.txt", "application/octet-stream", Some(7168));
     for reader in [TextReader::AssetCat, TextReader::Absent] {
