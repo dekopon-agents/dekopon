@@ -662,6 +662,7 @@ impl Coordination {
             });
             let mut state = self.state.lock();
             if state.unreported(refusal) {
+                state.rejected = Some(raw);
                 if unreadable {
                     dekopon_core::warn_event!(
                         event: "broker_reload_monitor_failed",
@@ -672,7 +673,6 @@ impl Coordination {
                         error = %error
                     );
                 } else {
-                    state.rejected = Some(raw);
                     dekopon_core::warn_event!(
                         event: "broker_reload_refused",
                         class: "candidate-refused",
