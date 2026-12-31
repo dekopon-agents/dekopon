@@ -71,6 +71,82 @@ fn numbers_and_standard_filters_keep_their_json_values() {
     }
 }
 
+fn assert_deletion(source: &str, input: Value, expected: Value) {
+    let outcome = filter(source, input);
+    assert_eq!(outcome.exit_code.get(), 0, "{source}: {outcome:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&outcome.output).unwrap(),
+        expected,
+        "{source}"
+    );
+}
+
+#[test]
+fn deletions_use_each_calls_original_positions_like_jq_1_7() {
+    let document = |a: Value| json!({"a":a,"ok":false,"o":{},"empty":[]});
+    let nested = document(json!([1,null,{"b":"hi"}]));
+    let last = document(json!([{"b":"hi"}]));
+    let letters = json!(["a", "b", "c"]);
+    for (source, input, expected) in [
+        ("del(.a[0],.a[1])", &nested, last.clone()),
+        (r#"delpaths([["a",0],["a",1]])"#, &nested, last.clone()),
+        (r#"delpaths([["a",1],["a",0]])"#, &nested, last),
+        ("del(.a[1,2])", &nested, document(json!([1]))),
+        (
+            "del(.a[] | select(.==null))",
+            &nested,
+            document(json!([1,{"b":"hi"}])),
+        ),
+        ("del(.[0,1])", &letters, json!(["c"])),
+        ("delpaths([[1],[0]])", &letters, json!(["c"])),
+        ("del(.[1,1])", &letters, json!(["a", "c"])),
+        ("del(.[0]) | del(.[1])", &letters, json!(["b"])),
+        ("del(.[-1,2,0])", &letters, json!(["b"])),
+        ("del(.[0,1,3]?)", &letters, json!(["c"])),
+        ("delpaths([])", &letters, letters.clone()),
+        (
+            "delpaths([[-1,-1],[1,0],[0]])",
+            &json!([[0, 1, 2], [3, 4, 5]]),
+            json!([[4]]),
+        ),
+    ] {
+        assert_deletion(source, input.clone(), expected);
+    }
+}
+
+#[test]
+fn deletions_resolve_disjoint_slices_and_indices_together() {
+    for (source, expected) in [
+        ("del(.[2],.[:1])", json!([2, 4, 5])),
+        (r#"delpaths([[2],[{"start":0,"end":1}]])"#, json!([2, 4, 5])),
+        ("del(.[:1],.[-1])", json!([2, 3, 4])),
+        ("del(.[-1],.[:1])", json!([2, 3, 4])),
+        ("del(.[:2],.[-1])", json!([3, 4])),
+        ("del(.[3],.[0:2])", json!([3, 5])),
+        ("del(.[:-2],.[-1:])", json!([4])),
+        ("del(.[:0],.[-1])", json!([1, 2, 3, 4])),
+        ("del(.[-99:2],.[4])", json!([3, 4])),
+        ("del(.[1:3][0],.[-1])", json!([1, 3, 4])),
+        ("del(.[1:][-2:],.[0])", json!([2, 3])),
+    ] {
+        assert_deletion(source, json!([1, 2, 3, 4, 5]), expected);
+    }
+}
+
+#[test]
+fn deletions_skip_optional_lookups_through_null() {
+    assert_deletion(
+        "del(.[][0]?)",
+        json!([null, [1, 2, 3]]),
+        json!([null, [2, 3]]),
+    );
+    assert_deletion(
+        "del(.a[] | .b?)",
+        json!({"a":[1,null,{"b":"hi"}],"ok":false,"o":{},"empty":[]}),
+        json!({"a":[1,null,{}],"ok":false,"o":{},"empty":[]}),
+    );
+}
+
 #[test]
 fn from_entries_matches_jq_1_7_for_named_rows_and_value_precedence() {
     let check = |source: &str, input: Value, expected: Value| {
@@ -177,6 +253,7 @@ fn non_string_object_indices_fail_with_the_key_type() {
         ("getpath([0])", "number"),
         ("has(0)", "number"),
         ("del(.[0])", "number"),
+        ("delpaths([[-2]])", "number"),
         ("path(.[0])", "number"),
         ("module {}; .[0]", "number"),
         ("0 as $i | .[$i]", "number"),

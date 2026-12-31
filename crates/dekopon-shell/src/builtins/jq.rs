@@ -581,7 +581,7 @@ pub(crate) fn stream(
         ]
     });
     let code = if main.is_some() { "_main" } else { &filter };
-    let library = definitions().map(|mut def| {
+    let library = definitions()?.map(|mut def| {
         rewrite(&mut def.body, &arena, false);
         def
     });
@@ -656,7 +656,32 @@ const WRITE_JSON: &str = "_tojson";
 const CHECK_KEY: &str = "!check_key";
 const HAS: &str = "!has";
 
-fn definitions<'s>() -> impl Iterator<Item = Def<&'s str>> {
+const DELETIONS: &str = r"
+    def delpaths($paths):
+        def position($i): if $i < 0 then length + $i else $i end;
+        def absolute($path):
+            reduce $path[] as $key ({value: ., path: []};
+                select(.value != null)
+                | if (.value | isarray) and ($key | isobject) then
+                    (.value | position($key.start // 0)) as $start
+                    | {value: .value[$key], path: .path,
+                       offset: ((.offset // 0) + ([0, $start] | max))}
+                  elif (.value | isarray) and ($key | isnumber) then
+                    (.value | position($key)) as $i
+                    | select(0 <= $i and $i < (.value | length))
+                    | {value: .value[$i], path: (.path + [(.offset // 0) + $i])}
+                  else {value: .value[$key], path: (.path + [$key])} end)
+            | if .offset == null then [.path, .path]
+              else select(.value != [])
+                | {start: .offset, end: (.offset + (.value | length))} as $slice
+                | [.path + [.offset], .path + [$slice]]
+              end;
+        reduce ([$paths[] as $path | absolute($path)] | unique | reverse[]) as [$position, $path]
+            (.; getpath($path) |= empty);
+    def del(f): delpaths([path(f)]);
+";
+
+fn definitions<'s>() -> Result<impl Iterator<Item = Def<&'s str>>, CommandFailure> {
     let call = |name| Box::new(Term::Call(name, Vec::new()));
     let shortened = move |body| Term::BinOp(call(SHORTEN), BinaryOp::Pipe(None), Box::new(body));
     let write_json = Def {
@@ -669,11 +694,17 @@ fn definitions<'s>() -> impl Iterator<Item = Def<&'s str>> {
         args: vec!["$key"],
         body: Term::Call(HAS, vec![Term::Call(CHECK_KEY, vec![Term::Var("$key")])]),
     };
-    [write_json, has]
+    let deletions = load::parse(DELETIONS, |parser| parser.defs())
+        .ok_or_else(|| CommandFailure::failed("jq: invalid builtin deletion definitions"))?;
+    Ok([write_json, has]
         .into_iter()
-        .chain(jaq_core::defs().filter(|def| !matches!(def.name, "join" | "from_entries")))
+        .chain(
+            jaq_core::defs()
+                .filter(|def| !matches!(def.name, "join" | "from_entries" | "del" | "delpaths")),
+        )
         .chain(jaq_std::defs())
         .chain(jaq_json::defs().filter(|def| def.name != "tonumber"))
+        .chain(deletions)
         .map(move |def| match def.name {
             "abs" | "add" => Def {
                 body: calculation(def.body),
@@ -684,7 +715,7 @@ fn definitions<'s>() -> impl Iterator<Item = Def<&'s str>> {
                 ..def
             },
             _ => def,
-        })
+        }))
 }
 
 const TEXT_FORMAT: &str = "@text";
