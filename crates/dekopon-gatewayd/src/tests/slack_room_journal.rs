@@ -2152,7 +2152,6 @@ async fn a_channel_level_group_turn_loses_its_prefix_when_a_sibling_moves_the_ho
     let history = second.len() - 2;
     assert!(second[..history].join("").contains("A1-QUESTION"));
     assert_ne!(third[..history], second[..history]);
-    // Ordered A1, A2, B: A3 recalls A1 as its summary, then A2 and B native.
     let recalled = third[..third.len() - 1].join("");
     let at = |marker: &str| {
         recalled
@@ -5354,7 +5353,6 @@ async fn a_slack_answer_that_may_pass_leaves_the_move_for_the_next_turn() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slack_error_slack_does_not_document_stays_out_of_the_lineage_warning() {
-    // A one-word error looks like a code and can still be text Slack echoed back.
     let (capture, _guard) = crate::tests::capture_spans();
     let mut room = Lineage::new(
         MemoryLevel::Channel,
@@ -6584,7 +6582,6 @@ async fn check_interrupted_answer(route: crate::routes::BoundRoute, interruption
             "[gateway: The rest of your previous answer was not delivered (Slack said msg_too_long). The person has not seen it.]"
         }
     };
-    // A shared room's journal keeps no note, and this room's next turn runs after a restart.
     if !shared {
         let (role, opening) = prompt.last().unwrap();
         assert_eq!(role, "user");

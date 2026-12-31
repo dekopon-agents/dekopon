@@ -167,7 +167,6 @@ async fn working_reaction_is_additive_or_fallback_and_cleanup_is_turn_local() {
         ));
         model.wait_until_entered().await;
         let indicator_expected = reaction_expected || status || typing;
-        // The progress task opens indicators on `Started`, and a reply that beats it never shows one.
         if indicator_expected {
             first_indicator(&driver).await;
         }

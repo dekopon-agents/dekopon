@@ -1111,7 +1111,6 @@ async fn a_discord_post_cancelled_in_cooldown_before_progress_handles_stop_gets_
     transport.cool_posts(DISCORD_CHANNEL, COOLDOWN);
     let session = run_session(Arc::clone(&runner), route, inbound, transport.driver());
     let typing = format!("/api/v10/channels/{DISCORD_CHANNEL}/typing");
-    // Keep progress inside the typing request until the post has recorded its receipt.
     let calls = with_clock_guard(run_holding(
         listener,
         &typing,

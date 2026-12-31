@@ -80,7 +80,6 @@ async fn discord_partial_delivery_logs_the_second_posts_service_code() {
             },
         )
         .await;
-        // The rate limit holds the line back too.
         assert_eq!(http.calls().len(), if status == 429 { 2 } else { 3 });
         assert_eq!(event.field("cause"), Some("service"));
         assert_eq!(event.field("service_code"), Some(code.to_string().as_str()));

@@ -241,7 +241,6 @@ impl Steps {
         false
     }
 
-    // Says whether the person would see a difference.
     pub(crate) fn observe(
         &mut self,
         event: &ProgressEvent,
@@ -571,7 +570,6 @@ enum Heading {
     },
 }
 
-// Two cards are equal when only the clock in their titles would differ.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Card {
     helpers: Option<String>,

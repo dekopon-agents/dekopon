@@ -445,7 +445,6 @@ impl Room {
         self.ticket(message).invitation().is_some()
     }
 
-    // Whose grants the broker was asked about.
     fn speakers(&mut self) -> Vec<dekopon_core::AttestedSubject> {
         std::iter::from_fn(|| self.asked.try_recv().ok())
             .filter_map(|request| {
@@ -462,7 +461,6 @@ impl Room {
     }
 }
 
-// Each turn that a room's own journal keeps: its lead, and the lines beside it.
 fn shared_history(directory: &Path) -> Vec<(String, Vec<String>)> {
     std::fs::read_dir(directory.join("journal/reviewer"))
         .unwrap()
@@ -572,7 +570,6 @@ async fn a_reply_posted_while_the_first_answer_is_written_is_heard_once_after_it
             script.insert(0, script_call("follow stay"));
             responses.extend(stay_ran());
         }
-        // Carol's grant is looked up when the room's history needs to say who spoke.
         responses.extend(stays(2));
         let models = InterruptibleModel::new(script);
         let mut room = Room::open(
@@ -822,7 +819,6 @@ async fn a_leave_in_the_answering_turn_starts_no_follow_and_keeps_the_asker_hear
         assert_eq!(room.replies(), ["409."], "{place:?}");
         room.turn().await;
         room.after_the_quiet_time().await;
-        // Nobody owns a thread of a group direct message.
         let own: &[&str] = match place {
             Place::Public | Place::Private => &["409.", "When a header is missing."],
             Place::Group => &["409."],
@@ -1291,7 +1287,6 @@ async fn a_bystanders_stop_lets_earlier_requests_be_answered_but_only_a_later_ta
         assert_eq!(room.ticket(&tag), FollowTicket::Absent, "{case}");
         room.turn().await;
         assert!(room.follows(&tag), "{case}: a later tag invites again");
-        // Slack may send the second copy of a stop that was handled, or the reader may drop it.
         let _taken = room.take_every_place();
         loop {
             let event = room.event().await;
@@ -1556,7 +1551,6 @@ async fn a_line_that_nobody_listens_to_is_not_logged_above_debug() {
     );
 }
 
-// Slack adds it to Bob's second post.
 fn late_preview(place: Place, text: &str) -> Value {
     let mut unfurled = channel_message(BOB, SECOND, Some(ASKED), text);
     unfurled["attachments"] = json!([{
@@ -1833,7 +1827,6 @@ async fn what_was_said_before_the_agent_followed_stays_out_of_the_turn_it_waits_
         let directory = temporary();
         let mut responses = stays(1);
         responses.extend(stay_ran());
-        // The speakers' grants are looked up when the room's history needs to say who spoke.
         responses.extend(stays(3));
         let models = InterruptibleModel::at_request(
             [
@@ -1870,8 +1863,6 @@ async fn what_was_said_before_the_agent_followed_stays_out_of_the_turn_it_waits_
         }
         room.settle().await;
         room.after_the_quiet_time().await;
-        // A request in a private thread that was just followed belongs to the room, so it waits for
-        // the next turn, and that turn hears the lines before it.
         let last = match place {
             Place::Public | Place::Group => "When a precondition failed.",
             Place::Private => "409, with a body.",

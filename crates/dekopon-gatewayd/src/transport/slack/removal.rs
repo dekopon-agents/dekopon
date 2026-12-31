@@ -47,7 +47,6 @@ impl Drop for WorkingCard {
     }
 }
 
-// A mark a later turn may want on the screen again, which a second try must then leave there.
 pub(super) struct Mark {
     pub(super) shown: Arc<Mutex<Tracked<()>>>,
     pub(super) key: String,
@@ -70,7 +69,6 @@ impl SecondTry {
             mark,
             trace,
         } = self;
-        // A local parent would hold the finished turn's span open until this ends.
         let span = tracing::info_span!(parent: None, "slack.second_try", slack.method = method);
         join_trace(&span, trace);
         let wanted = || match &mark {
@@ -165,7 +163,6 @@ impl StreamRemoval {
     }
 }
 
-// Spawns its second try when dropped unsettled, since a caller's deadline drops the first one.
 struct FirstTry<'a> {
     removals: &'a Removals,
     runtime: Handle,
@@ -181,7 +178,6 @@ impl Drop for FirstTry<'_> {
     }
 }
 
-// The tasks hold none of the driver, so dropping the driver ends them.
 pub(super) struct Removals(Mutex<JoinSet<()>>);
 
 impl Removals {

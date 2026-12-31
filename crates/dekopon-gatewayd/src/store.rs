@@ -159,7 +159,6 @@ fn sqlite_failure(path: Option<&Path>, code: Option<i32>, reason: &str) -> Strin
     let Some(path) = path else {
         return format!("the in-memory store failed: {reason}");
     };
-    // The low byte of an extended SQLite code is its primary code.
     match code.map(|code| code & 0xff) {
         Some(ffi::SQLITE_FULL) => disk_full(path),
         Some(ffi::SQLITE_CORRUPT | ffi::SQLITE_NOTADB) => format!(
@@ -512,7 +511,6 @@ impl DurableStore {
         read().map_err(|error| error.at(&self.path))
     }
 
-    /// Remove every durable copy, including markers skipped at the resident ticket limit.
     pub(crate) fn leave_follow(
         &self,
         follow: &str,
@@ -794,7 +792,6 @@ fn backup(
     let mut partial = backup.clone().into_os_string();
     partial.push(".partial");
     let partial = PathBuf::from(partial);
-    // SQLite takes the path as text; a lossy copy of it could name another directory.
     let target = partial.to_str().ok_or_else(|| StoreError::Io {
         path: Some(partial.clone()),
         kind: io::ErrorKind::InvalidFilename,

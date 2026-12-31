@@ -646,7 +646,6 @@ fn discord_photo(assets: &str) -> Value {
     }])
 }
 
-// Each event is dispatched after the turn of the one before it has ended.
 async fn discord_turns(events: Vec<Value>) -> (Vec<String>, Vec<String>) {
     let count = events.len();
     let directory = temporary();

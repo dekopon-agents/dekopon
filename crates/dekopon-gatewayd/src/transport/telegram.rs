@@ -135,8 +135,6 @@ impl TelegramTransport {
         ) else {
             return Ok(None);
         };
-        // A photo or document's caption text lives in caption, not text; reading only text makes an
-        // upload with a caption disappear entirely.
         let text = message["text"]
             .as_str()
             .or_else(|| message["caption"].as_str())

@@ -126,8 +126,6 @@ pub(crate) struct Derived {
     source_sha256: String,
 }
 
-// `Derivation` refuses unknown fields because it is part of the broker's frames; a journal may have
-// come from a newer release.
 #[derive(Deserialize)]
 #[serde(remote = "Derivation", rename_all = "camelCase")]
 struct StoredDerivation {
@@ -281,7 +279,6 @@ impl AssetAccess {
         }
     }
 
-    // A one-shot access never does: nothing of its conversation is remembered.
     pub(crate) fn shares_history_with(&self, other: &Self) -> bool {
         let fences = |access: &Self| {
             [&access.fence, &access.participant].map(|fence| fence.as_ref().map(Arc::as_ptr))
@@ -620,7 +617,6 @@ impl AssetStore {
             .unwrap_or_else(Registered::empty)
     }
 
-    // Recalled ids are kept because replayed turns already name them as `chat-asset:N`.
     pub fn restore(
         &self,
         access: &AssetAccess,
@@ -845,7 +841,6 @@ impl NativeInputs {
             AssetKind::Image if !self.images => Err(Unreadable::ImagesOff),
             AssetKind::BinaryDocument if !self.documents => Err(Unreadable::DocumentsOff),
             AssetKind::Image | AssetKind::BinaryDocument => Ok(()),
-            // Audio is shown only on fetch, so the memory ladder never replays it.
             AssetKind::TextDocument | AssetKind::Audio | AssetKind::Video | AssetKind::Other => {
                 Err(Unreadable::Unsupported)
             }
@@ -1289,7 +1284,6 @@ const MAX_VIEWED_IMAGE_BYTES: u64 = dekopon_core::asset::MAX_DECODED_ASSET_BYTES
 const ASSET_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const ASSET_PLACE_TIMEOUT: Duration = Duration::from_secs(60);
 
-// One model request's budgets, shared by the files it refetches.
 struct Allowance {
     place: Duration,
     download: Duration,
@@ -1727,7 +1721,6 @@ impl AssetSource for SessionAssets {
                     Err(failure) => {
                         let reason = failure.for_model(id);
                         match failure {
-                            // The release notice asks for a resend, which a queued file doesn't need.
                             AssetFailure::Refused(ChatAssetRefusal::Queued) => {
                                 *part = ContentPart::Text(reason.clone());
                             }
@@ -1853,7 +1846,6 @@ impl ChatAssetSource for SessionAssets {
                 let Some(source_sha256) = resident_source_digest(entry, source) else {
                     return Vec::new();
                 };
-                // The broker knows which artifact, settings and input will run, and picks the match.
                 let mut keys = HashSet::new();
                 entry
                     .assets
@@ -2561,8 +2553,6 @@ impl AssetFailure {
     }
 }
 
-// A consumer's DiskBlob clone is only a temporary pin; the AssetStore alone owns residency and its
-// actual cleanup.
 const MAX_RELEASE_TOMBSTONES: usize = 1024;
 type RetentionKey = (AssetStateKey, u64);
 
@@ -4652,7 +4642,6 @@ pub(crate) mod retention_tests {
         world.file(&first, b"aaa", now);
         world.file(&second, b"bbb", now);
         std::fs::write(world.path(&second), b"{broken\n").unwrap();
-        // The older record leaves inside `maintain`, so only that pass can drop its file.
         journal_inventory(&world.journal, &first, &[], now + Duration::from_secs(7200));
         assert_eq!(world.stored(), [b"bbb"]);
         assert_eq!(reclaim_failures(&capture), 0);
@@ -4747,7 +4736,6 @@ pub(crate) mod retention_tests {
         let id = register(&world.store, &into);
         drop(world.store.admit(&into, id, b"bbb").unwrap());
         let inventory = world.store.inventory(&into);
-        // The older message finished last, so its empty inventory replaces the newer one's.
         world.room_message(&into, "1700000000.000003", &inventory);
         world.room_message(&into, "1700000000.000001", &[]);
         world.room_message(&from, "1700000000.000002", &[]);
@@ -4760,7 +4748,6 @@ pub(crate) mod retention_tests {
     fn a_room_move_that_resets_a_corrupt_destination_reclaims_its_files() {
         let world = Journaled::new();
         let (from, into) = (access("from"), access("into"));
-        // A private turn carries no room message, so nothing is copied after the reset.
         world.file(&from, b"aaa", SystemTime::now());
         world.file(&into, b"bbb", SystemTime::now());
         std::fs::write(world.path(&into), b"{broken\n").unwrap();
@@ -4853,7 +4840,6 @@ pub(crate) mod retention_tests {
         drop(store.admit(&access, generated, b"gen").unwrap());
         assert_eq!(store.retention.lock().bytes, 9);
         drop(store);
-        // Appending without the dead store reproduces a crash before index reconciliation.
         journal_inventory(&journal, &access, &inventory, SystemTime::now());
         drop(journal);
         let journal =
@@ -6519,7 +6505,6 @@ pub(crate) mod retention_tests {
         ) -> futures_util::future::BoxFuture<'_, Result<Vec<u8>, crate::transport::TransportError>>
         {
             Box::pin(async {
-                // Signalled on first poll, after the caller has fixed its fetch deadline.
                 self.entered.notify_one();
                 let _released = self.release.acquire().await;
                 Ok(b"ok".to_vec())

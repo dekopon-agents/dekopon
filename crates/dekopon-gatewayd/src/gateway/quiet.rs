@@ -105,7 +105,6 @@ async fn broker_gone(broker: &ResolvedBroker) {
 }
 
 impl QuietWatch {
-    // Only the serve loop sees the sessions, so it asks only while it has none.
     pub(super) async fn reached(
         &mut self,
         runner: &SessionRunner,

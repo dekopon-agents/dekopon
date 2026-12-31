@@ -227,7 +227,6 @@ impl Wake {
         }
     }
 
-    // News a turn no longer takes is offered when that turn settles.
     fn tell_news(&mut self, now: SystemTime) {
         let WakeKind::Subscription(subscription) = &mut self.kind else {
             return;
@@ -634,7 +633,6 @@ impl Wake {
                 return None;
             }
         }
-        // A saved prompt fixes an older offer's prefix even when more runs are queued behind it.
         if wake
             .pending
             .as_ref()
@@ -684,7 +682,6 @@ impl WakeRow {
         true
     }
 
-    // The ending is never saved, so a chat given back to its agent before the post lands keeps its watch.
     pub(crate) fn under_another_agent(mut self) -> Option<Self> {
         let mut news = None;
         let mut ended_subscription = None;
@@ -1235,7 +1232,6 @@ pub(crate) struct WakeStore {
     durable: Option<Arc<DurableStore>>,
     bounds: WakeBounds,
     state: Mutex<State>,
-    // Chat must not wait behind an unrelated wake's durable commit.
     quotes: arc_swap::ArcSwap<Vec<WaitingQuotes>>,
     stop: CancelHandle,
     stopping: CancelSignal,
@@ -1280,7 +1276,6 @@ impl WakeStore {
         for row in rows {
             let id = row.id;
             let offer = match row.pending.as_ref().map(|pending| pending.digest_check) {
-                // Replay ignores end dates, so a failure note is offered by `take_due` instead.
                 Some(CheckState::Failed) => Offer::At(SystemTime::UNIX_EPOCH),
                 Some(CheckState::Ready) | None => Offer::InFlight,
             };
@@ -1424,7 +1419,6 @@ impl WakeStore {
         let job = jobs
             .iter_mut()
             .find(|job| job.paired_with(&wake.anchor, ids));
-        // A waiting batch can switch to a writer after recovery paired the subscriber's jobs.
         if message.message_id.writer().is_some() {
             if let Some(job) = job {
                 job.offer = Offer::At(SystemTime::now());
@@ -1604,7 +1598,6 @@ impl WakeStore {
                     }
                     let previous_note = std::mem::replace(&mut wake.note, note);
                     wake.next_at = now + expiry;
-                    // An older release stored no mark for a private channel.
                     if anchor.room.is_recorded() {
                         wake.anchor.room = anchor.room;
                     }
@@ -2093,7 +2086,6 @@ impl WakeStore {
     }
 
     fn cancelled(&self, wake: &Wake) -> CancelledWake {
-        // Only after the save, so a cancel that failed leaves the turn in line.
         let state = wake.pending.as_ref().map(|pending| pending.turn.cancel());
         match state {
             None | Some(TurnState::Waiting | TurnState::Cancelled) => {
@@ -2255,7 +2247,6 @@ impl WakeStore {
                         }
                         WakeKind::Repeat(_) | WakeKind::Once | WakeKind::Watch { .. }
                             if wake.pending.is_some() => {}
-                        // The skipped time stays stored, because later ones count from it.
                         WakeKind::Repeat(repeat) => {
                             wake.next_at -= repeat.every();
                             wake.retry_at = Some(at);
@@ -2348,7 +2339,6 @@ impl WakeStore {
                     .iter()
                     .find(|job| matches(job))
                     .filter(|job| match &job.report {
-                        // The cancelled turn can settle before the stop withdraws its report.
                         JobReport::Finished(report) => {
                             lost.is_some() || job.owes != Owed::Turn || report.invitation_ended()
                         }

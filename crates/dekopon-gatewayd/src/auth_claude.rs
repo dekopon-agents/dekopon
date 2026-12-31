@@ -20,7 +20,6 @@ use thiserror::Error;
 
 use crate::auth_result::ModelAuthStatus;
 
-// Nothing holding this is ever shown: an address, a file name.
 const SECRET_MARK: &str = "sk-ant-";
 // Where Claude Code 2.1.347 sends the browser; any other `https://` word stays hidden.
 const ADDRESSES: [&str; 2] = [
@@ -38,7 +37,6 @@ const COLUMNS: NonZeroU16 = match NonZeroU16::new(1024) {
     Some(columns) => columns,
     None => NonZeroU16::MIN,
 };
-// A token scrolled further above the screen than this is not found, and nothing is written.
 const SCROLLBACK: usize = 256;
 const TICK: Timespec = Timespec {
     tv_sec: 0,
@@ -123,7 +121,6 @@ fn store(token_file: &Path, cancel: &PipeReader) -> Result<(), ClaudeLoginError>
         .permissions(Permissions::from_mode(0o700))
         .tempdir()
         .map_err(ClaudeLoginError::ConfigDirectory)?;
-    // The umask trims the mode given at creation; this sets it whatever the umask.
     fs::set_permissions(config.path(), Permissions::from_mode(0o700))
         .map_err(ClaudeLoginError::ConfigDirectory)?;
     let tokens = converse(config.path(), cancel);
@@ -133,7 +130,6 @@ fn store(token_file: &Path, cancel: &PipeReader) -> Result<(), ClaudeLoginError>
         .map_err(ClaudeLoginError::Write)
 }
 
-// Checked before `claude` starts so the operator does not sign in for nothing.
 fn check_directory(token_file: &Path) -> Result<(), ClaudeLoginError> {
     let directory = match token_file.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -199,7 +195,6 @@ fn remove_config(config: TempDir) {
     }
 }
 
-// A file name can carry a secret as well as its contents can.
 fn shown_name(name: &Path) -> String {
     name.components()
         .map(|component| {
@@ -244,8 +239,6 @@ fn converse(config: &Path, cancel: &PipeReader) -> Result<Tokens, ClaudeLoginErr
     }
 }
 
-// The child leads its own session with this pseudo-terminal as its controlling terminal, so even
-// what it writes to /dev/tty comes to the relay and never reaches the operator unread.
 fn start(config: &Path) -> Result<(Pty, Child), ClaudeLoginError> {
     let (controller, terminal) = pty_process::blocking::open()
         .map_err(|error| ClaudeLoginError::Terminal(io_error(error)))?;
@@ -414,9 +407,9 @@ impl Tokens {
     }
 }
 
-// The token is read once, from the screen and scrollback the child leaves when it exits 0:
-// mid-draw a word can be a provisional reading that a later frame finishes or erases. A child
-// that exits 0 with a cut token on its final screen has it saved; the next sign-in fails.
+// Read only from the screen and scrollback the child leaves when it exits 0, since mid-draw a word
+// can be a provisional reading that a later frame finishes or erases; a token cut on that final
+// screen is saved, and the next sign-in fails.
 struct Screen {
     parser: vt100::Parser,
     shown: Option<String>,
@@ -462,7 +455,6 @@ impl Screen {
             })
     }
 
-    // The scrollback, oldest row first, then the screen.
     fn history(&mut self) -> Page {
         let cursor = self.parser.screen().cursor_position();
         let screen = self.parser.screen_mut();
@@ -480,10 +472,8 @@ impl Screen {
 }
 
 enum Slot {
-    // Never drawn, erased, or a drawn space.
     Blank,
     Text(String),
-    // The second half of a wide character.
     Tail,
 }
 
@@ -511,7 +501,6 @@ fn slot(cell: Option<&vt100::Cell>) -> Slot {
     }
 }
 
-// Rows joined into lines across soft wraps; a place is (line, slot).
 struct Page {
     lines: Vec<Vec<Slot>>,
     cursor: (usize, usize),
@@ -520,13 +509,11 @@ struct Page {
 struct Word {
     line: usize,
     start: usize,
-    // The slot after its last.
     end: usize,
     text: String,
 }
 
 impl Page {
-    // `cursor` is the screen's, below `above` rows read from the scrollback.
     fn new(rows: Vec<Row>, above: usize, (row, col): (u16, u16)) -> Self {
         let cursor_row = above + usize::from(row);
         let mut lines: Vec<Vec<Slot>> = Vec::new();
@@ -695,9 +682,7 @@ mod tests {
         let blanks = format!("{}\r", " ".repeat(80));
         let homed = format!("{TOKEN}\r\n\x1b[H");
         let spaced = format!("token:\x1b[1C{TOKEN}\x1b[1C(valid\r\n");
-        // The final frame redraws the token unchanged.
         let again = format!("{TOKEN}\r\n\x1b[H{TOKEN}");
-        // Nothing follows the token before the child exits 0.
         let unterminated = format!("token:\r\n\x1b[1m{TOKEN}\x1b[0m\x1b[?25h");
         for chunks in [
             &[styled.as_bytes()][..],

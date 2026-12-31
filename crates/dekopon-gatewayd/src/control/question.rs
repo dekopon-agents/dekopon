@@ -12,7 +12,6 @@ pub(super) struct Question<'a> {
 }
 
 impl Question<'_> {
-    /// Whether the broker would let each request pass, in order. None is sent.
     pub(super) async fn passes(
         &self,
         capability: &CapabilityId,

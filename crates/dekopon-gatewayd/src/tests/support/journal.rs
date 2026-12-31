@@ -69,7 +69,6 @@ pub(crate) fn journal_lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-// Beside an externally tagged variant's name, a second key is a second variant, not a field.
 const VARIANTS: &[&str] = &["Error", "Io", "User", "slack", "stopped", "waiting"];
 
 pub(crate) fn add_unknown_fields(value: &mut Value) {

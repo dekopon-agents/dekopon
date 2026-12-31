@@ -129,7 +129,6 @@ impl Serving {
             .unwrap();
     }
 
-    // The loop reads the next due time again only after an event.
     async fn notice_new_wakes(&self) {
         self.stop_work_of(&message_in("nobody", "stop")).await;
     }
@@ -681,7 +680,6 @@ async fn a_check_that_fired_as_the_gateway_stopped_is_delivered_once_after_the_r
             FIXTURE_WAKE_ACTIONS,
         )
         .await;
-        // Serving polls its stop before it joins a check, so the stop always arrives first.
         let watched = Arc::clone(&store);
         let fired = std::future::poll_fn(move |_| {
             if let [ListedWake::WaitingItsTurn { .. }] =
@@ -731,7 +729,6 @@ async fn a_fired_watch_queued_behind_a_turn_waits_for_the_restart_when_the_gatew
         serving.send(first.clone()).await;
         model.wait_until_entered().await;
         watch_due(&store, "echo ready");
-        // Serving reads the next deadline only when an event wakes it.
         let mut nudge = message("hello");
         nudge.transport = "unrouted".to_owned();
         serving.send(nudge).await;
@@ -1497,7 +1494,6 @@ async fn a_note_still_owed_is_not_posted_once_the_broker_denies_the_reminder() {
     let broker = broker_back(directory.path(), scripted.into());
     let models = ModelScript::new([answer("done"), answer("twice")]);
     let mut room = Room::new(directory, broker, Arc::new(Arc::clone(&models)), (4, 16));
-    // The answer and the line about it.
     room.chat.refusals.store(2, Ordering::SeqCst);
     once(&room.store, channel_anchor(), "standup", Room::past());
     let serving = room.serve().await;

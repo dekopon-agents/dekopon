@@ -39,7 +39,6 @@ async fn announce_in(root: &Path, socket: &Path) -> Option<tempfile::TempDir> {
     });
     match opened {
         Ok(directory) => Some(directory),
-        // `fauxlack post --socket` still reaches this gateway.
         Err(error) => {
             dekopon_core::warn_event!(
                 event: "gateway_fauxlack_discovery_failed",
@@ -51,7 +50,6 @@ async fn announce_in(root: &Path, socket: &Path) -> Option<tempfile::TempDir> {
     }
 }
 
-// Commands run by the same user find this process here, so the directory lives as long as it does.
 fn directory(root: &Path) -> io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
         .prefix(&format!("{}{}-", prefix(), std::process::id()))

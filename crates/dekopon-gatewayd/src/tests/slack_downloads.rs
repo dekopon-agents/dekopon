@@ -33,9 +33,6 @@ where
 fn a_download_url_away_from_slack_is_not_followed() {
     use crate::transport::slack::is_slack_file_url;
 
-    // The transport's credential client refuses redirects globally, but every hop this code follows
-    // by hand must check the real host itself, since a prefix comparison would accept a lookalike
-    // domain.
     assert!(is_slack_file_url(
         "https://files.slack.com/f/F0123/shot.png",
         config::SLACK_ENDPOINT

@@ -168,8 +168,6 @@ pub(crate) struct AnchorRow {
     pub(crate) private_channel: bool,
 }
 
-// `Conversation` refuses unknown fields because it is part of the broker's frames; a saved row may
-// have come from a newer release.
 #[derive(Deserialize)]
 #[serde(remote = "Conversation", rename_all = "camelCase")]
 struct StoredConversation {

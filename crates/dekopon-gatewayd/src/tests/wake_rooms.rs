@@ -47,7 +47,6 @@ impl Chat {
     fn post(self, user: &str, second: u32, text: &str) -> InboundMessage {
         let mut post = room_message(user, &format!("1700000000.{second:06}"), ROOT, text);
         post.assets.clear();
-        // Slack posts a thread's first message to its channel.
         let kind = match second {
             1 => ConversationKind::Channel,
             _ => ConversationKind::Thread,

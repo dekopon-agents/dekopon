@@ -430,7 +430,6 @@ impl StandIn {
         child.wait_with_output().expect("CLI process finishes")
     }
 
-    // Types the code only after the address is on the operator's screen, as an operator must.
     fn login_once_shown(&self, mode: &str) -> Output {
         use std::io::{Read as _, Write as _};
         let mut child = self.start(mode);

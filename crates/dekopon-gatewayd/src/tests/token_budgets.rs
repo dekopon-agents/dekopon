@@ -103,7 +103,6 @@ impl Pod {
         }
     }
 
-    // What a killed process leaves: the database and its write-ahead log, with no destructor run.
     fn killed(&self) -> Self {
         let left = Self::new(&self.meters);
         left.clock.store(self.now(), Ordering::Relaxed);
@@ -817,7 +816,7 @@ fn upgrade_from_released_store() {
         sync: SyncMode::Normal,
     })
     .unwrap();
-    // v0.249.0 retained the model on the call but had already folded earlier debt into agent credit.
+    // Only the retained call names a model, so earlier debt still counts against the agent alone.
     acquired.store.hold_for_test().execute_batch(r#"
         INSERT INTO budgeted_calls VALUES (1,'reviewer','local',1800039600000,0,1800039600000,60);
         INSERT INTO budget_openings VALUES ('reviewer','[{"credit":{"atMs":1800000000000,"perMs":3600000,"shortTokenMs":4320000000}}]');

@@ -23,7 +23,6 @@ const APPEND_EVERY: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Writing {
     Appending,
-    // An append Slack refused, or may have taken, leaves what the message holds unknown.
     Frozen,
     StoppedByReader,
 }
@@ -39,7 +38,6 @@ struct Open {
 #[derive(Clone, Copy)]
 enum Starting {
     Allowed,
-    // A start that may have landed is never sent again, so an answer cannot show twice.
     Over,
 }
 
@@ -171,7 +169,6 @@ impl SlackAnswer {
                 Writing::Appending => (whole.len() > open.sent).then_some(self.not_before),
                 Writing::Frozen | Writing::StoppedByReader => None,
             },
-            // A withdrawn message still in the chat would show beside the new one.
             (None, Starting::Allowed) if self.withdrawn.is_none() => {
                 opens(whole).then_some(self.not_before)
             }
@@ -205,7 +202,6 @@ impl SlackAnswer {
         };
         let through = Instant::now();
         self.not_before = through + APPEND_EVERY;
-        // The next words that arrive ask again.
         let Some(piece) = piece else {
             return Drawn::Shown;
         };
@@ -290,7 +286,6 @@ impl SlackAnswer {
         }
     }
 
-    // The text of a turn that broke off stays above the reason, even in a message Slack closed.
     pub(super) async fn end_in_place(
         &mut self,
         slack: &SlackReplier,
@@ -381,7 +376,6 @@ fn next_piece(rest: &str, room: usize) -> Option<&str> {
         .rfind(|(_, character)| character.is_whitespace())
     {
         Some((at, space)) => at + space.len_utf8(),
-        // Some languages write no spaces.
         None => words
             .chars()
             .nth(OPENS_AT_CHARS.get() - 1)

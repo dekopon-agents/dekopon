@@ -56,7 +56,6 @@ impl TurnMail {
     async fn unread(&self) -> Option<UnreadMail> {
         let mail = self.clone();
         match offload(move || mail.store.unread(&mail.address)).await {
-            // The store reports its own failure, and a turn is worth more than its notice.
             Ok(unread) => unread.ok().flatten(),
             Err(error) => {
                 dekopon_core::warn_event!(
@@ -162,7 +161,6 @@ impl Mailbox {
             .collect();
         for (landed, rider, route) in riders {
             if self.ride(rider, landed, route, None).is_err() {
-                // The turn is ending or its line is full; the next turn's opening lists the mail.
                 tracing::debug!(
                     name: "gateway.mail.notice.waits",
                     "gateway.mail.notice.waits"

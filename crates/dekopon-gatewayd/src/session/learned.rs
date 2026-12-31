@@ -7,8 +7,6 @@ use dekopon_config::Skill;
 use dekopon_process::ExitCode;
 use serde::Deserialize;
 
-/// The skills create their tables on the first write, so a person who has taught nothing
-/// has none. Listing the tables first keeps that from reading as a failed `turso.exec`.
 const TABLES: &str = "turso \"SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('agent_fact', 'agent_skill')\"";
 
 pub(super) struct Saved<'a> {
@@ -204,8 +202,7 @@ impl fmt::Display for Cell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Text(text) => {
-                // A saved value can span lines; flattening it keeps one note per line and keeps
-                // a stored line from posing as a `[gateway: ...]` heading.
+                // Flattened so that a stored line cannot pose as a `[gateway: ...]` heading.
                 let mut lines = text.split(is_line_break).filter(|line| !line.is_empty());
                 if let Some(first) = lines.next() {
                     f.write_str(first)?;

@@ -119,7 +119,6 @@ struct Told {
     kept: Vec<String>,
 }
 
-// Answers through a service that gives `replies` in order and then takes everything.
 async fn told_after(service: Service, text: &str, file: bool, replies: Vec<Reply>) -> Told {
     let posts = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&posts);

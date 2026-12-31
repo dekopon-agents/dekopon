@@ -137,7 +137,6 @@ impl Origin {
     }
 }
 
-// What the cut turn could do about following its chat, which the turn that goes on may do too.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum MayFollow {
@@ -183,7 +182,7 @@ impl SessionGate {
     }
 }
 
-// Every field but the first four has a default, so a release that doesn't write one is still read.
+// A field added here needs a default, or a turn cut under an older release can't be read back.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Opening {
@@ -219,7 +218,6 @@ pub(super) struct History {
     pub(super) stem: String,
     pub(super) granted: Vec<String>,
     pub(super) cap: usize,
-    // How many lines of the request come before the message that began it.
     pub(super) preceding: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) request_name: Option<String>,
@@ -231,7 +229,6 @@ pub(super) struct History {
     pub(super) memories: Option<String>,
     #[serde(default)]
     pub(super) shared: Option<Shared>,
-    // The shared history that this thread gets if the turn asks to follow it.
     #[serde(default)]
     pub(super) opens: Option<Opens>,
 }
@@ -258,7 +255,6 @@ pub(super) struct Took {
     pub(super) shown: String,
 }
 
-// What the chat shows of the answer when the turn is cut.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Shown {
@@ -351,7 +347,6 @@ impl Line {
         }
     }
 
-    // A chat without memory keeps none of what was written in it.
     const fn is_history(&self) -> bool {
         match self {
             Self::Turn(_)
@@ -417,6 +412,7 @@ impl Folder {
     }
 }
 
+// The file of a cut turn, until the turn that goes on has a file of its own.
 pub(crate) struct CutFile {
     folder: Arc<Folder>,
     record: Running,
@@ -448,7 +444,6 @@ impl CutFile {
         }
     }
 
-    // The next start takes the turn up instead.
     pub(super) fn keep(&self) {
         self.settled.store(true, Ordering::Release);
     }
@@ -477,7 +472,6 @@ impl Drop for CutFile {
     }
 }
 
-// What a turn that goes on from a cut one still knows about it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Resumed {
     pub(crate) origin: Origin,
@@ -488,7 +482,6 @@ pub(crate) struct Resumed {
     pub(super) file: Arc<CutFile>,
     pub(super) owes_line: bool,
     jobs: Option<String>,
-    // The cut turn itself, when its chat keeps no history to find it in.
     carried: Vec<Item>,
     cut_in: CutIn,
 }
@@ -497,7 +490,6 @@ pub(crate) struct Resumed {
 enum CutIn {
     BetweenScripts,
     Script,
-    // The person sees a part of it.
     Answer,
 }
 
@@ -569,7 +561,6 @@ impl Resumed {
             .collect()
     }
 
-    // A followed line that nobody has asked about is still only a line.
     pub(crate) const fn is_followed_line(&self) -> bool {
         match &self.origin {
             Origin::Followed { .. } => !self.asked,
@@ -679,6 +670,7 @@ impl Open {
             .unwrap_or(());
     }
 
+    // A restart must see the cleaned room request and the completed refusal together.
     fn finish_refusal(&self, request: String, over: &Line) {
         self.record
             .write(Write::Step, |rows| {
@@ -957,7 +949,6 @@ impl TurnFile {
         }
     }
 
-    // What the person reads when a restart cuts the turn, or nothing when nobody asked for it.
     pub(crate) fn restart_line(&self) -> Option<PickUp> {
         if !self.asked.load(Ordering::Acquire) {
             return None;
@@ -1081,7 +1072,6 @@ impl Opening {
             return PickUp::WhenTold;
         }
         match &self.origin {
-            // A reminder or a finished job starts again by its own row.
             Origin::Message { .. }
             | Origin::Press { .. }
             | Origin::Followed { .. }

@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024;
-// A multiple of three encodes without padding and leaves room for the JSON around it.
 pub(crate) const FILE_CHUNK_BYTES: usize = 45 * 1024;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -51,7 +50,6 @@ pub(crate) struct Post {
     pub(crate) place: Place,
     pub(crate) text: String,
     pub(crate) files: Vec<FileHeader>,
-    // Whether the files an agent sends come back whole or only by name.
     pub(crate) contents: bool,
 }
 
@@ -84,7 +82,6 @@ pub(crate) enum Line {
         agent: String,
         call: serde_json::Value,
     },
-    // With contents, FileChunk lines for each file in turn follow this one.
     Message(Message),
     Ended {
         outcome: Outcome,

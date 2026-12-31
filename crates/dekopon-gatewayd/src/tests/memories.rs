@@ -34,7 +34,6 @@ fn stored(name: &'static str, schema: &str) -> Stored {
     }
 }
 
-// Every memory is open to the first speaker and to nobody else.
 fn memories(directory: &Path, words: &[&str], stored: Vec<Stored>) -> BrokerFixture {
     serve(directory, words, stored, |mut stdout, printed| {
         std::thread::spawn(move || stdout.write_all(printed.as_bytes()).unwrap());

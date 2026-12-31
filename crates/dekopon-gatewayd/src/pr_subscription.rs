@@ -957,7 +957,6 @@ impl Subscription {
         if excess == 0 {
             return false;
         }
-        // A closing has already retired its link, and each verdict needs a run for delivery authorization.
         let ready = news.iter().rposition(|event| event.checked);
         let passive = excess.min(self.quotes.len());
         self.quotes.drain(..passive);

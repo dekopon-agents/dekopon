@@ -375,9 +375,8 @@ async fn the_chart_sample_gateway_passes_check_and_opens_its_state_on_the_claim(
         None,
     );
 
-    // `check` never opens the store; a start does, then stops at the absent broker. Starting reads
-    // the credentials the sample names, so the pretend chat and a variable that is
-    // always set stand in.
+    // `check` never opens the store, so this starts the gateway, which opens it and then stops at
+    // the absent broker.
     let mut document: serde_json::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&config).expect("read fixture"))
             .expect("the sample is a mapping");

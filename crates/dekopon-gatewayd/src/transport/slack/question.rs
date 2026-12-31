@@ -93,7 +93,6 @@ pub(super) enum State {
     },
     // Stopped while its post was on its way or unconfirmed: whoever sent it, or the next press, edits the message.
     Stopped,
-    // Stopped while its choice was on its way: only `settle_answer` may close it, or the choice's turn would start.
     AnswerStopped,
     Closed,
 }
@@ -391,7 +390,6 @@ impl SlackReplier {
             room: task.room,
             private_follow: task.private_follow,
         });
-        // A turn and the jobs it started can each ask about the same message.
         let source = format!(
             "{message_ts}:{}",
             self.questions_asked.fetch_add(1, Ordering::Relaxed)
@@ -422,8 +420,8 @@ impl SlackReplier {
         self.questions
             .lock()
             .insert(key.clone(), State::Posting { task, stop });
-        // A stop ends only the waits between tries: a try already on its way may reach Slack with
-        // live buttons, so it is followed to its end and the closed entry has it edited.
+        // A stop ends only the waits between tries, because a try already on its way may reach
+        // Slack with live buttons and must be followed to its end.
         let posted = self
             .post_message(channel_id, &body, &stopped, None, None)
             .await;
@@ -680,8 +678,6 @@ impl SlackReplier {
         })
     }
 
-    // The buttons outlive this process, so a turn that starts before Slack has taken them away
-    // could be started again after a restart.
     pub(crate) async fn show_answer(
         &self,
         key: String,

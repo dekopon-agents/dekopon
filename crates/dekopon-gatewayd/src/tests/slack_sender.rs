@@ -257,7 +257,6 @@ async fn replay(
                 message.addressed,
                 Some(index == 1 && sender.principal == ALICE.principal)
             );
-            // A line that is there when the first turn starts would be heard in it.
             yield_until("the turn before has its answer", || {
                 models.requests() == 2 * index
             })
@@ -722,7 +721,6 @@ async fn a_slow_slack_lookup_cannot_bind_a_message_or_reaction_to_a_new_invitati
             Arc::new(BTreeMap::from([(TRANSPORT.into(), transport.driver())])),
         );
         let mut sessions = tokio::task::JoinSet::new();
-        // Slack's second copy of a reaction is read again, and the gate knows the first one's time.
         let read: &[usize] = if reaction { &[0, 0, 1] } else { &[0, 1] };
         for &waiting in read {
             let event = tokio::time::timeout(Duration::from_secs(5), transport.next())

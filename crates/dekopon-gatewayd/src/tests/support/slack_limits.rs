@@ -89,7 +89,6 @@ fn block_table(block: &Value) -> TableSize {
 
 fn markdown_tables(text: &str) -> Vec<TableSize> {
     let mut tables = Vec::new();
-    // A quoted pipe occupies one character inside a cell.
     let text = text.replace(r"\|", "│");
     let mut lines = text.lines().map(str::trim).peekable();
     while let Some(line) = lines.next() {

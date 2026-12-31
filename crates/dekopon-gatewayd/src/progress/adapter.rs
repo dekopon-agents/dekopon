@@ -412,14 +412,13 @@ impl ProgressSink for ProgressAdapter {
             self.counters.steers.fetch_add(1, Ordering::Relaxed);
             self.text.send_modify(StreamedText::restart);
         }
-        // The next words start the text again: a retry and a switch keep the step's number.
+        // A retry or model switch restarts the text without changing the step number.
         if matches!(
             event,
             ProgressEvent::Steered { .. } | ProgressEvent::RetryAnswered
         ) {
             self.step.store(NO_STEP, Ordering::Relaxed);
         }
-        // Text that led to a command was not the answer, so the message it was written in goes.
         if self.counters.live_answer
             && let ProgressEvent::Answered { tool_calls, .. } = event
             && tool_calls > 0

@@ -29,9 +29,7 @@ pub(super) enum Manner<'a> {
 pub(super) enum Retry {
     Never,
     Throttled,
-    // For a new message: also after a connection that never opened.
     Post,
-    // Only for a call that is harmless to repeat.
     ThrottledOrUnclear,
 }
 
@@ -41,7 +39,6 @@ pub(super) struct Call<'a, 'r> {
     pub(super) manner: Manner<'a>,
     pub(super) max_bytes: usize,
     pub(super) rate_limit_wait: Option<&'a mut Duration>,
-    // Kept current at every await, for a caller whose deadline may drop the call.
     pub(super) sending: Option<&'a mut Sending<'r>>,
 }
 
@@ -292,7 +289,6 @@ impl Pauses {
                 Tried::Throttled(self.begin(method, &answer))
             }
             Ok(answer) => judge(answer, max_bytes).await,
-            // Only a connection that never opened proves Slack never saw the request.
             Err(error) if error.is_connect() => Tried::Unconnected(request_failed(error)),
             Err(error) => Tried::Unclear(request_failed(error)),
         }

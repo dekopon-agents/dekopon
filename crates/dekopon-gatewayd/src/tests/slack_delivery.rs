@@ -511,7 +511,6 @@ async fn a_lost_question_is_quoted_only_to_a_turn_that_shares_its_history() {
                 conversation_id: first.conversation.key(),
             });
             let mut second = owned_slack_message("second question", false);
-            // Without memory each speaker has their own conversation, so the same person returns.
             if !matches!(remembered, Remembered::Nothing) {
                 second.subject = dekopon_core::AttestedSubject::one(
                     "drn:slack:user:t0123abc:u8xyz".parse().expect("subject"),
@@ -548,7 +547,6 @@ async fn a_lost_question_is_quoted_only_to_a_turn_that_shares_its_history() {
                 )
             };
             let prompt = models.prompt(1);
-            // The journal gives another grant neither the history nor its notice.
             let told = !matches!((remembered, same_grants), (Remembered::Journal, false));
             assert_eq!(
                 prompt.last().unwrap().1.contains(&notice),

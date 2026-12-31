@@ -51,8 +51,6 @@ async fn a_native_stop_wins_the_race_and_suppresses_the_answer_and_journals_the_
             .running,
         CancelOutcome::Cancelled
     );
-    // A second cancel attempt while the first is still draining must be a no-op, or the policy
-    // would write the stopped reply twice.
     assert_eq!(
         runner
             .gate

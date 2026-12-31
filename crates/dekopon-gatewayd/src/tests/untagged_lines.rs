@@ -41,7 +41,6 @@ impl Place {
         event
     }
 
-    // `at` is the post's place in time, so a list of them reads like the thread.
     fn says(self, at: usize, user: &str, text: &str) -> Value {
         let ts = format!("1700000000.{:06}", at + 1);
         events_envelope(&ts, self.post(user, &ts, Some(ROOT), text))
@@ -85,7 +84,6 @@ struct Chat {
 }
 
 impl Chat {
-    // The agent runs `follow stay` in its first turn, which takes the script's first two answers.
     async fn followed(
         place: Place,
         frames: impl IntoIterator<Item = Value>,
@@ -264,7 +262,6 @@ impl Chat {
         self.runner.gate.untagged_for_test()
     }
 
-    // The posts a room's record names beside its lead.
     fn room_posts(&self, lead: &str) -> Vec<String> {
         std::fs::read_dir(self._directory.path().join("journal/reviewer"))
             .unwrap()
@@ -282,7 +279,6 @@ impl Chat {
             .collect()
     }
 
-    // Who the broker was asked about since the last call.
     fn speakers(&mut self) -> Vec<Subject> {
         std::iter::from_fn(|| self.observed.try_recv().ok())
             .filter_map(|request| {

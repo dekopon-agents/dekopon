@@ -88,7 +88,6 @@ pub(crate) struct Gateway {
     pub(crate) after_input: std::collections::VecDeque<tokio::sync::oneshot::Receiver<()>>,
 }
 
-// Each in-flight ticket keeps its store row pending until this chat can admit the continuation first.
 struct DiscordRecovery {
     line: Arc<transport::marks::Line>,
     wakes: Vec<wake::Delivery>,
@@ -142,7 +141,7 @@ impl StopEffects {
         }
         let write = offload(move || {
             drop(self.retired);
-            // A queued request has no turn file. Its read-back mark must survive a kill at commit.
+            // A queued request has no turn file, so its read-back mark must survive a kill at commit.
             if let Some(marks) = self.waiting {
                 match marks.flush() {
                     Ok(()) | Err(StoreFailed) => {}
@@ -189,7 +188,6 @@ impl Stopped {
             && (!self.dropped.is_empty() || !self.jobs.is_empty() || self.questions != 0)
     }
 
-    // A closed question already says so where it was asked.
     fn answer_under(self) -> Option<InboundMessage> {
         let job = self.jobs.into_iter().next_back();
         self.dropped
@@ -198,7 +196,6 @@ impl Stopped {
             .or_else(|| job.map(jobs::StoppedJob::into_message))
     }
 
-    // A cancelled turn says so in its own thread, so only the other threads need a line.
     fn by_thread(self) -> Option<(String, Vec<InboundMessage>)> {
         const SHOWN: usize = 5;
         let mut quiet = BTreeMap::new();
@@ -270,7 +267,6 @@ impl Stopped {
     }
 }
 
-// Aborting a turn at the deadline only tells its thread to stop, so the thread needs time to end.
 const THREAD_EXIT_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn observe_tick(result: Result<wake::TickEnd, tokio::task::JoinError>) -> Option<wake::Delivery> {
@@ -322,7 +318,6 @@ async fn drain_sessions(
     controls: &mut JoinSet<()>,
 ) {
     while let Some(result) = ticks.join_next().await {
-        // The store keeps a fired wake pending and offers it again at the next start.
         drop(observe_tick(result));
     }
     while let Some(result) = sessions.join_next().await {
@@ -1016,14 +1011,12 @@ impl Gateway {
                 Some(ended) = controls.join_next(), if !controls.is_empty() => {
                     observe_session(ended);
                 },
-                // A session settles its wake, which can move the next wake deadline.
                 Some(ended) = sessions.join_next(), if !sessions.is_empty() => {
                     observe_session(ended);
                 },
                 Some(ended) = choices.join_next(), if !choices.is_empty() => {
                     self.settle_choice(&mut sessions, &mut controls, ended);
                 },
-                // take_due holds the state lock across its commit, so even next_at must wait.
                 Some(store) = async {
                     let store = self.runner.offers()?;
                     let at = store.next_at()?;
@@ -1040,7 +1033,6 @@ impl Gateway {
                     wake_query = None;
                     let (store, due) = match result {
                         Ok(Ok(batch)) => batch,
-                        // The store has sent the cause to the higher-priority fatal watch.
                         Ok(Err(crate::store::StoreFailed)) => continue,
                         Err(error) => {
                             outcome = ServeOutcome::WakeQueryFailed(error.into());
@@ -1087,7 +1079,6 @@ impl Gateway {
                             }).expect("the transport is waiting for its probe");
                         }
                         TransportEvent::Connected { name, identity } => {
-                            // READY establishes which chats the session gate must hold for history.
                             if let Some(turns) = discord.remove(&name) {
                                 for (message, ticket) in turns {
                                     let channel = message.conversation.api_channel(ChatTransportKind::Discord).to_owned();
@@ -1261,10 +1252,8 @@ impl Gateway {
         if marks.is_empty() {
             return Ok(());
         }
-        // Queue every driver before waiting so a timeout leaves all final writes under the old lock.
         let checkpoint = offload(move || {
             for chat in marks {
-                // The first write failure sends its cause to the fatal watch and disables further writes.
                 if let Err(StoreFailed) = chat.flush() {
                     break;
                 }
@@ -1452,9 +1441,9 @@ impl Gateway {
         mut message: InboundMessage,
         withdrew: bool,
     ) {
-        // Checked before the route lookup and the addressed filter: a reload can unroute a conversation
-        // whose person still owns jobs, and a channel stop word like the bot mention plus stop would
-        // otherwise be dropped as unaddressed; only this sender's running or pending work may be stopped.
+        // Checked before the route lookup and the addressed filter, so neither a reload that
+        // unrouted the conversation nor a stop word that reads as unaddressed keeps a person from
+        // stopping their own work.
         let generation = self.active.load();
         let route = generation.routes.route(&message);
         let stop = self.stop_word(&generation, &message);
@@ -1567,7 +1556,6 @@ impl Gateway {
             session::record_admission(&message, "ignored", 0, Some("trigger-removed"));
             return;
         }
-        // In its own thread a person's untagged reply is a request, followed or not.
         let own_thread = !message.is_slack_group_dm()
             && message
                 .thread_continuation
@@ -1735,7 +1723,6 @@ impl Gateway {
         self.say(tasks, &transport, vec![line], effects, || {});
     }
 
-    // One stop takes one permit whatever it ended, so a nearly full pool still tells every thread.
     fn say(
         &self,
         tasks: &mut JoinSet<()>,
@@ -1879,7 +1866,6 @@ impl Gateway {
         }
     }
 
-    // A thumbs-down that found no follow still keeps the answer that is on its way from starting one.
     pub(crate) fn thumbs_down(
         &self,
         stops: &mut JoinSet<()>,
@@ -2100,7 +2086,6 @@ impl Gateway {
                         return;
                     }
                     if let Some(turn) = turn {
-                        // A turn dropped with its task drops the ticket, which answers GitHub.
                         drop(turn.send((message, ticket)));
                     } else {
                         session::record_admission(&message, "followed", 0, None);
@@ -2198,7 +2183,6 @@ impl Gateway {
         ));
     }
 
-    // Starts a turn in each chat where an untagged line has waited long enough and can have a place.
     pub(crate) fn start_untagged(&self, sessions: &mut JoinSet<()>, now: tokio::time::Instant) {
         for ready in self.runner.gate.ready_untagged(now) {
             if self.runner.follow.as_ref().is_some_and(|table| {
@@ -2513,7 +2497,6 @@ fn trigger_removed(route: &crate::routes::BoundRoute, message: &InboundMessage) 
     message.trigger_instructions.is_some() && route.trigger.is_none()
 }
 
-// A reload may have stopped listing what a waiting message was admitted for.
 fn current_route<'a>(
     generation: &'a ServingGeneration,
     message: &mut InboundMessage,
@@ -2899,7 +2882,6 @@ impl ReloadState {
             store.expire_absent_mail(SystemTime::now(), |address| serving.has_mailbox(address))
         });
         match expiring.await {
-            // The store reports its own failure.
             Ok(Ok(()) | Err(StoreFailed)) => {}
             Err(error) => dekopon_core::warn_event!(
                 event: "gateway_mail_expiry_task_failed",

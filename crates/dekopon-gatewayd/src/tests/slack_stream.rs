@@ -104,7 +104,6 @@ impl Turn {
         });
     }
 
-    // Writes the pieces one at a time and waits for Slack to be sent each.
     async fn write_all(&self, slack: &ScriptedSlack, step: u32, pieces: &[String]) {
         for (index, piece) in pieces.iter().enumerate() {
             self.write(step, piece);
@@ -157,7 +156,6 @@ fn words(prefix: &str, count: usize) -> String {
         .join(" ")
 }
 
-// Pieces cut inside words and right before spaces, the way a model's deltas fall.
 fn pieces(count: usize, chars: usize) -> Vec<String> {
     let text = words("w", count * chars / 5 + 1);
     let cut: Vec<char> = text.chars().take(count * chars).collect();
@@ -620,7 +618,6 @@ async fn a_stop_before_the_whole_answer_is_posted_leaves_the_text_that_was_showi
                 reply.text.push_str(&format!("\n\n{table}\n"));
                 partial.trim_end()
             }
-            // Closing the stream showed the last words before Slack refused the edit.
             Left::LastEditRefused => &written,
             Left::StreamClosed => {
                 reply.text.push_str(" and words nobody has seen");
@@ -1372,7 +1369,6 @@ async fn a_turn_that_breaks_off_keeps_its_text_when_no_stream_opened() {
         assert_eq!(last["text"], format!("{text}\n\n{line}"), "{thread:?}");
     }
 
-    // Text that may only have led up to a command, or that did, is not kept.
     for led_to_a_command in [false, true] {
         let slack = ScriptedSlack::start(|method, _| match method {
             "chat.startStream" => Reply::Refused("missing_scope"),
@@ -2030,8 +2026,6 @@ async fn only_a_turn_somebody_addressed_streams() {
     }
 }
 
-// The first model sends `line` and drops the connection `drops` times; every other call answers,
-// and ends its answer only once Slack is showing it.
 fn serve_models(
     slack: &ScriptedSlack,
     line: String,
@@ -2083,7 +2077,6 @@ async fn a_call_that_breaks_off_is_asked_again_only_below_the_length_slack_shows
     let answer = words("w", 60);
     let line = "I will check all the tests now";
     assert_eq!(line.chars().count(), 30);
-    // Two bytes a character, and past 200 characters when the tries are added up.
     let longest_unseen = "\u{e9}".repeat(199);
     for (line, drops, calls) in [
         (line, 1, &["first", "first"][..]),

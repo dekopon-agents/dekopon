@@ -20,7 +20,6 @@ fn text(text: &str) -> MailText {
     text.to_owned().try_into().unwrap()
 }
 
-/// `u1` and `u3` are two accounts of alice, `u2` is bob, and `u4` is carol, who may not read mail.
 fn broker(directory: &Path) -> (BrokerFixture, ResolvedBroker) {
     let fixture = BrokerFixture::scripted(directory, |request, _| {
         let BrokerRequest::Capabilities {
@@ -53,7 +52,6 @@ fn broker(directory: &Path) -> (BrokerFixture, ResolvedBroker) {
     (fixture, resolved)
 }
 
-// A message without a file: history keeps only the authored words of a turn that listed files.
 fn plain_message(user: &str, id: &str, text: &str) -> InboundMessage {
     let mut inbound = room_message(user, id, ROOT, text);
     inbound.assets = Vec::new();

@@ -68,8 +68,6 @@ impl Attachment {
     }
 }
 impl State {
-    // The oldest go first, but never the one just written nor what a running turn or its command
-    // still needs.
     fn trim(&mut self, written: u64) {
         let mut count = self.messages.len();
         let mut bytes: usize = self.messages.values().map(Row::bytes).sum();
@@ -96,7 +94,6 @@ struct Row {
     message: Message,
     state: MessageState,
     steps: Option<Sender<Step, Refuse>>,
-    // Owes something while a turn or a command still works on the post this is or answers.
     asked: Weak<()>,
 }
 impl Row {
@@ -367,7 +364,6 @@ impl Server {
     pub(crate) fn agents(&self) -> Vec<String> {
         self.0.state.lock().attachments.keys().cloned().collect()
     }
-    // The gateway drops a message that mentions no agent, except in a direct message.
     pub(crate) fn addressed(&self, container: &Container, text: &str) -> Vec<String> {
         let mut agents = self.agents();
         agents.retain(|agent| {
@@ -420,7 +416,6 @@ impl Server {
             }
         }
     }
-    // What agents have completed in answer to a post since `after`, oldest first.
     pub(crate) fn answers(&self, asked: &str, after: u64) -> Vec<(u64, Message)> {
         let mut answers: Vec<_> = self
             .0
@@ -513,7 +508,6 @@ impl Server {
                         return Err(PostError::Full);
                     }
                 }
-                // What a turn already answers is taken to the end.
                 Publication::Progress | Publication::Final => {}
             }
             let asked = answers
@@ -613,7 +607,6 @@ impl Server {
             .find(|file| file.id == id)
             .cloned()
     }
-    // A file lives as long as a message that carries it.
     pub(crate) fn new_files(&self, files: Vec<(String, String, Vec<u8>)>) -> Vec<Arc<File>> {
         let mut state = self.0.state.lock();
         files

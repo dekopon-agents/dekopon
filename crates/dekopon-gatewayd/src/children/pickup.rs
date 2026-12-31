@@ -680,7 +680,8 @@ impl Histories {
         if turn.room.set(Arc::from(room)).is_err() {
             return;
         }
-        // Each turn allocates its own stem, even when several turns share a journal.
+        // Compared by pointer, because several turns can share a journal but each allocates its own
+        // stem.
         let ids: Vec<_> = records
             .iter()
             .filter_map(|(id, record)| {

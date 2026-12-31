@@ -945,7 +945,6 @@ impl Retention {
         self.collect()
     }
 
-    // A conversation absent from the map was not read, so its references and bindings stay.
     pub(crate) fn reconcile_conversations(
         &mut self,
         conversations: HashMap<String, HashSet<ChatFile>>,
@@ -981,7 +980,6 @@ impl Retention {
         });
         self.collect()?;
         if starting {
-            // The journal must recover committed pending bindings before crash leftovers are swept.
             if let Some(dir) = &self.dir {
                 for entry in fs::read_dir(dir.join("blobs"))? {
                     let path = entry?.path();

@@ -243,8 +243,6 @@ async fn process(state: &StateData, request: Request, received: &tracing::Span) 
         arrival: None,
         tracking: crate::message_status::Tracking::watched(TurnWatch { answer, held }, None),
     })));
-    // The turn is stopped if this request is answered at the limit, and also if its connection
-    // goes away first (the client left, or the listener's deadline cut it).
     let mut unanswered = StopUnanswered(Some(state));
     match tokio::time::timeout(state.limit, ended).await {
         Ok(Ok(end)) => {
@@ -379,7 +377,6 @@ struct CheckDriver;
 #[async_trait]
 impl ChatDriver for CheckDriver {
     fn attachments_per_reply(&self) -> dekopon_agent::attachment::AttachmentLimit {
-        // The caller learns only whether the turn finished, so a send would reach no one.
         dekopon_agent::attachment::AttachmentLimit::NONE
     }
 

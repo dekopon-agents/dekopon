@@ -86,7 +86,6 @@ impl RoomMessage {
                 .is_some_and(|line| line.ends_with(Self::UNREGISTERED))
     }
 
-    // The record holds the words of each of these, or an answer that read them.
     pub(crate) fn posts(&self) -> impl Iterator<Item = &String> {
         std::iter::once(&self.message_id).chain(&self.others)
     }

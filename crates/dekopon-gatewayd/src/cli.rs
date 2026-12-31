@@ -426,8 +426,6 @@ fn dns_name(value: &str, limit: usize, dots: bool) -> Result<String, String> {
                 .chars()
                 .all(|character| alphanumeric(character) || character == '-')
     };
-    // Each dot-separated label is validated separately to match the API server's own per-label
-    // regex, and this check runs before the credential the name labels is ever printed.
     let valid = if dots {
         value.split('.').all(label)
     } else {

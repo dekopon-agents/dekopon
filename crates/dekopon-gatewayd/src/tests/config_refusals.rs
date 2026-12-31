@@ -254,8 +254,6 @@ async fn invalid_configurations_fail_closed_at_startup() {
         json!({"/routes/~1fauxlack~1dev~1dm/providerAttachments": {"maxPerReply": 0}}),
         json!({"/routes/~1fauxlack~1dev~1dm/chatAssetInputs": ["Not A Capability"]}),
         json!({"/routes/~1fauxlack~1dev~1dm/conversation": {"kind": ["semaphore"]}}),
-        // Serde's internally tagged unit variants silently accept and discard extra keys, so a
-        // channel field beside directMessage would decode cleanly while being ignored.
         json!({"/routes/~1fauxlack~1dev~1dm/conversation": {"kind": ["directMessage"], "channel": "c0123abc"}}),
         json!({"/routes/~1fauxlack~1dev~1dm/conversation": {"kind": "channel"}}),
         json!({"/transports/0/liveness": {"conversations": {"channelish": {"stream": true}}}}),
@@ -325,8 +323,6 @@ async fn invalid_configurations_fail_closed_at_startup() {
         (json!({"/transports": []}), |problem| {
             matches!(problem, ConfigProblem::NoTransports)
         }),
-        // A secret placed where a variable name belongs is read as an unset variable name,
-        // hiding a plaintext credential inside the config file.
         (
             json!({"/transports": [{"name": "dev", "kind": "telegramLongPoll",
             "botTokenEnv": "12345:AAH-actual-secret-value"}]}),
@@ -347,8 +343,6 @@ async fn invalid_configurations_fail_closed_at_startup() {
             "botTokenEnv": "DEKOPON_GATEWAYD_DISCORD_BOT_TOKEN", "endpoint": "https://discord.evil.test"}]}),
             |problem| matches!(problem, ConfigProblem::UnsupportedEndpoint { .. }),
         ),
-        // URL userinfo can make an authority read as loopback while the socket actually
-        // connects elsewhere.
         (
             json!({"/transports": [{"name": "dev", "kind": "slackSocketMode",
             "appTokenEnv": "DEKOPON_GATEWAYD_SLACK_APP_TOKEN", "botTokenEnv": "DEKOPON_GATEWAYD_SLACK_BOT_TOKEN",
@@ -434,8 +428,6 @@ async fn an_oversized_configuration_is_refused_before_it_is_parsed() {
 
 #[tokio::test]
 async fn a_group_writable_configuration_is_refused() {
-    // A group-writable config file lets another user redirect which agents chat messages reach, the
-    // same trust violation as rewriting broker policy.
     let directory = temporary();
     let path = directory.path().join("dekopon-gatewayd.json");
     fs::write(

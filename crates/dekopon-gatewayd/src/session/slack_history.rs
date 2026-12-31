@@ -68,7 +68,6 @@ pub(super) fn unregistered(message: &InboundMessage, cap: usize) -> String {
     );
     let (text, files) = match &message.slack_room_text {
         Some(SlackRoomText::Authored(text)) => (text, message.assets.as_slice()),
-        // Forwarded files share the post's inventory, so only a plain post can name its own.
         Some(SlackRoomText::WithPreview(text)) => (text, &[][..]),
         None => return String::new(),
     };
@@ -100,7 +99,6 @@ pub(super) async fn record_refusal(
     message: &InboundMessage,
     participant: Option<&SessionParticipant>,
 ) {
-    // Only a refused post is kept. Nobody posted a wake's words, or a job's.
     if message.message_id.native_id().is_none() {
         return;
     }
@@ -289,7 +287,6 @@ pub(super) async fn keep_reply(
     reply: Option<&str>,
 ) {
     if opens_private_room(route, room.message, deferred) && room.participant.is_some() {
-        // A follow this turn started makes the thread a room, whose journal never saw this turn.
         let said = match deferred.opening.take() {
             Some(turn) => Said::Turn(turn),
             None => Said::Posts {
@@ -299,7 +296,6 @@ pub(super) async fn keep_reply(
         record_message(runner, route, room, previews, said, reply).await;
         return;
     }
-    // A notice that is offered again would be taken for a duplicate of its own record.
     if reply.is_none() && room.message.message_id.is_reoffered() {
         return;
     }
@@ -557,7 +553,6 @@ pub(super) async fn scan_moves<'a>(
     })
 }
 
-// A marker that fails for a reason that may pass is left for the next turn's scan.
 pub(super) async fn carry_moves(
     recall: &Recall<'_>,
     window: MemoryWindow,
@@ -732,7 +727,6 @@ impl Lineage<'_> {
             let copied = (|| {
                 let (mut total, mut corrupt) = (journal::records::Adopted::default(), 0_usize);
                 for (from, into) in pairs {
-                    // A record keeps milliseconds, so one completed in the marker's millisecond stays.
                     let adopted = journal.adopt(
                         &from,
                         &into,
@@ -855,7 +849,6 @@ fn pool_failed(reason: &str, detail: &str, retry: bool) -> Option<&'static str> 
     (!retry).then_some("failed")
 }
 
-// A code Slack documents names the class; any other text Slack sent shows only its length.
 fn transport_reason(error: &TransportError) -> std::borrow::Cow<'_, str> {
     if let TransportError::Service { code } = error {
         code.logged()

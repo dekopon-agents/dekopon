@@ -942,7 +942,6 @@ async fn the_commands_in_the_help_and_the_readme_run_as_printed_on_the_sample_se
         let mut shell = Command::new("sh");
         shell
             .arg("-c")
-            // The test names its gateway, because the machine may run others.
             .arg(format!(
                 "'{}' fauxlack post --socket '{}' {example}",
                 binary.display(),
@@ -1139,7 +1138,6 @@ async fn files_a_running_turn_needs_are_kept_and_more_than_fit_are_refused_until
         .spawn()
         .expect("the command starts");
     hold.wait_until_entered().await;
-    // The turn alone keeps the file once its command is gone.
     asked.kill().expect("the command is killed");
     asked.wait().expect("the command is reaped");
     let refused = run(&fixture, &post("bob", "gteam")).await;

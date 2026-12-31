@@ -11,7 +11,6 @@ enum End {
     Stop,
 }
 
-// What a kill leaves on the disk.
 fn copy(from: &Path, to: &Path) {
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -35,7 +34,6 @@ fn open_with(
     models: Arc<dyn ModelFactory>,
     scripted: Vec<(&'static str, ResponseEnvelope)>,
 ) -> Room {
-    // A socket that a stopped gateway's broker still holds.
     let socket = directory.path().join("broker.sock");
     if socket.exists() {
         fs::remove_file(&socket).unwrap();
@@ -54,7 +52,6 @@ fn running(directory: &Path) -> Vec<String> {
     running_rows(directory).into_values().collect()
 }
 
-// A turn whose first command ran and whose second model call was open when the gateway ended.
 struct Working {
     room: Room,
     serving: Serving,

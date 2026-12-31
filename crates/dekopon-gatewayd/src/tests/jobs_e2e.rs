@@ -59,7 +59,6 @@ impl NestedRun {
                 .read_frame::<RequestEnvelope>(frame)
                 .await
                 .expect("request");
-            // Holding the passed descriptors open would keep stdout alive after cancellation.
             drop(descriptors);
             (stream, request.request)
         }
@@ -121,7 +120,6 @@ async fn parked_nested_broker(
             "child Invoke must close at deadline"
         );
         drop(stdout);
-        // The upcall owner may answer after child cancellation, or close at the same deadline.
         drop(parent.read_frame::<RequestEnvelope>(frame).await);
     });
     (broker, observed, server)

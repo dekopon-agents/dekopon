@@ -387,7 +387,7 @@ pub(crate) fn at_boot(
         admitted: Box::new(move |call| store.call_admitted(call).map_err(|StoreFailed| Unsaved)),
         settled: Box::new(move |row, at, tokens| {
             match settling.call_settled(row, at, tokens) {
-                // The store has already sent a failure's cause to the watch that stops the gateway.
+                // Logging here would report the same store failure twice.
                 Ok(()) | Err(StoreFailed) => {}
             }
         }),

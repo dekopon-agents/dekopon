@@ -20,9 +20,7 @@ const HELP: &str = " `memory --help` shows how to read one.";
 const MORE_BYTES: usize = "\n99999 more".len();
 const KEY_CHARS: usize = 200;
 const CUT: &str = " [cut]";
-// A later reader of a room's history isn't the person a listing was for.
 const SHOWN: &str = "[gateway: Shown with the message above, for the person who sent it.]\n";
-// Below this a memory's share holds no useful key, so its database isn't opened.
 const KEYS_BYTES: usize = 32;
 
 pub(super) fn recorded(listing: &str) -> String {
@@ -106,7 +104,6 @@ pub(super) async fn listing(
     (!prompt.is_empty()).then_some(prompt)
 }
 
-// Names come first: a long list drops what each memory holds before it drops a name.
 fn heads(open: &[OpenMemory], room: usize) -> Vec<String> {
     let names = open
         .iter()

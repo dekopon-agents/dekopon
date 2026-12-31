@@ -40,7 +40,6 @@ pub(crate) struct Deferred {
     pub pins: Vec<(TurnId, PinLine)>,
     pub choice: Option<(TurnId, ChoiceLine)>,
     pub record: Option<PostReply>,
-    // The turn as a thread's shared history keeps it, when its follow makes the thread a room.
     pub opening: Option<CapturedTurn>,
     pub memories: Option<String>,
 }

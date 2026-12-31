@@ -19,7 +19,6 @@ pub(crate) enum Due {
 }
 
 impl Due {
-    // Only where a line starts a turn at once is its sender told that it was too much.
     fn refusal(self, message: &InboundMessage) -> Option<InputRefusal> {
         match self {
             Self::AtOnce | Self::Catchup => message.refusal(),
@@ -43,7 +42,6 @@ impl Due {
         key: &str,
         message: &InboundMessage,
     ) -> Option<u64> {
-        // A follow may begin during a slow lookup, after somebody wrote the line.
         let active = || table.ticket(key, SystemTime::now()).invitation();
         match self {
             Self::Catchup if message.transport_kind == ChatTransportKind::Discord => {
@@ -68,7 +66,6 @@ pub(crate) enum Hearing<T> {
     Line(T),
 }
 
-// A question can be asked, a reminder set, and a request can wait, from before its private thread was followed.
 pub(crate) fn join_followed_room(
     table: Option<&FollowTable>,
     route: &BoundRoute,
@@ -105,7 +102,6 @@ fn listen(message: &mut InboundMessage, id: String, invitation: u64) {
     message.message_id = MessageId::Follow(id, invitation);
 }
 
-// A turn takes every line that waited when it began, and later ones only along with a request.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Rest {
     Waiting,
@@ -151,7 +147,6 @@ impl FollowUp {
             }
     }
 
-    // It is received now, since a line that nobody listens to leaves no record.
     fn listen(&mut self, invitation: u64, depth: usize) {
         let Some(id) = self.message.message_id.native_id().map(str::to_owned) else {
             return;
@@ -168,7 +163,6 @@ impl FollowUp {
         self.plan = Plan::request(&self.route, &mut self.message);
     }
 
-    // In a Slack thread a running turn takes its speaker's next lines at once.
     pub(super) fn waits_for_quiet(&self, now: tokio::time::Instant) -> bool {
         self.due > now && self.message.transport_kind != ChatTransportKind::Slack
     }
@@ -205,7 +199,6 @@ impl FollowUp {
     }
 }
 
-// A late preview is as quiet as the post it was withdrawn with.
 fn drop_lines(lines: Vec<FollowUp>, reason: &'static str) {
     let mut undecided = false;
     for line in lines {
@@ -228,8 +221,6 @@ impl Running {
         }
     }
 
-    // After a reload the turn can belong to another agent than the follow a line waited on. A turn
-    // that began before its private thread was followed keeps no history of what others say.
     pub(super) fn overhears(&self, line: &FollowUp) -> bool {
         self.hears_untagged()
             && line.followed()
@@ -258,7 +249,6 @@ impl Running {
         }
     }
 
-    // None until the broker has said who a line's speaker is, which a room's history needs.
     pub(super) fn introduction(&self, line: &FollowUp) -> Option<Introduction> {
         match &self.introductions {
             Some(known) => known.get(line.message.subject.name()).cloned(),
@@ -566,8 +556,8 @@ pub(crate) fn run_overheard(
 }
 
 impl SessionGate {
-    // The one place that decides whether anybody listens to an untagged line, under the lock that a
-    // turn needs to end, so a line never falls between the turn's end and its follow.
+    // Decided under the lock that a turn needs to end, so a line never falls between the turn's end
+    // and its follow.
     fn overhear(
         &self,
         route: &BoundRoute,
@@ -661,8 +651,7 @@ impl SessionGate {
         }
     }
 
-    // The stop takes this from the turns and the requests before it ends the follow, and the follow
-    // starts under the same lock, so a stop finds either the one or the other.
+    // A follow starts under the same lock, so a stop finds either the bid or the follow.
     pub(crate) fn stop_bids(
         &self,
         (transport, kind): (&str, ChatTransportKind),
@@ -896,7 +885,6 @@ impl Listening {
         heard
     }
 
-    // A line whose speaker the broker couldn't be asked about stays in the queue.
     async fn introduced<T>(&self, lines: Lines, take: impl FnOnce(&mut Mailbox) -> T) -> Option<T> {
         let mut unanswered = BTreeSet::new();
         loop {

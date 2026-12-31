@@ -280,7 +280,6 @@ impl Past {
         })
     }
 
-    // A thread that began after the workspace was emptied has no history to correct.
     pub(crate) fn untold<'a>(
         &self,
         retired: &'a [RetiredWorkspace],

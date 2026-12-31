@@ -365,7 +365,6 @@ async fn post(args: &FauxlackPostArgs) -> Result<u8, ClientError> {
     }
     let text = match args.message.as_deref() {
         Some(message) if message != "-" => message.to_owned(),
-        // Without a person or a place the gateway only lists them, so no text is waited for.
         None if !args.files.is_empty() || args.from.is_none() || args.place.place.is_none() => {
             String::new()
         }
@@ -381,7 +380,6 @@ async fn post(args: &FauxlackPostArgs) -> Result<u8, ClientError> {
         files: headers(&attachments),
         contents: out.is_some(),
     });
-    // A gateway that hung up may have said why first, so a failed write leaves the reading be.
     let sent = write(&mut writer, &request, attachments).await?;
     // Until the whole message is sent no turn exists, and Ctrl-C needs only to end this process.
     let mut interrupts = signal(SignalKind::interrupt()).map_err(ClientError::Interrupts)?;
@@ -565,7 +563,6 @@ impl<'a> Lines<'a> {
         Ok(())
     }
 
-    // The bytes of a file that cannot be kept are still read, so the lines after them are too.
     async fn save(
         &mut self,
         out: &Path,

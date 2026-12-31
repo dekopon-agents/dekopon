@@ -1,6 +1,5 @@
 use super::*;
 
-/// A chat transport whose reply panics, so the progress worker dies before it answers.
 struct PanickingDriver;
 
 #[async_trait]
@@ -323,7 +322,6 @@ async fn only_provider_policy_errors_get_the_declined_reply_without_retry() {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "/v1/chat/completions");
         if let Some(diagnostic) = body["error"]["message"].as_str() {
-            // The provider's words can echo the prompt, so the log names their length and status.
             let logged = format!("HTTP {status}: [{} bytes of remote text]", diagnostic.len());
             assert!(
                 capture.records().iter().any(|record| {

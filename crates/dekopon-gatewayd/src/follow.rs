@@ -62,7 +62,6 @@ impl Arrival for Overheard<'_> {
 }
 
 pub(crate) fn beside_its_files(post: &InboundMessage, text: &str) -> String {
-    // The files come first because a long post is cut at its end.
     let mut lines: Vec<_> = post
         .assets
         .iter()
@@ -143,7 +142,6 @@ struct Leaving {
 }
 
 enum Save {
-    // Dropping the sender wakes the turns that wait for the save.
     Running(watch::Sender<()>),
     Failed,
 }
@@ -251,7 +249,6 @@ impl Inviter {
         }
     }
 
-    // A stop ends the follow unless it came before this.
     const fn since(self) -> Option<tokio::time::Instant> {
         match self {
             Self::Agent { asked_at, .. } => asked_at,
@@ -1863,7 +1860,6 @@ mod tests {
                 "/slack/dev/channel".parse().unwrap(),
             )),
         );
-        // A reply from the provider for this explicit request is still in flight.
         let target = invoker.leave_target();
         table.leave(&key).unwrap();
         assert!(matches!(

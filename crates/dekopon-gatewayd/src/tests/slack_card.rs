@@ -509,7 +509,6 @@ async fn a_throttled_post_is_tried_again_but_one_that_may_have_landed_is_not() {
     }
 }
 
-// Lets a throttled call reach the mock, then waits Slack's pause out.
 async fn wait_out(slack: &ScriptedSlack, method: &str, calls: usize) {
     slack.reached(method, calls).await;
     settle().await;
@@ -518,7 +517,6 @@ async fn wait_out(slack: &ScriptedSlack, method: &str, calls: usize) {
 
 #[tokio::test]
 async fn a_card_slack_is_throttling_when_the_job_ends_still_lands_above_the_answer() {
-    // The post Slack throttles, before the job ends or as it does.
     for (steps, throttled, noticed_first) in
         [(2, 1, true), (2, 1, false), (51, 1, false), (51, 2, false)]
     {

@@ -1544,7 +1544,8 @@ fn decode_from(path: Option<&Path>, document: &[u8]) -> Result<GatewaydConfig, C
     if let Ok(mapping) = &mapping {
         check_route_shape(mapping).map_err(decode_error)?;
     }
-    // Keep typed diagnostics first, then catch duplicate keys that BTreeMap accepts but the serving digest refuses.
+    // Parsed a second time because a `BTreeMap` field accepts duplicate keys that the serving
+    // digest refuses.
     let config = serde_yaml::from_slice(document).map_err(decode_error)?;
     mapping.map_err(decode_error)?;
     Ok(config)

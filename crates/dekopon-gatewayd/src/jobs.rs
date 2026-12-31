@@ -174,7 +174,6 @@ enum Report {
     Owed,
     WithScript,
     WithModel,
-    // That turn can still be refused, and then the report is owed again.
     WithTurn,
 }
 
@@ -227,7 +226,6 @@ impl StoppedJob {
 #[derive(Clone)]
 enum TellTo {
     Conversation(ConversationKey),
-    // Anyone may stop a followed chat, so whoever speaks there next hears of it.
     Chat(String),
 }
 
@@ -358,7 +356,6 @@ impl Row {
         if self.stop_running(Stop::Cancelled, children, retired) {
             return Some(Caught::Running);
         }
-        // The store may not hold this job's notice yet, so `announce` reads the stop here.
         self.report.is_owed().then(|| {
             self.report = Report::NotOwed;
             if let Some(file) = self.file.take() {
@@ -623,7 +620,6 @@ impl Jobs {
         reason = "owner: Jobs; the condvar needs its raw mutex; bound: every wait is wait_for a WAIT_SLICE, re-checking cancellation and the deadline"
     )]
     pub(crate) fn new(maximum: usize, thread_owner: Arc<crate::threads::Owner>) -> Self {
-        // Every running job can have a question and then its result waiting.
         let (notices, receiver) =
             dekopon_concurrency::Queue::refusing("jobs.notices", maximum.saturating_mul(2));
         Self {
@@ -717,7 +713,6 @@ impl Jobs {
         table.sealed.then_some(JobRefusal::Off)
     }
 
-    // Held while the job's process starts, which is before anyone can see the job.
     fn reserve(&self, starter: &Starter<'_>, owner: &JobOwner) -> Result<Slot, JobRefusal> {
         if let Some(refusal) = Self::refusal(&self.table.lock(), starter, owner) {
             return Err(refusal);
@@ -1209,7 +1204,6 @@ impl Jobs {
             untold.jobs.extend(row.untold(caught, Some(key)));
         }
         drop(table);
-        // The person's own stop runs first and names a finished job to their next turn only.
         for (id, job) in self.untold_stops.lock().iter_mut() {
             if invited.contains(id) {
                 job.to = TellTo::Chat(key.to_owned());
@@ -1263,7 +1257,6 @@ impl Jobs {
                     was_ending,
                     anchor: row.anchor.clone(),
                 }),
-                // The person's line counts it only if the store holds its notice.
                 Caught::Unreported => {}
             }
             untold.jobs.extend(row.untold(caught, None));
@@ -1853,7 +1846,6 @@ impl FinishedJob {
             .map(|(id, script)| crate::gateway::stop::job_name(id, script));
         if let MessageId::Job { receipt, ended, .. } = &mut message.message_id {
             *receipt = notice;
-            // A room knows a notice offered again by this time.
             *ended = self.ended;
         }
         self.withdrawal.covers(&mut message);

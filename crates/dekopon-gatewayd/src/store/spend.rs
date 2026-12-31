@@ -20,7 +20,6 @@ impl DurableStore {
         let now = metering.now();
         let mut connection = self.connection.lock();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // The meters charge a call when it settles, so a call the last process left open settles now.
         transaction.execute(
             "UPDATE budgeted_calls SET settled_ms = max(admitted_ms, ?1), tokens = estimate
              WHERE settled_ms IS NULL",

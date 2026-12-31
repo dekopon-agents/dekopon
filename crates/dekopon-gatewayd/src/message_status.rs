@@ -121,7 +121,6 @@ impl Tracking {
     }
 
     pub(crate) async fn checkpoint(&self) -> Result<(), crate::store::StoreFailed> {
-        // One write saves every mark.
         if let Some(line) = self.lines().first() {
             line.checkpoint().await?;
         }

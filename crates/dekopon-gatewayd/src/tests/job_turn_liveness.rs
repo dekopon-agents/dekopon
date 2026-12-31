@@ -34,7 +34,6 @@ struct Served {
 }
 
 impl Served {
-    // The second turn waits after its first tool call, so a test can look at the chat while it works.
     async fn new(
         transport: Value,
         starter: Starter,
@@ -117,14 +116,12 @@ impl Served {
             Starter::SubagentQuestion => {
                 let job = crate::calls::Caller::Job(dekopon_process::JobId::new(1));
                 let (asker, subagent) = crate::children::tests::attached(&self.runner.jobs, job);
-                // Its question is withdrawn once it ends.
                 self.subagent = Some(Box::new(subagent));
                 let asker = asker.subagent().unwrap();
                 let asked = self
                     .runner
                     .jobs
                     .ask(asker, "which release?".into(), None, None);
-                // The first turn can still be giving up its place, and then the question waits for it.
                 assert_ne!(asked.unwrap().await.unwrap(), crate::jobs::Landed::NextStep);
             }
         }

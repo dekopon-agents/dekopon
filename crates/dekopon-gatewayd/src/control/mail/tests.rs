@@ -455,7 +455,6 @@ async fn a_reload_gives_and_takes_addresses_at_once_and_mail_outlives_its_agents
     let bobs = "newcomer@bob";
     assert_eq!(send(bobs, "early").await, no_agent_at(bobs));
 
-    // Only the broker's settings change here.
     reconcile_to_observe(&mut gateway, &mut broker).await;
     assert_eq!(send(bobs, "before").await, stored_for(bobs));
 

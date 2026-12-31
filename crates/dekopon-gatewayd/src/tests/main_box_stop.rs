@@ -534,7 +534,6 @@ async fn a_choice_pressed_while_a_turn_runs_does_not_start_after_the_stop() {
     );
 }
 
-// Nothing runs the job, so once stopped it stays ending for as long as the test holds it.
 fn held_job(runner: &SessionRunner) -> crate::jobs::Admitted {
     let started = direct(ALICE, FIRST, FIRST, "start a job");
     runner

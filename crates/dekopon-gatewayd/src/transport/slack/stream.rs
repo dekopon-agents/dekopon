@@ -151,7 +151,6 @@ impl SlackReplier {
         !reply.text.trim().is_empty() && posts.fits_a_share()
     }
 
-    // `chat.update` takes the blocks an answer is posted with, so the two look the same.
     pub(crate) async fn finish_stream(
         &self,
         message: &MessageRef,
@@ -168,7 +167,6 @@ impl SlackReplier {
         self.end_call("chat.update", &body).await.map(|_| ())
     }
 
-    // Nothing when Slack refuses the edit, so that the caller posts the text as a new message.
     pub(super) async fn replace_kept(
         &self,
         message: &MessageRef,
@@ -219,7 +217,6 @@ impl SlackReplier {
         }
     }
 
-    // The removal goes on by itself, and the receiver says when it is over.
     pub(crate) fn withdraw_stream(
         &self,
         message: &MessageRef,
@@ -270,7 +267,6 @@ impl SlackReplier {
             .is_ok_and(|key| self.working_threads.lock().get(&key).is_some())
     }
 
-    // The end of an answer waits out a 429, since a second message would show the text twice.
     async fn end_call(&self, method: &str, body: &Value) -> Result<Value, StreamFailure> {
         let never = CancelSignal::never();
         self.stream_call(Call::waiting(method, &never, Retry::Throttled), body)
@@ -321,7 +317,6 @@ fn update_body(message: &MessageRef, text: &str, blocks: Value) -> Result<Value,
     Ok(body)
 }
 
-// The key the agent status is kept under.
 fn working_key(target: &LivenessTarget) -> Result<String, TransportError> {
     let LivenessTarget::Slack {
         channel_id,

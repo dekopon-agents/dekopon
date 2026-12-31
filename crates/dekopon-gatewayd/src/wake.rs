@@ -485,7 +485,6 @@ impl Anchor {
         let Some(room_text) = room_text else {
             return message;
         };
-        // Admission asks whether the thread is followed now; it may not have been when this was set.
         InboundMessage {
             slack_private_follow: false,
             liveness: None,
@@ -1456,7 +1455,6 @@ pub(crate) fn finding_text(kind: ChatTransportKind, note: &str, output: &str) ->
         ChatTransportKind::Slack | ChatTransportKind::Fauxlack => without_slack_tags(output),
         // Telegram notifies whoever a plain @name names; a word joiner after the @ breaks the name.
         ChatTransportKind::Telegram => output.replace('@', "@\u{2060}"),
-        // Discord posts go out with every mention off, and the others read none in a text.
         ChatTransportKind::Discord
         | ChatTransportKind::Whatsapp
         | ChatTransportKind::Github
@@ -1500,7 +1498,6 @@ pub(crate) fn late_note(due: Option<CameDue>, now: SystemTime) -> String {
 
 const ITS_NOTE: &str = " Your note from when it was scheduled:]\n";
 
-// The first line of a reminder whose last run a restart cut, which the chat's history now holds.
 pub(crate) fn due_again(id: WakeId, text: &str) -> Option<String> {
     use crate::pr_subscription::{NEWS, NEWS_NOTE, SETTER_NOTE};
     let opens = |kind: &str, note: &str| {

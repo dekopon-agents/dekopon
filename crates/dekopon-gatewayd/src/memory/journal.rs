@@ -379,7 +379,6 @@ impl Journal {
         .map(|(journal, _boot)| journal)
     }
 
-    // Tasks are built from the files the expiry and cap rewrites leave, so none names a moved id.
     pub fn boot(
         dir: &Path,
         limits: Limits,
@@ -455,7 +454,6 @@ impl Journal {
         if ids.is_empty() {
             return;
         }
-        // On first use the rewrite has already committed, so reconstruct its prior references.
         if self.markers.lock().is_none() {
             match self.read_markers() {
                 Ok(mut markers) => {
@@ -543,7 +541,6 @@ impl Journal {
         Ok(())
     }
 
-    // The newest Slack history read for group-move markers, so each marker is carried once.
     pub(crate) fn moved_through(&self, stem: &str) -> Result<Option<String>, JournalError> {
         match fs::read(self.dir.join(format!("{stem}.{MOVED_EXTENSION}"))) {
             Ok(bytes) => match serde_json::from_slice::<MovedThrough>(&bytes) {
@@ -613,7 +610,6 @@ impl Journal {
         let horizon_ms = now_ms.saturating_sub(duration_millis(window.forget_after));
         let age_horizon_ms = now_ms.saturating_sub(duration_millis(self.age_for(stem)));
         let media_horizon_ms = now_ms.saturating_sub(duration_millis(WHATSAPP_MEDIA_LIFETIME));
-        // One record past twice the window lets projection see the count that forces a repack.
         let limit = NonZeroUsize::new(window.limits.max_turns.saturating_mul(2).saturating_add(1))
             .unwrap_or(NonZeroUsize::MIN);
         let mut snapshot = match File::open(self.path(stem)) {
@@ -646,8 +642,6 @@ impl Journal {
             let notice = header.next_notice.as_ref()?;
             current(header).then(|| notice.clone())
         });
-        // A merged room keeps message order, not completion order, so an expired record can sit
-        // between current ones.
         let newest = snapshot.records.last().filter(|head| current(&head.header));
         let (assets, next_asset_id) = newest.map_or((Vec::new(), 1), |newest| {
             let assets = newest
@@ -842,7 +836,6 @@ impl Journal {
         }
     }
 
-    // Records are matched by turn, which a rewrite never changes, not by their renumbered ids.
     pub(crate) fn forget(
         &self,
         stem: &str,
@@ -893,7 +886,6 @@ impl Journal {
         Ok(())
     }
 
-    // Each rewrite that commits hands its replacement to `requeue` before the next can fail.
     fn enforce_agent_cap(
         &self,
         agent: &str,
@@ -1005,7 +997,6 @@ impl Journal {
         self.sweep(now, true, &mut AssetSync::new(self), &mut retired)
     }
 
-    // Follow markers expire by their lifecycle deadline, not the journal window's file mtime.
     fn sweep(
         &self,
         now: SystemTime,

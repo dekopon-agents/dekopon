@@ -329,7 +329,6 @@ impl Children {
             .system_instructions(route.instructions.clone());
         let skills = Arc::clone(&route.skills);
         let agent = route.agent.clone();
-        // The child's model call names the parent's conversation, so the thread's cost includes it.
         let mut options = CompletionOptions::default().with_live_text(LiveText::Hidden);
         if let Some(chat) = parent.claim.as_ref().and_then(|claim| claim.scope.as_ref()) {
             options = options.with_session(
@@ -2113,7 +2112,6 @@ pub(crate) mod tests {
         let parent = fixture.call(&parent);
         let config = parent.origin.route.mounted["local-qwen"].clone();
         let ticket = fixture.owner.reserve(&fixture.threads).ok().unwrap();
-        // So little time is left that the call after the command is the closing one.
         let running = Subagent::start(
             "local-qwen",
             std::time::Instant::now() + Duration::from_secs(30),

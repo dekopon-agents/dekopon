@@ -326,8 +326,8 @@ impl ConfiguredModels {
         if let Some(credential) = cached {
             return Ok(credential);
         }
-        // Opened outside the lock; if two models race to open the same file, the first instance
-        // wins and is the one handed to every later model.
+        // Opened outside the lock, so two models can race to open a file, and every later model
+        // must be handed the instance that won.
         let opened = Arc::new(chatgpt::CredentialFile::open(&path).map_err(AuthError::Credential)?);
         let mut credentials = self.chatgpt_credentials.lock();
         Ok(Arc::clone(credentials.entry(path).or_insert(opened)))
@@ -607,7 +607,6 @@ impl Mailbox {
                 || self.active.iter().any(|running| running.matches(message)))
     }
 
-    // Every turn this message must wait for has posted its reply and is only saving its memory.
     fn saving(&self, route: &BoundRoute, message: &InboundMessage) -> bool {
         self.active
             .iter()
@@ -615,7 +614,6 @@ impl Mailbox {
             .all(|running| running.place.is_none())
     }
 
-    // Untagged lines have a limit of their own, so they never take a request's place.
     fn requests(&self) -> impl Iterator<Item = &FollowUp> {
         let mut with_untagged = false;
         self.line.iter().filter(move |queued| {
@@ -783,7 +781,6 @@ impl Mailbox {
         }
         self.line.retain_mut(|part| {
             let withdrawn = match part.plan.voice {
-                // Its message is a copy of the turn's opening, which can be a stopped job's question.
                 Voice::Mail => false,
                 Voice::Said(_) | Voice::Result | Voice::Fact => part.message.message_id.withdrawn(),
             };
@@ -874,8 +871,8 @@ impl Attendance {
     }
 }
 
-// A turn keeps the greatest of its requests' bids, so after a stop only a later tag gives it back
-// the right to start a follow.
+// The order matters: a turn keeps the greatest of its requests' bids, so after a stop only a later
+// tag gives it back the right to start a follow.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Bid {
     Nothing,
@@ -1064,7 +1061,6 @@ impl Running {
                 && self.participation == TurnParticipation::of(&part.message);
             let post = part.plan.post();
             let untagged = part.untagged();
-            // A request passes the untagged lines before it, because the turn it joins takes them.
             let behind = post && (held || (untagged && held_untagged));
             let early = untagged && (!self.hears_untagged() || part.waits_for_quiet(now));
             let choice = match &part.plan.lands {
@@ -1210,7 +1206,6 @@ pub(crate) struct FollowUp {
 }
 
 impl FollowUp {
-    // An answer to a question and a reaction are a person's request, though neither is their words.
     fn asker(&self) -> Option<&Subject> {
         self.plan.asks_for().or_else(|| {
             (self.plan.starts().is_some() && Attendance::of(&self.message) == Attendance::Person)
@@ -1531,7 +1526,6 @@ impl SessionGate {
         let takes_place = takes_a_waiting_place(&message) && !refusable;
         let blocked = mailbox.blocks(route, &message);
         let joins = line.holds(&key, &message);
-        // The store offers a delivery with a ticket again, so it never also waits in line.
         let offered_again = !receipts.deliveries.is_empty();
         let untagged = Attendance::of(&message) == Attendance::Followed;
         let deferring = message.tracking.waits_for_catchup();
@@ -1824,7 +1818,6 @@ impl SessionGate {
                         ended = true;
                         stopped.push(queued);
                     }
-                    // Nobody asked for an answer to an untagged line, so it is dropped on purpose.
                     Attendance::Followed | Attendance::Undecided => {
                         ended = true;
                         queued.message.tracking.finished(TurnEnd {
@@ -1977,7 +1970,6 @@ impl Mailbox {
         let mut withdrawn = Vec::new();
         let mut goes = false;
         for (index, entry) in std::mem::take(&mut self.line).into_iter().enumerate() {
-            // What rides with a post goes or stays with it.
             if entry.scope != JoinScope::WithPost {
                 goes = takes(index, &entry);
             }
@@ -2018,7 +2010,6 @@ impl Mailbox {
                     && running.cancellation.source()
                         == Some(CancelSource::User { via: request.via })
                 {
-                    // The stream already owns this Stop, and a later request can be waiting behind its edit.
                     outcome.running = outcome.running.max(result);
                     return;
                 }
@@ -2287,7 +2278,6 @@ impl SessionGate {
             };
             ready.extend(self.seat(mailbox, (key, index), (route, evidence), place));
         }
-        // A request that waits elsewhere gets a free place before an untagged line does.
         drop(held);
         line.serve(holders, &self.permits);
         let Some(Holder::Session(mailbox)) = holders.get_mut(key) else {
@@ -2810,8 +2800,6 @@ impl PendingNotice {
         }
     }
 
-    // The conversation's key outlives a change of speaker or grants, so the question's words go only
-    // to a turn that shares the history they were asked in.
     fn told_to(&self, access: &AssetAccess) -> PreviousTurn {
         match &self.quoting {
             Some((asked_in, quoting)) if asked_in.shares_history_with(access) => quoting.clone(),
@@ -2862,7 +2850,8 @@ impl SessionRunner {
         stop: &CancelRequest,
         saving: &watch::Sender<()>,
     ) -> Option<crate::jobs::UntoldStops> {
-        // The invitation goes first: once it's gone its turns start no more jobs, so the jobs found next are all of them.
+        // The invitation goes first, because once it is gone its turns start no more jobs and the
+        // jobs found next are all of them.
         if !table.suspend_invitation_at(key, invitation, stopped_at) {
             return None;
         }
@@ -3453,7 +3442,6 @@ struct Admitting {
     notice: Option<crate::jobs::Notice>,
 }
 
-// The store keeps a fired wake pending, so the next start gives it a whole turn instead of one the stop can cut.
 fn withholds(runner: &SessionRunner, message: &InboundMessage) -> bool {
     if let MessageId::Job { id, .. } = message.message_id {
         return runner
@@ -4218,6 +4206,7 @@ impl SessionSteers {
         })
     }
 
+    // A line that joined is in the turn's file before the chat's mark moves past it.
     fn keep(&self, before: usize, shown: &[Shown]) {
         let took: Vec<_> = self
             .raw_texts
@@ -4958,12 +4947,8 @@ async fn session_turn(
             message.conversation.thread.clone(),
         );
     }
-    // Same-sender steers use this leg; other senders and wakes open their own follow-up leg.
     let granted = leg.granted();
     let personal_grant = GrantDigest::of(&granted);
-    // Removing the entry, not just refusing further calls, matters because a revoked subject's
-    // exchange left resident for its idle timeout would hold exactly the text the revocation was
-    // about.
     if shared_room && leg.participant().is_none() {
         slack_history::record_refusal(runner, route, &key, message, None).await;
         return Ended {
@@ -5049,9 +5034,8 @@ async fn session_turn(
     let granted = space_grants.map_or(granted, |grants| {
         grants.iter().map(ToString::to_string).collect()
     });
-    // A chat thread becomes a continuation surface only after this exact sender's fresh broker
-    // grant succeeds; merely mentioning the bot or putting coordinates in model text cannot claim
-    // one. An untagged line starts a turn only because the chat is followed, so it claims nothing.
+    // Claimed only after the broker has just granted this exact sender, so mentioning the bot or
+    // putting coordinates in model text cannot claim a thread.
     if !is_follow && message.comment.is_none() {
         claim_thread_ownership(runner, route, message).await;
     }
@@ -5103,7 +5087,6 @@ async fn session_turn(
     } else {
         route.memory.window()
     };
-    // The room scopes both replay and record tools. The live leg still belongs to the sender.
     let room = room_message.as_ref().map(|_| room_key.clone());
     let journal_key = room.as_ref().unwrap_or(&key);
     let memory_stem = journal_key.journal_stem();
@@ -5374,7 +5357,6 @@ async fn session_turn(
             | PreviousTurn::Unconfirmed { .. },
         )) => (None, answer),
     };
-    // A running gateway holds the same files in the store and in the last record, so only one is told.
     let previous_files = runner
         .assets
         .take_undelivered_files(&asset_access)
@@ -5400,7 +5382,6 @@ async fn session_turn(
         .iter()
         .filter_map(|(_, notice)| render_notice(notice))
         .reduce(join);
-    // A turn stopped before its first request leaves the stopped jobs for the next one to tell.
     let mut stopped_jobs = (!cancellation.signal().is_cancelled())
         .then(|| {
             let chat = route.follow_key(&message.conversation);
@@ -5485,7 +5466,6 @@ async fn session_turn(
     } else {
         None
     };
-    // The file list and speaker can cut more of the output than the notice did; a room replays that cut.
     let shown_notice = job.map(|job| {
         let metadata = crate::jobs::fit_notice(&mut text, &job.result);
         if let Some(clean) = &mut refused_request {
@@ -5503,7 +5483,6 @@ async fn session_turn(
     });
     let mut request_end = text.len();
     text.push_str(facts);
-    // Ahead of the person's words they would push the end of a long message past the inbound cut.
     if !job_notices.is_empty() {
         text.push_str("\n\n");
         text.push_str(&job_notices.join("\n"));
@@ -5558,7 +5537,6 @@ async fn session_turn(
             text.push_str(&note);
         }
     }
-    // Replay can reach a speaker whose grant doesn't cover the workspace, so its note is never stored.
     let live_note = (!live_notes.is_empty()).then(|| live_notes.join("\n"));
     let mail = mail::TurnMail::of(runner, route, &leg);
     if let Some(mail) = &mail
@@ -5670,8 +5648,8 @@ async fn session_turn(
         timeout: route.script_timeout,
         ..ShellLimits::default()
     };
-    // Built here per request rather than passed to the shared factory, so a cached client's cache
-    // key never gets baked in from the first conversation and silently mislabels every later one.
+    // Built for each request, because a cached client would keep the first conversation's cache key
+    // and mislabel every later one.
     let session_options = CompletionOptions::default().with_session(
         route.agent.clone(),
         session_conversation(&message.conversation, Some(&memory_stem)),
@@ -5696,7 +5674,6 @@ async fn session_turn(
             Some(crate::transport::slack::SlackTrigger::Message(_)) => true,
             Some(crate::transport::slack::SlackTrigger::ThumbsUp(_)) | None => false,
         };
-    // On Slack a turn nobody addressed answers whole.
     if driver.slack().is_some()
         && (reply_optional || unaddressed || message.message_id.is_from_job())
     {
@@ -5733,7 +5710,6 @@ async fn session_turn(
             Visibility::QuietFollowWork
         }
     } else if room_follow {
-        // Optional ambient replies must never expose speculative model deltas.
         settings.stream = false;
         Visibility::FollowActivity
     } else if is_follow || is_space_wake || repeating_check {
@@ -5741,7 +5717,6 @@ async fn session_turn(
         Visibility::Quiet
     } else {
         if subagent_asked {
-            // Streamed text would stay in the chat when the turn ends quietly.
             settings.stream = false;
         }
         Visibility::Normal
@@ -5802,7 +5777,6 @@ async fn session_turn(
     if let Some(note) = reminder {
         progress.remind(note);
     }
-    // A digest reply is posted as text alone, so its turn offers no attachment sends.
     let attachments = ReplyAttachments::new(
         if is_digest {
             dekopon_agent::attachment::AttachmentLimit::NONE
@@ -5861,8 +5835,6 @@ async fn session_turn(
         agent: route.agent.to_string(),
         max_steps: limits.max_steps,
     });
-    // The prompt loop and interpreter are synchronous and can block for a long time; running that
-    // on a runtime worker would stall every other session in the process.
     let blocking_span = span.clone();
     let prompt_cancellation = cancellation.clone();
     let accept_questions = driver.slack().is_some()
@@ -6063,7 +6035,6 @@ async fn session_turn(
         let who = arrivals::runs_as(route, message);
         memories = memories::listing(runner, runtime, who).await;
         deferred.memories = memories.as_deref().map(memories::recorded);
-        // Only a gateway that is shutting down leaves a command holding the leg.
         let Some(leg) = Arc::into_inner(leg) else {
             return Ended::failed("opening-task");
         };
@@ -6198,7 +6169,6 @@ async fn session_turn(
     let model_cancel = cancellation.model_watch();
     let listen_model = route.listen_model.clone();
     let listen_options = session_options.with_live_text(LiveText::Hidden);
-    // Steering interrupts the model watch; like a script, a listening call ends only on a stop.
     let listen_cancel = cancellation.signal().watch();
     let adapter = Arc::clone(&sink);
     let subscriber = tracing::dispatcher::get_default(Clone::clone);
@@ -6224,7 +6194,6 @@ async fn session_turn(
         let opening: Vec<_> = missed.map(|_| None).into_iter().chain(posts).collect();
         (source, opening)
     });
-    // GitHub's routes keep no history, and nobody could send an event again.
     let keeps_steps =
         memory_journal.is_some() || matches!(message.message_id, MessageId::Github(_));
     let kept = keeps_steps.then(|| running::History {
@@ -6945,7 +6914,6 @@ async fn session_turn(
                     Commit::Owned(turn.with_thread_root(thread_root))
                 }
             });
-            // The note isn't in the stored text, so an unfinished turn leaves no trace of it.
             let told = if finished && answer.is_some() {
                 retirements_told
             } else {
@@ -6995,7 +6963,6 @@ async fn session_turn(
                     let mut turn = captured.clone();
                     turn.original
                         .retain(|item| !matches!(item, dekopon_agent::memory::Item::Quote(_)));
-                    // What preceded this post is a fact about its speaker's grants, not a post.
                     let opening = std::iter::repeat_with(|| None)
                         .take(preceding)
                         .chain([Some((source.message_id, text))])
@@ -7221,7 +7188,6 @@ async fn session_turn(
                     );
                 }
             } else {
-                // No model saw the notices this turn took, so the next turn still needs them.
                 if let Some(files) = previous_files {
                     runner.assets.keep_undelivered_files(&steers.access, files);
                 }
@@ -7390,8 +7356,8 @@ async fn session_turn(
             Some(crate::follow::LeaveTarget::Invitation(None))
         )
     {
-        // There is no invitation to retire, but this sender can still continue without a
-        // mention. Revoke their claim before exposing an answer they can reply to.
+        // Revoked before the answer shows, because with no invitation to retire the sender could
+        // still reply to it without a mention.
         revoke_thread_ownership(runner, message).await;
     }
     let answered = matches!(terminal, Terminal::Answered(_));
@@ -7441,7 +7407,6 @@ async fn session_turn(
         .await;
     }
     settle_refused(runner, driver, endings.joined, refused.as_ref()).await;
-    // A stop or failure line that couldn't be posted leaves the notice its cause already saved.
     let notice = match &delivery.words {
         Words::Lost { answer, .. } => match asked {
             Some(question) => Some(PendingNotice::question(answer, &question, asked_in)),
@@ -7484,7 +7449,6 @@ async fn session_turn(
         deferred.follows.extend(followed);
     }
     let accepted = progress.accepted_text();
-    // The conversation keeps only the answer text the transport confirmed.
     let interrupted = !delivered && (answered || text_answer);
     let posts = progress.posted_text();
     let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
@@ -7514,7 +7478,6 @@ async fn session_turn(
     let model_away =
         !progress.model_answered() && outcome.as_ref().is_err_and(SessionError::model_unavailable);
     let reply_failure = delivery.failure();
-    // The turn's record saves the files this leaves undelivered.
     attachments.finish(match &outcome {
         Ok(_) => FilesOutcome::Tried(delivery.files),
         Err(_) => FilesOutcome::Abandoned,
@@ -7540,7 +7503,6 @@ async fn session_turn(
             },
         }
     };
-    // Every offer of a wake that reached neither its model nor its chat would add the note again.
     if (!unread && (!shared_room || disposition != DeliveryDisposition::Rejected))
         || resumed_with_input
     {
@@ -7646,8 +7608,6 @@ async fn session_turn(
             },
             failure: None,
             stopped_by: stopped.then(|| cancellation.source()).flatten(),
-            // A reply with no transport error behind it, such as a question with no thread to
-            // ask in, still names why the span is red.
             span_failure: reply_failure.or(turn_failure).or(Some("not-delivered")),
             deferred,
             delivery: disposition,
@@ -7885,7 +7845,6 @@ async fn settle_refused(
                     line: if said { WaitLine::Said } else { WaitLine::Owed },
                 }
             }
-            // The whole turn was too big; alone, this ending may fit.
             Some(Postponed::Ends(_)) | None => DeliveryDisposition::Rejected,
         };
         if let Ok(Err(crate::store::StoreFailed)) = offload(move || ticket.settle(delivery)).await {
@@ -8076,7 +8035,6 @@ async fn personal_settings(
     }
 }
 
-// Apart from the other saved settings, because a finished job's turn draws a card too.
 async fn saved_progress_detail(
     runner: &SessionRunner,
     route: &BoundRoute,
@@ -8091,7 +8049,6 @@ async fn saved_progress_detail(
     let agent = route.agent.clone();
     match offload(move || store.settings(owner, &agent)).await {
         Ok(Ok(overrides)) => overrides.progress_detail(),
-        // The store has already reported its failure, which stops the gateway.
         Ok(Err(crate::store::StoreFailed)) => None,
         Err(error) => {
             dekopon_core::warn_event!(
@@ -8124,7 +8081,6 @@ async fn claim_thread_ownership(
     }
 }
 
-// A leave ends continuation for every sender in the thread, so only a fresh mention wakes the agent.
 async fn release_thread_ownership(runner: &SessionRunner, message: &InboundMessage) {
     let Some(claim) = message.thread_claim() else {
         return;
