@@ -173,6 +173,12 @@ fn assert_footers(slack_http: &HttpMock) {
 async fn failover_stops_on_client_and_policy_errors_and_reports_only_the_last_cause() {
     for (status, body, expected, calls) in [
         (400, json!({}), FAILURE_REPLY, 1),
+        (
+            400,
+            json!({"error":{"code":"invalid_grant"}}),
+            FAILURE_REPLY,
+            1,
+        ),
         (401, json!({}), session::MODEL_AUTHENTICATION_REPLY, 1),
         (
             503,
@@ -281,6 +287,21 @@ async fn a_login_renewal_the_service_received_is_sent_once() {
         (cut_short.clone(), true, 1, "done"),
         (Vec::new(), false, 0, session::MODEL_PROVIDER_REPLY),
         (cut_short, false, 0, session::MODEL_PROVIDER_REPLY),
+        (
+            response(400, json!({"error":"invalid_grant"})),
+            true,
+            0,
+            session::MODEL_AUTHENTICATION_REPLY,
+        ),
+        (
+            response(
+                400,
+                json!({"error":"invalid_request","error_description":"invalid_grant"}),
+            ),
+            true,
+            0,
+            FAILURE_REPLY,
+        ),
         (
             response(401, json!({"error":"invalid_grant"})),
             true,

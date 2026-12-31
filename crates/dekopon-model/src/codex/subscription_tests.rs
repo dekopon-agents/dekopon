@@ -2,7 +2,7 @@ use std::{fs, io, ops::ControlFlow, path::Path, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dekopon_core::{Redacted, private_file::lock_path as credential_lock_path};
-use dekopon_model_auth::chatgpt::ChatGptEndpoints;
+use dekopon_model_auth::chatgpt::{ChatGptEndpoints, ChatGptError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -10,6 +10,7 @@ use tempfile::TempDir;
 use super::{CodexClient, replay_transcript, request_body_json};
 use crate::{
     control::TurnControl,
+    error::{AuthError, InferenceError},
     inference::{GenerateRequest, InferenceModel},
     mock::{MockResponse, MockServer},
     model::{CompletionOptions, ContentPart, ModelMessage, ModelTool},
@@ -956,7 +957,7 @@ async fn a_rotated_credential_completes_the_turn_when_the_write_fails() {
 async fn a_rejected_refresh_reports_the_oauth_error_code() {
     let server = MockServer::start(vec![MockResponse::failure(
         400,
-        json!({"error": "invalid_grant", "error_description": "refresh token is expired"}),
+        json!({"error": "invalid_grant", "error_description": "refresh token is expired: refresh-old"}),
     )]);
     let temp = TempDir::new().expect("temporary directory");
     let path = temp.path().join("auth.json");
@@ -982,12 +983,19 @@ async fn a_rejected_refresh_reports_the_oauth_error_code() {
     .await
     .expect_err("a rejected refresh must fail the turn");
 
-    assert!(
-        matches!(&error, crate::error::InferenceError::Provider(failure)
-        if failure.status == Some(400)
-            && failure.diagnostic.contains("invalid_grant")
-            && failure.diagnostic.contains("refresh token is expired"))
-    );
+    let InferenceError::Authentication(AuthError::Credential(ChatGptError::TokenRefused {
+        status: 400,
+        code,
+        detail,
+        ..
+    })) = &error
+    else {
+        panic!("expected a refused refresh grant")
+    };
+    assert_eq!(code.as_deref(), Some("invalid_grant"));
+    assert!(detail.contains("invalid_grant"));
+    assert!(detail.contains("refresh token is expired"));
+    assert!(!dekopon_core::cause_chain(&error).contains("refresh token is expired"));
     let message = error.to_string();
     assert!(
         !message.contains("refresh-old"),
