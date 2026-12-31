@@ -195,6 +195,8 @@ pub(crate) struct Window {
     bound: Unit,
     head: String,
     tail: String,
+    #[serde(skip)]
+    pub(crate) last_line: String,
     long: Option<u64>,
     stopped: String,
 }
@@ -206,10 +208,6 @@ pub struct NoRoom {
 }
 
 impl Window {
-    pub(crate) fn tail(&self) -> &str {
-        &self.tail
-    }
-
     pub(crate) fn new(
         strategy: Arc<Strategy>,
         total: Counts,
@@ -258,6 +256,7 @@ impl Window {
             bound,
             head: head.into(),
             tail: tail.into(),
+            last_line: String::new(),
             long,
             stopped: String::new(),
         }
