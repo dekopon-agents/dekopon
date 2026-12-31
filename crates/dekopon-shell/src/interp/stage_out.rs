@@ -209,7 +209,13 @@ impl StageOut {
         };
         let deferred = match mode {
             OutputMode::Lines if *sink == Sink::Diagnostics => {
-                !evaluator.stderr_flushes_before_close()
+                if let Some(capture) = evaluator.stderr_capture.last()
+                    && let Destination::Buffer(..) = capture.destination
+                {
+                    false
+                } else {
+                    evaluator.shared_stderr().is_none()
+                }
             }
             OutputMode::Lines => {
                 if let Sink::Buffer { name, .. } = sink

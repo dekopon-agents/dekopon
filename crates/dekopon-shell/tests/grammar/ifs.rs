@@ -318,13 +318,16 @@ fn lines_sent_to_stderr_keep_operand_order_in_a_separate_log_as_in_bash() {
         ] {
             let last = log.lines().last().unwrap();
             let expected = format!("{status}\n{last}\n{log}\n---\n{log}");
+            let pipeline = format!("echo result | {name} {args} {operands}");
+            let read = format!("tail -n 1 log | {normalize}; {normalize} log");
             for (open, close) in [("{", "}"), ("f() {", "}; f")] {
-                for (inner, outer) in [("", "2>log"), ("2>log", "")] {
-                    let script = format!(
-                        r#"{open} echo result | {name} {args} {operands} {inner} >&2; status=$?;
-                            echo "$status"; tail -n 1 log | {normalize}; {normalize} log;
-                        {close} {outer}; echo ---; {normalize} log"#
-                    );
+                let report = r#"status=$?; echo "$status""#;
+                for group in [
+                    format!("{open} {pipeline} >&2; {report}; {read}; {close} 2>log"),
+                    format!("{open} {pipeline} 2>log >&2; {report}; {read}; {close}"),
+                    format!("{{ {open} {pipeline} >&2; {report}; {close} | cat; {read}; }} 2>log"),
+                ] {
+                    let script = format!("{group}; echo ---; {normalize} log");
                     compare_result(&script, Diagnostics::Compare);
                     assert_eq!(output(&script), expected, "{script}");
                 }
@@ -335,10 +338,10 @@ fn lines_sent_to_stderr_keep_operand_order_in_a_separate_log_as_in_bash() {
 
 #[test]
 fn lines_sent_to_stderr_share_the_file_errors_budget_across_flushes() {
-    for redirect in [">log 2>&1", "2>log"] {
+    for (pipe, redirect) in [("", ">log 2>&1"), ("", "2>log"), (" | cat", "2>log")] {
         let result = run_with(
             &format!(
-                r"echo result >ok; {{ echo result | grep result - missing ok >&2; echo extra >&2; }} {redirect};
+                r"echo result >ok; {{ echo result | grep result - missing ok >&2{pipe}; echo extra >&2; }} {redirect};
                   sed 's/^grep: .*missing.*/missing/' log | tr '\n' ':'"
             ),
             Limits {

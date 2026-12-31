@@ -1451,10 +1451,6 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn stderr_flushes_before_close(&self) -> bool {
-        self.shared_stderr().is_some() || self.separate_stderr_log().is_some()
-    }
-
     fn flush_before_command(&mut self) -> Result<(), FatalError> {
         if let Some(capture) = self.separate_stderr_log()
             && (!capture.held.is_empty() || capture.omitted.bytes != 0)
@@ -2071,7 +2067,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn defer_pipeline_stderr(&mut self) -> bool {
-        if self.stderr_flushes_before_close() {
+        if self.shared_stderr().is_some() || self.separate_stderr_log().is_some() {
             return false;
         }
         self.stderr_capture
