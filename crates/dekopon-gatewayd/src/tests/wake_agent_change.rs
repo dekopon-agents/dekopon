@@ -354,7 +354,57 @@ async fn a_long_finding_is_one_message_under_another_agent_and_a_repeats_ending_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn only_a_settled_closing_post_ends_the_original_schedule() {
+    let Some((guard, logs, _)) = traces::capture() else {
+        return;
+    };
+    let watched = |store: &WakeStore| {
+        watch(store, "echo ready");
+    };
+    let pending = |store: &WakeStore| {
+        repeat(store);
+        owe(store);
+    };
+    let cases: [(Saved, &str, usize); 3] = [
+        (&repeat, "repeat", 0),
+        (&watched, "watch", 1),
+        (&pending, "repeat", 1),
+    ];
+    for (schedule, kind, refusals) in cases {
+        let directory = temporary();
+        save(directory.path(), schedule);
+        let broker = broker_back(directory.path(), Vec::new());
+        let document = routed_to(directory.path(), "planner");
+        let mut room = restart(directory, document, broker, &ModelScript::forbidden()).await;
+        let row = &wakes::stored_wakes(&room.store)[0];
+        room.chat.refusals.store(refusals, Ordering::SeqCst);
+        let serving = room.serve().await;
+        room.until(|| wakes::stored_wakes(&room.store).is_empty())
+            .await;
+        serving.stop().await;
+        assert_eq!(room.chat.posted().len(), 1);
+        let mut expected = vec![("created", None)];
+        let due = if let Some(pending) = row.get("pending") {
+            expected.push(("triggered", Some("due")));
+            &pending["due"]["atMs"]
+        } else {
+            &row["nextAtMs"]
+        };
+        expected.push(("ended", Some("agent-changed")));
+        let records = logs.history(kind, &expected);
+        assert_eq!(
+            traces::field(records.last().unwrap(), "wake.due_unix_ms"),
+            Some(&due.as_i64().unwrap().into())
+        );
+    }
+    guard.shutdown().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_ending_that_never_reached_the_chat_is_undone_when_its_agent_is_back() {
+    let Some((guard, logs, _)) = traces::capture() else {
+        return;
+    };
     let directory = temporary();
     save(directory.path(), |store| {
         watch(store, "exit 3");
@@ -379,6 +429,15 @@ async fn an_ending_that_never_reached_the_chat_is_undone_when_its_agent_is_back(
     let (_, fired) = models.prompt(0).pop().unwrap();
     assert!(fired.contains("exited 3"), "{fired}");
     serving.stop().await;
+    guard.shutdown().unwrap();
+    logs.history(
+        "watch",
+        &[
+            ("created", None),
+            ("triggered", Some("check-failed")),
+            ("started", None),
+        ],
+    );
 }
 
 fn writer_claim(request: RequestEnvelope, message: &InboundMessage) -> Attestation {

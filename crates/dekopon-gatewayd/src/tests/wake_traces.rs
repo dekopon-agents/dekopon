@@ -10,7 +10,7 @@ const OUTPUT: &str = "private-output-927";
 const SECOND: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Default)]
-struct Logs(Arc<Mutex<Vec<SdkLogRecord>>>);
+pub(super) struct Logs(Arc<Mutex<Vec<SdkLogRecord>>>);
 
 impl LogExporter for Logs {
     async fn export(&self, batch: LogBatch<'_>) -> opentelemetry_sdk::error::OTelSdkResult {
@@ -23,7 +23,7 @@ impl LogExporter for Logs {
     }
 }
 
-fn capture() -> Option<(dekopon_telemetry::TelemetryGuard, Logs, SpanSink)> {
+pub(super) fn capture() -> Option<(dekopon_telemetry::TelemetryGuard, Logs, SpanSink)> {
     const CHILD: &str = "DEKOPON_TEST_WAKE_SUBSCRIBER";
     if std::env::var_os(CHILD).is_none() {
         let output = Command::new(std::env::current_exe().unwrap())
@@ -57,14 +57,18 @@ fn capture() -> Option<(dekopon_telemetry::TelemetryGuard, Logs, SpanSink)> {
     Some((guard, logs, spans))
 }
 
-fn field<'a>(log: &'a SdkLogRecord, name: &str) -> Option<&'a AnyValue> {
+pub(super) fn field<'a>(log: &'a SdkLogRecord, name: &str) -> Option<&'a AnyValue> {
     log.attributes_iter()
         .find(|(key, _)| key.as_str() == name)
         .map(|(_, value)| value)
 }
 
 impl Logs {
-    fn history(&self, kind: &str, expected: &[(&str, Option<&str>)]) -> Vec<SdkLogRecord> {
+    pub(super) fn history(
+        &self,
+        kind: &str,
+        expected: &[(&str, Option<&str>)],
+    ) -> Vec<SdkLogRecord> {
         let records = std::mem::take(&mut *self.0.lock());
         assert_eq!(records.len(), expected.len(), "{records:?}");
         let scheduled = field(&records[0], "wake.schedule.trace_id").unwrap();
@@ -73,7 +77,7 @@ impl Logs {
             assert_eq!(field(record, "conversation.id"), Some(&"dev".into()));
             assert_eq!(field(record, "agent"), Some(&"reviewer".into()));
             assert_eq!(field(record, "wake.kind"), Some(&kind.to_owned().into()));
-            assert_eq!(field(record, "wake.id"), Some(&AnyValue::Int(1)));
+            assert_eq!(field(record, "wake.id"), Some(&"1".into()));
             assert_eq!(field(record, "wake.schedule.trace_id"), Some(scheduled));
             assert_eq!(
                 field(record, "wake.operation"),

@@ -81,19 +81,29 @@ pub(crate) enum Schedule {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TracedSchedule {
+    Once { due_ms: u64, late: bool },
+    Repeat { due_ms: u64 },
+    Watch { due_ms: u64 },
+}
+
 pub(super) struct WakeTrace {
     id: WakeId,
-    kind: &'static str,
+    schedule: TracedSchedule,
     parent: Option<TraceParent>,
     transport: TransportId,
     agent: AgentId,
     chat: Conversation,
-    due_ms: u64,
-    late: bool,
 }
 
 impl WakeTrace {
     pub(super) fn record(&self, operation: WakeOperation) {
+        let (kind, due_ms, late) = match self.schedule {
+            TracedSchedule::Once { due_ms, late } => ("once", due_ms, late),
+            TracedSchedule::Repeat { due_ms } => ("repeat", due_ms, false),
+            TracedSchedule::Watch { due_ms } => ("watch", due_ms, false),
+        };
         let reason = match operation {
             WakeOperation::Created | WakeOperation::Cancelled | WakeOperation::Started => None,
             WakeOperation::Waiting => Some("agent-disabled"),
@@ -108,11 +118,11 @@ impl WakeTrace {
             name: "gateway.wake.lifecycle",
             target: "dekopon_gatewayd::summary",
             {
-                wake.id = self.id.0,
-                wake.kind = self.kind,
+                wake.id = %self.id,
+                wake.kind = kind,
                 wake.operation = operation.as_str(),
-                wake.due_unix_ms = self.due_ms,
-                wake.late = self.late,
+                wake.due_unix_ms = due_ms,
+                wake.late = late,
                 wake.schedule.trace_id = self.parent.map(|p| tracing::field::display(p.trace())),
                 transport = self.transport.as_str(),
                 agent = %self.agent,
@@ -164,6 +174,7 @@ impl Pending {
         };
         Self {
             delivery: PendingDelivery {
+                closing_schedule: None,
                 ended_subscription: None,
                 cut: None,
                 text: fired_text(id, note, reason, output),
@@ -320,6 +331,7 @@ impl Wake {
             None => {
                 self.pending = Some(Pending {
                     delivery: PendingDelivery {
+                        closing_schedule: None,
                         ended_subscription: None,
                         cut: None,
                         text,
@@ -616,32 +628,50 @@ impl Wake {
     }
 
     fn trace(&self) -> Option<WakeTrace> {
-        let (kind, late) = match &self.kind {
-            WakeKind::Once(state) => ("once", *state == ReminderState::Late),
-            WakeKind::Repeat(_) => ("repeat", false),
-            WakeKind::Watch { probe, .. } => match probe.purpose {
-                WatchPurpose::Ordinary => ("watch", false),
-                WatchPurpose::Digest => return None,
-            },
-            WakeKind::Subscription(_) => return None,
-        };
         let due_ms = match &self.pending {
             Some(pending) => pending.delivery.due?.at_ms,
             None => millis(self.appointment().unwrap_or(self.next_at)),
         };
-        Some(WakeTrace {
+        let schedule = match &self.kind {
+            WakeKind::Once(state) => TracedSchedule::Once {
+                due_ms,
+                late: *state == ReminderState::Late,
+            },
+            WakeKind::Repeat(_) => TracedSchedule::Repeat { due_ms },
+            WakeKind::Watch { probe, .. } => match probe.purpose {
+                WatchPurpose::Ordinary => TracedSchedule::Watch { due_ms },
+                WatchPurpose::Digest => return None,
+            },
+            WakeKind::Subscription(_) => return None,
+        };
+        Some(self.trace_for(schedule))
+    }
+
+    fn trace_for(&self, schedule: TracedSchedule) -> WakeTrace {
+        WakeTrace {
             id: self.id,
-            kind,
+            schedule,
             parent: self.anchor.scheduled_in,
             transport: self.anchor.transport.clone(),
             agent: self.anchor.agent.clone(),
             chat: self.anchor.conversation.clone(),
-            late,
-            due_ms,
-        })
+        }
     }
 
     fn record_lifecycle(&self, operation: WakeOperation) {
+        if let Some(closing) = self
+            .pending
+            .as_ref()
+            .and_then(|p| p.delivery.closing_schedule)
+        {
+            let operation = if let WakeOperation::Fired = operation {
+                WakeOperation::Ended("agent-changed")
+            } else {
+                operation
+            };
+            self.trace_for(closing).record(operation);
+            return;
+        }
         if let Some(trace) = self.trace() {
             trace.record(operation);
             return;
@@ -847,11 +877,24 @@ impl WakeRow {
     pub(crate) fn under_another_agent(mut self) -> Option<Self> {
         let mut news = None;
         let mut ended_subscription = None;
+        let mut closing_schedule = None;
         let ended = match self.kind {
             WakeRowKind::Once { .. } => return Some(self),
             WakeRowKind::Watch(_) if self.pending.is_some() => return Some(self),
-            WakeRowKind::Watch(_) => "This watch has ended because this chat got another agent",
+            WakeRowKind::Watch(watch) => {
+                closing_schedule = Some(TracedSchedule::Watch {
+                    due_ms: self.next_at_ms.min(watch.until_ms),
+                });
+                "This watch has ended because this chat got another agent"
+            }
             WakeRowKind::Repeat(_) => {
+                closing_schedule = Some(TracedSchedule::Repeat {
+                    due_ms: self
+                        .pending
+                        .as_ref()
+                        .and_then(|p| p.due)
+                        .map_or(self.next_at_ms, |due| due.at_ms),
+                });
                 "This reminder repeated, and has ended because this chat got another agent"
             }
             WakeRowKind::Digest(_) => {
@@ -882,6 +925,7 @@ impl WakeRow {
             state: ReminderState::Scheduled,
         };
         self.pending = Some(PendingDelivery {
+            closing_schedule,
             ended_subscription,
             cut: None,
             text: post.clone(),
