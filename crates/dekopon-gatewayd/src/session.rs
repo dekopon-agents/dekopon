@@ -7046,6 +7046,40 @@ async fn session_turn(
         .await;
     }
 
+    let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
+    let with_posts = |mut captured: Option<dekopon_agent::prompt::CapturedTurn>,
+                      posts: Option<&str>| {
+        if journaled
+            && !shared_room
+            && let (Some(turn), Some(posts)) = (&mut captured, posts)
+        {
+            use dekopon_agent::memory::{Item, Kept};
+            let mut at = turn.original.len();
+            if outcome.is_ok() && matches!(turn.original.last(), Some(Item::Assistant(_))) {
+                at -= 1;
+            }
+            turn.original
+                .insert(at, Item::Assistant(Kept::new(posts, cap)));
+        }
+        captured
+    };
+    let keep_reply = async |deferred: &mut Deferred, reply: Option<&str>| {
+        slack_history::keep_reply(
+            runner,
+            route,
+            slack_history::Room {
+                key: &key,
+                message,
+                participant: participant.as_ref(),
+                posts: &steers.posts(),
+            },
+            deferred,
+            &previews,
+            reply,
+        )
+        .await;
+    };
+
     if matches!(
         &outcome,
         Ok(outcome) if outcome.disposition == ReplyDisposition::Suppress
@@ -7062,8 +7096,14 @@ async fn session_turn(
         )
         .await;
         let file = Arc::clone(&turn);
-        running::in_file(move || file.over(true, None, None)).await;
-        commit_turn(&mut deferred, captured, None);
+        let posts = progress.posted_text();
+        let said = posts.clone();
+        running::in_file(move || file.over(true, said, None)).await;
+        let posts = posts.as_deref();
+        commit_turn(&mut deferred, with_posts(captured, posts), posts);
+        if posts.is_some() {
+            keep_reply(&mut deferred, posts).await;
+        }
         return Ended {
             deferred,
             ..MessageOutcome::Declined.into()
@@ -7451,22 +7491,10 @@ async fn session_turn(
     let accepted = progress.accepted_text();
     let interrupted = !delivered && (answered || text_answer);
     let posts = progress.posted_text();
-    let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
     let captured = if interrupted {
         captured.map(|turn| stopped_record(turn, accepted.as_deref(), cap))
     } else {
-        captured.map(|mut turn| {
-            if !shared_room && let Some(posts) = &posts {
-                use dekopon_agent::memory::{Item, Kept};
-                let mut at = turn.original.len();
-                if outcome.is_ok() && matches!(turn.original.last(), Some(Item::Assistant(_))) {
-                    at -= 1;
-                }
-                turn.original
-                    .insert(at, Item::Assistant(Kept::new(posts, cap)));
-            }
-            turn
-        })
+        with_posts(captured, posts.as_deref())
     };
     let answer = match &outcome {
         Ok(_) if interrupted || text_answer || posts.is_some() => accepted.as_deref(),
@@ -7508,20 +7536,7 @@ async fn session_turn(
     {
         commit_turn(&mut deferred, captured, answer);
     }
-    slack_history::keep_reply(
-        runner,
-        route,
-        slack_history::Room {
-            key: &key,
-            message,
-            participant: participant.as_ref(),
-            posts: &steers.posts(),
-        },
-        &mut deferred,
-        &previews,
-        accepted.as_deref(),
-    )
-    .await;
+    keep_reply(&mut deferred, accepted.as_deref()).await;
     if delivered {
         let answered = completed_outcome.is_answer();
         if let Some((table, key, target)) = leave {

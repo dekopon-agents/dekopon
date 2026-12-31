@@ -1274,8 +1274,8 @@ pub(super) fn post_proposal(text: &str) -> ResponseEnvelope {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn four_slack_posts_precede_the_short_answer_with_or_without_native_status() {
-    for status in [false, true] {
+async fn four_slack_posts_are_remembered_with_or_without_a_final_answer() {
+    for (status, decline) in [(false, false), (true, false), (false, true)] {
         let directory = temporary();
         let mut responses = vec![post_listing()];
         let mut script = String::new();
@@ -1291,9 +1291,14 @@ async fn four_slack_posts_precede_the_short_answer_with_or_without_native_status
         }
         responses.push(post_listing());
         let (broker, _) = stub_broker(directory.path(), responses).await;
-        let model = ModelScript::new([script_call(&script), answer("five"), answer("six")]);
+        let last = if decline {
+            decline_reply()
+        } else {
+            answer("five")
+        };
+        let model = ModelScript::new([script_call(&script), last, answer("six")]);
         let runner = runner(broker, Arc::clone(&model), 4);
-        let mut inbound = owned_slack_message("Count to five", false);
+        let mut inbound = owned_slack_message("Count to five", decline);
         if status {
             inbound.liveness = Some(LivenessTarget::Slack {
                 channel_id: inbound.conversation.id.clone(),
@@ -1327,7 +1332,10 @@ async fn four_slack_posts_precede_the_short_answer_with_or_without_native_status
             .filter(|(path, _)| path == "/api/chat.postMessage")
             .map(|(_, body)| serde_json::from_str::<Value>(body).unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(posts.len(), 5, "{calls:?}");
+        let mut expected = vec!["one", "two", "three", "four"];
+        if !decline {
+            expected.push("five");
+        }
         let written = posts
             .iter()
             .map(|body| {
@@ -1336,11 +1344,7 @@ async fn four_slack_posts_precede_the_short_answer_with_or_without_native_status
                 body["text"].as_str().unwrap()
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            written,
-            ["one", "two", "three", "four", "five"],
-            "{calls:?}"
-        );
+        assert_eq!(written, expected, "{calls:?}");
         assert!(
             calls
                 .iter()
@@ -1355,16 +1359,55 @@ async fn four_slack_posts_precede_the_short_answer_with_or_without_native_status
         let mut next = owned_slack_message("continue", false);
         next.message_id = MessageId::Native("1700000000.000003".into());
         run_session(runner, route, next, driver).await;
-        assert!(
-            model
-                .prompt(2)
-                .iter()
-                .any(|(role, text)| role == "assistant"
-                    && text == "one\n\ntwo\n\nthree\n\nfour\n\nfive"),
-            "{:?}",
-            model.prompt(2)
-        );
+        let replies: Vec<_> = model
+            .prompt(2)
+            .into_iter()
+            .filter_map(|(role, text)| (role == "assistant").then_some(text))
+            .collect();
+        assert_eq!(replies, [expected.join("\n\n")]);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_reply_keeps_the_post_and_its_attachment_when_the_journal_reopens() {
+    let directory = temporary();
+    let journal = temporary();
+    let (responses, script) =
+        super::posts::photo_post(dekopon_agent::attachment::PostService::Slack, 1);
+    let (broker, _) = stub_broker_assets(directory.path(), responses).await;
+    let model = ModelScript::new([script_call(&script), decline_reply()]);
+    let service = SlackStandIn::start(None);
+    let driver = slack(&service.mock.base).driver();
+    run_session(
+        journaled_runner(broker, Arc::new(model), journal.path()),
+        journal_route(),
+        owned_slack_message("Send the photo", true),
+        Arc::clone(&driver),
+    )
+    .await;
+    let shares = service.completions();
+    assert_eq!(shares.len(), 1);
+    assert_eq!(shares[0]["initial_comment"], "update");
+    assert!(posted_texts(&service).is_empty());
+
+    let restarted = temporary();
+    let (broker, _) = stub_broker(restarted.path(), vec![post_listing()]).await;
+    let model = ModelScript::new([answer("next")]);
+    let mut next = owned_slack_message("What did you send?", false);
+    next.message_id = MessageId::Native("1700000000.000003".into());
+    run_session(
+        journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path()),
+        journal_route(),
+        next,
+        driver,
+    )
+    .await;
+    let replies: Vec<_> = model
+        .prompt(0)
+        .into_iter()
+        .filter_map(|(role, text)| (role == "assistant" && !text.is_empty()).then_some(text))
+        .collect();
+    assert_eq!(replies, ["update\n[attached chat-asset:1]"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
