@@ -163,6 +163,16 @@ struct StoredFile {
     data: Option<DiskBlob>,
 }
 
+impl StoredFile {
+    fn blob(&self, dir: Option<&Path>, digest: &str) -> Result<DiskBlob, BlobError> {
+        if let Some(data) = &self.data {
+            return Ok(data.clone());
+        }
+        let dir = dir.ok_or(BlobError::Reclaimed)?;
+        DiskBlob::from_descriptor(File::open(dir.join("blobs").join(digest))?.into(), self.len)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct Index {
     version: u8,
@@ -401,8 +411,24 @@ impl Retention {
         asset.sent = binding.sent;
         match (&binding.digest, binding.failure) {
             (_, Some(reason)) => Attachment::NotStored(reason),
-            (Some(digest), None) if self.resident(digest) => Attachment::Resident(digest.clone()),
-            (Some(_), None) => Attachment::Evicted,
+            (Some(digest), None) => {
+                let Some(file) = self.index.files.get(digest).filter(|file| file.resident) else {
+                    return Attachment::Evicted;
+                };
+                if asset.encoded_media() && self.budget > 0 {
+                    match file.blob(self.dir.as_deref(), digest).and_then(|data| {
+                        GeneratedImage::new(data, asset.mime.clone(), asset.encoding).decoded_len()
+                    }) {
+                        Ok(len) => asset.decoded_size = Some(len as u64),
+                        Err(error) => dekopon_core::warn_event!(
+                            event: "gateway_asset_decoded_size_failed",
+                            class: error.category(),
+                            error: &error, asset.id = asset.id
+                        ),
+                    }
+                }
+                Attachment::Resident(digest.clone())
+            }
             (None, None) => Attachment::Registered,
         }
     }
@@ -483,14 +509,10 @@ impl Retention {
         if !file.resident {
             return Err(BlobError::Reclaimed);
         }
+        let data = file.blob(self.dir.as_deref(), digest)?;
         if file.data.is_none() {
-            let dir = self.dir.as_ref().ok_or(BlobError::Reclaimed)?;
-            file.data = Some(DiskBlob::from_descriptor(
-                File::open(dir.join("blobs").join(digest))?.into(),
-                file.len,
-            )?);
+            file.data = Some(data.clone());
         }
-        let data = file.data.as_ref().ok_or(BlobError::Reclaimed)?.clone();
         match recency {
             Recency::Touch => {
                 self.index.clock += 1;
