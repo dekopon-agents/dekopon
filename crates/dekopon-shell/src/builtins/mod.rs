@@ -266,13 +266,26 @@ builtins! {
 -t prints function, builtin, keyword or file (a granted command).";
     Jobs => "jobs", "list the jobs you started in this chat, then the room left.
   -p          numbers only
-  --result N  one job as JSON: exit, outcome, output (a window), truncated, bytes, lines,
+  --result N  one job as JSON: id, exit, outcome, output (a window), truncated, bytes, lines,
               kept.spool or kept.nowhere, assets
 While a job is running, --result shows output so far with outcome running and exit null.
 After a restart, jobs that were cut are listed as interrupted. Nothing starts them again: read --result N, then run what's missing.
 Example: `sleep 5 & jobs --result \"$!\"; wait`
 Reading leaves the output for `wait` and does not cancel the completion notice.
 Start one with `command &`. `$!` is its number, and `wait` prints what it wrote.
+Bare `wait` returns 0 even if a check fails. Use the job number to match each result to its check.
+```bash
+declare -A checks
+{
+  sleep 2 && echo green & build=$!; checks[$build]=build
+  sleep 1 && echo red && false & checks[$!]=lint
+  checks[$build]=\"release ${checks[$build]}\"
+  wait
+} >/dev/null
+for id in \"${!checks[@]}\"; do
+  jobs --result \"$id\" | jq -c --arg name \"${checks[$id]}\" '[$name, .output, .exit]'
+done | jq -sc .
+```
 In a pipeline, a stage waits for the jobs that write into its pipe, so
 `for u in a b; do fetch $u & done | sort` sorts all of it.
 Worth it for commands that take many seconds and don't need each other: a clone, a subagent, a long
