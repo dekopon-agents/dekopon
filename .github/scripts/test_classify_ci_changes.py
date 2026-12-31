@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 
+import json
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).with_name("classify_ci_changes.py")
+SCRIPT = Path(__file__).resolve().with_name("classify_ci_changes.py")
 EVERY = "rust build chart otel"
 
 CASES = [
@@ -65,6 +68,80 @@ class ClassifyCiChangesTests(unittest.TestCase):
                     f"run_{name}={str(name in expected.split()).lower()}\n" for name in EVERY.split()
                 )
                 self.assertEqual(output, answers)
+
+    def test_main_covers_every_intervening_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.org")
+
+            def commit(path):
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+                git("add", path)
+                git("commit", "-qm", path)
+                return git("rev-parse", "HEAD")
+
+            base = commit("LICENSE")
+            git("switch", "-qc", "other")
+            other = commit("other.md")
+            git("switch", "-q", "main")
+            chart = commit("charts/dekopon/Chart.yaml")
+            code = commit("crates/x/src/lib.rs")
+            docs = commit("README.md")
+            gh = root / "gh"
+            gh.write_text(
+                '#!/bin/sh\n'
+                '[ "$RUNS" != null ] || exit 42\n'
+                '[ "$2" = "repos/example/repo/actions/workflows/ci.yml/runs?'
+                'event=push&branch=main&status=completed&per_page=100" ] || exit 1\n'
+                'echo "$RUNS" | jq -r "$4"\n'
+            )
+            gh.chmod(0o755)
+            summary = root / "summary"
+
+            def check(name, runs, covered, jobs):
+                with self.subTest(history=name):
+                    summary.write_text("")
+                    data = None
+                    if runs is not None:
+                        data = {"workflow_runs": [{"head_sha": sha, "conclusion": result} for sha, result in runs]}
+                    result = subprocess.run(
+                        [sys.executable, "-B", SCRIPT.with_name("main_ci.py"), "ci.yml"],
+                        cwd=root, capture_output=True, check=True, text=True,
+                        env={
+                            **os.environ,
+                            "PATH": f"{root}:{os.environ['PATH']}",
+                            "GITHUB_REPOSITORY": "example/repo",
+                            "GITHUB_STEP_SUMMARY": str(summary),
+                            "RUNS": json.dumps(data),
+                        },
+                    )
+                    commits = [line[2:] for line in summary.read_text().splitlines() if line.startswith("- ")]
+                    self.assertEqual(commits, covered)
+                    self.assertEqual(result.stdout, "".join(
+                        f"run_{key}={str(key in jobs.split()).lower()}\n" for key in EVERY.split()
+                    ), result.stderr)
+                    if runs is None:
+                        self.assertIn("42", result.stderr)
+                    print(name, [sha[:8] for sha in commits], jobs or "unconditional only")
+
+            check("code then docs", [(chart, "success")], [code, docs], "rust")
+            check("finished red", [(code, "failure"), (chart, "success")], [docs], "")
+            check("cancelled", [(code, "cancelled"), (chart, "success")], [code, docs], "rust")
+            check("forced gap", [(other, "success"), (code, "success")], [base, chart, code, docs], EVERY)
+            check("no history", [], [base, chart, code, docs], EVERY)
+            check("API unavailable", None, [base, chart, code, docs], EVERY)
+            git("switch", "-q", "--detach", code)
+            check("chart then code", [(base, "success")], [chart, code], "rust chart")
+            git("revert", "--no-edit", code)
+            check("reverted code", [(chart, "success")], [code, git("rev-parse", "HEAD")], "rust")
 
 
 if __name__ == "__main__":

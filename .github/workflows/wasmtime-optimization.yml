@@ -5,28 +5,14 @@ on:
     inputs:
       runners:
         type: string
-        required: true
-  push:
-    branches: [main]
-    paths:
-      - ".cargo/**"
-      - ".github/scripts/optimized_lock.py"
-      - ".github/workflows/wasmtime-optimization.yml"
-      - "Cargo.lock"
-      - "Cargo.toml"
-      - "rust-toolchain.toml"
-      - "ci/fetch-external-provider-components.sh"
-      - "crates/**"
-      - "examples/conditional-write/**"
-      - "examples/providers/**"
-      - "wit/**"
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: wasmtime-optimization-${{ github.workflow }}-${{ github.ref }}
+  group: wasmtime-optimization-${{ github.event_name == 'push' && 'Wasmtime optimization' || github.workflow }}-${{ github.ref }}
   queue: max
 
 env:
@@ -48,6 +34,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'push' && strategy.job-index == 0 && 101 || 1 }}
+      - name: Summarize covered commits
+        continue-on-error: true
+        if: github.event_name == 'push' && strategy.job-index == 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/main_ci.py wasmtime-optimization-main.yml --summary-only
       - name: Install Rust
         run: rustup toolchain install
       - name: Select the optimized dependency lock
