@@ -279,6 +279,16 @@ fn the_twenty_nine_frozen_programs_run_through_interpreter() {
 }
 
 #[test]
+fn numeric_group_counts_match_for_a_buffer_operand_and_a_pipe() {
+    let program = "'{n[$1]++} END{for(k in n) if(k>9) total+=n[k]; print total+0}'";
+    stdout(
+        &format!(r"printf '2\n10\n10\n' > f; awk {program} f"),
+        "2\n",
+    );
+    stdout(&format!(r"printf '2\n10\n10\n' | awk {program}"), "2\n");
+}
+
+#[test]
 fn awk_diagnostics_reredirection_preserves_unterminated_text() {
     stdout(
         "{ { awk 'BEGIN{printf \"[%03d]\",1}' >&2; } 2>&1; } >&2 | cat; printf END",

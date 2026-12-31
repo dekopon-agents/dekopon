@@ -773,7 +773,7 @@ impl Engine<'_> {
                         .get(array)
                         .is_some_and(|a| a.contains_key(name.as_str()))
                     {
-                        self.set_variable(key, Value::Str(name))?;
+                        self.set_variable(key, Value::input(name))?;
                         match self.statement(body, emit)? {
                             Flow::Normal | Flow::Continue => {}
                             Flow::Break => break,

@@ -50,6 +50,11 @@ fn rules_fields_and_functions_run_over_a_real_reader() {
             "a 1\nb 2\n",
         ),
         (
+            "{n[$1]++} END{for(k in n)print k,n[k],(k==2)}",
+            "2\n10\n02\n02\n",
+            "02 2 1\n10 1 0\n2 1 1\n",
+        ),
+        (
             "BEGIN{print length(\"héllo\"),substr(\"hello\",2,3),index(\"hello\",\"ll\"),toupper(\"ab\")}",
             "",
             "5 ell 3 AB\n",
@@ -131,6 +136,24 @@ fn rules_fields_and_functions_run_over_a_real_reader() {
         (r#"BEGIN { printf "%+d|% d", 5, 5 }"#, "", "+5| 5"),
     ] {
         let (result, output) = run(&[program], input.as_bytes(), Limits::default());
+        assert_eq!(result, Ok(ExitCode::SUCCESS), "{program}");
+        assert_eq!(output, expected.as_bytes(), "{program}");
+    }
+}
+
+#[test]
+fn array_keys_compare_numerically_with_numbers_and_lexically_with_strings() {
+    for (condition, input, expected) in [
+        ("k>9", "2\n10\n10\n", "2\n"),
+        ("k>=10", "2\n10\n10\n", "2\n"),
+        ("k<10", "2\n10\n10\n", "1\n"),
+        (r#"k>"9""#, "2\n10\n10\n", "0\n"),
+        ("k==2", "2\n02\n02\n", "3\n"),
+        (r#"k=="2""#, "2\n02\n02\n", "1\n"),
+    ] {
+        let program =
+            format!("{{n[$1]++}} END{{for(k in n) if({condition}) total+=n[k]; print total+0}}");
+        let (result, output) = run(&[&program], input.as_bytes(), Limits::default());
         assert_eq!(result, Ok(ExitCode::SUCCESS), "{program}");
         assert_eq!(output, expected.as_bytes(), "{program}");
     }
