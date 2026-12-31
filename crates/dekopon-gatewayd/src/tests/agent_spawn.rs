@@ -3093,10 +3093,22 @@ async fn a_model_limit_offers_handoff_in_the_job_result_without_repeating_the_lo
     );
     let mounted = Mounted::with_policy(directory.path(), &policy).await;
     let writer = Arc::new(Steps::default());
+    let models = Arc::new(Models {
+        writer: Arc::new(Arc::clone(&writer)),
+        reviewer: Arc::new(crate::session::ConfiguredModels::default()),
+    });
+    let mut runner = runner_with(mounted.broker.clone(), models, 4);
+    Arc::get_mut(&mut runner).unwrap().metering = model_limit("red", 1_000_000);
+    let mut inbound = message_from(SUBJECT, "Review");
+    inbound.conversation = direct("second");
+    let room = AskingRoom::serve(mounted, runner, routes, Arc::default(), inbound);
+    let jobs = Arc::clone(&room.runner.jobs);
     let observed = Arc::clone(&blue.bodies);
     writer
-        .then(|_| {
-            script_call("dekopon agent spawn --model red 'Read once' & wait 1; jobs --result 1")
+        .then(|_| script_call("dekopon agent spawn --model red 'Read once' &"))
+        .then(move |_| {
+            wait_for("red's job to finish", || jobs.activity().running == 0);
+            script_call("jobs --result 1")
         })
         .then(move |prompt| {
             let result = &prompt.last().unwrap().1;
@@ -3107,22 +3119,13 @@ async fn a_model_limit_offers_handoff_in_the_job_result_without_repeating_the_lo
             script_call(&command.replace("NAME", "blue"))
         })
         .then(|_| answer("Done."));
-    let models = Arc::new(Models {
-        writer: Arc::new(Arc::clone(&writer)),
-        reviewer: Arc::new(crate::session::ConfiguredModels::default()),
-    });
-    let mut runner = runner_with(mounted.broker.clone(), models, 4);
-    Arc::get_mut(&mut runner).unwrap().metering = model_limit("red", 1_000_000);
-    let mut inbound = message_from(SUBJECT, "Review");
-    inbound.conversation = direct("second");
-    let room = AskingRoom::serve(mounted, runner, routes, Arc::default(), inbound);
     let mut bound = route(&room.routes, "writer");
     bound.limits.max_steps = 8;
     bound.limits.max_capability_calls = 8;
     room.turn(&bound, room.inbound.clone()).await;
     room.runner.thread_owner.drain().await;
-    let waited = writer.last(1);
-    let id = run_id(&waited);
+    let result = writer.last(2);
+    let id = run_id(&result);
     room.serving
         .finish(&[
             ("POST", "/v1/subagents/red"),
@@ -3130,10 +3133,10 @@ async fn a_model_limit_offers_handoff_in_the_job_result_without_repeating_the_lo
             ("POST", &format!("{MESSAGE_PATH}/{id}")),
         ])
         .await;
-    let (output, line) = waited.split_once("\n[exit code: 0]\n").unwrap();
-    let (findings, json) = output.rsplit_once('\n').unwrap();
-    assert_eq!(findings, "[1]\nFound the model list.");
+    let (json, line) = result.split_once("\n[exit code: 0]\n").unwrap();
     let job: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(job["outcome"], "succeeded");
+    assert!(job.get("script").is_none());
     assert_eq!(job["subagents"][0]["id"], id);
     assert!(job["subagents"][0].get("report").is_none());
     assert_eq!(job["output"], "Found the model list.");
@@ -3151,7 +3154,7 @@ async fn a_model_limit_offers_handoff_in_the_job_result_without_repeating_the_lo
         "{line}"
     );
     assert!(!line.contains("cannot continue"), "{line}");
-    let finished = writer.last(2);
+    let finished = writer.last(3);
     assert!(
         finished.starts_with(&format!(
             "Finished.\n[exit code: 0]\n[{id} completed · blue "
