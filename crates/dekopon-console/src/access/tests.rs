@@ -123,6 +123,12 @@ when { context has conversation && context.conversation.id == "coding" };
     let text = output(&routes, &snapshot);
     let peer = &snapshot.peers[&501];
     let mut lines = text.lines();
+    assert_eq!(
+        lines.next(),
+        Some(
+            "An answer requires prompt permission and at least one allowed call at run time. Membership is unknown. Each * matches separate places."
+        )
+    );
     for room in ["coding", "support"] {
         assert_eq!(
             lines.next(),
@@ -157,10 +163,10 @@ when { context has conversation && context.conversation.id == "coding" };
                     peer.attestor.as_ref(),
                     Some(&claim),
                 );
-                let decision = match surface {
+                let (decision, can_ask) = match surface {
                     Err(refusal) => {
                         assert_eq!(refusal.reason, "agent-denied");
-                        "prompt=denied".to_owned()
+                        ("prompt=denied".to_owned(), false)
                     }
                     Ok((tools, ..)) => {
                         let names = tools
@@ -171,13 +177,16 @@ when { context has conversation && context.conversation.id == "coding" };
                             names.contains(&"http-probe.fetch"),
                             user == "u1" && room == "coding"
                         );
-                        format!(
-                            "prompt=allowed  tools={}",
-                            if names.is_empty() {
-                                "none".to_owned()
-                            } else {
-                                names.join(", ")
-                            }
+                        (
+                            format!(
+                                "prompt=allowed  tools={}",
+                                if names.is_empty() {
+                                    "none".to_owned()
+                                } else {
+                                    names.join(", ")
+                                }
+                            ),
+                            !names.is_empty(),
                         )
                     }
                 };
@@ -188,6 +197,18 @@ when { context has conversation && context.conversation.id == "coding" };
                         "  {kind} team/{room}  {subject} -> {principal} via gateway (uid 501){space}  {decision}"
                     )
                 );
+                if can_ask {
+                    assert_eq!(
+                        lines.next(),
+                        Some(
+                            "    Members who can ask in the same thread may get answers based on each other's messages, replies and attachments."
+                        )
+                    );
+                    assert_eq!(
+                        lines.next(),
+                        Some("    The speakers' allowed call names must match.")
+                    );
+                }
             }
         }
     }
@@ -207,7 +228,7 @@ unless { context.request.url.path like "/public/*" };
 "#).await;
     let text = output(&routes, &snapshot);
     assert!(
-        text.contains("prompt=conditional(thread)  tools=none"),
+        text.contains("prompt=conditional(thread)  tools=none\n  thread team/coding"),
         "{text}"
     );
     assert!(
@@ -353,7 +374,7 @@ when { context has conversation && context.conversation has thread && context.co
         text.contains("-> alice via gateway (uid 501)  prompt=allowed  tools=http-probe.fetch\n"),
         "{text}"
     );
-    assert!(text.contains("-> bob via gateway (uid 501)  prompt=allowed  tools=http-probe.fetch (conditional on thread)\n"), "{text}");
+    assert!(text.contains("-> bob via gateway (uid 501)  prompt=allowed  tools=http-probe.fetch (conditional on thread)\n    Members who can ask in the same thread"), "{text}");
 }
 
 #[tokio::test]
@@ -367,6 +388,30 @@ when { context has conversation && context.conversation has thread && context.co
     let text = output(&routes, &snapshot);
     assert!(
         text.contains("tools=http-probe.fetch (HTTP conditional on thread/request)"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn without_storage_group_dm_threads_keep_separate_histories() {
+    let (routes, snapshot) = fixture(
+        "
+  /slack/chat/group: {agent: reviewer, memory: {level: channel}}
+  /slack/chat/group/empty: {agent: reviewer, id: g0, memory: {maxTurns: 0}}
+",
+        "",
+    )
+    .await;
+    let text = output(&routes, &snapshot);
+    let (fallback, empty) = text.split_once("/slack/chat/group/empty").unwrap();
+    assert!(fallback.contains("in the same thread"), "{text}");
+    assert!(
+        fallback.contains("The speakers' allowed call names must match."),
+        "{text}"
+    );
+    assert!(!fallback.contains("even when their tools differ"), "{text}");
+    assert!(
+        empty.contains("No conversation history carries over between turns"),
         "{text}"
     );
 }
@@ -517,7 +562,8 @@ async fn a_check_lists_only_its_subject_on_its_fixed_conversation() {
         rows,
         [
             "  directMessage -/check  drn:tel:number::15550100000 -> alice via gateway (uid 501)  \
-          prompt=allowed  tools=http-probe.fetch"
+          prompt=allowed  tools=http-probe.fetch",
+            "    Only the sender can get answers based on this DM's history."
         ],
         "{text}"
     );

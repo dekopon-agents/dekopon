@@ -7,15 +7,15 @@ use std::{
 };
 
 use dekopon_broker::{
-    Access, Attestation, ChatPartition, ChatScopeClaim, ChatTransportKind, ClosedLogins,
-    Conversation, ConversationKind, LoginProblem, SessionAccess, Trigger, Unknown,
+    Access, Attestation, ChatMemory, ChatPartition, ChatScopeClaim, ChatTransportKind,
+    ClosedLogins, Conversation, ConversationKind, LoginProblem, SessionAccess, Trigger, Unknown,
 };
 use dekopon_brokerd::{AccessSnapshot, sample_conversation};
 use dekopon_core::{
     AgentId, AttestedSubject, CapabilityId, Namespace, PrincipalKind, SecretDrn, Subject,
     github::GithubEventName,
 };
-use dekopon_gatewayd::{CheckedRoutes, ResolvedRoute, TransportConfig};
+use dekopon_gatewayd::{CheckedRoutes, MemoryLevel, ResolvedRoute, TransportConfig};
 use thiserror::Error;
 
 #[derive(Clone, Debug, clap::Args)]
@@ -144,6 +144,10 @@ fn report(
         chats: &chats,
         unused: &unused,
     };
+    writeln!(
+        out,
+        "An answer requires prompt permission and at least one allowed call at run time. Membership is unknown. Each * matches separate places."
+    )?;
     let mut gaps = Gaps::default();
     for (route, transport) in routes.routes() {
         write_route(out, route)?;
@@ -272,6 +276,7 @@ impl Listing<'_> {
             None => (String::new(), self.chats),
         };
         let broker = &self.snapshot.broker;
+        let memory = broker.chat_memory();
         let unused = self.unused;
         let mut any = false;
         for (&uid, peer) in &self.snapshot.peers {
@@ -336,6 +341,7 @@ impl Listing<'_> {
                                 peer.context.principal()
                             )?;
                             write_session(out, &session, pairing)?;
+                            case.history.write(out, &session, route, memory)?;
                             any = true;
                         }
                     }
@@ -434,7 +440,162 @@ fn write_session(
     writeln!(out)
 }
 
+#[derive(Clone, Copy)]
+enum History {
+    None,
+    Sender,
+    Channel,
+    Thread,
+    GroupDm,
+    SharedGroup(MemoryLevel),
+    PossiblyPrivateThread,
+}
+
+impl History {
+    fn ordinary(route: &ResolvedRoute, chat: &Conversation) -> Self {
+        let stored = route.memory_knobs.is_some();
+        let Some(window) = route.memory.window() else {
+            return Self::None;
+        };
+        if !stored
+            && (window.limits.max_turns == 0
+                || window.limits.max_bytes == 0
+                || window.idle_timeout.is_zero())
+        {
+            return Self::None;
+        }
+        match chat.kind {
+            ConversationKind::DirectMessage => Self::Sender,
+            ConversationKind::GroupDirectMessage if chat.thread.is_none() => Self::GroupDm,
+            ConversationKind::Channel if chat.thread.is_none() => Self::Channel,
+            ConversationKind::GroupDirectMessage
+            | ConversationKind::Channel
+            | ConversationKind::Thread => Self::Thread,
+        }
+    }
+
+    fn write(
+        self,
+        out: &mut impl Write,
+        session: &SessionAccess,
+        route: &ResolvedRoute,
+        memory: ChatMemory,
+    ) -> io::Result<()> {
+        let contribution = if session.tools.is_empty() {
+            Some(match self {
+                Self::SharedGroup(MemoryLevel::Thread) => "in this group DM thread",
+                Self::SharedGroup(MemoryLevel::Channel) => "in this group DM",
+                Self::PossiblyPrivateThread => {
+                    "if the agent is invited to or follows this thread in a private channel"
+                }
+                Self::None | Self::Sender | Self::Channel | Self::Thread | Self::GroupDm => {
+                    return Ok(());
+                }
+            })
+        } else {
+            None
+        };
+        let stored = route.memory_knobs.is_some();
+        if stored
+            && route
+                .memory
+                .window()
+                .is_some_and(|window| window.forget_after.is_zero())
+        {
+            writeln!(
+                out,
+                "    Only history saved in the current millisecond can carry over."
+            )?;
+        }
+        if let Some(scope) = contribution {
+            return writeln!(
+                out,
+                "    This speaker cannot ask, but their posts can shape answers to others {scope}."
+            );
+        }
+        let ordinary = |out: &mut _, scope| write_ordinary(out, scope, stored, session, memory);
+        let (room, where_shared) = match self {
+            Self::None => {
+                return writeln!(
+                    out,
+                    "    No conversation history carries over between turns. Earlier attachments may still be available."
+                );
+            }
+            Self::Sender => {
+                return writeln!(
+                    out,
+                    "    Only the sender can get answers based on this DM's history."
+                );
+            }
+            Self::Channel => return ordinary(out, "channel"),
+            Self::Thread => return ordinary(out, "thread"),
+            Self::GroupDm => return ordinary(out, "group DM"),
+            Self::SharedGroup(MemoryLevel::Thread) => (
+                "Each thread in a group DM has its own history.",
+                "Within each thread",
+            ),
+            Self::SharedGroup(MemoryLevel::Channel) => (
+                "All threads in the same group DM share one history.",
+                "Within that group DM",
+            ),
+            Self::PossiblyPrivateThread => {
+                ordinary(out, "thread")?;
+                (
+                    "In private channels, each thread the agent is invited to or follows has a separate history.",
+                    "In those threads",
+                )
+            }
+        };
+        writeln!(out, "    {room}")?;
+        writeln!(
+            out,
+            "    {where_shared}, registered members who can ask share messages, replies and captured tool calls and results even when their tools differ."
+        )?;
+        writeln!(
+            out,
+            "    Private reasoning requires matching grants. Posts from registered members who cannot ask can still influence answers."
+        )?;
+        writeln!(
+            out,
+            "    Quoted posts from unregistered people can influence answers but do not let them ask."
+        )
+    }
+}
+
+fn write_ordinary(
+    out: &mut impl Write,
+    scope: &str,
+    stored: bool,
+    session: &SessionAccess,
+    memory: ChatMemory,
+) -> io::Result<()> {
+    let shared = if stored {
+        "messages, replies, saved tool results and files"
+    } else {
+        "messages, replies and attachments"
+    };
+    write!(
+        out,
+        "    Members who can ask in the same {scope} may get answers based on each other's {shared}"
+    )?;
+    if stored && !memory.continuity_policy.is_paranoid() {
+        return writeln!(out, " even across different grants.");
+    }
+    let whose = if session.space.is_some() {
+        "Everyone who can ask shares while the room's allowed call names stay the same, even if personal tools differ."
+    } else {
+        "The speakers' allowed call names must match."
+    };
+    let limits = if stored {
+        " Tighter limits on the same calls can leave old results visible."
+    } else {
+        ""
+    };
+    writeln!(out, ".\n    {whose}{limits}")
+}
+
 struct Case {
+    history: History,
     conversation: Conversation,
     unknown: Vec<Unknown>,
 }
@@ -471,6 +632,7 @@ impl Case {
     }
 
     fn sample(
+        route: &ResolvedRoute,
         transport: &TransportConfig,
         kind: ConversationKind,
         subject: &Subject,
@@ -479,6 +641,7 @@ impl Case {
         let chat = transport.chat_kind();
         let mut conversation = sample_conversation(chat, kind, subject);
         let mut unknown = Vec::new();
+        let mut history = History::ordinary(route, &conversation);
         match transport {
             TransportConfig::Fauxlack { server, .. } => {
                 conversation.container = Some(server.clone())
@@ -504,14 +667,28 @@ impl Case {
                 "check".clone_into(&mut conversation.id);
                 conversation.thread = None;
             }
-            TransportConfig::SlackSocketMode { .. }
-            | TransportConfig::DiscordGateway { .. }
-            | TransportConfig::TelegramLongPoll { .. } => {}
+            TransportConfig::SlackSocketMode { .. } => {
+                if route.memory_knobs.is_some()
+                    && let Some(window) = route.memory.window()
+                {
+                    history = match kind {
+                        ConversationKind::GroupDirectMessage => History::SharedGroup(window.level),
+                        ConversationKind::Channel | ConversationKind::Thread if route.follow => {
+                            History::PossiblyPrivateThread
+                        }
+                        ConversationKind::DirectMessage
+                        | ConversationKind::Channel
+                        | ConversationKind::Thread => history,
+                    };
+                }
+            }
+            TransportConfig::DiscordGateway { .. } | TransportConfig::TelegramLongPoll { .. } => {}
         }
         if conversation.thread.is_some() {
             unknown.push(Unknown::Thread);
         }
         Self {
+            history,
             conversation,
             unknown,
         }
@@ -530,12 +707,14 @@ impl Listing<'_> {
         let unused = self.unused;
         let chat = transport.chat_kind();
         let Case {
+            history,
             mut conversation,
             mut unknown,
-        } = Case::sample(transport, kind, subject, unused);
+        } = Case::sample(route, transport, kind, subject, unused);
         if matches!(transport, TransportConfig::CheckWebhook { .. }) {
             return if kind == ConversationKind::DirectMessage {
                 vec![Case {
+                    history,
                     conversation,
                     unknown,
                 }]
@@ -553,6 +732,7 @@ impl Listing<'_> {
             || (chat == ChatTransportKind::Telegram && kind == ConversationKind::DirectMessage)
         {
             return vec![Case {
+                history,
                 conversation,
                 unknown,
             }];
@@ -574,6 +754,7 @@ impl Listing<'_> {
                 mapped.id = space.id().to_owned();
                 if claimed.is_none_or(|id| id == mapped.id) {
                     cases.push(Case {
+                        history,
                         conversation: mapped,
                         unknown: unknown
                             .iter()
@@ -609,11 +790,13 @@ impl Listing<'_> {
                 let mut fields = unknown.clone();
                 fields.push(Unknown::Container);
                 cases.push(Case {
+                    history,
                     conversation: with_container,
                     unknown: fields,
                 });
             }
             cases.push(Case {
+                history,
                 conversation: base,
                 unknown,
             });
