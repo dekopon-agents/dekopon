@@ -1443,9 +1443,16 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
+    fn separate_stderr_log(&self) -> Option<&StderrCapture> {
+        let capture = self.stderr_capture.last()?;
+        match capture.flush {
+            Flush::BeforeNextCommand { .. } => Some(capture),
+            Flush::OnClose | Flush::WithStdout { .. } => None,
+        }
+    }
+
     fn flush_before_command(&mut self) -> Result<(), FatalError> {
-        if let Some(capture) = self.stderr_capture.last()
-            && let Flush::BeforeNextCommand { .. } = capture.flush
+        if let Some(capture) = self.separate_stderr_log()
             && (!capture.held.is_empty() || capture.omitted.bytes != 0)
         {
             return self.flush_stderr();
@@ -2059,6 +2066,15 @@ impl<'a> Evaluator<'a> {
         self.flush_before_command()
     }
 
+    fn defer_pipeline_stderr(&mut self) -> bool {
+        if self.shared_stderr().is_some() || self.separate_stderr_log().is_some() {
+            return false;
+        }
+        self.stderr_capture
+            .push(self.capture_stderr(&Sink::Diagnostics));
+        true
+    }
+
     fn execute_pipeline(
         &mut self,
         pipeline: &Pipeline,
@@ -2113,11 +2129,7 @@ impl<'a> Evaluator<'a> {
                     writer,
                 ));
             }
-            let defer_stderr = !producers.is_empty() && self.shared_stderr().is_none();
-            if defer_stderr {
-                self.stderr_capture
-                    .push(self.capture_stderr(&Sink::Diagnostics));
-            }
+            let defer_stderr = !producers.is_empty() && self.defer_pipeline_stderr();
             let last_trace = telemetry::StageTrace::enter(
                 pipeline_id,
                 producers.len(),
