@@ -120,7 +120,7 @@ impl ToolClock {
             ProgressEvent::ToolStarted { .. } => self.calls = self.calls.saturating_add(1),
             ProgressEvent::ToolFinished { .. } => self.calls = self.calls.saturating_sub(1),
             ProgressEvent::Started { .. }
-            | ProgressEvent::ModelTurn { .. }
+            | ProgressEvent::ModelStep { .. }
             | ProgressEvent::Retrying { .. }
             | ProgressEvent::RetryAnswered
             | ProgressEvent::Steered { .. }

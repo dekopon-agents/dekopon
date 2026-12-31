@@ -26,24 +26,30 @@ pub(super) fn audit(event: &ProgressEvent, shows_steps: bool) {
         ProgressEvent::Started { agent, max_steps } => {
             progress!("started", agent = %agent, max_steps);
         }
-        ProgressEvent::ModelTurn { turn, of } => progress!("model_turn", turn, of),
+        ProgressEvent::ModelStep { step, of } => progress!("model_turn", turn = step, of),
         ProgressEvent::Retrying { deadline } => {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             progress!("retrying", remaining_ms = millis(remaining));
         }
-        ProgressEvent::Steered { turn } => progress!("steered", turn),
+        ProgressEvent::Steered { step } => progress!("steered", turn = step),
         ProgressEvent::Note { text, eta } => {
             let eta = eta.map(|eta| eta.as_secs());
             progress!("note", note = text.as_str(), note.eta_s = eta);
         }
         ProgressEvent::Answered {
-            turn,
+            step,
             tool_calls,
             duration,
             first_delta,
         } => {
             let (elapsed_ms, first_delta_ms) = (millis(*duration), first_delta.map(millis));
-            progress!("answered", turn, tool_calls, elapsed_ms, first_delta_ms);
+            progress!(
+                "answered",
+                turn = step,
+                tool_calls,
+                elapsed_ms,
+                first_delta_ms
+            );
         }
         ProgressEvent::ToolStarted {
             word,
@@ -84,13 +90,13 @@ pub(super) fn audit(event: &ProgressEvent, shows_steps: bool) {
             models,
             outcome,
             elapsed,
-            turns,
+            steps,
             tool_calls,
         } => {
             let models: Vec<&str> = models.iter().map(String::as_str).collect();
             let (outcome, elapsed_ms) = (outcome.label(), millis(*elapsed));
             dekopon_telemetry::with_event_string_array("models", &models, || {
-                progress!("finished", outcome, elapsed_ms, turns, tool_calls);
+                progress!("finished", outcome, elapsed_ms, turns = steps, tool_calls);
             });
         }
         ProgressEvent::StepStarted { .. }

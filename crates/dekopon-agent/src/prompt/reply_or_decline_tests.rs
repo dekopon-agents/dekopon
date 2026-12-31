@@ -24,7 +24,7 @@ fn an_optional_thread_continuation_can_decline_without_an_answer() {
 
     assert_eq!(outcome.disposition, ReplyDisposition::Suppress);
     assert!(outcome.answer.is_empty());
-    assert_eq!(outcome.model_turns, 1);
+    assert_eq!(outcome.model_steps, 1);
     assert!(runtime.scripts.lock().is_empty());
     assert_unanswered(
         &captured.expect("a declined session is captured"),

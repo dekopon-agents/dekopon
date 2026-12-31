@@ -31,18 +31,18 @@ fn conversation_ids_separate_private_histories_and_skip_refused_turns() {
         }
         assert_eq!(driver.replies(), ["first", "second", UNAUTHORIZED_REPLY]);
     }));
-    let sessions = spans.named("gateway.session");
+    let turns = spans.named("gateway.turn");
     let calls = spans.named("model.complete");
-    assert_eq!(sessions.len(), 3);
+    assert_eq!(turns.len(), 3);
     assert_eq!(calls.len(), 2);
-    assert_eq!(attribute(sessions[2], "gen_ai.conversation.id"), None);
+    assert_eq!(attribute(turns[2], "gen_ai.conversation.id"), None);
     let stems = [SUBJECT, other]
         .map(|sender| private_conversation_key("dev", "dev", sender).journal_stem());
     assert_ne!(stems[0], stems[1]);
-    for ((session, call), stem) in sessions.into_iter().zip(calls).zip(stems) {
+    for ((turn, call), stem) in turns.into_iter().zip(calls).zip(stems) {
         let path = journal.path().join(&stem).with_extension("jsonl");
         assert_eq!(journal_records(&path).len(), 1);
-        for span in [session, call] {
+        for span in [turn, call] {
             assert_eq!(
                 attribute(span, "gen_ai.conversation.id").as_deref(),
                 Some(stem.as_str())
@@ -55,8 +55,8 @@ fn conversation_ids_separate_private_histories_and_skip_refused_turns() {
 fn spool_spans_never_record_payload_or_paths() {
     use dekopon_model::asset::DiskBlob;
     let (capture, _guard) = capture_spans();
-    let session = tracing::info_span!("gateway.session");
-    let blob = session.in_scope(|| DiskBlob::from_bytes(b"secret pixel sentinel").expect("spool"));
+    let turn = tracing::info_span!("gateway.turn");
+    let blob = turn.in_scope(|| DiskBlob::from_bytes(b"secret pixel sentinel").expect("spool"));
     assert_eq!(blob.read().expect("read"), b"secret pixel sentinel");
     drop(blob);
     let text = capture.text();
@@ -79,7 +79,7 @@ fn spool_spans_never_record_payload_or_paths() {
 }
 
 #[test]
-fn retained_asset_does_not_hold_its_session_span_open() {
+fn retained_asset_does_not_hold_its_turn_span_open() {
     use dekopon_model::asset::DiskBlob;
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::prelude::*;
@@ -90,15 +90,15 @@ fn retained_asset_does_not_hold_its_session_span_open() {
         .set_default();
 
     let message = tracing::info_span!("gateway.message");
-    let session = tracing::info_span!(parent: &message, "gateway.session");
-    let retained = session.in_scope(|| DiskBlob::from_bytes(b"retained pixels").expect("spool"));
-    drop(session);
+    let turn = tracing::info_span!(parent: &message, "gateway.turn");
+    let retained = turn.in_scope(|| DiskBlob::from_bytes(b"retained pixels").expect("spool"));
+    drop(turn);
     drop(message);
     provider.force_flush().unwrap();
 
     {
         let spans = exported.0.lock();
-        for name in ["gateway.message", "gateway.session"] {
+        for name in ["gateway.message", "gateway.turn"] {
             assert!(
                 spans.iter().any(|span| span.name == name),
                 "{name} waited on the retained asset"
@@ -363,7 +363,7 @@ async fn a_stopped_turn_marks_its_stop_reply_delivered_as_cancelled() {
     );
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].field("outcome"), Some("cancelled"));
-    assert_eq!(delivered[0].parent(), Some("gateway.session"));
+    assert_eq!(delivered[0].parent(), Some("gateway.turn"));
 }
 
 #[test]
@@ -480,7 +480,7 @@ async fn a_failed_message_exports_an_error_status_and_an_answered_one_none() {
     assert_eq!(statuses, [Status::Unset, Status::error("")]);
     let delivered = spans
         .iter()
-        .filter(|span| span.name == "gateway.session")
+        .filter(|span| span.name == "gateway.turn")
         .map(|span| {
             span.events
                 .iter()
@@ -496,7 +496,7 @@ async fn a_failed_message_exports_an_error_status_and_an_answered_one_none() {
 }
 
 #[tokio::test]
-async fn gateway_session_exports_the_configured_agent_invocation_under_the_message() {
+async fn gateway_turn_exports_the_configured_agent_invocation_under_the_message() {
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::prelude::*;
 
@@ -512,7 +512,7 @@ async fn gateway_session_exports_the_configured_agent_invocation_under_the_messa
         let spans = exported.0.lock();
         let invocation = spans
             .iter()
-            .find(|span| span.name == "gateway.session")
+            .find(|span| span.name == "gateway.turn")
             .expect("agent invocation span exported");
         let attribute = |key: &str| {
             invocation

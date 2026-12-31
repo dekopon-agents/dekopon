@@ -202,7 +202,7 @@ fn capture(messages: &[ModelMessage], part: NonZeroU8) {
         .map_or(1, |transcript| transcript.count());
     let mut emit = |segment: u64, text: &str| {
         tracing::info!(name: "agent.model.prompt", target: "dekopon_agent::audit", {
-            audit.event = "agent.model.prompt", model.turn = part.get(), transcript.scope = "full",
+            audit.event = "agent.model.prompt", step.number = part.get(), transcript.scope = "full",
             transcript.segment = segment, transcript.segments = segments,
             message.count = messages.len(), messages = text,
         }, "agent.model.prompt");

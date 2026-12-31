@@ -1476,7 +1476,7 @@ async fn a_revoked_space_subscription_wake_makes_no_slack_http_calls() {
     let rejections = capture.events_where(
         "dekopon_gatewayd",
         &[
-            ("message", "gateway.session.rejected"),
+            ("message", "gateway.turn.rejected"),
             ("reason", "agent-denied"),
         ],
     );
@@ -1492,12 +1492,12 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
             Some(ResponseEnvelope::session_refused(
                 &SessionRefusal::UnmappedSubject,
             )),
-            "gateway.session.rejected",
+            "gateway.turn.rejected",
             Some("unmapped-subject"),
         ),
         (
             Some(ResponseEnvelope::error(ERROR_UNAUTHENTICATED, "refused")),
-            "gateway.session.rejected",
+            "gateway.turn.rejected",
             Some("attestation-refused"),
         ),
         (
@@ -1507,10 +1507,10 @@ async fn subscription_authorization_and_connection_failures_remain_audited_witho
                 BTreeMap::new(),
                 Some("channel-space".parse().unwrap()),
             )),
-            "gateway.session.rejected",
+            "gateway.turn.rejected",
             Some("wake-delivery-not-authorized"),
         ),
-        (None, "gateway.session.failed", None),
+        (None, "gateway.turn.failed", None),
     ] {
         let (capture, _guard) = capture_spans();
         let directory = temporary();
@@ -1567,7 +1567,7 @@ async fn busy_subscription_wakes_remain_audited_without_slack_http_calls() {
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("message", "gateway.session.rejected"), ("reason", "busy")]
+                &[("message", "gateway.turn.rejected"), ("reason", "busy")]
             )
             .len(),
         1

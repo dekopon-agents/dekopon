@@ -132,7 +132,7 @@ impl InferenceHttp {
             gen_ai.conversation.id = conversation.and_then(|conversation| conversation.history_id.as_deref()),
             conversation.id = conversation.map(|conversation| conversation.id.as_str()),
             conversation.kind = conversation.map(|conversation| conversation.kind),
-            // Absent parts read as empty, exactly as `gateway.session` writes them.
+            // Absent parts read as empty, exactly as `gateway.turn` writes them.
             conversation.container = conversation
                 .map(|conversation| conversation.container.as_deref().unwrap_or_default()),
             conversation.thread =

@@ -281,7 +281,7 @@ mod tests {
             .with(capture.clone())
             .with(threads.clone())
             .set_default();
-        let origin = tracing::info_span!("gateway.session");
+        let origin = tracing::info_span!("gateway.turn");
         let images = origin.in_scope(images);
         threads.0.lock().clear();
         let delivery = tracing::info_span!("transport.delivery");

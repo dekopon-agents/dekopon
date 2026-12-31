@@ -137,11 +137,11 @@ async fn one_slack_plan_tracks_each_step_then_the_whole_answer_follows() {
     let fixture = Fixture::start();
     for (rendered, note) in [START, "plan: 2", "plan: 3"].into_iter().enumerate() {
         if rendered == 2 {
-            fixture.sink.emit(ProgressEvent::Steered { turn: 1 });
+            fixture.sink.emit(ProgressEvent::Steered { step: 1 });
         }
         fixture.sink.emit(note_event(note, None).await);
-        fixture.sink.emit(ProgressEvent::ModelTurn {
-            turn: rendered as u32 + 2,
+        fixture.sink.emit(ProgressEvent::ModelStep {
+            step: rendered as u32 + 2,
             of: 8,
         });
         if rendered > 0 {
@@ -289,7 +289,7 @@ async fn stopping_or_failing_a_slack_plan_keeps_only_finished_steps_checked() {
         ];
         sink.emit(note_event(START, None).await);
         shown(&signal).await;
-        sink.emit(ProgressEvent::Steered { turn: 1 });
+        sink.emit(ProgressEvent::Steered { step: 1 });
         for note in queued {
             sink.emit(note);
         }

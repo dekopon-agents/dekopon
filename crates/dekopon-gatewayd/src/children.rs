@@ -2586,15 +2586,15 @@ pub(crate) mod tests {
             .iter()
             .find(|span| span.name == "gateway.subagent")
             .unwrap();
-        let turn = spans
+        let step = spans
             .iter()
-            .find(|span| span.name == "prompt.model_turn")
+            .find(|span| span.name == "prompt.step")
             .unwrap();
         assert_eq!(
-            turn.span_context.trace_id(),
+            step.span_context.trace_id(),
             handler.span_context.trace_id()
         );
-        assert_eq!(turn.parent_span_id, handler.span_context.span_id());
+        assert_eq!(step.parent_span_id, handler.span_context.span_id());
         assert!(spans.iter().all(|span| span.name != "prompt.session"));
     }
 

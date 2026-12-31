@@ -300,7 +300,7 @@
   "tests::spooled_output::unavailable_job_spools_leave_parseable_json_with_counts_and_cause": 1254,
   "tests::spooled_output::wait_leaves_room_for_later_output_even_across_separate_waits": 887,
   "tests::spooled_output::wait_shares_the_window_between_large_jobs": 681,
-  "tests::stop_origins::every_origin_stops_a_session_before_its_first_model_turn": 1072,
+  "tests::stop_origins::every_origin_stops_a_turn_before_its_first_model_step": 1072,
   "tests::stop_origins::every_origin_stops_a_session_between_the_deltas_of_a_stream": 1062,
   "tests::stop_origins::every_origin_stops_a_session_inside_a_parked_capability_call": 1092,
   "tests::stop_origins::no_origin_takes_back_an_answer_that_is_already_being_delivered": 1519,

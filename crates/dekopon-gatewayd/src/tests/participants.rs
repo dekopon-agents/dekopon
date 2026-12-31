@@ -307,7 +307,7 @@ async fn mapped_participants_are_consumed_once_with_their_own_attribution_and_jo
         })
         .collect::<Vec<_>>();
     assert_eq!(lookups.len(), 1);
-    assert_eq!(lookups[0].parent(), Some("gateway.session"));
+    assert_eq!(lookups[0].parent(), Some("gateway.turn"));
     assert_eq!(
         lookups[0].field("turn.owner"),
         Some(first.subject.name().canonical()).as_deref()
@@ -471,7 +471,7 @@ fn mapping_resolution_alone_never_authorizes_a_waiting_speaker() {
     for mapped in [true, false] {
         let (capture, _guard) = capture_spans();
         let asker_receipt = tracing::info_span!(parent: None, "gateway.asker.receipt");
-        let session = tracing::info_span!(parent: &asker_receipt, "gateway.session");
+        let session = tracing::info_span!(parent: &asker_receipt, "gateway.turn");
         let queued_receipt = tracing::info_span!(parent: None, "gateway.queued.receipt");
         let gate = SessionGate::new(1);
         let route = shared_route();
@@ -1088,7 +1088,7 @@ async fn participant_calls_in_one_exported_turn_have_distinct_invocations_and_de
         .0
         .lock()
         .iter()
-        .find(|s| s.name == "gateway.session")
+        .find(|s| s.name == "gateway.turn")
         .unwrap()
         .span_context
         .trace_id()

@@ -38,8 +38,8 @@ async fn an_agent_over_its_budget_replies_with_the_refusal_sentence() {
         "a refused call never reaches the model"
     );
     let text = capture.text();
-    assert!(!text.contains("gateway.session.failed"), "{text}");
-    assert!(text.contains("gateway.session.refused"), "{text}");
+    assert!(!text.contains("gateway.turn.failed"), "{text}");
+    assert!(text.contains("gateway.turn.refused"), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

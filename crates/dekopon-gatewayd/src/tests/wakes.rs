@@ -2888,7 +2888,7 @@ async fn first_probes_draw_their_call_numbers_from_the_turn_that_set_them() {
         .0
         .lock()
         .iter()
-        .find(|span| span.name == "gateway.session")
+        .find(|span| span.name == "gateway.turn")
         .unwrap()
         .span_context
         .trace_id()

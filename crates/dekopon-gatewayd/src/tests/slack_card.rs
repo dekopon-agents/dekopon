@@ -1973,7 +1973,7 @@ async fn silence_cannot_open_deferred_cards_or_turn_a_tool_or_stream_into_a_mode
             visibility,
             ProgressDetail::Plain,
         );
-        job.sink.emit(ProgressEvent::ModelTurn { turn: 1, of: 4 });
+        job.sink.emit(ProgressEvent::ModelStep { step: 1, of: 4 });
         job.sink.admitted();
         settle().await;
         pass(CLOCK).await;
@@ -1984,12 +1984,12 @@ async fn silence_cannot_open_deferred_cards_or_turn_a_tool_or_stream_into_a_mode
     }
     let slack = taken();
     let job = Job::start(&slack);
-    job.sink.emit(ProgressEvent::ModelTurn { turn: 1, of: 4 });
+    job.sink.emit(ProgressEvent::ModelStep { step: 1, of: 4 });
     job.sink.admitted();
     settle().await;
     pass(Duration::from_secs(10)).await;
     job.sink.emit(ProgressEvent::TextDelta {
-        turn: 1,
+        step: 1,
         text: dekopon_test_support::scripted_text(&[super::slack_stream::delta("hello")]),
         cumulative_chars: 5,
     });
@@ -1997,7 +1997,7 @@ async fn silence_cannot_open_deferred_cards_or_turn_a_tool_or_stream_into_a_mode
     settle().await;
     assert!(slack.of("chat.postMessage").is_empty());
     job.sink.emit(ProgressEvent::Answered {
-        turn: 1,
+        step: 1,
         tool_calls: 1,
         duration: Duration::from_secs(16),
         first_delta: Some(Duration::from_secs(10)),

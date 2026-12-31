@@ -317,7 +317,7 @@ async fn participant_capability_lookups_do_not_record_effect_decisions() {
     )
     .expect("gateway");
     tracing::dispatcher::with_default(&dispatch, || {
-        let turn = tracing::info_span!("gateway.session", turn.owner = "asker");
+        let turn = tracing::info_span!("gateway.turn", turn.owner = "asker");
         let _turn = turn.enter();
         for subject in ["drn:slack:user:team:user", "drn:slack:user:team:other"] {
             let claim = Attestation::for_chat(

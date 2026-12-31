@@ -108,6 +108,10 @@ Audits and plans default to over-building, and the owner reels them back. Before
 The owner designs names, config keys, grammars and policy as follows. Bring a design that already
 fits.
 
+- **Words.** A *conversation* is what an agent remembers together. A *turn* runs from a message to
+  its reply. A *step* is one model call and its tools. A *session* is only what another party opens
+  and closes by that name, such as a VM's or Slack's. Many `Session*` types here mean a turn:
+  rename one when you're changing it anyway, never in a sweep.
 - **Use familiar formats.** Prefer one engineers already know (colon-delimited, ARN-style names; `*`
   as a whole-field wildcard) over a private grammar that needs escapes.
 - **Humans first.** What people type and paste must work: accept mixed case and normalize, keep a

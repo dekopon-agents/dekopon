@@ -115,7 +115,7 @@ async fn the_trace_carries_one_progress_record_per_event_and_no_prompt_script_or
     );
     for (record, scope) in &progress {
         assert!(
-            scope.contains(&"gateway.session"),
+            scope.contains(&"gateway.turn"),
             "a progress record outside the session's trace: {record} under {scope:?}"
         );
     }

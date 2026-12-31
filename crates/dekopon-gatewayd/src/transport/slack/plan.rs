@@ -286,7 +286,7 @@ mod tests {
         let finished = ProgressEvent::Finished {
             models: vec![],
             outcome: SessionOutcome::Answered,
-            turns: 1,
+            steps: 1,
             tool_calls: 0,
             elapsed: Duration::from_secs(90),
         };
@@ -312,7 +312,7 @@ mod tests {
             assert!(emit(&start));
             tokio::time::advance(Duration::from_secs(2)).await;
             assert!(!emit(&third));
-            assert!(!emit(&ProgressEvent::Steered { turn: 1 }));
+            assert!(!emit(&ProgressEvent::Steered { step: 1 }));
             assert!(!emit(&ProgressEvent::Retrying {
                 deadline: Instant::now() + Duration::from_secs(30)
             }));

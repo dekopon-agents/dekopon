@@ -126,7 +126,7 @@ async fn a_turn_exports_its_status_and_reply_calls_and_a_connection_open_is_a_ro
     let spans = exported.0.lock().clone();
     let session = spans
         .iter()
-        .find(|span| span.name == "gateway.session")
+        .find(|span| span.name == "gateway.turn")
         .expect("the turn exports its session");
     assert_eq!(
         field(&session.attributes, "progress.cooldown_skips"),
@@ -211,7 +211,7 @@ fn a_429_exports_its_wait_and_starts_one_cooldown_that_the_next_turn_counts() {
     let spans = exported.0.lock().clone();
     let sessions = spans
         .iter()
-        .filter(|span| span.name == "gateway.session")
+        .filter(|span| span.name == "gateway.turn")
         .collect::<Vec<_>>();
     assert_eq!(sessions.len(), 2);
     let refused = requests(&exported)
@@ -351,7 +351,7 @@ async fn no_exported_span_holds_the_reply_the_token_or_a_file_address() {
             .expect("the redirected file is read");
         assert_eq!(bytes, b"pixels");
     }
-    .instrument(tracing::info_span!("gateway.session"))
+    .instrument(tracing::info_span!("gateway.turn"))
     .await;
     provider.force_flush().unwrap();
 
@@ -555,7 +555,7 @@ fn a_message_posted_mid_turn_exports_its_call_under_the_turn() {
         .0
         .lock()
         .iter()
-        .find(|span| span.name == "gateway.session")
+        .find(|span| span.name == "gateway.turn")
         .expect("the turn exports its session")
         .span_context
         .trace_id();

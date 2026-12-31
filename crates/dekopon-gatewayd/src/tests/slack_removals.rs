@@ -253,7 +253,7 @@ fn begin(
         max_steps: 8,
     });
     sink.emit(ProgressEvent::Answered {
-        turn: 1,
+        step: 1,
         tool_calls: 1,
         duration: Duration::ZERO,
         first_delta: None,

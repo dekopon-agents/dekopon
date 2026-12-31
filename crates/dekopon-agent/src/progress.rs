@@ -25,8 +25,8 @@ pub enum ProgressEvent {
         agent: String,
         max_steps: u32,
     },
-    ModelTurn {
-        turn: u32,
+    ModelStep {
+        step: u32,
         of: u32,
     },
     Retrying {
@@ -34,19 +34,19 @@ pub enum ProgressEvent {
     },
     RetryAnswered,
     Steered {
-        turn: u32,
+        step: u32,
     },
     Note {
         text: ProgressNote,
         eta: Option<Duration>,
     },
     TextDelta {
-        turn: u32,
+        step: u32,
         text: ModelText,
         cumulative_chars: usize,
     },
     Answered {
-        turn: u32,
+        step: u32,
         tool_calls: u32,
         duration: Duration,
         first_delta: Option<Duration>,
@@ -95,7 +95,7 @@ pub enum ProgressEvent {
         models: Vec<String>,
         outcome: SessionOutcome,
         elapsed: Duration,
-        turns: u32,
+        steps: u32,
         tool_calls: u32,
     },
 }
@@ -421,7 +421,7 @@ pub trait ProgressSink: Send + Sync {
         None
     }
 
-    fn text_overflow(&self, _turn: u32, _delta: &ModelText, _cumulative: &ModelText) {}
+    fn text_overflow(&self, _step: u32, _delta: &ModelText, _cumulative: &ModelText) {}
 
     fn work_started(&self) {}
 
@@ -560,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn the_turn_ceiling_and_a_broken_model_are_told_apart() {
+    fn the_step_ceiling_and_a_broken_model_are_told_apart() {
         assert_eq!(
             FailureClass::of(&PromptError::MaxSteps { maximum: 8 }),
             Some(FailureClass::StepBudget)

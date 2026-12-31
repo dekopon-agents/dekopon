@@ -331,14 +331,14 @@ fn the_offered_tool_set_is_fixed_for_the_whole_session_while_assets_change() {
         )
         .0
         .unwrap();
-        for turn in ["1", "2"] {
+        for step in ["1", "2"] {
             let prompts = capture.events_where(
                 "dekopon_agent::audit",
-                &[("audit.event", "agent.model.prompt"), ("model.turn", turn)],
+                &[("audit.event", "agent.model.prompt"), ("step.number", step)],
             );
             assert_eq!(prompts.len(), 1);
             let definitions = prompts[0].field("gen_ai.tool.definitions");
-            if turn == "1" {
+            if step == "1" {
                 let definitions: Value = serde_json::from_str(definitions.unwrap()).unwrap();
                 assert_eq!(
                     definitions

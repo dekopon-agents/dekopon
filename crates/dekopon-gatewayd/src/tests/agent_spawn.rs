@@ -1576,7 +1576,7 @@ fn a_one_shot_conversation_id_reaches_the_helper_and_every_completion() {
     )
     .journal_stem();
     for (name, count) in [
-        ("gateway.session", 1),
+        ("gateway.turn", 1),
         ("gateway.subagent", 1),
         ("model.complete", 3),
     ] {
@@ -1627,16 +1627,16 @@ fn a_subagent_asks_its_parent_and_finishes_with_the_answer() {
             );
             assert!(
                 messages
-                    .named("prompt.model_turn")
+                    .named("prompt.step")
                     .iter()
-                    .any(|turn| turn.parent_span_id == helper.span_context.span_id())
+                    .any(|step| step.parent_span_id == helper.span_context.span_id())
             );
         }
         assert!(messages.named("prompt.session").is_empty());
         for (send, reader) in
             sends
                 .iter()
-                .zip([Some("gateway.session"), Some("gateway.subagent"), None])
+                .zip([Some("gateway.turn"), Some("gateway.subagent"), None])
         {
             assert_eq!(messages.parent(send), Some("http.request"), "{parent:?}");
             assert_eq!(

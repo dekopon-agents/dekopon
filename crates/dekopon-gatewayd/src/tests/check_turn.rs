@@ -179,7 +179,7 @@ async fn a_failed_model_call_answers_with_the_class_the_session_logged() {
     let (status, body) = check.send(signed(&body(now()))).await;
 
     assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY);
-    let logged = capture.events_where("dekopon_gatewayd", &[("message", "gateway.session.failed")]);
+    let logged = capture.events_where("dekopon_gatewayd", &[("message", "gateway.turn.failed")]);
     assert_eq!(logged.len(), 1);
     let class = logged[0].field("error.type").expect("failure class");
     assert_eq!(class, "protocol");

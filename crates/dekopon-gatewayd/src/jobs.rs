@@ -3160,7 +3160,7 @@ pub(crate) mod tests {
             let threads = dekopon_process::ShellThreads::new(8, tokio::runtime::Handle::current());
             let turn = tokio::task::spawn_blocking(move || {
                 tracing::dispatcher::with_default(&dispatch, || {
-                    tracing::info_span!("gateway.session").in_scope(|| {
+                    tracing::info_span!("gateway.turn").in_scope(|| {
                         let turn = IdSequence::for_session();
                         let started =
                             Interpreter::new(limits, threads).run("probe &", &Starter(context));
@@ -3418,7 +3418,7 @@ pub(crate) mod tests {
             .0
             .lock()
             .iter()
-            .find(|span| span.name == "gateway.session")
+            .find(|span| span.name == "gateway.turn")
             .map(|span| span.span_context.trace_id().to_string())
             .unwrap();
         assert_eq!(session, turn);

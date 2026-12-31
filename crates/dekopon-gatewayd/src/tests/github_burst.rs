@@ -345,10 +345,7 @@ async fn a_burst_at_one_pull_request_runs_as_one_coalesced_turn() {
         capture
             .events_where(
                 "dekopon_agent",
-                &[
-                    ("audit.event", "accounting.model.turn"),
-                    ("outcome", "steered")
-                ]
+                &[("audit.event", "accounting.step"), ("outcome", "steered")]
             )
             .is_empty()
     );

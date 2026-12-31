@@ -146,7 +146,7 @@ pub(crate) fn suggest_improvement_into(
     messages: &mut Vec<ModelMessage>,
     suggestions: &mut Vec<ImprovementSuggestion>,
     call: &ModelToolCall,
-    model_turn: u32,
+    model_step: u32,
 ) -> Result<crate::memory::Outcome, ToolRejection> {
     let raw = raw_suggestion(&call.function.name, &call.function.arguments)?;
     let suggestion = match validate(raw) {
@@ -163,7 +163,7 @@ pub(crate) fn suggest_improvement_into(
         }
     };
     if suggestions.len() >= MAX_SUGGESTIONS_PER_EXECUTION {
-        refuse(model_turn, call.id.as_str(), "session-limit");
+        refuse(model_step, call.id.as_str(), "session-limit");
         messages.push(ModelMessage::tool(
             call.id.clone(),
             "No more notes this message; this one was not recorded. Continue with the task.",
@@ -176,7 +176,7 @@ pub(crate) fn suggest_improvement_into(
         target: "dekopon_agent::audit",
         {
             audit.event = "agent.improvement.suggested",
-            model.turn = model_turn,
+            step.number = model_step,
             gen_ai.tool.call.id = dekopon_core::bounded_attribute(call.id.as_str()).as_ref(),
             suggestion.index = index,
             suggestion.category = suggestion.category.as_str(),
@@ -196,14 +196,14 @@ pub(crate) fn suggest_improvement_into(
     Ok(crate::memory::Outcome::Exit(0))
 }
 
-fn refuse(model_turn: u32, call_id: &str, reason: &'static str) {
+fn refuse(model_step: u32, call_id: &str, reason: &'static str) {
     tracing::Span::current().record("error.type", reason);
     tracing::info!(
         name: "agent.improvement.refused",
         target: "dekopon_agent::audit",
         {
             audit.event = "agent.improvement.refused",
-            model.turn = model_turn,
+            step.number = model_step,
             gen_ai.tool.call.id = dekopon_core::bounded_attribute(call_id).as_ref(),
             reason = reason,
         },

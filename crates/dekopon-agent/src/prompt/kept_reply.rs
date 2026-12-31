@@ -536,9 +536,7 @@ fn a_question_is_refused_while_a_reply_waits_and_a_held_back_one_is_taken_back()
     let (outcome, spans) = super::tool_traces::traced(3, || {
         run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap()
     });
-    let asking = spans
-        .find("prompt.model_turn", &[("model.turn", "2")])
-        .unwrap();
+    let asking = spans.find("prompt.step", &[("step.number", "2")]).unwrap();
     let ask_span = spans
         .find("tool.call", &[("gen_ai.tool.call.id", "ask")])
         .unwrap();

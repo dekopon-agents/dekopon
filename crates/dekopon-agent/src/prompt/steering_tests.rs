@@ -112,7 +112,7 @@ fn an_aborted_call_keeps_its_step_number_and_finishes_once() {
     );
     let outcome = result.expect("abort does not spend the only step");
     assert_eq!(outcome.answer, "done");
-    assert_eq!(outcome.model_turns, 1);
+    assert_eq!(outcome.model_steps, 1);
     assert_eq!(
         model.request(1),
         [
@@ -123,11 +123,11 @@ fn an_aborted_call_keeps_its_step_number_and_finishes_once() {
     assert_eq!(
         sink.labels(),
         [
-            "model-turn 1/1",
+            "model-step 1/1",
             "steered 1",
-            "model-turn 1/1",
+            "model-step 1/1",
             "answered 1 calls=0",
-            "finished Answered turns=1 calls=0"
+            "finished Answered steps=1 calls=0"
         ]
     );
     let captured = captured.expect("an answered session is captured");
@@ -225,7 +225,7 @@ fn a_boundary_steer_follows_the_draft_before_the_only_finished_event() {
     );
     let outcome = result.expect("the queued steer holds the draft back");
     assert_eq!(outcome.answer, "draft\n\ndone");
-    assert_eq!(outcome.model_turns, 2);
+    assert_eq!(outcome.model_steps, 2);
     assert_eq!(
         model.request(1),
         [
@@ -237,12 +237,12 @@ fn a_boundary_steer_follows_the_draft_before_the_only_finished_event() {
     assert_eq!(
         sink.labels(),
         [
-            "model-turn 1/2",
+            "model-step 1/2",
             "answered 1 calls=0",
             "steered 1",
-            "model-turn 2/2",
+            "model-step 2/2",
             "answered 2 calls=0",
-            "finished Answered turns=2 calls=0"
+            "finished Answered steps=2 calls=0"
         ]
     );
     assert_eq!(

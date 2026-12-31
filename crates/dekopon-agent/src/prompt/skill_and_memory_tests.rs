@@ -42,7 +42,7 @@ fn mounted_skills_are_listed_by_summary_and_read_on_demand() {
         &[],
     )
     .0
-    .expect("skill reads are recoverable model turns");
+    .expect("skill reads are recoverable model steps");
 
     assert_eq!(outcome.answer, "Reviewed.");
     let roles = model.first_roles();

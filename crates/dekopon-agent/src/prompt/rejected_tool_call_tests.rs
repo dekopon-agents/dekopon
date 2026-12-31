@@ -7,7 +7,7 @@ use crate::memory::Outcome;
 
 use super::{
     ASSET_TOOL_NAME, BAD_SCRIPT_ARGUMENTS_FEEDBACK, FixedAssets, IMPROVEMENT_TOOL_NAME,
-    MAX_TOOL_CALLS_PER_TURN, PromptError, RecordingRuntime, SCRIPT_TOOL_NAME, ScriptedModel,
+    MAX_TOOL_CALLS_PER_STEP, PromptError, RecordingRuntime, SCRIPT_TOOL_NAME, ScriptedModel,
     SessionInputs, agent_config, agent_config_call, answer, exchanges, last_tool_results, limits,
     reject_tool_call, run_prompt, run_prompt_session, script_argument, script_call, script_tool,
     text_asset, tool_call, unknown_tool_feedback,
@@ -183,7 +183,7 @@ fn ignored_argument_names_use_the_shared_attribute_bound() {
 }
 
 #[test]
-fn three_consecutive_turns_of_unknown_tools_stop_before_the_step_limit() {
+fn three_consecutive_steps_of_unknown_tools_stop_before_the_step_limit() {
     let model = ScriptedModel::new([
         tool_call("call-1", "echo_echo", json!({})),
         tool_call("call-2", "echo_echo", json!({})),
@@ -245,7 +245,7 @@ fn a_rejected_call_beside_a_valid_one_still_runs_the_valid_one() {
         .expect("the model recovers from one rejected call");
 
     assert_eq!(outcome.answer, "done");
-    assert_eq!(outcome.model_turns, 2);
+    assert_eq!(outcome.model_steps, 2);
     assert_eq!(runtime.scripts.lock().as_slice(), ["gh pr view 12"]);
     let feedback = model.tool_messages();
     assert_eq!(feedback.len(), 2, "{feedback:?}");
@@ -256,7 +256,7 @@ fn a_rejected_call_beside_a_valid_one_still_runs_the_valid_one() {
 }
 
 #[test]
-fn malformed_bash_calls_on_successive_turns_both_get_command_guidance() {
+fn malformed_bash_calls_on_successive_steps_both_get_command_guidance() {
     for arguments in [
         json!({"script":"echo hi"}),
         json!({"command":42}),
@@ -282,10 +282,10 @@ fn malformed_bash_calls_on_successive_turns_both_get_command_guidance() {
 
 #[test]
 fn a_terminal_batch_of_bad_participant_types_keeps_the_cause_and_no_partial_feedback() {
-    let model = ScriptedModel::new((1..=3).map(|turn| {
+    let model = ScriptedModel::new((1..=3).map(|step| {
         let bad = |id| {
             tool_call(
-                &format!("{turn}-{id}"),
+                &format!("{step}-{id}"),
                 SCRIPT_TOOL_NAME,
                 json!({"command":"true","as":42}),
             )
@@ -314,9 +314,9 @@ fn a_terminal_batch_of_bad_participant_types_keeps_the_cause_and_no_partial_feed
 }
 
 #[test]
-fn accepts_ten_tool_calls_in_one_model_turn() {
-    assert_eq!(MAX_TOOL_CALLS_PER_TURN, 10);
-    let tool_calls = (0..MAX_TOOL_CALLS_PER_TURN)
+fn accepts_ten_tool_calls_in_one_model_step() {
+    assert_eq!(MAX_TOOL_CALLS_PER_STEP, 10);
+    let tool_calls = (0..MAX_TOOL_CALLS_PER_STEP)
         .map(|index| ModelToolCall {
             id: format!("call-{index}").into(),
             kind: "function".to_owned(),
@@ -330,18 +330,18 @@ fn accepts_ten_tool_calls_in_one_model_turn() {
     let runtime = RecordingRuntime::new(0);
 
     let outcome = run_prompt(&model, &runtime, "fan out", None, limits(2, 32))
-        .expect("ten calls remain inside the per-turn bound");
+        .expect("ten calls remain inside the per-step bound");
 
     assert_eq!(
         outcome.script_calls,
-        u32::try_from(MAX_TOOL_CALLS_PER_TURN).expect("tool-call bound fits u32")
+        u32::try_from(MAX_TOOL_CALLS_PER_STEP).expect("tool-call bound fits u32")
     );
-    assert_eq!(runtime.scripts.lock().len(), MAX_TOOL_CALLS_PER_TURN);
+    assert_eq!(runtime.scripts.lock().len(), MAX_TOOL_CALLS_PER_STEP);
 }
 
 #[test]
-fn rejects_eleven_tool_calls_in_one_model_turn() {
-    let tool_calls = (0..=MAX_TOOL_CALLS_PER_TURN)
+fn rejects_eleven_tool_calls_in_one_model_step() {
+    let tool_calls = (0..=MAX_TOOL_CALLS_PER_STEP)
         .map(|index| ModelToolCall {
             id: format!("call-{index}").into(),
             kind: "function".to_owned(),
@@ -366,7 +366,7 @@ fn rejects_eleven_tool_calls_in_one_model_turn() {
     let runtime = RecordingRuntime::new(0);
 
     let error = run_prompt(&model, &runtime, "fan out", None, limits(2, 32))
-        .expect_err("eleven calls must exceed the per-turn bound");
+        .expect_err("eleven calls must exceed the per-step bound");
 
     assert!(matches!(
         error,

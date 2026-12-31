@@ -517,7 +517,7 @@ async fn another_sender_runs_under_its_own_leg_after_the_holders_receipts_finish
         .iter()
         .enumerate()
         .filter_map(|(index, record)| {
-            matches!(record, Record::Span { name: "gateway.session", .. }
+            matches!(record, Record::Span { name: "gateway.turn", .. }
             if record.field("gen_ai.operation.name") == Some("invoke_agent"))
             .then_some(index)
         })

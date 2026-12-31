@@ -1246,7 +1246,7 @@ mod tests {
         use opentelemetry::trace::TracerProvider as _;
 
         tracing::subscriber::with_default(registry(), || {
-            let outer = tracing::info_span!("gateway.session");
+            let outer = tracing::info_span!("gateway.turn");
             let _outer = outer.enter();
             let inner = tracing::info_span!("broker.leg");
             let _inner = inner.enter();
@@ -1260,7 +1260,7 @@ mod tests {
         let subscriber =
             registry().with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
         tracing::subscriber::with_default(subscriber, || {
-            let span = tracing::info_span!("gateway.session");
+            let span = tracing::info_span!("gateway.turn");
             let _entered = span.enter();
             assert!(
                 crate::current_trace_context().is_some(),
@@ -1500,7 +1500,7 @@ mod tests {
             || {
                 let span = hidden();
                 let _entered = span.enter();
-                tracing::warn!(name: "gateway.session.failed", target: "dekopon_gatewayd", "gateway.session.failed");
+                tracing::warn!(name: "gateway.turn.failed", target: "dekopon_gatewayd", "gateway.turn.failed");
                 crate::current_trace_context()
             },
         );
@@ -1597,7 +1597,7 @@ mod tests {
     fn a_warning_inside_a_span_the_console_hides_carries_trace_ids() {
         assert_warning_has_ids(
             "warn",
-            || tracing::info_span!(target: "dekopon_gatewayd", "gateway.session"),
+            || tracing::info_span!(target: "dekopon_gatewayd", "gateway.turn"),
         );
         assert_warning_has_ids("info", || tracing::debug_span!(target: "h2", "Connection"));
         assert_warning_has_ids("info", || tracing::trace_span!(target: "h2", "poll"));

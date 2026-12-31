@@ -237,7 +237,7 @@ async fn a_confirmed_restart_notice_survives_abandoned_cleanup() {
         }
         first.stop().await;
         assert_eq!(world.posted(), [GOES_ON]);
-        assert_eq!(world.events("gateway.sessions.abandoned"), 1);
+        assert_eq!(world.events("gateway.turns.abandoned"), 1);
         assert_eq!(
             world
                 .logs
@@ -314,7 +314,7 @@ async fn a_streamed_restart_notice_survives_a_stalled_formatting_edit() {
         })
         .await;
     first.stop().await;
-    assert_eq!(world.events("gateway.sessions.abandoned"), 1);
+    assert_eq!(world.events("gateway.turns.abandoned"), 1);
     world.see(|chats| {
         let messages = chats.replies(DIRECT, ts(&request));
         assert_eq!(messages.len(), 1);

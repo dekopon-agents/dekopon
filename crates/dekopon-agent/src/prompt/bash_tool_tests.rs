@@ -167,7 +167,7 @@ impl ScriptRuntime for StaticHelpRuntime {
 }
 
 #[test]
-fn run_turns_bakes_in_whatever_command_word_help_the_runtime_reports() {
+fn run_steps_bakes_in_whatever_command_word_help_the_runtime_reports() {
     let runtime = StaticHelpRuntime {
         words: vec!["gh".to_owned()],
         help: BTreeMap::from([("gh".to_owned(), "Usage: gh <command>".to_owned())]),

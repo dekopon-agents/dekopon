@@ -1038,7 +1038,7 @@ async fn an_error_from_a_named_provider_moves_on_and_is_logged_with_its_name_and
         assert_eq!(alone.replies, [session::MODEL_PROVIDER_REPLY]);
         let stopped = alone
             .capture
-            .events_where("dekopon_gatewayd", &[("message", "gateway.session.failed")]);
+            .events_where("dekopon_gatewayd", &[("message", "gateway.turn.failed")]);
         let [stopped] = stopped.as_slice() else {
             panic!("{stopped:?}")
         };
@@ -1147,28 +1147,28 @@ fn the_turn_contains_the_completion_then_the_tool_and_its_script() {
         .await;
         assert_eq!(driver.replies(), ["done"]);
     }));
-    let sessions = spans.named("gateway.session");
-    let turns = spans.named("prompt.model_turn");
+    let turns = spans.named("gateway.turn");
+    let steps = spans.named("prompt.step");
     let completions = spans.named("model.complete");
     let tools = spans.named("tool.call");
     let scripts = spans.named("shell.script");
-    let ([session], [first, second], [request, answer], [tool], [script]) = (
-        sessions.as_slice(),
+    let ([turn], [first, second], [request, answer], [tool], [script]) = (
         turns.as_slice(),
+        steps.as_slice(),
         completions.as_slice(),
         tools.as_slice(),
         scripts.as_slice(),
     ) else {
         panic!("expected two model calls and one script");
     };
-    assert_eq!(attribute(session, "prompt.max_steps").as_deref(), Some("3"));
+    assert_eq!(attribute(turn, "prompt.max_steps").as_deref(), Some("3"));
     assert_eq!(
-        attribute(session, "prompt.max_capability_calls").as_deref(),
+        attribute(turn, "prompt.max_capability_calls").as_deref(),
         Some("7")
     );
-    for (turn, model) in [(first, request), (second, answer)] {
-        assert_eq!(turn.parent_span_id, session.span_context.span_id());
-        assert_eq!(model.parent_span_id, turn.span_context.span_id());
+    for (step, model) in [(first, request), (second, answer)] {
+        assert_eq!(step.parent_span_id, turn.span_context.span_id());
+        assert_eq!(model.parent_span_id, step.span_context.span_id());
     }
     assert_eq!(tool.parent_span_id, first.span_context.span_id());
     assert_eq!(script.parent_span_id, tool.span_context.span_id());

@@ -4394,7 +4394,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_session_that_exports_nothing_still_carries_one_trace() {
-            let span = tracing::info_span!("gateway.session");
+            let span = tracing::info_span!("gateway.turn");
             let _entered = span.enter();
             assert!(
                 current_trace_parent().is_none(),
