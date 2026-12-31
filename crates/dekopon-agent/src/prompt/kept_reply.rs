@@ -368,7 +368,10 @@ fn a_drop_beside_a_decline_takes_effect_even_when_the_decline_is_refused() {
     );
 
     for (arguments, refusal) in [
-        (json!({}), REQUIRED_REPLY_RESULT),
+        (
+            json!({}),
+            "This turn requires a reply. The remaining calls in this batch were skipped.",
+        ),
         (
             json!({"why": "x"}),
             r#"model arguments for tool "decline_chat_reply" must be an empty object. The remaining calls in this batch were skipped."#,
@@ -387,6 +390,68 @@ fn a_drop_beside_a_decline_takes_effect_even_when_the_decline_is_refused() {
             ModelMessage::tool("decline-call", refusal),
         ]);
     }
+}
+
+#[test]
+fn dropping_a_report_still_requires_an_optional_reply_after_work() {
+    for inputs in [
+        SessionInputs::new("report", limits(8, 8)).with_optional_reply(),
+        SessionInputs::new("report", limits(8, 8)).with_optional_reply_for_another(),
+    ] {
+        let chat = Chat::default();
+        let model = Model::new(
+            &chat,
+            [
+                (script_call("work", "echo done"), During::Quiet),
+                (answer("the report"), says("never mind")),
+                (
+                    beside(drop_reply(json!({})), decline(json!({}))),
+                    During::Quiet,
+                ),
+                (answer("Already done."), During::Quiet),
+            ],
+        );
+        let (result, _) = run(&model, &RecordingRuntime::new(1), inputs);
+        assert_eq!(result.unwrap().answer, "Already done.");
+        model.assert_last_results(&[
+            ModelMessage::tool("work", "ran 9 bytes\n[exit code: 0]"),
+            ModelMessage::tool("drop", REPLY_DROPPED_RESULT),
+            ModelMessage::tool(
+                "decline-call",
+                "Not declined: an earlier call this turn changed something, or may have, so reply with what happened. The remaining calls in this batch were skipped.",
+            ),
+        ]);
+    }
+}
+
+#[test]
+fn an_empty_drop_runs_but_a_subagent_answer_beside_a_decline_is_skipped() {
+    let chat = Chat::default();
+    let batch = beside(
+        beside(
+            script_call("send", "dekopon agent message s1 'blue'"),
+            decline(json!({})),
+        ),
+        drop_reply(json!({})),
+    );
+    let model = Model::new(
+        &chat,
+        [
+            (batch, During::Quiet),
+            (answer("Which color?"), During::Quiet),
+        ],
+    );
+    let inputs = SessionInputs::new("which color?", limits(8, 8)).with_subagent_question();
+    let runtime = RecordingRuntime::new(1);
+    let (result, _) = run(&model, &runtime, inputs);
+    assert_eq!(result.unwrap().answer, "Which color?");
+    assert!(runtime.scripts.lock().is_empty());
+    let refusal = "Not declined. The remaining calls in this batch were skipped. Run them first, then call decline_chat_reply on its own.";
+    model.assert_last_results(&[
+        ModelMessage::tool("drop", "Nothing is waiting to be sent."),
+        ModelMessage::tool("send", refusal),
+        ModelMessage::tool("decline-call", refusal),
+    ]);
 }
 
 #[test]
