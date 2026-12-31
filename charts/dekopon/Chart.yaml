@@ -6,10 +6,10 @@ description: Dekopon capability broker and chat gateway as one pod, sharing a Un
 type: application
 
 # Moves with the chart, not the application. The tag dekopon-chart-<version> publishes it.
-version: 0.99.21
+version: 0.99.180
 
 # Moves with the application, in the release-prep commit. The image tag is this with a v.
-appVersion: "0.132.0"
+appVersion: "0.291.0"
 
 # The broker is a native sidecar. Below 1.29 its restartPolicy is dropped silently and the pod never
 # starts.
