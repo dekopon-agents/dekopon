@@ -230,14 +230,23 @@ pub(crate) struct FollowTable {
     next_seq: std::sync::atomic::AtomicU64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum BidTime {
+    Recovered {
+        at: SystemTime,
+        restored: tokio::time::Instant,
+    },
+    Live(tokio::time::Instant),
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Inviter {
     Agent {
         expected: Option<u64>,
-        asked_at: Option<tokio::time::Instant>,
+        asked_at: Option<BidTime>,
     },
     Answer {
-        tagged_at: tokio::time::Instant,
+        tagged_at: BidTime,
     },
 }
 
@@ -249,7 +258,7 @@ impl Inviter {
         }
     }
 
-    const fn since(self) -> Option<tokio::time::Instant> {
+    const fn since(self) -> Option<BidTime> {
         match self {
             Self::Agent { asked_at, .. } => asked_at,
             Self::Answer { tagged_at } => Some(tagged_at),
@@ -555,9 +564,12 @@ impl FollowTable {
         if let Some(active) = resident.get(key) {
             marked.continues(active);
         }
-        if let Some(since) = by.since() {
+        if let Some(bid) = by.since() {
+            let (since, invited) = match bid {
+                BidTime::Recovered { at, restored } => (restored, at),
+                BidTime::Live(at) => (at, now.checked_sub(at.elapsed()).unwrap_or(UNIX_EPOCH)),
+            };
             marked.since = marked.since.min(since);
-            let invited = now.checked_sub(since.elapsed()).unwrap_or(UNIX_EPOCH);
             marked.marker.at_ms = marked.marker.at_ms.min(millis(invited));
         }
         resident.insert(key.to_owned(), marked.clone());

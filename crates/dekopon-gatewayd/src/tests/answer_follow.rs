@@ -1765,7 +1765,7 @@ impl dekopon_shell::CapabilityInvoker for StopsWhileItRuns {
         gate.stop_bids(
             (&message.transport, message.transport_kind),
             &message.conversation,
-            tokio::time::Instant::now(),
+            (tokio::time::Instant::now(), SystemTime::now()),
         );
         dekopon_shell::CapabilityCallResult::Succeeded
     }

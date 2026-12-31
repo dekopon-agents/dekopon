@@ -55,6 +55,7 @@ use crate::{
         Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past, Seed,
         Window,
     },
+    follow::BidTime,
     gateway::{
         quiet::Activity,
         stop::{StoppedChildren, names_requests, request_name},
@@ -873,12 +874,12 @@ impl Attendance {
 
 // The order matters: a turn keeps the greatest of its requests' bids, so after a stop only a later
 // tag gives it back the right to start a follow.
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Bid {
     Nothing,
-    Request(tokio::time::Instant),
+    Request(BidTime),
     Stopped,
-    Tag(tokio::time::Instant),
+    Tag(BidTime),
 }
 
 impl Bid {
@@ -899,12 +900,12 @@ impl Bid {
             MessageId::Native(_)
                 if message.addressed == Some(true) && message.trigger_instructions.is_none() =>
             {
-                Self::Tag(message.received_at)
+                Self::Tag(BidTime::Live(message.received_at))
             }
             MessageId::Native(_) | MessageId::QuestionAnswer(_) => {
-                Self::Request(message.received_at)
+                Self::Request(BidTime::Live(message.received_at))
             }
-            MessageId::Resumed(resumed) => Self::again(resumed.may_follow, message.received_at),
+            MessageId::Resumed(resumed) => resumed.bid,
             MessageId::Github(_)
             | MessageId::Follow(..)
             | MessageId::Untagged(_)
@@ -914,9 +915,13 @@ impl Bid {
         }
     }
 
-    fn stop(&mut self, at: tokio::time::Instant) -> bool {
+    fn stop(&mut self, (received, stopped): (tokio::time::Instant, SystemTime)) -> bool {
+        let covered = |asked| match asked {
+            BidTime::Recovered { at, .. } => at <= stopped,
+            BidTime::Live(at) => at <= received,
+        };
         match *self {
-            Self::Tag(asked) | Self::Request(asked) if asked <= at => {
+            Self::Tag(asked) | Self::Request(asked) if covered(asked) => {
                 *self = Self::Stopped;
                 true
             }

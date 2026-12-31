@@ -1822,11 +1822,11 @@ impl Gateway {
         conversation: &Conversation,
         (received_at, stopped_at): (tokio::time::Instant, SystemTime),
     ) {
-        if self
-            .runner
-            .gate
-            .stop_bids((&route.transport, kind), conversation, received_at)
-            && let Some(table) = &self.runner.follow
+        if self.runner.gate.stop_bids(
+            (&route.transport, kind),
+            conversation,
+            (received_at, stopped_at),
+        ) && let Some(table) = &self.runner.follow
         {
             effects.waiting = self
                 .drivers
