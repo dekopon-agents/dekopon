@@ -4191,7 +4191,7 @@ impl SessionSteers {
             }
             let began = matches!(line, dekopon_agent::memory::TurnLine::Began { .. });
             let files = steers.store.inventory(&steers.access);
-            steers.turn.observe(line, &files);
+            steers.turn.observe(line, &steers.store, &files);
             if steers.turn.store_failed() {
                 steers.cancellation.cancel(CancelSource::Operator);
                 return;

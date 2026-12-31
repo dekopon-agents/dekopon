@@ -94,6 +94,7 @@ pub(crate) struct Start<'a> {
     pub(crate) histories: &'a crate::children::Histories,
     pub(crate) folder: &'a Arc<Folder>,
     pub(crate) journal: Option<&'a Journal>,
+    pub(crate) assets: &'a AssetStore,
     pub(crate) follow: Option<&'a Arc<FollowTable>>,
     pub(crate) routes: &'a RoutingTable,
     pub(crate) now: SystemTime,
@@ -103,12 +104,6 @@ enum Follow {
     Absent,
     Active(String),
     Ended,
-}
-
-#[derive(Default)]
-struct Files {
-    arrived: Vec<AssetRow>,
-    removed: BTreeSet<u64>,
 }
 
 struct Cut {
@@ -121,7 +116,7 @@ struct Cut {
     reads: Vec<bool>,
     took: Vec<Took>,
     previews: slack_history::Previews,
-    files: Files,
+    files: Vec<AssetRow>,
     jobs: Vec<dekopon_process::JobId>,
     follow: Follow,
     leave: Option<String>,
@@ -158,7 +153,7 @@ impl Cut {
             reads: Vec::new(),
             took: Vec::new(),
             previews: slack_history::Previews::default(),
-            files: Files::default(),
+            files: Vec::new(),
             jobs: Vec::new(),
             follow: Follow::Absent,
             leave: None,
@@ -225,10 +220,7 @@ impl Cut {
                     self.follow = Follow::Ended;
                 }
             }
-            Line::File(file) => self.files.arrived.push(file),
-            Line::RemovedFile(id) => {
-                self.files.removed.insert(id);
-            }
+            Line::File(file) => self.files.push(file),
             Line::Jobs(ids) => self.jobs.extend(ids),
             Line::Follow(key) => self.follow = Follow::Active(key),
             Line::Leave(key) => self.leave = Some(key),
@@ -449,7 +441,7 @@ struct Saving<'a> {
     captured: &'a CapturedTurn,
     room_message: Option<RoomMessage>,
     arrivals: &'a [Vec<u64>],
-    files: Files,
+    files: Vec<AssetRow>,
 }
 
 impl Start<'_> {
@@ -751,7 +743,7 @@ impl Start<'_> {
                     captured: &record,
                     room_message: Some(message),
                     arrivals: &[],
-                    files: Files::default(),
+                    files: Vec::new(),
                 },
             );
         }
@@ -811,27 +803,21 @@ impl Start<'_> {
         {
             return true;
         }
-        let Files { arrived, removed } = saving.files;
         let first = if saving.room_message.is_some() {
             asset::FIRST_ROOM_ASSET_ID
         } else {
             1
         };
-        let next_asset_id = arrived
+        let next_asset_id = saving
+            .files
             .iter()
-            .map(|file| file.id)
-            .chain(removed.iter().copied())
-            .map(|id| id.saturating_add(1))
+            .map(|file| file.id.saturating_add(1))
             .fold(first.max(prior.next_asset_id), u64::max);
-        let mut seen = removed;
         let mut inventory = prior.assets;
+        inventory.extend(saving.files.into_iter().map(AssetRow::registered));
+        self.assets.exclude_removed(saving.stem, &mut inventory);
+        let mut seen = BTreeSet::new();
         inventory.retain(|asset| seen.insert(asset.id));
-        inventory.extend(
-            arrived
-                .into_iter()
-                .filter(|file| seen.insert(file.id))
-                .map(AssetRow::registered),
-        );
         let appended = journal.append_turn(
             saving.stem,
             Vec::new(),

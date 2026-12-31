@@ -1,5 +1,5 @@
 mod storage;
-pub(crate) use storage::{ChatFile, Publication, Retention};
+pub(crate) use storage::{ChatFile, Publication, Retention, TurnInventory};
 use storage::{RefetchOutcome, StoreFailure};
 
 use dekopon_concurrency::{AsyncMutex, Backpressure, Deadline, Mutex, Semaphore};
@@ -621,7 +621,7 @@ impl AssetStore {
     pub fn restore(
         &self,
         access: &AssetAccess,
-        recalled: Vec<AssetRef>,
+        mut recalled: Vec<AssetRef>,
         next_id: u64,
         now: Instant,
     ) {
@@ -639,6 +639,7 @@ impl AssetStore {
             else {
                 return;
             };
+            retention.exclude_removed(&state_key.conversation.journal_stem(), &mut recalled);
             let entry = slot.insert(ConversationAssets::new(access.weak_fence(), now));
             entry.assets.extend(recalled.into_iter().map(|mut asset| {
                 let state = retention.lookup(state_key, &mut asset);
@@ -646,6 +647,10 @@ impl AssetStore {
             }));
             entry.assets.sort_by_key(|row| row.asset.id);
         });
+    }
+
+    pub(crate) fn exclude_removed(&self, stem: &str, inventory: &mut Vec<AssetRef>) {
+        self.retention.lock().exclude_removed(stem, inventory);
     }
 
     pub fn inventory(&self, access: &AssetAccess) -> Vec<AssetRef> {
@@ -3088,13 +3093,7 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
                 retention.release_all(key, [entry.assets.remove(index)]);
                 Ok(())
             })
-            .unwrap_or(Err(BlobError::Unauthorized))?;
-        if access.key == self.access.key
-            && let Some(turn) = &self.turn
-        {
-            turn.removed_file(id);
-        }
-        Ok(())
+            .unwrap_or(Err(BlobError::Unauthorized))
     }
     fn send(&self, id: u64) -> Result<Option<GeneratedImage>, BlobError> {
         let ScopedBlob { access, id, .. } = self.scoped(id);
@@ -4680,6 +4679,60 @@ pub(crate) mod retention_tests {
                 &[("message", "gateway.asset.reclaim.failed")],
             )
             .len()
+    }
+
+    #[tokio::test]
+    async fn a_helper_removal_survives_a_stale_inventory_saved_after_it() {
+        let world = Journaled::new();
+        let owner = access("parent");
+        let other = access("other");
+        let now = SystemTime::now();
+        world.file(&owner, b"aaa", now);
+        world.file(&other, b"bbb", now);
+        let stale = world.store.inventory(&owner);
+        let parent = session(Arc::new(world.store), owner.clone());
+        let helper = parent.helper(&crate::tests::image_model(), CancelSignal::never());
+        let arg = dekopon_shell::Arg::Asset(1u64.try_into().unwrap());
+        helper.accept(
+            parent.select(&[arg]).await.unwrap(),
+            &mut SharedFiles::new(),
+        );
+        helper.remove(1).unwrap();
+        journal_inventory(&world.journal, &owner, &stale, now);
+        drop(helper);
+        drop(parent);
+
+        let store = Journaled::attach(world.directory.path(), &world.journal);
+        let owner = access("parent");
+        let other = access("other");
+        for access in [&owner, &other] {
+            let recalled = world
+                .journal
+                .recall(
+                    &access.key.conversation.journal_stem(),
+                    &crate::memory::journal::records::Audience::Grant(test_grant()),
+                    durable_window(),
+                    now,
+                )
+                .unwrap();
+            store.restore(
+                access,
+                recalled.assets,
+                recalled.next_asset_id,
+                Instant::now(),
+            );
+        }
+        assert!(store.inventory(&owner).is_empty());
+        assert_eq!(register(&store, &owner), 2);
+        assert_eq!(
+            store
+                .pin(&other, 1, Recency::Keep)
+                .unwrap()
+                .unwrap()
+                .read()
+                .unwrap(),
+            b"bbb"
+        );
     }
 
     #[test]

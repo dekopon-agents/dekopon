@@ -80,6 +80,14 @@ pub(crate) struct ChatFile {
 }
 
 impl ChatFile {
+    fn of(stem: String, asset: &AssetRef) -> Self {
+        Self::new(
+            stem,
+            asset.id,
+            asset.arrived.duration_since(UNIX_EPOCH).unwrap_or_default(),
+        )
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         size_of::<Self>() + self.stem.len()
     }
@@ -109,11 +117,7 @@ impl Sought {
     pub(super) fn of(key: &AssetStateKey, asset: &AssetRef) -> Self {
         Self {
             key: StoredKey {
-                file: ChatFile::new(
-                    key.conversation.journal_stem(),
-                    asset.id,
-                    asset.arrived.duration_since(UNIX_EPOCH).unwrap_or_default(),
-                ),
+                file: ChatFile::of(key.conversation.journal_stem(), asset),
                 grant: key.grant.as_ref().clone(),
             },
             continuity: key.continuity,
@@ -178,6 +182,8 @@ struct Index {
     version: u8,
     clock: u64,
     bindings: Vec<Binding>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    removed: HashSet<ChatFile>,
     files: HashMap<String, StoredFile>,
 }
 
@@ -202,6 +208,7 @@ pub(crate) struct Retention {
     index: Index,
     persisted: Option<[u8; 32]>,
     references: HashSet<ChatFile>,
+    running: HashMap<Arc<str>, usize>,
     orphans: Vec<DiskBlob>,
     starting: bool,
     publications: Vec<Arc<PublicationRange>>,
@@ -222,6 +229,7 @@ impl Retention {
             dir: None,
             persisted: None,
             references: HashSet::new(),
+            running: HashMap::new(),
             orphans: Vec::new(),
             starting: false,
             publications: Vec::new(),
@@ -235,6 +243,7 @@ impl Retention {
                 version: 2,
                 clock: 0,
                 bindings: Vec::new(),
+                removed: HashSet::new(),
                 files: HashMap::new(),
             },
         }
@@ -818,19 +827,40 @@ impl Retention {
         asset: &AssetRef,
     ) -> Result<(), BlobError> {
         let sought = Sought::of(key, asset);
-        if let Some(index) = self
+        let binding = self
             .index
             .bindings
             .iter()
             .position(|binding| sought.finds(&binding.key))
+            .map(|index| (index, self.index.bindings.remove(index)));
+        let file = sought.file();
+        let added = self.dir.is_some()
+            && key.generation.is_some()
+            && asset.is_inbound()
+            && self.index.removed.insert(file.clone());
+        if (binding.is_some() || added)
+            && let Err(error) = self.persist()
         {
-            let binding = self.index.bindings.remove(index);
-            if let Err(error) = self.persist() {
-                self.index.bindings.insert(index, binding);
-                return Err(error);
+            if added {
+                self.index.removed.remove(&file);
             }
+            if let Some((index, binding)) = binding {
+                self.index.bindings.insert(index, binding);
+            }
+            return Err(error);
         }
         Ok(())
+    }
+
+    pub(super) fn exclude_removed(&self, stem: &str, inventory: &mut Vec<AssetRef>) {
+        if !self.index.removed.is_empty() {
+            inventory.retain(|asset| {
+                !self
+                    .index
+                    .removed
+                    .contains(&ChatFile::of(stem.to_owned(), asset))
+            });
+        }
     }
 
     pub(super) fn release_all(&mut self, key: &AssetStateKey, rows: impl IntoIterator<Item = Row>) {
@@ -993,6 +1023,12 @@ impl Retention {
                 !binding.retained
             }
         });
+        self.index.removed.retain(|file| {
+            self.running.contains_key(file.stem.as_str())
+                || conversations
+                    .get(&file.stem)
+                    .is_none_or(|current| current.contains(file))
+        });
         self.references
             .retain(|file| !conversations.contains_key(&file.stem));
         self.references
@@ -1001,6 +1037,7 @@ impl Retention {
     }
 
     pub(crate) fn reconcile(&mut self, references: &HashSet<ChatFile>) -> Result<(), BlobError> {
+        self.index.removed.retain(|file| references.contains(file));
         self.references.clone_from(references);
         let starting = self.starting;
         self.index.bindings.retain_mut(|binding| {
@@ -1029,6 +1066,41 @@ impl Retention {
             self.starting = false;
         }
         Ok(())
+    }
+}
+
+pub(crate) struct TurnInventory {
+    retention: Arc<Mutex<Retention>>,
+    stem: Arc<str>,
+}
+
+impl TurnInventory {
+    pub(crate) fn open(store: &AssetStore, stem: &str) -> Self {
+        let stem: Arc<str> = stem.into();
+        let retention = Arc::clone(&store.retention);
+        *retention
+            .lock()
+            .running
+            .entry(Arc::clone(&stem))
+            .or_default() += 1;
+        Self { retention, stem }
+    }
+
+    pub(crate) fn close(self) {
+        let mut retention = self.retention.lock();
+        if let Some(count) = retention.running.get_mut(&self.stem)
+            && *count > 1
+        {
+            *count -= 1;
+            return;
+        }
+        retention.running.remove(&self.stem);
+        let Retention {
+            index, references, ..
+        } = &mut *retention;
+        index
+            .removed
+            .retain(|file| file.stem != self.stem.as_ref() || references.contains(file));
     }
 }
 
