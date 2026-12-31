@@ -72,6 +72,87 @@ fn numbers_and_standard_filters_keep_their_json_values() {
 }
 
 #[test]
+fn from_entries_matches_jq_1_7_for_named_rows_and_value_precedence() {
+    let check = |source: &str, input: Value, expected: Value| {
+        let outcome = filter(source, input);
+        assert_eq!(outcome.exit_code.get(), 0, "{source}: {outcome:?}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&outcome.output).unwrap(),
+            expected,
+            "{source}"
+        );
+    };
+    let object = json!({"a":1,"b":false,"c":null});
+    for (source, expected) in [
+        (
+            "to_entries | map({Name:.key,Value:.value}) | from_entries | length",
+            json!(3),
+        ),
+        (
+            "to_entries | map({name:.key,value:.value}) | from_entries | keys",
+            json!(["a", "b", "c"]),
+        ),
+        (
+            "to_entries | map({key:.key,Value:.value}) | from_entries",
+            object.clone(),
+        ),
+        ("with_entries({Name:.key,Value:.value})", object.clone()),
+        ("to_entries | from_entries", object.clone()),
+    ] {
+        check(source, object.clone(), expected);
+    }
+    for (input, expected) in [
+        (
+            json!([
+                {"Key":"x","Value":1},
+                {"name":"y","value":false,"Value":9},
+                {"Name":"z","value":null,"Value":4}
+            ]),
+            json!({"x":1,"y":false,"z":null}),
+        ),
+        (
+            json!([{"key":"a","Name":"b","value":1},{"Key":"a","Value":2}]),
+            json!({"a":2}),
+        ),
+        (
+            json!([
+                {"key":"w","Key":"x","value":0},
+                {"key":false,"Key":"x","name":"y","Value":1},
+                {"key":null,"Key":false,"name":"y","Name":"z"}
+            ]),
+            json!({"w":0,"x":1,"y":null}),
+        ),
+        (json!([]), json!({})),
+    ] {
+        check("from_entries", input, expected);
+    }
+}
+
+#[test]
+fn from_entries_rejects_invalid_keys_before_length_and_allows_catch() {
+    for (input, kind) in [
+        (json!([{"value":7}]), "null"),
+        (json!([{"key":3,"value":7}]), "number"),
+        (
+            json!([{"key":"ok"},{"key":true,"Name":"ignored"}]),
+            "boolean",
+        ),
+    ] {
+        let failed = filter("from_entries | length", input.clone());
+        assert_eq!(failed.exit_code.get(), 1, "{failed:?}");
+        assert!(
+            failed.output.starts_with(&format!("jq: \"{kind} (")),
+            "{failed:?}"
+        );
+        assert_eq!(failed.output.lines().count(), 1, "{failed:?}");
+
+        let caught = filter(r#"try from_entries catch "bad key""#, input);
+        assert_eq!(caught.exit_code.get(), 0, "{caught:?}");
+        assert_eq!(caught.output, r#""bad key""#);
+    }
+}
+
+#[test]
 fn an_object_index_error_reaches_the_shell_through_command_substitution() {
     let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
         r#"page='{"message":"Bad credentials"}'
