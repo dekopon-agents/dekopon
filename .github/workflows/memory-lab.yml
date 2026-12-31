@@ -3,6 +3,7 @@ name: memory-lab
 on:
   pull_request:
     paths:
+      - 'lab/memory/**'
       - 'crates/dekopon-gatewayd/**'
       - 'crates/dekopon-agent/**'
       - 'crates/dekopon-model/**'
@@ -37,7 +38,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  LAB_HARNESS_SHA: b1ca949baf529eb2a2866c42f6c9979bb8d0ac72
   CARGO_INCREMENTAL: '0'
   CARGO_TERM_COLOR: always
 
@@ -47,10 +47,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Check out the pinned harness
+      - name: Check out the reviewed tree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.LAB_HARNESS_SHA }}
           persist-credentials: false
       - name: Exercise the exit contract without Docker or Rust
         working-directory: lab/memory
@@ -68,10 +67,9 @@ jobs:
       LAB_COST_CAP_USD: ${{ inputs.max_usd || '2' }}
       OPENROUTER_API_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.profile == 'real' && secrets.LAB_OPENROUTER_API_KEY || '' }}
     steps:
-      - name: Check out the pinned harness
+      - name: Check out the reviewed tree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.LAB_HARNESS_SHA }}
           persist-credentials: false
       - name: Validate inputs and fetch the exact candidate
         id: prepare
@@ -105,38 +103,8 @@ jobs:
               out.write('selected=' + json.dumps(names) + '\n')
               out.write('short=' + os.environ['CANDIDATE'][:8] + '\n')
           PYINPUT
-          git fetch --no-tags origin "$LAB_HARNESS_SHA"
-          test "$(git rev-parse HEAD)" = "$LAB_HARNESS_SHA"
           git fetch --no-tags origin "$CANDIDATE"
           test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE"
-          sed -i \
-            -e 's/return row\.get("event").*/return row.get("message") or fields.get("message")/' \
-            -e 's/gateway_memory_startup/gateway.memory.startup/g' \
-            -e 's/gateway_memory_deviation/gateway.memory.deviation/g' \
-            -e 's/gateway_journal_append_failed/gateway.journal.append.failed/g' \
-            -e 's/gateway_memory_retention_failed/gateway.memory.retention.failed/g' \
-            lab/memory/report.py
-          if git grep -Fq 'sessions.memory.path' "$CANDIDATE" -- crates/dekopon-gatewayd/src/config.rs; then
-            sed -i \
-              -e 's/"sessions": {"journal":/"sessions": {"memory":/' \
-              -e 's/"recall": "journal", //g' \
-              -e 's/"mode": "persistent", "recall": "none"/"mode": "oneShot"/' \
-              lab/memory/lab.py
-          fi
-          if git grep -Fq 'deserialize_with = "registered_models"' "$CANDIDATE" -- crates/dekopon-gatewayd/src/config.rs; then
-            sed -i '/"models": \[self.chat_model(model),/,+1c\
-                      "models": {entry.pop("name"): entry for entry in (\
-                          self.chat_model(model), self.summarizer_model(model))},' lab/memory/lab.py
-          fi
-          if git grep -Fq 'deserialize_with = "folders::read"' "$CANDIDATE" -- crates/dekopon-gatewayd/src/config.rs; then
-            sed -i -E '
-              /"transport": "dev", "conversation":/c\            "id": ROUTES[conversation],
-              /"routes": \[route/,/route\("none"/ {
-                s/"routes": \[/"routes": {/
-                s@route\("(summary|plain|none)"@"/fauxlack/dev/dm/\1": route("\1"@
-                s/\)\],/\)},/
-              }' lab/memory/lab.py
-          fi
           sudo git config --global --add safe.directory "$GITHUB_WORKSPACE"
           mkdir -p lab/memory/runs "$RUNNER_TEMP/memory-lab-results"
           echo "BASH_ENV=$RUNNER_TEMP/memory-lab.bash" >> "$GITHUB_ENV"
@@ -184,10 +152,6 @@ jobs:
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(fromJSON(steps.prepare.outputs.selected || '[]'), 'summaries-off-vs-on') }}
         shell: bash
         run: run_scenario summaries-off-vs-on
-      - name: config-check (exploratory)
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(fromJSON(steps.prepare.outputs.selected || '[]'), 'config-check') }}
-        shell: bash
-        run: run_scenario config-check
       - name: Summarize every scenario and enforce required results
         if: ${{ always() }}
         shell: bash
@@ -196,44 +160,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo chown -R "$(id -u):$(id -g)" lab/memory/runs lab/memory/.work 2>/dev/null || true
-          python3 - <<'PYSUMMARY'
-          import json, os, re, sys
-          from pathlib import Path
-          sys.path.insert(0, 'lab/memory')
-          import report
-          results = Path(os.environ['RUNNER_TEMP']) / 'memory-lab-results'
-          lines = ['| Scenario | Label | Exit code | Reason | Candidate SHA | UID separation |',
-                   '|---|---|---|---|---|---|']
-          failed = os.environ['PREPARED'] != 'success'
-          if failed:
-              lines.append('| setup | infrastructure | 5 | input, fetch or runner setup failed; see log | '
-                           + os.environ['CANDIDATE'] + ' | unavailable |')
-          else:
-              names = dict.fromkeys(os.environ['SCENARIOS'].replace(',', ' ').split())
-              for name in names:
-                  codefile = results / (name + '.code')
-                  code = int(codefile.read_text()) if codefile.exists() else 5
-                  logfile = results / (name + '.log')
-                  log = logfile.read_text(errors='replace') if logfile.exists() else ''
-                  reasons = re.findall(r'^lab: ([^\n]+)', log, re.M)
-                  reason = reasons[-1] if reasons else 'infrastructure: scenario did not finish'
-                  separation = 'unavailable'
-                  directories = re.findall(r'^run directory: (.+)$', log, re.M)
-                  if directories:
-                      meta = Path(directories[-1]) / 'meta.json'
-                      try:
-                          separation = json.loads(meta.read_text())['uids']['separation']
-                      except (OSError, ValueError, KeyError):
-                          pass
-                  label = report.LABELS[name]
-                  failed |= (label == 'required' and code != 0) or code in (2, 3, 4, 5)
-                  reason = reason.replace('|', '/').replace('\r', ' ')
-                  lines.append(f'| {name} | {label} | {code} | {reason} | '
-                               f'{os.environ["CANDIDATE"]} | {separation} |')
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
-              out.write('\n'.join(lines) + '\n')
-          sys.exit(1 if failed else 0)
-          PYSUMMARY
+          python3 lab/memory/summary.py
       - name: Upload all run evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
