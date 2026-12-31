@@ -746,3 +746,156 @@ fn access_splits_a_room_from_a_wildcard_only_for_the_person_with_an_exception() 
         }
     }
 }
+
+fn history(report: &str, place: &str, person: &str) -> String {
+    let chat = format!("  {place}  ");
+    let principal = format!(" -> {person} via ");
+    let mut lines = report.lines();
+    lines
+        .find(|line| line.starts_with(&chat) && line.contains(&principal))
+        .unwrap_or_else(|| panic!("missing {place} for {person}\n{report}"));
+    lines
+        .map_while(|line| line.strip_prefix("    "))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn history_follows_the_selected_route_and_only_saved_turns_cross_grants() {
+    let policy = r#"
+@id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
+@id("upper") permit(principal, action == Dekopon::Action::"cli-probe.upper", resource)
+unless { principal == Dekopon::Principal::"ben" };
+"#;
+    let broker = BROKER.replace(
+        "principals:",
+        "principals:\n  projects: {subjects: [drn:discord:channel:99:42]}",
+    );
+    let deployment = Deployment::new(policy, &broker, SECRET_MAP);
+    let gateway = format!("{GATEWAY}  /discord/discord/channel/brief: {{id: '43', agent: tracker-bot, memory: {{mode: oneShot}}}}
+sessions:
+  memory: {{path: journal}}
+  assets: {{path: assets}}
+");
+    let report = |gateway: &str, continuity: &str| {
+        write_private(&deployment.path("gateway.yaml"), gateway.as_bytes());
+        write_private(
+            &deployment.path("broker.yaml"),
+            format!("{broker}chatMemory: {{continuityPolicy: {continuity}}}").as_bytes(),
+        );
+        let output = deployment.check();
+        assert!(output.status.success(), "{output:?}");
+        stdout(&output)
+    };
+    let paranoid = report(&gateway, "paranoid");
+    let relaxed = report(&gateway, "relaxed");
+    let decisions = |text: &str| {
+        text.lines()
+            .filter(|line| line.contains("prompt="))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(decisions(&paranoid), decisions(&relaxed));
+    for (person, calls) in [("ana", "cli-probe.upper"), ("ben", "none")] {
+        for kind in ["channel", "thread"] {
+            let place = format!("{kind} */*");
+            assert_eq!(tools(&paranoid, &place, person), calls);
+            let strict = history(&paranoid, &place, person);
+            assert!(
+                strict.contains(&format!("Members who can ask in the same {kind}")),
+                "{strict}"
+            );
+            assert!(strict.contains("The speakers' allowed call names must match. Tighter limits on the same calls can leave old results visible."), "{strict}");
+            assert!(!strict.contains("across different grants"), "{strict}");
+            let open = history(&relaxed, &place, person);
+            assert!(
+                open.contains("saved tool results and files even across different grants"),
+                "{open}"
+            );
+            assert!(!open.contains("must match"), "{open}");
+            let mapped = format!("{kind} 99/42");
+            assert_eq!(tools(&paranoid, &mapped, person), calls);
+            assert!(history(&paranoid, &mapped, person).contains(
+                "The room's allowed call names must match, even if personal tools differ."
+            ));
+            assert_eq!(
+                history(&paranoid, &format!("{kind} */43"), person),
+                "No conversation history carries over between turns."
+            );
+        }
+    }
+    assert_eq!(
+        history(&relaxed, "directMessage team/*", "ana"),
+        "Only the sender can get answers based on this DM's history."
+    );
+    let resident = report(GATEWAY, "relaxed");
+    let transient = history(&resident, "channel */*", "ben");
+    assert!(
+        transient.contains("allowed call names must match"),
+        "{transient}"
+    );
+    assert!(!transient.contains("saved"), "{transient}");
+}
+
+#[test]
+fn stored_group_dms_pool_only_within_one_dm_and_private_threads_stay_separate() {
+    let broker = BROKER.replace(
+        r#""drn:discord:user::2""#,
+        r#""drn:discord:user::2", "drn:slack:user:team:u2""#,
+    );
+    let deployment = Deployment::new(&[PROMPT, PUBLIC, SEARCH].concat(), &broker, SECRET_MAP);
+    for (level, scope) in [
+        ("thread", "Each thread in a group DM has its own history."),
+        (
+            "channel",
+            "All threads in the same group DM share one history.",
+        ),
+    ] {
+        let gateway = format!(
+            "{GATEWAY}  /slack/slack/group: {{agent: tracker-bot, memory: {{level: {level}}}}}
+sessions:
+  memory: {{path: journal}}
+  assets: {{path: assets}}
+"
+        );
+        write_private(&deployment.path("gateway.yaml"), gateway.as_bytes());
+        let output = deployment.check();
+        assert!(output.status.success(), "{output:?}");
+        let report = stdout(&output);
+        for (person, calls) in [
+            ("ana", "cli-probe.upper, http-probe.fetch"),
+            ("ben", "cli-probe.upper"),
+        ] {
+            let group = "groupDirectMessage team/*";
+            assert_eq!(tools(&report, group, person), calls);
+            let dm = history(&report, group, person);
+            assert!(dm.starts_with(scope), "{dm}");
+            assert!(!dm.contains("must match"), "{dm}");
+            let thread = history(&report, "thread team/*", person);
+            assert!(
+                thread.contains("The speakers' allowed call names must match."),
+                "{thread}"
+            );
+            assert!(
+                thread.contains(
+                    "Each private thread the agent is invited to or follows has a separate history."
+                ),
+                "{thread}"
+            );
+            assert!(!thread.contains("group DM"), "{thread}");
+            for text in [dm, thread] {
+                assert!(text.contains("Registered members who can ask share messages, replies and captured tool calls and results even when their tools differ."), "{text}");
+                assert!(
+                    text.contains("Private reasoning requires matching grants."),
+                    "{text}"
+                );
+                assert!(
+                    text.contains(
+                        "Quoted posts from unregistered people can influence answers but do not let them ask."
+                    ),
+                    "{text}"
+                );
+            }
+        }
+    }
+}

@@ -123,6 +123,12 @@ when { context has conversation && context.conversation.id == "coding" };
     let text = output(&routes, &snapshot);
     let peer = &snapshot.peers[&501];
     let mut lines = text.lines();
+    assert_eq!(
+        lines.next(),
+        Some(
+            "Prompt decisions show who may ask. Membership is unknown. Each * matches separate places."
+        )
+    );
     for room in ["coding", "support"] {
         assert_eq!(
             lines.next(),
@@ -188,6 +194,20 @@ when { context has conversation && context.conversation.id == "coding" };
                         "  {kind} team/{room}  {subject} -> {principal} via gateway (uid 501){space}  {decision}"
                     )
                 );
+                if decision != "prompt=denied" {
+                    assert_eq!(
+                        lines.next(),
+                        Some(
+                            "    Members who can ask in the same thread may get answers based on each other's messages and replies."
+                        )
+                    );
+                    let comparison = if room == "support" {
+                        "    The room's allowed call names must match, even if personal tools differ."
+                    } else {
+                        "    The speakers' allowed call names must match."
+                    };
+                    assert_eq!(lines.next(), Some(comparison));
+                }
             }
         }
     }
@@ -207,7 +227,9 @@ unless { context.request.url.path like "/public/*" };
 "#).await;
     let text = output(&routes, &snapshot);
     assert!(
-        text.contains("prompt=conditional(thread)  tools=none"),
+        text.contains(
+            "prompt=conditional(thread)  tools=none\n    Members who can ask in the same thread"
+        ),
         "{text}"
     );
     assert!(
@@ -371,6 +393,30 @@ when { context has conversation && context.conversation has thread && context.co
     );
 }
 
+#[tokio::test]
+async fn without_storage_group_dm_threads_keep_separate_histories() {
+    let (routes, snapshot) = fixture(
+        "
+  /slack/chat/group: {agent: reviewer, memory: {level: channel}}
+  /slack/chat/group/empty: {agent: reviewer, id: g0, memory: {maxTurns: 0}}
+",
+        "",
+    )
+    .await;
+    let text = output(&routes, &snapshot);
+    let (fallback, empty) = text.split_once("/slack/chat/group/empty").unwrap();
+    assert!(fallback.contains("in the same thread"), "{text}");
+    assert!(
+        fallback.contains("The speakers' allowed call names must match."),
+        "{text}"
+    );
+    assert!(!fallback.contains("even when their tools differ"), "{text}");
+    assert!(
+        empty.contains("No conversation history carries over between turns"),
+        "{text}"
+    );
+}
+
 const GITHUB_ROUTES: &str = "
   /github/chat/channel/widget:
     id: owner.repo
@@ -517,7 +563,8 @@ async fn a_check_lists_only_its_subject_on_its_fixed_conversation() {
         rows,
         [
             "  directMessage -/check  drn:tel:number::15550100000 -> alice via gateway (uid 501)  \
-          prompt=allowed  tools=http-probe.fetch"
+          prompt=allowed  tools=http-probe.fetch",
+            "    Only the sender can get answers based on this DM's history."
         ],
         "{text}"
     );
