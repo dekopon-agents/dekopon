@@ -1233,6 +1233,9 @@ fn a_job_started_in_a_saved_file_or_its_function_is_the_files_own_statement() {
     }
 }
 
+const BUSY_APPEND: &str =
+    "`>> busy.md` did not run: out of memory; a name that isn't in the workspace starts empty";
+
 #[test]
 fn a_refused_append_stops_the_stage_even_when_a_later_redirect_copies_stdout() {
     for stage in [
@@ -1246,11 +1249,7 @@ fn a_refused_append_stops_the_stage_even_when_a_later_redirect_copies_stdout() {
         let provider = Provider::default();
         let script = format!(r#"{stage}; echo "${{PIPESTATUS[*]}}""#);
         let outcome = interpreter(Limits::default()).run(&script, &provider);
-        assert_eq!(
-            outcome.output,
-            "`>> busy.md` did not run: out of memory; a name that isn't in the workspace starts empty\n75 0",
-            "{stage}"
-        );
+        assert_eq!(outcome.output, format!("{BUSY_APPEND}\n75 0"), "{stage}");
         assert_eq!(*provider.attempts.lock(), ["fs"], "{stage}");
     }
 }
@@ -1279,6 +1278,11 @@ fn a_later_redirect_keeps_the_appended_file_and_expands_each_name_once() {
             &["fs"],
         ),
         (
+            "echo new >>notes.md 2>$(echo inner >>notes.md; echo err); cat notes.md",
+            "old\ninner\nnew",
+            &["fs"],
+        ),
+        (
             "echo new >>notes.md 2>/dev/stdout; cat notes.md",
             "old\nnew",
             &["fs"],
@@ -1298,6 +1302,23 @@ fn a_later_redirect_keeps_the_appended_file_and_expands_each_name_once() {
 }
 
 #[test]
+fn a_refused_redirect_restores_the_buffer_and_its_pipeline_write_priority() {
+    for (producer, expected) in [("", "old"), ("echo winner >log | ", "winner")] {
+        let provider = Provider::default();
+        let script = format!(
+            r#"echo old >log; {producer}upper sent 2>log >>"$(echo inner >>log; echo busy.md)"; echo $?; cat log"#
+        );
+        let outcome = interpreter(Limits::default()).run(&script, &provider);
+        assert_eq!(
+            outcome.output,
+            format!("{BUSY_APPEND}\n75\n{expected}"),
+            "{script}"
+        );
+        assert_eq!(*provider.attempts.lock(), ["fs"], "{script}");
+    }
+}
+
+#[test]
 fn an_append_in_a_scripts_own_process_stops_when_its_read_never_ran() {
     let outcome = interpreter(Limits::default()).run(
         "echo new >> busy.md; echo $?; cat busy.md",
@@ -1305,7 +1326,7 @@ fn an_append_in_a_scripts_own_process_stops_when_its_read_never_ran() {
     );
     assert_eq!(
         outcome.output,
-        "`>> busy.md` did not run: out of memory; a name that isn't in the workspace starts empty\n75\ncat: out of memory"
+        format!("{BUSY_APPEND}\n75\ncat: out of memory")
     );
     assert_eq!(outcome.capability_calls, 0, "{outcome:?}");
 }

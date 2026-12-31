@@ -3099,32 +3099,50 @@ impl<'a> Evaluator<'a> {
                 })?
             }
         };
-        let mut opened = BTreeMap::new();
+        let before = redirects
+            .output
+            .iter()
+            .filter(|redirect| match redirect.target {
+                RedirectTarget::Buffer { .. } => true,
+                RedirectTarget::Stream(_) => false,
+            })
+            .nth(1)
+            .map(|_| (Arc::clone(&self.buffers), self.jobs.written.clone()));
         let (stdout, stderr) =
             follow_redirects(&redirects.output, Sink::Value, |target, append| {
-                let name = self.expand_redirect_name(
-                    target,
-                    "dekopon-shell: a redirection target must expand to exactly one buffer name",
-                )?;
-                let sink = Sink::named(name, append);
-                if let Sink::Buffer { name, .. } = &sink {
-                    if !append {
-                        opened.insert(name.clone(), (Change::Replaced, CapturedBytes::default()));
-                    } else if !self.buffers.contains_key(name) && !opened.contains_key(name) {
-                        opened.insert(name.clone(), (Change::Created, self.file_to_append(name)?));
-                    }
+                self.open_output(target, append)
+            })
+            .inspect_err(|_| {
+                if let Some(previous) = before {
+                    (self.buffers, self.jobs.written) = previous;
                 }
-                Ok::<_, CommandFailure>(sink)
             })?;
-        for (name, (change, bytes)) in opened {
-            self.jobs.written.mark_command(&name, change);
-            Arc::make_mut(&mut self.buffers).insert(name, bytes);
-        }
         Ok(StageStreams {
             input,
             stdout,
             stderr,
         })
+    }
+
+    fn open_output(&mut self, target: &Word, append: bool) -> Result<Sink, CommandFailure> {
+        let name = self.expand_redirect_name(
+            target,
+            "dekopon-shell: a redirection target must expand to exactly one buffer name",
+        )?;
+        let sink = Sink::named(name, append);
+        if let Sink::Buffer { name, .. } = &sink {
+            let (change, bytes) = if append {
+                if self.buffers.contains_key(name) {
+                    return Ok(sink);
+                }
+                (Change::Created, self.file_to_append(name)?)
+            } else {
+                (Change::Replaced, CapturedBytes::default())
+            };
+            Arc::make_mut(&mut self.buffers).insert(name.clone(), bytes);
+            self.jobs.written.mark_command(name, change);
+        }
+        Ok(sink)
     }
 
     fn route_flow_diagnostics(

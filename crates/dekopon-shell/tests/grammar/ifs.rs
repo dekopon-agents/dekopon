@@ -178,6 +178,20 @@ fn later_redirects_leave_earlier_files_created_or_truncated_as_in_bash() {
 }
 
 #[test]
+fn a_later_redirect_can_log_to_an_earlier_target_as_in_bash() {
+    for command in ["echo body", "{ echo body; }"] {
+        for redirects in [r#"2>>log >"$(pick)" 2>&1"#, r#"2>log >"$(pick)""#] {
+            compare_result(
+                &format!(
+                    "pick() {{ echo selected >>log; echo out; }}; {command} {redirects}; cat log; cat out"
+                ),
+                Diagnostics::Compare,
+            );
+        }
+    }
+}
+
+#[test]
 fn an_inner_pipeline_inherits_the_enclosing_redirect_as_in_bash() {
     let group = r#"{ printf 'x\ny\n' | while read l; do echo "p $l" >&2; echo "$l"; done; }"#;
     for script in [

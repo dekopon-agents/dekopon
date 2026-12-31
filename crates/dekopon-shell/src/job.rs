@@ -531,7 +531,7 @@ pub(crate) struct Written {
     pub(crate) change: Change,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct WrittenFiles(BTreeMap<String, Written>);
 
 impl WrittenFiles {
