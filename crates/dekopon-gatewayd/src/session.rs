@@ -2418,7 +2418,7 @@ enum SessionState {
 #[derive(Clone, Copy, PartialEq)]
 enum Completion {
     Sealed,
-    Attachments,
+    Multipart,
     Stream,
     StreamStopRequested,
 }
@@ -2548,7 +2548,7 @@ impl SessionCancellation {
             }
             SessionState::Streaming
             | SessionState::Completing(
-                Completion::Attachments | Completion::Stream | Completion::StreamStopRequested,
+                Completion::Multipart | Completion::Stream | Completion::StreamStopRequested,
             )
             | SessionState::Delivering
             | SessionState::Cancelled(_) => {}
@@ -2562,10 +2562,10 @@ impl SessionCancellation {
         }
     }
 
-    pub(crate) fn start_attachment_delivery(&self) {
+    pub(crate) fn start_multipart_delivery(&self) {
         let mut state = self.state.lock();
         if state.phase == SessionState::Completing(Completion::Sealed) {
-            state.phase = SessionState::Completing(Completion::Attachments);
+            state.phase = SessionState::Completing(Completion::Multipart);
         }
     }
 
@@ -2633,7 +2633,7 @@ impl SessionCancellation {
         let mut state = self.state.lock();
         match &mut state.phase {
             SessionState::Cancelled(_) => return CancelOutcome::AlreadyCancelled,
-            SessionState::Completing(Completion::Attachments)
+            SessionState::Completing(Completion::Multipart)
                 if by != StopBy::Other(CancelSource::Restart) => {}
             // The socket event stops other work now, but only Slack's refusal can take back the last write.
             SessionState::Completing(completion)

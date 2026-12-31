@@ -866,10 +866,9 @@ impl WhatsappDriver {
                 .map_err(request_failed)?
                 .bearer_auth(self.access_token.expose());
             let response = match sending.as_deref_mut() {
-                Some(part) => part.send(request).await,
-                None => request.send().await,
-            }
-            .map_err(request_failed)?;
+                Some(part) => part.send(request, request_failed).await,
+                None => request.send().await.map_err(request_failed),
+            }?;
             let status = response.status();
             let header = super::retry_after_header(&response);
             let body = super::reply_body(status, bounded_response(response).await)?;

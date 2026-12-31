@@ -16,6 +16,7 @@ pub(super) enum Reply {
     Takes,
     Refuses,
     RefusesAndHangsUp,
+    Throttles,
     Fails,
     Silence,
     Gibberish,
@@ -100,6 +101,16 @@ impl Reply {
             Self::Takes => (200, service.body(200, path), 0),
             Self::Refuses => (400, service.body(400, path), 0),
             Self::RefusesAndHangsUp => (400, service.body(400, path), 9),
+            Self::Throttles => {
+                let body = match service {
+                    Service::Discord => json!({"retry_after": 2}),
+                    Service::Telegram => {
+                        json!({"ok": false, "error_code": 429, "parameters": {"retry_after": 2}})
+                    }
+                    Service::WhatsApp => json!({"error": {"code": 130429, "retry_after": 2}}),
+                };
+                (429, body, 0)
+            }
             Self::Fails => (503, service.body(503, path), 0),
             Self::Silence => return Vec::new(),
             Self::Gibberish => (200, json!({}), 0),
@@ -172,6 +183,14 @@ async fn told_through(
         service.driver(endpoint),
     )
     .await;
+    next_turn(runner, route, &models).await
+}
+
+async fn next_turn(
+    runner: Arc<SessionRunner>,
+    route: crate::routes::BoundRoute,
+    models: &ModelScript,
+) -> (String, Vec<String>) {
     let quiet = Arc::new(RecordingDriver::default());
     run_session(runner, route, message("did it arrive?"), quiet).await;
     let mut prompt = models.prompt(models.requests() - 1);
@@ -248,6 +267,66 @@ async fn a_long_answer_cut_after_its_first_part_keeps_that_part_in_the_record() 
                 "{case}"
             );
         }
+    }
+}
+
+fn on_second_part(
+    service: Service,
+    second: impl Fn() -> Reply + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    let posts = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&posts);
+    let endpoint = serve_http(move |path, _, body| {
+        let mut posts = recorded.lock();
+        posts.push(service.posted(path, body));
+        let reply = if posts.len() == 2 {
+            second()
+        } else {
+            Reply::Takes
+        };
+        reply.bytes(service, path)
+    });
+    (endpoint, posts)
+}
+
+#[tokio::test]
+async fn stop_during_a_retry_keeps_only_the_first_part_for_the_next_turn() {
+    let text = format!("```\n{}```", LONG_LINE.repeat(400));
+    for service in SERVICES {
+        let (capture, _guard) = capture_spans();
+        let directory = temporary();
+        let (broker, _observed) =
+            stub_broker(directory.path(), vec![probe_listing(), probe_listing()]).await;
+        let models = ModelScript::new([answer(&text), answer("next")]);
+        let runner = runner(broker, Arc::clone(&models), 4);
+        let route = persistent_route(model_config(), window());
+        let mut asked = message("question");
+        asked.reply = service.target();
+        let stop = crate::transport::CancelRequest::of(&message("stop"));
+        let (endpoint, posts) = on_second_part(service, || Reply::Throttles);
+        let turn = run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            asked,
+            service.driver(&endpoint),
+        );
+        let ((), outcome) = tokio::join!(turn, async {
+            wait_for_events(&capture, &[("message", "rate.limit.wait")], 1).await;
+            let outcome = runner.gate.cancel(&stop).running;
+            step_clock(Duration::from_secs(3)).await;
+            outcome
+        });
+        let (opening, kept) = next_turn(runner, route, &models).await;
+        let posts = posts.lock();
+        assert_eq!(outcome, CancelOutcome::Cancelled, "{service:?}");
+        assert_eq!(posts.len(), 3, "{service:?}");
+        assert!(posts[1].contains(LONG_LINE));
+        assert_eq!(posts[2], crate::session::STOPPED_REPLY, "{service:?}");
+        let prefix = posts[0].strip_suffix("```").unwrap();
+        assert!(text.starts_with(prefix));
+        assert_eq!(kept, [prefix], "{service:?}");
+        let notice = "[gateway: your previous answer was stopped partway: the person stopped it. The person saw only the part kept above.]";
+        assert!(opening.contains(notice), "{service:?}: {opening}");
     }
 }
 
@@ -440,6 +519,83 @@ async fn final_answer(
         sign: None,
     });
     policy.terminal(Terminal::Answered(answer)).await
+}
+
+#[tokio::test]
+async fn stop_holds_a_refused_part_but_leaves_an_in_flight_part_uncertain() {
+    use crate::progress::Words;
+    use crate::session::SessionCancellation;
+    use crate::transport::PostFate;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Stop {
+        Never,
+        Waiting,
+        InFlight,
+    }
+
+    let text = "abcdefghij".repeat(1000);
+    for service in SERVICES {
+        for stop in [Stop::Never, Stop::Waiting, Stop::InFlight] {
+            let (capture, _guard) = capture_spans();
+            let cancellation = SessionCancellation::new();
+            let owner = cancellation.clone();
+            let (endpoint, posts) = on_second_part(service, move || {
+                if stop == Stop::InFlight {
+                    assert!(owner.cancel_for_owner(CancelVia::StopReply));
+                    Reply::Takes
+                } else {
+                    Reply::Throttles
+                }
+            });
+            let send = final_answer(
+                service,
+                &endpoint,
+                OutboundReply::text(&text),
+                cancellation.clone(),
+            );
+            let (delivery, ()) = tokio::join!(send, async {
+                if stop != Stop::InFlight {
+                    wait_for_events(&capture, &[("message", "rate.limit.wait")], 1).await;
+                    assert!(!cancellation.cancel(dekopon_agent::CancelSource::Restart));
+                    if stop == Stop::Waiting {
+                        assert!(cancellation.cancel_for_owner(CancelVia::StopReply));
+                    }
+                    step_clock(Duration::from_secs(3)).await;
+                }
+            });
+            let mut posts = posts.lock();
+            let confirmed = posts[0].len();
+            assert!(text.starts_with(&posts[0]));
+            match stop {
+                Stop::Never => {
+                    assert_eq!(delivery.words, Words::Arrived);
+                    let refused = posts.remove(1);
+                    assert_eq!(refused, posts[1]);
+                    assert_eq!(posts.concat(), text);
+                }
+                Stop::Waiting => {
+                    assert_eq!(delivery.words, Words::Stopped { confirmed });
+                    assert_eq!(posts.len(), 3);
+                    assert_eq!(posts[2], crate::session::STOPPED_REPLY);
+                }
+                Stop::InFlight => {
+                    let Words::Lost {
+                        confirmed: kept,
+                        answer,
+                        ..
+                    } = delivery.words
+                    else {
+                        panic!("{service:?}: {delivery:?}");
+                    };
+                    assert_eq!(kept, confirmed);
+                    assert_eq!(answer.fate, PostFate::Unconfirmed);
+                    assert_eq!(posts.len(), 3);
+                    assert_eq!(posts[2], "I may not have delivered the rest of my answer.");
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
