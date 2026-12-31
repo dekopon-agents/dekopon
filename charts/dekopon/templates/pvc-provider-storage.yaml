@@ -6,11 +6,9 @@ metadata:
   labels:
     {{- include "dekopon.labels" . | nindent 4 }}
   annotations:
-    # Durable provider data is never silently deleted with a Helm release.
     helm.sh/resource-policy: keep
-    # Helm's annotation says nothing to a GitOps controller. Argo CD syncing with prune deletes any
-    # live object the rendered desired state stops containing, so the same retention has to be
-    # spelled in its vocabulary: Prune=false for the sync, Delete=false for the Application itself.
+    # Argo CD ignores Helm's annotation. Without these, a sync with prune or deleting the Application
+    # deletes the providers' data.
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
 spec:
   accessModes:

@@ -32,8 +32,8 @@ resolver = "3"
 [workspace.package]
 version = "0.132.0"
 edition = "2024"
-# The one deliberate copy of rust-toolchain.toml's channel, kept for crates.io metadata. It moves
-# with the component toolchain pin; see the comment above `wasmtime` below.
+# A copy of rust-toolchain.toml's channel for crates.io. It moves with the component toolchain pin
+# below.
 rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dekopon-agents/dekopon"
@@ -79,10 +79,8 @@ log = { version = "0.4.33", default-features = false }
 parking_lot = "0.13.0"
 arc-swap = "1.9.2"
 percent-encoding = "2.3.2"
-# `internal-logs` is the SDK's only runtime failure channel since the global error handler was
-# removed: without it every export failure — expired token, missing header, receiver down — is
-# discarded in silence. Each exporting binary filters the `opentelemetry` target off its own OTLP
-# layer, so these records reach stdout/stderr only and cannot feed export failures back into export.
+# `internal-logs` is the SDK's only way to report a failed export. Each binary keeps those records out
+# of its own OTLP layer.
 opentelemetry = { version = "0.33.0", default-features = false, features = ["internal-logs", "logs", "trace"] }
 opentelemetry-appender-tracing = "0.33.0"
 opentelemetry-http = { version = "0.33.0", default-features = false }
@@ -124,8 +122,8 @@ x509-parser = { version = "0.18.1", default-features = false }
 #   ci/toolchain.env               wasm-tools, with its sha256
 #   deny.toml [[skip]]             wasm-encoder / wasmparser / wit-parser versions
 # then rebuild every examples/providers/*.wasm on the pinned CI image.
-# wit-bindgen's generated code must agree with the wasm-tools CLI and with Wasmtime's component
-# model crates. History: #206; #191 is the lone wit-bindgen bump that could not build.
+# wit-bindgen's generated code must agree with the wasm-tools CLI and with Wasmtime's component model
+# crates.
 wasmtime = { version = "50.0.4", default-features = false, features = ["component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
 wit-bindgen = { version = "0.63.0", default-features = false, features = ["bitflags", "macros", "realloc"] }
 
@@ -153,10 +151,8 @@ dekopon-concurrency = { version = "=0.132.0", path = "crates/dekopon-concurrency
 dekopon-telemetry = { version = "=0.132.0", path = "crates/dekopon-telemetry" }
 dekopon-gatewayd = { version = "=0.132.0", path = "crates/dekopon-gatewayd" }
 
-# Temporary upstream fix for scoped-dispatch cold-callsite loss:
-# https://github.com/tokio-rs/tracing/pull/3614
-# Patch the shared core so direct and transitive tracing consumers use the same dispatcher.
-# Remove once a crates.io release includes this fix.
+# https://github.com/tokio-rs/tracing/pull/3614, patched in the shared core so every tracing consumer
+# uses the same dispatcher. Remove it once a crates.io release has it.
 [patch.crates-io]
 tracing-core = { git = "https://github.com/dekopon-agents/tracing", rev = "27724a8896d55dc50ad5a66f7e4e7dfc0cd507ac" }
 
@@ -167,7 +163,6 @@ unsafe_code = "deny"
 broken_intra_doc_links = "deny"
 
 [workspace.lints.clippy]
-# Shape lints whose existing violations carry site expectations.
 too_many_lines = "warn"
 fn_params_excessive_bools = "warn"
 struct_excessive_bools = "warn"
@@ -176,21 +171,18 @@ match_wildcard_for_single_variants = "warn"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
-# Span guards, mutexes, and RefCell borrows held across `.await` corrupt trace parenting or
-# deadlock. `clippy.toml` names the tracing guard types for `await_holding_invalid_type`.
+# Held across `.await`, these corrupt trace parenting or deadlock.
 await_holding_invalid_type = "deny"
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
-# Discarding a failure's cause at the site that discards it is the most common defect class in
-# this repository. A site that legitimately drops one takes a scoped `#[allow]` with a reason.
+# Losing a failure's cause is this repository's most common defect. A site that means to takes a
+# scoped `#[allow]` with a reason.
 map_err_ignore = "deny"
 let_underscore_must_use = "deny"
-# A panic in `dekopon-gatewayd` drops a live chat session and one in `dekopon-brokerd` takes the only
-# authorization path down with it.
+# A panic in the gateway drops a live chat; one in the broker takes down the only authorization path.
 unwrap_used = "deny"
 expect_used = "deny"
-# `Arc::clone(&x)`/`Rc::clone(&x)` at the callsite distinguishes a refcount bump from a deep copy
-# of the pointee, which matters where the pointee is a session, a policy set, or a component.
+# So a refcount bump never reads as a deep copy.
 clone_on_ref_ptr = "deny"
 
 [profile.release]
@@ -199,16 +191,16 @@ strip = "symbols"
 # Preserve cross-crate optimization while letting release runners codegen in parallel.
 codegen-units = 4
 
-# Test executables are what a warm CI build still links, and full DWARF for Wasmtime dominates
-# that link. A panic names its file and line without any.
+# Full DWARF for Wasmtime dominates a warm CI build's link, and a panic names its file and line
+# without it.
 [profile.dev]
 debug = false
 
-# Every broker boot compiles provider components with Cranelift. Unoptimized, that compile is
-# ~90% of `cargo test` CPU; optimizing just the compiler crates cuts suite CPU 8x.
-# Their checks on themselves stay off: they are slow, and Cranelift's debug assertions also turn on
-# its `log::trace!` calls, which every test that captures logs then records.
-# `sha2` is here because tests hash tens of megabytes.
+# Unoptimized, compiling provider components is ~90% of `cargo test` CPU; optimizing just these crates
+# cuts the suite's CPU 8x.
+# Their checks on themselves stay off: they are slow, and Cranelift's also turn on `log::trace!` calls
+# that tests capturing logs would record.
+# sha2 is here because tests hash tens of megabytes.
 [profile.dev.package]
 cranelift-codegen = { opt-level = 3, debug-assertions = false, overflow-checks = false }
 cranelift-bforest = { opt-level = 3, debug-assertions = false, overflow-checks = false }

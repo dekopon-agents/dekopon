@@ -7,16 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-# Test scaffolding, not product surface. It is reachable only as a path `[dev-dependencies]` entry,
-# so it stays out of `.github/release-crates.txt`, out of every published archive, and out of the
-# dependency tree CI checks for broker crates inside `dekopon-gatewayd`.
+# Only ever a path dev-dependency: never published, never in a daemon's dependency tree.
 publish = false
 
 [dependencies]
 parking_lot.workspace = true
-# Every dekopon crate here is already a normal dependency of `dekopon-gatewayd`, and this crate
-# reaches every consumer as a dev-dependency only, so `cargo tree --edges normal` for
-# `dekopon-gatewayd` and `dekopon-brokerd` is unchanged by their presence here.
 dekopon-broker-protocol.workspace = true
 dekopon-model.workspace = true
 dekopon-process.workspace = true

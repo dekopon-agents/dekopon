@@ -18,15 +18,13 @@ include = ["src/**", "README.md", "Cargo.toml"]
 dekopon-concurrency.workspace = true
 dekopon-broker-protocol.workspace = true
 dekopon-process.workspace = true
-# Loaded skills: the session shows a model text `dekopon-config` already read and bounded.
 dekopon-config.workspace = true
 dekopon-core = { workspace = true, features = ["native", "tokio-task"] }
 dekopon-model.workspace = true
 dekopon-model-token-governor.workspace = true
 dekopon-shell.workspace = true
 dekopon-telemetry.workspace = true
-# A session that exports no telemetry still mints its own W3C trace, and the invocation
-# identifiers derived from it bind attestations to proposals and name calls in audit.
+# A session without telemetry still mints a trace: attestations and audit identifiers come from it.
 getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true

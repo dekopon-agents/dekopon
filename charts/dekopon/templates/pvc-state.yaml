@@ -7,13 +7,9 @@ metadata:
     {{- include "dekopon.labels" . | nindent 4 }}
   annotations:
     {{- if .Values.state.keepOnUninstall }}
-    # Retain the live model credentials across uninstall.
     helm.sh/resource-policy: keep
-    # That annotation is a Helm-uninstall protection and a GitOps controller does not read it. Argo
-    # CD syncing with prune deletes any live object the rendered desired state stops containing —
-    # set state.existingClaim, or leave the chart source briefly unresolvable, and the live ChatGPT
-    # credentials go with it. Prune=false covers the sync, Delete=false covers the
-    # Application itself being deleted. Argo reads both off the live object.
+    # Argo CD ignores Helm's annotation. Without these, a sync with prune or deleting the Application
+    # deletes the live logins.
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
     {{- end }}
 spec:
@@ -24,6 +20,5 @@ spec:
   {{- end }}
   resources:
     requests:
-      # local-path has ALLOWVOLUMEEXPANSION false. This size is final for the life of the volume.
       storage: {{ .Values.state.size | quote }}
 {{- end }}

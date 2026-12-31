@@ -169,7 +169,6 @@ publish_provider() {
   mv -f -- "$component_temp" "$destination/$asset"
 }
 
-# Put the pinned wasm-tools on PATH for build.sh when the machine has another version or none.
 use_pinned_wasm_tools() {
   # shellcheck source=/dev/null
   source "$root/ci/toolchain.env"
@@ -184,7 +183,6 @@ use_pinned_wasm_tools() {
       Linux-x86_64) platform=x86_64-linux expected=$WASM_TOOLS_SHA256 ;;
       Linux-aarch64) platform=aarch64-linux expected=$WASM_TOOLS_SHA256_AARCH64_LINUX ;;
       Darwin-arm64) platform=aarch64-macos expected=$WASM_TOOLS_SHA256_AARCH64_MACOS ;;
-      # build.sh names the version to install.
       *) return ;;
     esac
     local archive="wasm-tools-$WASM_TOOLS_VERSION-$platform.tar.gz"

@@ -1,25 +1,12 @@
-# Dekopon — one pod, two private UIDs, one IPC group.
-#
-# Most of the values below are constrained by what the daemons check at startup, not by taste:
-# dekopon-brokerd validates the owner, mode, link count and every path ancestor of every file it
-# touches, and refuses to serve when one is wrong. A pod that "looks configured" and never becomes
-# ready is the normal symptom.
-
 image:
   repository: ghcr.io/dekopon-agents/dekopon
-  # Empty means "v" + .Chart.AppVersion, which names the application release this chart deploys.
-  # The published tag is the Git tag, so it carries the v. There is no `latest`, and there is no
-  # image for v0.3.0 or earlier — the image workflow landed after that release.
+  # Empty means "v" plus the chart's appVersion. There is no `latest` tag.
   tag: ""
   digest: ""
   pullPolicy: IfNotPresent
-  # No pull secret hook on purpose. Both GHCR packages this chart touches — the image and the
-  # chart itself — are public, so every pull on this path is anonymous. A dangling
-  # imagePullSecrets field would only suggest a credential is required.
 
-# The init container. Distroless has no shell, so a second image with one does the copy that turns
-# projected-volume symlinks into real owner-only files. Pinned by index digest so both
-# architectures resolve.
+# For the root init container, because Dekopon's image has no shell. Pin an index digest, which covers
+# both architectures.
 initImage:
   repository: busybox
   tag: 1.37.0-musl
@@ -34,37 +21,25 @@ serviceAccount:
   name: ""
   annotations: {}
 
-# ---------------------------------------------------------------------------------------------
-# Identity
-# ---------------------------------------------------------------------------------------------
-# 65532 is not a preference. The image bakes /opt/dekopon/providers/*.wasm owned by 65532:65532,
-# and dekopon-brokerd compares a provider file's owner against its own euid before loading it. Any
-# other broker UID makes every provider fail to load. The chart pins broker UID/GID even for a
-# custom image. The gateway container overrides these defaults with UID/GID 65533:65533;
-# supplementary group 65534 reaches only IPC, never private credential files.
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
   runAsGroup: 65532
   supplementalGroups: [65534]
   seccompProfile:
-    # wasmtime JITs through Cranelift and needs mmap with PROT_EXEC, mprotect, memfd_create, and
-    # SIGSEGV/SIGBUS handlers for guard-page traps. RuntimeDefault permits all of that. Do not
-    # narrow this to a hand-written profile without proving a provider still loads.
+    # Wasmtime's JIT needs mmap with PROT_EXEC, mprotect and memfd_create. A narrower profile must
+    # still load a provider.
     type: RuntimeDefault
-  # fsGroup is deliberately absent. It can make projected credentials group-readable.
+  # No fsGroup: it can make projected credentials group-readable.
 
 securityContext:
   allowPrivilegeEscalation: false
-  # Neither daemon writes outside its mounted volumes. A private /tmp is mounted for each daemon so an
-  # incidental temporary file cannot turn into a crash.
   readOnlyRootFilesystem: true
   capabilities:
     drop: [ALL]
 
-# The init container is the one thing in this chart that runs as root, because chowning an
-# emptyDir or a local-path volume root to 65532 requires CAP_CHOWN, and re-chmodding an already
-# 65532-owned directory on a restart requires CAP_FOWNER. Everything else is dropped.
+# The only root container: CAP_CHOWN hands fresh volumes to 65532, and CAP_FOWNER changes their modes
+# again after a restart.
 initSecurityContext:
   runAsNonRoot: false
   runAsUser: 0
@@ -77,22 +52,7 @@ initSecurityContext:
   seccompProfile:
     type: RuntimeDefault
 
-# ---------------------------------------------------------------------------------------------
-# Paths the chart owns
-# ---------------------------------------------------------------------------------------------
-# These are the directories the chart creates and hands to the daemons. Your broker.yaml and
-# gatewayd.yaml must name files inside them — the chart places files, it does not rewrite configs.
-#
-#   <configDir>/broker.yaml               root-owned read-only Secret projection (0444)
-#   <configDir>/policies.cedar            root-owned read-only Secret projection (0444)
-#   <configDir>/secret-map.yaml           root-owned read-only Secret projection (0444)
-#   <gatewayConfigDir>/gatewayd.yaml      root-owned read-only Secret projection (gateway only)
-#   <runtimeDir>/broker.sock              0710 dir, 65532:65534; broker binds the 0660 socket
-#   <stateDir>/<chatgpt.subdir>/          0700 dir owned by its daemon; seed-once ChatGPT credential
-#   <catalogDir>/<catalog key>            root or gateway UID, no group/world write; root requires a read-only mount
-# A ConfigMap key holding extra PEM roots the daemons and the console trust for their OTLP
-# exporters, beside the public roots; each gets it as OTEL_EXPORTER_OTLP_CERTIFICATE. For a
-# receiver on a private CA.
+# Extra PEM roots, beside the public ones, for a telemetry receiver on a private CA.
 otlp:
   caBundle:
     configMap: ""
@@ -106,173 +66,109 @@ paths:
   catalogDir: /etc/dekopon-catalog
   skillsDir: /etc/dekopon-skills
 
-# ---------------------------------------------------------------------------------------------
-# Broker
-# ---------------------------------------------------------------------------------------------
 broker:
   runtime: {}
-  # Every file below is supplied either inline (the chart writes a Secret) or by naming an object
-  # that already exists. Inline and existing are mutually exclusive; setting both is an error.
-  #
-  # The chart never parses or generates these files; examples/conditional-write/ is a working set.
+  # Give each file below inline, and the chart puts it in a Secret, or name an object that exists.
+  # The chart never rewrites them. They must name files inside `paths` above: policies.cedar and
+  # secret-map.yaml in configDir, broker.sock in runtimeDir, the agent catalog in catalogDir.
+  # examples/conditional-write/ is a working set.
   config:
-    # Chart default: a real, deny-by-default configuration that starts with the cli-probe provider
-    # loaded and nothing executable — a broker you can install and watch become ready before you
-    # give it anything that matters. Replace it.
+    # Starts, loads the cli-probe provider and allows nothing. Replace it.
     inline: |
       apiVersion: dekopon.dev/brokerd/v1alpha1
       socketPath: /run/dekopon/broker.sock
       providers:
         - /opt/dekopon/providers/cli-probe-provider.wasm
       identities:
-        # Broker-owned probes use this identity; gateway deployments map UID 65533 separately.
+        # The pod's own probes. With the gateway on, map UID 65533 too.
         - uid: 65532
           principal: dekopon-pod
           actor:
             type: service
             principal: dekopon-pod
       serverLimits:
-        # The daemon's own defaults.
         maxFrameBytes: 2097152
         ioTimeoutMs: 30000
         maxConnections: 64
         shutdownGraceMs: 120000
       hostLimits:
-        # maxMemoryBytes bounds one invocation's store (64 MiB by default). maxTotalMemoryBytes
-        # bounds all of them together: each store is charged as its guest memory grows, up to its
-        # high-water mark, and released when the store drops. A buffered HTTP response body is
-        # charged too, until the component's next host call. A grow or a body past the remaining
-        # budget is refused and the invocation fails with host-memory-budget instead of OOM-killing
-        # the pod. 256 MiB leaves the rest of the limit below to the broker process and Cranelift.
+        # Past this total a call fails with host-memory-budget, instead of the pod being OOM-killed.
+        # Keep it well under the memory limit below: the broker and Cranelift need the rest.
         maxTotalMemoryBytes: 268435456
     existingSecret: ""
-    # Key containing the complete broker.yaml document. Store bare tokens under separate keys.
     existingSecretKey: broker.yaml
 
-  # Mount a ConfigMap at <paths.configDir>/broker.d. The broker loads *.yaml and *.cedar
-  # keys except those starting with a dot. Clear broker.config.inline and leave existingSecret
-  # and broker.policies empty. Refer to secretMap and chatgpt by path beside broker.d.
+  # Or a ConfigMap whose *.yaml and *.cedar keys are mounted at <paths.configDir>/broker.d. Clear
+  # config.inline and leave policies empty.
   configDirectory:
     configMap: ""
-    # Disable this to supply peers.yaml yourself instead of the probe, gateway and console identities.
+    # False when you write peers.yaml yourself, instead of the chart's probe, gateway and console
+    # identities.
     peers: true
 
-  # Cedar policy set. Required whenever broker.yaml declares any capabilities, because a broker
-  # that declares executable capabilities and no policy refuses every request while looking
-  # configured. An @id("…") annotation is what audit records carry as policy_ids.
+  # Needed once broker.yaml declares a capability: without a policy every request is refused.
   policies:
     inline: ""
     existingSecret: ""
     existingSecretKey: policies.cedar
 
-  # Seed a ChatGPT subscription credential for the BROKER once, and never again.
-  #
-  # This is a secret map entry with `source.kind: chatgptSubscription`: the broker presents a
-  # ChatGPT access token to an allowed destination and renews it itself, 60 s before expiry, through
-  # the same refresh protocol and the same file format the gateway's model credential uses.
-  #
-  # It is a SEPARATE token family from gateway.chatgpt below, and the two must never point at one
-  # file. The refresh token rotates on every renewal and the authorization server retires its
-  # predecessor, so two independent holders of one file would eventually present a retired token and
-  # revoke the family for both. Run `dekopon-gatewayd auth chatgpt login --auth-file <path>` a second time and
-  # export that file instead. Same ChatGPT account, independent refresh token, independent
-  # revocation. The chart refuses a shared subdir.
-  #
-  # Everything the gateway's block says about seed-once applies here identically: the copy in the
-  # volume is the live one, the copy in your vault is a retired token the moment the broker refreshes,
-  # and restoring it over a live credential breaks a working broker. The difference is who reads it —
-  # so the file lands under the broker's own state directory and the gateway never receives a mount
-  # for it.
+  # A ChatGPT login for the broker, for a secret map entry with `kind: chatgptSubscription`, seeded
+  # once.
+  # Never give it gateway.chatgpt's login: each renewal retires the last refresh token, so two holders
+  # revoke it for both. Sign in again, into its own file:
+  #   dekopon-gatewayd auth chatgpt login --auth-file <path>
+  #   dekopon-gatewayd auth chatgpt export --expose-credential --auth-file <path>
+  # The pod's copy is then the only live one. Never put the exported one back over it.
   chatgpt:
     enabled: false
-    # Prefer existingSecret. `dekopon-gatewayd auth chatgpt export --expose-credential --auth-file <path>`
-    # produces the document; an External Secrets Operator ExternalSecret against a 1Password item
-    # projects the same shape. An inline value is stored in the release and returned by
-    # `helm get values`.
+    # Prefer existingSecret: `helm get values` prints an inline one.
     inline: ""
     existingSecret: ""
     existingSecretKey: chatgpt-auth.json
-    # File name inside the credential directory, and therefore the leaf your secret map entry's
-    # authFile must name. The broker writes a temporary sibling, chatgpt-auth.json.tmp-private-…, and
-    # renames it over the target, so it needs write access to the directory, not just the file.
-    # dekopon-brokerd refuses to start when that directory is not owner-only and writable.
+    # The secret map entry's authFile is <paths.stateDir>/<subdir>/<this name>.
     fileName: chatgpt-auth.json
-    # Single path segment, joined onto paths.stateDir. It is not a free path on purpose: the
-    # credential must live on the claim, and a full path could be pointed at an emptyDir. It must
-    # differ from gateway.chatgpt.subdir, and it must not be "broker" — that segment is the broker's
-    # own state subPath.
     subdir: broker-chatgpt
-    # Deliberate, destructive re-seed. Overwrites the credential in the volume with the one from the
-    # Secret, DISCARDING a refresh token that is almost certainly fresher. Use it only after a
-    # deliberate local re-login and re-export of THIS family.
-    #
-    # It is not self-clearing: while this is true, every restart re-seeds. Set it back to false once
-    # the pod has rolled. Changing it rolls the pod on its own, because it changes the init
-    # container's arguments.
+    # Overwrites the live login with the Secret's, which is almost certainly retired. Use it only
+    # after signing in and exporting again, and set it back to false after the rollout: while it is
+    # true, every restart seeds again.
     reseed: false
 
-  # A managed provider set on the state claim, for a `broker.yaml` that names `providerSet` instead
-  # of `providers`. The two are mutually exclusive in the daemon: either the components baked into
-  # the image, or a generated lock plus a content-addressed blob store that
-  # `dekopon-brokerd provider sync` resolved from digest-pinned OCI artifacts.
-  #
-  # The pod's precompile init container writes cwasm here before the broker reads it. The claim's
-  # `subdir` is mounted into the broker at `mountPath`; prepare-files creates that subtree and
-  # hands it to UID 65532 as `0700`. Both are load-bearing. The broker refuses a lock or a store it does not own, and
-  # refuses any ancestor that is group- or world-writable without the sticky bit; a fresh
-  # `local-path` volume arrives root-owned and `0777`, so a first start without the chown refuses.
-  #
-  # The lock and the store have to exist before the pod rolls: `broker.providerSync` below renders
-  # the hook Job that writes them, or run `dekopon-brokerd provider sync` yourself. The gateway never
-  # receives this mount.
+  # For a broker.yaml that names `providerSet` instead of `providers`: the components live on the
+  # state claim. The providerSync Job below, or your own `dekopon-brokerd provider sync`, must write
+  # them before the pod rolls.
   providerSet:
     enabled: false
-    # Single path segment, joined onto paths.stateDir. It is not a free path for the same reason the
-    # ChatGPT subdirs are not: the set has to live on the claim, and the init container must chown
-    # its own subtree and nothing else on it.
     subdir: providers
-    # Where the broker container sees that subdirectory. Separate from `subdir` because the broker
-    # never mounts the claim root, so the path it reads is not the path on the claim. Your
-    # broker.yaml's `providerSet.lockPath` and `providerSet.storePath` must be under this prefix;
-    # the chart places the directory, it does not rewrite configuration.
+    # broker.yaml's providerSet.lockPath and providerSet.storePath must be under this path.
     mountPath: /var/lib/dekopon/providers
 
-  # A hook Job that runs `dekopon-brokerd provider sync` with the Deployment's own image, writing
-  # `<mountPath>/providers.lock.yaml` and `<mountPath>/store` from the `providers.yaml` key of
-  # `configMap`. Requires providerSet.enabled. A failed sync fails the release before the pod rolls,
-  # and the old pod keeps serving. The claim and the ConfigMap must exist before the hook runs, so
-  # the default Helm hook requires state.existingClaim.
+  # A hook Job that fetches the components listed under providers.yaml in this ConfigMap. If it fails,
+  # the old pod keeps serving. The ConfigMap and the claim must already exist.
   providerSync:
     enabled: false
     configMap: ""
-    # Empty means Helm's pre-install,pre-upgrade hook with before-hook-creation. Any entry replaces
-    # that set entirely. Argo CD maps Helm's pre-install/pre-upgrade to PreSync, which runs before
-    # every sync wave, so Argo users set:
+    # Any entry replaces Helm's pre-install,pre-upgrade hook. Argo CD runs that hook before every sync
+    # wave, so under Argo set:
     #   argocd.argoproj.io/hook: Sync
     #   argocd.argoproj.io/sync-wave: "-2"
     #   argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
     annotations: {}
 
-  # The map contains credential references. Prefer an existing Secret for sensitive inventory.
-  # The projection is inside the broker's 0700 config directory.
+  # Prefer existingSecret when which credentials you hold is itself sensitive.
   secretMap:
     inline: ""
     existingSecret: ""
     existingSecretKey: secret-map.yaml
 
-  # Optional broker-only read-only mounts for secret-map sources and bootstrap files. Each entry is
-  # a Kubernetes volume plus its mount path; the gateway never receives these mounts. A Secret or
-  # ConfigMap volume retains its AtomicWriter symlink layout and is consumed with
-  # source.kind=kubernetesProjection. Bootstrap tokens needing the ordinary 0600 loader use
-  # broker.secretBootstrapFiles below.
+  # Read-only volumes only the broker gets, for secret map sources with `kind: kubernetesProjection`.
   # - name: api-secret
   #   mountPath: /var/run/dekopon-secrets/api
   #   volume:
   #     secret:
   #       secretName: api-secret
-  # Projected tokens stay live (no init copy); use source.kind=kubernetesProjection and
-  # declaredOrigin: serviceAccountToken with root equal to mountPath and key: token.
-  # For several CAs, repeat the configMap source with a distinct path for each ca.crt.
+  # For a projected token set `declaredOrigin: serviceAccountToken`, root to the mountPath and
+  # `key: token`.
+  # For several CAs, repeat the configMap source with a different path for each ca.crt.
   # - name: api-token
   #   mountPath: /var/run/dekopon-secrets/api-token
   #   volume:
@@ -287,25 +183,21 @@ broker:
   #             items: [{key: ca.crt, path: ca.crt}]
   secretSourceVolumes: []
 
-  # Owner-managed bootstrap/session files copied by the existing root init boundary into the
-  # broker-only 0700 config tmpfs as UID 65532, mode 0600. Secret-map adapters reference
-  # <paths.configDir>/<file>. Values never enter Helm values or the gateway.
+  # Secret keys copied at pod start to <paths.configDir>/<file>, for secret map sources with
+  # `kind: secureFile`.
   # - file: vault-token
   #   existingSecret: dekopon-vault-bootstrap
   #   existingSecretKey: token
   secretBootstrapFiles: []
 
-  # Broker-only private keys and other Tier A files. Projected Secret keys are copied at pod
-  # start into <paths.configDir>/private as regular 0600 files under a broker-owned 0700 parent.
-  # Reference that copied path, never a projected Secret key (O_NOFOLLOW rejects its symlink).
-  # Annotate the Secret for Reloader so a changed key rolls the pod.
+  # Secret keys copied at pod start to <paths.configDir>/private/<file>, such as a GitHub App's PEM.
+  # Name that path in the secret map. Annotate the Secret for Reloader so a changed key rolls the pod.
   # - file: app-key.pem
   #   existingSecret: broker-app-key
   #   existingSecretKey: private-key
   privateFiles: []
 
-  # Durable broker-owned directory on the state claim for oauth2Refresh recordPath. The broker
-  # mounts only this subtree, not the claim root or the gateway's credential directory.
+  # An oauth2Refresh entry's recordPath must be in this directory.
   oauth2Records:
     subdir: broker-oauth2-records
     mountPath: /var/lib/dekopon/oauth2-records
@@ -319,42 +211,30 @@ broker:
       cpu: "2"
       memory: 2Gi
 
-  # Plain env entries. Chat-service and model tokens are NOT here — they belong to the gateway. What the
-  # broker wants is RUST_LOG and, if broker.yaml has a telemetry section, OTEL_EXPORTER_OTLP_HEADERS
-  # (the OpenTelemetry SDK reads ingest auth from there so a token never enters the config file).
-  #
+  # Telemetry's ingest token goes here as OTEL_EXPORTER_OTLP_HEADERS, never in broker.yaml. Chat and
+  # model tokens go in gateway.env.
   env:
     - name: RUST_LOG
       value: info
   envFrom: []
 
-  # There is no HTTP health endpoint and the image has no shell, so both probes run a real broker
-  # client: `dekopon-brokerd probe` connects over the socket, passes SO_PEERCRED both
-  # ways, and gets an authorized capability list back. It appends no audit record.
-  #
-  # The startup probe is also the ordering primitive: Kubernetes does not start dekopon-gatewayd until the
-  # broker sidecar's startup probe succeeds.
   startupProbe:
     periodSeconds: 1
     timeoutSeconds: 10
-    # 5 minutes. Component compilation on a Raspberry Pi 5 is seconds, not minutes; the margin is
-    # there because a startup probe that gives up restarts the container, and a restart loop
-    # can interrupt work mid-invocation.
+    # 5 minutes, because giving up restarts the container while it is still compiling components.
     failureThreshold: 300
   readinessProbe:
     periodSeconds: 30
     timeoutSeconds: 10
     failureThreshold: 3
-  # No liveness probe, on purpose. A restart fixes nothing a human would not fix better, and it
-  # would kill a broker mid-invocation.
+  # No liveness probe: a restart would kill the calls in progress.
 
 # ---------------------------------------------------------------------------------------------
 # Gateway
 # ---------------------------------------------------------------------------------------------
 gateway:
   runtime: {}
-  # Off by default. Unlike the broker, dekopon-gatewayd cannot have a working default: it needs a chat
-  # transport, a model endpoint, and an agent catalog, and the chart can invent none of them.
+  # Needs a chat service, a model and an agent catalog, so there is no working default.
   enabled: false
 
   # The longest a stopping gateway keeps answering while it waits for 30 seconds without a turn or a
@@ -366,31 +246,22 @@ gateway:
     existingSecret: ""
     existingSecretKey: gatewayd.yaml
 
-  # The alternative to config: mount a ConfigMap of *.yaml fragments directly at
-  # paths.gatewayConfigDir, and start dekopon-gatewayd with --config on that directory.
-  # gateway.config must be empty; avoid subPath so AtomicWriter replacements remain visible.
+  # Or a ConfigMap whose *.yaml keys are mounted at paths.gatewayConfigDir. Leave config empty.
   configDirectory:
     configMap: ""
 
-  # catalogPath and referenced instruction/skill files are checked for owner and mode; a root-owned
-  # ConfigMap key is accepted on a read-only mount. The chart does not copy catalog keys.
   catalog:
     inline: ""
     existingConfigMap: ""
-    # Empty mounts every key of existingConfigMap as an agents directory; point catalogPath at
-    # paths.catalogDir itself.
+    # Empty mounts every key, as a directory of agents: point catalogPath at paths.catalogDir.
     existingConfigMapKey: dekopon.yaml
-    # Filename the catalog is mounted as, and therefore the leaf your catalogPath must name.
+    # catalogPath must end in this name.
     fileName: dekopon.yaml
 
-  # One ConfigMap per skill, keyed by skill name and mounted whole at paths.skillsDir/<skill>.
-  # items is only for nested files, since ConfigMap keys can't hold "/". An override that sets only
-  # a skill's configMap keeps the items it inherits: Helm merges maps by key and replaces lists. A
-  # configCheck.gateway.skills entry without items inherits this entry's items; items: [] mounts it
-  # whole. In a later values file, a null skill or items removes it.
-  # The gateway accepts only trusted read-only AtomicWriter volumes; do not enable fsGroup or
-  # group/world write. These are public model text, never credentials; gateway and console mount
-  # them, not broker.
+  # One ConfigMap per skill, mounted whole at paths.skillsDir/<skill>. Use items only for nested
+  # files, because a ConfigMap key can't hold "/".
+  # Helm merges maps and replaces lists: a later values file that changes only configMap keeps the
+  # items, and null removes a skill or its items.
   skills: {}
     # gh:
     #   configMap: dekopon-skill-gh
@@ -408,72 +279,45 @@ gateway:
       cpu: "1"
       memory: 512Mi
 
-  # Seed a ChatGPT subscription credential once, and never again.
-  #
-  # `dekopon-gatewayd auth chatgpt login` is a device-authorization flow: it prints a URL and waits for a
-  # human with a browser. Nothing in a pod can do that, so a `kind: chatgptSubscription` model has
-  # to be handed a credential exported from a local login — `dekopon-gatewayd auth chatgpt export`.
-  #
-  # This is the one file the chart writes that the daemon then OWNS. The refresh token rotates on
-  # every refresh and the rotated record is written back atomically, so the copy in your vault is a
-  # dead token the moment the pod refreshes. That is expected, not broken: the exported copy exists
-  # to seed a NEW deployment, it is not a backup, and restoring it over a live credential breaks a
-  # working pod. A write-back that fails logs `chatgpt.credential.save.failed` and keeps going on
-  # the in-memory token, because by then the predecessor on disk is already retired.
-  #
-  # So it is seeded once, into the persistent claim, and the init container refuses to overwrite
-  # it afterwards. It lives on the claim rather than an emptyDir precisely because an emptyDir
-  # dies with the pod, which would quietly turn "seed once" into "seed on every reschedule".
+  # A ChatGPT login for a `kind: chatgptSubscription` model, signed in on your own machine and seeded
+  # once:
+  #   dekopon-gatewayd auth chatgpt login
+  #   dekopon-gatewayd auth chatgpt export --expose-credential --namespace <ns>
+  # The pod's copy is then the only live one. Never put the exported one back over it: the first
+  # renewal retired its refresh token.
   chatgpt:
     enabled: false
-    # Prefer existingSecret. `dekopon-gatewayd auth chatgpt export --expose-credential --namespace <ns>`
-    # emits exactly this Secret, named dekopon-chatgpt-auth with the key chatgpt-auth.json; an
-    # External Secrets Operator ExternalSecret against a 1Password item projects the same shape.
-    # An inline value is stored in the release and returned by `helm get values`.
+    # Prefer existingSecret: `helm get values` prints an inline one. The export makes this Secret,
+    # named dekopon-chatgpt-auth.
     inline: ""
     existingSecret: ""
     existingSecretKey: chatgpt-auth.json
-    # File name inside the credential directory. The gateway writes a temporary sibling,
-    # chatgpt-auth.json.tmp-private-…, and renames it over the target, so it needs write access to
-    # the directory, not just the file.
     fileName: chatgpt-auth.json
-    # Single path segment, joined onto paths.stateDir. It is not a free path on purpose: the
-    # credential must land on the claim, and a full path could be pointed at an emptyDir.
     subdir: chatgpt
-    # Deliberate, destructive re-seed. Overwrites the credential in the volume with the one from
-    # the Secret, DISCARDING a refresh token that is almost certainly fresher than the exported
-    # copy — the pod's credential is the live one. Use it only after a deliberate local re-login
-    # and re-export.
-    #
-    # It is not self-clearing: while this is true, every restart re-seeds. Set it back to false
-    # once the pod has rolled. Changing it rolls the pod on its own, because it changes the init
-    # container's arguments.
+    # Overwrites the live login with the Secret's, which is almost certainly retired. Use it only
+    # after signing in and exporting again, and set it back to false after the rollout: while it is
+    # true, every restart seeds again.
     reseed: false
 
-  # The gateway's conversation journal (dekopon-gatewayd `sessions.memory`), a directory on the state
-  # claim so windows survive a reschedule. Point `sessions.memory.path` at mountPath.
+  # Keeps conversations across restarts. Point gatewayd.yaml's sessions.memory.path at mountPath.
   journal:
     enabled: false
     subdir: gateway-journal
     mountPath: /var/lib/dekopon-gatewayd/journal
 
-  # Durable attachments share the state claim with the journal. Enable both together and set
-  # gateway config sessions.assets.path to this mountPath.
+  # Keeps attachments across restarts. Point sessions.assets.path at mountPath.
   assets:
     enabled: false
     subdir: gateway-assets
     mountPath: /var/lib/dekopon-gatewayd/assets
 
-  # The gateway's wake store (dekopon-gatewayd `sessions.durable`), a directory on the state claim
-  # beside the journal and never inside it: the journal adopts every *.jsonl in its directory.
-  # Point `sessions.durable.path` at <mountPath>/state.sqlite, a SQLite file the gateway creates.
+  # Keeps scheduled wakes across restarts. Point sessions.durable.path at <mountPath>/state.sqlite.
   wakes:
     enabled: false
     subdir: gateway-wakes
     mountPath: /var/lib/dekopon-gatewayd/wakes
 
-  # gatewayd.yaml names environment variable NAMES, never values, so every chat and model
-  # credential is an ordinary secretKeyRef with no file hygiene involved. Example:
+  # gatewayd.yaml names a variable for each chat and model token, and never holds one. For example:
   #
   #   env:
   #     - name: DEKOPON_GATEWAYD_SLACK_APP_TOKEN
@@ -489,85 +333,58 @@ gateway:
       value: info
   envFrom: []
 
-  # Optional ClusterIP target for an inbound webhook listener such as WhatsApp Cloud API. This
-  # exposes only a pod port inside the cluster; put an exact-path Traefik route and public TLS
-  # boundary in a separate operator-owned manifest. gatewayd.yaml must bind 0.0.0.0 at this same
-  # port—a loopback bind is unreachable from a Kubernetes Service. No Ingress is chart-created.
+  # A cluster-only port for webhooks such as WhatsApp's. gatewayd.yaml must bind 0.0.0.0 on it. The
+  # public route and its TLS are yours to add.
   service:
     enabled: false
     port: 9080
     annotations: {}
 
-  # Private mTLS listener for VM model traffic. Inline gatewayd.yaml must declare proxy.bind
-  # on this port; with opaque config, the chart cannot inspect proxy.bind, so enable configCheck
-  # with a candidate gateway ConfigMap to validate it. Disabling configCheck for opaque config
-  # skips this check. The Secret contains tls.crt, tls.key and ca.crt; the broker never mounts it.
+  # Model traffic from VMs, over mTLS. gatewayd.yaml's proxy.bind must use this port. The Secret needs
+  # tls.crt, tls.key and ca.crt.
   proxy:
     enabled: false
     port: 9090
     tlsSecret: ""
 
-  # Server certificate for the controlApi listener, which binds loopback, so no port or Service.
-  # The Secret holds tls.crt and tls.key, mounted read-only at /etc/dekopon-control-tls in the
-  # gateway and the gateway config check: point controlApi.certFile and controlApi.keyFile at
-  # those two files. The broker never mounts it; it trusts the issuing CA through its own
-  # http.extraCABundles.
+  # The control API's certificate: a Secret with tls.crt and tls.key, mounted at
+  # /etc/dekopon-control-tls for controlApi.certFile and controlApi.keyFile. The broker trusts its CA
+  # through http.extraCABundles.
   control:
     tlsSecret: ""
 
-# ---------------------------------------------------------------------------------------------
-# Configuration check
-# ---------------------------------------------------------------------------------------------
-# A hook Job that runs `dekopon-brokerd check` and `dekopon-gatewayd check --probe` on candidate
-# configuration with the Deployment's own image, before the release changes anything; a problem
-# fails the hook and the old pod keeps serving. The candidate ConfigMaps must already hold the
-# files about to be applied when the hook runs: under Argo CD that means a second set of
-# ConfigMaps synced ahead of the Job, since the live ones change only after it. `check` with
-# `--probe` sends one short completion to each OpenRouter model, reading its apiKeyEnv from `env`,
-# and reports a model of any other kind as not probed. With `gateway.againstConfigMap` it skips a
-# model whose request settings and routes that configuration already has. Off by default.
+# Checks new configuration in a hook Job before the release changes anything; if it fails, the old pod
+# keeps serving. The ConfigMaps it names must already hold the new files, so under Argo CD sync a
+# second set of them ahead of the Job. The gateway's check sends one short completion to each
+# OpenRouter model.
 configCheck:
   enabled: false
   broker:
-    # Candidate broker.d uses the same keys as broker.configDirectory.
     configMap: ""
-    # For http.hostCABundles, name one broker.secretSourceVolumes projection (e.g. api-token).
-    # Give each ConfigMap ca.crt its own path. Create all ConfigMaps before PreSync.
-    # Only check-broker mounts the CA files, read-only at their live paths, without tokens or Secrets.
+    # For http.hostCABundles: the broker.secretSourceVolumes entry that holds the ca.crt files.
     caSourceVolume: ""
-    # ConfigMap whose providers.yaml key is the candidate provider set, required when broker.d names
-    # a providerSet. The resolved store is kept under <paths.stateDir>/config-check between runs, so
-    # the default Helm hook then requires state.existingClaim.
+    # Its providers.yaml is the new provider set, needed when broker.d names a providerSet.
     providerSetConfigMap: ""
-    # Candidate essential workflows: every *.yaml key, passed as --workflows. Requires
-    # providerSetConfigMap.
+    # Essential workflows to run against that set: every *.yaml key.
     workflowsConfigMap: ""
   gateway:
-    # Candidate gatewayd.d: every *.yaml key.
     configMap: ""
-    # Candidate agent catalog, every key a file of the directory passed as --catalog. Required with
-    # gateway.configMap.
     catalogConfigMap: ""
-    # Candidate skills, the same shape as gateway.skills, mounted at paths.skillsDir/<skill>.
-    # Required when an agent in the catalog mounts skills: the catalog check reads them.
+    # Needed when an agent in the new catalog uses skills. An entry without items takes
+    # gateway.skills' items; `items: []` mounts it whole.
     skills: {}
-    # Live gatewayd.d passed as --against. Empty probes every OpenRouter model.
+    # The live gatewayd.d. Models that haven't changed since aren't probed.
     againstConfigMap: ""
-  # Environment for the gateway check: the apiKeyEnv variable of each model it probes.
+  # The apiKeyEnv variable of each model it probes.
   env: []
-  # Empty means Helm's pre-install,pre-upgrade hook with before-hook-creation, which Argo CD runs
-  # as PreSync. Any entry replaces that set entirely.
+  # Any entry replaces Helm's pre-install,pre-upgrade hook, as in broker.providerSync.
   annotations: {}
 
-# ---------------------------------------------------------------------------------------------
-# Console
-# ---------------------------------------------------------------------------------------------
-# An idle dekopon-console container for `kubectl exec -it deploy/<release> -c console --
-# dekopon-console`, and for one whole script, `kubectl exec -i deploy/<release> -c console --
-# dekopon-console run --agent <agent> - < script.sh`. UID 65535 reaches only the broker socket,
-# through the IPC group, and holds no model or provider credential. The broker must map UID 65535
-# with an attestor grant covering `subject`, and Cedar decides what that `via` may do. Needs
-# gateway.enabled for the catalog.
+# An idle container for running an agent's commands by hand. It holds no model or provider credential.
+#   kubectl exec -it deploy/<release> -c console -- dekopon-console
+#   kubectl exec -i deploy/<release> -c console -- dekopon-console run --agent <agent> - < script.sh
+# If you write the broker's identities yourself, map UID 65535 with an attestor grant that covers
+# `subject`.
 console:
   enabled: false
   image:
@@ -575,7 +392,7 @@ console:
     tag: ""
     digest: ""
     pullPolicy: IfNotPresent
-  # DEKOPON_CONSOLE_SUBJECT for exec sessions; empty means pass --subject.
+  # Whom it acts as. Empty means pass --subject each time.
   subject: ""
   resources:
     requests:
@@ -585,26 +402,19 @@ console:
       memory: 256Mi
   env: []
 
-# ---------------------------------------------------------------------------------------------
-# Model-credential state
-# ---------------------------------------------------------------------------------------------
-# The seed-once ChatGPT credentials are retained across releases. Audit is not here: it is the
-# broker's log record, on stdout and on the OTLP receiver its telemetry block names.
 state:
-  # local-path is the target cluster's only StorageClass. It is RWO and — this is the part that
-  # matters — ALLOWVOLUMEEXPANSION is false. This claim CANNOT BE GROWN LATER. Replacing it means
-  # deliberately moving the live model credentials to the new volume.
+  # local-path can't grow a volume, so `size` is final there: a bigger one means moving the live
+  # logins by hand.
   storageClassName: local-path
   accessModes: [ReadWriteOnce]
   size: 2Gi
-  # Named annotation, not a comment: helm uninstall must not delete the live model credentials.
+  # False deletes the live logins with the release, and the Secrets they were seeded from can't
+  # restore them.
   keepOnUninstall: true
-  # Bring your own claim instead. Init keeps its root 0:0/0700; each daemon mounts only
-  # its own private subdirectory.
+  # Don't share this claim: the chart makes its root private to UID 0.
   existingClaim: ""
 
-# Optional provider storage is physically and lifecycle-separate from the state claim. The generated
-# claim is always retained.
+# Disk for providers that keep data. Uninstalling never deletes this claim.
 providerStorage:
   enabled: false
   storageClassName: local-path
@@ -613,64 +423,40 @@ providerStorage:
   existingClaim: ""
   rootPath: /var/lib/dekopon-provider-storage
 
-# Match these values in the operator-authored broker.config.inline assets section.
+# The assets section of broker.yaml must have the same values.
 brokerAssets:
   rootPath: /var/lib/dekopon-assets
   # The streamed response and its file both count during the call. A 40 MiB copy needs 80 MiB, above the 64 MiB default.
   maxInFlightBytes: 67108864
 
-# Config, runtime and broker tmp remain memory-backed. Gateway scratch is disk-backed;
-# its 1 GiB live attachment allowance is independent of kubelet enforcement of this sizeLimit.
 volumeSizes:
   config: 8Mi
   runtime: 1Mi
   tmp: 16Mi
   consoleTmp: 16Mi
-  # Size for the default gateway sessions.assetRetentionBytes (1 GiB) without a journal plus temporary overhead.
-  # If increasing the typed gateway config budget, increase this disk volume independently.
+  # Raise it with gatewayd.yaml's sessions.assetRetentionBytes (1 GiB).
   gatewayTmp: 1152Mi
-  # Size for gateway sessions.assetRetentionBytes (1 GiB) plus brokerAssets.maxInFlightBytes
-  # (64 MiB): unlinked outputs remain on this disk volume until the gateway closes them.
-  # If increasing either budget, increase this disk volume independently.
+  # Raise it with sessions.assetRetentionBytes (1 GiB) or brokerAssets.maxInFlightBytes (64 MiB).
   brokerAssets: 1152Mi
 
-# ---------------------------------------------------------------------------------------------
-# Termination
-# ---------------------------------------------------------------------------------------------
-# The containers stop in SEQUENCE — the gateway's container first, then the broker sidecar — so
-# this is the SUM of the gateway's wait and both drains, not the largest of them. dekopon-gatewayd
-# waits up to gateway.shutdownWaitSeconds for a pause, then drains in-flight sessions for its own
-# shutdownGraceMs, and dekopon-brokerd only then drains connections for its
-# serverLimits.shutdownGraceMs. Both drains default to 120000, so the default here is 600 + 120 +
-# 120 + drainBudget.bufferSeconds. Whichever daemon is still draining when this expires is SIGKILLed,
-# which for the broker is mid-invocation.
-#
-# The chart asserts this at template time, so lowering it without lowering one of the parts is a
-# refused render rather than a kill nobody sees until an invocation is cut off.
+# Must cover gateway.shutdownWaitSeconds, both daemons' shutdownGraceMs and bufferSeconds, because
+# they stop one after the other.
 terminationGracePeriodSeconds: 870
 
 drainBudget:
-  # Seconds on top of the wait and the two drains: the kubelet's SIGTERM delivery and per-container
-  # bookkeeping, each daemon's telemetry flush (an OTLP exporter can burn its whole exportTimeoutMs
-  # against a restarting collector), and the sidecar stop that only begins once the gateway's
-  # container is gone.
+  # For telemetry's last flush and the time Kubernetes takes between containers.
   bufferSeconds: 30
-  # Required for each daemon using configDirectory because the chart cannot read its shutdown
-  # grace; also set these when an existingSecret uses a non-default grace (the default is 120000 ms).
-  # These only inform the drain arithmetic; an inline shutdownGraceMs takes precedence.
+  # Set these for a configDirectory, or an existingSecret whose shutdownGraceMs isn't 120000: the
+  # chart can't read either.
   assumedBrokerShutdownGraceMs: null
   assumedGatewayShutdownGraceMs: null
 
 nodeSelector: {}
 tolerations: []
 affinity: {}
-# Annotations on the Deployment object itself, for a controller that watches the workload rather
-# than the pod — a Secret-watching restarter such as Stakater Reloader reads its configuration
-# here. podAnnotations go on the pod template instead, where such a controller never looks.
+# For a controller that watches the Deployment, such as Stakater Reloader. podAnnotations go on the
+# pod.
 deploymentAnnotations: {}
 podAnnotations: {}
 podLabels: {}
 priorityClassName: ""
-
-# No Ingress is chart-owned. gateway.service optionally creates only a cluster-local webhook
-# Service; the broker remains reachable solely through the Unix socket inside the pod.

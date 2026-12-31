@@ -31,8 +31,7 @@ thiserror.workspace = true
 tracing = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
-# The `accept()` classification is a table of Unix `errno` values; no other platform has one, and a
-# wasm guest never listens, so the dependency stays off every non-Unix build of this crate.
+# `accept()` errors are Unix errno values, and a wasm guest never listens.
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 rustix.workspace = true

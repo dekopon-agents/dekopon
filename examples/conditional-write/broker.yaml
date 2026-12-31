@@ -1,79 +1,53 @@
-# dekopon-brokerd — the only process in this example that holds any authority.
-#
-# It owns the socket, the policy, the constraint sets, and the upstream API credential, and it writes
-# every decision to stdout as a `broker.decision` or `broker.execution` audit record.
-# The gateway holds none of those; it holds a Slack token and a model endpoint.
-#
-# Hygiene, all checked at startup and all fatal:
-#   chmod 0600 broker.yaml policies.cedar
-#   chmod 0600 secret-map.yaml             # 0o077 — group/world *readable* is refused, not just writable
+# The broker: it holds the policy and the API credential.
+# Before starting it:
+#   chmod 0600 broker.yaml policies.cedar secret-map.yaml
 #   chmod 0700 ~/.local/run/dekopon
-# Every path below that is relative is resolved against this file's own directory, so the example
-# runs from a checkout without editing paths that point inside the repository. The absolute
-# `/home/you/...` paths are the ones to change: they are runtime state, not repository content.
+# Change the /home/you paths. The others are relative to this file.
 apiVersion: dekopon.dev/brokerd/v1alpha1
 
 socketPath: /home/you/.local/run/dekopon/broker.sock
 
 
-# Relative to this file's directory. Copy secret-map.yaml.example and `chmod 600` it. Startup fails
-# closed if it is missing, group-readable, or binds a listed credential twice for one capability.
+# Copy it from secret-map.yaml.example, whose header says how to add the token.
 secretMapPath: secret-map.yaml
 policiesPath: policies.cedar
 
-# This deployment's provider set is fixed and checked in, so anything in this file naming a
-# capability the gh manifest does not declare is a mistake, not an anticipation. Refuse to start
-# rather than warn. Drop this line (the default) when you want to ship policy for a provider you
-# have not dropped in yet; a capability nothing routes is denied `unconstrained-capability` at
-# invocation either way.
+# Refuses to start when something here names a capability no provider has. Drop it to write policy for
+# a provider you haven't added yet.
 strict: true
 
-# Direct paths below compile on every startup and do not use cwasm. A managed providerSet instead
-# runs provider precompile before boot, or sets compileOnLoad: true to compile without the cache.
-# Cache errors are fatal, never an implicit fallback. Do not use the retired compileCachePath.
+# Compiled again at every start. A managed providerSet keeps compiled copies instead.
 providers:
-  # The checked-in probe component: one read and one conditional write.
-  # Must be a regular single-link file owned by this UID under owner-owned directories.
   - ../providers/http-probe-provider.wasm
 
 identities:
-  # 501 is the server's own UID; change it to your own (`id -u`). A peer under any other UID needs
-  # a group-traversable socket parent (mode 0710 or 0750, owned by a group both processes are in),
-  # which is what makes the broker bind a 0660 socket. Under a private 0700 parent the broker
-  # refuses to start rather than bind a socket that peer could never open. In this single-UID
-  # deployment the attestor grant buys attribution and deny-by-default scoping, not separation —
-  # any process under this UID can already act as this peer. A dedicated gateway UID is where
-  # `via` becomes real isolation.
+  # Change 501 to your own UID (`id -u`). Any process of that UID can act as the gateway, so real
+  # separation needs a UID for the gateway alone, and the socket in a 0710 directory of a group both
+  # are in.
   - uid: 501
     principal: dekopon-gatewayd
     actor:
       type: service
       principal: dekopon-gatewayd
     attestor:
-      # This grant lets the gateway *name* Slack subjects in this workspace; it resolves none of
-      # them to a principal.
+      # The Slack users the gateway may speak for. `principals` below says who they are.
       namespaces: ["drn:slack:*:t0123abcd:*"]
 
 principals:
-  # The only place a Slack user becomes a principal. An unmapped sender reaches nothing, which is
-  # why the Slack app can be installed workspace-wide without widening anything.
+  # Anyone not listed here is refused, so the Slack app can be installed workspace-wide.
   alice:
     githubLogin: alice-dev
     subjects: [drn:slack:user:t0123abcd:u0123abcd]
 
 agents:
-  # The credentials this agent may hold, per provider; an agent with no entry calls without one. The
-  # secret map binds each to hosts, methods and paths; it is injected inside the native HTTP engine,
-  # and the model, the shell session and the guest component never observe it.
+  # The credentials this agent may use, per provider. The model and the provider never see them.
   conditional-writer:
     credentials:
       http-probe: ["drn:secret:example/api-token"]
 
 capabilities:
-  # One block per provider. Only the capabilities listed under it run: an unlisted one, including
-  # one a provider upgrade adds, is denied `unconstrained-capability` before Cedar is consulted, and
-  # a policy naming one refuses startup when `strict` is set. Each listed capability inherits the
-  # provider's constraints; a field it sets replaces the inherited one whole.
+  # A capability not listed here is refused, even one a provider upgrade adds. A field set on a
+  # capability replaces the provider's whole.
   http-probe:
     constraints:
       http:
@@ -92,16 +66,12 @@ capabilities:
         constraints:
           timeoutMs: 15000
           http:
-            # Two calls and two methods because the write pre-reads: one GET for the resource, one
-            # POST carrying the etag it just observed. That pre-read is what makes the capability
-            # `conditional` and what lets it refuse a resource that moved, before anything is
-            # written.
+            # Two calls: it reads the record first, and writes only if nothing changed since.
             allowedMethods: [GET, POST]
             maxRequests: 2
             maxResponseBytes: 262144
 
-# Optional. Uncomment to export broker spans; the ingest token is read from
-# OTEL_EXPORTER_OTLP_HEADERS by the SDK and never appears in this file.
+# Optional. The ingest token comes from OTEL_EXPORTER_OTLP_HEADERS, never from this file.
 # telemetry:
 #   endpoint: http://127.0.0.1:5080/api/default
 #   transport: http

@@ -1,8 +1,7 @@
 name: CI
 
-# Pull requests and each push to main run the full set of checks selected by changed paths.
-# To keep merges moving, the queue repeats only formatting, Clippy and the release CLI check.
-# The main run catches interactions between changes after they land.
+# The queue repeats only formatting, Clippy and the release CLI check, to keep merges moving. The run
+# on main catches changes that break each other.
 on:
   pull_request:
   merge_group:
@@ -113,7 +112,6 @@ jobs:
       - *install-rust
       - *configure-sccache
       - *restore-registry
-      # Release-profile compile gate; tag workflows still perform the final linked builds.
       - name: Check release CLIs
         run: cargo check --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console
 
@@ -193,10 +191,8 @@ jobs:
           fi
       - name: Verify broker excludes unprivileged orchestration
         shell: bash
-        # dekopon-model and dekopon-model-auth are deliberately absent from this list: the broker's
-        # `kind: chatgptSubscription` credential resolves through
-        # `dekopon_model_auth::chatgpt::CredentialFile` over dekopon-model's egress client, and a
-        # second implementation of that refresh sequence is a second way to revoke a token family.
+        # dekopon-model and dekopon-model-auth are allowed: the broker renews ChatGPT logins with
+        # them, and a second copy of that code is a second way to revoke one.
         run: |
           set -euo pipefail
           tree=$(cargo tree --locked -p dekopon-brokerd --edges normal --prefix none)
@@ -222,9 +218,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --all-features --no-deps
 
-  # rust-toolchain.toml pins the MSRV, so this one suite is both the test and the MSRV check.
-  # PRs start four independent groups alongside the library build. Its three workers
-  # replace the builder, keeping at most seven native jobs active. Main packages the full suite.
+  # rust-toolchain.toml pins the MSRV, so this is the MSRV check too.
   test_build:
     concurrency: &builder-slot
       group: ci-${{ github.event_name == 'push' && 'main' || github.run_id }}-builder
@@ -466,8 +460,7 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  # Releases ship aarch64-unknown-linux-gnu, where Wasmtime generates different machine code: run the
-  # component host's own tests natively there rather than a second copy of the workspace suite.
+  # Releases ship arm64, where Wasmtime generates different machine code.
   arm64_components:
     concurrency: &arm-slot
       group: ci-${{ github.event_name == 'push' && 'main-shard-1' || format('{0}-arm', github.run_id) }}
@@ -500,7 +493,7 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  # The RPi runs the Wasmtime-optimized ARM64 image, so pull requests test that flavor on that architecture.
+  # The optimized image runs in production on ARM64, so test that flavor there.
   wasmtime_optimization:
     name: Wasmtime optimization
     needs: changes
@@ -590,8 +583,6 @@ jobs:
     if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_otel != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    # Reads the mirrored OpenObserve image from this organization's registry. Narrower than the
-    # mirror workflow, which is the only thing allowed to write one.
     permissions:
       contents: read
       packages: read
@@ -622,8 +613,8 @@ jobs:
           restore-keys: |
             cargo-registry-v1-${{ runner.os }}-
       - name: Sign in to the organization registry
-        # The example pulls upstream by default; CI pulls the mirror instead, because an anonymous
-        # pull from a public registry fails on other people's traffic rather than on this change.
+        # CI pulls our mirror, because anonymous pulls are rate-limited across every runner sharing an
+        # address.
         run: |
           printf '%s' '${{ secrets.GITHUB_TOKEN }}' \
             | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
@@ -693,8 +684,7 @@ jobs:
             --metadata "$RUNNER_TEMP/metadata.json" \
             --plan .github/release-crates.txt \
             --changelog CHANGELOG.md
-      # Archive contents and metadata only. The test lane already builds these sources, so PRs skip
-      # the cold verify rebuild; release.yml's verify-crates job compiles the archives.
+      # Contents and metadata only: release.yml's verify-crates job compiles the archives.
       - name: Package every publishable crate
         if: ${{ needs.changes.outputs.run_build != 'false' }}
         shell: bash
@@ -782,10 +772,8 @@ jobs:
           grep -q '^apiVersion: v1$' "$RUNNER_TEMP/chatgpt-secret.yaml"
           grep -q '^kind: Secret$' "$RUNNER_TEMP/chatgpt-secret.yaml"
           grep -q '^  namespace: dekopon$' "$RUNNER_TEMP/chatgpt-secret.yaml"
-          # The Secret must carry the credential document itself, not a rendering of it.
           sed -n 's/^  chatgpt-auth.json: //p' "$RUNNER_TEMP/chatgpt-secret.yaml" \
             | base64 -d | diff - "$auth"
-          # An export with no credential must fail rather than emit a half-formed secret.
           set +e
           target/debug/dekopon-gatewayd auth chatgpt export --auth-file "$RUNNER_TEMP/absent-auth.json" \
             --expose-credential >/dev/null 2>&1
@@ -871,16 +859,12 @@ jobs:
           helm template dekopon charts/dekopon > "$RUNNER_TEMP/default.yaml"
           helm template dekopon charts/dekopon \
             -f charts/dekopon/values-pr-summarizer-linter.yaml > "$RUNNER_TEMP/realistic.yaml"
-          # The seed-once path adds a Secret, a projected source, an init block, and a subPath
-          # mount, none of which the two renders above reach.
           helm template dekopon charts/dekopon \
             -f charts/dekopon/values-pr-summarizer-linter.yaml \
             --set gateway.chatgpt.enabled=true \
             --set gateway.chatgpt.existingSecret=dekopon-chatgpt-auth > "$RUNNER_TEMP/chatgpt.yaml"
           helm template dekopon charts/dekopon \
             --set providerStorage.enabled=true > "$RUNNER_TEMP/provider-storage.yaml"
-          # The managed provider set adds a second subPath view of the claim to the broker and an
-          # init container that hands that subtree to 65532; neither of the renders above reaches it.
           helm template dekopon charts/dekopon \
             -f charts/dekopon/values-pr-summarizer-linter.yaml \
             --set broker.providerSet.enabled=true \
@@ -967,22 +951,17 @@ jobs:
           helm template dekopon charts/dekopon -f charts/dekopon/ci/values-config-directory.yaml \
             --set gateway.proxy.enabled=true --set gateway.proxy.tlsSecret=proxy-cert \
             > "$RUNNER_TEMP/opaque-proxy.yaml"
-          # Retired broker UI configuration must fail, never silently disappear.
           if helm template dekopon charts/dekopon --set broker.httpBind=127.0.0.1:8080 > "$RUNNER_TEMP/http-bind.yaml" 2> "$RUNNER_TEMP/http-bind.err"; then
             echo "retired broker listener configuration was accepted" >&2
             exit 1
           fi
           grep -q 'broker.httpBind is not supported' "$RUNNER_TEMP/http-bind.err"
-          # The namespace key is gone; a values file that still names it must say so.
           if helm template dekopon charts/dekopon --set providerStorage.enabled=true \
             --set providerStorage.existingKeySecret=dekopon-storage-key > "$RUNNER_TEMP/storage-key.yaml" 2> "$RUNNER_TEMP/storage-key.err"; then
             echo "retired provider-storage key configuration was accepted" >&2
             exit 1
           fi
           grep -q 'providerStorage.existingKeySecret is not supported' "$RUNNER_TEMP/storage-key.err"
-          # The pod's probe authenticates as its own UID, so a broker config that maps only
-          # the gateway's 65533 renders a broker that starts, binds, and never becomes ready.
-          # Refuse it at template time, not at rollout.
           cat > "$RUNNER_TEMP/foreign-uid-broker.yaml" <<'YAML'
           apiVersion: dekopon.dev/brokerd/v1alpha1
           socketPath: /run/dekopon/broker.sock
@@ -1002,9 +981,7 @@ jobs:
             exit 1
           fi
           grep -q "identities must map the broker's own UID 65532" "$RUNNER_TEMP/foreign-uid.err"
-      # The drains run in sequence, so the pod's grace has to cover their sum. A guard that never
-      # fires is not a guard: render the two shapes that must be refused and prove the message
-      # names the number, not just that something went wrong.
+      # A guard that never fires isn't one: render what must be refused.
       - name: Prove the termination budget is refused when it is too short
         shell: bash
         run: |
@@ -1022,17 +999,12 @@ jobs:
               exit 1
             }
           }
-          # 120 s of gateway drain then 120 s of broker drain do not fit in 180 s. This was the
-          # chart's own default until the assertion existed.
           assert_refused "terminationGracePeriodSeconds is 180" \
             -f charts/dekopon/values-pr-summarizer-linter.yaml \
             --set terminationGracePeriodSeconds=180
-          # 869 s covers both drains but not all of the gateway's wait for a pause before them.
           assert_refused "dekopon-gatewayd waits up to 600 s for a pause" \
             -f charts/dekopon/values-pr-summarizer-linter.yaml \
             --set terminationGracePeriodSeconds=869
-          # An existingSecret is opaque to the chart, so the arithmetic runs on the declared
-          # assumption instead of silently skipping.
           assert_refused "dekopon-brokerd drains for 300000 ms" \
             --set broker.config.inline= \
             --set broker.config.existingSecret=dekopon-config \
@@ -1065,10 +1037,7 @@ jobs:
             ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e \
             -strict -summary -verbose -kubernetes-version "$CHART_KUBERNETES_VERSION" \
             -schema-location /schemas /manifests
-      # chart-publish.yml ships a tarball, not the working tree, and .helmignore decides what
-      # goes in it. Package the chart and prove the archive renders byte-identically to the
-      # source directory, so a file dropped from the package is a CI failure rather than a
-      # surprise for whoever pulls it from GHCR.
+      # .helmignore decides what ships, so prove the archive renders the same as the source.
       - name: Package the chart and prove the archive renders identically
         shell: bash
         run: |
@@ -1086,9 +1055,7 @@ jobs:
             helm template dekopon "$tarball" $args > "$RUNNER_TEMP/from-package.yaml"
             diff -u "$RUNNER_TEMP/from-source.yaml" "$RUNNER_TEMP/from-package.yaml"
           done
-          # The README and the example values are documentation a consumer only has if they are
-          # inside the archive. Materialize the listing before grep: with pipefail, grep -q can
-          # otherwise close a successful tar early and turn its SIGPIPE into a false CI failure.
+          # Listed first: with pipefail, grep -q closing early fails tar with SIGPIPE.
           tar -tzf "$tarball" > "$RUNNER_TEMP/chart-contents.txt"
           grep -Fxq 'dekopon/README.md' "$RUNNER_TEMP/chart-contents.txt"
           grep -Fxq 'dekopon/values-pr-summarizer-linter.yaml' "$RUNNER_TEMP/chart-contents.txt"
@@ -1133,12 +1100,7 @@ jobs:
           artifact-ids: ${{ needs.cli-smoke.outputs.broker }}
           path: ${{ runner.temp }}/broker
           merge-multiple: true
-      # A rendered manifest that looks right is not a file that survives O_NOFOLLOW plus an owner
-      # and mode check. This runs the init container's real command in a real container and
-      # asserts every permission tier dekopon-brokerd enforces, then seeds a ChatGPT credential,
-      # rotates it the way save_credentials does, restarts twice, and asserts the rotated bytes
-      # survived — which is the only assertion that actually tests seed-once. The config-check
-      # hook runs this pull request's own broker, not a tagged image that exists only after release.
+      # The hook runs this pull request's own broker, because a release's image doesn't exist yet.
       - name: Prove the init container's output
         run: |
           chmod 0755 "$RUNNER_TEMP/broker/dekopon-brokerd"

@@ -1,37 +1,25 @@
-# dekopon-gatewayd — the unprivileged half. It hears the question and asks the model; it decides nothing.
-#
-# It holds a Slack app token, a Slack bot token, and a model endpoint. It holds no provider
-# credential, no policy, and no authorization. Every capability call a session makes is submitted
-# to the broker as an on-behalf-of proposal naming the sender's canonical subject, and the broker
-# alone turns that subject into a principal.
-#
-# chmod 0600 gatewayd.yaml. Relative paths resolve against this file's own directory.
+# The gateway: it holds the Slack tokens and the model, but no provider credential and no policy.
+# Before starting it, chmod 0600 gatewayd.yaml. Relative paths are relative to this file.
 apiVersion: dekopon.dev/gatewayd/v1alpha1
 
 catalogPath: dekopon.yaml
 
 broker:
-  # Must be the socketPath from broker.yaml. serverUid is the UID that owns the broker process;
-  # the client verifies it before sending anything.
+  # broker.yaml's socketPath, and the UID the broker runs as.
   socketPath: /home/you/.local/run/dekopon/broker.sock
   serverUid: 501
 
-# Each adapter connects independently with bounded exponential recovery; a terminal failure
-# drains and exits the gateway nonzero. No extra recovery configuration is required.
 transports:
   - name: workspace-slack
     kind: slackSocketMode
-    # Environment variable NAMES, never values. Pasting a token here is a startup failure, and a
-    # missing variable is reported by name.
+    # Names of environment variables, never the tokens.
     appTokenEnv: DEKOPON_GATEWAYD_SLACK_APP_TOKEN
     botTokenEnv: DEKOPON_GATEWAYD_SLACK_BOT_TOKEN
 
 models:
   local-reasoning:
     kind: openaiCompatible
-    # Local Ollama. Any OpenAI-compatible chat-completions endpoint works here — llama.cpp, vLLM,
-    # a hosted API with `apiKeyEnv` naming the variable holding its key. The model never sees a
-    # provider credential either way; it only ever writes shell scripts.
+    # Local Ollama. Any OpenAI-compatible endpoint works; a hosted one needs `apiKeyEnv`.
     endpoint: http://127.0.0.1:11434/v1
     model: qwen3
     timeoutMs: 120000
@@ -40,13 +28,10 @@ models:
 
 routes:
   /slack/workspace-slack/dm:
-    # This example uses examples/slack/manifest.yaml. Agent DMs are thread-scoped; if the
-    # workspace plan/admin disables Agent status, the fixed tangerine reaction is used instead.
+    # Create the app from examples/slack/manifest.yaml.
     indicators:
       reaction: { working: auto, seen: off }
     agent: conditional-writer
-    # Asset references resolve automatically; attaching retains a file, while sending requires
-    # a separately broker-authorized asset.send invocation.
     memory:
       mode: persistent
       idleTimeoutMs: 900000
@@ -56,27 +41,22 @@ routes:
 sessions:
   maxConcurrent: 4
   replyOnBusy: true
-  # Conversations tracked at once, across every persistent route. Reaching it evicts the least
-  # recently used conversation rather than refusing a message.
+  # Past this, the conversation unused for longest is forgotten.
   maxConversations: 1024
-  # Gateway-wide disk LRU budget. Zero refuses asset retention/delivery; text remains usable.
+  # Disk for attachments. Zero refuses them.
   assetRetentionBytes: 268435456
 
 shutdownGraceMs: 120000
 
-# Optional token budget. A model call that would exceed it is refused before it is sent, and the
-# reply says why and when to try again. A job refused partway gets one last call past the budget to
-# answer with what it has. What the budget has spent outlives a restart only with
-# `sessions.durable`; without it every restart starts the window empty.
+# Optional. A model call over the budget is refused before it is sent. Without `sessions.durable`
+# every restart starts the window empty.
 metering:
   budgets:
     conditional-writer:
       meters:
       - {kind: rolling, limit: 200000, period: 5h}
 
-# Optional, same shape as broker.yaml's. Exported spans and log records carry chat text and the
-# canonical subject: the telemetry store is inside the operator's trust boundary and there is no
-# metadata-only mode.
+# Optional. The exported records carry chat text and who wrote it, and there is no metadata-only mode.
 # telemetry:
 #   endpoint: http://127.0.0.1:5080/api/default
 #   transport: http

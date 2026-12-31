@@ -1,10 +1,4 @@
-# The gateway's catalog: which agent answers, on whose standing orders.
-#
-# This file grants nothing. `dekopon-gatewayd` reads it to decide which agent a route names, which model
-# serves it, and what its system prompt says. Every proposal the agent then makes still has to pass
-# the broker's Cedar policy in `policies.cedar`, against the constraint sets in `broker.yaml` and
-# the http-probe provider manifest (examples/providers/http-probe/src/lib.rs) — none of which read
-# this file. What the principal is authorized to do is settled there and only there.
+# The agents. Nothing here grants anything: the broker never reads this file.
 apiVersion: dekopon.dev/v1alpha1
 kind: Agent
 metadata:
@@ -14,10 +8,8 @@ metadata:
 spec:
   description: Updates one shared record on request, and only if it has not moved
   enabled: true
-  # Standing orders handed to the model as its system prompt. This is untrusted text: it shapes
-  # how the agent answers and can never grant, widen, or assert authority. Everything the agent
-  # may actually do comes from broker policy, which never reads this field. Write it as if a
-  # hostile response body will be read into the same context — because it will be.
+  # The system prompt. It can't grant anything. Write it as if a hostile response will be read beside
+  # it, because one will.
   instructions: >-
     You maintain one shared record on the owner's behalf, and you do nothing else.
 

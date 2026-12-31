@@ -1,9 +1,8 @@
 too-many-lines-threshold = 150
-# Set from the Chat API's widest signature carrying no expectation on 2026-09-29: crates/dekopon-gatewayd/src/transport/slack.rs:83 (whatsapp.rs:183 is wider and expected).
+# The widest signature that carries no expectation.
 too-many-arguments-threshold = 6
 
-# Tracing span guards are RAII handles on a thread-local stack. Holding one across `.await`
-# reparents every span opened by whatever task the executor resumes on that thread.
+# Held across `.await`, these guards reparent the spans of whatever runs next on that thread.
 await-holding-invalid-types = [
     { path = "dekopon_concurrency::BlockingGuard", reason = "release blocking Mutex and RwLock guards before awaiting", allow-invalid = true },
     { path = "dekopon_concurrency::KeyedLockGuard", reason = "release blocking keyed locks before awaiting", allow-invalid = true },
@@ -11,10 +10,9 @@ await-holding-invalid-types = [
     { path = "tracing::span::EnteredSpan", reason = "use tracing::Instrument instead of entering a span across .await" },
 ]
 
-# Concurrency: every task, thread and queue has an owner, a bound and a shutdown path. The raw forms
-# below skip one of those, so a use needs a site `#[expect(clippy::disallowed_methods, reason = "…")]`
-# naming its owner and bound; the reason is the registry, and rustc fails an expectation that no
-# longer fires. See AGENTS.md "Concurrency" for the forms to use instead. Tests spawn freely.
+# These skip an owner, a bound or a shutdown path. A use needs
+# `#[expect(clippy::disallowed_methods, reason = "…")]` that names its owner and bound. Tests spawn
+# freely.
 disallowed-methods = [
     { path = "std::fs::File::lock", reason = "use dekopon_concurrency::FileLock, named, with its deadline", allow-invalid = true },
     { path = "std::fs::File::try_lock", reason = "use dekopon_concurrency::FileLock, named, with its deadline", allow-invalid = true },

@@ -25,4 +25,3 @@ models:
 routes:
   /whatsapp/support-whatsapp/dm:
     agent: image-editor
-    # A handle-aware image provider attaches; a separately granted asset.send delivers PNG/JPEG.

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Stage the build context for the Dekopon container image from a published release: verify its Linux
-# archives and pair their executables with the provider components from the same tag.
+# Stage the container image's build context from a published release.
 #
 # Requires: gh (authenticated), curl, tar, and either sha256sum or shasum.
 #
@@ -28,16 +27,14 @@ source_dir=$(cd "$(dirname "$0")/.." && pwd)
 archives="$work/archives"
 context="$work/context"
 
-# The runtime base is Debian 13 (glibc 2.41) while the release archives are built on ubuntu-24.04.
-# Nothing in the release process knows about the image, so the constraint is checked here, before
-# a build can bake in a binary that cannot start.
+# The archives are built on another distribution than the runtime base, and nothing else checks that
+# its glibc is new enough.
 max_glibc="2.41"
 
 binaries="dekopon-brokerd dekopon-gatewayd dekopon-console"
 providers="cli-probe http-probe"
 
-# macOS ships shasum, Linux ships sha256sum, and their --check flags differ. Comparing the digests
-# directly avoids the difference and produces a better message than either.
+# macOS ships shasum, Linux sha256sum, and their --check flags differ.
 if command -v sha256sum >/dev/null 2>&1; then
   digest_of() { sha256sum "$1" | cut -d' ' -f1; }
 elif command -v shasum >/dev/null 2>&1; then
@@ -69,8 +66,6 @@ glibc_exceeds() {
 rm -rf "$archives" "$context"
 mkdir -p "$archives" "$context/dist" "$context/providers"
 
-# Derive the Linux targets from the release rather than assuming a fixed set: a target added or
-# dropped upstream changes the release, and this follows it.
 echo "==> downloading $tag from $repository"
 gh release download "$tag" --repo "$repository" --dir "$archives" --clobber \
   --pattern "$prefix-*-unknown-linux-gnu.tar.gz" \
@@ -94,8 +89,6 @@ for archive in "$archives"/"$prefix"-*-unknown-linux-gnu.tar.gz; do
     echo "error: $name is $actual; the release published $published" >&2
     exit 1
   fi
-  # The archives carry a release attestation. An image built from unverified bytes would give up
-  # the only reason to reuse them.
   gh attestation verify "$archive" --repo "$repository" >/dev/null
   echo "==> verified $name (sha256 and attestation) -> dist/$arch"
 
@@ -112,8 +105,7 @@ for provider in $providers; do
     "https://raw.githubusercontent.com/$repository/$tag/examples/providers/$component" \
     > "$context/providers/$component"
 done
-# Normalised rather than inherited: the Dockerfile deliberately copies the components without
-# --chmod, so whatever mode they have here is the mode dekopon-brokerd will check in the image.
+# The Dockerfile copies without --chmod, so this is the mode the broker checks.
 chmod 0644 "$context/providers"/*.wasm
 
 cp "$source_dir/Dockerfile" "$context/Dockerfile"
@@ -121,8 +113,7 @@ cp "$source_dir/LICENSE-APACHE" "$source_dir/LICENSE-MIT" "$context/"
 chmod 0644 "$context/Dockerfile" "$context/LICENSE-APACHE" "$context/LICENSE-MIT"
 
 for staged_binary in "$context"/dist/*/*; do
-  # Every distinct symbol version, compared numerically. Sorting the strings and taking the last
-  # would call GLIBC_2.9 newer than GLIBC_2.34 and let a real breach through.
+  # Compared as numbers: as strings, 2.9 is newer than 2.34.
   highest=""
   while read -r symbol; do
     version="${symbol#GLIBC_}"

@@ -197,7 +197,6 @@ jobs:
           cache-workspace-crates: "false"
           cache-bin: "false"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Build only: no tests, provider downloads, packaging, signing or publication.
       - name: Warm release CLI dependencies
         if: matrix.suffix == '' && steps.release-dependency-cache.outputs.cache-hit != 'true'
         run: cargo build --release --locked -p dekopon-brokerd -p dekopon-gatewayd -p dekopon-console --target ${{ matrix.platform.target }}

@@ -72,7 +72,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 temporary="$(mktemp -d)"
-# Refuse collisions before creating anything; never adopt somebody else's receiver.
+# Never adopt somebody else's receiver.
 if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$project")" ]   || [ -n "$(docker volume ls -q --filter "label=com.docker.compose.project=$project")" ]   || [ -n "$(docker network ls -q --filter "label=com.docker.compose.project=$project")" ]; then
   echo "Compose project is not empty: $project" >&2
   exit 1
@@ -210,8 +210,6 @@ jq -e --arg service "$service_name" '
   exit 1
 }
 
-# Completeness, not redaction: the proposal the model made has to be readable in the trace an
-# operator reads back, not only in the process that made it.
 if ! grep -Fq "$sentinel" "$temporary/search.json"; then
   echo "provider input missing from exported traces" >&2
   exit 1
@@ -232,7 +230,7 @@ trace_id="$(jq -r --arg service "$service_name" \
   "$temporary/search.json" | head -n 1)"
 test -n "$trace_id"
 
-# Daemon exit alone cannot prove exporter delivery: require correlated remote logs.
+# A clean exit doesn't prove the export arrived.
 logs_observed=0
 for _ in $(seq 1 60); do
   end_time_us=$(( $(date +%s) * 1000000 + 60000000 ))
@@ -263,8 +261,6 @@ if [ "$logs_observed" -ne 1 ]; then
   exit 1
 fi
 
-# Independently read-back logs must preserve the shipped native pair and match a real span
-# from each process; a trace-only success or a gateway-only log cannot satisfy this gate.
 python3 - "$temporary" "$trace_id" <<'PYCORRELATE'
 import json, pathlib, sys
 folder = pathlib.Path(sys.argv[1])
@@ -276,8 +272,7 @@ for response in responses:
     assert not response.get("is_partial", False), "partial search"
 spans, logs = [response["hits"] for response in responses]
 shipped = json.loads((folder / "shipped.json").read_text())
-# The broker exports its own log records now, so this stream holds more than the shipper put into
-# it. Every shipped row must still be there.
+# The broker exports its own records too, so there are more rows than were shipped.
 assert len(logs) >= len(shipped), "remote log coverage mismatch"
 for daemon in ("dekopon-gatewayd", "dekopon-brokerd"):
     pairs = {(row["trace_id"], row["span_id"]) for row in shipped
@@ -288,9 +283,7 @@ for daemon in ("dekopon-gatewayd", "dekopon-brokerd"):
                and (row.get("trace_id"), row.get("span_id")) in pairs
                and any(span.get("trace_id") == row["trace_id"] and span.get("span_id") == row["span_id"]
                        for span in spans) for row in logs), f"independent correlation missing for {daemon}"
-# Audit is a log record in the trace, so the broker's own exporter — not the smoke shipper — has to
-# have delivered one into the caller's trace. A shipped row carries the `daemon` field this script
-# added; a record from the real OTLP log bridge does not.
+# A shipped row has the `daemon` field this script adds. The broker's own record doesn't.
 assert [row for row in logs
         if row.get("daemon") is None and row.get("trace_id") == trace
         and "broker.decision" in json.dumps(row)], "no exported broker.decision record in the trace"
@@ -298,15 +291,12 @@ print("Both daemon stdout native ID pairs independently correlated with remote s
 print("Broker audit record exported into the caller's trace")
 PYCORRELATE
 
-# The log path carries the transcript and the inbound message; the traces check above never reads
-# this stream.
 if ! grep -Fq "$sentinel" "$temporary/log-search.json"; then
   echo "chat text and transcript missing from exported logs" >&2
   exit 1
 fi
 
-# Check the actual fixture credentials in both signals and local daemon diagnostics. The input
-# sentinel is deliberately absent from this list: payloads are exported, credentials are not.
+# The input sentinel isn't here on purpose: payloads are exported, credentials are not.
 python3 - "$temporary" <<'PYREDACT'
 import os, pathlib, sys
 folder = pathlib.Path(sys.argv[1])

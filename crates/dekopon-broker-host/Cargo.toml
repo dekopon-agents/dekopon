@@ -43,9 +43,8 @@ wasm-encoder = "=0.262.0"
 # Inline adversarial components exercise post-return traps and fuel cancellation, not guest builds.
 wasmtime = { workspace = true, features = ["wat"] }
 dekopon-test-support = { path = "../dekopon-test-support" }
-# Path-only, deliberately: the testkit depends on this crate, so a version requirement here would
-# be a package cycle crates.io cannot order. Cargo strips a dev-dependency carrying no version at
-# package time, so the cycle exists only inside the workspace.
+# No version on purpose: the testkit depends on this crate, and cargo drops a dev-dependency without a
+# version when it packages, so the cycle stays in the workspace.
 dekopon-provider-sdk-testkit = { path = "../dekopon-provider-sdk-testkit" }
 sha2.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
