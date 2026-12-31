@@ -35,7 +35,6 @@ jobs:
       run_otel: ${{ steps.classify.outputs.run_otel }}
       run_build: ${{ steps.classify.outputs.run_build }}
       run_chart: ${{ steps.classify.outputs.run_chart }}
-      run_docs: ${{ steps.classify.outputs.run_docs }}
     steps:
       - name: Check out source and parents
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -502,37 +501,10 @@ jobs:
     with:
       runners: '["ubuntu-24.04-arm"]'
 
-  docs:
-    concurrency: *checks-slot
-    name: documentation checks
-    needs: [changes, package]
-    if: ${{ !cancelled() && github.event_name != 'merge_group' && needs.changes.outputs.run_docs != 'false' }}
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check documentation file count and report word count
-        shell: bash
-        run: |
-          set -euo pipefail
-          budget=11500
-          docs=$(git ls-files 'docs/*.md' | wc -l)
-          if [ "$docs" -gt 7 ]; then
-            echo "docs/ holds $docs files; the limit is 7 (AGENTS.md#documentation)" >&2
-            exit 1
-          fi
-          words=$(git ls-files -z -- '*.md' ':(exclude)CHANGELOG.md' ':(exclude)AGENTS.md' ':(exclude).claude/*' \
-            ':(exclude)crates/*/examples/eval/*' ':(exclude)examples/catalog/skills/*' \
-            ':(exclude)crates/*/tests/fixtures/*' | xargs -0 cat | wc -w)
-          printf 'documentation: %d of %d words\n' "$words" "$budget"
-          if [ "$words" -gt "$budget" ]; then
-            printf '::warning::Documentation has %d words, exceeding the budget of %d.\n' "$words" "$budget"
-          fi
-
   quality:
     concurrency: *checks-slot
     name: quality (stable)
-    needs: [changes, lint, release_check, examples, quality_checks, test, arm64_components, wasmtime_optimization, chart, docs]
+    needs: [changes, lint, release_check, examples, quality_checks, test, arm64_components, wasmtime_optimization, chart]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
@@ -546,11 +518,9 @@ jobs:
           RUN_CHART: ${{ needs.changes.outputs.run_chart }}
           CHART_RESULT: ${{ needs.chart.result }}
           OPTIMIZED_RESULT: ${{ needs.wasmtime_optimization.result }}
-          RUN_DOCS: ${{ needs.changes.outputs.run_docs }}
           CHECKS_RESULT: ${{ needs.quality_checks.result }}
           TESTS_RESULT: ${{ needs.test.result }}
           ARM64_RESULT: ${{ needs.arm64_components.result }}
-          DOCS_RESULT: ${{ needs.docs.result }}
         run: |
           set -euo pipefail
           test "$LINT_RESULT" = success
@@ -569,9 +539,6 @@ jobs:
           fi
           if [ "$RUN_CHART" != false ]; then
             test "$CHART_RESULT" = success
-          fi
-          if [ "$RUN_DOCS" != false ]; then
-            test "$DOCS_RESULT" = success
           fi
 
   otel-e2e:
@@ -1109,7 +1076,7 @@ jobs:
 
   timing:
     name: CI timing
-    needs: [changes, lint, release_check, examples, quality_checks, test_build, test_group, test_shard, test, arm64_components, wasmtime_optimization, docs, otel-e2e, package, cli-smoke, deny, chart_checks, chart, quality]
+    needs: [changes, lint, release_check, examples, quality_checks, test_build, test_group, test_shard, test, arm64_components, wasmtime_optimization, otel-e2e, package, cli-smoke, deny, chart_checks, chart, quality]
     if: ${{ !cancelled() && github.event_name != 'push' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

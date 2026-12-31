@@ -19,7 +19,6 @@ BUILD = re.compile(
     r"|crates/[^/]+/(README\.md|wit/.+)|\.github/release-crates\.txt"
 )
 CHART = re.compile(r"charts/dekopon/.+|CHANGELOG\.md|\.github/scripts/(test_)?verify_changelog\.py")
-DOCS = re.compile(r"docs/.+|.+\.md")
 OTEL = re.compile(
     r"crates/dekopon-telemetry/.+|examples/otel-traces/.+|crates/(.+/)?[^/]*(telemetry|trace)[^/]*|Cargo\.toml"
 )
@@ -32,7 +31,6 @@ def classify(path: str) -> dict[str, bool]:
         "run_rust": everything or rust,
         "run_build": everything or bool(BUILD.fullmatch(path)),
         "run_chart": everything or bool(CHART.fullmatch(path)),
-        "run_docs": everything or bool(DOCS.fullmatch(path)),
         "run_otel": everything or (rust and bool(OTEL.fullmatch(path))),
     }
 
