@@ -210,20 +210,25 @@ impl FailedCommands {
     const LIMIT: usize = 8;
     const PREFIX: &str = "[failed, script continued: ";
 
+    pub fn split_failure(text: &str) -> Option<(&str, &str)> {
+        let start = text.rfind(Self::PREFIX)?;
+        let (before, tail) = text.split_at(start);
+        let body = before.strip_suffix('\n')?;
+        let (line, rest) = tail.split_once('\n')?;
+        (line.ends_with(']')
+            && (rest.starts_with("[exit code: ") || rest.starts_with("[incomplete: ")))
+        .then_some((body, tail))
+    }
+
     pub fn shorten_result(
         text: &str,
         room: usize,
         cut: impl FnOnce(&str, usize) -> String,
     ) -> String {
         if text.len() > room
-            && let Some(start) = text.rfind(Self::PREFIX)
-            && let Some(body) = text[..start].strip_suffix('\n')
-            && let Some((line, rest)) = text[start..].split_once('\n')
-            && line.ends_with(']')
-            && (rest.starts_with("[exit code: ") || rest.starts_with("[incomplete: "))
-            && text.len() - start <= room
+            && let Some((body, tail)) = Self::split_failure(text)
+            && tail.len() <= room
         {
-            let tail = &text[start..];
             let mut shown = cut(body, room.saturating_sub(tail.len() + 1));
             if !shown.is_empty() {
                 shown.push('\n');

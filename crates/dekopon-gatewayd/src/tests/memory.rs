@@ -2657,6 +2657,82 @@ fn shown(projected: &crate::memory::project::Projected) -> Vec<(String, String, 
 }
 
 #[test]
+fn replay_keeps_the_cut_warning_even_when_the_failed_command_and_exit_do_not_fit() {
+    let warning = "[gateway: result cut to save room; read it again if needed]";
+    let ending = "[failed, script continued: gh exit 3]\n[exit code: 0]";
+    let first = format!("{}\n{ending}", "result row\n".repeat(220));
+    let second = "y".repeat(2048);
+    let (_dir, journal) = crate::memory::journal::records::tests::journal();
+    append_review(&journal, "First", &first);
+    append_review(&journal, "Second", &second);
+
+    for strategy in dekopon_core::tool_output::builtins().into_keys() {
+        for projection in PROJECTIONS {
+            let project = |budget| project_reviews(&journal, projection, &[], 8, budget, strategy);
+            let with_ending = format!("{warning}\n{ending}");
+            for (budget, expected) in [(2130, warning), (2911, &with_ending), (8192, &first)] {
+                let projected = project(budget);
+                let messages = shown(&projected);
+                assert_eq!(messages.len(), 8);
+                assert_eq!(messages[1].2, ["{}"]);
+                assert_eq!(messages[2].0, "tool");
+                assert_eq!(messages[2].1, expected, "{strategy} {budget}");
+                assert_eq!(messages[5].2, ["{}"]);
+                assert_eq!(messages[6].1, second);
+            }
+            let short = shown(&project(2910));
+            assert_eq!(short.len(), 8);
+            let cut = &short[2].1;
+            assert!(cut.len() < with_ending.len() && cut.ends_with(warning));
+            assert!(!cut.contains("[exit code:"));
+            assert_eq!(short[6].1, second);
+        }
+    }
+}
+
+#[test]
+fn replay_keeps_the_receipt_before_the_actual_exit_with_or_without_a_failure() {
+    use dekopon_agent::memory::{Item, Outcome, Tool};
+    use dekopon_core::spool::{CopyStatus, Receipt};
+
+    let receipt = Receipt {
+        bytes: 4096,
+        lines: 1,
+        copy: CopyStatus::Whole {
+            id: "example".into(),
+        },
+    };
+    for failure in ["", "\n[failed, script continued: gh exit 3]"] {
+        let (_dir, journal) = crate::memory::journal::records::tests::journal();
+        let mut review = captured("First", Some("Done"));
+        let preview = format!("{}{failure}", "x".repeat(2048));
+        let mut item = exchange("run", Tool::Bash, "{}", &preview);
+        let Item::Exchange(run) = &mut item else {
+            unreachable!()
+        };
+        run.result.outcome = Outcome::Exit(7);
+        run.result.receipt = Some(receipt.clone());
+        review.original.insert(1, item);
+        append_captured(&journal, &dev_stem(), &[], &review);
+        let ending = format!("{failure}\n{receipt}\n[exit code: 7]");
+        for strategy in dekopon_core::tool_output::builtins().into_keys() {
+            for projection in PROJECTIONS {
+                let projected = project_reviews(&journal, projection, &[], 8, 1024, strategy);
+                let result = &shown(&projected)[2].1;
+                assert!(
+                    result.ends_with(&format!(
+                        "[gateway: result cut to save room; read it again if needed]{ending}"
+                    )),
+                    "{strategy}: {result}"
+                );
+                assert_eq!(result.matches("[exit code:").count(), 1);
+                assert_eq!(result.matches("[incomplete:").count(), 1);
+            }
+        }
+    }
+}
+
+#[test]
 fn two_long_turns_over_budget_keep_both_dialogues_and_cut_only_the_older_results() {
     let diff = "x".repeat(2048);
     for strategy in dekopon_core::tool_output::builtins().into_keys() {

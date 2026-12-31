@@ -262,20 +262,39 @@ fn marks_cuts(strategy: &Strategy) -> bool {
     }
 }
 
-fn cut_result(strategy: &Strategy, original: &str, room: usize) -> String {
-    if room < RESULT_CUT.len() {
-        return String::new();
+fn cut_result(strategy: &Strategy, original: &str, suffix: &str, room: usize) -> String {
+    if original.len() <= room {
+        return original.to_owned();
     }
-    let shown = dekopon_shell::context_slice(strategy, original, room);
-    if original.len() <= room || (marks_cuts(strategy) && !original.contains(&shown)) {
-        return shown;
+    let ending = dekopon_shell::FailedCommands::split_failure(original).or_else(|| {
+        if let Some(tail) = suffix.strip_prefix('\n') {
+            return Some((original.strip_suffix(suffix)?, tail));
+        }
+        original
+            .rsplit_once('\n')
+            .filter(|(_, line)| line.starts_with("[exit code: ") && line.ends_with(']'))
+    });
+    if ending.is_none() && marks_cuts(strategy) {
+        let shown = dekopon_shell::context_slice(strategy, original, room);
+        if !original.contains(&shown) {
+            return shown;
+        }
     }
-    let room = room.saturating_sub(RESULT_CUT.len() + 1);
-    let mut shown = dekopon_shell::context_slice(strategy, original, room);
+    let (body, tail) = ending.unwrap_or((original, ""));
+    let mut room = room - RESULT_CUT.len();
+    let keep_tail = !tail.is_empty() && tail.len() < room;
+    if keep_tail {
+        room -= tail.len() + 1;
+    }
+    let mut shown = dekopon_shell::context_slice(strategy, body, room.saturating_sub(1));
     if !shown.is_empty() {
         shown.push('\n');
     }
     shown.push_str(RESULT_CUT);
+    if keep_tail {
+        shown.push('\n');
+        shown.push_str(tail);
+    }
     shown
 }
 
@@ -341,10 +360,11 @@ impl Native {
             let room = cost.saturating_sub(excess).max(RESULT_CUT.len() as u64);
             let mut original = whole(file, offset, len)?;
             original.push_str(suffix);
-            let shown = dekopon_shell::FailedCommands::shorten_result(
+            let shown = cut_result(
+                strategy,
                 &original,
+                suffix,
                 usize::try_from(room).unwrap_or(usize::MAX),
-                |body, room| cut_result(strategy, body, room),
             );
             let saved = cost.saturating_sub(shown.len() as u64);
             let replacement = Text::Owned(shown);
