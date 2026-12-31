@@ -475,7 +475,7 @@ pub(crate) struct Resumed {
     pub(crate) origin: Origin,
     pub(crate) agent: dekopon_core::AgentId,
     pub(crate) at: SystemTime,
-    pub(super) received_at: SystemTime,
+    pub(crate) received_at: SystemTime,
     pub(super) asked: bool,
     pub(super) bid: Bid,
     pub(super) file: Arc<CutFile>,

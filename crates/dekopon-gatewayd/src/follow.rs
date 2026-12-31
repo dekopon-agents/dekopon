@@ -240,6 +240,10 @@ pub(crate) enum BidTime {
 }
 
 impl BidTime {
+    pub(crate) fn now() -> Self {
+        Self::Live(tokio::time::Instant::now())
+    }
+
     pub(crate) fn covered_by(
         self,
         received: tokio::time::Instant,

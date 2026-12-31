@@ -148,7 +148,7 @@ impl InboundMessage {
         discord::snowflake(id?)
     }
 
-    pub(crate) fn asked_at(&self) -> tokio::time::Instant {
+    pub(crate) fn asked_at(&self) -> BidTime {
         use crate::session::JobOrigin;
         match &self.message_id {
             MessageId::Job {
@@ -172,8 +172,11 @@ impl InboundMessage {
             | MessageId::Github(_)
             | MessageId::Follow(..)
             | MessageId::Untagged(_)
-            | MessageId::Wake { .. }
-            | MessageId::Resumed(_) => self.received_at,
+            | MessageId::Wake { .. } => BidTime::Live(self.received_at),
+            MessageId::Resumed(turn) => BidTime::Recovered {
+                at: turn.received_at,
+                restored: self.received_at,
+            },
         }
     }
 
@@ -755,10 +758,6 @@ impl OwnerStop {
                 explicit_only,
             }
         }
-    }
-
-    pub(crate) fn includes(self, asked: std::time::Instant, followed: bool) -> bool {
-        self.includes_turn(BidTime::Live(asked.into()), followed)
     }
 
     pub(crate) fn includes_turn(self, asked: BidTime, followed: bool) -> bool {

@@ -1936,7 +1936,14 @@ fn checking(
     limits: dekopon_process::Limits,
 ) -> JobContext {
     let runtime = tokio::runtime::Handle::current();
-    JobContext::from_probe(run, anchor, broker, runtime, limits, Instant::now())
+    JobContext::from_probe(
+        run,
+        anchor,
+        broker,
+        runtime,
+        limits,
+        crate::follow::BidTime::now(),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread")]

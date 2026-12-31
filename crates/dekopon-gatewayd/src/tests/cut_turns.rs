@@ -1461,6 +1461,76 @@ async fn stop_resumed(channel: &'static str, read: &'static str) {
 }
 
 #[tokio::test]
+async fn a_missed_stop_cancels_the_resumed_scripts_background_job() {
+    let world = World::new().await;
+    let request = said(DIRECT, None, ASKER, "run both checks");
+    world.cut_in(End::Stop, &request).await;
+    world.logs.clear();
+    world.post(&said(DIRECT, Some(ts(&request)), ASKER, "stop"));
+    world.see(|chats| {
+        chats.scripted.push_back(script_call(
+            "{ echo started-$((40+2)); sleep 4; echo finished; } & sleep 30",
+        ));
+    });
+    let (second, _) = world.hold_history(DIRECT, "conversations.history").await;
+    world
+        .until("the resumed job writes its first line", |world| {
+            world.written().contains("started-42")
+        })
+        .await;
+    finish_missed_stop(&world, second).await;
+    let jobs = world
+        .logs
+        .events_where("job", &[("message", "job.finished")]);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].field("job.outcome"), Some("cancelled"));
+}
+
+#[tokio::test]
+async fn a_missed_stop_cancels_the_resumed_questions_retry_after_a_429() {
+    let world = World::with_repeats().await;
+    let request = said(DIRECT, None, ASKER, "review the build");
+    world.cut_in(End::Stop, &request).await;
+    world.logs.clear();
+    world.post(&said(DIRECT, Some(ts(&request)), ASKER, "stop"));
+    world.see(|chats| {
+        chats
+            .scripted
+            .push_back(script_call("wake every 1d 'Review the build.'"));
+        chats.refused.insert(
+            ("chat.postMessage", ""),
+            Refusal::RateLimited { seconds: 2 },
+        );
+    });
+    let (second, _) = world.hold_history(DIRECT, "conversations.history").await;
+    world
+        .until("Slack rate limits the question", |world| {
+            world.events("gateway.reply.rate.limited") == 1
+        })
+        .await;
+    finish_missed_stop(&world, second).await;
+}
+
+async fn finish_missed_stop(world: &World, second: Running) {
+    world.see(|chats| {
+        chats.refused.clear();
+        chats.parked.clear();
+    });
+    world.caught_up(1).await;
+    world.turn_closed().await;
+    second.stop().await;
+    assert_eq!(world.asked().len(), 3);
+    let posts = world.posted();
+    assert_eq!(posts[0], GOES_ON);
+    assert!(
+        posts[1..]
+            .iter()
+            .all(|text| text == crate::session::STOPPED_REPLY),
+        "{posts:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_missed_stop_withdraws_a_resumed_request_waiting_for_a_place() {
     let mut world = World::new().await;
     let first = world.start().await;

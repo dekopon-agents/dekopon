@@ -1486,7 +1486,7 @@ fn spawn_tick(
             broker.clone(),
             runtime.clone(),
             route.job_limits(),
-            std::time::Instant::now(),
+            follow::BidTime::now(),
         )
         .with_calls(live.map(|live| {
             (

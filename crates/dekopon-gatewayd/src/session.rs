@@ -928,16 +928,6 @@ impl Bid {
     }
 }
 
-fn request_time(message: &InboundMessage) -> BidTime {
-    match message.message_id.resumed() {
-        Some(turn) => BidTime::Recovered {
-            at: turn.received_at,
-            restored: message.received_at,
-        },
-        None => BidTime::Live(message.asked_at()),
-    }
-}
-
 struct Running {
     place: Option<Permit>,
     route: Box<BoundRoute>,
@@ -1167,7 +1157,7 @@ impl Running {
             request: request_name(message),
             cancellation: SessionCancellation::new(),
             aborts: 0,
-            asked_at: request_time(message),
+            asked_at: message.asked_at(),
             admitted_at,
             mapping: participants::Mapping::for_turn(message),
             participation: TurnParticipation::of(message),
@@ -1956,8 +1946,7 @@ impl Stop<'_> {
                     | OwnerStop::DiscordThrough { .. }
                     | OwnerStop::Message { .. } => {
                         !entry.untagged()
-                            && scope
-                                .includes_turn(request_time(&entry.message), entry.plan.following())
+                            && scope.includes_turn(entry.message.asked_at(), entry.plan.following())
                     }
                 };
                 reaches
@@ -5939,7 +5928,7 @@ async fn session_turn(
         .zip(Anchor::from_inbound(message, route))
         .map(|(store, anchor)| {
             SessionWakes::new(
-                (anchor, message.asked_at().into_std()),
+                (anchor, message.asked_at()),
                 identifiers.clone(),
                 Arc::clone(store),
                 (runner.broker.clone(), routes),
@@ -7153,7 +7142,7 @@ async fn session_turn(
                         question,
                         request: String::new(),
                         request_name: message.request_name.clone(),
-                        received: message.asked_at().into_std(),
+                        received: message.asked_at(),
                         agent: route.agent.clone(),
                         conversation: message.conversation.clone(),
                         subject: message.subject.name().clone(),
@@ -7166,7 +7155,7 @@ async fn session_turn(
                         Some(person) => {
                             let request = steers.words_of(&person.subject);
                             task.request_name = None;
-                            task.received = person.received;
+                            task.received = BidTime::Live(person.received.into());
                             task.subject = person.subject;
                             task.user_id = Some(person.user_id);
                             request
