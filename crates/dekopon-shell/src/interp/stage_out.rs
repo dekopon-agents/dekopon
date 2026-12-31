@@ -208,6 +208,7 @@ impl StageOut {
             Sink::Discard | Sink::Value => false,
         };
         let deferred = match mode {
+            OutputMode::Lines if *sink == Sink::Diagnostics => evaluator.shared_stderr().is_none(),
             OutputMode::Lines => {
                 if let Sink::Buffer { name, .. } = sink
                     && let Some(capture) = evaluator.shared_stderr()

@@ -223,6 +223,46 @@ fn a_redirected_pipeline_keeps_output_and_file_errors_in_operand_order_as_in_bas
 }
 
 #[test]
+fn lines_sent_to_stderr_keep_operand_order_in_a_combined_pipeline_as_in_bash() {
+    for (name, args) in [("grep", "result"), ("head", "-n 1")] {
+        let normalize = format!("sed 's/^{name}: .*missing.*/missing/'");
+        for operands in ["- missing", "missing -"] {
+            let pipeline = format!("echo result | {name} {args} {operands} >&2");
+            for (open, close) in [("{", "}"), ("f() {", "}; f")] {
+                let enclosing = format!("{open} {pipeline}; {close}");
+                for script in [
+                    format!("{enclosing} 2>&1 | tail -n 1 | {normalize}"),
+                    format!(
+                        "{open} {pipeline}; status=$?; echo status=$status; {close} 2>&1 | {normalize}"
+                    ),
+                    format!("{enclosing} >log 2>&1; {normalize} log"),
+                    format!("{enclosing} 2>/dev/null | cat"),
+                ] {
+                    compare_result(&script, Diagnostics::Compare);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn lines_sent_to_stderr_share_the_file_errors_budget_across_flushes() {
+    let result = run_with(
+        r"echo result >ok; { echo result | grep result - missing ok >&2; } >log 2>&1;
+          sed 's/^grep: .*missing.*/missing/' log | tr '\n' ':'",
+        Limits {
+            max_output_lines: 2,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+    assert_eq!(
+        result.output,
+        "(standard input):result:missing:... redirected diagnostics truncated ...:"
+    );
+}
+
+#[test]
 fn a_separate_redirect_inside_a_shared_group_defers_lines_until_all_inputs_are_read() {
     let result = run("{ echo result | head -n 1 - log >log; } >outer 2>&1; cat log");
     assert_eq!(
