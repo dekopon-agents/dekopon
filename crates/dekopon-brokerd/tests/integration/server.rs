@@ -2740,7 +2740,7 @@ fn aliased_fs_component() -> tempfile::NamedTempFile {
                     end
                     i32.const 1)
                 (func (export "describe") (result i32) i32.const 0)
-                (func (export "invoke") (param i32 i32 i32 i32) (result i32) unreachable)
+                (func (export "invoke") (param i32 i32 i32 i32) (result i32) i32.const 32)
                 (func (export "command") (param $argv i32) (param $count i32) (param i32) (result i32)
                     local.get $count i32.const 3 i32.eq
                     if
@@ -3085,6 +3085,117 @@ async fn spool_spans_distinguish_writes_from_refusals_and_absent_storage() {
         outcomes,
         [ERROR_UNAUTHENTICATED, "written", ERROR_STORAGE_ABSENT]
     );
+}
+
+#[tokio::test]
+async fn a_running_chat_hears_when_a_reload_revokes_its_prompt_permit() {
+    use dekopon_broker_protocol::{GenerationOutcome, SessionRefusal};
+
+    let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
+    let directory = private_directory();
+    let root = directory.path();
+    let config = root.join("broker.json");
+    let socket = root.join("broker.sock");
+    let policies = root.join("policies.cedar");
+    aliased_fs_component()
+        .persist(root.join("fs.wasm"))
+        .unwrap();
+    let document = json!({
+        "apiVersion": CONFIG_API_VERSION,
+        "socketPath": socket,
+        "policiesPath": policies,
+        "providers": ["fs.wasm"],
+        "identities": [{
+            "uid": current_uid(),
+            "principal": "dekopon-gatewayd",
+            "actor": {"type": "service", "principal": "dekopon-gatewayd"},
+            "attestor": {}
+        }],
+        "principals": {"alice": {"subjects": [SLACK_SUBJECT]}},
+        "capabilities": {"fs": {
+            "constraints": {"timeoutMs": 5_000},
+            "capabilities": {"fs.list": {}}
+        }}
+    });
+    write_owner_only(&config, &serde_json::to_vec(&document).unwrap());
+    let list = r#"@id("list") permit(principal, action == Dekopon::Action::"fs.list", resource);"#;
+    let permitted = format!(
+        r#"{list}
+        @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);"#
+    );
+    write_owner_only(&policies, permitted.as_bytes());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let mut service = tokio::spawn(run(
+        config,
+        shutdown_on(stopped),
+        ShutdownDeadline::default(),
+    ));
+    wait_for_socket(&socket, &mut service).await;
+    let client = BrokerClient::new(socket, current_uid(), FrameLimits::default()).unwrap();
+    let claim = chat_session();
+    let leg = Arc::new(
+        BrokerLeg::connect(client.clone(), Some(claim.clone()))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(leg.command_words(), ["fs", "ll"]);
+    let shell = async |script: &'static str| {
+        let leg = Arc::clone(&leg);
+        tokio::task::spawn_blocking(move || {
+            let threads = dekopon_test_support::shell_threads();
+            let tree = TreeContext::new(Limits::default(), CallBudget::new(1), threads.clone());
+            Interpreter::new(Limits::default(), threads).run_child(script, None, &leg, &tree)
+        })
+        .await
+        .unwrap()
+    };
+    let reload = async |policy: &str| {
+        let old = client.observe_generation().await.unwrap().digest;
+        let staged = root.join("next.cedar");
+        write_owner_only(&staged, policy.as_bytes());
+        fs::rename(staged, &policies).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let next = client.observe_generation().await.unwrap();
+                assert_eq!(next.outcome, GenerationOutcome::Active);
+                if next.digest != old {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the broker applies the policy edit");
+    };
+
+    assert_eq!(shell("fs ls -l x").await.exit_code, ExitCode::SUCCESS);
+    spans.assert_outcome("provider.invoke", "succeeded");
+    reload(list).await;
+    assert!(matches!(
+        client.session_surface(Some(claim)).await,
+        Err(ClientError::SessionRefused(SessionRefusal::AgentDenied { principal }))
+            if principal.as_str() == "alice"
+    ));
+    for script in ["fs ls -l x", "ll x", "invented", "fs --help"] {
+        spans.clear();
+        let result = shell(script).await;
+        assert_eq!(result.exit_code, ExitCode::NOT_FOUND, "{script}");
+        assert!(result.output.is_empty(), "{script}: {result:?}");
+        assert_eq!(
+            result.stderr,
+            "This chat can no longer use this agent. Nothing ran. A different command won't help. Ask the operator to check access.\n",
+            "{script}"
+        );
+        assert!(spans.find("provider.invoke", &[]).is_none());
+        for name in ["broker.command_run", "broker.invocation"] {
+            spans.assert_outcome(name, "refused_by_policy");
+        }
+    }
+    reload(&permitted).await;
+    assert_eq!(shell("fs ls -l x").await.exit_code, ExitCode::SUCCESS);
+    spans.assert_outcome("provider.invoke", "succeeded");
+    stop.send(()).unwrap();
+    service.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

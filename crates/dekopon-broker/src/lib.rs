@@ -2253,28 +2253,36 @@ impl Broker {
             Some(claim) => {
                 let (context, refusal) = self.resolve_context(peer, grant, claim);
                 if let Some(refusal) = refusal {
+                    use dekopon_broker_protocol::SessionRefusal;
+
                     self.report_inspection_refusal(
                         &refusal,
                         peer,
                         claim.subjects.name(),
                         &claim.agent,
                     );
-                    if refusal.reason == CONSOLE_REAL_SCOPE_REASON {
-                        return (
-                            Ok(CommandRunOutcome::Rendered {
-                                stdout: String::new(),
-                                stderr: format!("{CONSOLE_REAL_SCOPE_REFUSAL}\n"),
-                                status: 2,
-                            }),
-                            SpanOutcome::RefusedByPolicy,
-                        );
-                    }
-                    return (
-                        Err(BrokerHostError::UnknownCommandWord {
-                            word: word.to_owned(),
-                        }),
-                        SpanOutcome::RefusedByPolicy,
-                    );
+                    let rendered = |message: &str, status| {
+                        Ok(CommandRunOutcome::Rendered {
+                            stdout: String::new(),
+                            stderr: format!("{message}\n"),
+                            status,
+                        })
+                    };
+                    let result = match refusal.session {
+                        SessionRefusal::AgentDenied { .. } => rendered(
+                            "This chat can no longer use this agent. Nothing ran. A different command won't help. Ask the operator to check access.",
+                            127,
+                        ),
+                        SessionRefusal::Other if refusal.reason == CONSOLE_REAL_SCOPE_REASON => {
+                            rendered(CONSOLE_REAL_SCOPE_REFUSAL, 2)
+                        }
+                        SessionRefusal::UnmappedSubject | SessionRefusal::Other => {
+                            Err(BrokerHostError::UnknownCommandWord {
+                                word: word.to_owned(),
+                            })
+                        }
+                    };
+                    return (result, SpanOutcome::RefusedByPolicy);
                 }
                 Some((context, claim))
             }
