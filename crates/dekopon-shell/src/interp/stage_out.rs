@@ -693,7 +693,9 @@ impl StageOut {
                 Destination::Diagnostics => {
                     if let Some(capture) = evaluator.stderr_capture.last_mut() {
                         capture.push_bytes(&self.pending);
-                        capture.truncated |= self.truncated;
+                        if self.truncated {
+                            capture.truncate();
+                        }
                     } else {
                         evaluator.output.write(OutputStream::Stderr, &self.pending);
                         if self.truncated {

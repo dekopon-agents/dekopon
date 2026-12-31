@@ -759,6 +759,12 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
         ends("nosuchcmd 2>/dev/null\necho done", "done", 0),
         exits("nosuchcmd 2>/dev/null", 127),
     ]),
+    ("the_next_command_sees_the_groups_error_log", &[
+        ends("{ echo warning >&2; cat log > snapshot; } 2>log; cat snapshot; echo ---; cat log", "warning\n---\nwarning", 0),
+        ends("echo old > log; { echo warning >&2; cat < log > snapshot; } 2>>log; cat snapshot", "old\nwarning", 0),
+        ends("{ echo warning >&2; echo done >> log; } 2>>log; cat log", "warning\ndone", 0),
+        ends("{ echo warning >&2; echo done > log; } 2>log; cat log", "done", 0),
+    ]),
     ("two_to_one_leaves_a_quiet_command_s_value_and_its_type_alone", &[
         prints("echo hi 2>&1", "hi"),
         prints("probe object --a 1 2>&1 | jq -r .a", "1"),
@@ -3001,6 +3007,58 @@ fn nested_parameter_expansions_have_a_ceiling_rather_than_a_stack_overflow() {
     assert!(outcome.output.contains("nested deeper"), "{outcome:?}");
 }
 
+const MISSING_DIAGNOSTIC: &str =
+    "cat: missing: no such buffer, nor a readable workspace file: this agent has no `fs.read`";
+
+#[test]
+fn a_function_can_copy_its_error_log_before_returning() {
+    let result = run(
+        "f() { cat missing || cat log > snapshot; cat snapshot; echo aside 2>other >&2; }; \
+         f 2>log; echo ---; cat log; echo ---; cat other",
+    );
+    assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+    assert_eq!(
+        result.output,
+        format!("{MISSING_DIAGNOSTIC}\n---\n{MISSING_DIAGNOSTIC}\n---\naside")
+    );
+}
+
+#[test]
+fn a_groups_error_log_spends_one_budget_and_reports_truncation_once() {
+    let fill = format!("printf %s {} >&2", "0".repeat(128));
+    for (write, limits, prefix) in [
+        (
+            "echo one >&2; echo two >&2",
+            Limits {
+                max_output_lines: 2,
+                ..Limits::default()
+            },
+            "one:two",
+        ),
+        (
+            &fill,
+            Limits {
+                max_output_bytes: 128,
+                ..Limits::default()
+            },
+            "zeros",
+        ),
+    ] {
+        let result = run_with(
+            &format!(
+                r"{{ {write}; echo extra >&2; cat log > snapshot; echo again >&2; }} 2>log;
+                  cat snapshot log | sed 's/^00*$/zeros/' | tr '\n' ':'"
+            ),
+            limits,
+        );
+        assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+        assert_eq!(
+            result.output,
+            format!("{prefix}:... redirected diagnostics truncated ...:").repeat(2)
+        );
+    }
+}
+
 #[test]
 fn stderr_redirects_into_a_named_buffer_that_cat_reads_back() {
     let outcome = run("nosuchcmd 2> log\necho ---\ncat log");
@@ -4961,6 +5019,26 @@ fn a_pipeline_job_merges_function_and_inner_pipe_writes_in_order() {
             "first\nerr\nlast",
         );
     }
+}
+
+#[test]
+fn a_background_append_keeps_the_previous_commands_diagnostic() {
+    check_pipeline_with_and_without_slots(
+        "f() { cat missing; echo done >> log & wait; }; f 2>log; cat log",
+        &format!("{MISSING_DIAGNOSTIC}\ndone"),
+    );
+    check_pipeline_with_and_without_slots(
+        "echo old > log; { echo warning >&2; echo done >> log & wait; } 2>>log; cat log",
+        "old\nwarning\ndone",
+    );
+}
+
+#[test]
+fn a_background_copy_sees_the_previous_commands_diagnostic() {
+    check_pipeline_with_and_without_slots(
+        "{ echo warning >&2; cat log > snapshot & wait; } 2>log; cat snapshot",
+        "warning",
+    );
 }
 
 #[test]

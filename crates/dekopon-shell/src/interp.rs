@@ -714,6 +714,7 @@ struct StderrCapture {
 #[derive(Debug)]
 enum Flush {
     OnClose,
+    BeforeNextCommand { unterminated: bool },
     WithStdout { depth: usize },
 }
 
@@ -776,7 +777,7 @@ impl StderrCapture {
             }
             self.held.extend_from_slice(&part[..take]);
             if take < part.len() {
-                self.truncated = true;
+                self.truncate();
                 return;
             }
             self.lines += usize::from(part.ends_with(b"\n"));
@@ -784,6 +785,11 @@ impl StderrCapture {
     }
 
     fn take(&mut self) -> CapturedBytes {
+        if let Flush::BeforeNextCommand { unterminated } = &mut self.flush
+            && !self.held.is_empty()
+        {
+            *unterminated = !self.held.ends_with(b"\n");
+        }
         let remaining = match &mut self.hold {
             Hold::Shown { max_bytes, .. } => max_bytes,
             Hold::Bytes { maximum } => maximum,
@@ -795,13 +801,32 @@ impl StderrCapture {
         }
     }
 
-    fn finish(mut self) -> CapturedBytes {
+    fn truncate(&mut self) {
         if self.truncated {
-            if !self.held.is_empty() && !self.held.ends_with(b"\n") {
-                self.held.push(b'\n');
+            return;
+        }
+        self.truncated = true;
+        if let Flush::BeforeNextCommand { unterminated } = self.flush {
+            self.truncation_notice(unterminated);
+        }
+    }
+
+    fn truncation_notice(&mut self, unterminated: bool) {
+        if self.held.last().map_or(unterminated, |byte| *byte != b'\n') {
+            self.held.push(b'\n');
+        }
+        self.held
+            .extend_from_slice(b"... redirected diagnostics truncated ...\n");
+    }
+
+    fn finish(mut self) -> CapturedBytes {
+        match self.flush {
+            Flush::BeforeNextCommand { .. } => {}
+            Flush::OnClose | Flush::WithStdout { .. } => {
+                if self.truncated {
+                    self.truncation_notice(false);
+                }
             }
-            self.held
-                .extend_from_slice(b"... redirected diagnostics truncated ...\n");
         }
         CapturedBytes {
             prefix: self.held,
@@ -1377,6 +1402,10 @@ impl<'a> Evaluator<'a> {
                 },
                 Destination::Discard | Destination::Diagnostics => Flush::OnClose,
             };
+        } else if let Sink::Buffer { .. } = stderr {
+            capture.flush = Flush::BeforeNextCommand {
+                unterminated: false,
+            };
         }
         self.stderr_capture.push(capture);
         true
@@ -1400,7 +1429,7 @@ impl<'a> Evaluator<'a> {
     fn shared_stderr(&mut self) -> Option<&mut StderrCapture> {
         let capture = self.stderr_capture.last_mut()?;
         match capture.flush {
-            Flush::OnClose => None,
+            Flush::OnClose | Flush::BeforeNextCommand { .. } => None,
             Flush::WithStdout { depth } => (depth == self.captures.len()).then_some(capture),
         }
     }
@@ -1409,6 +1438,23 @@ impl<'a> Evaluator<'a> {
         if let Some(capture) = self.shared_stderr()
             && !capture.held.is_empty()
         {
+            return self.flush_stderr();
+        }
+        Ok(())
+    }
+
+    fn flush_before_command(&mut self) -> Result<(), FatalError> {
+        if let Some(capture) = self.stderr_capture.last()
+            && let Flush::BeforeNextCommand { .. } = capture.flush
+            && (!capture.held.is_empty() || capture.omitted.bytes != 0)
+        {
+            return self.flush_stderr();
+        }
+        Ok(())
+    }
+
+    fn flush_stderr(&mut self) -> Result<(), FatalError> {
+        if let Some(capture) = self.stderr_capture.last_mut() {
             let output = StageOut::at(capture.destination.clone());
             let bytes = capture.take();
             output.merged(self, bytes)?;
@@ -2008,11 +2054,16 @@ impl<'a> Evaluator<'a> {
         Some(Flow::Exit(status))
     }
 
+    fn begin_pipeline(&mut self) -> Result<(), FatalError> {
+        self.budget.charge_step()?;
+        self.flush_before_command()
+    }
+
     fn execute_pipeline(
         &mut self,
         pipeline: &Pipeline,
     ) -> Result<(ExitCode, Option<Flow>), FatalError> {
-        self.budget.charge_step()?;
+        self.begin_pipeline()?;
         if self.reader_gone && self.captures.is_empty() {
             return Ok((self.last_status, Some(Flow::Exit(self.last_status))));
         }
@@ -2434,6 +2485,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn start_job(&mut self, background: &Background) -> Result<ExitCode, FatalError> {
+        self.flush_before_command()?;
         let local = Arc::clone(&self.jobs.local);
         let control = self.invoker.job_control().unwrap_or(local.as_ref());
         let files = Arc::default();
