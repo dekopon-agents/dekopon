@@ -132,6 +132,7 @@ pub struct SubagentSummary {
 pub enum SubagentReport {
     Completed(String),
     Interrupted(String),
+    ModelLimited(String),
     Unavailable { text: String, reason: String },
 }
 
@@ -150,7 +151,7 @@ impl SubagentSummary {
 
     pub fn offers_pickup(&self, turn: Option<SubagentTurn>, limit: Option<SubagentLimit>) -> bool {
         match self.report {
-            Some(SubagentReport::Interrupted(_)) => {
+            Some(SubagentReport::Interrupted(_) | SubagentReport::ModelLimited(_)) => {
                 limit.is_none()
                     && self.details.unavailable.is_none()
                     && (self.one_shot.is_none() || self.one_shot == turn)
@@ -169,10 +170,11 @@ impl SubagentSummary {
         let Some(report) = &self.report else {
             return self.details.fmt(f);
         };
-        let text = match report {
+        let (text, reason) = match report {
             SubagentReport::Completed(text)
             | SubagentReport::Interrupted(text)
-            | SubagentReport::Unavailable { text, .. } => text,
+            | SubagentReport::ModelLimited(text) => (text, None),
+            SubagentReport::Unavailable { text, reason } => (text, Some(reason.as_str())),
         };
         let id = &self.details.id;
         write!(f, "[{id} {text}")?;
@@ -181,18 +183,22 @@ impl SubagentSummary {
             if self.one_shot.is_some() && self.one_shot != turn {
                 return Some("the turn that started this helper ended");
             }
-            match report {
-                SubagentReport::Unavailable { reason, .. } => Some(reason.as_str()),
-                SubagentReport::Completed(_) | SubagentReport::Interrupted(_) => None,
-            }
+            reason
         });
         if let Some(reason) = unavailable {
             write!(f, " · cannot continue: {reason}")?;
         } else if self.offers_pickup(turn, limit) {
-            write!(
-                f,
-                r#" · dekopon agent message {id} "..." goes on from here"#
-            )?;
+            if let SubagentReport::ModelLimited(_) = report {
+                write!(
+                    f,
+                    " · If another allowed model has budget, try `dekopon agent message {id} --model NAME 'Finish.'`"
+                )?;
+            } else {
+                write!(
+                    f,
+                    r#" · dekopon agent message {id} "..." goes on from here"#
+                )?;
+            }
         }
         f.write_str("]")
     }

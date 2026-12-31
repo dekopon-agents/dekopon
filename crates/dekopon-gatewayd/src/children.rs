@@ -1918,15 +1918,18 @@ pub(crate) mod tests {
             }],
             UnixMillis::now(),
         );
-        for (budget, reason) in [
-            (agent, "cannot continue: your token budget ran out]"),
-            (shared, "cannot continue: The model local-qwen is at"),
+        for (budget, messaging, unavailable) in [
+            (agent, true, Some("your token budget ran out")),
+            (shared.clone(), false, Some("agent message isn't granted")),
+            (shared, true, None),
         ] {
-            child_runs_out(budget, reason).await;
+            child_runs_out(budget, messaging, unavailable).await;
         }
     }
 
-    async fn child_runs_out(budget: Budget, reason: &str) {
+    async fn child_runs_out(budget: Budget, messaging: bool, unavailable: Option<&str>) {
+        use dekopon_process::SubagentLimit;
+
         let spends = |turn: AssistantTurn| {
             let usage = Some(ModelUsage {
                 input_tokens: Some(1_000),
@@ -1936,8 +1939,9 @@ pub(crate) mod tests {
             AssistantTurn::new(turn.content.clone(), turn.tool_calls.clone(), usage)
         };
         let mut fixture = Fixture::new(false, vec![budget], 1).await;
+        fixture.broker.messaging.store(messaging, Ordering::Release);
         let model = crate::tests::ModelScript::new([
-            spends(crate::tests::script_call("true")),
+            spends(crate::tests::script_call("echo found")),
             crate::tests::answer("two files read"),
         ]);
         Arc::get_mut(&mut fixture.children).unwrap().models =
@@ -1955,20 +1959,87 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(answer, "two files read");
+        assert_eq!(
+            crate::tests::tool_message(&model, 1),
+            "found\n[exit code: 0]"
+        );
         fixture.drain().await;
         let refused = fixture
             .children
             .run(Arc::clone(&parent), "local-qwen", task("check again"))
             .await;
-        assert!(
-            matches!(refused, Err(ChildRefusal::OverBudget(..))),
-            "{refused:?}"
-        );
+        let Err(ChildRefusal::OverBudget(refusal, Ok(id))) = refused else {
+            panic!("{refused:?}")
+        };
         let runs = parent.origin.notes.lock().runs.snapshot();
         assert_eq!(runs.len(), 2);
+        assert_eq!(runs[1].details.id, id.to_string());
+        assert!(
+            runs[0]
+                .to_string()
+                .contains("out of tokens, findings above")
+        );
         for run in runs {
-            let line = run.to_string();
-            assert!(line.contains(reason), "{line}");
+            let turn = Some(parent.origin.notes.lock().turn);
+            let line = run.for_parent(turn, None).to_string();
+            let id = &run.details.id;
+            assert!(line.starts_with(&format!("[{id} out of tokens")), "{line}");
+            if let dekopon_model_token_governor::BudgetOwner::Model(_) = refusal.owner {
+                assert!(line.contains("The model local-qwen is at"), "{line}");
+                assert!(line.contains("Try again in "), "{line}");
+            }
+            if let Some(reason) = unavailable {
+                assert!(
+                    line.ends_with(&format!("cannot continue: {reason}]")),
+                    "{line}"
+                );
+                assert!(!line.contains("dekopon agent message"), "{line}");
+                continue;
+            }
+            assert!(!line.contains("cannot continue"), "{line}");
+            assert!(
+                line.contains(&format!("dekopon agent message {id} --model NAME")),
+                "{line}"
+            );
+            for limit in [SubagentLimit::Calls, SubagentLimit::Time] {
+                let limited = run.for_parent(turn, Some(limit)).to_string();
+                assert!(!limited.contains("dekopon agent message"), "{limited}");
+                assert!(limited.contains("Try again in "), "{limited}");
+            }
+            let expired = run.for_parent(None, None).to_string();
+            assert!(
+                expired.ends_with("cannot continue: the turn that started this helper ended]"),
+                "{expired}"
+            );
+        }
+        if unavailable.is_none() {
+            fixture.drain().await;
+            let refused = fixture
+                .children
+                .run(
+                    Arc::clone(&parent),
+                    "local-qwen",
+                    task(&"x".repeat(3 * 1024 * 1024)),
+                )
+                .await;
+            let Err(ChildRefusal::OverBudget(limit, Err(Unavailable::TooLarge))) = refused else {
+                panic!("{refused:?}")
+            };
+            let line = parent
+                .origin
+                .notes
+                .lock()
+                .runs
+                .snapshot()
+                .last()
+                .unwrap()
+                .to_string();
+            assert!(line.contains(&limit.to_string()), "{line}");
+            assert!(
+                line.ends_with("cannot continue: the subagent's history exceeds 4 MiB]"),
+                "{line}"
+            );
+            assert!(!line.contains("dekopon agent message"), "{line}");
         }
         assert_eq!(model.requests(), 2);
     }

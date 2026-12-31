@@ -179,23 +179,24 @@ impl Started {
         let seconds = elapsed.as_secs();
         let mut duration = format!(" · {seconds} s");
         let mut unavailable = (!self.messaging).then(|| "agent message isn't granted".to_owned());
+        let mut model_limit = None;
         match ending {
             Ending::Time => {
                 line.push_str(&format!(" after {seconds} s"));
                 duration.clear();
             }
-            Ending::Tokens(refusal) => {
-                unavailable = Some(match &refusal.owner {
-                    BudgetOwner::Model(_) => refusal.to_string(),
-                    BudgetOwner::Agent(_) => match refusal.retry {
+            Ending::Tokens(refusal) => match &refusal.owner {
+                BudgetOwner::Model(_) => model_limit = Some(refusal),
+                BudgetOwner::Agent(_) => {
+                    unavailable = Some(match refusal.retry {
                         Retry::After(_) => "your token budget ran out".to_owned(),
                         Retry::Never => {
                             "the request exceeds your whole token budget. Try a smaller task"
                                 .to_owned()
                         }
-                    },
-                })
-            }
+                    });
+                }
+            },
             Ending::Failed(reason) => {
                 let limit = reason.floor_char_boundary(192.min(reason.len()));
                 line.push_str(": ");
@@ -259,8 +260,12 @@ impl Started {
             line.push_str(" · failed in its scripts: ");
             line.push_str(&failures);
         }
+        if let Some(refusal) = model_limit {
+            line.push_str(&format!(" · {refusal}"));
+        }
         note.report = Some(match unavailable {
             Some(reason) => SubagentReport::Unavailable { text: line, reason },
+            None if model_limit.is_some() => SubagentReport::ModelLimited(line),
             None if completed => SubagentReport::Completed(line),
             None => SubagentReport::Interrupted(line),
         });
