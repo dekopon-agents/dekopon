@@ -16,6 +16,33 @@ fn routed_to(directory: &Path, agent: &str) -> Value {
     input
 }
 
+fn reader_dm(directory: &Path) -> Value {
+    let mut document = routed_to(directory, "reviewer");
+    document["routes"] = json!({"/slack/dev/dm/reader": document["routes"]["/slack/dev"]});
+    document["routes"]["/slack/dev/dm/reader"]["id"] = json!("u9xyz");
+    document
+}
+
+fn comment_in_dm() -> InboundMessage {
+    let mut message = owned_slack_message("remind me", false);
+    message.transport = "dev".into();
+    message.conversation.kind = ConversationKind::DirectMessage;
+    message.conversation.id = "d0123abc".into();
+    message.conversation.thread = None;
+    message.thread_continuation = None;
+    message.reply = ReplyTarget::Slack {
+        channel: message.conversation.id.clone(),
+        thread_ts: None,
+    };
+    message.comment = Some(Box::new(dekopon_broker_protocol::CommentOrigin {
+        destination: message.subject,
+        principal: "writer".parse().unwrap(),
+        target: subscriptions::subscription_target("acme/widget", 17),
+    }));
+    message.subject = dekopon_core::AttestedSubject::github_user("orchard", 42).unwrap();
+    message
+}
+
 async fn restart(
     directory: tempfile::TempDir,
     document: Value,
@@ -118,6 +145,7 @@ async fn a_watch_without_history_remembers_runs_and_owes_only_the_failed_post_ac
 async fn a_reminder_whose_chat_got_another_agent_posts_its_note_when_due_and_starts_no_turn() {
     for anchor in [
         anchor(),
+        Anchor::from_inbound(&comment_in_dm(), &journal_route()).unwrap(),
         channel_anchor(),
         personal(ConversationKind::Thread),
         personal(ConversationKind::Channel),
@@ -342,33 +370,151 @@ async fn an_ending_that_never_reached_the_chat_is_undone_when_its_agent_is_back(
     serving.stop().await;
 }
 
+fn writer_claim(request: RequestEnvelope, message: &InboundMessage) -> Attestation {
+    let BrokerRequest::Capabilities {
+        attestation: Some(claim),
+        ..
+    } = request.request
+    else {
+        panic!("expected a writer claim");
+    };
+    assert_eq!(claim.subjects, message.subject);
+    assert_eq!(claim.comment, message.comment);
+    assert_eq!(claim.agent.as_str(), "reviewer");
+    let scope = claim.scope.as_ref().unwrap();
+    assert_eq!(scope.trigger, Trigger::Wake);
+    assert_eq!(scope.transport.as_str(), message.transport);
+    assert_eq!(scope.conversation, message.conversation);
+    claim
+}
+
+#[tokio::test]
+async fn a_comment_reminder_runs_as_the_writer_in_the_readers_dm_with_or_without_restart() {
+    let message = comment_in_dm();
+    for interrupted in [false, true] {
+        let directory = temporary();
+        let document = reader_dm(directory.path());
+        let writer = slack_room_journal::mapped("writer", "gateway-actions.deliver-wake");
+        let allowed = ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]);
+        let (broker, mut observed) = stub_broker(directory.path(), vec![writer, allowed]).await;
+        let models = ModelScript::new([answer("standup now")]);
+        let mut room = restart(directory, document.clone(), broker.clone(), &models).await;
+        later(
+            &room.store,
+            Anchor::from_inbound(&message, &journal_route()).unwrap(),
+        );
+        if interrupted {
+            let (capture, _guard) = capture_spans();
+            room = restart(
+                room.into_directory(),
+                document.clone(),
+                broker.clone(),
+                &models,
+            )
+            .await;
+            let skipped = capture.events_where(
+                "dekopon_gatewayd",
+                &[("message", "gateway.wake.restore.skipped")],
+            );
+            assert!(skipped.is_empty(), "{skipped:?}");
+            let restored = [
+                ("message", "gateway.store.restored"),
+                ("store.wakes", "1"),
+                ("store.skipped", "0"),
+            ];
+            assert_eq!(capture.events_where("dekopon_gatewayd", &restored).len(), 1);
+        }
+        let serving = room.serve().await;
+        room.posted_once_and_settled(&["standup now"]).await;
+        serving.stop().await;
+        assert_eq!(room.chat.posted.lock()[0].0, message.reply);
+        assert!(wakes::stored_wakes(&room.store).is_empty());
+        let mut opening = writer_claim(observed.try_recv().unwrap(), &message);
+        let BrokerRequest::Invoke {
+            attestation: Some(claim),
+            invocation,
+            ..
+        } = observed.try_recv().unwrap().request
+        else {
+            panic!("expected attested delivery");
+        };
+        assert_eq!(
+            invocation.capability.as_str(),
+            "gateway-actions.deliver-wake"
+        );
+        opening.invocation = Some(invocation.id);
+        assert_eq!(claim, opening);
+
+        let mut settled = restart(room.into_directory(), document, broker, &models).await;
+        assert!(settled.store.next_at().is_none());
+        let serving = settled.serve().await;
+        settled.posted_once_and_settled(&[]).await;
+        serving.stop().await;
+        assert_eq!(models.requests(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_restored_comment_reminder_stays_silent_when_the_writer_no_longer_resolves() {
+    let directory = temporary();
+    let message = comment_in_dm();
+    save(directory.path(), |store| {
+        let anchor = Anchor::from_inbound(&message, &journal_route()).unwrap();
+        once(store, anchor, "standup", Room::past());
+    });
+    let refused =
+        ResponseEnvelope::session_refused(&dekopon_broker_protocol::SessionRefusal::Other);
+    let (broker, mut observed) = stub_broker(directory.path(), vec![refused]).await;
+    let document = reader_dm(directory.path());
+    let models = ModelScript::forbidden();
+    let (capture, _guard) = capture_spans();
+    let mut room = restart(directory, document, broker, &models).await;
+    assert!(room.store.next_at().is_some());
+    let serving = room.serve().await;
+    room.until(|| wakes::stored_wakes(&room.store).is_empty())
+        .await;
+    room.posted_once_and_settled(&[]).await;
+    serving.stop().await;
+    writer_claim(observed.try_recv().unwrap(), &message);
+    let rejected = [
+        ("message", "gateway.turn.rejected"),
+        ("reason", "comment-delivery-attestation-refused"),
+    ];
+    assert_eq!(capture.events_where("dekopon_gatewayd", &rejected).len(), 1);
+    assert_eq!(models.requests(), 0);
+}
+
 #[tokio::test]
 async fn a_reminder_whose_person_has_no_route_there_is_named_in_the_log_and_not_posted() {
-    let directory = temporary();
-    save(directory.path(), |store| {
-        once(store, anchor(), "call mom", Room::past());
-    });
-    let broker = broker_back(directory.path(), Vec::new());
-    let mut document = routed_to(directory.path(), "planner");
-    document["routes"] = json!({"/slack/dev/dm/alice": document["routes"]["/slack/dev"]});
-    document["routes"]["/slack/dev/dm/alice"]["id"] = json!("u9xyz");
-    let (capture, _guard) = capture_spans();
-    let mut room = restart(directory, document, broker, &ModelScript::forbidden()).await;
-    let named = [
-        ("message", "gateway.wake.restore.skipped"),
-        ("error.type", "no-route"),
-        ("wake.id", "1"),
-    ];
-    assert_eq!(capture.events_where("dekopon_gatewayd", &named).len(), 1);
-    let counted = [
-        ("message", "gateway.store.restored"),
-        ("store.skipped", "1"),
-    ];
-    assert_eq!(capture.events_where("dekopon_gatewayd", &counted).len(), 1);
-    let serving = room.serve().await;
-    room.posted_once_and_settled(&[]).await;
-    assert_eq!(wakes::stored_wakes(&room.store).len(), 1);
-    serving.stop().await;
+    for anchor in [
+        anchor(),
+        Anchor::from_inbound(&comment_in_dm(), &journal_route()).unwrap(),
+    ] {
+        let directory = temporary();
+        save(directory.path(), |store| {
+            once(store, anchor, "call mom", Room::past());
+        });
+        let broker = broker_back(directory.path(), Vec::new());
+        let mut document = reader_dm(directory.path());
+        document["routes"]["/slack/dev/dm/reader"]["id"] = json!("u8xyz");
+        let (capture, _guard) = capture_spans();
+        let mut room = restart(directory, document, broker, &ModelScript::forbidden()).await;
+        let named = [
+            ("message", "gateway.wake.restore.skipped"),
+            ("error.type", "no-route"),
+            ("wake.id", "1"),
+        ];
+        assert_eq!(capture.events_where("dekopon_gatewayd", &named).len(), 1);
+        let counted = [
+            ("message", "gateway.store.restored"),
+            ("store.skipped", "1"),
+        ];
+        assert_eq!(capture.events_where("dekopon_gatewayd", &counted).len(), 1);
+        let serving = room.serve().await;
+        room.posted_once_and_settled(&[]).await;
+        assert_eq!(wakes::stored_wakes(&room.store).len(), 1);
+        serving.stop().await;
+    }
 }
 
 #[tokio::test]

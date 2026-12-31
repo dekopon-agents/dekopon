@@ -208,10 +208,13 @@ async fn a_refused_message_does_not_use_up_the_notices_of_a_failed_last_call_and
         limit: dekopon_model_token_governor::Tokens(ROOM * 10),
         period: Duration::from_secs(5 * 3_600),
     }];
-    runner.metering.reload_limits(
-        BTreeMap::from([(&"reviewer".parse().unwrap(), meters.as_slice())]),
-        &BTreeMap::new(),
-    );
+    runner
+        .metering
+        .reload_limits(
+            BTreeMap::from([(&"reviewer".parse().unwrap(), meters.as_slice())]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
     asks(&runner, &route, &driver, "carry on").await;
     assert_eq!(driver.replies()[2], "resumed");
     let asked = models.prompt(3).last().unwrap().1.clone();

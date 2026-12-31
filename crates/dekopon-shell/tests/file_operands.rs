@@ -153,8 +153,26 @@ fn reader_gone(_closed: std::io::Error) -> CapabilityCallResult {
     }
 }
 
+fn substitution_input(path: &str) -> Option<&'static str> {
+    Some(match path {
+        "count" => "41\n",
+        "count.1" => "4",
+        "count.2" => "1\n",
+        "names" => "alpha\nbeta\n",
+        "names.1" => "alpha\n",
+        "names.2" => "beta\n",
+        "state" => "ready\n",
+        "state.1" => "rea",
+        "state.2" => "dy\n",
+        _ => return None,
+    })
+}
+
 fn cat(input: &Value, stdout: UnixStream) -> Result<(), CapabilityCallResult> {
     let path = input["path"].as_str().unwrap();
+    if let Some(text) = substitution_input(path) {
+        return serve(text.as_bytes(), stdout);
+    }
     let text = match path {
         "big.txt" => big_text(),
         "notes" => "b\na\n".to_owned(),
@@ -713,6 +731,70 @@ fn cat_joins_files_and_buffers_into_a_buffer_a_capture_or_a_pipe() {
         "echo kept > buf; cat unended.txt buf",
     ] {
         assert_eq!(run(script).0.output, "a\nbkept", "{script}");
+    }
+}
+
+#[test]
+fn a_substitution_in_a_pipeline_captures_cat_from_buffers_and_files() {
+    for (name, script, expected) in [
+        (
+            "count",
+            r#"echo "total: $(cat FILES)" | tail -n 1"#,
+            "total: 41",
+        ),
+        (
+            "names",
+            r#"for n in $(cat FILES); do echo "checking $n"; done | tail -n 1"#,
+            "checking beta",
+        ),
+        (
+            "state",
+            r#"if [ "$(cat FILES)" = ready ]; then echo yes; else echo no; fi | cat"#,
+            "yes",
+        ),
+    ] {
+        for files in [name.to_owned(), format!("{name}.1 {name}.2")] {
+            let script = script.replace("FILES", &files);
+            let mut setup = String::new();
+            let mut reads = Vec::new();
+            for path in files.split_whitespace() {
+                let text = substitution_input(path).unwrap();
+                setup.push_str(&format!("printf '{text}' > {path}; "));
+                reads.push(json!({"path": path}));
+            }
+            let local = format!("{setup}{script}");
+            for (script, expected_reads) in [(script, reads), (local, vec![])] {
+                let (outcome, calls) = run(&script);
+                assert_eq!(calls, expected_reads, "{script}");
+                assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+                assert_eq!(outcome.output, expected, "{script}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cat_writes_to_the_innermost_substitution_or_pipe() {
+    for (script, expected) in [
+        ("cat names | tail -n 1", "beta"),
+        (r#"y=$(cat names | tail -n 1); echo "$y""#, "beta"),
+        ("cat names count | cat", "alpha\nbeta\n41"),
+        (
+            r#"f() { v=$(cat names); echo "got $v"; }; f | cat"#,
+            "got alpha\nbeta",
+        ),
+        (
+            r#"y="$(echo "$(cat count)" | tail -n 1)"; echo "[$y]""#,
+            "[41]",
+        ),
+        (r#"echo in | { echo "[$(cat count)]"; } | cat"#, "[41]"),
+    ] {
+        let (outcome, calls) = run(&format!(
+            r"echo 41 >count; printf 'alpha\nbeta\n' >names; {script}"
+        ));
+        assert!(calls.is_empty(), "{script}: {calls:?}");
+        assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+        assert_eq!(outcome.output, expected, "{script}");
     }
 }
 

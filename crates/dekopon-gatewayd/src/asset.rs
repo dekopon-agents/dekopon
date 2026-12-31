@@ -68,6 +68,7 @@ pub(crate) struct AssetRef {
     pub source: Option<AssetSourceRef>,
     pub arrived: SystemTime,
     encoding: AssetEncoding,
+    decoded_size: Option<u64>,
     sent: bool,
 }
 
@@ -737,6 +738,7 @@ impl PendingAsset {
             source: self.source,
             arrived,
             encoding: AssetEncoding::Identity,
+            decoded_size: None,
             sent: false,
         }
     }
@@ -871,7 +873,7 @@ enum Unreadable {
     ImagesOff,
     #[error(
         "a picture over {} is too large to look at. Have a command make a smaller copy or a crop, then open that",
-        kibibytes(MAX_VIEWED_IMAGE_BYTES)
+        kibibytes(MAX_MODEL_MEDIA_BYTES)
     )]
     LargeImage,
     #[error(
@@ -914,6 +916,8 @@ enum NoteLine {
     Shown,
     Cat,
     Untyped,
+    LargeAudio,
+    OverLimit { size: u64, limit: u64 },
     Refused(Unreadable),
 }
 
@@ -926,7 +930,24 @@ pub(crate) struct InventoryNote {
 
 impl NoteLine {
     fn for_asset(asset: &AssetRef, native_inputs: NativeInputs, reader: TextReader) -> Self {
+        if asset.is_inbound()
+            && let Some(size) = asset.size
+        {
+            let limit = byte_limit(&asset.mime, asset.source.as_ref());
+            if size > limit {
+                return Self::OverLimit { size, limit };
+            }
+        }
         match asset.check_fetch(native_inputs) {
+            Ok(()) | Err(Unreadable::Listen)
+                if !asset.is_inbound()
+                    && AssetKind::of(&asset.mime) == AssetKind::Audio
+                    && asset
+                        .file_size()
+                        .is_some_and(|size| size > MAX_MODEL_MEDIA_BYTES) =>
+            {
+                Self::LargeAudio
+            }
             Ok(()) => Self::Shown,
             Err(Unreadable::Unsupported) if asset.is_untyped() => Self::Untyped,
             Err(Unreadable::Unsupported) if cat_reads(&asset.mime) => match reader {
@@ -940,19 +961,19 @@ impl NoteLine {
     fn is_shown(self) -> bool {
         match self {
             Self::Shown => true,
-            Self::Cat | Self::Untyped | Self::Refused(_) => false,
+            Self::Cat
+            | Self::Untyped
+            | Self::LargeAudio
+            | Self::OverLimit { .. }
+            | Self::Refused(_) => false,
         }
     }
 
     fn render(self, asset: &AssetRef, arrived: bool) -> String {
-        let AssetRef {
-            id,
-            name,
-            mime,
-            size,
-            ..
-        } = asset;
-        let size = size.map_or_else(|| "size unknown".to_owned(), kibibytes);
+        let AssetRef { id, name, mime, .. } = asset;
+        let size = asset
+            .file_size()
+            .map_or_else(|| "size unknown".to_owned(), kibibytes);
         let arrived = if arrived {
             " — attached to this message"
         } else {
@@ -960,6 +981,9 @@ impl NoteLine {
         };
         let mut line = match self {
             Self::Shown => format!("\n  chat-asset:{id} — {name} ({mime}, {size}){arrived}"),
+            Self::OverLimit { size, limit } => format!(
+                "\n  chat-asset:{id} — {name} ({mime}, {size} bytes){arrived} — exceeds the {limit}-byte transfer limit. Ask for a smaller upload or an extract."
+            ),
             Self::Cat => format!(
                 "\n  chat-asset:{id} — {name} ({mime}, {size}) — read with `asset cat chat-asset:{id}`{arrived}"
             ),
@@ -978,7 +1002,11 @@ impl NoteLine {
             }
             Self::Refused(Unreadable::LargeImage) => format!(
                 "\n  chat-asset:{id} — {name} ({mime}, {size}) — too large to look at (over {}); a command can take it as chat-asset:{id}{arrived}",
-                kibibytes(MAX_VIEWED_IMAGE_BYTES)
+                kibibytes(MAX_MODEL_MEDIA_BYTES)
+            ),
+            Self::LargeAudio => format!(
+                "\n  chat-asset:{id} — {name} ({mime}, {size}) — too large to hear (over {}); a command can take it as chat-asset:{id}{arrived}",
+                kibibytes(MAX_MODEL_MEDIA_BYTES)
             ),
             Self::Refused(Unreadable::Gif) => format!(
                 "\n  chat-asset:{id} — {name} ({mime}, {size}) — a GIF can't be looked at while it moves; a command can take it as chat-asset:{id}{arrived}"
@@ -1147,6 +1175,24 @@ pub(crate) fn reference_note(
 }
 
 impl AssetRef {
+    fn encoded_media(&self) -> bool {
+        match AssetKind::of(&self.mime) {
+            AssetKind::Image | AssetKind::Audio => self.encoding == AssetEncoding::Base64,
+            AssetKind::TextDocument
+            | AssetKind::BinaryDocument
+            | AssetKind::Video
+            | AssetKind::Other => false,
+        }
+    }
+
+    fn file_size(&self) -> Option<u64> {
+        if self.encoded_media() {
+            self.decoded_size
+        } else {
+            self.size
+        }
+    }
+
     pub(crate) fn is_inbound(&self) -> bool {
         match &self.source {
             Some(
@@ -1183,22 +1229,12 @@ impl AssetRef {
             AssetKind::Image => {
                 inputs.check(kind)?;
                 let limit = byte_limit(&self.mime, self.source.as_ref());
-                match (self.encoding, self.size) {
+                match self.file_size() {
                     // Over `limit` a command refuses it too, so only a smaller upload can help.
-                    (AssetEncoding::Identity | AssetEncoding::Base64, Some(size))
-                        if size > limit =>
-                    {
-                        Ok(())
-                    }
-                    (AssetEncoding::Identity | AssetEncoding::Base64, _)
-                        if self.mime == GIF_MIME =>
-                    {
-                        Err(Unreadable::Gif)
-                    }
-                    (AssetEncoding::Identity, Some(size)) if size > MAX_VIEWED_IMAGE_BYTES => {
-                        Err(Unreadable::LargeImage)
-                    }
-                    (AssetEncoding::Identity | AssetEncoding::Base64, _) => Ok(()),
+                    Some(size) if size > limit => Ok(()),
+                    _ if self.mime == GIF_MIME => Err(Unreadable::Gif),
+                    Some(size) if size > MAX_MODEL_MEDIA_BYTES => Err(Unreadable::LargeImage),
+                    _ => Ok(()),
                 }
             }
             AssetKind::BinaryDocument | AssetKind::Video | AssetKind::Other => inputs.check(kind),
@@ -1279,7 +1315,7 @@ impl Registered {
     }
 }
 
-const MAX_VIEWED_IMAGE_BYTES: u64 = dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64;
+const MAX_MODEL_MEDIA_BYTES: u64 = dekopon_core::asset::MAX_DECODED_ASSET_BYTES as u64;
 
 const ASSET_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const ASSET_PLACE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1936,13 +1972,12 @@ impl SessionAssets {
         let decoded = GeneratedImage::new(data, asset.mime.clone(), asset.encoding)
             .decoded_len()
             .map_err(AssetFailure::Storage)?;
-        let limit = dekopon_core::asset::MAX_DECODED_ASSET_BYTES;
-        if decoded > limit {
+        if decoded as u64 > MAX_MODEL_MEDIA_BYTES {
             match AssetKind::of(&asset.mime) {
                 AssetKind::Audio => {
                     return Err(AssetFailure::TooLarge {
                         size: decoded as u64,
-                        limit: limit as u64,
+                        limit: MAX_MODEL_MEDIA_BYTES,
                     });
                 }
                 AssetKind::Image => {
@@ -2622,7 +2657,7 @@ fn check_readable(
     use dekopon_core::asset::AssetKind;
     match kind {
         AssetKind::Image if mime == GIF_MIME => Err(NotReadable::Gif),
-        AssetKind::Image if bytes as u64 > MAX_VIEWED_IMAGE_BYTES => Err(NotReadable::LargeImage),
+        AssetKind::Image if bytes as u64 > MAX_MODEL_MEDIA_BYTES => Err(NotReadable::LargeImage),
         AssetKind::Image | AssetKind::TextDocument | AssetKind::BinaryDocument => Ok(()),
         AssetKind::Audio | AssetKind::Video | AssetKind::Other => Err(NotReadable::NotResident),
     }
@@ -2995,11 +3030,13 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
                 }),
                 arrived: SystemTime::now(),
                 encoding: metadata.encoding,
+                decoded_size: None,
                 sent: false,
             };
             let len = usize::try_from(metadata.bytes).unwrap_or(usize::MAX);
             let result = retention.check_size(id, len).and_then(|()| DiskBlob::from_descriptor(descriptor, len)).and_then(|data| {
-                if GeneratedImage::new(data.clone(), metadata.content_type.clone(), metadata.encoding).decoded_len()? > dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES {
+                let decoded = GeneratedImage::new(data.clone(), metadata.content_type.clone(), metadata.encoding).decoded_len()?;
+                if decoded > dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES {
                     return Err(BlobError::TooLarge);
                 }
                 let detected = sniff(&data, metadata.encoding)?;
@@ -3007,10 +3044,13 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
                     let label: String = metadata.content_type.chars().filter(|c| !c.is_control()).take(128).collect();
                     tracing::info!(name: "gateway.asset.content_type_mismatch", target: "dekopon_gatewayd::audit", { audit.event = "gateway.asset.content_type_mismatch", asset.id = id, asset.content_type = label, asset.detected_type = detected, asset.bytes = metadata.bytes, asset.sha256 = metadata.sha256 }, "gateway.asset.content_type_mismatch");
                 }
-                retention.store(key, &asset, data)
+                retention.store(key, &asset, data).map(|digest| (digest, decoded))
             });
             let state = match result {
-                Ok(digest) => {
+                Ok((digest, decoded)) => {
+                    if asset.encoded_media() {
+                        asset.decoded_size = Some(decoded as u64);
+                    }
                     if let Some(AssetSourceRef::Generated { derivation, .. }) = &mut asset.source {
                         *derivation = derived;
                     }
@@ -5575,6 +5615,10 @@ pub(crate) mod retention_tests {
         drop(turn);
 
         let turn = restore();
+        assert_eq!(
+            turn.list(TextReader::Absent).next().unwrap(),
+            format!("chat-asset:{draft} — image.edit output (image/png, 3 B)")
+        );
         assert!(matches!(
             turn.resolve_input(removed).await,
             Err(ChatAssetRefusal::Evicted)
@@ -6871,6 +6915,86 @@ pub(crate) mod retention_tests {
         assert_eq!(disabled.get_inventory(&access)[0].id, id);
         assert_eq!(disabled.retention.lock().bytes, 0);
     }
+
+    #[tokio::test]
+    async fn oversized_plugin_media_goes_to_commands_in_both_file_lists() {
+        use AssetEncoding::{Base64, Identity};
+        let mib = 1024 * 1024;
+        let png = &b"\x89PNG\r\n\x1a\n"[..];
+        for (mime, prefix, encoding, len, action) in [
+            ("image/png", png, Base64, 9 * mib, "look at"),
+            ("image/png", png, Base64, 8 * mib + 1, "look at"),
+            ("audio/ogg", b"OggS", Identity, 9 * mib, "hear"),
+            ("audio/ogg", b"OggS", Base64, 9 * mib, "hear"),
+            ("audio/ogg", b"OggS", Base64, 8 * mib, "hear"),
+        ] {
+            let store = store(64 * mib);
+            let job = access("plugin-media");
+            let inputs = NativeInputs {
+                audio: [AudioFormat::Ogg].into_iter().collect(),
+                ..NativeInputs::ALL
+            };
+            let turn = Arc::new(SessionAssets::new(
+                Arc::clone(&store),
+                job.clone(),
+                None,
+                Handle::current(),
+                inputs,
+            ));
+            let mut raw = prefix.to_vec();
+            raw.resize(len, 0);
+            let bytes = match encoding {
+                AssetEncoding::Identity => raw.clone(),
+                AssetEncoding::Base64 => STANDARD.encode(&raw).into_bytes(),
+            };
+            let (fd, metadata) = received(&bytes, mime, encoding);
+            let id = turn.register(fd, &metadata, "media.edit", "large").unwrap();
+            let registered = store.assets_for_access(&job, Vec::new(), Instant::now());
+            let note = reference_note(&registered, inputs, TextReader::Absent, 1024);
+            let label = format!("media.edit output ({mime}, {})", kibibytes(len as u64));
+            let viewer = Arc::clone(&turn);
+            let fetched = tokio::task::spawn_blocking(move || viewer.fetch(id))
+                .await
+                .unwrap();
+            if len == 8 * mib {
+                let line = format!("chat-asset:{id} — {label}");
+                assert_eq!(
+                    note.text,
+                    format!("{NOTE_HEADER}\n  {line}{NOTE_FOOTER_AUDIO}]")
+                );
+                assert_eq!(turn.list(TextReader::Absent).collect::<Vec<_>>(), [line]);
+                assert_eq!(fetched.unwrap().data.len(), len);
+                continue;
+            }
+            assert!(fetched.is_err());
+            let line = |id| {
+                format!(
+                    "chat-asset:{id} — {label} — too large to {action} (over 8.0 MB); a command can take it as chat-asset:{id}"
+                )
+            };
+            let input = turn.resolve_input(id).await.unwrap();
+            assert_eq!(input.row.bytes, Some(bytes.len() as u64));
+            assert_eq!(input.row.encoding, encoding);
+            assert_eq!(
+                GeneratedImage::new(input.blob, input.row.content_type, input.row.encoding)
+                    .bytes()
+                    .unwrap(),
+                raw
+            );
+            assert_eq!(note.text, format!("{NOTE_HEADER}\n  {}]", line(id)));
+            assert_eq!(
+                turn.list(TextReader::Absent).collect::<Vec<_>>(),
+                [line(id)]
+            );
+            let chat = access("chat");
+            register(&store, &chat);
+            let parent = SessionAssets::new(store, chat, None, Handle::current(), inputs);
+            let alias = parent.job_asset(&job, id).unwrap();
+            assert_ne!(alias, id);
+            assert_eq!(parent.list(TextReader::Absent).next().unwrap(), line(alias));
+        }
+    }
+
     #[tokio::test]
     async fn encoded_intake_and_reference_budget_use_decoded_limits() {
         let store = store(64 * 1024 * 1024);
@@ -6887,6 +7011,12 @@ pub(crate) mod retention_tests {
             references.push(format!("chat-asset:{id}"));
         }
         assert_eq!(store.retention.lock().bytes, encoded.len());
+        let registered = store.assets_for_access(&session.access, Vec::new(), Instant::now());
+        let note = reference_note(&registered, NativeInputs::ALL, TextReader::Absent, 1024);
+        assert!(note.text.ends_with(&format!("{NOTE_FOOTER}]")));
+        let line = "chat-asset:5 — image.edit output (image/png, 8.0 MB)";
+        assert!(note.text.contains(line));
+        assert_eq!(session.list(TextReader::Absent).next().unwrap(), line);
         let inputs = ChatAssetInputs::new(Arc::<SessionAssets>::clone(&session));
         let argv = references
             .iter()

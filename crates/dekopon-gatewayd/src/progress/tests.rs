@@ -177,6 +177,7 @@ enum Surface {
     Typing,
     Status,
     StatusText,
+    Renewal,
     Reaction,
     Stream,
     Slack,
@@ -465,8 +466,7 @@ impl ChatDriver for TestDriver {
     }
 
     fn session_status_renewal(&self) -> Option<Duration> {
-        self.offers
-            .has(Surface::StatusText)
+        (self.offers.has(Surface::StatusText) || self.offers.has(Surface::Renewal))
             .then_some(crate::transport::slack::SESSION_STATUS_RENEWAL)
     }
 
@@ -3263,6 +3263,46 @@ fn the_first_call_stays_cold_and_long_model_names_cannot_overrun_the_trailer() {
 }
 
 #[test]
+fn was_hot_uses_only_the_first_answer_attempt_and_cache_keeps_the_retry() {
+    use dekopon_model::inference::AttemptOutcome::{Failed, Succeeded};
+    use dekopon_model_token_governor::ModelUsage;
+
+    let usage = |cached_input_tokens| {
+        Some(ModelUsage {
+            cached_input_tokens,
+            ..ModelUsage::default()
+        })
+    };
+    let hit = usage(Some(1));
+    let miss = usage(Some(0));
+    for (attempts, expected) in [
+        (Some((miss, hit)), "cold start False ☃️ (retry 🔥)"),
+        (Some((hit, miss)), "hit True 🔥 (retry ☃️)"),
+        (Some((usage(None), hit)), "unknown ? ? (retry 🔥)"),
+        (Some((None, hit)), "unknown ? ? (retry 🔥)"),
+        (None, "unknown ? ?"),
+    ] {
+        let (adapter, _events, _) = note_adapter();
+        adapter.custom_footer(templated(
+            "{% if was_hot is undefined %}unknown{% elif was_hot %}hit{% else %}cold start{% endif %} \
+             {{ was_hot|default('?') }} {{ cache }}",
+        ));
+        if let Some((first, retry)) = attempts {
+            adapter.listened(Succeeded(hit), untimed());
+            adapter.attempt(Failed(first), untimed(), None, None);
+            adapter.attempt(
+                Succeeded(retry),
+                untimed(),
+                Some(Duration::from_secs(1)),
+                None,
+            );
+        }
+        adapter.emit(finished());
+        assert_eq!(adapter.take_footer().unwrap().line(), expected);
+    }
+}
+
+#[test]
 fn footer_counts_usage_once_and_keeps_first_attempt_cache_separate_from_retries() {
     use dekopon_core::Effort;
     use dekopon_model::inference::AttemptOutcome;
@@ -3901,26 +3941,26 @@ async fn check_stream_discard(redraw: bool, skips: u32, refusal: Option<&'static
     assert_eq!(h.recorder.calls(), expected);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_follow_inheriting_a_visible_waiting_light_posts_the_native_stop_once() {
+fn waiting_follow(
+    offers: Offers,
+    settings: Arc<ResolvedLiveness>,
+) -> (ProgressInputs, Arc<Recorder>, impl Future<Output = ()>) {
     use crate::tests::{model_config, owned_slack_message, route};
 
     let mut route = route(model_config());
-    route.indicators.clear();
     let mut message = owned_slack_message("One more thing", true);
     message.liveness = Some(slack_target());
+    route
+        .indicators
+        .insert(message.conversation.kind, Arc::clone(&settings));
     let sign = super::SignInputs::of(&route, &message).unwrap();
     let (waiting, shown) = super::WaitingSign::raise(Box::new(sign));
-    let (recorder, driver) = test_driver(
-        Offers(&[Surface::Status, Surface::StatusText, Surface::Slack]),
-        Duration::ZERO,
-    );
-    let cancel = SessionCancellation::new();
+    let (recorder, driver) = test_driver(offers, Duration::ZERO);
     let mut input = inputs(
         Arc::clone(&driver),
         ProgressDetail::Plain,
-        Arc::default(),
-        cancel.clone(),
+        settings,
+        SessionCancellation::new(),
         None,
     );
     input.target = message.liveness;
@@ -3930,10 +3970,28 @@ async fn a_follow_inheriting_a_visible_waiting_light_posts_the_native_stop_once(
     };
     input.visibility = super::Visibility::FollowWork;
     input.sign = Some(waiting);
+    (input, recorder, shown.show(driver))
+}
+
+fn stopped_in_thread() -> Call {
+    Call::SlackReply(Sent {
+        text: STOPPED_REPLY.into(),
+        thread_ts: Some(SLACK_THREAD.into()),
+        ..Sent::default()
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follow_inheriting_a_visible_waiting_light_posts_the_native_stop_once() {
+    let (input, recorder, shown) = waiting_follow(
+        Offers(&[Surface::Status, Surface::StatusText, Surface::Slack]),
+        Arc::default(),
+    );
+    let cancel = input.cancellation.clone();
     let (mut policy, sink) = ProgressPolicy::start(input);
     sink.emit(started());
     sink.work_started();
-    shown.show(driver).await;
+    shown.await;
     settle().await;
     assert_eq!(recorder.calls(), [Call::Status(Status::Working)]);
     assert!(cancel.cancel(CancelSource::User {
@@ -3945,14 +4003,130 @@ async fn a_follow_inheriting_a_visible_waiting_light_posts_the_native_stop_once(
         recorder.calls(),
         [
             Call::Status(Status::Working),
-            Call::SlackReply(Sent {
-                text: STOPPED_REPLY.into(),
-                thread_ts: Some(SLACK_THREAD.into()),
-                ..Sent::default()
-            }),
+            stopped_in_thread(),
             Call::Status(Status::Idle),
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_stop_during_the_first_model_call_answers_only_a_confirmed_waiting_light() {
+    enum StatusCall {
+        Confirmed,
+        Delayed,
+        Refused,
+        OtherMessage,
+    }
+    use StatusCall::*;
+    let working = Call::Status(Status::Working);
+    for call in [Confirmed, Delayed, Refused, OtherMessage] {
+        let (mut input, recorder, shown) = waiting_follow(
+            Offers(&[Surface::Status, Surface::Renewal, Surface::Slack]),
+            Arc::default(),
+        );
+        match call {
+            Confirmed => {}
+            Delayed => recorder.stall_status.store(1, Ordering::Relaxed),
+            Refused => recorder.refuse_status.store(1, Ordering::Relaxed),
+            OtherMessage => {
+                if let Some(LivenessTarget::Slack { message_ts, .. }) = &mut input.target {
+                    *message_ts = "1700000000.000003".into();
+                }
+            }
+        }
+        tokio::join!(biased; shown, async {
+            if !matches!(call, Delayed) {
+                assert_eq!(recorder.calls(), std::slice::from_ref(&working));
+            }
+            let cancel = input.cancellation.clone();
+            let (mut policy, sink) = ProgressPolicy::start(input);
+            sink.emit(started());
+            sink.emit(ProgressEvent::ModelStep { step: 1, of: 8 });
+            settle().await;
+            if matches!(call, Delayed) {
+                assert!(recorder.calls().is_empty());
+                advance(Duration::from_millis(500)).await;
+            }
+            assert_eq!(recorder.calls(), std::slice::from_ref(&working));
+            assert!(cancel.cancel(CancelSource::User { via: CancelVia::NativeStop }));
+            settle().await;
+            policy.terminal(Terminal::Silent).await;
+        });
+        let mut expected = vec![working.clone()];
+        if matches!(call, Confirmed | Delayed) {
+            expected.push(stopped_in_thread());
+        }
+        expected.push(Call::Status(Status::Idle));
+        assert_eq!(recorder.calls(), expected);
+    }
+}
+
+#[tokio::test]
+async fn thread_stop_after_the_first_tool_answers_a_confirmed_waiting_reaction() {
+    let tool = producer_events("checking", None, Some("probe"))
+        .await
+        .into_iter()
+        .find(|event| matches!(event, ProgressEvent::ToolStarted { .. }))
+        .unwrap();
+    tokio::time::pause();
+    let (input, recorder, shown) = waiting_follow(
+        Offers(&[Surface::Reaction, Surface::Renewal, Surface::Slack]),
+        liveness(false),
+    );
+    tokio::pin!(shown);
+    assert!(futures_util::poll!(&mut shown).is_pending());
+    assert_eq!(recorder.calls(), [Call::Reaction(true)]);
+    let cancel = input.cancellation.clone();
+    let (mut policy, sink) = ProgressPolicy::start(input);
+    sink.emit(started());
+    sink.emit(answered_with_tool(1));
+    sink.work_started();
+    sink.emit(tool);
+    tokio::time::timeout(CALL_DEADLINE, shown)
+        .await
+        .expect("sign transferred");
+    settle().await;
+    assert_eq!(recorder.calls(), [Call::Reaction(true)]);
+    assert!(cancel.cancel(CancelSource::User {
+        via: CancelVia::StopReply
+    }));
+    settle().await;
+    policy.terminal(Terminal::Silent).await;
+    assert_eq!(
+        recorder.calls(),
+        [
+            Call::Reaction(true),
+            stopped_in_thread(),
+            Call::Reaction(false)
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_waiting_reaction_does_not_delay_stop_after_confirmed_status() {
+    let (input, recorder, shown) = waiting_follow(
+        Offers(&[
+            Surface::Status,
+            Surface::Reaction,
+            Surface::Renewal,
+            Surface::Slack,
+        ]),
+        additive(liveness(false)),
+    );
+    recorder.stall_reaction.store(1, Ordering::Relaxed);
+    tokio::join!(biased; shown, async {
+        assert_eq!(recorder.calls(), [Call::Reaction(true), Call::Status(Status::Working)]);
+        let cancel = input.cancellation.clone();
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        settle().await;
+        assert!(cancel.cancel(CancelSource::User { via: CancelVia::NativeStop }));
+        settle().await;
+        assert_eq!(recorder.writes(), [stopped_in_thread()]);
+        advance(CALL_DEADLINE).await;
+        policy.terminal(Terminal::Silent).await;
+    });
+    assert_eq!(recorder.calls().last(), Some(&Call::Reaction(false)));
 }
 
 #[tokio::test(start_paused = true)]

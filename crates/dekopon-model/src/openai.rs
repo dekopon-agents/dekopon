@@ -185,7 +185,7 @@ impl OpenAiClient {
                         .model
                         .as_deref()
                         .map(|model| secrets.sanitize(model));
-                    turn_from_response(secrets, response)
+                    turn_from_response(secrets, response, progress)
                         .map(|turn| turn.with_model_key(self.model_key().with_reported(reported)))
                 })
                 .await;
@@ -337,7 +337,9 @@ fn record_model(id: Option<&str>, model: Option<&str>, secrets: DiagnosticSecret
 fn turn_from_response(
     secrets: crate::diagnostic::DiagnosticSecrets<'_>,
     response: ChatResponse,
+    progress: &mut Progress,
 ) -> Result<AssistantTurn, InferenceError> {
+    progress.usage = response.usage.map(ModelUsage::from);
     record_model(response.id.as_deref(), response.model.as_deref(), secrets);
     if let Some(error) = response.error {
         return Err(stream_failure(error, secrets).into());
@@ -359,7 +361,7 @@ fn turn_from_response(
     Ok(complete_turn(
         choice.message.content,
         tool_calls,
-        response.usage.map(ModelUsage::from),
+        progress.usage,
         choice.finish_reason.as_ref(),
     ))
 }
@@ -883,13 +885,13 @@ impl ChatStream {
                 *slot = Some(value);
             }
         }
-        if let Some(error) = chunk.error {
-            return Err(stream_failure(error, secrets).into());
-        }
         // Overwritten and not added up: some endpoints send one final usage chunk, others repeat a
         // running total in each.
         if let Some(usage) = chunk.usage {
             self.usage = Some(ModelUsage::from(usage));
+        }
+        if let Some(error) = chunk.error {
+            return Err(stream_failure(error, secrets).into());
         }
         for choice in chunk.choices {
             self.choices_seen = true;
@@ -1093,8 +1095,8 @@ mod tests {
 
     use super::{
         AssistantTurn, ChatResponse, ContentPart, ControlFlow, InferenceError, ModelFunctionCall,
-        ModelMessage, ModelTool, ModelToolCall, ModelUsage, OpenAiClient, TurnEvent, WireMessage,
-        WireToolCall, completion_url, replay_transcript, turn_from_response,
+        ModelMessage, ModelTool, ModelToolCall, ModelUsage, OpenAiClient, Progress, TurnEvent,
+        WireMessage, WireToolCall, completion_url, replay_transcript, turn_from_response,
     };
     use crate::diagnostic::DiagnosticSecrets;
     use crate::error::AuthError;
@@ -1522,6 +1524,7 @@ mod tests {
             let expected = turn_from_response(
                 crate::diagnostic::DiagnosticSecrets::default(),
                 serde_json::from_value(buffered).unwrap(),
+                &mut Progress::new(),
             );
             let actual = replay_transcript(
                 crate::diagnostic::DiagnosticSecrets::default(),
@@ -1554,6 +1557,7 @@ mod tests {
                 turn_from_response(
                     DiagnosticSecrets::default(),
                     serde_json::from_value(response).unwrap(),
+                    &mut Progress::new(),
                 ),
                 replay_transcript(
                     DiagnosticSecrets::default(),
@@ -2126,7 +2130,9 @@ mod tests {
             serde_json::from_value(json!({"choices":[{"finish_reason":"tool_calls",
             "message":{"content":"answer","tool_calls":calls}}]}))
             .unwrap();
-        let buffered = turn_from_response(DiagnosticSecrets::default(), response).unwrap();
+        let buffered =
+            turn_from_response(DiagnosticSecrets::default(), response, &mut Progress::new())
+                .unwrap();
         let chunk = json!({"choices":[{"delta":{"content":"answer","tool_calls":calls},"finish_reason":"tool_calls"}]});
         let streamed = replay_transcript(
             DiagnosticSecrets::default(),
@@ -2148,7 +2154,9 @@ mod tests {
         let response: ChatResponse = serde_json::from_value(json!({"choices":[{
             "finish_reason":"tool_calls","message":{"tool_calls":calls}}]}))
         .unwrap();
-        let buffered = turn_from_response(DiagnosticSecrets::default(), response).unwrap();
+        let buffered =
+            turn_from_response(DiagnosticSecrets::default(), response, &mut Progress::new())
+                .unwrap();
         let chunk =
             json!({"choices":[{"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}]});
         let streamed = replay_transcript(
@@ -2301,7 +2309,8 @@ mod tests {
                     error: None,
                     choices: Vec::new(),
                     usage: None
-                }
+                },
+                &mut Progress::new(),
             ),
             Err(InferenceError::Protocol(ProtocolFailure::NoChoices))
         ));
@@ -2546,6 +2555,7 @@ mod tests {
                     let parsed = turn_from_response(
                         crate::diagnostic::DiagnosticSecrets::default(),
                         response,
+                        &mut Progress::new(),
                     )
                     .unwrap_or_else(|error| panic!("{}: {error}", case.name));
 

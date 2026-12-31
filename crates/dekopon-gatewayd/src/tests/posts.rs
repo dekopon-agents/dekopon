@@ -1219,13 +1219,21 @@ async fn cancel_in_cooldown(
     runner: &SessionRunner,
     stop: &crate::transport::CancelRequest,
 ) {
+    wait_for_cooldown(capture).await;
+    assert_eq!(runner.gate.cancel(stop).running, CancelOutcome::Cancelled);
+    finish_cooldown(capture).await;
+}
+
+async fn wait_for_cooldown(capture: &dekopon_test_support::CaptureLayer) {
     while capture
         .events_where("dekopon_gatewayd", &[("message", "rate.limit.wait")])
         .is_empty()
     {
         tokio::task::yield_now().await;
     }
-    assert_eq!(runner.gate.cancel(stop).running, CancelOutcome::Cancelled);
+}
+
+async fn finish_cooldown(capture: &dekopon_test_support::CaptureLayer) {
     while tool_output(capture).is_empty() {
         tokio::task::yield_now().await;
     }
@@ -1271,6 +1279,171 @@ pub(crate) fn photo_post(
     replies.push(plain_response(proposal(service, "update")));
     script.push_str(&format!("{} update", command(service)));
     (replies, script)
+}
+
+fn assert_final_answer(text: &Value) {
+    let text = text.as_str().unwrap();
+    assert_eq!(text.lines().next(), Some("last"));
+    assert!(!text.contains("update"), "{text}");
+}
+
+#[tokio::test]
+async fn a_whatsapp_photo_post_keeps_the_outcome_of_both_attempts() {
+    whatsapp_post_retry(1).await;
+}
+
+#[tokio::test]
+async fn a_whatsapp_text_post_keeps_the_outcome_of_both_attempts() {
+    whatsapp_post_retry(0).await;
+}
+
+async fn whatsapp_post_retry(files: usize) {
+    for (first, retry, expected, file_error) in [
+        (503, 200, "[gateway: WhatsApp accepted the post]", None),
+        (
+            429,
+            429,
+            "Post refused (WhatsApp said 429). Report the refusal.",
+            Some("delivery failed"),
+        ),
+        (
+            503,
+            429,
+            "Delivery unclear (WhatsApp said 429). Do not retry this post.",
+            Some("delivery unconfirmed"),
+        ),
+    ] {
+        let (capture, _guard) = capture_spans();
+        let directory = temporary();
+        let (replies, script) = photo_post(WhatsApp, files);
+        let (broker, _) = stub_broker_assets(directory.path(), replies).await;
+        let model = ModelScript::new([script_call(&script), answer("last")]);
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&messages);
+        let base = serve_http(move |path, _, body| {
+            let (status, response) = if path.ends_with("/messages") {
+                let mut messages = recorded.lock();
+                messages.push(payload(body));
+                match messages.len() {
+                    1 => (first, json!({"error":{"code":130429,"retry_after":0}})),
+                    2 if retry == 429 => (retry, json!({"error":{"code":429}})),
+                    _ => (200, accepted(path, body)),
+                }
+            } else {
+                (200, accepted(path, body))
+            };
+            format!("HTTP/1.1 {status} Mock\r\nConnection: close\r\n\r\n{response}").into_bytes()
+        });
+        run_session(
+            runner(broker, Arc::clone(&model), 1),
+            route(model_config()),
+            ask(WhatsApp, ConversationKind::DirectMessage),
+            driver(WhatsApp, &base),
+        )
+        .await;
+        let messages = messages.lock();
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        let update = if files == 0 {
+            "/text/body"
+        } else {
+            "/image/caption"
+        };
+        assert_eq!(messages[0].pointer(update), Some(&json!("update")));
+        assert_eq!(messages[1], messages[0]);
+        assert_final_answer(&messages[2]["text"]["body"]);
+        let audit = capture.events_where(
+            "dekopon_agent::audit",
+            &[("audit.event", "agent.asset.send")],
+        );
+        assert_eq!(audit.len(), files);
+        for file in audit {
+            assert_eq!(file.field("error"), file_error);
+            assert_eq!(
+                file.field("dispatched") == Some("true"),
+                file_error.is_none()
+            );
+        }
+        let tool = tool_message(&model, 1);
+        assert!(tool.contains(expected), "{first} then {retry}: {tool}");
+    }
+}
+
+fn assert_deadline_before_delivery(capture: &dekopon_test_support::CaptureLayer) {
+    let output = tool_output(capture);
+    assert!(
+        output.contains("Deadline expired before delivery. Nothing was sent."),
+        "{output}"
+    );
+    assert!(!output.contains("Delivery unclear"), "{output}");
+    let audit = capture.events_where(
+        "dekopon_agent::audit",
+        &[("audit.event", "agent.asset.send")],
+    );
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].field("error"), Some("delivery failed"));
+}
+
+#[tokio::test]
+async fn a_deadline_during_the_first_whatsapp_upload_leaves_the_post_unsent() {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let (replies, script) = photo_post(WhatsApp, 1);
+    let (broker, _) = stub_broker_assets(directory.path(), replies).await;
+    let model = ModelScript::new([script_call(&script), answer("last")]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut route = route(model_config());
+    route.script_timeout = Duration::from_secs(5);
+    let session = run_session(
+        runner(broker, model, 1),
+        route,
+        ask(WhatsApp, ConversationKind::DirectMessage),
+        driver(WhatsApp, &base),
+    );
+    let calls = run_holding(listener, "/v23.0/456/media", 1, session, async {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::time::resume();
+    })
+    .await;
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].1.contains("photo"));
+    assert_eq!(calls[1].0, "/v23.0/456/messages");
+    assert_final_answer(&payload(&calls[1].1)["text"]["body"]);
+    assert_deadline_before_delivery(&capture);
+}
+
+#[tokio::test]
+async fn a_deadline_during_discord_cooldown_leaves_the_post_unsent() {
+    let (capture, _guard) = capture_spans();
+    let directory = temporary();
+    let (replies, script) = photo_post(Discord, 1);
+    let (broker, _) = stub_broker_assets(directory.path(), replies).await;
+    let model = ModelScript::new([script_call(&script), answer("last")]);
+    let http = spawn_http_mock(accepted);
+    let transport = discord(&http.base);
+    let mut route = route(model_config());
+    route.script_timeout = Duration::from_secs(2);
+    tokio::time::pause();
+    transport.cool_posts(DISCORD_CHANNEL, COOLDOWN);
+    let session = run_session(
+        runner(broker, model, 1),
+        route,
+        ask(Discord, ConversationKind::DirectMessage),
+        transport.driver(),
+    );
+    with_clock_guard(async {
+        tokio::join!(session, async {
+            wait_for_cooldown(&capture).await;
+            tokio::time::advance(Duration::from_secs(3)).await;
+            finish_cooldown(&capture).await;
+        });
+    })
+    .await;
+    let calls = http.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_final_answer(&payload(&calls[0].1)["content"]);
+    assert_deadline_before_delivery(&capture);
 }
 
 #[tokio::test]

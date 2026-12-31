@@ -2869,7 +2869,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         async fn only_chat_changes_with_unknown_outcomes_stay_unfinished() {
             use crate::attachment::{
-                Attempt::{Confirmed, Refused, Unconfirmed},
+                Attempt::{Confirmed, Held, Refused, Unconfirmed},
                 MessageError, PostError, PostReport,
                 PostService::{Discord, Slack, WhatsApp},
                 PostedMessage,
@@ -2910,6 +2910,13 @@ mod tests {
                 ),
                 (Slack, "post", Some((later(), Refused)), 0, undelivered),
                 (Slack, "post", Some((later(), Unconfirmed)), 1, undelivered),
+                (
+                    Discord,
+                    "post",
+                    Some((PostError::DeadlineBeforeDelivery, Held)),
+                    0,
+                    "Deadline expired before delivery. Nothing was sent.",
+                ),
                 (Discord, "post", Some((unclear(), Unconfirmed)), 1, retry),
                 (WhatsApp, "post", Some((unclear(), Unconfirmed)), 1, retry),
                 (

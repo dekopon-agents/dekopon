@@ -332,6 +332,7 @@ enum Unsent {
     Unavailable(HelperId),
     Lookup(HelperId),
     TurnEnded,
+    Unmounted(String, &'static str),
     Changed(String, &'static str),
     Admitted(StatusCode, String),
     Undelivered(Undelivered),
@@ -359,6 +360,7 @@ impl Unsent {
             Self::Unavailable(_) => "unavailable",
             Self::Lookup(_) => "lookup-failed",
             Self::TurnEnded => "turn-ended",
+            Self::Unmounted(..) => crate::children::UNMOUNTED_MODEL,
             Self::Changed(..) => "model-changed",
             Self::Undelivered(Undelivered::RunningForOther(_)) => "running-for-other",
             Self::Undelivered(Undelivered::AccessChanged) => "access-changed",
@@ -399,6 +401,9 @@ impl IntoResponse for Unsent {
                 StatusCode::REQUEST_TIMEOUT,
                 "the turn ended before the message was sent".to_owned(),
             ),
+            Self::Unmounted(name, advice) => {
+                text(StatusCode::CONFLICT, unmounted_model(&name, advice))
+            }
             Self::Changed(name, advice) => text(
                 StatusCode::CONFLICT,
                 format!("model {name} changed or is missing. {advice}"),
@@ -711,6 +716,8 @@ impl Sending {
         }
         let registered = parent;
         let parent = state.for_helper(Arc::clone(&registered));
+        let advice =
+            || dekopon_broker_protocol::gateway_control::model_advice(|id| current.is_granted(id));
         let histories = &state.calls.histories;
         let spawn = match histories
             .lookup(
@@ -759,12 +766,8 @@ impl Sending {
                 });
             }
             Destination::Ended(spawn) => spawn,
-            Destination::Changed(name) => {
-                return Err(Unsent::Changed(
-                    name,
-                    model_advice(state, &self.scope).await,
-                ));
-            }
+            Destination::Unmounted(name) => return Err(Unsent::Unmounted(name, advice())),
+            Destination::Changed(name) => return Err(Unsent::Changed(name, advice())),
         };
         if let When::Interrupt = message.steer {
             return Err(Unsent::SteeredHelper);
@@ -994,7 +997,7 @@ async fn run_child(
         ),
         Err(ChildRefusal::UnmountedModel) => (
             StatusCode::CONFLICT,
-            format!("model {model} is unavailable in this chat. {}", model_advice(state, scope).await),
+            unmounted_model(model, model_advice(state, scope).await),
         ),
         Err(ChildRefusal::UnbudgetedModel) => (
             StatusCode::CONFLICT,
@@ -1065,6 +1068,10 @@ async fn run_child(
         ),
     };
     Err((status, refusal_line(line)))
+}
+
+fn unmounted_model(model: &str, advice: &str) -> String {
+    format!("model {model} is unavailable in this chat. {advice}")
 }
 
 async fn model_advice(state: &Control, scope: &Scope) -> &'static str {

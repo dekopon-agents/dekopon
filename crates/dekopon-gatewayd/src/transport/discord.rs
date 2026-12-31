@@ -256,14 +256,6 @@ impl<'a> Quoted<'a> {
         }
     }
 
-    fn body(&self) -> Option<&'a Value> {
-        match self {
-            Self::Reply(original) => Some(forwarded(original).unwrap_or(original)),
-            Self::Forward(snapshot) => Some(snapshot),
-            Self::ReplyToDeleted | Self::ReplyToUnavailable => None,
-        }
-    }
-
     fn block(&self) -> String {
         let label = |value: &Value| match value.as_str() {
             None | Some("") => "unavailable".to_owned(),
@@ -1123,7 +1115,7 @@ impl DiscordTransport {
                 | None => true,
             };
         if unreadable {
-            return Err(InputRefusal::Unsupported);
+            return Err(InputRefusal::TEXT_OR_PHOTO);
         }
         let mut assets = pending_assets(
             &message["attachments"],
@@ -1131,14 +1123,19 @@ impl DiscordTransport {
             channel_id,
             message_id,
         );
-        let body = quoted.as_ref().and_then(Quoted::body);
-        if let Some(body) = body {
-            let quoted_assets = pending_assets(
-                &body["attachments"],
-                &self.driver,
-                body["channel_id"].as_str().unwrap_or(channel_id),
-                body["id"].as_str().unwrap_or(message_id),
-            );
+        let quoted_files = match &quoted {
+            Some(Quoted::Reply(original)) => Some((
+                forwarded(original).unwrap_or(original),
+                original["id"].as_str().unwrap_or(message_id),
+            )),
+            Some(Quoted::Forward(snapshot)) => Some((*snapshot, message_id)),
+            Some(Quoted::ReplyToDeleted | Quoted::ReplyToUnavailable) | None => None,
+        };
+        let mut count = attachment_count(message);
+        if let Some((body, source_id)) = quoted_files {
+            count += attachment_count(body);
+            let quoted_assets =
+                pending_assets(&body["attachments"], &self.driver, channel_id, source_id);
             let room = MAX_ATTACHMENTS.saturating_sub(assets.len());
             assets.extend(quoted_assets.into_iter().take(room));
         }
@@ -1146,8 +1143,7 @@ impl DiscordTransport {
             own: message["content"].as_str().unwrap_or_default(),
             quote: quoted.as_ref().map(Quoted::block),
             assets,
-            asset_overflow: attachment_count(message) + body.map_or(0, attachment_count)
-                > MAX_ATTACHMENTS,
+            asset_overflow: count > MAX_ATTACHMENTS,
         })
     }
 
@@ -2250,10 +2246,9 @@ impl DiscordDriver {
             return Err(TransportError::RestCooldown);
         }
         match sending {
-            Some(sending) => sending.send(request).await,
-            None => request.send().await,
+            Some(sending) => sending.send(request, super::request_failed).await,
+            None => request.send().await.map_err(super::request_failed),
         }
-        .map_err(super::request_failed)
     }
 
     async fn rate_limit(
@@ -2388,15 +2383,12 @@ impl DiscordDriver {
             });
         }
         let body = decode(response).await?;
-        let url = body["attachments"]
-            .as_array()
-            .and_then(|attachments| {
-                attachments.iter().find_map(|attachment| {
-                    (attachment["id"].as_str() == Some(attachment_id))
-                        .then(|| attachment["url"].as_str())
-                        .flatten()
-                })
-            })
+        let url = std::iter::once(&body)
+            .chain(forwarded(&body))
+            .filter_map(|message| message["attachments"].as_array())
+            .flatten()
+            .find(|attachment| attachment["id"].as_str() == Some(attachment_id))
+            .and_then(|attachment| attachment["url"].as_str())
             .ok_or(TransportError::Response)?;
         if !self.allows_asset_url(url) {
             return Err(TransportError::Response);

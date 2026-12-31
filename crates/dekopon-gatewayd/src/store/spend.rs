@@ -1,7 +1,8 @@
 use std::{io, ops::Range};
 
 use dekopon_model_token_governor::{
-    AdmittedCall, HistoryRow, Metering, Openings, RowId, Tokens, UnixMillis,
+    AdmittedCall, HistoryRow, LimitChange, Metering, Openings, RowId, Settlement, Tokens,
+    UnixMillis,
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
@@ -70,13 +71,25 @@ impl DurableStore {
         })
     }
 
-    pub(crate) fn call_settled(
-        &self,
-        row: RowId,
-        at: UnixMillis,
-        tokens: Tokens,
-    ) -> Result<(), StoreFailed> {
+    pub(crate) fn reload_limits(&self, change: LimitChange<'_>) -> Result<(), StoreFailed> {
         self.serving(|connection| {
+            let openings = change.apply();
+            if !openings.is_empty() {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                for (agent, meters) in &openings {
+                    save_opening(&transaction, agent, meters)?;
+                }
+                transaction.commit()?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn call_settled(&self, settlement: Settlement<'_>) -> Result<(), StoreFailed> {
+        self.serving(|connection| {
+            // Reload must never include a debit whose row would still recover as an estimate.
+            let (row, at, tokens) = settlement.finish();
             connection
                 .prepare_cached(
                     "UPDATE budgeted_calls SET settled_ms = ?2, tokens = ?3 WHERE id = ?1",
@@ -139,12 +152,7 @@ fn carry_forward(
     }
     for (agent, meters) in &openings {
         if stored.get(agent) != Some(meters) {
-            let meters = serde_json::to_string(meters).map_err(io::Error::from)?;
-            transaction
-                .prepare_cached(
-                    "INSERT OR REPLACE INTO budget_openings (agent, meters) VALUES (?1, ?2)",
-                )?
-                .execute(params![agent.as_str(), meters])?;
+            save_opening(transaction, agent, meters)?;
         }
     }
     let mut delete = transaction.prepare_cached("DELETE FROM budgeted_calls WHERE id = ?1")?;
@@ -154,6 +162,18 @@ fn carry_forward(
         }
     }
     Ok(openings)
+}
+
+fn save_opening(
+    transaction: &Transaction<'_>,
+    agent: &dekopon_core::AgentId,
+    meters: &[dekopon_model_token_governor::Opening],
+) -> Result<(), StoreError> {
+    let meters = serde_json::to_string(meters).map_err(io::Error::from)?;
+    transaction
+        .prepare_cached("INSERT OR REPLACE INTO budget_openings (agent, meters) VALUES (?1, ?2)")?
+        .execute(params![agent.as_str(), meters])?;
+    Ok(())
 }
 
 #[cfg(test)]
