@@ -3007,18 +3007,19 @@ fn nested_parameter_expansions_have_a_ceiling_rather_than_a_stack_overflow() {
     assert!(outcome.output.contains("nested deeper"), "{outcome:?}");
 }
 
+const MISSING_DIAGNOSTIC: &str =
+    "cat: missing: no such buffer, nor a readable workspace file: this agent has no `fs.read`";
+
 #[test]
 fn a_function_can_copy_its_error_log_before_returning() {
     let result = run(
         "f() { cat missing || cat log > snapshot; cat snapshot; echo aside 2>other >&2; }; \
-         f 2>log; echo ---; cat log; cat other",
+         f 2>log; echo ---; cat log; echo ---; cat other",
     );
-    let diagnostic =
-        "cat: missing: no such buffer, nor a readable workspace file: this agent has no `fs.read`";
     assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
     assert_eq!(
         result.output,
-        format!("{diagnostic}\n---\n{diagnostic}\naside")
+        format!("{MISSING_DIAGNOSTIC}\n---\n{MISSING_DIAGNOSTIC}\n---\naside")
     );
 }
 
@@ -5018,6 +5019,26 @@ fn a_pipeline_job_merges_function_and_inner_pipe_writes_in_order() {
             "first\nerr\nlast",
         );
     }
+}
+
+#[test]
+fn a_background_append_keeps_the_previous_commands_diagnostic() {
+    check_pipeline_with_and_without_slots(
+        "f() { cat missing; echo done >> log & wait; }; f 2>log; cat log",
+        &format!("{MISSING_DIAGNOSTIC}\ndone"),
+    );
+    check_pipeline_with_and_without_slots(
+        "echo old > log; { echo warning >&2; echo done >> log & wait; } 2>>log; cat log",
+        "old\nwarning\ndone",
+    );
+}
+
+#[test]
+fn a_background_copy_sees_the_previous_commands_diagnostic() {
+    check_pipeline_with_and_without_slots(
+        "{ echo warning >&2; cat log > snapshot & wait; } 2>log; cat snapshot",
+        "warning",
+    );
 }
 
 #[test]

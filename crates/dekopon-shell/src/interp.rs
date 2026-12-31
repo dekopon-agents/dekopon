@@ -1443,6 +1443,16 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
+    fn flush_before_command(&mut self) -> Result<(), FatalError> {
+        if let Some(capture) = self.stderr_capture.last()
+            && let Flush::BeforeNextCommand { .. } = capture.flush
+            && (!capture.held.is_empty() || capture.omitted.bytes != 0)
+        {
+            return self.flush_stderr();
+        }
+        Ok(())
+    }
+
     fn flush_stderr(&mut self) -> Result<(), FatalError> {
         if let Some(capture) = self.stderr_capture.last_mut() {
             let output = StageOut::at(capture.destination.clone());
@@ -2046,13 +2056,7 @@ impl<'a> Evaluator<'a> {
 
     fn begin_pipeline(&mut self) -> Result<(), FatalError> {
         self.budget.charge_step()?;
-        if let Some(capture) = self.stderr_capture.last()
-            && let Flush::BeforeNextCommand { .. } = capture.flush
-            && (!capture.held.is_empty() || capture.omitted.bytes != 0)
-        {
-            self.flush_stderr()?;
-        }
-        Ok(())
+        self.flush_before_command()
     }
 
     fn execute_pipeline(
@@ -2481,6 +2485,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn start_job(&mut self, background: &Background) -> Result<ExitCode, FatalError> {
+        self.flush_before_command()?;
         let local = Arc::clone(&self.jobs.local);
         let control = self.invoker.job_control().unwrap_or(local.as_ref());
         let files = Arc::default();
