@@ -786,6 +786,38 @@ async fn recovered_jobs_get_one_terminal_refusal_even_when_the_post_needs_a_rest
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_line_before_restart_only_covers_the_jobs_it_named() {
+    let now = Retry::After(Duration::ZERO);
+    let (previous, models) = room_with([refused(now), refused(now), refused(now)]);
+    let first = end_jobs(&previous, &["make one"]).await;
+    let second = previous.starts_for(&wakes::slack_message("start it"), "make two");
+    run_together(&previous, first).await;
+    let reason = format!("{} I'll look at it then.", refusal(now));
+    assert_eq!(
+        previous.chat.posted(),
+        [format!("Job 1 ended.\n\n{reason}")]
+    );
+    let due = previous.store.take_due(SystemTime::now()).unwrap().jobs[0].due;
+    previous.runner.jobs.seal();
+    drop(second);
+
+    let room = reopen(previous, &models);
+    let mut reports = room.recover_jobs().await;
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].due.time(), due.time());
+    run_together(&room, vec![offer_job(reports.remove(0))]).await;
+    let line = format!("Job 1 ended. The restart interrupted job 2.\n\n{reason}");
+    assert_eq!(room.chat.posted(), [line]);
+
+    let room = reopen(room, &models);
+    let reports = room.recover_jobs().await;
+    run_together(&room, reports.into_iter().map(offer_job).collect()).await;
+    assert_eq!(models.requests(), 3);
+    assert!(room.chat.posted().is_empty());
+    assert_eq!(room.owed_jobs(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn recovered_jobs_wait_together_and_only_name_outstanding_jobs() {
     let now = Retry::After(Duration::ZERO);
     for collect in [false, true] {

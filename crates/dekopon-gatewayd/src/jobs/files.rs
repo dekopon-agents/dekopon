@@ -9,7 +9,8 @@ use crate::{
     children::{HelperId, Histories},
     session::Folder,
     store::{
-        AnchorRow, CameDue, Durability, DurableStore, Owed, Running, StoreFailed, Write, millis,
+        AnchorRow, CameDue, Durability, DurableStore, Owed, Running, StoreFailed, WaitLine, Write,
+        millis,
     },
     wake::SlackRoom,
 };
@@ -535,11 +536,16 @@ impl Jobs {
             .into_iter()
             .filter_map(|((.., wake), (anchor, jobs))| {
                 let first = jobs.first()?;
-                let due = jobs
+                let mut due = jobs
                     .iter()
                     .find(|job| job.due.waited.is_some())
                     .unwrap_or(first)
                     .due;
+                if due.waited == Some(WaitLine::Said)
+                    && jobs.iter().any(|job| job.due.waited != due.waited)
+                {
+                    due.waited = Some(WaitLine::Owed);
+                }
                 let report = FinishedJob {
                     id: first.record.id,
                     anchor,
