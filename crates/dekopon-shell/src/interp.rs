@@ -620,7 +620,7 @@ struct StageOutcome {
     files: Files,
     targets: BTreeMap<JobId, Started>,
     status: Result<ExitCode, FatalError>,
-    diagnostics: CapturedBytes,
+    diagnostics: Option<StderrCapture>,
     stopped_calls: Vec<String>,
     failures: Failures,
     enclosing: Option<PipeReader<StageObservation>>,
@@ -700,7 +700,7 @@ impl CapturedBytes {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StderrCapture {
     destination: Destination,
     flush: Flush,
@@ -711,14 +711,14 @@ struct StderrCapture {
     truncated: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Flush {
     OnClose,
     BeforeNextCommand { unterminated: bool },
     WithStdout { depth: usize },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Hold {
     Shown { max_lines: usize, max_bytes: usize },
     Bytes { maximum: usize },
@@ -2167,9 +2167,9 @@ impl<'a> Evaluator<'a> {
             match outcome {
                 Ok(outcome) => {
                     self.adopt_jobs(outcome.targets);
-                    outcome
-                        .diagnostics
-                        .write(&mut self.stderr_capture, &mut self.output);
+                    if let Some(capture) = outcome.diagnostics {
+                        self.join_stage_stderr(capture, &outcome.files);
+                    }
                     if index == 0
                         && let (Some(slot), Some(reader)) =
                             (self.stdin.last_mut(), outcome.enclosing)
@@ -2235,6 +2235,20 @@ impl<'a> Evaluator<'a> {
             self.jobs.written.mark(name, *written);
         }
         self.jobs.last_command_wrote = by_last;
+    }
+
+    fn join_stage_stderr(&mut self, capture: StderrCapture, files: &Files) {
+        if let Flush::BeforeNextCommand { .. } = capture.flush
+            && let Destination::Buffer(name, _) = &capture.destination
+            && let Some(parent) = self.stderr_capture.last_mut()
+            && (files.contains_key(name) || (capture.truncated && parent.held.is_empty()))
+        {
+            *parent = capture;
+        } else {
+            capture
+                .finish()
+                .write(&mut self.stderr_capture, &mut self.output);
+        }
     }
 
     fn land_stage(
@@ -2337,11 +2351,7 @@ impl<'a> Evaluator<'a> {
                     writer.fail_if_empty(limit);
                 }
                 let enclosing = if inherited { stage.stdin.pop() } else { None };
-                let diagnostics = stage
-                    .stderr_capture
-                    .pop()
-                    .map(StderrCapture::finish)
-                    .unwrap_or_default();
+                let diagnostics = stage.stderr_capture.pop();
                 targets.retain(|_, target| {
                     if let Some(output) = &mut target.output {
                         output.each_mut(Destination::close_pipe);
@@ -2399,7 +2409,11 @@ impl<'a> Evaluator<'a> {
             stdout: Some(writer),
             reader_gone: false,
             stdout_redirected: false,
-            stderr_capture: vec![self.capture_stderr(&Sink::Diagnostics)],
+            stderr_capture: vec![
+                self.separate_stderr_log()
+                    .cloned()
+                    .unwrap_or_else(|| self.capture_stderr(&Sink::Diagnostics)),
+            ],
             counters: telemetry::ScriptCounters::default(),
             last_status: self.last_status,
             last_substitution_status: (ExitCode::SUCCESS, None),

@@ -337,6 +337,100 @@ fn lines_sent_to_stderr_keep_operand_order_in_a_separate_log_as_in_bash() {
 }
 
 #[test]
+fn a_pipeline_producer_reads_its_inherited_error_log_as_in_bash() {
+    let twice = "bad\n---\nbad";
+    for (script, expected) in [
+        (
+            "{ echo x | while read x; do echo bad >&2; cat log; done | sort; } 2>log; echo ---; cat log",
+            twice,
+        ),
+        (
+            "{ echo x | while read x; do echo bad >&2; cat log; done; } 2>log; echo ---; cat log",
+            twice,
+        ),
+        (
+            "echo x | while read x; do echo bad >&2; cat log; done 2>log | sort; echo ---; cat log",
+            twice,
+        ),
+        (
+            "echo old >log; { echo x | while read x; do echo bad >&2; cat log; done | sort; } 2>>log; echo ---; cat log",
+            "bad\nold\n---\nold\nbad",
+        ),
+        (
+            "{ { echo bad >&2; cat log; } | sort; } 2>log; echo ---; cat log",
+            twice,
+        ),
+        (
+            "f() { echo bad >&2; cat log; }; { f | sort; } 2>log; echo ---; cat log",
+            twice,
+        ),
+        (
+            "{ { echo first >&2; cat log; echo last >&2; } | sort; echo after >&2; } 2>log; echo ---; cat log",
+            "first\n---\nfirst\nlast\nafter",
+        ),
+    ] {
+        compare_result(script, Diagnostics::Compare);
+        let result = run(script);
+        assert_eq!(result.exit_code, ExitCode::SUCCESS, "{script}");
+        assert_eq!(result.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn a_piped_loop_can_report_a_failed_operand_from_its_inherited_log_as_in_bash() {
+    let script = r#"{ echo missing | while read x; do grep ok "$x" || tail -n 1 log; done | sort; } 2>log; echo ---; cat log"#;
+    let scratch = tempfile::tempdir().unwrap();
+    let reference = bash_output(script, scratch.path());
+    assert!(reference.status.success());
+    assert!(reference.stderr.is_empty());
+    let missing = "grep: missing: No such file or directory";
+    assert_eq!(
+        reference.stdout,
+        format!("{missing}\n---\n{missing}\n").as_bytes()
+    );
+    let result = run(script);
+    assert_eq!(result.exit_code, ExitCode::SUCCESS);
+    assert_eq!(
+        result.output,
+        output(&format!("{{ {script}; }} 2>/dev/null"))
+    );
+    let missing = MISSING_DIAGNOSTIC.replacen("cat:", "grep:", 1);
+    assert_eq!(result.output, format!("{missing}\n---\n{missing}"));
+}
+
+#[test]
+fn a_pipeline_producer_shares_the_inherited_log_budget_through_join() {
+    for limits in [
+        Limits {
+            max_output_lines: 2,
+            ..Limits::default()
+        },
+        Limits {
+            max_output_bytes: 128,
+            ..Limits::default()
+        },
+    ] {
+        for extra in ["", "echo é >&2;", "echo é >&2; true;"] {
+            let result = run_with(
+                &format!(
+                    r"{{ echo before >&2; {{ echo {} >&2; cat log >snapshot; {extra} }} | sort;
+                    echo é >&2 | sort; echo after >&2; }} 2>log;
+                  cat snapshot log | sed 's/^00*$/zeros/' | tr '\n' ':'",
+                    "0".repeat(119)
+                ),
+                limits,
+            );
+            assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+            assert_eq!(
+                result.output,
+                "before:zeros:before:zeros:... redirected diagnostics truncated ...:",
+                "{extra}"
+            );
+        }
+    }
+}
+
+#[test]
 fn lines_sent_to_stderr_share_the_file_errors_budget_across_flushes() {
     for (pipe, redirect) in [("", ">log 2>&1"), ("", "2>log"), (" | cat", "2>log")] {
         let result = run_with(
