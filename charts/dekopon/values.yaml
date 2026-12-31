@@ -277,6 +277,7 @@ gateway:
       memory: 128Mi
     limits:
       cpu: "1"
+      # The gateway, scripts and background jobs can exhaust this shared limit together and interrupt every active turn if group killing is enabled.
       memory: 512Mi
 
   # A ChatGPT login for a `kind: chatgptSubscription` model, signed in on your own machine and seeded
