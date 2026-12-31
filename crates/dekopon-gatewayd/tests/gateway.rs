@@ -1214,28 +1214,30 @@ async fn an_unbounded_jq_allocation_does_not_stop_the_next_gateway_message() {
 #[tokio::test(flavor = "multi_thread")]
 async fn direct_and_provider_spawned_scripts_join_checks_by_job_number() {
     let audit = Audit::exclusive().await;
-    let collect = r#"
-sleep 2 && echo green &
-first=$!
-sleep 1 && echo red && false &
-second=$!
-checks=$(jq -nc --arg id "$first" '{($id): "build"}')
-checks=$(echo "$checks" | jq -c --arg id "$second" '. + {($id): "lint"}')
-wait
-combined=$({ jobs --result "$first"; jobs --result "$second"; } | jq -rs --arg checks "$checks" 'map([($checks | fromjson)[.id | tostring], .output, .exit] | join("=")) | join(",")')
+    let help = dekopon_shell::builtin_pages()
+        .find(|page| page.name == "jobs")
+        .unwrap();
+    let collect = help
+        .text
+        .split_once("```bash\n")
+        .and_then(|(_, rest)| rest.split_once("\n```"))
+        .expect("jobs --help batch example")
+        .0;
+    let checked = format!(
+        r#"combined=$({collect})
 echo "$combined"
-test "$combined" = "build=green=0,lint=red=1"
-"#;
+test "$(echo "$combined" | jq 'sort == [["lint","red",1],["release build","green",0]]')" = true"#
+    );
     let directory = temporary();
     let component = directory.path().join("spawn.wasm");
     write_owner_only(
         &component,
-        &fs::read(spawn_component::component_for(collect).path()).unwrap(),
+        &fs::read(spawn_component::component_for(&checked).path()).unwrap(),
     );
     let fixture = boot_with(
         directory,
         vec![
-            bash_tool_call("direct", collect),
+            bash_tool_call("direct", &checked),
             bash_tool_call("spawn", "probe"),
             final_answer("done"),
         ],
@@ -1253,10 +1255,10 @@ test "$combined" = "build=green=0,lint=red=1"
         .await
         .unwrap();
     assert_eq!(reply, "done");
-    let direct = fixture.tool_result("direct");
-    assert!(direct.contains("build=green=0,lint=red=1"), "{direct}");
-    let spawned = fixture.tool_result("spawn");
-    assert!(spawned.contains("[exit code: 0]"), "{spawned}");
+    for call in ["direct", "spawn"] {
+        let result = fixture.tool_result(call);
+        assert!(result.contains("[exit code: 0]"), "{call}: {result}");
+    }
     let records = audit
         .capture
         .events_where("job", &[("message", "job.finished")]);

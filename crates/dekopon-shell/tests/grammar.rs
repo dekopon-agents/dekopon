@@ -5172,7 +5172,7 @@ fn job_help_explains_collection_and_cost() {
     assert!(jobs.contains("the script tries for a slot again at the next `&`"));
     assert!(jobs.contains("`wait` prints what it wrote"));
     assert!(jobs.contains("jobs share this turn's capability calls"));
-    assert!(jobs.contains("--result N"));
+    assert!(jobs.contains("--result N  one job as JSON: id,"));
     assert!(jobs.contains("ends with the script and sends no notice"));
     assert!(jobs.contains("sleep 5 & jobs --result \"$!\"; wait"));
     assert!(jobs.contains("While a job is running"));
