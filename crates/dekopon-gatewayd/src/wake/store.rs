@@ -101,6 +101,10 @@ struct Pending {
 }
 
 impl Pending {
+    fn timeout(due: SystemTime, id: WakeId, note: &str, output: &str) -> Self {
+        Self::new(due, id, note, "gave up waiting", Some(output))
+    }
+
     fn new(due: SystemTime, id: WakeId, note: &str, reason: &str, output: Option<&str>) -> Self {
         Self {
             delivery: PendingDelivery {
@@ -187,7 +191,14 @@ enum WakeKind {
         probe: Probe,
         every: Duration,
         until: SystemTime,
+        lease: WatchLease,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WatchLease {
+    Idle,
+    Running { due: SystemTime },
 }
 
 impl Wake {
@@ -386,6 +397,22 @@ impl Wake {
     }
 
     fn due_at(&self) -> Option<SystemTime> {
+        if let WakeKind::Watch {
+            lease: WatchLease::Running { .. },
+            ..
+        } = self.kind
+        {
+            return None;
+        }
+        self.appointment()
+    }
+
+    fn appointment(&self) -> Option<SystemTime> {
+        if let WakeKind::Watch { probe, until, .. } = &self.kind
+            && probe.purpose == WatchPurpose::Ordinary
+        {
+            return Some(self.retry_at.unwrap_or(self.next_at.min(*until)));
+        }
         let Some(subscription) = self.subscription() else {
             return Some(self.retry_at.unwrap_or(self.next_at));
         };
@@ -400,7 +427,7 @@ impl Wake {
     }
 
     fn summary(&self, now: SystemTime) -> WakeSummary {
-        let due_at = self.retry_at.unwrap_or(self.next_at);
+        let due_at = self.appointment().unwrap_or(self.next_at);
         let until = |at: SystemTime| at.duration_since(now).unwrap_or_default();
         WakeSummary {
             id: self.id,
@@ -421,6 +448,7 @@ impl Wake {
                     probe,
                     every,
                     until: end,
+                    ..
                 } => Some(WatchSummary::Bounded {
                     every: *every,
                     ends_in: until(*end),
@@ -544,11 +572,11 @@ impl Wake {
     }
 
     fn row(&self) -> WakeRow {
+        let mut next_at_ms = millis(self.next_at);
         WakeRow {
             id: self.id,
             anchor: self.anchor.row(),
             note: self.note.clone(),
-            next_at_ms: millis(self.next_at),
             kind: match &self.kind {
                 WakeKind::Once(state) => WakeRowKind::Once { state: *state },
                 WakeKind::Repeat(repeat) => WakeRowKind::Repeat(repeat.clone()),
@@ -563,20 +591,30 @@ impl Wake {
                     probe,
                     every,
                     until,
+                    ..
                 } => {
-                    let watch = WatchRow {
+                    let watch = |until_ms| WatchRow {
                         script: probe.script.clone(),
                         prev: probe.prev.text().to_owned(),
                         every_ms: u64::try_from(every.as_millis()).unwrap_or(u64::MAX),
-                        until_ms: millis(*until),
+                        until_ms,
                         post: probe.post,
                     };
                     match probe.purpose {
-                        WatchPurpose::Ordinary => WakeRowKind::Watch(watch),
-                        WatchPurpose::Digest => WakeRowKind::Digest(watch),
+                        WatchPurpose::Ordinary => {
+                            let until_ms = ceil_millis(*until);
+                            next_at_ms = ceil_millis(self.next_at);
+                            // Rounding a timeout into a final check could post a late finding.
+                            if self.next_at > *until {
+                                next_at_ms = next_at_ms.max(until_ms.saturating_add(1));
+                            }
+                            WakeRowKind::Watch(watch(until_ms))
+                        }
+                        WatchPurpose::Digest => WakeRowKind::Digest(watch(millis(*until))),
                     }
                 }
             },
+            next_at_ms,
             pending: self
                 .pending
                 .as_ref()
@@ -608,6 +646,7 @@ impl Wake {
             },
             every: Duration::from_millis(watch.every_ms),
             until: at(watch.until_ms),
+            lease: WatchLease::Idle,
         };
         let kind = match row.kind {
             WakeRowKind::Once { state } => WakeKind::Once(state),
@@ -1107,6 +1146,7 @@ impl Tick {
                         probe,
                         every,
                         until,
+                        ..
                     } = &mut wakes[index].kind
                     {
                         probe.prev = CheckOutput::Waiting(output);
@@ -1114,22 +1154,31 @@ impl Tick {
                     }
                     return Some(fired);
                 }
-                let WakeKind::Watch { probe, until, .. } = &mut wakes[index].kind else {
+                let wake = &mut wakes[index];
+                let WakeKind::Watch {
+                    probe,
+                    until,
+                    lease,
+                    ..
+                } = &mut wake.kind
+                else {
                     return None;
                 };
+                *lease = WatchLease::Idle;
                 Some(Some(match verdict {
                     Verdict::Wait { output } if now < *until => {
                         probe.prev = CheckOutput::Waiting(output);
                         return Some(None);
                     }
                     Verdict::Wait { output } => {
-                        wakes[index].fire(now, "gave up waiting", Some(&output))
+                        wake.pending = Some(Pending::timeout(now, wake.id, &wake.note, &output));
+                        wake.id
                     }
                     Verdict::Fire { output } => {
                         let post = probe.post;
-                        wakes[index].found(now, post, &output)
+                        wake.found(now, post, &output)
                     }
-                    Verdict::Failed { exit, output } => wakes[index].fire(
+                    Verdict::Failed { exit, output } => wake.fire(
                         now,
                         &format!("stopped because its probe exited {}", exit.get()),
                         Some(&output),
@@ -1993,6 +2042,7 @@ impl WakeStore {
                     probe,
                     every,
                     until: now + until,
+                    lease: WatchLease::Idle,
                 },
             ),
         };
@@ -2322,10 +2372,24 @@ impl WakeStore {
                             probe,
                             every,
                             until,
+                            lease,
                         } => {
                             wake.next_at = match probe.purpose {
                                 WatchPurpose::Digest => (now + *every).min(*until),
-                                WatchPurpose::Ordinary => now + *every,
+                                WatchPurpose::Ordinary if due > *until => {
+                                    wake.pending = Some(Pending::timeout(
+                                        *until,
+                                        wake.id,
+                                        &wake.note,
+                                        probe.prev.text(),
+                                    ));
+                                    fired.push(wake.id);
+                                    return true;
+                                }
+                                WatchPurpose::Ordinary => {
+                                    *lease = WatchLease::Running { due };
+                                    now + *every
+                                }
                             };
                             ticks.push(Tick {
                                 id: wake.id,
@@ -2386,9 +2450,15 @@ impl WakeStore {
                             wake.next_at -= repeat.every();
                             wake.retry_at = Some(at);
                         }
-                        WakeKind::Once(_) | WakeKind::Watch { .. } => {
-                            wake.next_at = at;
-                        }
+                        WakeKind::Watch { lease, .. } => match *lease {
+                            WatchLease::Running { due } => {
+                                *lease = WatchLease::Idle;
+                                wake.next_at = due;
+                                wake.retry_at = Some(at);
+                            }
+                            WatchLease::Idle => wake.next_at = at,
+                        },
+                        WakeKind::Once(_) => wake.next_at = at,
                     }
                 }
             },
@@ -2726,6 +2796,11 @@ fn changes(before: &[Wake], after: &[Wake]) -> Vec<(ConversationKey, Change)> {
         }
     }
     changes
+}
+
+fn ceil_millis(time: SystemTime) -> u64 {
+    let ms = millis(time);
+    ms.saturating_add(u64::from(at(ms) < time))
 }
 
 fn at(millis: u64) -> SystemTime {

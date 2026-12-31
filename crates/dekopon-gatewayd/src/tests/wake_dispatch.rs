@@ -562,7 +562,7 @@ fn watch_due(store: &WakeStore, script: &str) {
         .register(
             anchor(),
             "tell them it is ready".to_owned(),
-            SystemTime::now() - Duration::from_secs(60),
+            crate::store::CameDue::at(SystemTime::now()).time() - Duration::from_secs(60),
             Schedule::Watch {
                 probe: Probe::scripted_for_test(script),
                 every: Duration::from_secs(30),
