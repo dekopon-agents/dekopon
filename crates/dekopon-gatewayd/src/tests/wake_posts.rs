@@ -86,16 +86,37 @@ enum Home {
     Room(ConversationKind),
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_finding_is_posted_without_a_turn_and_the_next_turn_has_it_as_the_agents_words() {
-    for home in [
-        Home::Resident,
+fn alert_stem(room: &Room) -> String {
+    let journal = room.directory.path().join("journal");
+    let route = journal_route();
+    let agent = route.agent.as_str();
+    let [file] = &journal_files(&journal, &route)[..] else {
+        panic!("expected one conversation journal");
+    };
+    let records = journal_records(&journal.join(agent).join(file));
+    assert!(
+        records
+            .iter()
+            .any(|(_, items)| items[1]["assistant"]["text"] == POSTED)
+    );
+    format!("{agent}/{}", file.strip_suffix(".jsonl").unwrap())
+}
+
+#[test]
+fn a_finding_posts_without_a_model_call_and_shares_the_next_turns_conversation_id() {
+    let homes = [
         Home::Journal,
+        Home::Resident,
         Home::Space,
         Home::Room(ConversationKind::GroupDirectMessage),
         Home::Room(ConversationKind::Thread),
-    ] {
-        for repeats in [false, true] {
+    ];
+    for (home, repeats) in homes
+        .into_iter()
+        .flat_map(|home| [(home, false), (home, true)])
+    {
+        let mut stem = None;
+        let spans = Messages::of(traced(async {
             let models = ModelScript::new([answer("hello"), answer("the site"), answer("extra")]);
             let mut room = room(temporary(), &models);
             let mut asked = match home {
@@ -103,9 +124,12 @@ async fn a_finding_is_posted_without_a_turn_and_the_next_turn_has_it_as_the_agen
                 Home::Space => owned_slack_message("hi", false),
                 Home::Room(kind) => room.follows(kind, "hi"),
             };
-            match home {
-                Home::Resident => {}
-                Home::Journal | Home::Space | Home::Room(_) => room.remembers(),
+            let journaled = match home {
+                Home::Resident => false,
+                Home::Journal | Home::Space | Home::Room(_) => true,
+            };
+            if journaled {
+                room.remembers();
             }
             asked.transport = "dev".to_owned();
             asked.addressed = Some(true);
@@ -157,7 +181,26 @@ async fn a_finding_is_posted_without_a_turn_and_the_next_turn_has_it_as_the_agen
                 "{home:?} {prompt:?}"
             );
             serving.stop().await;
+            stem = journaled.then(|| alert_stem(&room));
+        }));
+        let turns = spans.named("gateway.turn");
+        let [_, alert, reply] = turns.as_slice() else {
+            panic!(
+                "{home:?} repeats={repeats}: expected three turns, got {}",
+                turns.len()
+            );
+        };
+        assert_ne!(alert.span_context.span_id(), reply.span_context.span_id());
+        let id = attribute(reply, "gen_ai.conversation.id").unwrap();
+        assert!(!id.is_empty());
+        if let Some(stem) = stem {
+            assert_eq!(id, stem, "{home:?} repeats={repeats}");
         }
+        assert_eq!(
+            attribute(alert, "gen_ai.conversation.id"),
+            Some(id),
+            "{home:?} repeats={repeats}"
+        );
     }
 }
 
