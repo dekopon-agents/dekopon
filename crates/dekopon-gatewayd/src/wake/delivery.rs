@@ -5,7 +5,7 @@ use dekopon_concurrency::Mutex;
 use dekopon_model_token_governor::Refusal;
 use dekopon_process::JobId;
 
-use super::{Anchor, Fired, WakeStore};
+use super::{Anchor, Fired, WakeOperation, WakeStore, store::WakeTrace};
 use crate::{
     collection::Dispositions,
     jobs::{FinishedJob, Withdrawal},
@@ -28,7 +28,7 @@ pub(super) enum TurnState {
 }
 
 #[derive(Clone)]
-pub(crate) struct WakeTurn(Arc<Turn>);
+pub(crate) struct WakeTurn(Arc<Turn>, Option<Arc<WakeTrace>>);
 
 struct Turn {
     place: Mutex<TurnState>,
@@ -37,10 +37,13 @@ struct Turn {
 
 impl Default for WakeTurn {
     fn default() -> Self {
-        Self(Arc::new(Turn {
-            place: Mutex::new("wake.turn", TurnState::Waiting),
-            admission: Default::default(),
-        }))
+        Self(
+            Arc::new(Turn {
+                place: Mutex::new("wake.turn", TurnState::Waiting),
+                admission: Default::default(),
+            }),
+            None,
+        )
     }
 }
 
@@ -62,6 +65,10 @@ impl PartialEq for WakeTurn {
 impl Eq for WakeTurn {}
 
 impl WakeTurn {
+    pub(super) fn with_trace(self, trace: Option<WakeTrace>) -> Self {
+        Self(self.0, trace.map(Arc::new))
+    }
+
     pub(super) fn admit(
         &self,
         save: impl FnOnce() -> Result<Vec<CommentKey>, StoreFailed>,
@@ -93,9 +100,15 @@ impl WakeTurn {
         let mut place = self.0.place.lock();
         match *place {
             TurnState::Waiting => *place = by,
-            TurnState::Started | TurnState::Cancelled => {}
+            TurnState::Started | TurnState::Cancelled => return *place,
         }
-        *place
+        drop(place);
+        if by == TurnState::Started
+            && let Some(trace) = &self.1
+        {
+            trace.record(WakeOperation::Started);
+        }
+        by
     }
 
     pub(super) fn cancel(&self) -> TurnState {

@@ -510,8 +510,14 @@ async fn a_reminder_whose_person_has_no_route_there_is_named_in_the_log_and_not_
         document["routes"]["/slack/dev/dm/reader"]["id"] = json!("u8xyz");
         let (capture, _guard) = capture_spans();
         let mut room = restart(directory, document, broker, &ModelScript::forbidden()).await;
+        let parent: dekopon_broker_protocol::TraceParent = serde_json::from_value(
+            wakes::stored_wakes(&room.store)[0]["anchor"]["scheduledIn"].clone(),
+        )
+        .unwrap();
+        let trace_id = parent.trace().to_string();
         let named = [
             ("message", "gateway.wake.restore.skipped"),
+            ("wake.schedule.trace_id", trace_id.as_str()),
             ("error.type", "no-route"),
             ("wake.id", "1"),
         ];

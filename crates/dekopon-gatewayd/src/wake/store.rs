@@ -11,9 +11,9 @@ use dekopon_agent::wake::{
     CancelledWake, ListedWake, Subscribed, SubscriptionSummary, WakeId, WakeRefusal, WakeSummary,
     WatchSummary,
 };
-use dekopon_broker_protocol::ConversationKind;
+use dekopon_broker_protocol::{Conversation, ConversationKind, TraceParent};
 use dekopon_core::github::{CommentKind, GithubLink, PullRequestRef, WakeEvent};
-use dekopon_core::{AttestedSubject, PrincipalKind};
+use dekopon_core::{AgentId, AttestedSubject, PrincipalKind, TransportId};
 use dekopon_process::{CancelHandle, CancelSignal, JobId};
 use dekopon_shell::{CapabilityInvoker, Interpreter};
 
@@ -81,6 +81,52 @@ pub(crate) enum Schedule {
     },
 }
 
+pub(super) struct WakeTrace {
+    id: WakeId,
+    kind: &'static str,
+    parent: Option<TraceParent>,
+    transport: TransportId,
+    agent: AgentId,
+    chat: Conversation,
+    due_ms: u64,
+    late: bool,
+}
+
+impl WakeTrace {
+    pub(super) fn record(&self, operation: WakeOperation) {
+        let reason = match operation {
+            WakeOperation::Created | WakeOperation::Cancelled | WakeOperation::Started => None,
+            WakeOperation::Waiting => Some("agent-disabled"),
+            WakeOperation::Triggered(reason) | WakeOperation::Ended(reason) => Some(reason),
+            WakeOperation::Fired
+            | WakeOperation::Declined
+            | WakeOperation::Expired
+            | WakeOperation::Failed
+            | WakeOperation::Closed => return,
+        };
+        tracing::info!(
+            name: "gateway.wake.lifecycle",
+            target: "dekopon_gatewayd::summary",
+            {
+                wake.id = self.id.0,
+                wake.kind = self.kind,
+                wake.operation = operation.as_str(),
+                wake.due_unix_ms = self.due_ms,
+                wake.late = self.late,
+                wake.schedule.trace_id = self.parent.map(|p| tracing::field::display(p.trace())),
+                transport = self.transport.as_str(),
+                agent = %self.agent,
+                conversation.kind = self.chat.kind.as_str(),
+                conversation.container = self.chat.container.as_deref(),
+                conversation.id = self.chat.id.as_str(),
+                conversation.thread = self.chat.thread.as_deref(),
+                reason,
+            },
+            "gateway.wake.lifecycle"
+        );
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Wake {
     id: WakeId,
@@ -98,14 +144,24 @@ struct Pending {
     delivery: PendingDelivery,
     offer: Offer,
     turn: WakeTurn,
+    trigger: Option<&'static str>,
+}
+
+enum Firing<'a> {
+    Due,
+    Match(&'a str),
+    Deadline(&'a str),
+    Failed { reason: &'a str, output: &'a str },
 }
 
 impl Pending {
-    fn timeout(due: SystemTime, id: WakeId, note: &str, output: &str) -> Self {
-        Self::new(due, id, note, "gave up waiting", Some(output))
-    }
-
-    fn new(due: SystemTime, id: WakeId, note: &str, reason: &str, output: Option<&str>) -> Self {
+    fn new(due: SystemTime, id: WakeId, note: &str, firing: Firing<'_>) -> Self {
+        let (trigger, reason, output) = match firing {
+            Firing::Due => ("due", "fired", None),
+            Firing::Match(output) => ("match", "fired", Some(output)),
+            Firing::Deadline(output) => ("deadline", "gave up waiting", Some(output)),
+            Firing::Failed { reason, output } => ("check-failed", reason, Some(output)),
+        };
         Self {
             delivery: PendingDelivery {
                 ended_subscription: None,
@@ -119,6 +175,7 @@ impl Pending {
                 owed: Owed::Turn,
                 due: Some(CameDue::at(due)),
             },
+            trigger: Some(trigger),
             offer: Offer::InFlight,
             turn: WakeTurn::default(),
         }
@@ -202,6 +259,12 @@ enum WatchLease {
 }
 
 impl Wake {
+    fn record_waiting(&self) {
+        if let Some(trace) = self.trace() {
+            trace.record(WakeOperation::Waiting);
+        }
+    }
+
     fn waiting_for_agent(&self) -> bool {
         match self.kind {
             WakeKind::Once(state) => state == ReminderState::WaitingForAgent,
@@ -265,6 +328,7 @@ impl Wake {
                         owed: Owed::Turn,
                         due: Some(CameDue::at(now)),
                     },
+                    trigger: None,
                     offer: Offer::At(now),
                     turn: WakeTurn::default(),
                 });
@@ -495,13 +559,13 @@ impl Wake {
         }
     }
 
-    fn fire(&mut self, due: SystemTime, reason: &str, output: Option<&str>) -> WakeId {
-        self.pending = Some(Pending::new(due, self.id, &self.note, reason, output));
+    fn fire(&mut self, due: SystemTime, firing: Firing<'_>) -> WakeId {
+        self.pending = Some(Pending::new(due, self.id, &self.note, firing));
         self.id
     }
 
     fn found(&mut self, now: SystemTime, post: bool, output: &str) -> WakeId {
-        let mut pending = Pending::new(now, self.id, &self.note, "fired", Some(output));
+        let mut pending = Pending::new(now, self.id, &self.note, Firing::Match(output));
         if post {
             pending.delivery.text = posted_text(self.id);
             pending.delivery.owed =
@@ -547,11 +611,41 @@ impl Wake {
                     ),
                 }
             }),
-            turn: pending.turn.clone(),
+            turn: pending.turn.clone().with_trace(self.trace()),
+        })
+    }
+
+    fn trace(&self) -> Option<WakeTrace> {
+        let (kind, late) = match &self.kind {
+            WakeKind::Once(state) => ("once", *state == ReminderState::Late),
+            WakeKind::Repeat(_) => ("repeat", false),
+            WakeKind::Watch { probe, .. } => match probe.purpose {
+                WatchPurpose::Ordinary => ("watch", false),
+                WatchPurpose::Digest => return None,
+            },
+            WakeKind::Subscription(_) => return None,
+        };
+        let due_ms = match &self.pending {
+            Some(pending) => pending.delivery.due?.at_ms,
+            None => millis(self.appointment().unwrap_or(self.next_at)),
+        };
+        Some(WakeTrace {
+            id: self.id,
+            kind,
+            parent: self.anchor.scheduled_in,
+            transport: self.anchor.transport.clone(),
+            agent: self.anchor.agent.clone(),
+            chat: self.anchor.conversation.clone(),
+            late,
+            due_ms,
         })
     }
 
     fn record_lifecycle(&self, operation: WakeOperation) {
+        if let Some(trace) = self.trace() {
+            trace.record(operation);
+            return;
+        }
         if let Some(subscription) = self.subscription() {
             for link in subscription.links() {
                 record_subscription(self.id, &self.anchor, link, operation);
@@ -565,6 +659,10 @@ impl Wake {
                 | WakeOperation::Fired
                 | WakeOperation::Declined
                 | WakeOperation::Closed
+                | WakeOperation::Waiting
+                | WakeOperation::Started
+                | WakeOperation::Triggered(_)
+                | WakeOperation::Ended(_)
                 | WakeOperation::Cancelled => None,
             };
             record_digest(self.id, operation, cause);
@@ -666,6 +764,7 @@ impl Wake {
             run_as,
             pending: row.pending.map(|delivery| Pending {
                 delivery,
+                trigger: None,
                 offer,
                 turn: WakeTurn::default(),
             }),
@@ -1096,11 +1195,13 @@ impl Tick {
                             check.state = CheckState::Failed;
                             return Some(Some(wake.fire(
                                 now,
-                                &format!(
-                                    "probe failed (exit {}). Report this failure to the chat",
-                                    exit.get()
-                                ),
-                                Some(&output),
+                                Firing::Failed {
+                                    reason: &format!(
+                                        "probe failed (exit {}). Report this failure to the chat",
+                                        exit.get()
+                                    ),
+                                    output: &output,
+                                },
                             )));
                         }
                     };
@@ -1125,8 +1226,15 @@ impl Tick {
                         Verdict::Failed { exit, output } => {
                             let wake = &mut wakes[index];
                             let reason = format!("check failed (exit {})", exit.get());
-                            let mut pending =
-                                Pending::new(now, wake.id, &wake.note, &reason, Some(&output));
+                            let mut pending = Pending::new(
+                                now,
+                                wake.id,
+                                &wake.note,
+                                Firing::Failed {
+                                    reason: &reason,
+                                    output: &output,
+                                },
+                            );
                             pending.delivery.digest_check = CheckState::Failed;
                             wake.pending = Some(pending);
                             return Some(Some(wake.id));
@@ -1141,7 +1249,7 @@ impl Tick {
                         }
                     };
                     let fired =
-                        (fire && changed).then(|| wakes[index].fire(now, "fired", Some(&output)));
+                        (fire && changed).then(|| wakes[index].fire(now, Firing::Match(&output)));
                     if let WakeKind::Watch {
                         probe,
                         every,
@@ -1170,18 +1278,17 @@ impl Tick {
                         probe.prev = CheckOutput::Waiting(output);
                         return Some(None);
                     }
-                    Verdict::Wait { output } => {
-                        wake.pending = Some(Pending::timeout(now, wake.id, &wake.note, &output));
-                        wake.id
-                    }
+                    Verdict::Wait { output } => wake.fire(now, Firing::Deadline(&output)),
                     Verdict::Fire { output } => {
                         let post = probe.post;
                         wake.found(now, post, &output)
                     }
                     Verdict::Failed { exit, output } => wake.fire(
                         now,
-                        &format!("stopped because its probe exited {}", exit.get()),
-                        Some(&output),
+                        Firing::Failed {
+                            reason: &format!("stopped because its probe exited {}", exit.get()),
+                            output: &output,
+                        },
                     ),
                 }))
             },
@@ -1389,7 +1496,12 @@ impl WakeStore {
                 Some(CheckState::Ready) | None => Offer::InFlight,
             };
             match Wake::from_row(row, offer) {
-                Some(wake) => wakes.push(wake),
+                Some(wake) => {
+                    if wake.waiting_for_agent() {
+                        wake.record_waiting();
+                    }
+                    wakes.push(wake);
+                }
                 None => dekopon_core::warn_event!(
                     event: "gateway_wake_restore_skipped",
                     class: "invalid",
@@ -1687,7 +1799,7 @@ impl WakeStore {
         expiry: Duration,
     ) -> Result<Subscribed, WakeRefusal> {
         let run_as = RunAs::of(&anchor)?;
-        let subscribed = self.mutate_with_id(
+        self.mutate_with_id(
             |_| WakeOperation::Expired,
             |wakes, next_id| -> Result<_, WakeRefusal> {
                 let found = self.check_subscription(wakes, &anchor, &request.links, now)?;
@@ -1741,17 +1853,7 @@ impl WakeStore {
                 wakes.push(wake);
                 Ok(Subscribed::New(summary))
             },
-        )??;
-        if let Subscribed::New(summary) = &subscribed {
-            self.record_created(summary.id);
-        }
-        Ok(subscribed)
-    }
-
-    fn record_created(&self, id: WakeId) {
-        if let Some(wake) = self.state.lock().wakes.iter().find(|wake| wake.id == id) {
-            wake.record_lifecycle(WakeOperation::Created);
-        }
+        )?
     }
 
     pub(crate) fn list_subscriptions(
@@ -2046,7 +2148,7 @@ impl WakeStore {
                 },
             ),
         };
-        let summary = self.mutate_with_id(
+        self.mutate_with_id(
             |_| WakeOperation::Expired,
             |wakes, next_id| {
                 wakes.retain(|wake| !wake.expired_digest(now));
@@ -2060,6 +2162,12 @@ impl WakeStore {
                         .any(|wake| wake.is_digest() && wake.anchor.subject() == anchor.subject())
                 {
                     return Err(WakeRefusal::DigestExists);
+                }
+                let mut anchor = anchor;
+                if !digest {
+                    anchor
+                        .scheduled_in
+                        .get_or_insert_with(dekopon_agent::session_trace_parent);
                 }
                 let wake = Wake {
                     id: next_id.take(),
@@ -2075,9 +2183,7 @@ impl WakeStore {
                 wakes.push(wake);
                 Ok(summary)
             },
-        )??;
-        self.record_created(summary.id);
-        Ok(summary)
+        )?
     }
 
     #[cfg(test)]
@@ -2356,7 +2462,7 @@ impl WakeStore {
                                     due,
                                 });
                             } else {
-                                fired.push(wake.fire(due, "fired", None));
+                                fired.push(wake.fire(due, Firing::Due));
                             }
                             true
                         }
@@ -2364,7 +2470,7 @@ impl WakeStore {
                             if wake.anchor.agent_disabled(routes.destination(&wake.anchor)) {
                                 *state = ReminderState::WaitingForAgent;
                             } else {
-                                fired.push(wake.fire(due, "fired", None));
+                                fired.push(wake.fire(due, Firing::Due));
                             }
                             true
                         }
@@ -2377,11 +2483,11 @@ impl WakeStore {
                             wake.next_at = match probe.purpose {
                                 WatchPurpose::Digest => (now + *every).min(*until),
                                 WatchPurpose::Ordinary if due > *until => {
-                                    wake.pending = Some(Pending::timeout(
+                                    wake.pending = Some(Pending::new(
                                         *until,
                                         wake.id,
                                         &wake.note,
-                                        probe.prev.text(),
+                                        Firing::Deadline(probe.prev.text()),
                                     ));
                                     fired.push(wake.id);
                                     return true;
@@ -2472,19 +2578,22 @@ impl WakeStore {
     ) -> Result<Option<String>, StoreFailed> {
         let (conversation, delivered) = ticket.settled();
         let now = SystemTime::now();
-        let lost = match disposition {
-            DeliveryDisposition::Handled => None,
+        let (lost, ending) = match disposition {
+            DeliveryDisposition::Handled => (None, None),
             DeliveryDisposition::Unread => match delivered {
-                Delivered::Wake(_) => None,
+                Delivered::Wake(_) => (None, Some("unread")),
                 Delivered::Job(_) => {
                     self.reoffer(delivered, now);
                     return Ok(None);
                 }
             },
-            DeliveryDisposition::Orphaned => Some("its agent no longer answers here"),
-            DeliveryDisposition::Refused => {
-                Some("the person or channel it ran for no longer has access here")
+            DeliveryDisposition::Orphaned => {
+                (Some("its agent no longer answers here"), Some("orphaned"))
             }
+            DeliveryDisposition::Refused => (
+                Some("the person or channel it ran for no longer has access here"),
+                Some("refused"),
+            ),
             DeliveryDisposition::Rejected => {
                 self.reoffer(delivered, now);
                 return Ok(None);
@@ -2517,7 +2626,13 @@ impl WakeStore {
         };
         match delivered {
             Delivered::Wake(id) => {
-                let ended = self.mutate(Wake::settled_as, |wakes| {
+                let operation = |wake: &Wake| {
+                    if wake.is_subscription() || wake.is_digest() {
+                        return wake.settled_as();
+                    }
+                    ending.map_or_else(|| wake.settled_as(), WakeOperation::Ended)
+                };
+                let ended = self.mutate(operation, |wakes| {
                     let index = wakes.iter().position(|wake| wake.id == id)?;
                     if let Some(reason) = lost
                         && let Some(what) = wakes[index].recurring()
@@ -2729,11 +2844,24 @@ impl WakeStore {
         if let Some(store) = &self.durable {
             commit(store, changes(&state.wakes, &wakes), &result)?;
         }
-        let retained: std::collections::BTreeSet<_> = wakes.iter().map(|wake| wake.id).collect();
-        for wake in &state.wakes {
-            if !retained.contains(&wake.id) {
-                wake.record_lifecycle(operation(wake));
+        let mut added: BTreeMap<_, _> = wakes.iter().map(|wake| (wake.id, wake)).collect();
+        for before in &state.wakes {
+            let Some(after) = added.remove(&before.id) else {
+                before.record_lifecycle(operation(before));
+                continue;
+            };
+            if !before.waiting_for_agent() && after.waiting_for_agent() {
+                after.record_waiting();
             }
+            if before.pending.is_none()
+                && let Some(reason) = after.pending.as_ref().and_then(|pending| pending.trigger)
+                && let Some(trace) = after.trace()
+            {
+                trace.record(WakeOperation::Triggered(reason));
+            }
+        }
+        for wake in added.into_values() {
+            wake.record_lifecycle(WakeOperation::Created);
         }
         if !self.quotes.load().is_empty()
             || wakes

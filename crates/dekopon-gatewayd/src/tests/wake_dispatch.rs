@@ -12,6 +12,8 @@ mod budget;
 mod cut;
 #[path = "wake_posts.rs"]
 mod posts;
+#[path = "wake_traces.rs"]
+mod traces;
 
 const GRACE: Duration = Duration::from_secs(5);
 
