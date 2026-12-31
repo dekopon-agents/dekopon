@@ -916,12 +916,10 @@ impl Bid {
     }
 
     fn stop(&mut self, (received, stopped): (tokio::time::Instant, SystemTime)) -> bool {
-        let covered = |asked| match asked {
-            BidTime::Recovered { at, .. } => at <= stopped,
-            BidTime::Live(at) => at <= received,
-        };
         match *self {
-            Self::Tag(asked) | Self::Request(asked) if covered(asked) => {
+            Self::Tag(asked) | Self::Request(asked)
+                if asked.covered_by(received, Some(stopped)) =>
+            {
                 *self = Self::Stopped;
                 true
             }
@@ -942,7 +940,7 @@ struct Running {
     company: Company,
     cancellation: SessionCancellation,
     aborts: u8,
-    asked_at: tokio::time::Instant,
+    asked_at: BidTime,
     admitted_at: tokio::time::Instant,
     mapping: participants::Mapping,
     joined: BTreeSet<Subject>,
@@ -1946,12 +1944,9 @@ impl Stop<'_> {
                     // A typed stop ends the follow, and the lines that waited because of it go then.
                     OwnerStop::Through(_)
                     | OwnerStop::DiscordThrough { .. }
-                    | OwnerStop::ExplicitThrough(_) => {
+                    | OwnerStop::Message { .. } => {
                         !entry.untagged()
-                            && scope.includes(
-                                entry.message.asked_at().into_std(),
-                                entry.plan.following(),
-                            )
+                            && scope.includes_turn(entry.message.asked_at(), entry.plan.following())
                     }
                 };
                 reaches
@@ -1994,10 +1989,9 @@ impl Mailbox {
         outcome: &mut StopOutcome,
     ) {
         for running in &mut self.active {
-            let own_root = scope.includes(
-                running.asked_at.into_std(),
-                running.lead.cause.invitation().is_some(),
-            ) && request.place.is(&running.native_conversation);
+            let own_root = scope
+                .includes_turn(running.asked_at, running.lead.cause.invitation().is_some())
+                && request.place.is(&running.native_conversation);
             if own_root {
                 running
                     .turn
@@ -5928,7 +5922,7 @@ async fn session_turn(
         .zip(Anchor::from_inbound(message, route))
         .map(|(store, anchor)| {
             SessionWakes::new(
-                (anchor, message.asked_at().into_std()),
+                (anchor, message.asked_at()),
                 identifiers.clone(),
                 Arc::clone(store),
                 (runner.broker.clone(), routes),
@@ -7202,7 +7196,7 @@ async fn session_turn(
                         question,
                         request: String::new(),
                         request_name: message.request_name.clone(),
-                        received: message.asked_at().into_std(),
+                        received: message.asked_at(),
                         agent: route.agent.clone(),
                         conversation: message.conversation.clone(),
                         subject: message.subject.name().clone(),
@@ -7215,7 +7209,7 @@ async fn session_turn(
                         Some(person) => {
                             let request = steers.words_of(&person.subject);
                             task.request_name = None;
-                            task.received = person.received;
+                            task.received = BidTime::Live(person.received.into());
                             task.subject = person.subject;
                             task.user_id = Some(person.user_id);
                             request

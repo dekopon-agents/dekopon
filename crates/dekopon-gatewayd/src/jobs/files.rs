@@ -508,7 +508,7 @@ impl Jobs {
             let mut table = self.table.lock();
             let row = table.insert(
                 (id, Arc::clone(&job.record.script)),
-                (owner.clone(), now_live),
+                (owner.clone(), BidTime::Live(now_live.into())),
                 &anchor,
                 now_live,
                 RowState::Finished {
@@ -553,7 +553,7 @@ impl Jobs {
                     trace: None,
                     ended: due.time(),
                     withdrawal: Withdrawal::default(),
-                    turn_received_at: Instant::now(),
+                    turn_received_at: BidTime::now(),
                     invitation: None,
                     files: jobs.iter().map(|job| Arc::clone(&job.file)).collect(),
                 };

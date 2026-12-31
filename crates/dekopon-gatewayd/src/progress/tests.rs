@@ -4201,7 +4201,7 @@ async fn a_reader_stop_while_withdrawing_a_preview_supersedes_a_question_or_sile
             request_name: None,
             request: asking.text,
             agent: "reviewer".parse().unwrap(),
-            received: std::time::Instant::now(),
+            received: crate::follow::BidTime::now(),
             room: false,
             private_follow: false,
             subject: asking.subject.name().clone(),

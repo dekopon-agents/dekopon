@@ -29,6 +29,7 @@ use sha2::{Digest as _, Sha256};
 use crate::{
     calls::TurnCalls,
     config::{ResolvedBroker, WakeBounds},
+    follow::BidTime,
     message_status::Tracking,
     routes::{BoundRoute, RoutingTable},
     session::TurnParticipation,
@@ -756,7 +757,7 @@ pub(crate) struct SessionWakes {
     audience: Audience,
     principal: Option<PrincipalId>,
     anchor: Anchor,
-    turn_received_at: std::time::Instant,
+    turn_received_at: BidTime,
     identifiers: IdSequence,
     store: Arc<WakeStore>,
     bounds: WakeBounds,
@@ -773,7 +774,7 @@ pub(crate) struct SessionWakes {
 
 impl SessionWakes {
     pub(crate) fn new(
-        (anchor, turn_received_at): (Anchor, std::time::Instant),
+        (anchor, turn_received_at): (Anchor, BidTime),
         identifiers: IdSequence,
         store: Arc<WakeStore>,
         (broker, routes): (ResolvedBroker, Arc<RoutingTable>),
@@ -896,7 +897,7 @@ impl SessionWakes {
 
     pub(crate) fn for_participant(
         &self,
-        (anchor, turn_received_at): (Anchor, std::time::Instant),
+        (anchor, turn_received_at): (Anchor, BidTime),
         space_access: bool,
     ) -> Self {
         Self {

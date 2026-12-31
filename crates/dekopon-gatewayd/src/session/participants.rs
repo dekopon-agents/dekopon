@@ -713,10 +713,7 @@ fn with_chat_actions(
         .map(|(wakes, anchor)| {
             Arc::new(
                 wakes
-                    .for_participant(
-                        (anchor, message.received_at.into_std()),
-                        leg.space_grants().is_some(),
-                    )
+                    .for_participant((anchor, message.asked_at()), leg.space_grants().is_some())
                     .with_speaker(message, leg.participant().map(|speaker| &speaker.principal)),
             ) as Arc<dyn WakeRegistrar>
         });

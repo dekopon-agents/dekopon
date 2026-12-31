@@ -17,6 +17,7 @@ use super::{
 };
 use crate::{
     collection::disposition,
+    follow::BidTime,
     routes::{BoundRoute, RoutingTable},
     session::{self, SessionRunner},
     settings::{Patch, RepeatChoice},
@@ -32,7 +33,7 @@ pub(crate) struct Pending {
     pub request: String,
     pub request_name: Option<String>,
     pub agent: AgentId,
-    pub received: std::time::Instant,
+    pub received: BidTime,
     pub conversation: Conversation,
     pub subject: Subject,
     pub user_id: Option<String>,
@@ -252,7 +253,7 @@ fn pending(
         question,
         request: String::new(),
         agent: origin.agent,
-        received: std::time::Instant::now(),
+        received: BidTime::now(),
         conversation: place(origin.kind),
         subject: subject.clone(),
         user_id: None,
@@ -496,7 +497,7 @@ impl SlackReplier {
                 State::Stopped | State::AnswerStopped | State::Closed => continue,
             };
             if !request.is_from(&task.subject, &task.conversation)
-                || !scope.includes(task.received, false)
+                || !scope.includes_turn(task.received, false)
             {
                 continue;
             }

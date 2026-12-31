@@ -475,6 +475,7 @@ pub(crate) struct Resumed {
     pub(crate) origin: Origin,
     pub(crate) agent: dekopon_core::AgentId,
     pub(crate) at: SystemTime,
+    pub(crate) received_at: SystemTime,
     pub(super) asked: bool,
     pub(super) bid: Bid,
     pub(super) file: Arc<CutFile>,
@@ -1032,10 +1033,10 @@ impl Opening {
         Some(Self {
             began_ms: journal::millis(SystemTime::now()),
             received_at: route.supports_follow(&message.conversation).then(|| {
-                match resumed.and_then(|turn| turn.bid.asked_at()) {
-                    Some(BidTime::Recovered { at, .. }) => at,
-                    Some(BidTime::Live(_)) | None => crate::follow::message_time(message),
-                }
+                resumed.map_or_else(
+                    || crate::follow::message_time(message),
+                    |turn| turn.received_at,
+                )
             }),
             origin: Origin::of(route, message),
             model: route_model_key(&route.model),

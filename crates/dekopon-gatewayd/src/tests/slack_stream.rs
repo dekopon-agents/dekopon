@@ -2121,7 +2121,7 @@ async fn files_follow_the_streamed_answer_and_a_question_or_a_quiet_ending_remov
         request_name: None,
         request: asking.text,
         agent: "reviewer".parse().unwrap(),
-        received: std::time::Instant::now(),
+        received: crate::follow::BidTime::now(),
         room: false,
         private_follow: false,
         subject: asking.subject.name().clone(),
