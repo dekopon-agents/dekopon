@@ -23,6 +23,7 @@ pub use ledger::{AdmittedCall, Ledger, NotAdmitted, RowId, SaveAdmitted, SaveSet
 pub use meter::{Meter, MeterKind, MeterSpec, MeterStatus, Opening, Tokens, UnixMillis, Verdict};
 pub use metering::{
     Admission, Call, Clock, DEFAULT_OUTPUT_RESERVE, Estimate, HistoryRow, IMAGE_TOKENS, InputHint,
-    Metering, Openings, Outcome, REASONING_OUTPUT_RESERVE, Sizes, Unadmitted, Via,
+    LimitChange, Metering, Openings, Outcome, REASONING_OUTPUT_RESERVE, ReloadFailed, Settlement,
+    Sizes, Unadmitted, Via,
 };
 pub use usage::{Cost, ModelUsage};

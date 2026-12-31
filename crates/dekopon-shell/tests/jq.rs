@@ -195,6 +195,42 @@ fn a_computed_whole_number_prints_without_a_fraction_and_a_written_one_as_writte
 }
 
 #[test]
+fn join_matches_jq_1_7_for_missing_fields_scalars_and_each_separator() {
+    for (script, expected) in [
+        (
+            r#"echo '[{"first":"Ann","mid":null,"last":"Lee"}]' | jq -r '.[] | [.first,.mid,.last] | join("|")'"#,
+            "Ann||Lee",
+        ),
+        (
+            r#"jq -n '([], [null], [1,null,true,1.50]) | join(",")'"#,
+            "\"\"\n\"\"\n\"1,,true,1.50\"",
+        ),
+        (
+            r#"jq -nr '[null,false,null,null] | join("a","b")'"#,
+            "afalseaa\nbfalsebb",
+        ),
+        (r#"jq -nr '[null,1,"a b"] | @sh'"#, "null 1 'a b'"),
+    ] {
+        let outcome = Interpreter::new(Limits::default(), shell_threads()).run(script, &Invoker);
+        assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn join_rejects_nested_values_without_printing_a_result() {
+    for (input, field) in [
+        (json!([["a"], {"b":1}]), r#"array (["a"])"#),
+        (json!(["ok", {"b":1}]), r#"object ({"b":1})"#),
+    ] {
+        let outcome = filter(r#"join(",")"#, input);
+        assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
+        let reason = format!("{field} cannot be joined. Use an array of scalars.");
+        assert_eq!(outcome.output, format!("jq: {}", json!(reason)));
+    }
+}
+
+#[test]
 fn row_filters_match_jq_1_7_for_text_numbers_and_interpolation() {
     for (script, expected) in [
         (

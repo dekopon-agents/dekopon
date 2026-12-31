@@ -1,5 +1,120 @@
 use super::*;
 
+#[tokio::test]
+async fn a_refused_telegram_token_ends_startup_or_polling_without_reconnecting() {
+    for status in [401, 404] {
+        for (body, expected) in [
+            ("", None),
+            ("private detail", None),
+            (
+                r#"{"error_code":12345,"description":"private detail"}"#,
+                Some(12345),
+            ),
+        ] {
+            for connected in [false, true] {
+                let http = spawn_raw_http_mock(move |path| {
+                    if connected && path.ends_with("/getMe") {
+                        return (
+                            200,
+                            "application/json",
+                            telegram_handler(vec![])(path, "").to_string().into_bytes(),
+                        );
+                    }
+                    (status, "application/json", body.into())
+                });
+                let mut transport = crate::transport::recovery::RecoveringTransport::new(Box::new(
+                    telegram(&http.base),
+                ));
+                let error = tokio::time::timeout(Duration::from_secs(5), async {
+                    if connected {
+                        transport.connect().await.expect("getMe succeeds");
+                        transport.next().await.expect_err("getUpdates is refused")
+                    } else {
+                        transport.connect().await.expect_err("getMe is refused")
+                    }
+                })
+                .await
+                .expect("a refused token is final");
+                assert!(
+                    matches!(error, TransportError::LoginRefused { status: actual, service_code }
+                    if actual == status && service_code == expected),
+                    "{error:?}"
+                );
+                assert!(error.to_string().contains(&format!("HTTP {status}")));
+                assert!(!dekopon_core::error_chain(&error).contains("private detail"));
+                let calls = http.calls();
+                assert_eq!(calls.len(), if connected { 2 } else { 1 });
+                assert!(calls[0].0.ends_with("/getMe"));
+                if connected {
+                    assert!(calls[1].0.contains("/getUpdates?"));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn telegram_group_messages_for_another_bot_neither_start_nor_stop_a_turn() {
+    let group = |id, text| telegram_chat_message(-42, "supergroup", 7, false, id, text);
+    let other = "@dekopon_bot_testbot count these";
+    let mut caption = group(2, other);
+    caption["caption"] = caption.as_object_mut().unwrap().remove("text").unwrap();
+    caption["is_topic_message"] = json!(true);
+    caption["message_thread_id"] = json!(99);
+    let http = spawn_http_mock(telegram_handler(vec![
+        json!({"update_id": 1, "message": group(1, other)}),
+        json!({"update_id": 2, "message": caption}),
+        json!({"update_id": 3, "message": group(3, "@Dekopon_Bot, count these")}),
+        json!({"update_id": 4, "message": group(4, "@dekopon_botstop")}),
+        json!({"update_id": 5, "message": telegram_message(7, false, 5, "hello")}),
+    ]));
+    let mut transport = telegram(&http.base);
+    let identity = transport.connect().await.expect("Telegram connects");
+    let directory = temporary();
+    let mut doc = document(directory.path());
+    doc["transports"] = json!([{"name":"tg","kind":"telegramLongPoll","botTokenEnv":"BOT"}]);
+    doc["routes"] = json!({
+        "/telegram/tg/channel/team":{"id":"-42","agent":"reviewer"},
+        "/telegram/tg/dm":{"agent":"reviewer"}
+    });
+    let config = resolved(directory.path(), &doc).await;
+    let routes = Arc::new(
+        RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).expect("routes bind"),
+    );
+    let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing(); 2]).await;
+    let model = InterruptibleModel::new([answer("counted"), answer("hi")]);
+    let runner = runner_with(broker, Arc::new(Arc::clone(&model)), 4);
+    let driver = Arc::new(RecordingDriver::default());
+    let mut dispatcher = Dispatcher::new(&runner, &routes)
+        .with_identities(BTreeMap::from([("tg".into(), identity)]))
+        .with_drivers(BTreeMap::from([(
+            "tg".into(),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        )]));
+    let stop = ["stop".to_owned()];
+    for source in ["text", "caption"] {
+        let message = next_message(&mut transport).await;
+        assert_eq!(message.text, other, "{source}");
+        assert!(routes.route(&message).is_some(), "{source}");
+        dispatcher.dispatch(&stop, message);
+        assert!(dispatcher.sessions.is_empty(), "{source}");
+    }
+    assert_eq!(model.requests(), 0);
+
+    dispatcher.dispatch(&stop, next_message(&mut transport).await);
+    model.wait_until_entered().await;
+    dispatcher.dispatch(&stop, next_message(&mut transport).await);
+    model.release();
+    dispatcher.finish_sessions().await;
+    assert_eq!(model.requests(), 1);
+    assert_eq!(driver.replies(), ["counted"]);
+
+    dispatcher.dispatch(&stop, next_message(&mut transport).await);
+    dispatcher.finish_sessions().await;
+    assert_eq!(model.requests(), 2);
+    assert_eq!(driver.replies(), ["counted", "hi"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn telegram_acknowledges_by_advancing_its_offset() {
     // Telegram has no separate acknowledgment call; the next poll's offset is the acknowledgment

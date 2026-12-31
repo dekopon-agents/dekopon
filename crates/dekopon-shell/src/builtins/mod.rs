@@ -535,6 +535,49 @@ pub(crate) fn parse_flags(
     })
 }
 
+// Clap strips a leading '=' from attached short values, so pass those values separately.
+fn split_short_values<'a>(grammar: &clap::Command, arguments: &'a [String]) -> Vec<&'a str> {
+    let trailing = grammar
+        .get_positionals()
+        .any(clap::Arg::is_trailing_var_arg_set);
+    let mut words = arguments.iter().map(String::as_str);
+    let mut result = Vec::with_capacity(arguments.len());
+    while let Some(word) = words.next() {
+        if word == "--" || (trailing && (word == "-" || !word.starts_with('-'))) {
+            result.push(word);
+            break;
+        }
+        let (option, value) = if let Some(long) = word.strip_prefix("--") {
+            (
+                grammar.get_opts().find(|arg| arg.get_long() == Some(long)),
+                "",
+            )
+        } else if let Some(shorts) = word.strip_prefix('-') {
+            let mut letters = shorts.chars();
+            let option =
+                letters.find_map(|c| grammar.get_opts().find(|arg| arg.get_short() == Some(c)));
+            (option, letters.as_str())
+        } else {
+            result.push(word);
+            continue;
+        };
+        if value.starts_with('=') {
+            let (flags, value) = word.split_at(word.len() - value.len());
+            result.extend([flags, value]);
+        } else {
+            result.push(word);
+            if value.is_empty()
+                && let Some(arg) = option
+            {
+                let count = arg.get_num_args().unwrap_or_default().min_values();
+                result.extend(words.by_ref().take(count));
+            }
+        }
+    }
+    result.extend(words);
+    result
+}
+
 pub(crate) fn parse_flags_or(
     mut grammar: clap::Command,
     arguments: &[String],
@@ -546,6 +589,8 @@ pub(crate) fn parse_flags_or(
         .no_binary_name(true)
         .disable_help_flag(true)
         .args_override_self(true);
+    grammar.build();
+    let arguments = split_short_values(&grammar, arguments);
     grammar
         .try_get_matches_from_mut(arguments)
         .map_err(|mut error| {

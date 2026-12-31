@@ -210,6 +210,10 @@ impl FailedCommands {
     const LIMIT: usize = 8;
     const PREFIX: &str = "[failed, script continued: ";
 
+    pub fn is_failure_line(line: &str) -> bool {
+        line.starts_with(Self::PREFIX) && line.ends_with(']')
+    }
+
     pub fn shorten_result(
         text: &str,
         room: usize,
@@ -219,7 +223,7 @@ impl FailedCommands {
             && let Some(start) = text.rfind(Self::PREFIX)
             && let Some(body) = text[..start].strip_suffix('\n')
             && let Some((line, rest)) = text[start..].split_once('\n')
-            && line.ends_with(']')
+            && Self::is_failure_line(line)
             && (rest.starts_with("[exit code: ") || rest.starts_with("[incomplete: "))
             && text.len() - start <= room
         {
