@@ -296,36 +296,39 @@ impl Cut {
         history: &History,
         now: SystemTime,
         histories: &crate::children::Histories,
-    ) -> CapturedTurn {
+    ) -> (CapturedTurn, Option<Kept>) {
         let cap = history.cap;
         let mut original = std::mem::take(&mut self.items);
-        if let Some(Call {
-            id,
-            tool,
-            arguments,
-        }) = self.script.take()
-        {
+        let mut script_note = None;
+        if let Some(call) = self.script.take() {
             self.script_cut = true;
+            let shortened = call.arguments.text().len() > cap;
+            let explanation = if shortened {
+                " The script's arguments were shortened, so the call is omitted."
+            } else {
+                ""
+            };
             let mut text = format!(
-                "[gateway: dekopon restarted at {} and cut this script. Any of its commands may have taken effect. Subagents it waited for in the foreground stopped with it.]",
+                "[gateway: dekopon restarted at {} and cut this script.{explanation} Any of its commands may have taken effect. Subagents it waited for in the foreground stopped with it.]",
                 humantime::format_rfc3339_seconds(now)
             );
             for id in self.helpers.drain(..) {
                 text.push('\n');
                 text.push_str(&histories.restart_note(id));
             }
-            original.push(Item::Exchange(Exchange {
-                call: Call {
-                    id,
-                    tool,
-                    arguments: Kept::new(arguments.text(), cap),
-                },
-                result: ToolResult {
-                    outcome: ScriptOutcome::Failed,
-                    text: Kept::new(&text, cap),
-                    receipt: None,
-                },
-            }));
+            let text = Kept::new(&text, cap);
+            if shortened {
+                script_note = Some(text);
+            } else {
+                original.push(Item::Exchange(Exchange {
+                    call,
+                    result: ToolResult {
+                        outcome: ScriptOutcome::Failed,
+                        text,
+                        receipt: None,
+                    },
+                }));
+            }
         }
         let read = original
             .iter()
@@ -346,7 +349,7 @@ impl Cut {
         if self.forgot {
             captured.withhold_reads(cap, &self.reads);
         }
-        captured
+        (captured, script_note)
     }
 
     fn steers(&self) -> Vec<TakenSteer> {
@@ -363,7 +366,7 @@ impl Cut {
 
     fn ended(
         &self,
-        mut captured: CapturedTurn,
+        (mut captured, script_note): (CapturedTurn, Option<Kept>),
         room: Option<Vec<Option<(String, String)>>>,
         history: &History,
         start: &Start<'_>,
@@ -390,6 +393,7 @@ impl Cut {
                 }
                 .filter(|shown| !shown.is_empty());
                 let mut captured = stopped_record(captured, shown, cap);
+                captured.original.extend(script_note.map(Item::Steer));
                 if self.script_cut {
                     for id in &self.helpers {
                         captured.original.push(Item::Steer(Kept::new(
