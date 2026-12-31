@@ -2062,7 +2062,7 @@ where
                 && lease.permits_decline(reply_mode, to_report())
                 && !drops_the_answer;
             record.assistant(&turn, accepted);
-            for (call, result) in drops {
+            for &(call, result) in &drops {
                 let span = tool_span(model_steps, call).entered();
                 finish_tool(SpanOutcome::Succeeded, &span);
                 rejections.accept(record);
@@ -2082,7 +2082,11 @@ where
                     );
                 }
                 let mut rejection = ToolRejection::from(error);
-                rejection.feedback.push_str(". No calls in this batch ran.");
+                rejection.feedback.push_str(if drops.is_empty() {
+                    ". No calls in this batch ran."
+                } else {
+                    ". The remaining calls in this batch were skipped."
+                });
                 rejections.answer(messages, record, &others, rejection)?;
                 continue;
             }
