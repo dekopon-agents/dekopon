@@ -35,12 +35,13 @@ def classify(path: str) -> dict[str, bool]:
     }
 
 
-def main() -> None:
-    paths = [path for path in sys.stdin.buffer.read().decode(errors="replace").split("\0") if path]
-    answers = [classify(path) for path in paths]
+def report(paths: bytes | None) -> None:
+    names = paths.decode(errors="replace").split("\0") if paths is not None else []
+    answers = [classify(path) for path in names if path]
     for question in classify(""):
-        print(f"{question}={str(any(answer[question] for answer in answers)).lower()}")
+        selected = paths is None or any(answer[question] for answer in answers)
+        print(f"{question}={str(selected).lower()}")
 
 
 if __name__ == "__main__":
-    main()
+    report(sys.stdin.buffer.read())

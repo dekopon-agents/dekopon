@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -21,10 +21,11 @@ env:
   CARGO_TERM_COLOR: always
   CHART_KUBERNETES_VERSION: 1.33.0
 
-# Main shares the three shard runners with smoke, components and chart work so pushes
-# can overlap without exceeding five CI runners plus the two optimized architectures.
 jobs:
   changes:
+    permissions: &read-runs
+      contents: read
+      actions: read
     concurrency: &cli-slot
       group: ci-${{ github.event_name == 'push' && 'main-shard-0' || format('{0}-cli', github.run_id) }}
       queue: max
@@ -39,15 +40,20 @@ jobs:
       - name: Check out source and parents
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: ${{ github.event_name == 'push' && 101 || 2 }}
       - name: Classify changed paths
         id: classify
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            python3 -B .github/scripts/main_ci.py ci.yml | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
           for sha in "${BASE_SHA:?}" "${HEAD_SHA:?}"; do
             if ! git cat-file -e "$sha"; then
               git fetch --no-tags --depth=1 origin "$sha"
@@ -494,6 +500,7 @@ jobs:
 
   # The optimized image runs in production on ARM64, so test that flavor there.
   wasmtime_optimization:
+    permissions: *read-runs
     name: Wasmtime optimization
     needs: changes
     if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.run_rust != 'false' }}

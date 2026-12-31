@@ -1,0 +1,28 @@
+name: Wasmtime optimization on main
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".cargo/**"
+      - ".github/scripts/optimized_lock.py"
+      - ".github/workflows/wasmtime-optimization.yml"
+      - ".github/workflows/wasmtime-optimization-main.yml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "ci/fetch-external-provider-components.sh"
+      - "crates/**"
+      - "examples/conditional-write/**"
+      - "examples/providers/**"
+      - "wit/**"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency: wasmtime-optimization-main
+
+jobs:
+  optimized:
+    uses: ./.github/workflows/wasmtime-optimization.yml
