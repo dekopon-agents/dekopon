@@ -2374,7 +2374,7 @@ impl WakeStore {
             }
             Delivered::Job(id) => {
                 let job = state.jobs.iter().find(|job| job.id() == id)?;
-                Some((Promised::Job(id), job.due.waited))
+                Some((job.report.promised()?, job.due.waited))
             }
         }
     }

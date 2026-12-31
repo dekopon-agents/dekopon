@@ -79,6 +79,10 @@ fn failed(operation: &'static str, error: &io::Error) {
 }
 
 impl JobFile {
+    pub(crate) const fn interrupted(&self) -> bool {
+        self.cut_after.is_some()
+    }
+
     pub(super) fn start(
         folder: &Folder,
         id: JobId,
@@ -560,7 +564,7 @@ impl Jobs {
 }
 
 pub(super) fn notice(now: SystemTime, jobs: &[Arc<JobFile>], histories: &Histories) -> String {
-    let cut = jobs.iter().filter(|job| job.cut_after.is_some()).count();
+    let cut = jobs.iter().filter(|job| job.interrupted()).count();
     let ended = jobs.len() - cut;
     let was = if cut == 1 { "was" } else { "were" };
     let at = humantime::format_rfc3339_seconds(now);
