@@ -3141,7 +3141,7 @@ pub struct FetchReplays(BTreeMap<u64, FetchAdvice>);
 
 enum FetchAdvice {
     Media,
-    Preview(dekopon_shell::limits::AssetPreview),
+    Preview(Box<dekopon_shell::limits::AssetPreview>),
 }
 
 impl FetchReplays {
@@ -3273,7 +3273,9 @@ fn fetch_asset_into(
     );
     if let Some(text) = text {
         if let (Some(replays), Some(preview)) = (replays, preview) {
-            replays.0.insert(id, FetchAdvice::Preview(preview));
+            replays
+                .0
+                .insert(id, FetchAdvice::Preview(Box::new(preview)));
         }
         messages.push(ModelMessage::tool(call.id.clone(), text));
         return Ok(AssetResult::Text(RecordedOutcome::Exit(0)));
