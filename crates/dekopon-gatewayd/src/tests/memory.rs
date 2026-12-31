@@ -2656,9 +2656,12 @@ fn shown(projected: &crate::memory::project::Projected) -> Vec<(String, String, 
         .collect()
 }
 
+const CUT_WARNING: &str = "[gateway: result cut to save room; read it again if needed]";
+const STATUS_BUDGETS: [(&str, usize); 2] =
+    [("\n[failed, script continued: gh exit 3]", 164), ("", 114)];
+
 #[test]
 fn replay_keeps_the_cut_warning_even_when_the_failed_command_and_exit_do_not_fit() {
-    let warning = "[gateway: result cut to save room; read it again if needed]";
     let ending = "[failed, script continued: gh exit 3]\n[exit code: 0]";
     let first = format!("{}\n{ending}", "result row\n".repeat(220));
     let second = "y".repeat(2048);
@@ -2669,8 +2672,8 @@ fn replay_keeps_the_cut_warning_even_when_the_failed_command_and_exit_do_not_fit
     for strategy in dekopon_core::tool_output::builtins().into_keys() {
         for projection in PROJECTIONS {
             let project = |budget| project_reviews(&journal, projection, &[], 8, budget, strategy);
-            let with_ending = format!("{warning}\n{ending}");
-            for (budget, expected) in [(2130, warning), (2911, &with_ending), (8192, &first)] {
+            let with_ending = format!("{CUT_WARNING}\n{ending}");
+            for (budget, expected) in [(2130, CUT_WARNING), (2911, &with_ending), (8192, &first)] {
                 let projected = project(budget);
                 let messages = shown(&projected);
                 assert_eq!(messages.len(), 8);
@@ -2683,7 +2686,7 @@ fn replay_keeps_the_cut_warning_even_when_the_failed_command_and_exit_do_not_fit
             let short = shown(&project(2910));
             assert_eq!(short.len(), 8);
             let cut = &short[2].1;
-            assert!(cut.len() < with_ending.len() && cut.ends_with(warning));
+            assert!(cut.len() < with_ending.len() && cut.ends_with(CUT_WARNING));
             assert!(!cut.contains("[exit code:"));
             assert_eq!(short[6].1, second);
         }
@@ -2691,7 +2694,7 @@ fn replay_keeps_the_cut_warning_even_when_the_failed_command_and_exit_do_not_fit
 }
 
 #[test]
-fn replay_keeps_the_receipt_before_the_actual_exit_with_or_without_a_failure() {
+fn replay_keeps_the_failure_and_exit_when_only_the_receipt_must_go() {
     use dekopon_agent::memory::{Item, Outcome, Tool};
     use dekopon_core::spool::{CopyStatus, Receipt};
 
@@ -2702,7 +2705,7 @@ fn replay_keeps_the_receipt_before_the_actual_exit_with_or_without_a_failure() {
             id: "example".into(),
         },
     };
-    for failure in ["", "\n[failed, script continued: gh exit 3]"] {
+    for (failure, budget) in STATUS_BUDGETS {
         let (_dir, journal) = crate::memory::journal::records::tests::journal();
         let mut review = captured("First", Some("Done"));
         let preview = format!("{}{failure}", "x".repeat(2048));
@@ -2714,19 +2717,48 @@ fn replay_keeps_the_receipt_before_the_actual_exit_with_or_without_a_failure() {
         run.result.receipt = Some(receipt.clone());
         review.original.insert(1, item);
         append_captured(&journal, &dev_stem(), &[], &review);
-        let ending = format!("{failure}\n{receipt}\n[exit code: 7]");
+        let ending = format!("{CUT_WARNING}{failure}\n{receipt}\n[exit code: 7]");
+        let compact = format!("{CUT_WARNING}{failure}\n[exit code: 7]");
         for strategy in dekopon_core::tool_output::builtins().into_keys() {
             for projection in PROJECTIONS {
-                let projected = project_reviews(&journal, projection, &[], 8, 1024, strategy);
-                let result = &shown(&projected)[2].1;
-                assert!(
-                    result.ends_with(&format!(
-                        "[gateway: result cut to save room; read it again if needed]{ending}"
-                    )),
-                    "{strategy}: {result}"
-                );
+                let project =
+                    |bytes| project_reviews(&journal, projection, &[], 8, bytes, strategy);
+                let short = &shown(&project(budget - 1))[2].1;
+                assert!(short.len() < compact.len() && short.ends_with(CUT_WARNING));
+                assert!(!short.contains("[exit code:"));
+                assert_eq!(shown(&project(budget))[2].1, compact, "{strategy} {budget}");
+                let result = &shown(&project(1024))[2].1;
+                assert!(result.ends_with(&ending), "{strategy}: {result}");
                 assert_eq!(result.matches("[exit code:").count(), 1);
                 assert_eq!(result.matches("[incomplete:").count(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_keeps_the_script_status_before_spending_room_on_helper_reports() {
+    let helper = "\n[helper completed · example]";
+    let quote = "quoted\n[failed, script continued: probe exit 1]\n[exit code: 9]\n";
+    for (failure, budget) in STATUS_BUDGETS {
+        let status = format!("{failure}\n[exit code: 0]");
+        for (prefix, report) in [("", helper), ("", ""), (quote, "")] {
+            let (_dir, journal) = crate::memory::journal::records::tests::journal();
+            let text = format!("{prefix}{}{status}{report}", "result row\n".repeat(220));
+            append_review(&journal, "First", &text);
+            for strategy in dekopon_core::tool_output::builtins().into_keys() {
+                for projection in PROJECTIONS {
+                    let project =
+                        |bytes| project_reviews(&journal, projection, &[], 8, bytes, strategy);
+                    assert_eq!(
+                        shown(&project(budget))[2].1,
+                        format!("{CUT_WARNING}{status}"),
+                        "{strategy}"
+                    );
+                    let result = &shown(&project(1024))[2].1;
+                    assert!(result.contains("result row"));
+                    assert!(result.ends_with(&format!("{CUT_WARNING}{status}{report}")));
+                }
             }
         }
     }

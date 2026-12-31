@@ -262,39 +262,56 @@ fn marks_cuts(strategy: &Strategy) -> bool {
     }
 }
 
+fn script_ending<'a>(original: &'a str, suffix: &str, room: usize) -> Option<(&'a str, String)> {
+    let start = original.rfind("\n[exit code: ").map_or(0, |at| at + 1);
+    let (before, tail) = original.split_at(start);
+    let exit = tail.lines().next()?;
+    if !exit.starts_with("[exit code: ") || !exit.ends_with(']') {
+        return None;
+    }
+    let preview = if suffix.is_empty() {
+        before.strip_suffix('\n').unwrap_or(before)
+    } else {
+        original.strip_suffix(suffix)?
+    };
+    let (body, line) = preview.rsplit_once('\n').unwrap_or(("", preview));
+    let (body, failure) = if dekopon_shell::FailedCommands::is_failure_line(line) {
+        (body, line)
+    } else {
+        (preview, "")
+    };
+    let full = original.get(body.len()..)?.trim_start_matches('\n');
+    let ending = if full.len() < room {
+        format!("\n{full}")
+    } else if failure.is_empty() && exit.len() < room {
+        format!("\n{exit}")
+    } else if !failure.is_empty() && failure.len() + exit.len() + 2 <= room {
+        format!("\n{failure}\n{exit}")
+    } else {
+        String::new()
+    };
+    Some((body, ending))
+}
+
 fn cut_result(strategy: &Strategy, original: &str, suffix: &str, room: usize) -> String {
     if original.len() <= room {
         return original.to_owned();
     }
-    let ending = dekopon_shell::FailedCommands::split_failure(original).or_else(|| {
-        if let Some(tail) = suffix.strip_prefix('\n') {
-            return Some((original.strip_suffix(suffix)?, tail));
-        }
-        original
-            .rsplit_once('\n')
-            .filter(|(_, line)| line.starts_with("[exit code: ") && line.ends_with(']'))
-    });
+    let ending = script_ending(original, suffix, room - RESULT_CUT.len());
     if ending.is_none() && marks_cuts(strategy) {
         let shown = dekopon_shell::context_slice(strategy, original, room);
         if !original.contains(&shown) {
             return shown;
         }
     }
-    let (body, tail) = ending.unwrap_or((original, ""));
-    let mut room = room - RESULT_CUT.len();
-    let keep_tail = !tail.is_empty() && tail.len() < room;
-    if keep_tail {
-        room -= tail.len() + 1;
-    }
+    let (body, tail) = ending.unwrap_or_else(|| (original, String::new()));
+    let room = room - RESULT_CUT.len() - tail.len();
     let mut shown = dekopon_shell::context_slice(strategy, body, room.saturating_sub(1));
     if !shown.is_empty() {
         shown.push('\n');
     }
     shown.push_str(RESULT_CUT);
-    if keep_tail {
-        shown.push('\n');
-        shown.push_str(tail);
-    }
+    shown.push_str(&tail);
     shown
 }
 
