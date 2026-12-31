@@ -626,17 +626,32 @@ async fn discord_that_lost_its_session_returns_after_the_reset_when_one_login_is
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_discord_token_ends_the_retries() {
-    let http = spawn_raw_http_mock(|_path| (401, "application/json", b"{}".to_vec()));
-    let mut transport =
-        crate::transport::recovery::RecoveringTransport::new(Box::new(discord(&http.base)));
-    let error = tokio::time::timeout(Duration::from_secs(10), transport.connect())
-        .await
-        .expect("a refused token is final")
-        .expect_err("a refused token does not connect");
-    assert!(
-        matches!(&error, crate::transport::TransportError::Service { code } if code == "http-401")
-    );
-    assert_eq!(http.calls().len(), 1);
+    for status in [401, 403] {
+        for (body, expected) in [
+            (r#"{"code":12345,"message":"private detail"}"#, Some(12345)),
+            ("{}", None),
+            ("", None),
+            ("private detail", None),
+        ] {
+            let http = spawn_raw_http_mock(move |_| (status, "application/json", body.into()));
+            let mut transport =
+                crate::transport::recovery::RecoveringTransport::new(Box::new(discord(&http.base)));
+            let error = tokio::time::timeout(Duration::from_secs(5), transport.connect())
+                .await
+                .expect("a refused token is final")
+                .expect_err("a refused token does not connect");
+            assert!(
+                matches!(error, TransportError::LoginRefused { status: actual, service_code }
+                if actual == status && service_code == expected),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains(&format!("HTTP {status}")));
+            assert!(!dekopon_core::error_chain(&error).contains("private detail"));
+            let calls = http.calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "/api/v10/gateway/bot");
+        }
+    }
 }
 
 fn discord_photo(assets: &str) -> Value {
