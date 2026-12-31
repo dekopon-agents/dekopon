@@ -1278,6 +1278,16 @@ impl World {
     }
 }
 
+fn after_removal(forget: bool) -> AssistantTurn {
+    if forget {
+        script_call(&format!(
+            "record find draft; record forget --topic draft 1; {CUT}"
+        ))
+    } else {
+        script_call(CUT)
+    }
+}
+
 async fn cut_after_removal(removed: u64, kept: u64, forget: bool) {
     dekopon_test_support::supply_worker();
     let mut world = World::granted(Grant::Assets).await;
@@ -1290,13 +1300,7 @@ async fn cut_after_removal(removed: u64, kept: u64, forget: bool) {
     world.see(|chats| {
         chats.scripted.extend([
             script_call(&format!("asset rm chat-asset:{removed}; asset ls")),
-            if forget {
-                script_call(&format!(
-                    "record find draft; record forget --topic draft 1; {CUT}"
-                ))
-            } else {
-                script_call(CUT)
-            },
+            after_removal(forget),
         ])
     });
     world.say(&world.draft(thread, "row2"));
@@ -2512,13 +2516,7 @@ async fn a_job_removal_outlives_its_starting_turn_and_a_cut_report() {
                 script_call(&format!("build && asset rm chat-asset:{id} &")),
                 answer("started"),
                 script_call("asset ls"),
-                if forget {
-                    script_call(&format!(
-                        "record find draft; record forget --topic draft 1; {CUT}"
-                    ))
-                } else {
-                    script_call(CUT)
-                },
+                after_removal(forget),
             ]);
         });
         let mut draft = world.draft(None, "gone");
@@ -2533,6 +2531,11 @@ async fn a_job_removal_outlives_its_starting_turn_and_a_cut_report() {
             .await;
         drop(world.see(|chats| chats.build_stdout.take().unwrap()));
         world.asleep(4).await;
+        if forget {
+            world
+                .until("forget recorded", |w| w.written().contains("\"forgot\""))
+                .await;
+        }
         assert!(
             world
                 .shown()

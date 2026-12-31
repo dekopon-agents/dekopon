@@ -649,8 +649,21 @@ impl AssetStore {
         });
     }
 
-    pub(crate) fn exclude_removed(&self, stem: &str, inventory: &mut Vec<AssetRef>) {
-        self.retention.lock().exclude_removed(stem, inventory);
+    pub(crate) fn recover_inventory(
+        &self,
+        stem: &str,
+        inventory: &mut Vec<AssetRef>,
+        next_id: u64,
+    ) -> u64 {
+        let retention = self.retention.lock();
+        let next_id = inventory
+            .iter()
+            .map(|file| file.id)
+            .chain(retention.removed_ids(stem))
+            .map(|id| id.saturating_add(1))
+            .fold(next_id, u64::max);
+        retention.exclude_removed(stem, inventory);
+        next_id
     }
 
     pub fn inventory(&self, access: &AssetAccess) -> Vec<AssetRef> {
@@ -4675,6 +4688,7 @@ pub(crate) mod retention_tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let world = Journaled::new();
+        let (capture, _guard) = crate::tests::capture_spans();
         let owner = access("drafts");
         let id = register(&world.store, &owner);
         let mut inventory = world.store.inventory(&owner);
@@ -4693,6 +4707,15 @@ pub(crate) mod retention_tests {
         assert!(inventory.is_empty());
         removal.unwrap();
         assert!(turn.store.inventory(&owner).is_empty());
+        let warnings = capture.events_where(
+            "dekopon_gatewayd",
+            &[
+                ("message", "gateway.asset.removal.unsynced"),
+                ("error.kind", "PermissionDenied"),
+            ],
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].field("error").is_some());
     }
 
     #[tokio::test]

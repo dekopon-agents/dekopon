@@ -29,6 +29,7 @@ const CHANNEL: &str = "C0123ABC";
 const PRIVATE: &str = "C0PRIVATE";
 const DIRECT: &str = "D0123ABC";
 const STAY: &str = "dekopon-provider-follow.stay";
+const IMPORT: &str = "chat.slack.asset.import";
 const INVITE: &str = "<@U0BOTBOT> answer in this thread";
 
 fn ago(seconds: u64) -> String {
@@ -499,6 +500,15 @@ enum Grant {
     PicturesOnly,
 }
 
+fn import_proposal(argv: &[dekopon_broker_protocol::Arg]) -> ResponseEnvelope {
+    use dekopon_broker_protocol::Arg::Text;
+    let [Text(service), Text(action), Text(timestamp), Text(file)] = argv else {
+        panic!("unexpected chat command {argv:?}");
+    };
+    assert_eq!((service.as_str(), action.as_str()), ("slack", "import"));
+    invoked(IMPORT, json!({"message_ts": timestamp, "file_id": file}))
+}
+
 fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixture {
     let mut run = VecDeque::new();
     let pictures = grant == Grant::PicturesWithPost || grant == Grant::PicturesOnly;
@@ -523,7 +533,7 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
                                 capability("asset.ls"),
                                 capability("asset.rm"),
                                 capability("asset.cat"),
-                                capability("chat.slack.asset.import"),
+                                capability(IMPORT),
                             ],
                             Grant::Follow => vec![capability(STAY)],
                             Grant::Repeat => vec![
@@ -595,16 +605,7 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
                 slack.asset_command(argv, assets, descriptors, *streams)
             }
             BrokerRequest::Run { word, argv, .. } if grant == Grant::Assets && word == "chat" => {
-                use dekopon_broker_protocol::Arg::Text;
-                let [Text(service), Text(action), Text(timestamp), Text(file)] = argv.as_slice()
-                else {
-                    panic!("unexpected chat command {argv:?}");
-                };
-                assert_eq!((service.as_str(), action.as_str()), ("slack", "import"));
-                invoked(
-                    "chat.slack.asset.import",
-                    json!({"message_ts": timestamp, "file_id": file}),
-                )
+                import_proposal(argv)
             }
             BrokerRequest::Run { word, .. }
                 if grant == Grant::PicturesWithPost && word == "chat" =>

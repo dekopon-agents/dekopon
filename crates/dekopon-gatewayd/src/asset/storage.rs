@@ -1,6 +1,6 @@
 use super::*;
 use dekopon_core::private_file::{
-    TemporarySweep, replace_private_file_with, sweep_stale_temporaries,
+    Placed, TemporarySweep, place_private_file_with, sweep_stale_temporaries,
 };
 use sha2::{Digest, Sha256};
 #[cfg(test)]
@@ -344,13 +344,23 @@ impl Retention {
     }
 
     fn persist(&mut self) -> Result<(), BlobError> {
+        match self.place_index()? {
+            Placed::Synced => Ok(()),
+            Placed::Unsynced(error) => {
+                self.persisted = None;
+                Err(error.source.into())
+            }
+        }
+    }
+
+    fn place_index(&mut self) -> Result<Placed, BlobError> {
         if let Some(dir) = &self.dir {
             let digest = self.index_digest()?;
             if self.persisted == Some(digest) {
-                return Ok(());
+                return Ok(Placed::Synced);
             }
             validate_pending_index(&dir.join("index.pending"))?;
-            replace_private_file_with(&dir.join("index.json"), |file| {
+            let placed = place_private_file_with(&dir.join("index.json"), |file| {
                 if file.metadata()?.uid() != crate::current_uid() {
                     return Err(io::Error::from(io::ErrorKind::PermissionDenied));
                 }
@@ -360,8 +370,9 @@ impl Retention {
             })
             .map_err(|error| error.source)?;
             self.persisted = Some(digest);
+            return Ok(placed);
         }
-        Ok(())
+        Ok(Placed::Synced)
     }
 
     pub(super) fn miss(&self, id: u64, bytes: usize, reason: &'static str) {
@@ -838,18 +849,37 @@ impl Retention {
             && key.generation.is_some()
             && asset.is_inbound()
             && self.index.removed.insert(file.clone());
-        if (binding.is_some() || added)
-            && let Err(error) = self.persist()
-        {
-            if added {
-                self.index.removed.remove(&file);
+        if binding.is_none() && !added {
+            return Ok(());
+        }
+        match self.place_index() {
+            Ok(Placed::Synced) => (),
+            Ok(Placed::Unsynced(error)) => dekopon_core::warn_event!(
+                event: "gateway_asset_removal_unsynced",
+                class: "io",
+                error: &error.source,
+                error.kind = ?error.source.kind(),
+                asset.id = asset.id
+            ),
+            Err(error) => {
+                if added {
+                    self.index.removed.remove(&file);
+                }
+                if let Some((index, binding)) = binding {
+                    self.index.bindings.insert(index, binding);
+                }
+                return Err(error);
             }
-            if let Some((index, binding)) = binding {
-                self.index.bindings.insert(index, binding);
-            }
-            return Err(error);
         }
         Ok(())
+    }
+
+    pub(super) fn removed_ids(&self, stem: &str) -> impl Iterator<Item = u64> {
+        self.index
+            .removed
+            .iter()
+            .filter(move |file| file.stem == stem)
+            .map(|file| file.id)
     }
 
     pub(super) fn exclude_removed(&self, stem: &str, inventory: &mut Vec<AssetRef>) {
@@ -1191,6 +1221,35 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    #[test]
+    fn recovery_counts_only_own_removals_and_filters_only_the_original_arrival() {
+        let store = AssetStore::new(1, Duration::ZERO);
+        store.retention.lock().index.removed.extend([
+            ChatFile::new("direct".into(), 5, Duration::ZERO),
+            ChatFile::new("room".into(), u64::MAX, Duration::ZERO),
+        ]);
+        let draft = PendingAsset {
+            name: "draft.csv".into(),
+            mime: "text/csv".into(),
+            size: Some(5),
+            source: None,
+        };
+        let mut files = vec![draft.registered(5, UNIX_EPOCH + Duration::from_secs(1))];
+        assert_eq!(store.recover_inventory("direct", &mut files, 1), 6);
+        assert_eq!(files.len(), 1);
+        assert_eq!(store.recover_inventory("direct", &mut files, 9), 9);
+        let mut empty = Vec::new();
+        assert_eq!(store.recover_inventory("direct", &mut empty, 1), 6);
+        assert_eq!(
+            store.recover_inventory("room", &mut empty, FIRST_ROOM_ASSET_ID),
+            u64::MAX
+        );
+        assert_eq!(
+            store.recover_inventory("copy", &mut empty, FIRST_ROOM_ASSET_ID),
+            FIRST_ROOM_ASSET_ID
+        );
+    }
 
     #[test]
     fn index_restart_preserves_the_published_index_and_retries_abandoned_writes() {

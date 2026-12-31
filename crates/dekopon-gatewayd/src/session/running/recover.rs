@@ -808,14 +808,13 @@ impl Start<'_> {
         } else {
             1
         };
-        let next_asset_id = saving
-            .files
-            .iter()
-            .map(|file| file.id.saturating_add(1))
-            .fold(first.max(prior.next_asset_id), u64::max);
         let mut inventory = prior.assets;
         inventory.extend(saving.files.into_iter().map(AssetRow::registered));
-        self.assets.exclude_removed(saving.stem, &mut inventory);
+        let next_asset_id = self.assets.recover_inventory(
+            saving.stem,
+            &mut inventory,
+            first.max(prior.next_asset_id),
+        );
         let mut seen = BTreeSet::new();
         inventory.retain(|asset| seen.insert(asset.id));
         let appended = journal.append_turn(
