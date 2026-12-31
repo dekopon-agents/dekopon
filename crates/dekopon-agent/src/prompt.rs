@@ -822,6 +822,7 @@ pub struct SessionInputs<'a> {
     limits: PromptLimits,
     options: Option<&'a CompletionOptions>,
     assets: Option<&'a dyn AssetSource>,
+    fetch_replays: Option<&'a mut FetchReplays>,
     listener: Option<Listener<'a>>,
     reply_assets: Option<&'a crate::attachment::ReplyAttachments>,
     usage_observer: Option<&'a dyn ModelUsageObserver>,
@@ -898,6 +899,7 @@ impl<'a> SessionInputs<'a> {
             limits,
             options: None,
             assets: None,
+            fetch_replays: None,
             listener: None,
             reply_assets: None,
             usage_observer: None,
@@ -1018,6 +1020,12 @@ impl<'a> SessionInputs<'a> {
     #[must_use]
     pub const fn with_assets(mut self, assets: &'a dyn AssetSource) -> Self {
         self.assets = Some(assets);
+        self
+    }
+
+    #[must_use]
+    pub fn with_fetch_replays(mut self, replays: &'a mut FetchReplays) -> Self {
+        self.fetch_replays = Some(replays);
         self
     }
 
@@ -1150,6 +1158,7 @@ struct SessionExtensions<'a> {
     record: &'a mut RecordBuilder,
     options: &'a CompletionOptions,
     assets: Option<&'a dyn AssetSource>,
+    fetch_replays: Option<&'a mut FetchReplays>,
     listener: Option<Listener<'a>>,
     reply_assets: Option<&'a crate::attachment::ReplyAttachments>,
     usage_observer: Option<&'a dyn ModelUsageObserver>,
@@ -1193,6 +1202,7 @@ where
         limits,
         options,
         assets,
+        fetch_replays,
         listener,
         reply_assets,
         usage_observer,
@@ -1278,10 +1288,7 @@ where
         None => ModelMessage::user(prompt),
     });
 
-    let (user, instruction) = match recorded {
-        Some(recorded) => (recorded, None),
-        None => (prompt, trailing.as_deref()),
-    };
+    let (user, instruction) = recorded.map_or((prompt, trailing.as_deref()), |text| (text, None));
     let mut opening = earlier.iter().map(String::as_str).chain([user]);
     let mut record = RecordBuilder::new(
         instruction,
@@ -1311,6 +1318,7 @@ where
             native_asset_bytes,
             options: &options,
             assets,
+            fetch_replays,
             listener,
             reply_assets,
             usage_observer,
@@ -1446,6 +1454,7 @@ where
         record,
         options,
         assets,
+        mut fetch_replays,
         listener,
         reply_assets,
         usage_observer,
@@ -2165,7 +2174,7 @@ where
                 match fetch_asset_into(
                     messages,
                     &media,
-                    AssetFetch { source, runtime },
+                    AssetFetch { source, runtime, replays: fetch_replays.as_deref_mut() },
                     call,
                     &span,
                     &mut asset_bytes,
@@ -3058,6 +3067,49 @@ pub fn model_asset_limit_note(id: u64, bytes: usize, remaining: usize) -> String
     )
 }
 
+#[derive(Default)]
+pub struct FetchReplays(BTreeMap<u64, FetchAdvice>);
+
+enum FetchAdvice {
+    Media,
+    Preview(dekopon_shell::limits::AssetPreview),
+}
+
+impl FetchReplays {
+    pub fn renumber(
+        &self,
+        captured: &mut CapturedTurn,
+        ids: &std::collections::HashMap<u64, u64>,
+        cap: usize,
+        strategy: &dekopon_core::tool_output::Strategy,
+    ) {
+        use crate::memory::{Kept, Tool};
+
+        for item in &mut captured.original {
+            if let Item::Exchange(exchange) = item
+                && exchange.call.tool == Tool::FetchChatAsset
+                && let Ok(old) = asset_argument(ASSET_TOOL_NAME, exchange.call.arguments.text())
+                && let Some(&id) = ids.get(&old)
+            {
+                exchange.call.arguments = Kept::new(&json!({"id": id}).to_string(), usize::MAX);
+                let text = match exchange.result.outcome {
+                    RecordedOutcome::Exit(0) => match self.0.get(&old) {
+                        Some(FetchAdvice::Media) => {
+                            dekopon_model::model::history::refetch_notice(id)
+                        }
+                        Some(FetchAdvice::Preview(preview)) => preview.render(id),
+                        None => continue,
+                    },
+                    RecordedOutcome::Refused
+                    | RecordedOutcome::Failed
+                    | RecordedOutcome::Exit(_) => continue,
+                };
+                exchange.result.text = Kept::tool_result(&text, cap, strategy);
+            }
+        }
+    }
+}
+
 enum AssetResult {
     OverLimit,
     Text(RecordedOutcome),
@@ -3067,6 +3119,7 @@ enum AssetResult {
 struct AssetFetch<'a, R: ?Sized> {
     source: &'a dyn AssetSource,
     runtime: &'a R,
+    replays: Option<&'a mut FetchReplays>,
 }
 
 fn asset_refused(span: &tracing::Span, id: u64, reason: &str) {
@@ -3085,7 +3138,11 @@ fn asset_refused(span: &tracing::Span, id: u64, reason: &str) {
 fn fetch_asset_into(
     messages: &mut Vec<ModelMessage>,
     pending_media: &[ModelMessage],
-    AssetFetch { source, runtime }: AssetFetch<'_, impl ScriptRuntime + ?Sized>,
+    AssetFetch {
+        source,
+        runtime,
+        replays,
+    }: AssetFetch<'_, impl ScriptRuntime + ?Sized>,
     call: &ModelToolCall,
     span: &tracing::Span,
     asset_bytes: &mut AssetBytes,
@@ -3103,22 +3160,21 @@ fn fetch_asset_into(
             return Ok(AssetResult::Text(RecordedOutcome::Refused));
         }
     };
-    let (text, truncated) = if is_textual(&asset.mime) {
+    let (text, preview) = if is_textual(&asset.mime) {
         match textual_asset(
             &asset,
             id,
             &runtime.tool_output(),
             runtime.asset_cat_available(),
         ) {
-            Ok(Textual::Whole(text)) => (Some(text), false),
-            Ok(Textual::Truncated(text)) => (Some(text), true),
+            Ok((text, preview)) => (Some(text), preview),
             Err(error) => {
                 messages.push(ModelMessage::tool(call.id.clone(), error.to_string()));
                 return Ok(AssetResult::Text(RecordedOutcome::Failed));
             }
         }
     } else {
-        (None, false)
+        (None, None)
     };
     let bytes = text.as_ref().map_or(asset.data.len(), String::len);
     let remaining =
@@ -3142,13 +3198,19 @@ fn fetch_asset_into(
             asset.id = id,
             asset.mime = asset.mime.as_str(),
             asset.bytes = asset.data.len(),
-            asset.truncated = truncated,
+            asset.truncated = preview.is_some(),
         },
         "agent.asset.fetched"
     );
     if let Some(text) = text {
+        if let (Some(replays), Some(preview)) = (replays, preview) {
+            replays.0.insert(id, FetchAdvice::Preview(preview));
+        }
         messages.push(ModelMessage::tool(call.id.clone(), text));
         return Ok(AssetResult::Text(RecordedOutcome::Exit(0)));
+    }
+    if let Some(replays) = replays {
+        replays.0.insert(id, FetchAdvice::Media);
     }
     messages.push(ModelMessage::tool(
         call.id.clone(),
@@ -3327,26 +3389,17 @@ fn hear(
     }
 }
 
-enum Textual {
-    Whole(String),
-    Truncated(String),
-}
-
 fn textual_asset(
     asset: &FetchedAsset,
     id: u64,
     strategy: &dekopon_core::tool_output::Strategy,
     readable: bool,
-) -> Result<Textual, dekopon_model::asset::BlobError> {
+) -> Result<(String, Option<dekopon_shell::limits::AssetPreview>), dekopon_model::asset::BlobError>
+{
     let blob = asset.data.pin()?;
     let mut capture = dekopon_shell::limits::AssetText::new(strategy);
     crate::attachment::copy_decoded(&blob, asset.encoding, &mut capture)?;
-    let (text, cut) = capture.finish(id, readable);
-    Ok(if cut {
-        Textual::Truncated(text)
-    } else {
-        Textual::Whole(text)
-    })
+    Ok(capture.finish(id, readable))
 }
 
 fn asset_argument(tool: &str, arguments: &str) -> Result<u64, PromptError> {

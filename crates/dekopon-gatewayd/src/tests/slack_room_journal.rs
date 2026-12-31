@@ -615,7 +615,10 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     let stranger_id = "1700000000.000004";
     let mut stranger = room_message("u3", stranger_id, stranger_id, "Jetty");
     stranger.text.push_str("\nPRIVATE-PREVIEW");
-    stranger.slack_room_text = Some(crate::transport::SlackRoomText::WithPreview("Jetty".into()));
+    stranger.slack_room_text = Some(crate::transport::SlackRoomText::WithPreview {
+        authored: "Jetty".into(),
+        uploads: 0,
+    });
     stranger.assets = vec![pending("PRIVATE-FILE", "text/plain", 10)];
     let quoted = "[gateway: untagged room post from u3, not registered here]\n\"Jetty\"";
     stranger.message_id = MessageId::Follow(stranger_id.into(), invitation);
@@ -3757,10 +3760,8 @@ async fn a_private_thread_on_a_journal_route_is_a_room_only_when_invited_or_foll
 async fn private_channel_message(
     generation: &crate::gateway::CurrentGeneration,
     ts: &str,
-    root: Option<&str>,
-    text: &str,
+    mut event: Value,
 ) -> InboundMessage {
-    let mut event = channel_message("u9xyz", ts, root, text);
     event["channel"] = json!("g0123abc");
     event["channel_type"] = json!("group");
     let socket = spawn_socket_mock(vec![events_envelope(ts, event)]);
@@ -3812,6 +3813,7 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
         turns.extend([
             answer("Noted PINEAPPLE."),
             fetch_asset_call(1001),
+            tool_call("preview", "fetch_chat_asset", json!({"id":1002})),
             answer("PINEAPPLE."),
         ]);
         let mut room = SharedRoom::new(
@@ -3827,33 +3829,47 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
         generation.set_follow(Some(follow_nobody_yet(&mut room.runner)));
         let uploads = Uploads::new(&[("photo.png", PHOTO)]);
         room.serve(Arc::<Uploads>::clone(&uploads));
-        let mut root = private_channel_message(
-            &generation,
+        let mut event = channel_message(
+            "u9xyz",
             ROOT,
             None,
             "<@u0botbot> remember PINEAPPLE and follow along",
-        )
-        .await;
+        );
+        let file = |name: &str| {
+            json!({"name": name, "id": format!("F-{name}"),
+            "url_private": format!("https://files.slack.com/f/{name}"),
+            "mimetype": "image/png", "size": PHOTO.len()})
+        };
+        event["files"] = json!([file("photo.png")]);
+        if fetch {
+            event["attachments"] = json!([{"is_msg_unfurl": true, "is_share": true,
+                "text": "PRIVATE-TITLE", "files": [file("private.png")]}]);
+        }
+        let mut root = private_channel_message(&generation, ROOT, event).await;
         assert!(!root.slack_private_follow);
-        let mut preview = root.clone();
-        preview.text = "[quoted Slack forward]\nPRIVATE-TITLE\n[/quoted Slack forward]".into();
-        root.absorb(preview);
-        root.assets = vec![pending("photo.png", "image/png", PHOTO.len() as u64)];
+        if !fetch {
+            let mut preview = root.clone();
+            preview.text = "[quoted Slack forward]\nPRIVATE-TITLE\n[/quoted Slack forward]".into();
+            preview.assets = vec![pending("private.png", "image/png", PHOTO.len() as u64)];
+            root.absorb(preview);
+        }
         room.turn(root).await;
         let models = &room.models;
         assert!(joined(&models.prompt(0)).contains("PRIVATE-TITLE"));
+        assert!(joined(&models.prompt(0)).contains("private.png"));
         assert_eq!(uploads.fetches.load(Ordering::SeqCst), usize::from(fetch));
         if fetch {
             assert_picture(models, 1, 1, PHOTO);
         }
         let next = models.requests();
-        let reply = private_channel_message(
-            &generation,
-            "1700000000.000002",
+        let ts = "1700000000.000002";
+        let event = channel_message(
+            "u9xyz",
+            ts,
             Some(ROOT),
             "<@u0botbot> which fruit did I name?",
-        )
-        .await;
+        );
+        let reply = private_channel_message(&generation, ts, event).await;
         room.turn(reply).await;
         let prompt = models.prompt(next);
         assert_eq!(listed(&prompt), [1001]);
@@ -3862,28 +3878,10 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
                 "tool".into(),
                 dekopon_model::model::history::refetch_notice(1001)
             )));
-            let prompts = models.prompts.lock();
-            let arguments = prompts[next]
-                .iter()
-                .find_map(|message| {
-                    if let ModelMessage::Journal {
-                        message: dekopon_model::replay::ReplayMessage::Assistant { calls, .. },
-                    } = message
-                    {
-                        calls
-                            .iter()
-                            .find(|call| call.name == "fetch_chat_asset")
-                            .map(|call| text_of(&call.arguments))
-                    } else {
-                        None
-                    }
-                })
-                .unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&arguments).unwrap(),
-                json!({"id":1001})
-            );
+            assert_eq!(replayed_fetch(models, next), json!({"id": 1001}));
         }
+        assert!(!joined(&prompt).contains("private.png"));
+        assert!(tool_message(models, next + 2).contains("There is no chat-asset:1002"));
         assert_picture(models, next + 1, 1001, PHOTO);
         assert_eq!(
             uploads.fetches.load(Ordering::SeqCst),
@@ -3918,6 +3916,120 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
             "{prompt:?}"
         );
     }
+}
+
+fn replayed_fetch(models: &ModelScript, request: usize) -> Value {
+    let prompts = models.prompts.lock();
+    let arguments = prompts[request]
+        .iter()
+        .find_map(|message| {
+            if let ModelMessage::Journal {
+                message: dekopon_model::replay::ReplayMessage::Assistant { calls, .. },
+            } = message
+            {
+                calls
+                    .iter()
+                    .find(|call| call.name == "fetch_chat_asset")
+                    .map(|call| text_of(&call.arguments))
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    serde_json::from_str(&arguments).unwrap()
+}
+
+async fn replay_opening_fetch(
+    mime: &str,
+    bytes: &'static [u8],
+    route: crate::routes::BoundRoute,
+) -> (Value, String) {
+    let mut room = SharedRoom::new(
+        route,
+        vec![
+            plain_response(ResponseEnvelope::chat_capabilities(
+                vec![capability(STAY), capability("asset.cat")],
+                vec!["follow".into(), "asset".into()],
+                BTreeMap::new(),
+                Some("alice".parse().unwrap()),
+            )),
+            plain_response(invoked(STAY, json!({}))),
+            plain_response(ResponseEnvelope::invocation(
+                record_success(),
+                vec![],
+                vec![],
+                vec![],
+            )),
+            bob(),
+        ],
+        vec![
+            tool_call("opening", "fetch_chat_asset", json!({"id":"chat-asset:1"})),
+            script_call("follow stay"),
+            answer("following"),
+            answer("again"),
+        ],
+    )
+    .await;
+    follow_nobody_yet(&mut room.runner);
+    room.serve(Uploads::new(&[("upload", bytes)]));
+    let mut first = said("u1", ROOT, ROOT, "look");
+    first.conversation.kind = ConversationKind::Thread;
+    first.assets = vec![pending("upload", mime, bytes.len() as u64)];
+    room.turn(first).await;
+    let mut next = said("u2", "1700000000.000002", ROOT, "again");
+    next.conversation.kind = ConversationKind::Thread;
+    room.turn(next).await;
+    let prompt = room.models.prompt(3);
+    assert_eq!(listed(&prompt), [1001]);
+    let result = prompt
+        .into_iter()
+        .find(|(role, _)| role == "tool")
+        .unwrap()
+        .1;
+    (replayed_fetch(&room.models, 3), result)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_text_fetch_renumbers_read_advice_without_rewriting_file_contents() {
+    use dekopon_core::tool_output::{Form, Unit};
+    let mut route = private_image_route("dev");
+    let strategy = Arc::make_mut(&mut route.tool_output);
+    strategy.budget = [(Unit::Bytes, 48)].into();
+    strategy.keep.head = [(Unit::Bytes, 32)].into();
+    strategy.keep.tail = [(Unit::Bytes, 16)].into();
+    strategy.text.header = Some(Form::Conditional {
+        whole: "Read {path}".into(),
+        otherwise: "No reader".into(),
+    });
+    let (call, result) = replay_opening_fetch(
+        "text/plain",
+        b"literal chat-asset:1 in the log\nmore data that will be cut here\nend chat-asset:1",
+        route,
+    )
+    .await;
+    assert_eq!(call, json!({"id": 1001}));
+    assert!(
+        result.starts_with("Read chat-asset:1001\nliteral chat-asset:1"),
+        "{result}"
+    );
+    assert!(
+        result.contains("end chat-asset:1\n[incomplete:"),
+        "{result}"
+    );
+    assert!(result.ends_with("the whole output is in chat-asset:1001; read it with asset cat chat-asset:1001 | head or asset cat chat-asset:1001 | tail]"), "{result}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_image_fetch_uses_the_room_number_before_capture_shortens_its_notice() {
+    let mut route = private_image_route("dev");
+    route.memory_knobs.as_mut().unwrap().capture_max_item_bytes = 80;
+    let notice = dekopon_model::model::history::refetch_notice(1001);
+    let expected = dekopon_shell::context_slice(&route.tool_output, &notice, 80);
+    let (call, result) = replay_opening_fetch("image/png", PHOTO, route).await;
+    assert_eq!(call, json!({"id": 1001}));
+    assert!(result.starts_with("chat-asset:1001 "), "{result}");
+    assert!(result.len() < notice.len());
+    assert_eq!(result, expected);
 }
 
 fn private_image_route(transport: &str) -> crate::routes::BoundRoute {
@@ -4349,7 +4461,10 @@ fn quoting_post(user: &str, id: &str, root: &str, typed: &str) -> InboundMessage
     let mut inbound = room_message(user, id, root, typed);
     inbound.conversation.kind = ConversationKind::Thread;
     inbound.text = format!("{typed}\n[quoted Slack forward]\nQUOTED-TEXT\n[/quoted Slack forward]");
-    inbound.slack_room_text = Some(crate::transport::SlackRoomText::WithPreview(typed.into()));
+    inbound.slack_room_text = Some(crate::transport::SlackRoomText::WithPreview {
+        authored: typed.into(),
+        uploads: 0,
+    });
     inbound
 }
 

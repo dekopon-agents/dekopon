@@ -26,6 +26,19 @@ impl Kept {
         }
     }
 
+    pub(crate) fn tool_result(
+        text: &str,
+        cap: usize,
+        strategy: &dekopon_core::tool_output::Strategy,
+    ) -> Self {
+        Self {
+            text: dekopon_shell::FailedCommands::shorten_result(text, cap, |body, room| {
+                dekopon_shell::context_slice(strategy, body, room)
+            }),
+            original_bytes: text.len() as u64,
+        }
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -422,18 +435,14 @@ impl RecordBuilder {
         outcome: Outcome,
         receipt: Option<dekopon_core::spool::Receipt>,
     ) -> ToolResult {
-        let shorten = |text: &str| {
-            dekopon_shell::FailedCommands::shorten_result(text, self.cap, |body, room| {
-                dekopon_shell::context_slice(&self.tool_output, body, room)
-            })
-        };
+        let shorten = |text: &str| Kept::tool_result(text, self.cap, &self.tool_output);
         let (text, receipt) = match (receipt, outcome) {
             (Some(receipt), Outcome::Exit(code)) => {
                 let suffix = format!("\n{receipt}\n[exit code: {code}]");
                 if original.len() + suffix.len() <= self.cap {
                     (Kept::new(original, self.cap), Some(receipt))
                 } else {
-                    let mut shown = shorten(&format!("{original}{suffix}"));
+                    let mut shown = shorten(&format!("{original}{suffix}")).text;
                     let marker = if shown.ends_with(&suffix) {
                         shown.truncate(shown.len() - suffix.len());
                         Some(receipt)
@@ -449,13 +458,7 @@ impl RecordBuilder {
                     )
                 }
             }
-            (receipt, _) => (
-                Kept {
-                    text: shorten(original),
-                    original_bytes: original.len() as u64,
-                },
-                receipt,
-            ),
+            (receipt, _) => (shorten(original), receipt),
         };
         ToolResult {
             outcome,

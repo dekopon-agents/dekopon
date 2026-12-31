@@ -68,7 +68,7 @@ pub(super) fn unregistered(message: &InboundMessage, cap: usize) -> String {
     );
     let (text, files) = match &message.slack_room_text {
         Some(SlackRoomText::Authored(text)) => (text, message.assets.as_slice()),
-        Some(SlackRoomText::WithPreview(text)) => (text, &[][..]),
+        Some(SlackRoomText::WithPreview { authored, .. }) => (authored, &[][..]),
         None => return String::new(),
     };
     let Some(kept) = quotes::prefix(
@@ -369,9 +369,14 @@ async fn record_message(
         ),
         None => (None, None, Vec::new()),
     };
-    let mut captured = turn.unwrap_or_else(|| CapturedTurn {
-        model: route_model_key(&route.model),
-        original: posts.around((&source.message_id, text), memories, previews, cap),
+    let (mut captured, fetch_replays) = turn.unwrap_or_else(|| {
+        (
+            CapturedTurn {
+                model: route_model_key(&route.model),
+                original: posts.around((&source.message_id, text), memories, previews, cap),
+            },
+            FetchReplays::default(),
+        )
     });
     captured
         .original
@@ -392,6 +397,8 @@ async fn record_message(
         opening: room.as_ref().map(|seed| OpeningFiles {
             access: seed.assets.clone(),
             files,
+            fetch_replays,
+            strategy: Arc::clone(&route.tool_output),
             cap,
         }),
         audience: Audience::SlackRoom(GrantDigest::of(&[])),
@@ -405,6 +412,8 @@ async fn record_message(
 pub(super) struct OpeningFiles {
     access: AssetAccess,
     files: Vec<asset::AssetRef>,
+    fetch_replays: FetchReplays,
+    strategy: Arc<dekopon_core::tool_output::Strategy>,
     cap: usize,
 }
 
@@ -415,9 +424,6 @@ impl OpeningFiles {
         prior: &mut journal::Recalled,
         captured: &mut CapturedTurn,
     ) {
-        use dekopon_agent::memory::Tool;
-        use dekopon_model::model::history::refetch_notice;
-
         let now = Instant::now();
         store.restore(
             &self.access,
@@ -443,21 +449,9 @@ impl OpeningFiles {
         let registered = store.assets_for_access(&self.access, pending, now);
         prior.assets = registered.inventory;
         prior.next_asset_id = self.access.next_asset_id();
-        let notices: HashMap<_, _> = original
-            .into_iter()
-            .map(refetch_notice)
-            .zip(registered.arrived)
-            .collect();
-        for item in &mut captured.original {
-            if let Item::Exchange(exchange) = item
-                && exchange.call.tool == Tool::FetchChatAsset
-                && let Some(&id) = notices.get(exchange.result.text.text())
-            {
-                exchange.call.arguments =
-                    Kept::new(&serde_json::json!({"id": id}).to_string(), usize::MAX);
-                exchange.result.text = Kept::new(&refetch_notice(id), self.cap);
-            }
-        }
+        let ids = original.into_iter().zip(registered.arrived).collect();
+        self.fetch_replays
+            .renumber(captured, &ids, self.cap, &self.strategy);
     }
 }
 

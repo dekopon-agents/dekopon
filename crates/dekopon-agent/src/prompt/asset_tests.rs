@@ -13,8 +13,8 @@ use crate::memory::Outcome;
 
 use super::{
     ASSET_TOOL_NAME, AssetSource, AudioAsset, FetchedAsset, FixedAssets, LISTEN_TOOL_NAME,
-    Listener, PromptError, RecordingRuntime, ScriptedModel, SessionInputs, Textual, answer,
-    asset_argument, exchanges, limits, run_prompt_session, script_call, text_asset, textual_asset,
+    Listener, PromptError, RecordingRuntime, ScriptedModel, SessionInputs, answer, asset_argument,
+    exchanges, limits, run_prompt_session, script_call, text_asset, textual_asset,
 };
 
 fn asset_call(id: u64) -> AssistantTurn {
@@ -631,8 +631,7 @@ fn a_base64_text_asset_counts_and_shows_decoded_bytes() {
     use dekopon_core::base64::{Engine as _, STANDARD};
     let mut document = text_asset(&STANDARD.encode("line\n".repeat(10000)));
     document.encoding = dekopon_broker_protocol::AssetEncoding::Base64;
-    let Textual::Truncated(text) = textual_asset(&document, 2, &Default::default(), true).unwrap()
-    else {
+    let (text, Some(_)) = textual_asset(&document, 2, &Default::default(), true).unwrap() else {
         panic!("uncut")
     };
     assert!(text.contains("Total output lines: 10000\nline\n"));
@@ -644,9 +643,7 @@ fn repeated_text_fetches_keep_only_the_route_window_and_name_the_available_reade
     let document = text_asset(&"z".repeat(1_000_000));
     let strategies = dekopon_core::tool_output::builtins();
     for (name, expected) in [("pi", 51_200), ("claude", 2_000), ("codex", 40_000)] {
-        let Textual::Truncated(text) =
-            textual_asset(&document, 3, &strategies[name], true).unwrap()
-        else {
+        let (text, Some(_)) = textual_asset(&document, 3, &strategies[name], true).unwrap() else {
             panic!("uncut")
         };
         assert_eq!(text.matches('z').count(), expected);

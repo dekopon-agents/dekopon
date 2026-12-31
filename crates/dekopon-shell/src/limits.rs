@@ -545,24 +545,41 @@ impl AssetText {
         Self(Capture::new(Arc::new(strategy)))
     }
 
-    pub fn finish(self, id: u64, readable: bool) -> (String, bool) {
+    pub fn finish(self, id: u64, readable: bool) -> (String, Option<AssetPreview>) {
         let capture = self.0;
-        if capture.bound.is_none() {
-            return (String::from_utf8_lossy(&capture.head).into_owned(), false);
-        }
+        let Some(bound) = capture.bound else {
+            return (String::from_utf8_lossy(&capture.head).into_owned(), None);
+        };
+        let preview = AssetPreview {
+            window: capture.window(bound),
+            bytes: capture.total.bytes,
+            lines: capture.total.lines(),
+            readable,
+        };
+        (preview.render(id), Some(preview))
+    }
+}
+
+pub struct AssetPreview {
+    window: Window,
+    bytes: u64,
+    lines: u64,
+    readable: bool,
+}
+
+impl AssetPreview {
+    pub fn render(&self, id: u64) -> String {
         let path = format!("chat-asset:{id}");
-        let preview = capture.render(readable.then_some(&path));
-        let read = if readable {
+        let preview = self.window.render(self.readable.then_some(&path));
+        let read = if self.readable {
             format!("read it with asset cat {path} | head or asset cat {path} | tail")
         } else {
             "asset cat is unavailable".to_owned()
         };
-        let text = format!(
+        format!(
             "{preview}\n[incomplete: {} bytes, {} lines; the whole output is in {path}; {read}]",
-            capture.total.bytes,
-            capture.total.lines()
-        );
-        (text, true)
+            self.bytes, self.lines
+        )
     }
 }
 

@@ -99,13 +99,13 @@ impl Arrival {
 #[derive(Clone, Debug)]
 pub(crate) enum SlackRoomText {
     Authored(String),
-    WithPreview(String),
+    WithPreview { authored: String, uploads: usize },
 }
 
 impl SlackRoomText {
     pub(crate) fn authored(&self) -> &str {
         match self {
-            Self::Authored(text) | Self::WithPreview(text) => text,
+            Self::Authored(text) | Self::WithPreview { authored: text, .. } => text,
         }
     }
 }
@@ -233,7 +233,10 @@ impl InboundMessage {
         self.text = bound_inbound(&format!("{}\n{}", self.text, late.text));
         self.control_text = Some(control);
         if let Some(SlackRoomText::Authored(text)) = &mut self.slack_room_text {
-            self.slack_room_text = Some(SlackRoomText::WithPreview(std::mem::take(text)));
+            self.slack_room_text = Some(SlackRoomText::WithPreview {
+                authored: std::mem::take(text),
+                uploads: self.assets.len(),
+            });
         }
         self.assets.extend(late.assets);
     }

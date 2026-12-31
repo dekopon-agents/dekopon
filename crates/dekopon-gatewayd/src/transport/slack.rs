@@ -849,7 +849,7 @@ impl SlackTransport {
             slack_room_text: (kind == ConversationKind::GroupDirectMessage
                 || posted_in == SlackChannelKind::PrivateChannel)
                 .then(|| match projection.before_preview {
-                    Some(authored) => SlackRoomText::WithPreview(authored),
+                    Some(preview) => preview,
                     None => SlackRoomText::Authored(projection.text.clone()),
                 }),
             text: projection.text,
@@ -3792,7 +3792,7 @@ impl OwnedThreads {
 }
 
 struct SlackProjection {
-    before_preview: Option<String>,
+    before_preview: Option<SlackRoomText>,
     text: String,
     control: String,
     assets: Vec<PendingAsset>,
@@ -3839,7 +3839,10 @@ fn project_message(message: &Value, raw: &str) -> SlackProjection {
     let mut assets = pending_assets(&message["files"]);
     let mut file_count = message["files"].as_array().map_or(0, Vec::len);
     let before_preview = forward_attachment(message).map(|forward| {
-        let authored = bound_inbound(&text);
+        let authored = SlackRoomText::WithPreview {
+            authored: bound_inbound(&text),
+            uploads: assets.len(),
+        };
         file_count += quote_forward(forward, &mut text, &mut control, &mut assets);
         authored
     });
@@ -3868,7 +3871,9 @@ impl SlackRoomText {
     pub(crate) fn preview_visible(&self, prompt: &str) -> bool {
         match self {
             Self::Authored(_) => false,
-            Self::WithPreview(authored) => prompt.contains(&format!("{authored}{FORWARD_OPENING}")),
+            Self::WithPreview { authored, .. } => {
+                prompt.contains(&format!("{authored}{FORWARD_OPENING}"))
+            }
         }
     }
 }
@@ -8081,7 +8086,7 @@ mod driver_tests {
             .unwrap();
         assert!(message.text.contains("quoted from another conversation"));
         assert!(
-            matches!(message.slack_room_text, Some(super::SlackRoomText::WithPreview(ref text)) if text == "Look & compare")
+            matches!(message.slack_room_text, Some(super::SlackRoomText::WithPreview { authored: ref text, uploads: 0 }) if text == "Look & compare")
         );
         assert_eq!(message.assets.len(), 1);
     }

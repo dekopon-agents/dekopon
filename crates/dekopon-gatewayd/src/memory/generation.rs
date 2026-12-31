@@ -40,7 +40,7 @@ pub(crate) struct Deferred {
     pub pins: Vec<(TurnId, PinLine)>,
     pub choice: Option<(TurnId, ChoiceLine)>,
     pub record: Option<PostReply>,
-    pub opening: Option<CapturedTurn>,
+    pub opening: Option<(CapturedTurn, dekopon_agent::prompt::FetchReplays)>,
     pub opening_files: Vec<crate::asset::AssetRef>,
     pub memories: Option<String>,
 }

@@ -11,10 +11,10 @@ use dekopon_agent::{
     attachment::{ChatAssetInputs, FilesOutcome, PostService, ReplyAttachments},
     meta::{AgentConfigView, MemoryConfigView, MemoryLevelView, SessionConfigView, SkillView},
     prompt::{
-        ArrivalSource, CancellationProbe, ConversationTurn, Handoff, History, Limit, Listener,
-        MemoryFact, MemoryNotice, ModelUsageObserver, OmissionReason, PromptError, ReplaySource,
-        ReplyDisposition, Seal, SessionInputs, Shown, ThreadReader, ThreadRoot, line_under,
-        run_prompt_session,
+        ArrivalSource, CancellationProbe, ConversationTurn, FetchReplays, Handoff, History, Limit,
+        Listener, MemoryFact, MemoryNotice, ModelUsageObserver, OmissionReason, PromptError,
+        ReplaySource, ReplyDisposition, Seal, SessionInputs, Shown, ThreadReader, ThreadRoot,
+        line_under, run_prompt_session,
     },
     receipt::ReadReceipt,
 };
@@ -3812,6 +3812,7 @@ struct Turn {
     step: usize,
     outcome: Result<dekopon_agent::prompt::PromptOutcome, SessionError>,
     captured: Option<dekopon_agent::prompt::CapturedTurn>,
+    fetch_replays: FetchReplays,
     request: Option<String>,
     images: Vec<dekopon_agent::attachment::GeneratedImage>,
     commit: Option<Commit>,
@@ -3836,6 +3837,7 @@ impl Turn {
             step: 0,
             outcome,
             captured: None,
+            fetch_replays: FetchReplays::default(),
             request: Some(request),
             images: Vec::new(),
             commit: None,
@@ -5870,6 +5872,11 @@ async fn session_turn(
         });
     if journaled && opens.is_some() {
         deferred.opening_files = registered.inventory;
+        if let Some(crate::transport::SlackRoomText::WithPreview { uploads, .. }) =
+            &message.slack_room_text
+        {
+            deferred.opening_files.truncate(*uploads);
+        }
     }
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
@@ -6247,6 +6254,7 @@ async fn session_turn(
         .as_ref()
         .and_then(|store| crate::wake::store::NewsAdmission::for_message(store, message, offer));
     let summary_plan = crate::memory::generation::plan(route, model_claim.as_ref());
+    let opening_uploads = !deferred.opening_files.is_empty();
     let run = move || {
         let _probe_run = probe_run;
         tracing::dispatcher::with_default(&subscriber, || {
@@ -6553,6 +6561,10 @@ async fn session_turn(
                 .with_observer(Some(SessionSteers::observer(&session_steers, history)))
                 .with_script_notes(script_notes.as_deref())
                 .with_progress(Arc::clone(&progress_sink));
+            let mut fetch_replays = FetchReplays::default();
+            if opening_uploads {
+                inputs = inputs.with_fetch_replays(&mut fetch_replays);
+            }
             if card_route {
                 inputs = inputs.with_stable_instruction_prefix(live_instruction);
             }
@@ -6692,6 +6704,7 @@ async fn session_turn(
                 step,
                 outcome,
                 captured,
+                fetch_replays,
                 request: None,
                 images,
                 commit,
@@ -6737,6 +6750,7 @@ async fn session_turn(
         step,
         outcome,
         captured,
+        fetch_replays,
         request,
         images,
         commit,
@@ -6978,7 +6992,7 @@ async fn session_turn(
                         deferred.memories.as_deref(),
                     );
                     retain_completed_work(&mut turn, ToolReasoning::Drop);
-                    deferred.opening = Some(turn);
+                    deferred.opening = Some((turn, fetch_replays));
                 }
                 deferred.record = Some(PostReply {
                     key: journal_key.clone(),
