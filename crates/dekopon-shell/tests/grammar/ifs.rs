@@ -139,6 +139,40 @@ fn compare_result_pair(script: &str, reference: &str, diagnostics: Diagnostics) 
 }
 
 #[test]
+fn short_option_values_keep_the_leading_equals_as_in_bash() {
+    for script in [
+        r#"printf 'token=abc\nmode=fast\nfast\n' > f
+v=$(head -n 1 f | cut -d= -f2); echo "token: [$v]"
+grep -c -e=fast f
+printf 'x\ny\n' | nl -s="#,
+        "echo a=b | cut -d= -f1",
+        r#"echo a=b | cut -d"=" -f1"#,
+        "echo a=b | cut -f2 -d=",
+        r"printf 'a=1\n1\n' | grep -oe=.",
+        r"printf 'a=1\n1\n' | grep -ce=1",
+        "echo b | xargs -I= echo a=c",
+        "echo a=b | cut -d '=' -f2",
+        "echo a,b | cut -d, -f2",
+        r"printf 'a=1\n1\n' | grep -e '=1'",
+        r"printf 'a\nb\n' | grep -ea",
+        "echo a=b | awk -F= '{print $2}'",
+        r"printf 'a\nb\nc\n' | head -n2",
+        r"printf 'a==é\r\na=é\nb=2' | grep -c -e==é -e=2",
+        "echo ae=b | grep -eae=b",
+        "echo x-e=1 | grep -e -e=1",
+        "echo x-e=1 | grep -- -e=1",
+        "echo b | xargs -I= echo -I=",
+    ] {
+        compare_result(script, Diagnostics::Compare);
+    }
+    assert_eq!(output("echo a=b | cut --delimiter== -f2"), "b");
+    assert_eq!(output(r"printf 'a\nb\n' | grep --regexp=a"), "a");
+    assert_eq!(output("echo x-e=1 | grep --regexp -e=1"), "x-e=1");
+    assert_eq!(output(r"printf 'a\nb\nc\n' | head --lines=2"), "a\nb");
+    assert_eq!(code("cut -d"), 2);
+}
+
+#[test]
 fn file_input_and_piping_both_streams_match_bash() {
     for script in [
         "sort < f",
@@ -162,6 +196,32 @@ fn file_input_and_piping_both_streams_match_bash() {
             &format!("printf 'b\\na\\n' > f; {script}"),
             Diagnostics::Compare,
         );
+    }
+}
+
+#[test]
+fn later_redirects_leave_earlier_files_created_or_truncated_as_in_bash() {
+    for script in [
+        "echo stale > log; echo hello 2>log |& cat; cat log",
+        "echo stale > log; echo hello 2>log 2>&1 | cat; cat log",
+        "echo stale > a; echo new > a > b; cat a; cat b",
+        "echo hidden > created > /dev/null; cat created",
+    ] {
+        compare_result(script, Diagnostics::Compare);
+    }
+}
+
+#[test]
+fn a_later_redirect_can_log_to_an_earlier_target_as_in_bash() {
+    for command in ["echo body", "{ echo body; }"] {
+        for redirects in [r#"2>>log >"$(pick)" 2>&1"#, r#"2>log >"$(pick)""#] {
+            compare_result(
+                &format!(
+                    "pick() {{ echo selected >>log; echo out; }}; {command} {redirects}; cat log; cat out"
+                ),
+                Diagnostics::Compare,
+            );
+        }
     }
 }
 
@@ -220,6 +280,46 @@ fn a_redirected_pipeline_keeps_output_and_file_errors_in_operand_order_as_in_bas
             }
         }
     }
+}
+
+#[test]
+fn lines_sent_to_stderr_keep_operand_order_in_a_combined_pipeline_as_in_bash() {
+    for (name, args) in [("grep", "result"), ("head", "-n 1")] {
+        let normalize = format!("sed 's/^{name}: .*missing.*/missing/'");
+        for operands in ["- missing", "missing -"] {
+            let pipeline = format!("echo result | {name} {args} {operands} >&2");
+            for (open, close) in [("{", "}"), ("f() {", "}; f")] {
+                let enclosing = format!("{open} {pipeline}; {close}");
+                for script in [
+                    format!("{enclosing} 2>&1 | tail -n 1 | {normalize}"),
+                    format!(
+                        "{open} {pipeline}; status=$?; echo status=$status; {close} 2>&1 | {normalize}"
+                    ),
+                    format!("{enclosing} >log 2>&1; {normalize} log"),
+                    format!("{enclosing} 2>/dev/null | cat"),
+                ] {
+                    compare_result(&script, Diagnostics::Compare);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn lines_sent_to_stderr_share_the_file_errors_budget_across_flushes() {
+    let result = run_with(
+        r"echo result >ok; { echo result | grep result - missing ok >&2; } >log 2>&1;
+          sed 's/^grep: .*missing.*/missing/' log | tr '\n' ':'",
+        Limits {
+            max_output_lines: 2,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+    assert_eq!(
+        result.output,
+        "(standard input):result:missing:... redirected diagnostics truncated ...:"
+    );
 }
 
 #[test]

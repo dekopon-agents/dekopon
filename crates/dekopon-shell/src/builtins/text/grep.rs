@@ -121,15 +121,9 @@ impl GrepConfig {
             (false, true) => Matcher::Fixed,
             (false, false) => Matcher::Basic,
         };
-        let context = count("context")?.unwrap_or(0);
-        let common = matches.index_of("context");
-        let side = |id: &'static str| -> Result<usize, CommandFailure> {
-            Ok(if matches.index_of(id) > common {
-                count(id)?.unwrap_or(0)
-            } else {
-                context
-            })
-        };
+        let context = count("context")?;
+        let before = count("before")?.or(context);
+        let after = count("after")?.or(context);
         Ok((
             Self {
                 mode: if matches.get_flag("quiet") {
@@ -141,12 +135,9 @@ impl GrepConfig {
                 } else {
                     GrepMode::Lines
                 },
-                before: side("before")?,
-                after: side("after")?,
-                context: if ["after", "before", "context"]
-                    .iter()
-                    .any(|id| matches.contains_id(id))
-                {
+                before: before.unwrap_or(0),
+                after: after.unwrap_or(0),
+                context: if before.is_some() || after.is_some() {
                     ContextFlag::Given
                 } else {
                     ContextFlag::Absent

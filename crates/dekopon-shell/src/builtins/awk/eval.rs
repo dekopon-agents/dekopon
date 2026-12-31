@@ -9,7 +9,7 @@ use super::{AwkError, Compiled, RunError, RuntimeError, RuntimeKind, compile_reg
 use crate::builtins::text::Regex;
 use crate::{builtins::CommandFailure, limits::Budget};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Text(Arc<String>);
 
 impl Text {
@@ -176,7 +176,12 @@ impl Value {
     }
 }
 
-type Array = BTreeMap<String, Value>;
+struct Element {
+    key_number: Option<f64>,
+    value: Value,
+}
+
+type Array = BTreeMap<Text, Element>;
 
 pub(super) enum Pattern {
     Literal(usize),
@@ -192,7 +197,7 @@ enum Separator {
 enum Place<'a> {
     Variable(&'a str),
     Field(usize),
-    Element(&'a str, Text),
+    Element(&'a str, Value),
 }
 
 #[derive(Debug, PartialEq)]
@@ -299,20 +304,25 @@ impl<'a> Engine<'a> {
         }
         Ok(())
     }
-    fn element(&mut self, name: &str, key: &str) -> &mut Value {
-        self.arrays
+    fn element(&mut self, name: &str, key: &Value) -> Result<&mut Value, AwkError> {
+        let element = self
+            .arrays
             .entry(name.to_owned())
             .or_default()
-            .entry(key.to_owned())
-            .or_insert(Value::Uninit)
+            .entry(key.text(self.budget)?)
+            .or_insert_with(|| Element {
+                key_number: match key {
+                    Value::Num(n) | Value::StrNum(_, n) => Some(*n),
+                    Value::Str(_) | Value::Uninit => None,
+                },
+                value: Value::Uninit,
+            });
+        Ok(&mut element.value)
     }
     fn place<'e>(&mut self, expr: &'e Expr) -> Result<Place<'e>, AwkError> {
         match &expr.kind {
             ExprKind::Variable(name) => Ok(Place::Variable(name)),
-            ExprKind::Array(name, index) => Ok(Place::Element(
-                name,
-                self.expression(index)?.text(self.budget)?,
-            )),
+            ExprKind::Array(name, index) => Ok(Place::Element(name, self.expression(index)?)),
             ExprKind::Field(index) => {
                 let n = self.expression(index)?.number();
                 Ok(Place::Field(self.field_index(n)?))
@@ -334,7 +344,7 @@ impl<'a> Engine<'a> {
     fn get(&mut self, place: &Place<'_>) -> Result<Value, AwkError> {
         match place {
             Place::Variable(name) => Ok(self.get_variable(name)),
-            Place::Element(name, key) => Ok(self.element(name, key.as_str()).clone()),
+            Place::Element(name, key) => Ok(self.element(name, key)?.clone()),
             Place::Field(0) => Ok(self.record.clone()),
             Place::Field(index) => match self.fields.get(index - 1) {
                 Some(value) => Ok(value.clone()),
@@ -346,7 +356,7 @@ impl<'a> Engine<'a> {
         match place {
             Place::Variable(name) => self.set_variable(name, value),
             Place::Element(name, key) => {
-                *self.element(name, key.as_str()) = value;
+                *self.element(name, &key)? = value;
                 Ok(())
             }
             Place::Field(0) => self.set_record(value),
@@ -581,9 +591,7 @@ impl<'a> Engine<'a> {
             ExprKind::In(key, name) => {
                 let key = self.expression(key)?.text(self.budget)?;
                 Ok(Value::Num(f64::from(
-                    self.arrays
-                        .get(name)
-                        .is_some_and(|a| a.contains_key(key.as_str())),
+                    self.arrays.get(name).is_some_and(|a| a.contains_key(&key)),
                 )))
             }
             ExprKind::Call(function, args) => self.call(*function, args),
@@ -764,16 +772,17 @@ impl Engine<'_> {
                 let mut keys = Vec::new();
                 if let Some(array) = self.arrays.get(array) {
                     for name in array.keys() {
-                        keys.push(Text::new(name, self.budget)?);
+                        self.budget.check_deadline()?;
+                        keys.push(name.clone());
                     }
                 }
                 for name in keys {
-                    if self
-                        .arrays
-                        .get(array)
-                        .is_some_and(|a| a.contains_key(name.as_str()))
-                    {
-                        self.set_variable(key, Value::Str(name))?;
+                    if let Some(element) = self.arrays.get(array).and_then(|a| a.get(&name)) {
+                        let subscript = match element.key_number {
+                            Some(n) => Value::StrNum(name, n),
+                            None => Value::Str(name),
+                        };
+                        self.set_variable(key, subscript)?;
                         match self.statement(body, emit)? {
                             Flow::Normal | Flow::Continue => {}
                             Flow::Break => break,
@@ -800,7 +809,7 @@ impl Engine<'_> {
                 if let Some(array) = self.arrays.get_mut(name) {
                     match key {
                         Some(key) => {
-                            array.remove(key.as_str());
+                            array.remove(&key);
                         }
                         None => array.clear(),
                     }
@@ -1059,8 +1068,7 @@ impl Engine<'_> {
         let fields = self.split(text.as_str(), &separator)?;
         let count = fields.len();
         for (index, field) in fields.into_iter().enumerate() {
-            let key = Value::Num((index + 1) as f64).text(self.budget)?;
-            *self.element(name, key.as_str()) = field;
+            *self.element(name, &Value::Num((index + 1) as f64))? = field;
         }
         Ok(Value::Num(count as f64))
     }

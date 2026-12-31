@@ -2253,28 +2253,37 @@ impl Broker {
             Some(claim) => {
                 let (context, refusal) = self.resolve_context(peer, grant, claim);
                 if let Some(refusal) = refusal {
+                    use dekopon_broker_protocol::{
+                        ComponentFailure, ERROR_AGENT_DENIED, SessionRefusal,
+                    };
+
                     self.report_inspection_refusal(
                         &refusal,
                         peer,
                         claim.subjects.name(),
                         &claim.agent,
                     );
-                    if refusal.reason == CONSOLE_REAL_SCOPE_REASON {
-                        return (
+                    let result = match refusal.session {
+                        SessionRefusal::AgentDenied { .. } => Ok(CommandRunOutcome::Failed {
+                            error: ComponentFailure {
+                                code: ERROR_AGENT_DENIED.to_owned(),
+                                message: "This chat can no longer use this agent. Nothing ran. A different command won't help. Ask the operator to check access.".to_owned(),
+                            },
+                        }),
+                        SessionRefusal::Other if refusal.reason == CONSOLE_REAL_SCOPE_REASON => {
                             Ok(CommandRunOutcome::Rendered {
                                 stdout: String::new(),
                                 stderr: format!("{CONSOLE_REAL_SCOPE_REFUSAL}\n"),
                                 status: 2,
-                            }),
-                            SpanOutcome::RefusedByPolicy,
-                        );
-                    }
-                    return (
-                        Err(BrokerHostError::UnknownCommandWord {
-                            word: word.to_owned(),
-                        }),
-                        SpanOutcome::RefusedByPolicy,
-                    );
+                            })
+                        }
+                        SessionRefusal::UnmappedSubject | SessionRefusal::Other => {
+                            Err(BrokerHostError::UnknownCommandWord {
+                                word: word.to_owned(),
+                            })
+                        }
+                    };
+                    return (result, SpanOutcome::RefusedByPolicy);
                 }
                 Some((context, claim))
             }
@@ -3027,7 +3036,8 @@ impl Broker {
                     Some(DenyingPrincipal::Space) => false,
                     Some(DenyingPrincipal::Asker | DenyingPrincipal::Both) | None => true,
                 };
-            let mut refusal = decided_refusal(decision, "agent-denied");
+            let mut refusal =
+                decided_refusal(decision, dekopon_broker_protocol::ERROR_AGENT_DENIED);
             if named_denial {
                 refusal.session = dekopon_broker_protocol::SessionRefusal::AgentDenied {
                     principal: context.principal().clone(),

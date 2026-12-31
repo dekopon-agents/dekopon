@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::{cell::Cell, collections::BTreeSet};
 
 use crate::interp::telemetry::StageObservation;
 use dekopon_process::pipe::{PipeReader, ReadOutcome};
@@ -13,14 +13,14 @@ use hifijson::{
     value::{Value, parse_bounded},
 };
 use jaq_core::{
-    Compiler, Ctx, Exn, Vars, data,
+    Bind, Compiler, Ctx, Exn, Native, ValT, Vars, data,
     load::{
         self, Arena, File, Loader,
         lex::StrPart,
         parse::{BinaryOp, Def, Pattern, Term},
     },
-    native::{bome, run, v},
-    path::Part,
+    native::{bome, run, unary, v},
+    path::{Opt, Part, Path},
 };
 use jaq_json::{Num, Rc, Val};
 use serde::{
@@ -355,6 +355,57 @@ fn tonumber(value: Val) -> jaq_json::ValR {
     }
 }
 
+fn from_entries(entries: Val) -> jaq_json::ValR {
+    let keys = ["key", "Key", "name"].map(Val::utf8_str);
+    let fallback = Val::utf8_str("Name");
+    let [lower, upper] = ["value", "Value"].map(Val::utf8_str);
+    let mut object = jaq_json::Map::default();
+    for entry in entries.values() {
+        let entry = entry?;
+        let Val::Obj(fields) = entry else {
+            return Err(row_error(
+                &entry,
+                "is not an entry. Use an object with a string key.",
+            ));
+        };
+        let key = keys
+            .iter()
+            .filter_map(|field| fields.get(field))
+            .find(|key| key.as_bool())
+            .or_else(|| fields.get(&fallback))
+            .unwrap_or(&Val::Null);
+        if !matches!(key, Val::TStr(_)) {
+            return Err(row_error(key, "cannot be an object key. Use a string."));
+        }
+        let value = fields.get(&lower).or_else(|| fields.get(&upper));
+        object.insert(key.clone(), value.cloned().unwrap_or(Val::Null));
+    }
+    Ok(Val::obj(object))
+}
+
+fn join(value: Val, separator: Val) -> jaq_json::ValR {
+    let mut result = Val::utf8_str("");
+    for (index, field) in value.values().enumerate() {
+        let mut field = field?;
+        if index != 0 {
+            result = (result + separator.clone())?;
+        }
+        match field {
+            Val::Null => continue,
+            Val::Arr(_) | Val::Obj(_) => {
+                return Err(row_error(
+                    &field,
+                    "cannot be joined. Use an array of scalars.",
+                ));
+            }
+            Val::Num(_) => shorten(&mut field),
+            Val::Bool(_) | Val::TStr(_) | Val::BStr(_) => {}
+        }
+        result = (result + field.into_string())?;
+    }
+    Ok(result)
+}
+
 enum RowFormat {
     Csv,
     Tsv,
@@ -417,8 +468,8 @@ impl RowFormat {
     }
 }
 
-fn row_error(value: &Val, reason: impl std::fmt::Display) -> jaq_json::Error {
-    let kind = match value {
+fn value_kind(value: &Val) -> &'static str {
+    match value {
         Val::Null => "null",
         Val::Bool(_) => "boolean",
         Val::Num(_) => "number",
@@ -426,7 +477,11 @@ fn row_error(value: &Val, reason: impl std::fmt::Display) -> jaq_json::Error {
         Val::BStr(_) => "byte string",
         Val::Arr(_) => "array",
         Val::Obj(_) => "object",
-    };
+    }
+}
+
+fn row_error(value: &Val, reason: impl std::fmt::Display) -> jaq_json::Error {
+    let kind = value_kind(value);
     const PREVIEW_BYTES: usize = 14;
     let mut preview = [0; PREVIEW_BYTES];
     let mut rest = preview.as_mut_slice();
@@ -471,17 +526,30 @@ pub(crate) fn stream(
             jaq_json::funs()
                 .filter(|(name, ..)| *name != "fromjson")
                 .map(|(name, arguments, run)| match name {
+                    "has" => (HAS, arguments, run),
                     "tojson" => (WRITE_JSON, arguments, run),
                     _ => (name, arguments, run),
                 }),
         )
         .chain([
+            update_path(),
+            run((CHECK_INDEX, v(1), |cv| unary(cv, checked_index))),
+            run((CHECK_KEY, v(1), |cv| {
+                unary(cv, |value, key| {
+                    if !matches!(value, Val::Null) {
+                        check_key(&value, &key)?;
+                    }
+                    Ok(key)
+                })
+            })),
             run(("fromjson", v(0), |(_, value)| fromjson(value))),
             run((NEGATIVE_ZERO, v(0), |_| {
                 bome(Ok(Val::Num(Num::Dec(Rc::new("-0".into())))))
             })),
             run((CALCULATED, v(0), |(_, value)| bome(Ok(calculated(value))))),
             run(("tonumber", v(0), |(_, value)| bome(tonumber(value)))),
+            run(("from_entries", v(0), |(_, value)| bome(from_entries(value)))),
+            run(("join", v(1), |cv| unary(cv, join))),
             run(("@tsv", v(0), |(_, value)| {
                 bome(RowFormat::Tsv.format(value))
             })),
@@ -495,8 +563,8 @@ pub(crate) fn stream(
         ]);
 
     let arena = Arena::default();
-    let main = load::parse(&filter, |parser| parser.term()).map(|mut body| {
-        format_numbers(&mut body);
+    let main = filter_term(&filter).map(|mut body| {
+        rewrite(&mut body, &arena, true);
         // Only the loader may call the entry point, or an undefined `_main` would recurse.
         [
             Def {
@@ -512,7 +580,11 @@ pub(crate) fn stream(
         ]
     });
     let code = if main.is_some() { "_main" } else { &filter };
-    let modules = Loader::new(definitions().chain(main.into_iter().flatten()))
+    let library = definitions()?.map(|mut def| {
+        rewrite(&mut def.body, &arena, false);
+        def
+    });
+    let modules = Loader::new(library.chain(main.into_iter().flatten()))
         .load(&arena, File { code, path: () })
         .map_err(|errors| {
             CommandFailure::failed(format!(
@@ -561,10 +633,243 @@ pub(crate) fn stream(
     Ok(())
 }
 
+// A module header would bypass rewriting if we left the whole filter to the loader on parse failure.
+fn filter_term(filter: &str) -> Option<Term<&str>> {
+    use load::{Parser, lex::Token};
+    let tokens = load::Lexer::new(filter).lex().ok()?;
+    let body = match tokens.as_slice() {
+        [Token("module", _), meta, Token(";", _), body @ ..]
+            if Parser::new(std::slice::from_ref(meta))
+                .parse(|p| p.term())
+                .is_ok() =>
+        {
+            body
+        }
+        body => body,
+    };
+    Parser::new(body).parse(|p| p.term()).ok()
+}
+
 const SHORTEN: &str = "_shorten";
 const WRITE_JSON: &str = "_tojson";
+const CHECK_KEY: &str = "!check_key";
+const CHECK_INDEX: &str = "!check_index";
+const UPDATE_PATH: &str = "!update_path";
+const HAS: &str = "!has";
 
-fn definitions<'s>() -> impl Iterator<Item = Def<&'s str>> {
+fn checked_index(value: Val, key: Val) -> jaq_json::ValR {
+    check_key(&value, &key)?;
+    if let Val::Num(Num::Float(_) | Num::Dec(_)) = key
+        && let Some(n) = jaq_std::ValT::as_f64(&key)
+        && n.fract() == 0.0
+        && (isize::MIN as f64..-(isize::MIN as f64)).contains(&n)
+    {
+        return Ok(Val::from(n as isize));
+    }
+    Ok(key)
+}
+
+fn check_key(value: &Val, key: &Val) -> Result<(), jaq_json::Error> {
+    if matches!(value, Val::Obj(_)) && !matches!(key, Val::TStr(_))
+        || matches!(value, Val::Null) && !matches!(key, Val::TStr(_) | Val::Num(_))
+    {
+        return Err(jaq_json::Error::str(format_args!(
+            "Cannot index {} with {}",
+            value_kind(value),
+            value_kind(key)
+        )));
+    }
+    Ok(())
+}
+
+fn update_path() -> jaq_core::native::Fun<data::JustLut<Val>> {
+    (
+        UPDATE_PATH,
+        [Bind::Fun(())].into(),
+        Native::<data::JustLut<Val>>::new(|(mut ctx, input)| {
+            let (path, ctx) = ctx.pop_fun();
+            path.run((ctx, input))
+        })
+        .with_paths(|(mut ctx, input)| {
+            let (path, ctx) = ctx.pop_fun();
+            path.paths((ctx, input))
+        })
+        .with_update(|(mut ctx, input), update| {
+            let (path, ctx) = ctx.pop_fun();
+            // Until jaq and the selector release the input, each append copies the entire container.
+            Box::new(std::iter::once_with(move || {
+                let paths = path
+                    .paths((ctx, (input.clone(), Default::default())))
+                    .map(|item| item.map(|(_, path)| path))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut removals = BTreeSet::new();
+                let multiple = paths.len() > 1;
+                let root = paths.into_iter().try_fold(input, |root, path| {
+                    let keys: Vec<_> = path.iter().take(MAX_DEPTH + 1).collect();
+                    if keys.len() > MAX_DEPTH {
+                        return Err(jaq_json::Error::str(format_args!(
+                            "path exceeds {MAX_DEPTH} levels, use a shorter path"
+                        ))
+                        .into());
+                    }
+                    let removed = Cell::new(Vec::new());
+                    let root = update_at(root, &keys, &update, multiple.then_some(&removed))?;
+                    for mut path in removed.into_inner() {
+                        path.reverse();
+                        removals.insert(path);
+                    }
+                    Ok::<_, Exn<Val>>(root)
+                })?;
+                removals.into_iter().rev().try_fold(root, |root, path| {
+                    let keys: Vec<_> = path.iter().rev().collect();
+                    update_at(root, &keys, &|_| Box::new(std::iter::empty()), None)
+                })
+            }))
+        }),
+    )
+}
+
+fn array_position(index: isize, len: usize) -> isize {
+    if index < 0 {
+        len as isize + index
+    } else {
+        index
+    }
+}
+
+fn update_at<'a>(
+    root: Val,
+    keys: &[&Val],
+    update: &impl Fn(Val) -> jaq_core::ValXs<'a, Val>,
+    removed: Option<&Cell<Vec<Vec<Val>>>>,
+) -> jaq_json::ValX<'a> {
+    let apply = |value: Val| {
+        let Some(removed) = removed else {
+            return update(value).next();
+        };
+        update(value.clone()).next().or_else(|| {
+            let paths = match (keys.first(), &value) {
+                (Some(Val::Obj(_)), Val::Arr(items)) => {
+                    (0..items.len()).map(|i| vec![Val::from(i)]).collect()
+                }
+                (Some(Val::Obj(_)), _) => return None,
+                _ => vec![Vec::new()],
+            };
+            removed.set(paths);
+            Some(Ok(value))
+        })
+    };
+    let Some((&key, rest)) = keys.split_last() else {
+        return Ok(apply(root).transpose()?.unwrap_or(Val::Null));
+    };
+    check_key(&root, key)?;
+    let missing = match (&root, key) {
+        (Val::Null, _) => true,
+        (Val::Obj(fields), _) => !fields.contains_key(key),
+        (Val::Arr(items), Val::Num(number)) => number
+            .as_isize()
+            .is_some_and(|i| !(0..items.len() as isize).contains(&array_position(i, items.len()))),
+        _ => false,
+    };
+    if missing {
+        let Some(mut value) = update(Val::Null).next().transpose()? else {
+            return Ok(root);
+        };
+        for key in rest {
+            value = insert_missing(Val::Null, key, value)?;
+        }
+        return Ok(insert_missing(root, key, value)?);
+    }
+    let root = root.map_index(key, Opt::Essential, |child| {
+        if rest.is_empty() {
+            apply(child)
+        } else {
+            Some(update_at(child, rest, update, removed))
+        }
+        .into_iter()
+    })?;
+    if let Some(removed) = removed {
+        let mut paths = removed.take();
+        for path in &mut paths {
+            match (&root, key) {
+                (Val::Arr(items), Val::Num(number)) if let Some(i) = number.as_isize() => {
+                    path.push(Val::from(array_position(i, items.len())));
+                }
+                (Val::Arr(items), Val::Obj(slice)) => {
+                    if let Some(Val::Num(Num::Int(index))) = path.last_mut()
+                        && let Some(Val::Num(start)) = slice.get(&Val::utf8_str("start"))
+                        && let Some(start) = start.as_isize()
+                    {
+                        *index += array_position(start, items.len()).max(0);
+                    }
+                }
+                _ => path.push(key.clone()),
+            }
+        }
+        removed.set(paths);
+    }
+    Ok(root)
+}
+
+fn insert_missing(root: Val, key: &Val, value: Val) -> jaq_json::ValR {
+    match (root, key) {
+        (Val::Null, Val::TStr(_)) => Val::from_map([(key.clone(), value)]),
+        (Val::Obj(mut fields), Val::TStr(_)) => {
+            Rc::make_mut(&mut fields).insert(key.clone(), value);
+            Ok(Val::Obj(fields))
+        }
+        (root @ (Val::Null | Val::Arr(_)), Val::Num(number)) => {
+            let index = number
+                .as_isize()
+                .and_then(|i| usize::try_from(i).ok())
+                .ok_or_else(|| jaq_json::Error::str(format_args!("index {key} out of bounds")))?;
+            let mut array = if let Val::Arr(items) = root {
+                items
+            } else {
+                Rc::default()
+            };
+            let items = Rc::make_mut(&mut array);
+            items
+                .try_reserve(index + 1 - items.len())
+                .map_err(|error| {
+                    jaq_json::Error::str(format_args!(
+                        "cannot grow array to index {index}: {error}. Use a smaller index."
+                    ))
+                })?;
+            items.resize(index, Val::Null);
+            items.push(value);
+            Ok(Val::Arr(array))
+        }
+        (root, _) => Err(jaq_json::Error::index(root, key.clone())),
+    }
+}
+
+const DELETIONS: &str = r"
+    def delpaths($paths):
+        def position($i): if $i < 0 then length + $i else $i end;
+        def absolute($path):
+            reduce $path[] as $key ({value: ., path: []};
+                select(.value != null)
+                | if (.value | isarray) and ($key | isobject) then
+                    (.value | position($key.start // 0)) as $start
+                    | {value: .value[$key], path: .path,
+                       offset: ((.offset // 0) + ([0, $start] | max))}
+                  elif (.value | isarray) and ($key | isnumber) then
+                    (.value | position($key)) as $i
+                    | select(0 <= $i and $i < (.value | length))
+                    | {value: .value[$i], path: (.path + [(.offset // 0) + $i])}
+                  else {value: .value[$key], path: (.path + [$key])} end)
+            | if .offset == null then [.path, .path]
+              else select(.value != [])
+                | {start: .offset, end: (.offset + (.value | length))} as $slice
+                | [.path + [.offset], .path + [$slice]]
+              end;
+        reduce ([$paths[] as $path | absolute($path)] | unique | reverse[]) as [$position, $path]
+            (.; getpath($path) |= empty);
+    def del(f): delpaths([path(f)]);
+";
+
+fn definitions<'s>() -> Result<impl Iterator<Item = Def<&'s str>>, CommandFailure> {
     let call = |name| Box::new(Term::Call(name, Vec::new()));
     let shortened = move |body| Term::BinOp(call(SHORTEN), BinaryOp::Pipe(None), Box::new(body));
     let write_json = Def {
@@ -572,10 +877,22 @@ fn definitions<'s>() -> impl Iterator<Item = Def<&'s str>> {
         args: Vec::new(),
         body: shortened(*call(WRITE_JSON)),
     };
-    std::iter::once(write_json)
-        .chain(jaq_core::defs())
+    let has = Def {
+        name: "has",
+        args: vec!["$key"],
+        body: Term::Call(HAS, vec![Term::Call(CHECK_KEY, vec![Term::Var("$key")])]),
+    };
+    let deletions = load::parse(DELETIONS, |parser| parser.defs())
+        .ok_or_else(|| CommandFailure::failed("jq: invalid builtin deletion definitions"))?;
+    Ok([write_json, has]
+        .into_iter()
+        .chain(
+            jaq_core::defs()
+                .filter(|def| !matches!(def.name, "join" | "from_entries" | "del" | "delpaths")),
+        )
         .chain(jaq_std::defs())
         .chain(jaq_json::defs().filter(|def| def.name != "tonumber"))
+        .chain(deletions)
         .map(move |def| match def.name {
             "abs" | "add" => Def {
                 body: calculation(def.body),
@@ -586,7 +903,7 @@ fn definitions<'s>() -> impl Iterator<Item = Def<&'s str>> {
                 ..def
             },
             _ => def,
-        })
+        }))
 }
 
 const TEXT_FORMAT: &str = "@text";
@@ -614,37 +931,65 @@ fn calculation(term: Term<&str>) -> Term<&str> {
     )
 }
 
-fn format_numbers(term: &mut Term<&str>) {
+fn rewrite_target(target: &mut Term<&str>) {
+    if matches!(target, Term::Recurse) {
+        return;
+    }
+    if let Term::Path(inner, path) = target
+        && let Some((Part::Range(..), opt)) = path.0.last()
+        && (matches!(opt, Opt::Essential) || path.0.len() == 1 && matches!(**inner, Term::Id))
+    {
+        return;
+    }
+    *target = Term::Call(UPDATE_PATH, vec![std::mem::take(target)]);
+}
+
+fn rewrite<'s>(term: &mut Term<&'s str>, arena: &'s Arena, format_numbers: bool) {
     use Term::*;
+    let visit = |term: &mut Term<&'s str>| rewrite(term, arena, format_numbers);
     match term {
         Id | Recurse | Break(_) | Var(_) | Arr(None) => {}
         Num(n) => *n = unpadded(n),
         Neg(inner) => {
-            format_numbers(inner);
-            if matches!(**inner, Num("0")) {
+            visit(inner);
+            if format_numbers && matches!(**inner, Num("0")) {
                 *term = Call(NEGATIVE_ZERO, Vec::new());
-            } else if !matches!(**inner, Num(_)) {
+            } else if format_numbers && !matches!(**inner, Num(_)) {
                 *term = calculation(std::mem::take(term));
             }
         }
         Str(format, parts) => {
             for part in parts {
                 if let StrPart::Term(inner) = part {
-                    format.get_or_insert(TEXT_FORMAT);
-                    format_numbers(inner);
+                    if format_numbers {
+                        format.get_or_insert(TEXT_FORMAT);
+                    }
+                    visit(inner);
                 }
             }
         }
-        Arr(Some(inner)) | Label(_, inner) => format_numbers(inner),
+        Arr(Some(inner)) | Label(_, inner) => visit(inner),
         Obj(entries) => {
             for (key, value) in entries {
-                format_numbers(key);
-                value.iter_mut().for_each(format_numbers);
+                visit(key);
+                value.iter_mut().for_each(visit);
             }
         }
         BinOp(left, op, right) => {
-            format_numbers(left);
-            format_numbers(right);
+            visit(left);
+            visit(right);
+            if matches!(
+                op,
+                BinaryOp::Assign | BinaryOp::Update | BinaryOp::UpdateAlt | BinaryOp::UpdateMath(_)
+            ) {
+                rewrite_target(left);
+            }
+            if let BinaryOp::Pipe(Some(pattern)) = op {
+                rewrite_pattern(pattern, arena, format_numbers);
+            }
+            if !format_numbers {
+                return;
+            }
             match op {
                 BinaryOp::Math(_) => *term = calculation(std::mem::take(term)),
                 BinaryOp::UpdateMath(math) => {
@@ -673,37 +1018,38 @@ fn format_numbers(term: &mut Term<&str>) {
                 | BinaryOp::UpdateAlt => {}
             }
         }
-        Fold(_, inner, _, args) => {
-            format_numbers(inner);
-            args.iter_mut().for_each(format_numbers);
+        Fold(_, inner, pattern, args) => {
+            rewrite_pattern(pattern, arena, format_numbers);
+            visit(inner);
+            args.iter_mut().for_each(visit);
         }
         TryCatch(inner, catch) => {
-            format_numbers(inner);
+            visit(inner);
             if let Some(catch) = catch {
-                format_numbers(catch);
+                visit(catch);
             }
         }
         IfThenElse(branches, fallback) => {
             for (condition, branch) in branches {
-                format_numbers(condition);
-                format_numbers(branch);
+                visit(condition);
+                visit(branch);
             }
             if let Some(fallback) = fallback {
-                format_numbers(fallback);
+                visit(fallback);
             }
         }
         Def(defs, inner) => {
             for def in defs {
-                format_numbers(&mut def.body);
+                visit(&mut def.body);
             }
-            format_numbers(inner);
+            visit(inner);
         }
-        Call(_, args) => args.iter_mut().for_each(format_numbers),
+        Call(_, args) => args.iter_mut().for_each(visit),
         Path(inner, path) => {
-            format_numbers(inner);
-            let format_index = |index: &mut Term<&str>| {
+            visit(inner);
+            let format_index = |index: &mut Term<&'s str>| {
                 if !matches!(index, Neg(n) if matches!(**n, Num("0"))) {
-                    format_numbers(index);
+                    visit(index);
                 }
             };
             for (part, _) in &mut path.0 {
@@ -712,6 +1058,74 @@ fn format_numbers(term: &mut Term<&str>) {
                     Part::Range(start, end) => start.iter_mut().chain(end).for_each(format_index),
                 }
             }
+            *term = checked_path(*std::mem::take(inner), std::mem::take(&mut path.0));
+        }
+    }
+}
+
+fn checked_path<'s>(
+    mut prefix: Term<&'s str>,
+    parts: Vec<(Part<Term<&'s str>>, Opt)>,
+) -> Term<&'s str> {
+    use Term::{BinOp, Call, Id, Var};
+    for (part, opt) in parts {
+        let key = match part {
+            Part::Index(Term::Str(None, _)) | Part::Range(..) => {
+                if let Term::Path(_, path) = &mut prefix {
+                    path.0.push((part, opt));
+                } else {
+                    prefix = Term::Path(Box::new(prefix), Path(vec![(part, opt)]));
+                }
+                continue;
+            }
+            Part::Index(key) => key,
+        };
+        // jq evaluates a computed key on the original input but checks it against the value at the prefix.
+        let name = "$!key";
+        let (index, binding) = if matches!(key, Term::Num(_) | Var(_)) {
+            (key, None)
+        } else {
+            (Var(name), Some(key))
+        };
+        let check = Call(CHECK_INDEX, vec![index]);
+        let checked = match opt {
+            Opt::Essential => check,
+            Opt::Optional => Term::TryCatch(Box::new(check), None),
+        };
+        let lookup = Term::Path(Box::new(Id), Path(vec![(Part::Index(checked), opt)]));
+        prefix = if matches!(prefix, Id) {
+            lookup
+        } else {
+            BinOp(Box::new(prefix), BinaryOp::Pipe(None), Box::new(lookup))
+        };
+        if let Some(key) = binding {
+            prefix = BinOp(
+                Box::new(key),
+                BinaryOp::Pipe(Some(Pattern::Var(name))),
+                Box::new(prefix),
+            );
+        }
+    }
+    prefix
+}
+
+fn rewrite_pattern<'s>(pattern: &mut Pattern<&'s str>, arena: &'s Arena, format_numbers: bool) {
+    if let Pattern::Arr(items) = pattern {
+        *pattern = Pattern::Obj(
+            std::mem::take(items)
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| (Term::Num(arena.alloc(i.to_string()).as_str()), p))
+                .collect(),
+        );
+    }
+    if let Pattern::Obj(entries) = pattern {
+        for (key, nested) in entries {
+            rewrite(key, arena, format_numbers);
+            if !matches!(key, Term::Str(None, _)) {
+                *key = Term::Call(CHECK_KEY, vec![std::mem::take(key)]);
+            }
+            rewrite_pattern(nested, arena, format_numbers);
         }
     }
 }

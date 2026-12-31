@@ -1270,11 +1270,7 @@ async fn an_unreadable_signed_document_is_marked_for_refusal_and_never_fetched()
             _ => document["caption"] = json!(32),
         }
         let (_transport, message) = admitted(&peer.origin, &document_webhook(document)).await;
-        assert_eq!(
-            message.input_refusal,
-            Some(InputRefusal::Unsupported),
-            "{case}"
-        );
+        assert_eq!(message.input_refusal, Some(UNSUPPORTED), "{case}");
         assert!(message.assets.is_empty(), "{case}");
         assert!(peer.requests.lock().is_empty());
         peer.finish().await;
@@ -1360,11 +1356,7 @@ async fn an_unhandled_message_kind_or_refused_image_is_marked_for_refusal_and_ne
     ] {
         let peer = MediaPeer::new(|_, _| panic!("a refused message is never fetched")).await;
         let (_transport, message) = admitted(&peer.origin, &message_webhook(kind, body)).await;
-        assert_eq!(
-            message.input_refusal,
-            Some(InputRefusal::Unsupported),
-            "{kind}"
-        );
+        assert_eq!(message.input_refusal, Some(UNSUPPORTED), "{kind}");
         assert!(message.assets.is_empty(), "{kind}");
         assert_eq!(message.text, "", "{kind}");
         assert!(peer.requests.lock().is_empty());

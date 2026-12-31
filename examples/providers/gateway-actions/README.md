@@ -1,7 +1,7 @@
 # Gateway actions
 
-These commands let an agent report progress, set reminders and run watches. Mount the component
-from your Dekopon release pinned by digest, or build it with `./build.sh`.
+These commands let an agent report progress, set reminders and run watches. Mount the
+[component for your Dekopon release](../../../README.md#install) or build it with `./build.sh`.
 
 Copy only the [registrations](broker.yaml) you need. Grant each separately in Cedar, like
 [this progress permit](progress.cedar), so an upgrade can't add powers in a chat.

@@ -32,6 +32,7 @@ use crate::{
     children::{HelperId, HelperTurn, Refused, Subagent},
     config::ResolvedBroker,
     conversation::{ConversationKey, StateOwner},
+    follow::BidTime,
     gateway::{
         quiet::Activity,
         stop::{StoppedChildren, prefix},
@@ -309,7 +310,7 @@ struct Row {
     text: Arc<str>,
     state: RowState,
     started: Instant,
-    turn_received_at: Instant,
+    turn_received_at: BidTime,
     invitation: Option<crate::follow::RunningInvitation>,
     ended_by_invitation: Option<Retire>,
     cancel: Option<CancelHandle>,
@@ -500,7 +501,7 @@ impl Table {
     fn insert(
         &mut self,
         (id, text): (JobId, Arc<str>),
-        (owner, turn_received_at): (JobOwner, Instant),
+        (owner, turn_received_at): (JobOwner, BidTime),
         anchor: &Anchor,
         started: Instant,
         state: RowState,
@@ -740,15 +741,15 @@ impl Jobs {
     pub(crate) fn admit_from(
         self: &Arc<Self>,
         starter: Starter<'_>,
-        owner: (JobOwner, Instant),
+        (owner, received): (JobOwner, Instant),
         anchor: Anchor,
         printed: (Arc<str>, JobProgress),
     ) -> Result<Admitted, JobRefusal> {
-        let slot = self.reserve(&starter, &owner.0)?;
+        let slot = self.reserve(&starter, &owner)?;
         self.admit_to(
             (slot, starter.tree.remaining()),
             (starter, Arc::default()),
-            owner,
+            (owner, BidTime::Live(received.into())),
             anchor,
             printed,
         )
@@ -765,7 +766,7 @@ impl Jobs {
             limit,
         ): (Slot, Duration),
         (starter, tally): (Starter<'_>, Arc<crate::progress::Tally>),
-        (owner, turn_received_at): (JobOwner, Instant),
+        (owner, turn_received_at): (JobOwner, BidTime),
         anchor: Anchor,
         (text, progress): (Arc<str>, JobProgress),
     ) -> Result<Admitted, JobRefusal> {
@@ -1230,7 +1231,7 @@ impl Jobs {
         let mut stopped = Vec::new();
         let mut untold = UntoldStops::default();
         for row in &mut table.rows {
-            if !scope.includes(row.turn_received_at, row.invitation.is_some())
+            if !scope.includes_turn(row.turn_received_at, row.invitation.is_some())
                 || !row.is_stopped_by(request)
             {
                 continue;
@@ -1266,7 +1267,7 @@ impl Jobs {
             let withdrawn = store.withdraw_jobs(&mut untold.retired.files, |report| {
                 let in_scope = match report {
                     JobReport::Finished(job) => {
-                        scope.includes(job.turn_received_at, job.invitation.is_some())
+                        scope.includes_turn(job.turn_received_at, job.invitation.is_some())
                     }
                     // Its turn came before this start, and its stored row names no invitation.
                     JobReport::Restored(_) => true,
@@ -1765,7 +1766,7 @@ pub(crate) struct FinishedJob {
     trace: Option<TraceParent>,
     ended: std::time::SystemTime,
     withdrawal: Withdrawal,
-    turn_received_at: Instant,
+    turn_received_at: BidTime,
     invitation: Option<crate::follow::RunningInvitation>,
     files: Vec<Arc<JobFile>>,
 }
@@ -2159,7 +2160,7 @@ struct Helper {
 #[derive(Clone)]
 pub(crate) struct JobContext {
     tally: Arc<crate::progress::Tally>,
-    turn_received_at: Instant,
+    turn_received_at: BidTime,
     job: Option<JobId>,
     recording: Recording,
     history: Option<History>,
@@ -2193,7 +2194,7 @@ impl JobContext {
             jobs,
             tally: crate::summary::tally(),
             owner: JobOwner::of(message),
-            turn_received_at: message.asked_at().into_std(),
+            turn_received_at: message.asked_at(),
             job: None,
             recording: Recording::None,
             history: None,
@@ -2292,7 +2293,7 @@ impl JobContext {
         broker: ResolvedBroker,
         runtime: tokio::runtime::Handle,
         limits: ShellLimits,
-        turn_received_at: Instant,
+        turn_received_at: BidTime,
     ) -> Self {
         let owner = JobOwner {
             transport: anchor.transport().to_string(),
@@ -2341,7 +2342,7 @@ impl JobContext {
             broker,
             tokio::runtime::Handle::current(),
             route.job_limits(),
-            Instant::now(),
+            BidTime::now(),
         );
         scope.trigger = match scope.trigger {
             Trigger::Probe => Trigger::Probe,
@@ -2614,6 +2615,13 @@ impl JobControl for JobContext {
         }
         context.tally = Arc::clone(&run.tally);
         context.job = Some(id);
+        if let Some(helper) = &self.helper {
+            let starter = match self.origin {
+                Origin::Turn(_) => None,
+                Origin::Tree(_) => self.job,
+            };
+            helper.notes.lock().started_job(id, starter);
+        }
         context.recording = run.file.clone().map_or(Recording::None, Recording::Job);
         if let Some((calls, _)) = &mut context.calls {
             calls.freeze_for_job(id, Arc::clone(&run.tally));
@@ -2749,6 +2757,12 @@ impl JobControl for JobContext {
         ids: &[JobId],
         keep_waiting: &dyn Fn() -> bool,
     ) -> Vec<Result<JobWait, JobRefusal>> {
+        if let Some((calls, _)) = &self.calls
+            && let Origin::Turn(_) = self.origin
+            && let Some(parent) = calls.parent
+        {
+            calls.live.histories.wait_for_jobs(parent, ids);
+        }
         let results = self
             .jobs
             .wait_in(&self.owner, ids, keep_waiting, &self.recording);

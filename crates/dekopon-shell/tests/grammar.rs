@@ -759,6 +759,18 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
         ends("nosuchcmd 2>/dev/null\necho done", "done", 0),
         exits("nosuchcmd 2>/dev/null", 127),
     ]),
+    ("the_next_command_sees_the_groups_error_log", &[
+        ends("{ echo warning >&2; cat log > snapshot; } 2>log; cat snapshot; echo ---; cat log", "warning\n---\nwarning", 0),
+        ends("echo old > log; { echo warning >&2; cat < log > snapshot; } 2>>log; cat snapshot", "old\nwarning", 0),
+        ends("{ echo warning >&2; echo done >> log; } 2>>log; cat log", "warning\ndone", 0),
+        ends("{ echo warning >&2; echo done > log; } 2>log; cat log", "done", 0),
+    ]),
+    ("a_loop_at_the_end_of_a_pipeline_sees_its_error_log_between_commands", &[
+        ends(r"{ printf 'x\n' | while read x; do echo bad >&2; cat log > snapshot; done; } 2>log; cat snapshot; echo ---; cat log", "bad\n---\nbad", 0),
+        ends(r"{ printf 'x\n' | while read x; do echo bad >&2; echo done > log; done; } 2>log; cat log", "done", 0),
+        ends(r#"echo old > log; f() { printf 'x\ny\n' | while read x; do echo "$x" >&2; cat log; echo ---; done; }; f 2>>log; cat log"#, "old\nx\n---\nold\nx\ny\n---\nold\nx\ny", 0),
+        ends(r"printf 'x\n' | while read x; do echo bad >&2; cat log > snapshot; done 2>log; cat snapshot; echo ---; cat log", "bad\n---\nbad", 0),
+    ]),
     ("two_to_one_leaves_a_quiet_command_s_value_and_its_type_alone", &[
         prints("echo hi 2>&1", "hi"),
         prints("probe object --a 1 2>&1 | jq -r .a", "1"),
@@ -1284,7 +1296,10 @@ fn grep_quiet_context_and_head_bytes_change_pipeline_effects() {
         output("printf 'a\\nP\\nb\\nc' | grep -C1 -A2 P"),
         "a\nP\nb\nc"
     );
-    assert_eq!(output("printf 'a\\nP\\nb\\nc' | grep -A2 -C1 P"), "a\nP\nb");
+    assert_eq!(
+        output("printf 'a\\nP\\nb\\nc' | grep -A2 -C1 P"),
+        "a\nP\nb\nc"
+    );
     assert_eq!(output("printf 'aé' | head -c 2 | base64"), "YcM=");
     assert_eq!(
         output("printf 'aé' | head -c 2 > buf; cat buf | base64"),
@@ -1305,6 +1320,76 @@ fn grep_quiet_context_and_head_bytes_change_pipeline_effects() {
         assert_eq!(code(script), 2, "{script}");
     }
     assert_eq!(code("set -o pipefail; printf a | grep -q z"), 1);
+}
+
+fn check_grep(input: &str, command: &str, status: ExitCode, stdout: &str, stderr: &str) {
+    for script in [
+        format!("printf '{input}' | {command}"),
+        format!("printf '{input}' > f; {command} f"),
+    ] {
+        let limits = Limits::default();
+        let tree = TreeContext::new(limits, CallBudget::new(0), shell_threads());
+        let outcome = Interpreter::new(limits, shell_threads()).run_child(
+            &script,
+            None,
+            &Fixture::default(),
+            &tree,
+        );
+        assert_eq!(outcome.exit_code, status, "{script}");
+        assert_eq!(outcome.output, stdout.as_bytes(), "{script}");
+        assert_eq!(outcome.stderr, stderr, "{script}");
+    }
+}
+
+const FAIL_LOG: &str = r"open\ntry\nFAIL\nretry\ncause\n";
+
+#[test]
+fn grep_uses_common_context_only_for_omitted_sides() {
+    let after = "2-try\n3:FAIL\n4-retry\n5-cause\n";
+    let before = "1-open\n2-try\n3:FAIL\n4-retry\n";
+    for (flags, expected) in [
+        ("-A2 -C1", after),
+        ("-C1 -A2", after),
+        ("-B2 -C1", before),
+        ("-C1 -B2", before),
+        ("--before-context=2 --context=1", before),
+        ("-A2 -B0 -C1", "3:FAIL\n4-retry\n5-cause\n"),
+        ("-C1", "2-try\n3:FAIL\n4-retry\n"),
+    ] {
+        let command = format!("grep -n {flags} FAIL");
+        check_grep(FAIL_LOG, &command, ExitCode::SUCCESS, expected, "");
+    }
+}
+
+#[test]
+fn grep_rejects_a_bad_side_count_even_before_common_context() {
+    check_grep(
+        FAIL_LOG,
+        "grep -A bad -C1 FAIL",
+        ExitCode::SYNTAX,
+        "",
+        "grep: count must be nonnegative decimal digits\n",
+    );
+}
+
+#[test]
+fn grep_marks_gaps_even_with_explicit_zero_context() {
+    let grouped = "FAIL1\n--\nFAIL2\nFAIL3\n";
+    for (command, expected) in [
+        ("grep -C0 FAIL", grouped),
+        ("grep -A0 FAIL", grouped),
+        ("grep -B0 FAIL", grouped),
+        ("grep FAIL", "FAIL1\nFAIL2\nFAIL3\n"),
+        ("grep -c -C0 FAIL", "3\n"),
+    ] {
+        check_grep(
+            r"FAIL1\nok\nFAIL2\nFAIL3",
+            command,
+            ExitCode::SUCCESS,
+            expected,
+            "",
+        );
+    }
 }
 
 #[test]
@@ -2926,6 +3011,58 @@ fn nested_parameter_expansions_have_a_ceiling_rather_than_a_stack_overflow() {
     let outcome = run(&deep);
     assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
     assert!(outcome.output.contains("nested deeper"), "{outcome:?}");
+}
+
+const MISSING_DIAGNOSTIC: &str =
+    "cat: missing: no such buffer, nor a readable workspace file: this agent has no `fs.read`";
+
+#[test]
+fn a_function_can_copy_its_error_log_before_returning() {
+    let result = run(
+        "f() { cat missing || cat log > snapshot; cat snapshot; echo aside 2>other >&2; }; \
+         f 2>log; echo ---; cat log; echo ---; cat other",
+    );
+    assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+    assert_eq!(
+        result.output,
+        format!("{MISSING_DIAGNOSTIC}\n---\n{MISSING_DIAGNOSTIC}\n---\naside")
+    );
+}
+
+#[test]
+fn a_groups_error_log_spends_one_budget_and_reports_truncation_once() {
+    let fill = format!("printf %s {} >&2", "0".repeat(128));
+    for (write, limits, prefix) in [
+        (
+            "echo one >&2; echo two >&2",
+            Limits {
+                max_output_lines: 2,
+                ..Limits::default()
+            },
+            "one:two",
+        ),
+        (
+            &fill,
+            Limits {
+                max_output_bytes: 128,
+                ..Limits::default()
+            },
+            "zeros",
+        ),
+    ] {
+        let result = run_with(
+            &format!(
+                r"{{ {write}; echo extra >&2; cat log > snapshot; echo again >&2; }} 2>log;
+                  cat snapshot log | sed 's/^00*$/zeros/' | tr '\n' ':'"
+            ),
+            limits,
+        );
+        assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+        assert_eq!(
+            result.output,
+            format!("{prefix}:... redirected diagnostics truncated ...:").repeat(2)
+        );
+    }
 }
 
 #[test]
@@ -4888,6 +5025,26 @@ fn a_pipeline_job_merges_function_and_inner_pipe_writes_in_order() {
             "first\nerr\nlast",
         );
     }
+}
+
+#[test]
+fn a_background_append_keeps_the_previous_commands_diagnostic() {
+    check_pipeline_with_and_without_slots(
+        "f() { cat missing; echo done >> log & wait; }; f 2>log; cat log",
+        &format!("{MISSING_DIAGNOSTIC}\ndone"),
+    );
+    check_pipeline_with_and_without_slots(
+        "echo old > log; { echo warning >&2; echo done >> log & wait; } 2>>log; cat log",
+        "old\nwarning\ndone",
+    );
+}
+
+#[test]
+fn a_background_copy_sees_the_previous_commands_diagnostic() {
+    check_pipeline_with_and_without_slots(
+        "{ echo warning >&2; cat log > snapshot & wait; } 2>log; cat snapshot",
+        "warning",
+    );
 }
 
 #[test]

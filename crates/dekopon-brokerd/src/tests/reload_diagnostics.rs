@@ -1,50 +1,121 @@
 use super::*;
 
-#[tokio::test]
-async fn unreadable_reload_source_reports_monitor_failure_not_activation() {
+const MONITOR: &str = "broker.reload.monitor.failed";
+const REFUSED: &str = "broker.reload.refused";
+const APPLIED: &str = "broker.reload.applied";
+const RECOVERED: &str = "broker.reload.recovered";
+
+async fn poll_with_log(
+    owner: &crate::Coordination,
+    outcome: Reload,
+    expected: &[&str],
+) -> Vec<dekopon_test_support::Record> {
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::prelude::*;
 
-    let fixture = ResidentFixture::boot().await;
-    let old_digest = fixture.active.digest.clone();
-    let owner = crate::Coordination::new(fixture.path.clone(), fixture.active);
-    fs::remove_file(&fixture.path).unwrap();
     let capture = dekopon_test_support::CaptureLayer::new();
-    async {
-        assert_eq!(
-            reloaded(&owner).await,
-            (old_digest.clone(), Reload::Refused)
-        );
-    }
-    .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
-    .await;
-    assert_eq!(owner.active().digest, old_digest);
-    let failed = capture.events_where(
-        "dekopon_brokerd",
-        &[("message", "broker.reload.monitor.failed")],
-    );
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].field("applied"), Some("false"));
+    let (_, actual) = reloaded(owner)
+        .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+        .await;
+    assert_eq!(actual, outcome);
+    let events: Vec<_> = capture
+        .events_where("dekopon_brokerd", &[])
+        .into_iter()
+        .filter(|event| {
+            event
+                .field("message")
+                .is_some_and(|name| name.starts_with("broker.reload."))
+        })
+        .collect();
     assert_eq!(
-        failed[0].field("active_generation.digest"),
-        Some(old_digest.as_str())
+        events
+            .iter()
+            .filter_map(|event| event.field("message"))
+            .collect::<Vec<_>>(),
+        expected
     );
-    let rejected = failed[0].field("rejected_generation.digest").unwrap();
-    assert_eq!(rejected.len(), 64);
-    assert!(rejected.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    let reason = failed[0]
-        .field("error")
-        .expect("sanitized monitor diagnostic");
-    assert!(reason.contains("broker configuration"), "{reason}");
-    assert!(
-        reason.contains(&fixture.path.display().to_string()),
-        "{reason}"
-    );
-    assert!(
-        capture
-            .events_where("dekopon_brokerd", &[("message", "broker.reload.applied")])
-            .is_empty()
-    );
+    events
+}
+
+#[tokio::test]
+async fn unreadable_reload_recovers_once_without_replacing_the_active_generation() {
+    let fixture = ResidentFixture::boot().await;
+    let owner = crate::Coordination::new(fixture.path.clone(), fixture.active);
+    let active = owner.active();
+    for _ in 0..2 {
+        fs::remove_file(&fixture.path).unwrap();
+        let failures = poll_with_log(&owner, Reload::Refused, &[MONITOR]).await;
+        poll_with_log(&owner, Reload::Refused, &[]).await;
+        let failed = &failures[0];
+        assert_eq!(failed.field("applied"), Some("false"));
+        assert_eq!(
+            failed.field("active_generation.digest"),
+            Some(active.digest.as_str())
+        );
+        let rejected = failed.field("rejected_generation.digest").unwrap();
+        assert_eq!(rejected.len(), 64);
+        assert!(rejected.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let reason = failed.field("error").expect("sanitized monitor diagnostic");
+        assert!(reason.contains("broker configuration"), "{reason}");
+        assert!(
+            reason.contains(&fixture.path.display().to_string()),
+            "{reason}"
+        );
+
+        write_config(&fixture.path, &fixture.document);
+        let recovery = poll_with_log(&owner, Reload::Unchanged, &[RECOVERED]).await;
+        assert_eq!(
+            recovery[0].field("rejected_generation.digest"),
+            Some(rejected)
+        );
+        assert_eq!(
+            recovery[0].field("generation.digest"),
+            Some(active.digest.as_str())
+        );
+        poll_with_log(&owner, Reload::Unchanged, &[]).await;
+        assert!(std::sync::Arc::ptr_eq(&owner.active(), &active));
+    }
+}
+
+#[tokio::test]
+async fn unreadable_reload_recovers_on_apply_with_the_last_failed_digest() {
+    for invalid_first in [false, true] {
+        let fixture = ResidentFixture::boot().await;
+        let owner = crate::Coordination::new(fixture.path.clone(), fixture.active);
+        let old = owner.active();
+        fs::remove_file(&fixture.path).unwrap();
+        let mut failure = poll_with_log(&owner, Reload::Refused, &[MONITOR]).await;
+        write_config(&fixture.path, &fixture.document);
+        if invalid_first {
+            write_owner_only(&fixture.cedar, b"permit(principal, action, resource);");
+            let refusal = poll_with_log(&owner, Reload::Refused, &[REFUSED]).await;
+            assert_ne!(
+                refusal[0].field("rejected_generation.digest"),
+                failure[0].field("rejected_generation.digest")
+            );
+            failure = refusal;
+        }
+        assert!(std::sync::Arc::ptr_eq(&owner.active(), &old));
+        write_owner_only(
+            &fixture.cedar,
+            format!("{POLICIES}\n@id(\"new\") permit(principal, action, resource);\n").as_bytes(),
+        );
+        let events = poll_with_log(&owner, Reload::Applied, &[APPLIED, RECOVERED]).await;
+        let active = owner.active();
+        assert_ne!(active.digest, old.digest);
+        for event in &events {
+            assert_eq!(
+                event.field("generation.digest"),
+                Some(active.digest.as_str())
+            );
+        }
+        let rejected = failure[0].field("rejected_generation.digest").unwrap();
+        assert_eq!(
+            events[1].field("rejected_generation.digest"),
+            Some(rejected)
+        );
+        poll_with_log(&owner, Reload::Unchanged, &[]).await;
+    }
 }
 
 #[test]

@@ -690,7 +690,7 @@ async fn a_message_edit_held_back_by_a_cooldown_still_tells_the_model_it_was_rat
         .slack()
         .expect("a Slack driver")
         .act_on_message(
-            &thread(),
+            &crate::transport::slack::PostContext::reply(thread()),
             dekopon_agent::attachment::MessageAction::Edit {
                 ts: POSTED,
                 text: "hello again",

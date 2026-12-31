@@ -562,6 +562,138 @@ fn refused(result: Result<Admission, NotAdmitted>) -> dekopon_model_token_govern
 }
 
 #[test]
+fn a_faster_refill_starts_at_the_edit_across_two_restarts() {
+    let before = shared(rolling(200_000), vec![credit(100_000, 10_000, 100_000)]);
+    let after = shared(rolling(200_000), vec![credit(100_000, 40_000, 100_000)]);
+    let pod = Pod::new(&[]);
+    let control = Pod::new(&[]);
+    let mut restarted = pod.start_with(&before);
+    let live = control.start_with(&before);
+    for (gateway, clock) in [(&restarted, &pod), (&live, &control)] {
+        gateway.spend(90_000);
+        clock.wait(HOUR);
+        after.reload(&gateway.metering).unwrap();
+    }
+    let check = |gateway: &Gateway, remaining: u64| {
+        for instance in [&live, gateway] {
+            assert_eq!(instance.used(), [100_000 - remaining]);
+            if remaining < 30_000 {
+                assert_eq!(refused(instance.admit(30_000)).remaining, 20_000);
+            } else {
+                instance.admit(30_000).unwrap().settle(Outcome::NotSent);
+            }
+        }
+    };
+    check(&restarted, 20_000);
+    for _ in 0..2 {
+        drop(restarted);
+        restarted = pod.start_with(&after);
+        check(&restarted, 20_000);
+    }
+    pod.wait(HOUR / 2);
+    control.wait(HOUR / 2);
+    check(&restarted, 40_000);
+}
+
+#[test]
+fn a_slower_refill_keeps_earned_credit_and_counts_held_calls_once() {
+    let before = shared(rolling(100_000), vec![credit(100_000, 40_000, 100_000)]);
+    let after = shared(rolling(120_000), vec![credit(100_000, 10_000, 100_000)]);
+    let pod = Pod::new(&[]);
+    let gateway = pod.start_with(&before);
+    gateway.spend(90_000);
+    let held = gateway.admit(8_000).unwrap();
+    pod.wait(HOUR);
+    after.reload(&gateway.metering).unwrap();
+    assert_eq!(gateway.used(), [50_000]);
+    let check = |gateway: &Gateway, debit: i64| {
+        assert_eq!(
+            refused(gateway.admit_as("reviewer", "other", 50_001)).remaining,
+            50_000 - debit
+        );
+        assert_eq!(
+            refused(gateway.admit_as("planner", "local", 30_001)).remaining,
+            30_000 - debit
+        );
+    };
+    check(&gateway, 8_000);
+    let killed = pod.killed();
+    held.observe_usage(ModelUsage {
+        input_tokens: Some(3_000),
+        output_tokens: Some(0),
+        ..ModelUsage::default()
+    });
+    held.settle(Outcome::Succeeded);
+    check(&gateway, 3_000);
+    drop(gateway);
+    for _ in 0..2 {
+        check(&pod.start_with(&after), 3_000);
+        check(&killed.start_with(&after), 8_000);
+    }
+}
+
+#[test]
+fn settlements_on_both_sides_of_a_refill_in_one_millisecond_replay_once() {
+    let before = shared(rolling(200_000), vec![credit(100_000, 10_000, 100_000)]);
+    let after = shared(rolling(200_000), vec![credit(100_000, 40_000, 100_000)]);
+    let pod = Pod::new(&[]);
+    let gateway = pod.start_with(&before);
+    gateway.spend(90_000);
+    pod.wait(HOUR);
+    gateway.spend(3_000);
+    after.reload(&gateway.metering).unwrap();
+    drop(gateway.admit(1_000).unwrap());
+    assert_eq!(gateway.used(), [83_900]);
+    drop(gateway);
+    for _ in 0..2 {
+        assert_eq!(pod.start_with(&after).used(), [83_900]);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_refill_write_rolls_back_all_openings_and_stops_serving() {
+    let limits = |rate| {
+        let mut limits = shared(rolling(200_000), vec![credit(100_000, rate, 100_000)]);
+        limits.budgets.push(ResolvedBudget {
+            agent: "writer".parse().unwrap(),
+            ..limits.budgets[0].clone()
+        });
+        limits
+    };
+    let before = limits(10_000);
+    let after = limits(40_000);
+    let pod = Pod::new(&[]);
+    let mut gateway = pod.start_with(&before);
+    gateway.spend(90_000);
+    pod.wait(HOUR);
+    gateway
+        .acquired
+        .store
+        .hold_for_test()
+        .execute_batch(
+            "CREATE TEMP TRIGGER deny BEFORE INSERT ON budget_openings WHEN NEW.agent = 'writer'
+         BEGIN SELECT RAISE(ABORT, 'denied'); END",
+        )
+        .unwrap();
+    assert_eq!(
+        after.reload(&gateway.metering),
+        Err(dekopon_model_token_governor::ReloadFailed)
+    );
+    let cause = gateway.acquired.fatal.failed().await;
+    assert!(matches!(cause, StoreError::Sqlite { .. }), "{cause:?}");
+    assert_eq!(gateway.admit(1).err(), Some(NotAdmitted::Unsaved(Unsaved)));
+    assert_eq!(
+        gateway.sql("SELECT max(json_extract(meters, '$[0].credit.atMs')) FROM budget_openings"),
+        START
+    );
+    drop(gateway);
+    let gateway = pod.start_with(&before);
+    after.reload(&gateway.metering).unwrap();
+    drop(gateway);
+    assert_eq!(pod.start_with(&after).used(), [80_000]);
+}
+
+#[test]
 fn the_model_and_agent_share_one_charge_even_after_a_kill() {
     use dekopon_model_token_governor::BudgetOwner;
     for (meter, expiry) in [

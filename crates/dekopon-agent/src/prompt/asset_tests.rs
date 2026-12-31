@@ -1,6 +1,9 @@
 use std::ops::ControlFlow;
 
+use dekopon_broker_protocol::AssetEncoding;
+use dekopon_core::base64::{Engine as _, STANDARD};
 use dekopon_model::TurnEvent;
+use dekopon_model::asset::DiskBlob;
 use dekopon_model::error::InferenceError;
 use dekopon_model::model::{
     AssistantTurn, ChatModel, CompletionOptions, ModelFunctionCall, ModelMessage, ModelTool,
@@ -566,6 +569,88 @@ fn crossing_photo_is_named_but_prior_images_stay_in_the_model_request() {
 }
 
 #[test]
+fn invalid_utf8_fails_the_fetch_and_leaves_the_original_available() {
+    let mut bad_head = vec![b'x'; 60_000];
+    bad_head[8] = 0xff;
+    let mut bad_tail = vec![b'x'; 60_000];
+    bad_tail[59_999] = 0xff;
+    for (bytes, encoding) in [
+        (b"item,caf\xe9\n".as_slice(), AssetEncoding::Identity),
+        (b"item,caf\xe9\n", AssetEncoding::Base64),
+        (b"item,caf\xc3", AssetEncoding::Identity),
+        (b"item,caf\xc3", AssetEncoding::Base64),
+        (&bad_head, AssetEncoding::Identity),
+        (&bad_tail, AssetEncoding::Base64),
+    ] {
+        let (spans, _guard) = dekopon_test_support::ExportedSpans::install();
+        let (message, outcome) = fetch_csv(bytes, encoding);
+        assert_eq!(outcome, Outcome::Failed);
+        assert!(message.contains("report.csv") && message.contains("could not be read as UTF-8"));
+        assert!(!message.contains('�'));
+        assert!(
+            spans
+                .find(
+                    "tool.call",
+                    &[("outcome", "failed"), ("error.type", "invalid-utf8")]
+                )
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn a_literal_replacement_character_survives_a_text_fetch() {
+    let text = "item,caf�\n";
+    for encoding in [AssetEncoding::Identity, AssetEncoding::Base64] {
+        let (message, outcome) = fetch_csv(text.as_bytes(), encoding);
+        assert_eq!(outcome, Outcome::Exit(0));
+        assert_eq!(message, text);
+    }
+}
+
+#[test]
+fn only_the_retained_parts_of_a_preview_need_to_be_utf8() {
+    let mut bytes = "�".repeat(20_000).into_bytes();
+    bytes[30_000] = 0xff;
+    let (message, outcome) = fetch_csv(&bytes, AssetEncoding::Identity);
+    assert_eq!(outcome, Outcome::Exit(0));
+    assert_eq!(message.matches('�').count(), 2 * (20_000 / 3));
+    assert!(message.contains("[incomplete: 60000 bytes,"));
+}
+
+fn fetch_csv(bytes: &[u8], encoding: AssetEncoding) -> (String, Outcome) {
+    let encoded;
+    let stored = match encoding {
+        AssetEncoding::Identity => bytes,
+        AssetEncoding::Base64 => {
+            encoded = STANDARD.encode(bytes);
+            encoded.as_bytes()
+        }
+    };
+    let assets = FixedAssets(vec![FetchedAsset {
+        encoding,
+        name: "report.csv".into(),
+        mime: "text/csv".into(),
+        data: DiskBlob::from_bytes(stored).unwrap().into(),
+    }]);
+    let model = ScriptedModel::new([asset_call(1), answer("done")]);
+    let (result, captured) = run_prompt_session(
+        &model,
+        &RecordingRuntime::new(0),
+        SessionInputs::new("read", limits(2, 2)).with_assets(&assets),
+        &[],
+    );
+    assert_eq!(result.unwrap().answer, "done");
+    assert_eq!(assets.fetch(1).unwrap().data.read().unwrap(), stored);
+    let captured = captured.unwrap();
+    let [exchange] = exchanges(&captured)[..] else {
+        panic!("one fetch")
+    };
+    let [message] = model.tool_messages().try_into().unwrap();
+    (message, exchange.result.outcome)
+}
+
+#[test]
 fn a_textual_asset_within_the_bound_reaches_the_model_verbatim() {
     let model = ScriptedModel::new([asset_call(1), answer("It is a log line.")]);
     let runtime = RecordingRuntime::new(0);
@@ -624,11 +709,11 @@ fn an_oversized_textual_asset_is_clamped_rather_than_ending_the_session() {
     assert!(messages[0].starts_with("Warning: truncated output (original token count: 37500)"));
     assert!(messages[0].ends_with("[incomplete: 150000 bytes, 1 lines; the whole output is in chat-asset:1; asset cat is unavailable]"));
     assert_eq!(messages[0].matches('☃').count(), 2 * (20_000 / 3));
+    assert!(!messages[0].contains('�'));
 }
 
 #[test]
 fn a_base64_text_asset_counts_and_shows_decoded_bytes() {
-    use dekopon_core::base64::{Engine as _, STANDARD};
     let mut document = text_asset(&STANDARD.encode("line\n".repeat(10000)));
     document.encoding = dekopon_broker_protocol::AssetEncoding::Base64;
     let Textual::Truncated(text) = textual_asset(&document, 2, &Default::default(), true).unwrap()

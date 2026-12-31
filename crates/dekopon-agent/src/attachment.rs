@@ -375,6 +375,8 @@ pub enum PostError {
     TooLong,
     #[error("posting stopped before delivery")]
     Stopped,
+    #[error("Deadline expired before delivery. Nothing was sent.")]
+    DeadlineBeforeDelivery,
     #[error("Post refused ({cause}). Report the refusal.")]
     Rejected { cause: String },
     #[error("Delivery unclear ({cause}). Do not retry this post.")]
@@ -406,14 +408,44 @@ pub struct PostedMessage {
 pub struct PostReport {
     pub messages: Vec<PostedMessage>,
     pub rate_limit_wait: std::time::Duration,
+    pub rest: Attempt,
     pub files: Vec<Attempt>,
     pub outcome: Result<(), PostError>,
 }
+
+impl PostReport {
+    pub(crate) fn outcome_unknown(&self) -> bool {
+        self.files.contains(&Attempt::Unconfirmed)
+            || match &self.outcome {
+                Err(
+                    PostError::Unconfirmed { .. }
+                    | PostError::Interrupted
+                    | PostError::FilesUnclear,
+                ) => true,
+                Err(PostError::Unclear { .. } | PostError::PartlyAccepted { .. }) => {
+                    self.rest == Attempt::Unconfirmed
+                }
+                Ok(())
+                | Err(
+                    PostError::Unavailable
+                    | PostError::Empty
+                    | PostError::TooLong
+                    | PostError::Stopped
+                    | PostError::DeadlineBeforeDelivery
+                    | PostError::Rejected { .. }
+                    | PostError::Refused { .. }
+                    | PostError::Partial { .. },
+                ) => false,
+            }
+    }
+}
+
 impl From<PostError> for PostReport {
     fn from(error: PostError) -> Self {
         Self {
             messages: Vec::new(),
             rate_limit_wait: std::time::Duration::ZERO,
+            rest: Attempt::Held,
             files: Vec::new(),
             outcome: Err(error),
         }
@@ -433,7 +465,7 @@ pub enum MessageError {
     #[error("stopped before asking Slack")]
     Stopped,
     #[error(
-        "the gateway has no record of posting that message in this conversation since it last started, and it edits and deletes only its own messages here"
+        "I have no record that this agent posted that message in this conversation. Check the timestamp returned by `chat slack message post`."
     )]
     NotOurs,
     #[error("that message is outside this conversation")]

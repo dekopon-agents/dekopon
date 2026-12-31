@@ -234,7 +234,7 @@ pub(super) struct Plan {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum JobOrigin {
     Live {
-        asked_at: tokio::time::Instant,
+        asked_at: BidTime,
         cause: Cause,
         participation: TurnParticipation,
     },

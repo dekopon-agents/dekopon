@@ -367,7 +367,10 @@ impl FakeSlack {
             (chats.asked.len(), chats.scripted.pop_front())
         };
         let reply = match scripted {
-            Some(reply) => reply,
+            Some(reply) => {
+                self.unparked("scripted", "").await;
+                reply
+            }
             None => {
                 self.unparked("model", "").await;
                 if let Some(Refusal::Once(error)) = self.chats.lock().refused.remove(&("model", ""))
@@ -702,11 +705,19 @@ impl World {
     }
 
     fn boot_waiting_for(&self, quiet_wait: Duration) -> Running {
+        self.boot_with_pause(quiet_wait, None)
+    }
+
+    fn boot_with_pause(&self, quiet_wait: Duration, pause: Option<Arc<ResumePause>>) -> Running {
         let path = write_config(self.directory.path(), &self.config);
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let stop = futures_util::stream::once(async { stopped.await.unwrap() });
-            crate::run(&path, stop, quiet_wait, 32).await
+            let run = crate::run(&path, stop, quiet_wait, 32);
+            match pause {
+                Some(pause) => BEFORE_RESUME.scope(pause, run).await,
+                None => run.await,
+            }
         });
         Running { stop, task }
     }

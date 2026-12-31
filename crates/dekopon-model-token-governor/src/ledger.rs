@@ -4,7 +4,7 @@ use thiserror::Error;
 use crate::{
     budget::Refusal,
     meter::{Tokens, UnixMillis},
-    metering::Metering,
+    metering::{LimitChange, Metering, ReloadFailed, Settlement},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,9 +32,11 @@ pub struct AdmittedCall<'a> {
 }
 
 pub type SaveAdmitted = Box<dyn Fn(AdmittedCall<'_>) -> Result<RowId, Unsaved> + Send + Sync>;
-pub type SaveSettled = Box<dyn Fn(RowId, UnixMillis, Tokens) + Send + Sync>;
+pub type SaveSettled = Box<dyn Fn(Settlement<'_>) + Send + Sync>;
+pub type SaveReload = Box<dyn Fn(LimitChange<'_>) -> Result<(), ReloadFailed> + Send + Sync>;
 
 pub struct Ledger {
     pub admitted: SaveAdmitted,
     pub settled: SaveSettled,
+    pub reload: SaveReload,
 }

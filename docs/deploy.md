@@ -19,9 +19,9 @@ alerts yourself:
 
 - **The process is down.** Watch systemd, launchd or the Deployment's available replicas. A broker
   that fails early may never log.
-- **The log says `broker.reload.refused` or `gateway.reload.refused`** and no
-  `broker.reload.recovered` or `gateway.reload.recovered` follows. Read the gateway's recovery from
-  its own log, because that event never reaches telemetry.
+- **Reload failed.** Alert on `broker.reload.monitor.failed` or `broker.reload.refused` until the
+  broker logs `broker.reload.recovered` at INFO. Watch the gateway log from `gateway.reload.refused`
+  until `gateway.reload.recovered` because its recovery never reaches telemetry.
 
 One edit that needs a restart makes the broker refuse the whole reload, and every later edit waits
 with it. `dekopon-brokerd check NEW --diff OLD` says whether an edit needs one.
@@ -29,6 +29,8 @@ with it. `dekopon-brokerd check NEW --diff OLD` says whether an edit needs one.
 Run both daemons' `check` before you deploy. The broker's tells you when a provider needs web access
 or storage and has no grant for it at all. It doesn't tell you that a host, a method, attachments or
 write access is missing, so try those.
+
+If `gateway.started` shows `reminders.signal=SIGUSR1`, run `kubectl -n dekopon exec deployment/dekopon -c gateway -- dekopon-gatewayd waiting-reminders 1` or, on a host, `kill -USR1 "$gateway_pid"` to list reminders waiting on disabled agents in the gateway log through `gateway.reminder.waiting.count`.
 
 ## Kubernetes
 

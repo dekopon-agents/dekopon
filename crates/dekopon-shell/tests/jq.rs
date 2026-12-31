@@ -42,6 +42,16 @@ fn filter(source: &str, input: Value) -> dekopon_shell::ScriptOutcome {
         .run(&format!("echo '{}' | jq '{}'", input, source), &Invoker)
 }
 
+fn assert_filter(source: &str, input: Value, expected: Value) {
+    let outcome = filter(source, input);
+    assert_eq!(outcome.exit_code.get(), 0, "{source}: {outcome:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&outcome.output).unwrap(),
+        expected,
+        "{source}"
+    );
+}
+
 #[test]
 fn numbers_and_standard_filters_keep_their_json_values() {
     for (source, input, expected) in [
@@ -61,10 +71,573 @@ fn numbers_and_standard_filters_keep_their_json_values() {
         ),
         (".[0]", json!([1, 2, 3]), json!(1)),
     ] {
+        assert_filter(source, input, expected);
+    }
+}
+
+#[test]
+fn assignments_build_missing_objects_like_jq_1_7() {
+    for input in [json!({}), json!(null), json!({"a": null})] {
+        for source in [
+            ".a.b = 1",
+            ".a.b? = 1",
+            ".a.b |= (. + 1)",
+            ".a.b += 1",
+            ".a.b //= 1",
+            r#"setpath(["a","b"];1)"#,
+        ] {
+            assert_filter(source, input.clone(), json!({"a":{"b":1}}));
+        }
+    }
+    for input in [json!({}), json!(null)] {
+        assert_filter(".count += 1", input, json!({"count":1}));
+    }
+    let outcome =
+        Interpreter::new(Limits::default(), shell_threads()).run("jq -n '.count += 1'", &Invoker);
+    assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
+    assert_eq!(outcome.output, r#"{"count":1}"#);
+}
+
+#[test]
+fn assignments_grow_arrays_and_read_the_original_input() {
+    for source in [
+        r#".list[0].name = "x""#,
+        r#"setpath(["list",0,"name"];"x")"#,
+    ] {
+        assert_filter(source, json!({}), json!({"list":[{"name":"x"}]}));
+    }
+    assert_filter(
+        ".list[3] = .n",
+        json!({"list":[{"k":1}],"n":3}),
+        json!({"list":[{"k":1},null,null,3],"n":3}),
+    );
+    assert_filter(".[2].a += 1", json!(null), json!([null,null,{"a":1}]));
+    assert_filter(
+        ".list[.n/2] = .n",
+        json!({"n":4}),
+        json!({"n":4,"list":[null,null,4]}),
+    );
+    assert_filter(
+        r#"setpath(["a",2.0];1)"#,
+        json!({}),
+        json!({"a":[null,null,1]}),
+    );
+    assert_filter(".[2/2] += 1", json!([1, 2]), json!([1, 3]));
+    assert_filter(".[1] |= . + 1", json!([2]), json!([2, 1]));
+    assert_filter(".[-1] += 1", json!([2]), json!([3]));
+    assert_filter(".[0,0] += 1", json!(null), json!([2]));
+    assert_filter(".a[0].b |= (1,2)", json!({}), json!({"a":[{"b":1}]}));
+    assert_filter(r#".["0"].x = 1"#, json!({}), json!({"0":{"x":1}}));
+    assert_filter(".a.b? = 1", json!({"a":3}), json!({"a":3}));
+}
+
+#[test]
+fn assignments_accumulate_computed_keys_and_append_at_length() {
+    let items = json!(["a", "b", "a"]);
+    assert_filter(
+        "reduce .[] as $k ({}; .counts[$k] += 1)",
+        items.clone(),
+        json!({"counts":{"a":2,"b":1}}),
+    );
+    assert_filter(
+        "reduce .[] as $k ([]; .[length] = $k)",
+        items.clone(),
+        items,
+    );
+    assert_filter(
+        "to_entries | map(.value += 1) | from_entries",
+        json!({"a":1,"b":2}),
+        json!({"a":2,"b":3}),
+    );
+}
+
+#[test]
+fn assignments_store_null_but_empty_updates_leave_missing_paths_alone() {
+    assert_filter(".a.b = null", json!({}), json!({"a":{"b":null}}));
+    assert_filter(".a.b |= null", json!({}), json!({"a":{"b":null}}));
+    assert_filter(".[2] |= null", json!([]), json!([null, null, null]));
+    assert_filter("[.a.b = empty]", json!({}), json!([]));
+    assert_filter(r#"getpath(["a","b"]) |= empty"#, json!({}), json!({}));
+    for input in [json!({}), json!(null), json!({"a":null}), json!({"a":[]})] {
+        for source in [".a[2].b |= empty", "del(.a[2].b)"] {
+            assert_filter(source, input.clone(), input.clone());
+        }
+    }
+    for source in [
+        ".a.b |= empty",
+        "del(.a.b)",
+        "(.a | .b) |= empty",
+        "del(.a | .b)",
+    ] {
+        assert_filter(source, json!({}), json!({}));
+        assert_filter(source, json!({"a":{"b":1}}), json!({"a":{}}));
+    }
+}
+
+#[test]
+fn assignments_only_build_paths_selected_by_the_whole_filter() {
+    assert_filter(
+        "(.[].a.b | select(. != null)) += 1",
+        json!([{},{"a":{"b":1}}]),
+        json!([{},{"a":{"b":2}}]),
+    );
+    assert_filter("(.[2] | select(.)) = 1", json!([]), json!([]));
+    assert_filter(".a[]? = 1", json!({}), json!({}));
+    assert_filter(r#"del(.a | getpath(["b"]))"#, json!({}), json!({}));
+    assert_filter("del(.[])", json!([1, 2, 3]), json!([]));
+    assert_filter(
+        "def leaf: .a | .b | select(. == null); leaf = null",
+        json!({}),
+        json!({"a":{"b":null}}),
+    );
+}
+
+#[test]
+fn assignments_before_the_start_only_fail_when_storing_a_value() {
+    for source in ["del(.[-1]?)", ".[-1] |= empty", ".[-1]? |= empty"] {
+        assert_filter(source, json!([]), json!([]));
+    }
+    assert_filter("del(.[-2])", json!([1]), json!([1]));
+    assert_filter(".[-1]? += 1", json!([1]), json!([2]));
+    for (source, reason) in [
+        (".[-1]? = 2", "index -1 out of bounds"),
+        (r#".[-1] |= error("failed")"#, "failed"),
+    ] {
+        let outcome = filter(source, json!([]));
+        assert_eq!(outcome.exit_code.get(), 1, "{source}: {outcome:?}");
+        assert_eq!(outcome.output, format!("jq: {}", json!(reason)));
+    }
+}
+
+#[test]
+fn assignments_validate_computed_keys_before_updating_null() {
+    assert_filter(
+        "map(.counts[.k]? += 1)",
+        json!([{},{"k":"a"}]),
+        json!([{},{"k":"a","counts":{"a":1}}]),
+    );
+    assert_filter(r#".a[true]? |= error("failed")"#, json!({}), json!({}));
+    assert_filter("has(null)", json!(null), json!(false));
+    for source in ["del(.a[.key])", r#".a[.key] |= error("failed")"#] {
+        let outcome = filter(source, json!({}));
+        assert_eq!(outcome.exit_code.get(), 1, "{source}: {outcome:?}");
+        assert_eq!(outcome.output, r#"jq: "Cannot index null with null""#);
+    }
+}
+
+#[test]
+fn assignments_build_large_tallies_within_the_script_limits() {
+    assert_filter(
+        "reduce range(35000) as $i ({}; .counts[$i|tostring] += 1) | .counts | length",
+        json!(null),
+        json!(35000),
+    );
+}
+
+#[test]
+fn assignments_preserve_index_and_arithmetic_errors() {
+    for (source, input, reason) in [
+        (".a.b = 1", json!({"a":3}), r#"cannot index 3 with "b""#),
+        (
+            ".a[0] = 1",
+            json!({"a":{"0":2}}),
+            r#""Cannot index object with number""#,
+        ),
+        (
+            r#".a["x",0] = 1"#,
+            json!({}),
+            r#""Cannot index object with number""#,
+        ),
+        (".[-1] = 1", json!(null), r#""index -1 out of bounds""#),
+        (r#".a.b |= error("failed")"#, json!({}), r#""failed""#),
+    ] {
+        let outcome = filter(source, input);
+        assert_eq!(outcome.exit_code.get(), 1, "{source}: {outcome:?}");
+        assert_eq!(outcome.output, format!("jq: {reason}"), "{source}");
+    }
+    for (op, expected) in [("-", 4), ("*", 12), ("/", 3), ("%", 0)] {
+        let source = format!(".a.b {op}= 2");
+        let outcome = filter(&source, json!({}));
+        assert_eq!(outcome.exit_code.get(), 1, "{source}: {outcome:?}");
+        assert_eq!(outcome.output, format!("jq: cannot calculate null {op} 2"));
+        assert_filter(&source, json!({"a":{"b":6}}), json!({"a":{"b":expected}}));
+    }
+}
+
+#[test]
+fn empty_updates_keep_later_writes_on_the_selected_rows() {
+    assert_filter(
+        "(.[] | select(.id < 3)) |= if .id == 1 then empty else .counts.x += 1 end",
+        json!([{"id":1},{"id":2},{"id":3}]),
+        json!([{"id":2,"counts":{"x":1}},{"id":3}]),
+    );
+    assert_filter(
+        ".a[]? |= tonumber?",
+        json!({"a":["bad","2"]}),
+        json!({"a":[2]}),
+    );
+    assert_filter(
+        "(.[] | select(. <= 2)) |= if . == 1 then empty else null end",
+        json!([1, 2, 3, 4]),
+        json!([null, 3, 4]),
+    );
+}
+
+#[test]
+fn empty_updates_remove_each_selected_slot_once_in_each_array() {
+    assert_filter(
+        "(.[-1][0],.[1][-2],.[0][0]) |= empty",
+        json!([[1, 2], [3, 4]]),
+        json!([[2], [4]]),
+    );
+    for source in [
+        "(.[] | select(. <= 2)) |= empty",
+        "del(.[] | select(. <= 2))",
+        "def rows: .[] | select(. <= 2); del(rows)",
+    ] {
+        assert_filter(source, json!([1, 2, 3, 4]), json!([3, 4]));
+    }
+    for source in ["del(.a | .[])", "del(.a[]?)"] {
+        assert_filter(source, json!({"a":[1,2,3]}), json!({"a":[]}));
+    }
+    assert_filter(
+        "del(.. | select(. == null))",
+        json!({"a":[1,null,null,2]}),
+        json!({"a":[1,2]}),
+    );
+    for source in [
+        "(.a[].b[] | select(. < 3)) |= empty",
+        "del(.a[].b[] | select(. < 3))",
+    ] {
+        assert_filter(
+            source,
+            json!({"a":[{"b":[1,2,3]},{"b":[2,1,4]}]}),
+            json!({"a":[{"b":[3]},{"b":[4]}]}),
+        );
+    }
+}
+
+#[test]
+fn empty_updates_keep_selected_parents_readable_until_descendants_finish() {
+    assert_filter(
+        "(.. | objects | select(.id)) |= if .id == 1 then empty else .counts.x += 1 end",
+        json!({"old":{"id":1,"child":{"id":2}},"keep":{"id":3}}),
+        json!({"keep":{"id":3,"counts":{"x":1}}}),
+    );
+    assert_filter(
+        "(.. | objects | select(.id)) |= if .id == 1 then empty else .id *= 2 end",
+        json!([{"id":1,"child":{"id":2}},{"id":3}]),
+        json!([{"id":6}]),
+    );
+    assert_filter(
+        "(., .id) |= if type == \"object\" then empty else . * 2 end",
+        json!({"id":1}),
+        json!(null),
+    );
+}
+
+#[test]
+fn repeated_paths_read_the_last_stored_value_even_after_empty() {
+    assert_filter(
+        r#".[0,0,0] |= if . == 1 then 2 elif . == 2 then empty else error("lost value") end"#,
+        json!([1, 3]),
+        json!([3]),
+    );
+}
+
+#[test]
+fn empty_updates_resolve_slice_indices_before_removing_rows() {
+    assert_filter(
+        "(.items[-3:][] | select(.done)) |= empty",
+        json!({"items":[{"id":1},{"id":2,"done":true},{"id":3,"done":true},{"id":4}]}),
+        json!({"items":[{"id":1},{"id":4}]}),
+    );
+    assert_filter(
+        ".a[-2:][]? |= tonumber?",
+        json!({"a":["1","2","bad","x"]}),
+        json!({"a":["1","2"]}),
+    );
+    assert_filter(
+        "(.[-3:][0:2][], .[2]) |= empty",
+        json!([1, 2, 3, 4]),
+        json!([1, 4]),
+    );
+}
+
+#[test]
+fn removing_a_whole_slice_keeps_updates_on_the_original_rows_like_jq_1_7() {
+    for (source, expected) in [
+        ("(.[2],.[:1]) |= empty", json!([2, 4])),
+        ("(.[:1],.[2]) |= empty", json!([2, 4])),
+        ("(.[:0],.[2]) |= empty", json!([1, 2, 4])),
+        ("(.[-3:-1],.[3]) |= empty", json!([1])),
+        (
+            r#"(.[:1],.[2]) |= if type == "array" then empty else . * 10 end"#,
+            json!([2, 30, 4]),
+        ),
+        (
+            r#"(.[:1],.[2]) |= if type == "array" then empty else null end"#,
+            json!([2, null, 4]),
+        ),
+        (
+            r#"try ((.[:1],.[2],.[1]) |= if type == "array" then empty else error(tostring) end) catch ."#,
+            json!("3"),
+        ),
+    ] {
+        assert_filter(source, json!([1, 2, 3, 4]), expected);
+    }
+    assert_filter(
+        "(.[:1],(.[]|select(.==4))) |= empty",
+        json!([1, 2, 3, 4, 5]),
+        json!([2, 3, 5]),
+    );
+    assert_filter(
+        "(.rows[:1],.rows[2]) |= empty",
+        json!({"rows":[1,2,3,4]}),
+        json!({"rows":[2,4]}),
+    );
+}
+
+#[test]
+fn overlapping_slices_remove_each_underlying_slot_once() {
+    assert_filter(
+        "(.[0:2][], .[1:3][]) |= empty",
+        json!([1, 2, 3, 4]),
+        json!([4]),
+    );
+}
+
+#[test]
+fn file_updates_evaluate_selected_rows_in_order_before_removing_slots() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        r#"echo '[1,2,3,4]' > rows
+jq 'try (.[0,2,3,1] |= if . == 1 then empty else error(tostring) end) catch .' rows"#,
+        &Invoker,
+    );
+    assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&outcome.output).unwrap(),
+        json!("3"),
+    );
+}
+
+#[test]
+fn deletions_use_each_calls_original_positions_like_jq_1_7() {
+    let document = |a: Value| json!({"a":a,"ok":false,"o":{},"empty":[]});
+    let nested = document(json!([1,null,{"b":"hi"}]));
+    let last = document(json!([{"b":"hi"}]));
+    let letters = json!(["a", "b", "c"]);
+    for (source, input, expected) in [
+        ("del(.a[0],.a[1])", &nested, last.clone()),
+        (r#"delpaths([["a",0],["a",1]])"#, &nested, last.clone()),
+        (r#"delpaths([["a",1],["a",0]])"#, &nested, last),
+        ("del(.a[1,2])", &nested, document(json!([1]))),
+        (
+            "del(.a[] | select(.==null))",
+            &nested,
+            document(json!([1,{"b":"hi"}])),
+        ),
+        ("del(.[0,1])", &letters, json!(["c"])),
+        ("delpaths([[1],[0]])", &letters, json!(["c"])),
+        ("del(.[1,1])", &letters, json!(["a", "c"])),
+        ("del(.[0]) | del(.[1])", &letters, json!(["b"])),
+        ("del(.[-1,2,0])", &letters, json!(["b"])),
+        ("del(.[0,1,3]?)", &letters, json!(["c"])),
+        ("delpaths([])", &letters, letters.clone()),
+        (
+            "delpaths([[-1,-1],[1,0],[0]])",
+            &json!([[0, 1, 2], [3, 4, 5]]),
+            json!([[4]]),
+        ),
+    ] {
+        assert_filter(source, input.clone(), expected);
+    }
+}
+
+#[test]
+fn deletions_resolve_disjoint_slices_and_indices_together() {
+    for (source, expected) in [
+        ("del(.[2],.[:1])", json!([2, 4, 5])),
+        (r#"delpaths([[2],[{"start":0,"end":1}]])"#, json!([2, 4, 5])),
+        ("del(.[:1],.[-1])", json!([2, 3, 4])),
+        ("del(.[-1],.[:1])", json!([2, 3, 4])),
+        ("del(.[:2],.[-1])", json!([3, 4])),
+        ("del(.[3],.[0:2])", json!([3, 5])),
+        ("del(.[:-2],.[-1:])", json!([4])),
+        ("del(.[:0],.[-1])", json!([1, 2, 3, 4])),
+        ("del(.[-99:2],.[4])", json!([3, 4])),
+        ("del(.[1:3][0],.[-1])", json!([1, 3, 4])),
+        ("del(.[1:][-2:],.[0])", json!([2, 3])),
+    ] {
+        assert_filter(source, json!([1, 2, 3, 4, 5]), expected);
+    }
+}
+
+#[test]
+fn deletions_skip_optional_lookups_through_null() {
+    assert_filter(
+        "del(.[][0]?)",
+        json!([null, [1, 2, 3]]),
+        json!([null, [2, 3]]),
+    );
+    assert_filter(
+        "del(.a[] | .b?)",
+        json!({"a":[1,null,{"b":"hi"}],"ok":false,"o":{},"empty":[]}),
+        json!({"a":[1,null,{}],"ok":false,"o":{},"empty":[]}),
+    );
+}
+
+#[test]
+fn from_entries_matches_jq_1_7_for_named_rows_and_value_precedence() {
+    let check = |source: &str, input: Value, expected: Value| {
         let outcome = filter(source, input);
         assert_eq!(outcome.exit_code.get(), 0, "{source}: {outcome:?}");
         assert_eq!(
-            serde_json::from_str::<Value>(&outcome.output).expect("JSON"),
+            serde_json::from_str::<Value>(&outcome.output).unwrap(),
+            expected,
+            "{source}"
+        );
+    };
+    let object = json!({"a":1,"b":false,"c":null});
+    for (source, expected) in [
+        (
+            "to_entries | map({Name:.key,Value:.value}) | from_entries | length",
+            json!(3),
+        ),
+        (
+            "to_entries | map({name:.key,value:.value}) | from_entries | keys",
+            json!(["a", "b", "c"]),
+        ),
+        (
+            "to_entries | map({key:.key,Value:.value}) | from_entries",
+            object.clone(),
+        ),
+        ("with_entries({Name:.key,Value:.value})", object.clone()),
+        ("to_entries | from_entries", object.clone()),
+    ] {
+        check(source, object.clone(), expected);
+    }
+    for (input, expected) in [
+        (
+            json!([
+                {"Key":"x","Value":1},
+                {"name":"y","value":false,"Value":9},
+                {"Name":"z","value":null,"Value":4}
+            ]),
+            json!({"x":1,"y":false,"z":null}),
+        ),
+        (
+            json!([{"key":"a","Name":"b","value":1},{"Key":"a","Value":2}]),
+            json!({"a":2}),
+        ),
+        (
+            json!([
+                {"key":"w","Key":"x","value":0},
+                {"key":false,"Key":"x","name":"y","Value":1},
+                {"key":null,"Key":false,"name":"y","Name":"z"}
+            ]),
+            json!({"w":0,"x":1,"y":null}),
+        ),
+        (json!([]), json!({})),
+    ] {
+        check("from_entries", input, expected);
+    }
+}
+
+#[test]
+fn from_entries_rejects_invalid_keys_before_length_and_allows_catch() {
+    for (input, kind) in [
+        (json!([{"value":7}]), "null"),
+        (json!([{"key":3,"value":7}]), "number"),
+        (
+            json!([{"key":"ok"},{"key":true,"Name":"ignored"}]),
+            "boolean",
+        ),
+    ] {
+        let failed = filter("from_entries | length", input.clone());
+        assert_eq!(failed.exit_code.get(), 1, "{failed:?}");
+        assert!(
+            failed.output.starts_with(&format!("jq: \"{kind} (")),
+            "{failed:?}"
+        );
+        assert_eq!(failed.output.lines().count(), 1, "{failed:?}");
+
+        let caught = filter(r#"try from_entries catch "bad key""#, input);
+        assert_eq!(caught.exit_code.get(), 0, "{caught:?}");
+        assert_eq!(caught.output, r#""bad key""#);
+    }
+}
+
+#[test]
+fn an_object_index_error_reaches_the_shell_through_command_substitution() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        r#"page='{"message":"Bad credentials"}'
+if n=$(echo "$page" | jq -r '.[0].number // "none"'); then echo "newest: $n"; else echo 'unexpected answer'; fi"#,
+        &Invoker,
+    );
+    assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
+    assert_eq!(
+        outcome.output,
+        "jq: \"Cannot index object with number\"\nunexpected answer"
+    );
+}
+
+#[test]
+fn non_string_object_indices_fail_with_the_key_type() {
+    for (source, kind) in [
+        (".[0]", "number"),
+        (".[-1]", "number"),
+        ("first", "number"),
+        ("last", "number"),
+        ("nth(1)", "number"),
+        ("getpath([0])", "number"),
+        ("has(0)", "number"),
+        ("del(.[0])", "number"),
+        ("delpaths([[-2]])", "number"),
+        ("path(.[0])", "number"),
+        ("module {}; .[0]", "number"),
+        ("0 as $i | .[$i]", "number"),
+        ("def at(i): .[i]; at(0)", "number"),
+        ("[.] | .[][0]", "number"),
+        (". as [$x] | $x", "number"),
+        ("reduce . as {(.a):$x} (0; .+$x)", "number"),
+        (".[null]", "null"),
+        (".[true]", "boolean"),
+        (".[[]]", "array"),
+        (".[{}]", "object"),
+    ] {
+        let outcome = filter(source, json!({"a": 1}));
+        assert_eq!(outcome.exit_code.get(), 1, "{source}: {outcome:?}");
+        assert_eq!(
+            outcome.output,
+            format!("jq: \"Cannot index object with {kind}\""),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn object_index_errors_and_valid_lookups_match_jq_1_7() {
+    for (source, expected) in [
+        ("[.[0]?]", json!([])),
+        (r#"try .[0] catch "caught""#, json!("caught")),
+        (r#"try .[error("key")]? catch ."#, json!("key")),
+        (r#"[.["a",0,"b"]?]"#, json!([1, null])),
+        ("del(.[0]?)", json!({"a": 1})),
+        (r#"[null | .[0], .["a"], first]"#, json!([null, null, null])),
+        ("[[] | .[0], first, last]", json!([null, null, null])),
+        (r#"[{"0":"z"} | .["0"], .missing]"#, json!(["z", null])),
+        (
+            r#"[has("a"), has("b"), ([1] | has(0))]"#,
+            json!([true, false, true]),
+        ),
+        (r#"{k:"a", row:{a:1}} | .row[.k]"#, json!(1)),
+        ("[[[1,2],[3,4]] | .[][0,1]]", json!([1, 3, 2, 4])),
+    ] {
+        let outcome = filter(source, json!({"a": 1}));
+        assert_eq!(outcome.exit_code.get(), 0, "{source}: {outcome:?}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&outcome.output).unwrap(),
             expected,
             "{source}"
         );
@@ -116,6 +689,42 @@ fn a_computed_whole_number_prints_without_a_fraction_and_a_written_one_as_writte
             .run(&format!("echo '{input}' | jq {arguments}"), &Invoker);
         assert_eq!(outcome.output, expected, "{input} | {arguments}");
         assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
+    }
+}
+
+#[test]
+fn join_matches_jq_1_7_for_missing_fields_scalars_and_each_separator() {
+    for (script, expected) in [
+        (
+            r#"echo '[{"first":"Ann","mid":null,"last":"Lee"}]' | jq -r '.[] | [.first,.mid,.last] | join("|")'"#,
+            "Ann||Lee",
+        ),
+        (
+            r#"jq -n '([], [null], [1,null,true,1.50]) | join(",")'"#,
+            "\"\"\n\"\"\n\"1,,true,1.50\"",
+        ),
+        (
+            r#"jq -nr '[null,false,null,null] | join("a","b")'"#,
+            "afalseaa\nbfalsebb",
+        ),
+        (r#"jq -nr '[null,1,"a b"] | @sh'"#, "null 1 'a b'"),
+    ] {
+        let outcome = Interpreter::new(Limits::default(), shell_threads()).run(script, &Invoker);
+        assert_eq!(outcome.exit_code.get(), 0, "{script}: {outcome:?}");
+        assert_eq!(outcome.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn join_rejects_nested_values_without_printing_a_result() {
+    for (input, field) in [
+        (json!([["a"], {"b":1}]), r#"array (["a"])"#),
+        (json!(["ok", {"b":1}]), r#"object ({"b":1})"#),
+    ] {
+        let outcome = filter(r#"join(",")"#, input);
+        assert_eq!(outcome.exit_code.get(), 1, "{outcome:?}");
+        let reason = format!("{field} cannot be joined. Use an array of scalars.");
+        assert_eq!(outcome.output, format!("jq: {}", json!(reason)));
     }
 }
 

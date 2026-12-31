@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashSet, VecDeque},
     fmt,
     ops::Range,
@@ -19,6 +20,7 @@ use serde_json::Value;
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
+    follow::BidTime,
     progress::ProgressText,
     wake::{Owed, WakeOrigin},
 };
@@ -146,7 +148,7 @@ impl InboundMessage {
         discord::snowflake(id?)
     }
 
-    pub(crate) fn asked_at(&self) -> tokio::time::Instant {
+    pub(crate) fn asked_at(&self) -> BidTime {
         use crate::session::JobOrigin;
         match &self.message_id {
             MessageId::Job {
@@ -170,8 +172,11 @@ impl InboundMessage {
             | MessageId::Github(_)
             | MessageId::Follow(..)
             | MessageId::Untagged(_)
-            | MessageId::Wake { .. }
-            | MessageId::Resumed(_) => self.received_at,
+            | MessageId::Wake { .. } => BidTime::Live(self.received_at),
+            MessageId::Resumed(turn) => BidTime::Recovered {
+                at: turn.received_at,
+                restored: self.received_at,
+            },
         }
     }
 
@@ -260,23 +265,23 @@ pub enum MediaRefusal {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum InputRefusal {
-    Unsupported,
+    Unsupported(&'static str),
     TooMuch,
 }
 
 impl InputRefusal {
+    const TEXT_OR_PHOTO: Self = Self::Unsupported("Please resend as text or attach a photo.");
+
     pub(crate) const fn reason(self) -> &'static str {
         match self {
-            Self::Unsupported => "unsupported-message",
+            Self::Unsupported(_) => "unsupported-message",
             Self::TooMuch => "input-limit",
         }
     }
 
     pub(crate) const fn reply(self) -> &'static str {
         match self {
-            Self::Unsupported => {
-                "Please resend as text, a voice note or other audio, a video, a PNG, JPEG, WebP, HEIC or HEIF image, a sticker, a location, a contact card, or a PDF, DOC, DOCX, XLSX, PPTX, RTF, CSV or TXT file."
-            }
+            Self::Unsupported(reply) => reply,
             Self::TooMuch => {
                 "That's more than I can take in one go: too many files or messages, or too much text. Send a smaller piece."
             }
@@ -483,7 +488,8 @@ impl MessageId {
             Self::Wake {
                 notice,
                 origin:
-                    WakeOrigin::Scheduled
+                    WakeOrigin::Reminder(_)
+                    | WakeOrigin::Scheduled
                     | WakeOrigin::Subscription(_)
                     | WakeOrigin::Repeat(None | Some(crate::store::CheckState::Failed)),
                 ..
@@ -598,7 +604,11 @@ impl MessageId {
                 ..
             } => Trigger::Probe,
             Self::Wake {
-                origin: WakeOrigin::Scheduled | WakeOrigin::Repeat(_) | WakeOrigin::Subscription(_),
+                origin:
+                    WakeOrigin::Reminder(_)
+                    | WakeOrigin::Scheduled
+                    | WakeOrigin::Repeat(_)
+                    | WakeOrigin::Subscription(_),
                 ..
             } => Trigger::Wake,
             Self::Job { .. } | Self::Subagent { .. } => Trigger::Job,
@@ -722,27 +732,50 @@ impl TransportEvent {
 pub(crate) enum OwnerStop {
     All,
     Through(std::time::Instant),
-    DiscordThrough { at: std::time::Instant, id: u64 },
-    ExplicitThrough(std::time::Instant),
+    DiscordThrough {
+        at: std::time::Instant,
+        id: u64,
+    },
+    Message {
+        received: tokio::time::Instant,
+        missed: Option<SystemTime>,
+        explicit_only: bool,
+    },
 }
 
 impl OwnerStop {
-    pub(crate) fn through_message(message: &InboundMessage) -> Self {
-        let at = message.received_at.into_std();
-        if message.tracking.missed().is_some()
+    pub(crate) fn through_message(
+        message: &InboundMessage,
+        missed: Option<SystemTime>,
+        explicit_only: bool,
+    ) -> Self {
+        if missed.is_some()
             && let Some(id) = message.discord_id()
         {
-            Self::DiscordThrough { at, id }
+            Self::DiscordThrough {
+                at: message.received_at.into_std(),
+                id,
+            }
         } else {
-            Self::Through(at)
+            Self::Message {
+                received: message.received_at,
+                missed,
+                explicit_only,
+            }
         }
     }
 
-    pub(crate) fn includes(self, asked: std::time::Instant, followed: bool) -> bool {
+    pub(crate) fn includes_turn(self, asked: BidTime, followed: bool) -> bool {
         match self {
             Self::All => true,
-            Self::Through(cutoff) | Self::DiscordThrough { at: cutoff, .. } => asked <= cutoff,
-            Self::ExplicitThrough(cutoff) => !followed && asked <= cutoff,
+            Self::Through(cutoff) | Self::DiscordThrough { at: cutoff, .. } => {
+                asked.covered_by(cutoff.into(), None)
+            }
+            Self::Message {
+                received,
+                missed,
+                explicit_only,
+            } => (!explicit_only || !followed) && asked.covered_by(received, missed),
         }
     }
 }
@@ -1059,29 +1092,30 @@ impl TransportIdentity {
         {
             return true;
         }
-        if let Some(handle) = &self.handle {
-            let mention = format!("@{handle}");
-            if text
-                .to_ascii_lowercase()
-                .contains(&mention.to_ascii_lowercase())
-            {
-                return true;
-            }
-        }
-        false
+        self.handle
+            .as_deref()
+            .is_some_and(|handle| split_handle_mention(text, handle).is_some())
     }
 
     pub fn strip_mentions(&self, text: &str) -> String {
-        let mut stripped = text.to_owned();
+        let mut stripped = Cow::Borrowed(text);
         if let Some(user_id) = &self.user_id {
             for form in [format!("<@{user_id}>"), format!("<@!{user_id}>")] {
-                stripped = stripped.replace(&form, " ");
+                stripped = Cow::Owned(stripped.replace(&form, " "));
             }
         }
-        if let Some(handle) = &self.handle {
-            stripped = remove_ascii_insensitive(&stripped, &format!("@{handle}"));
+        let Some(handle) = &self.handle else {
+            return stripped.into_owned();
+        };
+        let mut rest = stripped.as_ref();
+        let mut kept = String::with_capacity(rest.len());
+        while let Some((before, after)) = split_handle_mention(rest, handle) {
+            kept.push_str(before);
+            kept.push(' ');
+            rest = after;
         }
-        stripped
+        kept.push_str(rest);
+        kept
     }
 }
 
@@ -1100,19 +1134,14 @@ pub(crate) fn is_stop_word(
     !candidate.is_empty() && stop_words.contains(&candidate)
 }
 
-fn remove_ascii_insensitive(text: &str, needle: &str) -> String {
-    let lowered_text = text.to_ascii_lowercase();
-    let lowered_needle = needle.to_ascii_lowercase();
-    let mut kept = String::with_capacity(text.len());
-    let mut cursor = 0;
-    while let Some(found) = lowered_text[cursor..].find(&lowered_needle) {
-        let start = cursor + found;
-        kept.push_str(&text[cursor..start]);
-        kept.push(' ');
-        cursor = start + lowered_needle.len();
-    }
-    kept.push_str(&text[cursor..]);
-    kept
+fn split_handle_mention<'a>(text: &'a str, handle: &str) -> Option<(&'a str, &'a str)> {
+    text.match_indices('@').find_map(|(start, _)| {
+        let (before, tagged) = text.split_at(start);
+        let (name, after) = tagged.strip_prefix('@')?.split_at_checked(handle.len())?;
+        (name.eq_ignore_ascii_case(handle)
+            && !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+        .then_some((before, after))
+    })
 }
 
 pub(crate) trait ChatTransport: Send {
@@ -1511,6 +1540,14 @@ pub enum TransportError {
     RestCooldown,
     #[error("The chat service asked for a pause that is still running, so the call was not sent")]
     ProgressCooldown,
+    #[error(
+        "chat service refused login (HTTP {status}{})",
+        service_code.map_or_else(String::new, |code| format!(", service code {code}"))
+    )]
+    LoginRefused {
+        status: u16,
+        service_code: Option<i64>,
+    },
     #[error("chat service refused a reply (HTTP {status}, service code {service_code:?})")]
     ReplyRefused {
         status: u16,
@@ -1593,6 +1630,7 @@ impl TransportError {
             Self::MediaUpload(_)
             | Self::Misaddressed
             | Self::Service { .. }
+            | Self::LoginRefused { .. }
             | Self::RestCooldown
             | Self::ProgressCooldown
             | Self::Closed
@@ -1629,9 +1667,10 @@ impl TransportError {
             Self::EmptyCredential { .. } => "empty-credential",
             Self::NonUtf8Credential { .. } => "non-utf8-credential",
             Self::Request(_) => "request",
-            Self::Service { .. } | Self::ReplyRefused { .. } | Self::SessionStartLimit { .. } => {
-                "service"
-            }
+            Self::Service { .. }
+            | Self::LoginRefused { .. }
+            | Self::ReplyRefused { .. }
+            | Self::SessionStartLimit { .. } => "service",
             Self::RestCooldown => "rest-cooldown",
             Self::ProgressCooldown => "progress-cooldown",
             Self::AssetTooLarge { .. } => "asset-too-large",
@@ -2432,6 +2471,20 @@ mod tests {
                 if expected { "" } else { "not" }
             );
         }
+    }
+
+    #[test]
+    fn a_longer_handle_cannot_turn_into_a_stop_word() {
+        let identity = TransportIdentity {
+            user_id: None,
+            handle: Some("orchard_bot".to_owned()),
+        };
+        assert!(!is_stop_word(Some(&identity), "@orchard_botstop", &words()));
+        assert!(is_stop_word(
+            Some(&identity),
+            "@Orchard_Bot stop!",
+            &words()
+        ));
     }
 
     #[test]

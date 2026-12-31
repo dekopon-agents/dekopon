@@ -920,7 +920,7 @@ async fn a_watch_interval_longer_than_its_run_is_refused_before_any_probe() {
     let directory = temporary();
     let store = wake_store(directory.path());
     let wakes = crate::wake::SessionWakes::new(
-        (anchor(), std::time::Instant::now()),
+        (anchor(), crate::follow::BidTime::now()),
         IdSequence::for_session(),
         Arc::clone(&store),
         (

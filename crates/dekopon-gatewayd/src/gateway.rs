@@ -467,6 +467,7 @@ pub(crate) struct ResidentModels {
 }
 
 struct ReloadState {
+    offers: Option<Arc<wake::WakeStore>>,
     active: Arc<ArcSwap<ServingGeneration>>,
     path: PathBuf,
     config: config::ResolvedConfig,
@@ -646,6 +647,16 @@ fn catchup_stop(message: &InboundMessage) -> CancelRequest {
     request
 }
 
+pub(crate) fn reminder_signal() -> Option<tokio::signal::unix::Signal> {
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()) {
+        Ok(signal) => Some(signal),
+        Err(error) => {
+            dekopon_core::warn_event!(event: "gateway_reminder_signal_failed", class: "signal", error: &error);
+            None
+        }
+    }
+}
+
 impl Gateway {
     #[cfg(test)]
     pub(crate) fn new(
@@ -775,6 +786,7 @@ impl Gateway {
             .config
             .log_route_warnings(&self.active.load().routes);
         self.reload = Some(ReloadState {
+            offers: self.runner.offers().cloned(),
             active: Arc::clone(&self.active),
             path,
             config: candidate.config,
@@ -853,7 +865,7 @@ impl Gateway {
         shutdown: impl Future<Output = ()> + Send,
         grace: Duration,
     ) -> ServeOutcome {
-        self.serve_until_stopped(receiver, shutdown, grace)
+        self.serve_until_stopped(receiver, shutdown, grace, reminder_signal())
             .await
             .finish()
             .await
@@ -868,6 +880,7 @@ impl Gateway {
         mut receiver: dekopon_concurrency::Receiver<TransportEvent>,
         shutdown: F,
         grace: Duration,
+        mut inspect: Option<tokio::signal::unix::Signal>,
     ) -> Exit
     where
         F: Future<Output = ()> + Send,
@@ -1017,6 +1030,16 @@ impl Gateway {
                 Some(ended) = choices.join_next(), if !choices.is_empty() => {
                     self.settle_choice(&mut sessions, &mut controls, ended);
                 },
+                Some(()) = async { inspect.as_mut()?.recv().await }, if wake_query.is_none() => {
+                    if let Some(store) = self.runner.offers() {
+                        store.report_waiting();
+                    }
+                },
+                Some(store) = async {
+                    let store = self.runner.offers()?;
+                    store.check_reminders.notified().await;
+                    Some(store)
+                }, if wake_query.is_none() => store.resume_reminders(&self.active.load().routes),
                 Some(store) = async {
                     let store = self.runner.offers()?;
                     let at = store.next_at()?;
@@ -1025,8 +1048,9 @@ impl Gateway {
                     }
                     Some(Arc::clone(store))
                 }, if wake_query.is_none() => {
+                    let routes = Arc::clone(&self.active.load().routes);
                     wake_query = Some(offload(move || {
-                        store.take_due(SystemTime::now()).map(|due| (store, due))
+                        store.take_due_for(SystemTime::now(), &routes).map(|due| (store, due))
                     }));
                 },
                 Some(result) = futures_util::future::OptionFuture::from(wake_query.as_mut()) => {
@@ -1493,10 +1517,12 @@ impl Gateway {
                     id: message.conversation.id.clone(),
                 };
             }
-            let scope = if room_stop {
-                transport::OwnerStop::ExplicitThrough(message.received_at.into_std())
-            } else if followable.is_some() || missed {
-                transport::OwnerStop::through_message(&message)
+            let scope = if followable.is_some() || missed {
+                transport::OwnerStop::through_message(
+                    &message,
+                    missed.then_some(stopped_at),
+                    room_stop,
+                )
             } else {
                 transport::OwnerStop::All
             };
@@ -1822,11 +1848,11 @@ impl Gateway {
         conversation: &Conversation,
         (received_at, stopped_at): (tokio::time::Instant, SystemTime),
     ) {
-        if self
-            .runner
-            .gate
-            .stop_bids((&route.transport, kind), conversation, received_at)
-            && let Some(table) = &self.runner.follow
+        if self.runner.gate.stop_bids(
+            (&route.transport, kind),
+            conversation,
+            (received_at, stopped_at),
+        ) && let Some(table) = &self.runner.follow
         {
             effects.waiting = self
                 .drivers
@@ -2295,7 +2321,12 @@ impl Gateway {
         let wake::Delivery { mut fired, ticket } = delivery;
         let id = fired.id();
         let generation = self.active.load();
-        let answering = match generation.routes.answering(fired.anchor()) {
+        let destination = generation.routes.destination(fired.anchor());
+        if fired.waits_for_agent(destination) {
+            sessions.spawn(record_wake(move || ticket.wait_for_agent()));
+            return;
+        }
+        let answering = match destination.answering() {
             Some(route) if &route.agent == fired.anchor().agent() => true,
             Some(_) => fired.owe_post(),
             None => false,
@@ -2770,6 +2801,22 @@ impl ReloadState {
             return;
         };
         let changed = digest != self.gateway_digest;
+        if changed && self.config.metering != candidate.config.metering {
+            let metering = Arc::clone(&self.metering);
+            let limits = candidate.config.metering.clone();
+            let reloaded = offload(move || limits.reload(&metering));
+            match reloaded.await {
+                Ok(Ok(())) => {}
+                Ok(Err(dekopon_model_token_governor::ReloadFailed)) => return,
+                Err(error) => {
+                    dekopon_core::error_event!(
+                        event: "gateway_metering_reload_task_failed",
+                        class: dekopon_core::TaskOutcome::from(error).category()
+                    );
+                    return;
+                }
+            }
+        }
         self.settle(candidate, observed, digest, refreshed_proxy);
         if changed {
             self.expire_absent_mail().await;
@@ -2934,17 +2981,11 @@ impl ReloadState {
         candidate
             .config
             .log_route_warnings(&self.active.load().routes);
+        if let Some(store) = &self.offers {
+            store.check_reminders.notify_one();
+        }
         self.credentials.set_active_models(&candidate.config.models);
         self.gate.resize(candidate.config.sessions.max_concurrent);
-        let metering = &candidate.config.metering;
-        self.metering.reload_limits(
-            metering
-                .budgets
-                .iter()
-                .map(|budget| (&budget.agent, budget.meters.as_slice()))
-                .collect(),
-            &metering.models,
-        );
         self.config = candidate.config;
         self.sources = sources;
         tracing::info!(

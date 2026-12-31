@@ -471,6 +471,12 @@ async fn a_space_must_allow_the_session_gate() {
         refusal.session,
         dekopon_broker_protocol::SessionRefusal::Other
     );
+    assert!(matches!(
+        broker
+            .run_command(&gateway(), Some(&grant), Some(&claim), "probe", &[], false)
+            .await,
+        Err(dekopon_broker_host::BrokerHostError::UnknownCommandWord { word }) if word == "probe"
+    ));
     let proposal = request(300, "cli-probe.reverse");
     let result = broker
         .invoke(

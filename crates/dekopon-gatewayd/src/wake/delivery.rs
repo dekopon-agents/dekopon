@@ -10,8 +10,8 @@ use crate::{
     collection::Dispositions,
     jobs::{FinishedJob, Withdrawal},
     pr_subscription::CommentKey,
-    store::{CameDue, ConversationKey, JobRow, Owed, StoreFailed, WaitLine},
-    transport::CancelRequest,
+    store::{CameDue, ConversationKey, JobPhase, JobRow, Owed, StoreFailed, WaitLine},
+    transport::{CancelRequest, MAX_OUTBOUND_TEXT_BYTES, ReplyTarget},
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -213,6 +213,21 @@ impl JobReport {
         }
     }
 
+    pub(super) fn promised(&self) -> Option<Promised> {
+        let single = match self {
+            Self::Restored(job) => Some((job.row.id, job.row.phase == JobPhase::Running)),
+            Self::Finished(job) => job.files().is_empty().then_some((job.id(), false)),
+        };
+        let files = self
+            .files()
+            .iter()
+            .map(|file| (file.id, file.interrupted()));
+        Some(Promised::jobs(
+            &self.anchor()?.reply,
+            single.into_iter().chain(files),
+        ))
+    }
+
     pub(crate) fn is_stopped_by(&self, request: &CancelRequest) -> bool {
         self.anchor()
             .is_some_and(|anchor| anchor.is_stopped_by(request))
@@ -239,15 +254,49 @@ pub(crate) enum Announced {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Promised {
-    Reminder { note: String, announced: Announced },
-    Job(JobId),
+    Reminder {
+        note: String,
+        announced: Announced,
+    },
+    Job {
+        reply: ReplyTarget,
+        list: String,
+        ended: usize,
+        interrupted: usize,
+    },
 }
 
 impl Promised {
+    fn jobs(reply: &ReplyTarget, jobs: impl Iterator<Item = (JobId, bool)>) -> Self {
+        let mut list = String::new();
+        let (mut ended, mut interrupted) = (0, 0);
+        for (id, cut) in jobs {
+            interrupted += usize::from(cut);
+            ended += usize::from(!cut);
+            if list.len() >= MAX_OUTBOUND_TEXT_BYTES {
+                continue;
+            }
+            if !list.is_empty() {
+                list.push(' ');
+            }
+            if cut {
+                list.push_str(&format!("The restart interrupted job {id}."));
+            } else {
+                list.push_str(&format!("Job {id} ended."));
+            }
+        }
+        Self::Job {
+            reply: reply.clone(),
+            list,
+            ended,
+            interrupted,
+        }
+    }
+
     pub(crate) const fn announced(&self) -> Announced {
         match self {
             Self::Reminder { announced, .. } => *announced,
-            Self::Job(_) => Announced::InChat,
+            Self::Job { .. } => Announced::InChat,
         }
     }
 
@@ -255,7 +304,7 @@ impl Promised {
         let refusal = refusal.for_waiting_work();
         self.line(&match self {
             Self::Reminder { .. } => format!("{refusal} I'll work on it then."),
-            Self::Job(_) => format!("{refusal} I'll look at it then."),
+            Self::Job { .. } => format!("{refusal} I'll look at it then."),
         })
     }
 
@@ -266,8 +315,20 @@ impl Promised {
     fn line(&self, reason: &str) -> String {
         match self {
             Self::Reminder { note, .. } => super::reminder_text(note, reason),
-            Self::Job(id) => {
-                crate::transport::bound_outbound(&format!("Job {id} ended.\n\n{reason}"))
+            Self::Job {
+                reply,
+                list,
+                ended,
+                interrupted,
+            } => {
+                let line = format!("{list}\n\n{reason}");
+                if line.len() <= MAX_OUTBOUND_TEXT_BYTES && reply.fits_one_message()(&line) {
+                    return line;
+                }
+                reply.bound_to_one_message(&format!(
+                    "Of {} jobs, {ended} finished and the restart interrupted {interrupted}. See `jobs` for details.\n\n{reason}",
+                    ended + interrupted
+                ))
             }
         }
     }
@@ -312,6 +373,13 @@ impl DeliveryTicket {
 
     pub(crate) fn files(&self) -> &[Arc<crate::jobs::JobFile>] {
         &self.files
+    }
+
+    pub(crate) fn wait_for_agent(mut self) -> Result<(), StoreFailed> {
+        match (self.store.take(), self.delivered) {
+            (Some(store), Delivered::Wake(id)) => store.wait_for_agent(id),
+            (Some(_), Delivered::Job(_)) | (None, _) => Ok(()),
+        }
     }
 
     pub(crate) fn park(mut self) {
@@ -373,5 +441,32 @@ impl Dispositions {
             }
         }
         removals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_list_that_leaves_no_room_for_the_reason_becomes_counts() {
+        let chat = ReplyTarget::Telegram {
+            chat_id: 1,
+            reply_to: None,
+            message_thread_id: None,
+        };
+        let reason = "It resets in 1 hour. I'll look at it then.";
+        for (target, total) in [(chat, 200), (ReplyTarget::Check, 900)] {
+            let jobs = (1..=total).map(|id| (JobId::new(id), id % 3 == 0));
+            let line = Promised::jobs(&target, jobs).line(reason);
+            assert_eq!(
+                line,
+                format!(
+                    "Of {total} jobs, {} finished and the restart interrupted {}. See `jobs` for details.\n\n{reason}",
+                    total - total / 3,
+                    total / 3
+                )
+            );
+        }
     }
 }

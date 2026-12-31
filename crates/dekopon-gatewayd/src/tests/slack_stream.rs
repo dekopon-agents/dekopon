@@ -310,7 +310,7 @@ async fn every_edit_that_fits_a_message_keeps_its_text_within_slacks_count() {
         .slack()
         .expect("a Slack driver")
         .act_on_message(
-            &thread,
+            &crate::transport::slack::PostContext::reply(thread),
             dekopon_agent::attachment::MessageAction::Edit {
                 ts: &posted.id,
                 text: &text,
@@ -745,11 +745,12 @@ async fn a_reader_stop_on_the_removal_retry_prevents_replacement_and_upload() {
 
 #[tokio::test]
 async fn a_stopped_preview_is_never_reposted_when_the_edit_is_uncertain_or_refused() {
-    for (length, update) in [
-        (300, Reply::Never),
-        (300, Reply::Refused("internal_error")),
-        (300, Reply::Refused("cant_update_message")),
-        (5_000, Reply::Taken),
+    let short = || vec![format!("short preview {}", "x".repeat(300))];
+    for (preview, update) in [
+        (short(), Reply::Never),
+        (short(), Reply::Refused("internal_error")),
+        (short(), Reply::Refused("cant_update_message")),
+        (pieces(1, 5_000), Reply::Taken),
     ] {
         let times_out = matches!(update, Reply::Never);
         let refused = matches!(update, Reply::Refused("cant_update_message"));
@@ -760,7 +761,6 @@ async fn a_stopped_preview_is_never_reposted_when_the_edit_is_uncertain_or_refus
             _ => Reply::Taken,
         });
         let turn = Turn::start(&slack);
-        let preview = pieces(1, length);
         turn.write_all(&slack, 1, &preview).await;
         let shown = slack.thread()[0]["text"]
             .as_str()
@@ -785,6 +785,14 @@ async fn a_stopped_preview_is_never_reposted_when_the_edit_is_uncertain_or_refus
         );
         let edits = slack.of("chat.update");
         assert_eq!(edits.len(), 1);
+        assert_eq!(
+            delivery.reply_id.as_deref(),
+            Some(edits[0]["ts"].as_str().unwrap())
+        );
+        assert_eq!(
+            delivery.retained_excerpt,
+            Some(crate::summary::excerpt(&shown))
+        );
         assert_eq!(
             edits[0]["blocks"][0]["text"],
             format!("{shown}\n\n{}", crate::session::STOPPED_REPLY)
@@ -814,6 +822,7 @@ async fn a_stop_already_being_shown_never_restarts_the_stream_on_an_uncertain_ed
     });
     let delivery = turn.end(Terminal::Stopped(cause)).await;
     assert!(!delivery.accepted() && delivery.may_have_landed());
+    assert_eq!(delivery.reply_id, None);
     assert_eq!(
         methods(&slack),
         ["chat.startStream", "chat.stopStream", "chat.update"]
@@ -1414,6 +1423,202 @@ fn asked_in_a_thread() -> InboundMessage {
     inbound
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ending {
+    LastWrite,
+    SessionStop(Notice),
+    WorkerStop(Notice),
+    ModelFailure,
+    Answer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Notice {
+    InPlace,
+    EditRefused,
+    TooLong,
+}
+
+#[test]
+fn a_stop_on_the_last_write_summarizes_the_retained_preview_without_delivering_the_answer() {
+    check_stream_summary(Ending::LastWrite);
+    check_stream_summary(Ending::Answer);
+}
+
+#[test]
+fn a_stop_summarizes_the_visible_answer_whichever_side_finishes_first() {
+    check_stream_summary(Ending::WorkerStop(Notice::InPlace));
+    check_stream_summary(Ending::SessionStop(Notice::InPlace));
+}
+
+#[test]
+fn a_worker_stop_with_a_separate_notice_summarizes_the_preview() {
+    check_stream_summary(Ending::WorkerStop(Notice::EditRefused));
+    check_stream_summary(Ending::WorkerStop(Notice::TooLong));
+}
+
+#[test]
+fn a_session_stop_with_a_separate_notice_summarizes_the_preview() {
+    check_stream_summary(Ending::SessionStop(Notice::EditRefused));
+    check_stream_summary(Ending::SessionStop(Notice::TooLong));
+}
+
+#[test]
+fn a_model_failure_summarizes_the_visible_answer_before_the_explanation() {
+    check_stream_summary(Ending::ModelFailure);
+}
+
+fn check_stream_summary(ending: Ending) {
+    use super::message_traces::{field, summary};
+    use crate::session::{MODEL_DEADLINE_REPLY, STOPPED_REPLY};
+
+    const STREAM_ID: &str = "1700000001.000100";
+    let notice = match ending {
+        Ending::SessionStop(notice) | Ending::WorkerStop(notice) => notice,
+        Ending::LastWrite | Ending::ModelFailure | Ending::Answer => Notice::InPlace,
+    };
+    let separate = notice != Notice::InPlace;
+    let preview = "é".repeat(160);
+    let tail = if notice == Notice::TooLong {
+        12_000
+    } else {
+        80
+    };
+    let written = format!("{preview} {}", "x".repeat(tail));
+    let full = format!("{written} unseen");
+    let (outcome, retained) = match ending {
+        Ending::LastWrite => ("cancelled", format!("{preview}\n\n{STOPPED_REPLY}")),
+        Ending::SessionStop(_) | Ending::WorkerStop(_) if separate => ("cancelled", preview),
+        Ending::SessionStop(_) | Ending::WorkerStop(_) => {
+            ("cancelled", format!("{written}\n\n{STOPPED_REPLY}"))
+        }
+        Ending::ModelFailure => ("failed", format!("{written}\n\n{MODEL_DEADLINE_REPLY}")),
+        Ending::Answer => ("answered", full.clone()),
+    };
+    let spans = traced(async {
+        let directory = temporary();
+        let (broker, _) = stub_broker_assets(
+            directory.path(),
+            vec![
+                plain_response(probe_listing()),
+                plain_response(upper_proposal("create")),
+                asset_response(b"notes", "text/plain"),
+                plain_response(upper_proposal("send")),
+                queued_response(1),
+            ],
+        )
+        .await;
+        let (show, showing) = std::sync::mpsc::channel();
+        let model = PostsThenStreams {
+            script: ModelScript::results([
+                Ok(script_call("probe upper --text create")),
+                Ok(script_call("probe upper --text send")),
+                if ending == Ending::ModelFailure {
+                    Err(InferenceError::DeadlineExceeded)
+                } else {
+                    Ok(answer(&full))
+                },
+            ]),
+            written: BTreeMap::from([(2, vec![written])]),
+            showing: Arc::new(Mutex::new(showing)),
+        };
+        let release = Arc::new(tokio::sync::Notify::new());
+        let waiting = Arc::clone(&release);
+        let slack = slack_taking_files(move |method, _| match (method, ending) {
+            ("chat.startStream", Ending::SessionStop(_)) => {
+                Reply::TakenOnRelease(Arc::clone(&waiting))
+            }
+            ("chat.stopStream", _) if ending == Ending::LastWrite || separate => {
+                Reply::Refused("stopped_by_user")
+            }
+            ("chat.update", _) if notice == Notice::EditRefused => {
+                Reply::Refused("cant_update_message")
+            }
+            _ => Reply::Taken,
+        });
+        let runner = runner_with(broker, Arc::new(model), 4);
+        let inbound = asked_in_a_thread();
+        let stop = crate::transport::CancelRequest::of(&inbound);
+        let session = run_session(
+            Arc::clone(&runner),
+            streaming_route(),
+            inbound,
+            crate::tests::slack(&slack.base).driver(),
+        );
+        tokio::join!(session, async {
+            slack.reached("chat.startStream", 1).await;
+            if matches!(ending, Ending::WorkerStop(_) | Ending::SessionStop(_)) {
+                assert_eq!(runner.gate.cancel(&stop).running, CancelOutcome::Cancelled);
+                if let Ending::WorkerStop(_) = ending {
+                    let method = if separate {
+                        "chat.postMessage"
+                    } else {
+                        "chat.update"
+                    };
+                    slack.reached(method, 1).await;
+                }
+            }
+            show.send(()).unwrap();
+            if let Ending::SessionStop(_) = ending {
+                yield_until("the session records the Stop", || {
+                    !runner.pending_notices.lock().is_empty()
+                })
+                .await;
+                release.notify_one();
+            }
+        });
+        runner.thread_owner.drain().await;
+        let stops = slack.of("chat.stopStream");
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0]["ts"], STREAM_ID);
+        assert_eq!(
+            slack.of("files.getUploadURLExternal").len(),
+            usize::from(ending == Ending::Answer)
+        );
+        assert_eq!(slack.of("chat.postMessage").len(), usize::from(separate));
+        assert_eq!(
+            slack.of("chat.update").len(),
+            usize::from(notice != Notice::TooLong)
+        );
+        let thread = slack.thread();
+        if separate {
+            assert_eq!(thread.len(), 2);
+            assert_eq!(thread[0]["text"].as_str().unwrap().trim_end(), retained);
+            assert_eq!(thread[1]["text"], STOPPED_REPLY);
+        } else {
+            assert_eq!(thread.len(), 1);
+            assert_eq!(thread[0]["blocks"][0]["text"], retained);
+            assert_eq!(thread[0]["ts"], STREAM_ID);
+        }
+    });
+    let delivered = ending != Ending::LastWrite;
+    let audits = spans
+        .iter()
+        .flat_map(|span| span.events.iter())
+        .filter(|event| event.name == "reply.delivered")
+        .map(|event| field(event, "outcome").unwrap().to_string());
+    assert!(audits.eq(delivered.then_some(outcome)), "{ending:?}");
+    let messages = Messages::of(spans);
+    let [message] = messages.named("gateway.message")[..] else {
+        panic!("expected one message");
+    };
+    let row = summary(message);
+    assert_eq!(field(row, "summary.outcome"), Some(&outcome.into()));
+    assert_eq!(field(row, "summary.delivered"), Some(&delivered.into()));
+    assert_eq!(field(row, "summary.reply_id"), Some(&STREAM_ID.into()));
+    let expected = if separate {
+        retained
+    } else {
+        let prefix: String = retained.replace('\n', " ").chars().take(199).collect();
+        format!("{prefix}…")
+    };
+    assert_eq!(
+        field(row, "summary.answered"),
+        Some(&expected.into()),
+        "{ending:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_answer_keeps_growing_and_a_stop_keeps_all_that_the_model_wrote() {
     let directory = temporary();
@@ -1916,7 +2121,7 @@ async fn files_follow_the_streamed_answer_and_a_question_or_a_quiet_ending_remov
         request_name: None,
         request: asking.text,
         agent: "reviewer".parse().unwrap(),
-        received: std::time::Instant::now(),
+        received: crate::follow::BidTime::now(),
         room: false,
         private_follow: false,
         subject: asking.subject.name().clone(),

@@ -59,7 +59,8 @@ use crate::{
     },
     job::{
         Change, Collection, Definition, Files, FinishedFile, FinishedFiles, JobPart, JobRouting,
-        LocalJobs, ReturnedFile, ReturnedFiles, ScriptJobs, Started, Stored, Writer, WrittenFiles,
+        LocalJobs, ReturnedFile, ReturnedFiles, ScriptJobs, Started, Stored, Writer, Written,
+        WrittenFiles,
     },
     limits::{Audience, Budget, OutputBuffer, OutputStream},
     parser::{ParseError, Refusal, Script, arithmetic_integer, parse_subscript},
@@ -109,6 +110,17 @@ enum Sink {
     Buffer { name: String, append: bool },
 }
 
+impl Sink {
+    fn named(name: String, append: bool) -> Self {
+        match name.as_str() {
+            DEV_NULL => Self::Discard,
+            "/dev/stdout" | "/dev/fd/1" => Self::Value,
+            "/dev/stderr" | "/dev/fd/2" => Self::Diagnostics,
+            _ => Self::Buffer { name, append },
+        }
+    }
+}
+
 #[derive(Debug)]
 enum StageInput {
     Inherited,
@@ -125,6 +137,11 @@ struct StageStreams {
     input: StageInput,
     stdout: Sink,
     stderr: Sink,
+}
+
+struct BeforeRedirect {
+    bytes: Option<CapturedBytes>,
+    written: Option<Written>,
 }
 
 enum BuiltinMode {
@@ -697,6 +714,7 @@ struct StderrCapture {
 #[derive(Debug)]
 enum Flush {
     OnClose,
+    BeforeNextCommand { unterminated: bool },
     WithStdout { depth: usize },
 }
 
@@ -759,7 +777,7 @@ impl StderrCapture {
             }
             self.held.extend_from_slice(&part[..take]);
             if take < part.len() {
-                self.truncated = true;
+                self.truncate();
                 return;
             }
             self.lines += usize::from(part.ends_with(b"\n"));
@@ -767,6 +785,11 @@ impl StderrCapture {
     }
 
     fn take(&mut self) -> CapturedBytes {
+        if let Flush::BeforeNextCommand { unterminated } = &mut self.flush
+            && !self.held.is_empty()
+        {
+            *unterminated = !self.held.ends_with(b"\n");
+        }
         let remaining = match &mut self.hold {
             Hold::Shown { max_bytes, .. } => max_bytes,
             Hold::Bytes { maximum } => maximum,
@@ -778,13 +801,32 @@ impl StderrCapture {
         }
     }
 
-    fn finish(mut self) -> CapturedBytes {
+    fn truncate(&mut self) {
         if self.truncated {
-            if !self.held.is_empty() && !self.held.ends_with(b"\n") {
-                self.held.push(b'\n');
+            return;
+        }
+        self.truncated = true;
+        if let Flush::BeforeNextCommand { unterminated } = self.flush {
+            self.truncation_notice(unterminated);
+        }
+    }
+
+    fn truncation_notice(&mut self, unterminated: bool) {
+        if self.held.last().map_or(unterminated, |byte| *byte != b'\n') {
+            self.held.push(b'\n');
+        }
+        self.held
+            .extend_from_slice(b"... redirected diagnostics truncated ...\n");
+    }
+
+    fn finish(mut self) -> CapturedBytes {
+        match self.flush {
+            Flush::BeforeNextCommand { .. } => {}
+            Flush::OnClose | Flush::WithStdout { .. } => {
+                if self.truncated {
+                    self.truncation_notice(false);
+                }
             }
-            self.held
-                .extend_from_slice(b"... redirected diagnostics truncated ...\n");
         }
         CapturedBytes {
             prefix: self.held,
@@ -1360,6 +1402,10 @@ impl<'a> Evaluator<'a> {
                 },
                 Destination::Discard | Destination::Diagnostics => Flush::OnClose,
             };
+        } else if let Sink::Buffer { .. } = stderr {
+            capture.flush = Flush::BeforeNextCommand {
+                unterminated: false,
+            };
         }
         self.stderr_capture.push(capture);
         true
@@ -1383,7 +1429,7 @@ impl<'a> Evaluator<'a> {
     fn shared_stderr(&mut self) -> Option<&mut StderrCapture> {
         let capture = self.stderr_capture.last_mut()?;
         match capture.flush {
-            Flush::OnClose => None,
+            Flush::OnClose | Flush::BeforeNextCommand { .. } => None,
             Flush::WithStdout { depth } => (depth == self.captures.len()).then_some(capture),
         }
     }
@@ -1392,6 +1438,30 @@ impl<'a> Evaluator<'a> {
         if let Some(capture) = self.shared_stderr()
             && !capture.held.is_empty()
         {
+            return self.flush_stderr();
+        }
+        Ok(())
+    }
+
+    fn separate_stderr_log(&self) -> Option<&StderrCapture> {
+        let capture = self.stderr_capture.last()?;
+        match capture.flush {
+            Flush::BeforeNextCommand { .. } => Some(capture),
+            Flush::OnClose | Flush::WithStdout { .. } => None,
+        }
+    }
+
+    fn flush_before_command(&mut self) -> Result<(), FatalError> {
+        if let Some(capture) = self.separate_stderr_log()
+            && (!capture.held.is_empty() || capture.omitted.bytes != 0)
+        {
+            return self.flush_stderr();
+        }
+        Ok(())
+    }
+
+    fn flush_stderr(&mut self) -> Result<(), FatalError> {
+        if let Some(capture) = self.stderr_capture.last_mut() {
             let output = StageOut::at(capture.destination.clone());
             let bytes = capture.take();
             output.merged(self, bytes)?;
@@ -1991,11 +2061,25 @@ impl<'a> Evaluator<'a> {
         Some(Flow::Exit(status))
     }
 
+    fn begin_pipeline(&mut self) -> Result<(), FatalError> {
+        self.budget.charge_step()?;
+        self.flush_before_command()
+    }
+
+    fn defer_pipeline_stderr(&mut self) -> bool {
+        if self.shared_stderr().is_some() || self.separate_stderr_log().is_some() {
+            return false;
+        }
+        self.stderr_capture
+            .push(self.capture_stderr(&Sink::Diagnostics));
+        true
+    }
+
     fn execute_pipeline(
         &mut self,
         pipeline: &Pipeline,
     ) -> Result<(ExitCode, Option<Flow>), FatalError> {
-        self.budget.charge_step()?;
+        self.begin_pipeline()?;
         if self.reader_gone && self.captures.is_empty() {
             return Ok((self.last_status, Some(Flow::Exit(self.last_status))));
         }
@@ -2045,11 +2129,7 @@ impl<'a> Evaluator<'a> {
                     writer,
                 ));
             }
-            let defer_stderr = !producers.is_empty() && self.shared_stderr().is_none();
-            if defer_stderr {
-                self.stderr_capture
-                    .push(self.capture_stderr(&Sink::Diagnostics));
-            }
+            let defer_stderr = !producers.is_empty() && self.defer_pipeline_stderr();
             let last_trace = telemetry::StageTrace::enter(
                 pipeline_id,
                 producers.len(),
@@ -2417,6 +2497,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn start_job(&mut self, background: &Background) -> Result<ExitCode, FatalError> {
+        self.flush_before_command()?;
         let local = Arc::clone(&self.jobs.local);
         let control = self.invoker.job_control().unwrap_or(local.as_ref());
         let files = Arc::default();
@@ -3048,27 +3129,6 @@ impl<'a> Evaluator<'a> {
         Ok(Executed::Result(result))
     }
 
-    fn open_buffers(&mut self, sinks: &[&Sink]) -> Result<(), CommandFailure> {
-        let mut opened: Vec<(&String, Change, CapturedBytes)> = Vec::with_capacity(sinks.len());
-        for sink in sinks {
-            if let Sink::Buffer { name, append } = sink {
-                let open = self.buffers.contains_key(name)
-                    || opened.iter().any(|(earlier, ..)| *earlier == name);
-                let (change, bytes) = match (*append, open) {
-                    (true, true) => continue,
-                    (true, false) => (Change::Created, self.file_to_append(name)?),
-                    (false, _) => (Change::Replaced, CapturedBytes::default()),
-                };
-                opened.push((name, change, bytes));
-            }
-        }
-        for (name, change, bytes) in opened {
-            Arc::make_mut(&mut self.buffers).insert(name.clone(), bytes);
-            self.jobs.written.mark_command(name, change);
-        }
-        Ok(())
-    }
-
     fn expand_redirect_name(
         &mut self,
         word: &Word,
@@ -3109,18 +3169,59 @@ impl<'a> Evaluator<'a> {
                 })?
             }
         };
-        let (stdout, stderr) = follow_redirects(&redirects.output, Sink::Value, |target| {
-            self.expand_redirect_name(
-                target,
-                "dekopon-shell: a redirection target must expand to exactly one buffer name",
-            )
-        })?;
-        self.open_buffers(&[&stdout, &stderr])?;
+        let mut before = BTreeMap::new();
+        let (stdout, stderr) =
+            follow_redirects(&redirects.output, Sink::Value, |target, append| {
+                self.open_output(target, append, &mut before)
+            })
+            .inspect_err(|_| {
+                for (name, previous) in before {
+                    self.jobs.written.restore(&name, previous.written);
+                    let buffers = Arc::make_mut(&mut self.buffers);
+                    if let Some(bytes) = previous.bytes {
+                        buffers.insert(name, bytes);
+                    } else {
+                        buffers.remove(&name);
+                    }
+                }
+            })?;
         Ok(StageStreams {
             input,
             stdout,
             stderr,
         })
+    }
+
+    fn open_output(
+        &mut self,
+        target: &Word,
+        append: bool,
+        before: &mut BTreeMap<String, BeforeRedirect>,
+    ) -> Result<Sink, CommandFailure> {
+        let name = self.expand_redirect_name(
+            target,
+            "dekopon-shell: a redirection target must expand to exactly one buffer name",
+        )?;
+        let sink = Sink::named(name, append);
+        if let Sink::Buffer { name, .. } = &sink {
+            let (change, bytes) = if append {
+                if self.buffers.contains_key(name) {
+                    return Ok(sink);
+                }
+                (Change::Created, self.file_to_append(name)?)
+            } else {
+                (Change::Replaced, CapturedBytes::default())
+            };
+            let previous = Arc::make_mut(&mut self.buffers).insert(name.clone(), bytes);
+            before
+                .entry(name.clone())
+                .or_insert_with(|| BeforeRedirect {
+                    bytes: previous,
+                    written: self.jobs.written.get(name),
+                });
+            self.jobs.written.mark_command(name, change);
+        }
+        Ok(sink)
     }
 
     fn route_flow_diagnostics(
@@ -5419,28 +5520,22 @@ fn unbound(name: &str) -> CommandFailure {
 fn follow_redirects<E>(
     redirects: &[Redirect],
     mut stdout: Sink,
-    mut name: impl FnMut(&Word) -> Result<String, E>,
+    mut open: impl FnMut(&Word, bool) -> Result<Sink, E>,
 ) -> Result<(Sink, Sink), E> {
     let mut stderr = Sink::Diagnostics;
     for redirect in redirects {
-        let sink = match &redirect.target {
-            RedirectTarget::Stream(Stream::Stdout) => stdout.clone(),
-            RedirectTarget::Stream(Stream::Stderr) => stderr.clone(),
+        let target = match &redirect.target {
+            RedirectTarget::Stream(Stream::Stdout) => Sink::Value,
+            RedirectTarget::Stream(Stream::Stderr) => Sink::Diagnostics,
             RedirectTarget::Stream(Stream::Both) => {
                 unreachable!("the lexer never produces `&` as a duplication target")
             }
-            RedirectTarget::Buffer { append, target } => {
-                let name = name(target)?;
-                match name.as_str() {
-                    DEV_NULL => Sink::Discard,
-                    "/dev/stdout" | "/dev/fd/1" => stdout.clone(),
-                    "/dev/stderr" | "/dev/fd/2" => stderr.clone(),
-                    _ => Sink::Buffer {
-                        name,
-                        append: *append,
-                    },
-                }
-            }
+            RedirectTarget::Buffer { append, target } => open(target, *append)?,
+        };
+        let sink = match target {
+            Sink::Value => stdout.clone(),
+            Sink::Diagnostics => stderr.clone(),
+            Sink::Buffer { .. } | Sink::Discard => target,
         };
         match redirect.source {
             Stream::Stdout => stdout = sink,
@@ -5481,9 +5576,10 @@ fn held_streams(statement: &Statement) -> Vec<Sink> {
         } else {
             Sink::Discard
         };
-        let Ok((stdout, stderr)) = follow_redirects(&redirects.output, stdout, |target| {
+        let Ok((stdout, stderr)) = follow_redirects(&redirects.output, stdout, |target, append| {
             // A name that needs expanding is the job's to expand, and is taken for a file.
-            Ok::<_, Infallible>(literal_text(&target.parts).unwrap_or_default().to_owned())
+            let name = literal_text(&target.parts).unwrap_or_default().to_owned();
+            Ok::<_, Infallible>(Sink::named(name, append))
         });
         held.extend([stdout, stderr]);
     }

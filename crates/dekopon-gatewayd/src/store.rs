@@ -34,7 +34,8 @@ pub(crate) use record::Snapshot;
 pub(crate) use record::wake_id;
 pub(crate) use record::{
     AnchorRow, CameDue, Change, CheckOutput, CheckState, FollowRow, JobPhase, JobRow, Owed,
-    PendingDelivery, RepeatCheck, RepeatRow, WaitLine, WakeRow, WakeRowKind, WatchRow,
+    PendingDelivery, ReminderState, RepeatCheck, RepeatRow, WaitLine, WakeRow, WakeRowKind,
+    WatchRow,
 };
 pub use schema::SchemaVersion;
 use schema::{STEPS, Step};
@@ -374,11 +375,25 @@ impl DurableStore {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn restore(&self, now: SystemTime) -> Result<Restored, StoreError> {
-        self.read_back(now).map_err(|error| error.at(&self.path))
+        self.restore_for(now, None)
     }
 
-    fn read_back(&self, now: SystemTime) -> Result<Restored, StoreError> {
+    pub(crate) fn restore_for(
+        &self,
+        now: SystemTime,
+        routes: Option<&crate::routes::RoutingTable>,
+    ) -> Result<Restored, StoreError> {
+        self.read_back(now, routes)
+            .map_err(|error| error.at(&self.path))
+    }
+
+    fn read_back(
+        &self,
+        now: SystemTime,
+        routes: Option<&crate::routes::RoutingTable>,
+    ) -> Result<Restored, StoreError> {
         let now_ms = millis(now);
         let retention_ms = u64::try_from(RETENTION.as_millis()).unwrap_or(u64::MAX);
         let mut connection = self.connection.lock();
@@ -394,10 +409,20 @@ impl DurableStore {
             let mut snapshot = stored.map_err(|()| StoreError::Corrupt {
                 conversation: key.clone(),
             })?;
-            let mut changed = snapshot.expire(now_ms, retention_ms);
+            let mut changed = false;
             for wake in &mut snapshot.wakes {
+                if let WakeRowKind::Once { state } = &mut wake.kind
+                    && wake.next_at_ms <= now_ms
+                    && let Some(routes) = routes
+                {
+                    let next = state
+                        .at_destination(routes.saved_destination(&wake.anchor), &wake.anchor.agent);
+                    changed |= next != *state;
+                    *state = next;
+                }
                 changed |= wake.bound_news();
             }
+            changed |= snapshot.expire(now_ms, retention_ms);
             if changed {
                 write_record(&transaction, &key, &snapshot, now_ms)?;
             }
@@ -627,17 +652,18 @@ impl DurableStore {
         &self,
         name: &str,
     ) -> Result<Option<T>, StoreFailed> {
+        self.serving(|connection| read_meta(connection, name))
+    }
+
+    pub(crate) fn update_meta<T: serde::de::DeserializeOwned + serde::Serialize + Default>(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut T),
+    ) -> Result<(), StoreFailed> {
         self.serving(|connection| {
-            let value: Option<String> = connection
-                .query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
-                    row.get(0)
-                })
-                .optional()?;
-            value
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(|error| StoreError::from(io::Error::from(error)))
+            let mut value = read_meta(connection, name)?.unwrap_or_default();
+            change(&mut value);
+            write_meta(connection, name, &value)
         })
     }
 
@@ -648,12 +674,7 @@ impl DurableStore {
     ) -> Result<(), StoreFailed> {
         self.serving(|connection| {
             if let Some(value) = snapshot() {
-                let value = serde_json::to_string(&value)
-                    .map_err(|error| StoreError::from(io::Error::from(error)))?;
-                connection.execute(
-                    "INSERT OR REPLACE INTO meta (name, value) VALUES (?1, ?2)",
-                    params![name, value],
-                )?;
+                write_meta(connection, name, &value)?;
             }
             Ok(())
         })
@@ -700,6 +721,36 @@ impl DurableStore {
             None => Raised::Already,
         }
     }
+}
+
+fn read_meta<T: serde::de::DeserializeOwned>(
+    connection: &rusqlite::Connection,
+    name: &str,
+) -> Result<Option<T>, StoreError> {
+    let value: Option<String> = connection
+        .query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    value
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| StoreError::from(io::Error::from(error)))
+}
+
+fn write_meta(
+    connection: &rusqlite::Connection,
+    name: &str,
+    value: &impl serde::Serialize,
+) -> Result<(), StoreError> {
+    let value =
+        serde_json::to_string(value).map_err(|error| StoreError::from(io::Error::from(error)))?;
+    connection.execute(
+        "INSERT OR REPLACE INTO meta (name, value) VALUES (?1, ?2)",
+        params![name, value],
+    )?;
+    Ok(())
 }
 
 impl FatalWatch {

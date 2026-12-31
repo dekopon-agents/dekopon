@@ -408,9 +408,7 @@ pub(crate) struct ProgressPolicy {
     worker: JoinSet<Delivery>,
 }
 impl ProgressPolicy {
-    pub(crate) fn start(mut inputs: ProgressInputs) -> (Self, Arc<ProgressAdapter>) {
-        let sign = inputs.sign.take();
-
+    pub(crate) fn start(inputs: ProgressInputs) -> (Self, Arc<ProgressAdapter>) {
         let notes = match inputs.settings.progress {
             _ if inputs.target.is_none() => Notes::Hidden,
             ProgressSurface::Card
@@ -467,7 +465,9 @@ impl ProgressPolicy {
             Arc::clone(&counters),
         ));
 
-        let chat = Arc::new(Chat::new(inputs, counters));
+        let mut chat = Chat::new(inputs, counters);
+        let sign = chat.inputs.sign.take();
+        let chat = Arc::new(chat);
         let mut worker = JoinSet::new();
         let turn = Arc::clone(&chat);
         let tally = Arc::clone(&adapter.tally);

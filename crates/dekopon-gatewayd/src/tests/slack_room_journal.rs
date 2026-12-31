@@ -1945,6 +1945,73 @@ fn level_route(level: MemoryLevel) -> crate::routes::BoundRoute {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_decline_shows_the_next_room_speaker_only_confirmed_posts() {
+    for post in [false, true] {
+        let directory = temporary();
+        let journal = temporary();
+        let mut responses = vec![ResponseEnvelope::chat_capabilities(
+            vec![capability("chat.slack.message.post")],
+            vec!["chat".into()],
+            BTreeMap::new(),
+            Some("alice".parse().unwrap()),
+        )];
+        let mut turns = Vec::new();
+        if post {
+            responses.extend(
+                ["first", "second", "refused"].map(super::reply_attachments::post_proposal),
+            );
+            turns.push(script_call("chat slack message post first; chat slack message post second; chat slack message post refused"));
+        }
+        responses.push(mapped("bob", "cli-probe.reverse"));
+        let (broker, _) = stub_broker(directory.path(), responses).await;
+        turns.extend([decline_reply(), answer("ok")]);
+        let models = ModelScript::new(turns);
+        let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let (route, first) = followed_room(&mut runner, "any news?");
+        let http = spawn_http_mock(|_, body| {
+            if body.contains("refused") {
+                return json!({"ok": false, "error": "access_denied"});
+            }
+            let ts = if body.contains("first") {
+                "1700000000.000002"
+            } else {
+                "1700000000.000003"
+            };
+            json!({"ok": true, "channel": "GROOM", "ts": ts})
+        });
+        let driver = slack(&http.base).driver();
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            first,
+            Arc::clone(&driver),
+        )
+        .await;
+        let sent = http
+            .calls()
+            .into_iter()
+            .filter(|(path, _)| path == "/api/chat.postMessage")
+            .count();
+        assert_eq!(sent, if post { 3 } else { 0 });
+        if post {
+            assert!(tool_message(&models, 1).contains("access_denied"));
+        }
+        let next = said("u2", "1700000000.000004", ROOT, "and now?");
+        run_session(runner, route, next, driver).await;
+        let prompt = models.prompt(1 + usize::from(post));
+        let replies: Vec<_> = prompt
+            .iter()
+            .filter_map(|(role, text)| (role == "assistant").then_some(text.as_str()))
+            .collect();
+        if post {
+            assert_eq!(replies, ["", "first\n\nsecond"]);
+        } else {
+            assert!(replies.is_empty(), "{replies:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn unanswered_room_messages_reset_the_pause_even_when_the_resumed_turn_is_silent() {
     for (quiet_minutes, expected) in [(35, None), (60, Some("1 hour"))] {
         let directory = temporary();
@@ -3184,6 +3251,67 @@ async fn a_shared_turn_keeps_the_boundary_where_private_assistant_content_was_re
                 .any(|m| m.get().contains("unsent-draft"))
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_decline_keeps_the_drop_without_the_drafts_reasoning() {
+    let directory = temporary();
+    let journal = temporary();
+    let server = LoopbackServer::sequence([
+        router_step(json!({
+            "content":"unsent-draft",
+            "reasoning_details":[{"index":0,"type":"reasoning.encrypted","id":"r0",
+                "format":"opaque","data":"private-reasoning-0"}],
+            "tool_calls":[
+                {"index":0,"id":"decline","type":"function","function":{"name":"decline_chat_reply","arguments":"{}"}},
+                {"index":1,"id":"drop","type":"function","function":{"name":"drop_unsent_reply","arguments":"{}"}}
+            ]
+        })),
+        router_answer(),
+    ]);
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            mapped("alice", "cli-probe.upper"),
+            mapped("bob", "cli-probe.upper"),
+        ],
+    )
+    .await;
+    let mut runner = journaled_runner(broker, automatic_router(&server), journal.path());
+    let (mut route, first) = followed_room(&mut runner, "Review");
+    route.steering = crate::config::Steering::Boundary;
+    let driver = Arc::new(RoomDriver::default());
+    run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        first.clone(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert!(driver.0.lock().is_empty());
+    let [(_, body)] = room_rows(journal.path(), &route, &first)
+        .try_into()
+        .unwrap();
+    let next = said("u2", "1700000000.000002", ROOT, "Follow up");
+    run_session(runner, route, next, driver).await;
+    let requests = wire_requests(server);
+    assert_eq!(requests.len(), 2);
+    let replay = &requests[1];
+    assert!(
+        replay
+            .messages
+            .iter()
+            .any(|m| m.get().contains("drop_unsent_reply"))
+    );
+    assert!(
+        replay
+            .messages
+            .iter()
+            .any(|m| m.get().contains("Nothing is waiting to be sent."))
+    );
+    assert!(!body.to_string().contains("unsent-draft"));
+    assert!(!body.to_string().contains("private-reasoning-0"));
+    assert_eq!(reasoning_steps(replay), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

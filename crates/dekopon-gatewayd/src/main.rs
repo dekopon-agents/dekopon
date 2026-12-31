@@ -73,6 +73,17 @@ fn main() -> ExitCode {
         Err(error) => return dekopon_core::render_cli_error(error, Cli::command()),
     };
     match &cli.command {
+        Some(cli::Command::WaitingReminders { pid }) => {
+            return match rustix::process::kill_process(*pid, rustix::process::Signal::USR1) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!(
+                        "dekopon-gatewayd: could not send SIGUSR1 to {pid}: {error}. Check the gateway PID and run as its user."
+                    );
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Some(cli::Command::Fauxlack { command }) => {
             return talk(&cli, builder, dekopon_gatewayd::fauxlack::run(command));
         }

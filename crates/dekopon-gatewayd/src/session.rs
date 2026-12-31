@@ -55,6 +55,7 @@ use crate::{
         Commit, ConversationKey, ConversationSeed, ConversationStore, EvictionReason, Past, Seed,
         Window,
     },
+    follow::BidTime,
     gateway::{
         quiet::Activity,
         stop::{StoppedChildren, names_requests, request_name},
@@ -873,12 +874,12 @@ impl Attendance {
 
 // The order matters: a turn keeps the greatest of its requests' bids, so after a stop only a later
 // tag gives it back the right to start a follow.
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Bid {
     Nothing,
-    Request(tokio::time::Instant),
+    Request(BidTime),
     Stopped,
-    Tag(tokio::time::Instant),
+    Tag(BidTime),
 }
 
 impl Bid {
@@ -899,12 +900,12 @@ impl Bid {
             MessageId::Native(_)
                 if message.addressed == Some(true) && message.trigger_instructions.is_none() =>
             {
-                Self::Tag(message.received_at)
+                Self::Tag(BidTime::Live(message.received_at))
             }
             MessageId::Native(_) | MessageId::QuestionAnswer(_) => {
-                Self::Request(message.received_at)
+                Self::Request(BidTime::Live(message.received_at))
             }
-            MessageId::Resumed(resumed) => Self::again(resumed.may_follow, message.received_at),
+            MessageId::Resumed(resumed) => resumed.bid,
             MessageId::Github(_)
             | MessageId::Follow(..)
             | MessageId::Untagged(_)
@@ -914,9 +915,11 @@ impl Bid {
         }
     }
 
-    fn stop(&mut self, at: tokio::time::Instant) -> bool {
+    fn stop(&mut self, (received, stopped): (tokio::time::Instant, SystemTime)) -> bool {
         match *self {
-            Self::Tag(asked) | Self::Request(asked) if asked <= at => {
+            Self::Tag(asked) | Self::Request(asked)
+                if asked.covered_by(received, Some(stopped)) =>
+            {
                 *self = Self::Stopped;
                 true
             }
@@ -937,7 +940,7 @@ struct Running {
     company: Company,
     cancellation: SessionCancellation,
     aborts: u8,
-    asked_at: tokio::time::Instant,
+    asked_at: BidTime,
     admitted_at: tokio::time::Instant,
     mapping: participants::Mapping,
     joined: BTreeSet<Subject>,
@@ -1941,12 +1944,9 @@ impl Stop<'_> {
                     // A typed stop ends the follow, and the lines that waited because of it go then.
                     OwnerStop::Through(_)
                     | OwnerStop::DiscordThrough { .. }
-                    | OwnerStop::ExplicitThrough(_) => {
+                    | OwnerStop::Message { .. } => {
                         !entry.untagged()
-                            && scope.includes(
-                                entry.message.asked_at().into_std(),
-                                entry.plan.following(),
-                            )
+                            && scope.includes_turn(entry.message.asked_at(), entry.plan.following())
                     }
                 };
                 reaches
@@ -1989,10 +1989,9 @@ impl Mailbox {
         outcome: &mut StopOutcome,
     ) {
         for running in &mut self.active {
-            let own_root = scope.includes(
-                running.asked_at.into_std(),
-                running.lead.cause.invitation().is_some(),
-            ) && request.place.is(&running.native_conversation);
+            let own_root = scope
+                .includes_turn(running.asked_at, running.lead.cause.invitation().is_some())
+                && request.place.is(&running.native_conversation);
             if own_root {
                 running
                     .turn
@@ -2418,7 +2417,7 @@ enum SessionState {
 #[derive(Clone, Copy, PartialEq)]
 enum Completion {
     Sealed,
-    Attachments,
+    Multipart,
     Stream,
     StreamStopRequested,
 }
@@ -2548,7 +2547,7 @@ impl SessionCancellation {
             }
             SessionState::Streaming
             | SessionState::Completing(
-                Completion::Attachments | Completion::Stream | Completion::StreamStopRequested,
+                Completion::Multipart | Completion::Stream | Completion::StreamStopRequested,
             )
             | SessionState::Delivering
             | SessionState::Cancelled(_) => {}
@@ -2562,10 +2561,10 @@ impl SessionCancellation {
         }
     }
 
-    pub(crate) fn start_attachment_delivery(&self) {
+    pub(crate) fn start_multipart_delivery(&self) {
         let mut state = self.state.lock();
         if state.phase == SessionState::Completing(Completion::Sealed) {
-            state.phase = SessionState::Completing(Completion::Attachments);
+            state.phase = SessionState::Completing(Completion::Multipart);
         }
     }
 
@@ -2633,7 +2632,7 @@ impl SessionCancellation {
         let mut state = self.state.lock();
         match &mut state.phase {
             SessionState::Cancelled(_) => return CancelOutcome::AlreadyCancelled,
-            SessionState::Completing(Completion::Attachments)
+            SessionState::Completing(Completion::Multipart)
                 if by != StopBy::Other(CancelSource::Restart) => {}
             // The socket event stops other work now, but only Slack's refusal can take back the last write.
             SessionState::Completing(completion)
@@ -4544,7 +4543,8 @@ async fn session_turn(
     let repeating_check = match message.message_id.wake_origin() {
         Some(crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready))) => true,
         Some(
-            crate::wake::WakeOrigin::Scheduled
+            crate::wake::WakeOrigin::Reminder(_)
+            | crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Repeat(None | Some(crate::store::CheckState::Failed))
             | crate::wake::WakeOrigin::Subscription(_)
             | crate::wake::WakeOrigin::Digest(_),
@@ -4559,6 +4559,7 @@ async fn session_turn(
         Some(crate::wake::WakeOrigin::Digest(crate::store::CheckState::Failed)) => true,
         Some(
             crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready)
+            | crate::wake::WakeOrigin::Reminder(_)
             | crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Repeat(_)
             | crate::wake::WakeOrigin::Subscription(_),
@@ -5732,11 +5733,14 @@ async fn session_turn(
         target.as_ref(),
         &message.reply,
     ));
-    let slack_turn = !is_digest
-        && driver.slack().is_some()
-        && matches!(message.reply, ReplyTarget::Slack { .. });
+    let slack_turn = driver
+        .slack()
+        .filter(|_| !is_digest && matches!(message.reply, ReplyTarget::Slack { .. }))
+        .map(|_| {
+            crate::transport::slack::PostTurn::new(message, &route.agent, runner.durable.clone())
+        });
     let post = match message.reply {
-        ReplyTarget::Slack { .. } if slack_turn => Some(PostService::Slack),
+        ReplyTarget::Slack { .. } if slack_turn.is_some() => Some(PostService::Slack),
         ReplyTarget::Discord { .. } => Some(PostService::Discord),
         ReplyTarget::WhatsApp { .. } => Some(PostService::WhatsApp),
         ReplyTarget::Slack { .. }
@@ -5787,24 +5791,13 @@ async fn session_turn(
         message.transport.to_string(),
     )
     .with_preflight(driver.attachment_preflight());
-    let attachments = if slack_turn {
-        slack_messages::offer(
-            attachments,
-            driver,
-            message.reply.clone(),
-            cancellation.signal(),
-        )
+    let attachments = if let Some(context) = &slack_turn {
+        slack_messages::offer(attachments, driver, context.clone(), cancellation.signal())
     } else {
         attachments
     };
     let attachments = Arc::new(if let Some(service) = post {
-        progress.with_posts(
-            service,
-            attachments,
-            Arc::clone(driver),
-            message.reply.clone(),
-            cancellation.signal(),
-        )
+        progress.with_posts(service, attachments, slack_turn, cancellation.signal())
     } else {
         attachments
     });
@@ -5929,7 +5922,7 @@ async fn session_turn(
         .zip(Anchor::from_inbound(message, route))
         .map(|(store, anchor)| {
             SessionWakes::new(
-                (anchor, message.asked_at().into_std()),
+                (anchor, message.asked_at()),
                 identifiers.clone(),
                 Arc::clone(store),
                 (runner.broker.clone(), routes),
@@ -7046,10 +7039,45 @@ async fn session_turn(
         .await;
     }
 
+    let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
+    let with_posts = |mut captured: Option<dekopon_agent::prompt::CapturedTurn>,
+                      posts: Option<&str>| {
+        if journaled
+            && !shared_room
+            && let (Some(turn), Some(posts)) = (&mut captured, posts)
+        {
+            use dekopon_agent::memory::{Item, Kept};
+            let mut at = turn.original.len();
+            if outcome.is_ok() && matches!(turn.original.last(), Some(Item::Assistant(_))) {
+                at -= 1;
+            }
+            turn.original
+                .insert(at, Item::Assistant(Kept::new(posts, cap)));
+        }
+        captured
+    };
+    let keep_reply = async |deferred: &mut Deferred, reply: Option<&str>| {
+        slack_history::keep_reply(
+            runner,
+            route,
+            slack_history::Room {
+                key: &key,
+                message,
+                participant: participant.as_ref(),
+                posts: &steers.posts(),
+            },
+            deferred,
+            &previews,
+            reply,
+        )
+        .await;
+    };
+
     if matches!(
         &outcome,
         Ok(outcome) if outcome.disposition == ReplyDisposition::Suppress
     ) {
+        use dekopon_agent::memory::Item;
         if is_digest && let MessageId::Wake { id, .. } = &message.message_id {
             crate::wake::record_digest(*id, crate::wake::WakeOperation::Declined, Some("model"));
         }
@@ -7062,8 +7090,20 @@ async fn session_turn(
         )
         .await;
         let file = Arc::clone(&turn);
-        running::in_file(move || file.over(true, None, None)).await;
-        commit_turn(&mut deferred, captured, None);
+        let posts = progress.posted_text();
+        let said = posts.clone();
+        running::in_file(move || file.over(true, said, None)).await;
+        let mut captured = captured;
+        if let Some(turn) = &mut captured
+            && let Some(item @ Item::Assistant(_)) = turn.original.last_mut()
+        {
+            *item = Item::Step;
+        }
+        let posts = posts.as_deref();
+        commit_turn(&mut deferred, with_posts(captured, posts), posts);
+        if posts.is_some() {
+            keep_reply(&mut deferred, posts).await;
+        }
         return Ended {
             deferred,
             ..MessageOutcome::Declined.into()
@@ -7117,6 +7157,16 @@ async fn session_turn(
                     text
                 }
             };
+            let text = if let MessageId::Wake {
+                origin: crate::wake::WakeOrigin::Reminder(crate::store::ReminderState::Late),
+                due,
+                ..
+            } = &message.message_id
+            {
+                bound_outbound(&format!("{}{text}", crate::wake::late_reminder(*due)))
+            } else {
+                text
+            };
             let mut reply = if is_digest || images.is_empty() {
                 OutboundReply::text(text)
             } else {
@@ -7143,7 +7193,7 @@ async fn session_turn(
                         question,
                         request: String::new(),
                         request_name: message.request_name.clone(),
-                        received: message.asked_at().into_std(),
+                        received: message.asked_at(),
                         agent: route.agent.clone(),
                         conversation: message.conversation.clone(),
                         subject: message.subject.name().clone(),
@@ -7156,7 +7206,7 @@ async fn session_turn(
                         Some(person) => {
                             let request = steers.words_of(&person.subject);
                             task.request_name = None;
-                            task.received = person.received;
+                            task.received = BidTime::Live(person.received.into());
                             task.subject = person.subject;
                             task.user_id = Some(person.user_id);
                             request
@@ -7451,22 +7501,10 @@ async fn session_turn(
     let accepted = progress.accepted_text();
     let interrupted = !delivered && (answered || text_answer);
     let posts = progress.posted_text();
-    let cap = capture_cap.unwrap_or(crate::transport::MAX_INBOUND_TEXT_BYTES);
     let captured = if interrupted {
         captured.map(|turn| stopped_record(turn, accepted.as_deref(), cap))
     } else {
-        captured.map(|mut turn| {
-            if !shared_room && let Some(posts) = &posts {
-                use dekopon_agent::memory::{Item, Kept};
-                let mut at = turn.original.len();
-                if outcome.is_ok() && matches!(turn.original.last(), Some(Item::Assistant(_))) {
-                    at -= 1;
-                }
-                turn.original
-                    .insert(at, Item::Assistant(Kept::new(posts, cap)));
-            }
-            turn
-        })
+        with_posts(captured, posts.as_deref())
     };
     let answer = match &outcome {
         Ok(_) if interrupted || text_answer || posts.is_some() => accepted.as_deref(),
@@ -7508,20 +7546,7 @@ async fn session_turn(
     {
         commit_turn(&mut deferred, captured, answer);
     }
-    slack_history::keep_reply(
-        runner,
-        route,
-        slack_history::Room {
-            key: &key,
-            message,
-            participant: participant.as_ref(),
-            posts: &steers.posts(),
-        },
-        &mut deferred,
-        &previews,
-        accepted.as_deref(),
-    )
-    .await;
+    keep_reply(&mut deferred, accepted.as_deref()).await;
     if delivered {
         let answered = completed_outcome.is_answer();
         if let Some((table, key, target)) = leave {
@@ -7727,8 +7752,8 @@ async fn end_reply(
         Terminal::Silent => None,
     };
     cancellation.retired().await;
-    let delivery = progress.terminal(terminal).await;
-    crate::summary::reply(answered, &delivery);
+    let mut delivery = progress.terminal(terminal).await;
+    crate::summary::reply(delivery.retained_excerpt.take().or(answered), &delivery);
     runner
         .gate
         .reply_posted(&admission_key(message), cancellation);

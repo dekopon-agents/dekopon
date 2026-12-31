@@ -6,7 +6,8 @@ use std::{
 
 use dekopon_agent::{meta::ReactionsView, prompt::PromptLimits};
 use dekopon_broker_protocol::{
-    ChatIds, ChatTransportKind, Connection, Conversation, ConversationKind, FolderPath,
+    ChatIds, ChatTransportKind, CommentOrigin, Connection, Conversation, ConversationKind,
+    FolderPath,
 };
 use dekopon_config::{LocalCatalog, Skill};
 use dekopon_core::{
@@ -198,10 +199,33 @@ pub(crate) fn follow_key(transport: &str, agent: &AgentId, conversation: &Conver
     )
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum Destination {
+    Answering(Box<BoundRoute>),
+    Disabled(AgentId),
+    Silent,
+}
+
+impl Destination {
+    pub(crate) fn answering(&self) -> Option<&BoundRoute> {
+        match self {
+            Self::Answering(route) => Some(route),
+            Self::Disabled(_) | Self::Silent => None,
+        }
+    }
+
+    pub(crate) fn disabled(&self, agent: &AgentId) -> bool {
+        match self {
+            Self::Disabled(id) => id == agent,
+            Self::Answering(_) | Self::Silent => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RoutingTable {
     receives: BTreeMap<String, BTreeMap<String, Vec<GithubEvent>>>,
-    routes: BTreeMap<FolderPath, Option<BoundRoute>>,
+    routes: BTreeMap<FolderPath, Destination>,
     connections: BTreeMap<String, Connection>,
     chat_ids: ChatIds,
     pub(crate) models: BTreeMap<String, Arc<ModelConfig>>,
@@ -217,9 +241,11 @@ impl RoutingTable {
         self.models.insert(name.clone(), Arc::clone(&model));
         self.root
             .insert(name.clone(), MountedModel(Arc::clone(&model)));
-        for route in self.routes.values_mut().flatten() {
-            Arc::make_mut(&mut route.mounted)
-                .insert(name.clone(), MountedModel(Arc::clone(&model)));
+        for folder in self.routes.values_mut() {
+            if let Destination::Answering(route) = folder {
+                Arc::make_mut(&mut route.mounted)
+                    .insert(name.clone(), MountedModel(Arc::clone(&model)));
+            }
         }
     }
 
@@ -228,7 +254,7 @@ impl RoutingTable {
     }
 
     pub(crate) fn routes(&self) -> impl Iterator<Item = &BoundRoute> {
-        self.routes.values().flatten()
+        self.routes.values().filter_map(Destination::answering)
     }
 
     pub(crate) const fn guests(&self) -> &crate::proxy::Grants {
@@ -241,6 +267,7 @@ impl RoutingTable {
         conversation: &Conversation,
     ) -> Option<&BoundRoute> {
         self.land(transport, conversation, None)
+            .answering()
             .filter(|route| route.supports_follow(conversation))
     }
 
@@ -291,7 +318,7 @@ impl RoutingTable {
         for path in config.origins.keys() {
             if let Some(connection) = path.connection() {
                 connections.insert(connection.name().to_owned(), connection.clone());
-                routes.insert(path.clone(), None);
+                routes.insert(path.clone(), Destination::Silent);
             }
         }
         let (mut problems, mut warnings) = check_agents(config, catalog);
@@ -320,12 +347,17 @@ impl RoutingTable {
                 listen_model,
             } = match selected {
                 Ok(Some(selection)) if agent.spec.enabled => selection,
-                Ok(_) => {
+                Ok(selected) => {
                     if agent.spec.enabled {
                         warnings.insert(FolderWarning::NoModel {
                             folder: source("agent").clone(),
                             agent: route.agent.clone(),
                         });
+                    } else if selected.is_some() && route.memory_knobs.is_some() {
+                        routes.insert(
+                            route.path.clone(),
+                            Destination::Disabled(route.agent.clone()),
+                        );
                     }
                     continue;
                 }
@@ -344,7 +376,7 @@ impl RoutingTable {
             }
             routes.insert(
                 route.path.clone(),
-                Some(BoundRoute {
+                Destination::Answering(Box::new(BoundRoute {
                     thread_models: Arc::new(thread_models),
                     listen_model,
                     path: route.path.clone(),
@@ -378,7 +410,7 @@ impl RoutingTable {
                     follow: route.follow,
                     wake_on_thumbs_up: route.wake_on_thumbs_up,
                     trigger: route.trigger.clone(),
-                }),
+                })),
             );
         }
         let mut table = Self {
@@ -422,7 +454,7 @@ impl RoutingTable {
                 !baseline
                     .routes
                     .get(&route.path)
-                    .and_then(Option::as_ref)
+                    .and_then(Destination::answering)
                     .is_some_and(|old| {
                         old.agent == route.agent
                             && old.binds(model)
@@ -470,19 +502,18 @@ impl RoutingTable {
         self.connections
             .keys()
             .filter(|transport| !self.receives.contains_key(*transport))
-            .filter_map(|transport| self.land(transport, &conversation, None))
+            .filter_map(|transport| self.land(transport, &conversation, None).answering())
             .any(|route| route.lists(GithubEvent::WorkflowRun))
     }
 
     pub fn route(&self, message: &InboundMessage) -> Option<&BoundRoute> {
-        self.find(
+        self.find_destination(
             &message.transport,
             &message.conversation,
-            message.comment.as_ref().map_or_else(
-                || message.subject.name(),
-                |origin| origin.destination.name(),
-            ),
+            message.subject.name(),
+            message.comment.as_deref(),
         )
+        .answering()
         .filter(|route| {
             message
                 .reaction_agent()
@@ -495,12 +526,14 @@ impl RoutingTable {
         claim: &dekopon_broker_protocol::Attestation,
     ) -> Option<&BoundRoute> {
         let scope = claim.scope.as_ref()?;
-        let subject = claim
-            .comment
-            .as_ref()
-            .map_or_else(|| claim.subjects.name(), |origin| origin.destination.name());
-        self.find(scope.transport.as_str(), &scope.conversation, subject)
-            .filter(|route| route.agent == claim.agent && route.path.service() == Some(scope.kind))
+        self.find_destination(
+            scope.transport.as_str(),
+            &scope.conversation,
+            claim.subjects.name(),
+            claim.comment.as_deref(),
+        )
+        .answering()
+        .filter(|route| route.agent == claim.agent && route.path.service() == Some(scope.kind))
     }
 
     pub(crate) fn summary_models(
@@ -518,14 +551,36 @@ impl RoutingTable {
     }
 
     pub(crate) fn answering(&self, anchor: &Anchor) -> Option<&BoundRoute> {
-        self.find(
+        self.destination(anchor).answering()
+    }
+
+    pub(crate) fn destination(&self, anchor: &Anchor) -> &Destination {
+        self.find_destination(
             anchor.transport().as_str(),
             anchor.conversation(),
-            anchor
-                .comment
-                .as_ref()
-                .map_or_else(|| anchor.subject(), |origin| origin.destination.name()),
+            anchor.subject(),
+            anchor.comment.as_deref(),
         )
+    }
+
+    pub(crate) fn saved_destination(&self, anchor: &crate::store::AnchorRow) -> &Destination {
+        self.find_destination(
+            anchor.transport.as_str(),
+            &anchor.conversation,
+            &anchor.subject,
+            anchor.comment.as_deref(),
+        )
+    }
+
+    fn find_destination(
+        &self,
+        transport: &str,
+        conversation: &Conversation,
+        subject: &Subject,
+        comment: Option<&CommentOrigin>,
+    ) -> &Destination {
+        let destination = comment.map_or(subject, |origin| origin.destination.name());
+        self.land(transport, conversation, Some(destination))
     }
 
     pub(crate) fn find(
@@ -535,6 +590,7 @@ impl RoutingTable {
         subject: &Subject,
     ) -> Option<&BoundRoute> {
         self.land(transport, conversation, Some(subject))
+            .answering()
     }
 
     fn land(
@@ -542,12 +598,12 @@ impl RoutingTable {
         transport: &str,
         conversation: &Conversation,
         person: Option<&Subject>,
-    ) -> Option<&BoundRoute> {
-        self.chat_ids
-            .deepest(self.connections.get(transport)?, conversation, person)?
-            .upward()
-            .find_map(|path| self.routes.get(&path))?
-            .as_ref()
+    ) -> &Destination {
+        self.connections
+            .get(transport)
+            .and_then(|connection| self.chat_ids.deepest(connection, conversation, person))
+            .and_then(|path| path.upward().find_map(|path| self.routes.get(&path)))
+            .unwrap_or(&Destination::Silent)
     }
 
     pub fn len(&self) -> usize {

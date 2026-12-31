@@ -13,6 +13,7 @@ fn asset(id: u64, name: &str, mime: &str, size: Option<u64>) -> AssetRef {
         }),
         arrived: SystemTime::UNIX_EPOCH,
         encoding: AssetEncoding::Identity,
+        decoded_size: None,
         sent: false,
     }
 }
@@ -150,12 +151,104 @@ fn the_file_list_offers_commands_only_within_the_uploads_transfer_limit() {
         note.text,
         format!(
             "{NOTE_HEADER}\
-             \n  chat-asset:1 — video (video/mp4, 8.0 MB) — not readable here; a command can take it as chat-asset:1\
-             \n  chat-asset:2 — video (video/mp4, size unknown) — not readable here; a command can take it as chat-asset:2\
-             \n  chat-asset:3 — video (video/mp4, 9.0 MB) — not readable here; a command can take it as chat-asset:3\
+             \n  chat-asset:1 — clip.mp4 (video/mp4, 8.0 MB) — not readable here; a command can take it as chat-asset:1\
+             \n  chat-asset:2 — clip.mp4 (video/mp4, size unknown) — not readable here; a command can take it as chat-asset:2\
+             \n  chat-asset:3 — clip.mp4 (video/mp4, 9.0 MB) — not readable here; a command can take it as chat-asset:3\
              \n  chat-asset:4 — photo.png (image/png, 15.0 MB) — too large to look at (over 8.0 MB); a command can take it as chat-asset:4\
              \n  chat-asset:5 — over.pdf (application/pdf, 104857601 bytes) — exceeds the 104857600-byte transfer limit. Ask for a smaller upload or an extract.\
              \n  chat-asset:6 — page.pdf (application/pdf, 1 KB) — attached to this message{NOTE_FOOTER}]"
+        )
+    );
+}
+
+#[test]
+fn only_listed_files_the_model_can_open_get_a_fetch_hint() {
+    let mut clip = asset(2, "clip.ogg", "audio/ogg", Some(9 * 1024 * 1024));
+    clip.source = Some(AssetSourceRef::Generated {
+        capability: "audio.edit".into(),
+        invocation: "clip".into(),
+        derivation: None,
+    });
+    let registered = Registered {
+        inventory: vec![asset(1, "small.png", "image/png", Some(1024)), clip],
+        arrived: vec![],
+    };
+    let ogg = [AudioFormat::Ogg].into_iter().collect();
+    let inputs = NativeInputs {
+        audio: ogg,
+        ..NativeInputs::ALL
+    };
+    let note =
+        |inputs, budget| reference_note(&registered, inputs, TextReader::Absent, budget).text;
+    let large = "\n  chat-asset:2 — clip.ogg (audio/ogg, 9.0 MB) — too large to hear (over 8.0 MB); a command can take it as chat-asset:2";
+    assert_eq!(
+        note(inputs, MAX_INBOUND_TEXT_BYTES),
+        format!(
+            "{NOTE_HEADER}\n  chat-asset:1 — small.png (image/png, 1 KB){large}{NOTE_FOOTER_AUDIO}]"
+        )
+    );
+    let short = format!(
+        "{NOTE_HEADER}\n  1 older files, chat-asset:1 to chat-asset:1, are not listed for space; each number still works.{large}]"
+    );
+    assert_eq!(note(inputs, short.len()), short);
+    let listener = NativeInputs {
+        listener: ogg,
+        ..NativeInputs::ALL
+    };
+    assert_eq!(note(listener, short.len()), short);
+    let wav = NativeInputs {
+        audio: [AudioFormat::Wav].into_iter().collect(),
+        ..NativeInputs::ALL
+    };
+    assert!(
+        note(wav, MAX_INBOUND_TEXT_BYTES).contains("this agent's model hears wav audio, not ogg")
+    );
+}
+
+#[test]
+fn audio_advice_distinguishes_the_model_limit_from_the_transfer_limit() {
+    let limit = MAX_MODEL_MEDIA_BYTES;
+    let clip = |id, size| asset(id, "clip.ogg", "audio/ogg", Some(size));
+    let registered = Registered {
+        inventory: vec![
+            clip(1, 1024),
+            clip(2, limit + 1),
+            AssetRef {
+                source: Some(AssetSourceRef::Telegram {
+                    file_id: "clip".into(),
+                }),
+                ..clip(3, limit + 1)
+            },
+            AssetRef {
+                source: Some(AssetSourceRef::WhatsApp {
+                    media_id: "clip".into(),
+                    mime: "audio/ogg".into(),
+                }),
+                ..clip(4, limit + 1)
+            },
+        ],
+        arrived: vec![],
+    };
+    let inputs = NativeInputs {
+        audio: [AudioFormat::Ogg].into_iter().collect(),
+        ..NativeInputs::ALL
+    };
+    let note = reference_note(
+        &registered,
+        inputs,
+        TextReader::Absent,
+        MAX_INBOUND_TEXT_BYTES,
+    );
+    let refusal =
+        "exceeds the 8388608-byte transfer limit. Ask for a smaller upload or an extract.";
+    assert_eq!(
+        note.text,
+        format!(
+            "{NOTE_HEADER}\
+             \n  chat-asset:1 — clip.ogg (audio/ogg, 1 KB)\
+             \n  chat-asset:2 — clip.ogg (audio/ogg, 8.0 MB) — too large to hear (over 8.0 MB); a command can take it as chat-asset:2\
+             \n  chat-asset:3 — clip.ogg (audio/ogg, 8388609 bytes) — {refusal}\
+             \n  chat-asset:4 — clip.ogg (audio/ogg, 8388609 bytes) — {refusal}{NOTE_FOOTER_AUDIO}]"
         )
     );
 }
@@ -307,7 +400,7 @@ fn the_whole_note_uses_the_frozen_line_templates() {
     text.push(']');
     assert_eq!(
         text,
-        "[gateway: files in this conversation\n  chat-asset:6 — chart.png (image/png, 88 KB) — attached to this message\n  report.pdf (application/pdf, size unknown) — the gateway cannot see this file at all\n  chat-asset:4 — video (video/quicktime, 41.3 MB) — not readable here; a command can take it as chat-asset:4\n  chat-asset:3 — photo.jpg (image/jpeg, 1.2 MB) — this agent's model cannot be shown images\n  chat-asset:2 — notes.py (text/x-python, 3 KB) — read with `asset cat chat-asset:2`\n  chat-asset:1 — screenshot.png (image/png, 214 KB)\n  Call fetch_chat_asset with the number to look at an image or document.]"
+        "[gateway: files in this conversation\n  chat-asset:6 — chart.png (image/png, 88 KB) — attached to this message\n  report.pdf (application/pdf, size unknown) — the gateway cannot see this file at all\n  chat-asset:4 — recording.mov (video/quicktime, 41.3 MB) — not readable here; a command can take it as chat-asset:4\n  chat-asset:3 — photo.jpg (image/jpeg, 1.2 MB) — this agent's model cannot be shown images\n  chat-asset:2 — notes.py (text/x-python, 3 KB) — read with `asset cat chat-asset:2`\n  chat-asset:1 — screenshot.png (image/png, 214 KB)\n  Call fetch_chat_asset with the number to look at an image or document.]"
     );
 }
 

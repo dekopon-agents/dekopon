@@ -278,13 +278,28 @@ fn a_shared_channel_message_counts_as_addressed_only_when_it_names_the_bot() {
     assert!(discord.is_addressed("hey <@123456789012345678>"));
     assert!(discord.is_addressed("hey <@!123456789012345678>"));
     assert!(!discord.is_addressed("123456789012345678 is the bot"));
+}
 
+#[test]
+fn telegram_mentions_end_at_the_username_boundary() {
     let telegram = TransportIdentity {
         user_id: None,
-        handle: Some("dekopon_bot".to_owned()),
+        handle: Some("orchard_bot".to_owned()),
     };
-    assert!(telegram.is_addressed("@dekopon_bot status?"));
+    assert!(telegram.is_addressed("@orchard_bot status?"));
+    assert!(telegram.is_addressed("/help@orchard_bot"));
     assert!(!telegram.is_addressed("status?"));
+    for text in [
+        "@orchard_bot_testbot count these",
+        "@orchard_botstop",
+        "@Orchard_Bot2",
+    ] {
+        assert!(!telegram.is_addressed(text), "{text}");
+        assert_eq!(telegram.strip_mentions(text), text);
+    }
+    let mixed = "@orchard_bot2, (@Orchard_Bot)! @orchard_bot?";
+    assert!(telegram.is_addressed(mixed));
+    assert_eq!(telegram.strip_mentions(mixed), "@orchard_bot2, ( )!  ?");
 }
 
 #[tokio::test]

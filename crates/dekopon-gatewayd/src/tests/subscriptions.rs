@@ -21,7 +21,7 @@ use crate::{
 use dekopon_agent::wake::{
     CancelledWake, Subscribed, SubscriptionSummary, WakeRefusal, WakeRegistrar as _,
 };
-use dekopon_core::github::PullRequestRef;
+use dekopon_core::github::{GitRefName, PullRequestRef, WorkflowFile};
 use std::time::SystemTime;
 
 pub(super) fn subscription_anchor() -> Anchor {
@@ -1193,7 +1193,7 @@ async fn session_wakes(
     crate::wake::SessionWakes::new(
         (
             Anchor::from_inbound(message, &journal_route()).unwrap(),
-            std::time::Instant::now(),
+            message.asked_at(),
         ),
         dekopon_agent::IdSequence::for_session(),
         wakes::wake_store(directory),
@@ -2012,6 +2012,215 @@ fn renewal_applies_the_new_filter_to_unsettled_runs_with_or_without_a_script() {
         assert_eq!(text.contains("updated"), script.is_some());
         ticket.settle(HANDLED).unwrap();
     }
+}
+
+const WORKFLOW: &str = "https://github.com/acme/widget/actions/workflows/ci.yml";
+const MAIN: &str = "https://github.com/acme/widget/tree/main";
+
+fn workflow_watch(
+    branches: &[&str],
+    script: Option<&str>,
+) -> dekopon_agent::wake::SubscriptionRequest {
+    let mut watch = request(subscription_target("acme/widget", 17), "report".into());
+    watch.links = vec![WORKFLOW.parse().unwrap()];
+    watch.branches = branches
+        .iter()
+        .map(|name| GitRefName::new(name).unwrap())
+        .collect();
+    watch.script = script.map(String::from);
+    watch
+}
+
+fn workflow_run(id: u64, branch: &str) -> PullRequestReport {
+    PullRequestReport {
+        local: Some(crate::pr_subscription::LocalRun {
+            branch: GitRefName::new(branch).unwrap(),
+            default_branch: Some(GitRefName::new("main").unwrap()),
+            workflow: Some(WorkflowFile::new("ci.yml").unwrap()),
+        }),
+        ..finished(id, 1)
+    }
+}
+
+fn assert_quiet(store: &WakeStore, at: SystemTime) {
+    let due = store.take_due(at).unwrap();
+    assert!(due.fired.is_empty() && due.ticks.is_empty());
+}
+
+fn assert_only_run(text: &str, link: &str, id: u64) {
+    assert!(
+        text.contains(&format!("- {link}: ci.yml #{id} finished: failure")),
+        "{text}"
+    );
+    assert_eq!(text.matches(" finished:").count(), 1, "{text}");
+}
+
+fn wait_for_second_look(store: &WakeStore, now: SystemTime) {
+    let wait = crate::wake::Verdict::Wait {
+        output: String::new(),
+    };
+    one_check(store, now).resolve(store, wait, now).unwrap();
+}
+
+#[test]
+fn workflow_renewal_never_reports_a_main_failure_as_a_release_failure() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    store
+        .subscribe(
+            subscription_anchor(),
+            workflow_watch(&[], Some("exit 1")),
+            now,
+            FOLLOWED,
+        )
+        .unwrap();
+    store.hear(&workflow_run(1, "main"), now).unwrap();
+    assert!(matches!(
+        run_check(one_check(&store, now), &store, now),
+        crate::wake::Resolved::Rearmed
+    ));
+
+    let mut watch = workflow_watch(&["release/1.2"], None);
+    watch.note = "Report a broken release build".into();
+    store
+        .subscribe(subscription_anchor(), watch, now, FOLLOWED)
+        .unwrap();
+    let later = now + Duration::from_secs(60);
+    for at in [now, later] {
+        assert_quiet(&store, at);
+    }
+    store.hear(&workflow_run(2, "release/1.2"), later).unwrap();
+    let (text, ticket) = begun(&store, only(store.take_due(later).unwrap()));
+    assert!(text.contains("Report a broken release build"), "{text}");
+    assert_only_run(&text, WORKFLOW, 2);
+    ticket.settle(HANDLED).unwrap();
+}
+
+#[test]
+fn workflow_renewal_filters_both_check_batches_across_restart() {
+    use crate::wake::Resolved;
+    let first = Some("echo original");
+    for script in [first, Some("echo replacement"), None] {
+        for (branches, survivor, reopen) in [
+            (&["Main"][..], 2, false),
+            (&[][..], 1, false),
+            (&["Main"][..], 2, true),
+            (&[][..], 1, true),
+        ] {
+            let directory = temporary();
+            let mut store = wakes::wake_store(directory.path());
+            let now = SystemTime::now();
+            let watch = workflow_watch(&["main", "Main"], first);
+            store
+                .subscribe(subscription_anchor(), watch, now, FOLLOWED)
+                .unwrap();
+            store.hear(&workflow_run(1, "main"), now).unwrap();
+            wait_for_second_look(&store, now);
+            store.hear(&workflow_run(2, "Main"), now).unwrap();
+            if reopen {
+                drop(store);
+                store = wakes::wake_store(directory.path());
+            }
+            store
+                .subscribe(
+                    subscription_anchor(),
+                    workflow_watch(branches, script),
+                    now,
+                    FOLLOWED,
+                )
+                .unwrap();
+            if reopen {
+                drop(store);
+                store = wakes::wake_store(directory.path());
+            }
+            let later = now + Duration::from_secs(60);
+            let due = if script == first && survivor == 1 {
+                assert_quiet(&store, later - Duration::from_secs(1));
+                later
+            } else if reopen && script.is_none() {
+                store.next_at().unwrap()
+            } else {
+                now
+            };
+            let delivery = if script.is_some() {
+                let Resolved::Fired(delivery) = run_check(one_check(&store, due), &store, due)
+                else {
+                    panic!("matching run")
+                };
+                *delivery
+            } else {
+                only(store.take_due(due).unwrap())
+            };
+            let (text, ticket) = begun(&store, delivery);
+            assert_only_run(&text, WORKFLOW, survivor);
+            assert_eq!(text.contains("original"), script == first);
+            assert_eq!(
+                text.contains("replacement"),
+                script.is_some() && script != first
+            );
+            ticket.settle(HANDLED).unwrap();
+            assert_quiet(&store, later);
+        }
+    }
+}
+
+#[test]
+fn workflow_renewal_keeps_a_separate_branch_match_once_at_the_second_look() {
+    use crate::wake::Resolved;
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let watch = |branches: &[&str], note: &str| {
+        let mut watch = workflow_watch(branches, Some("echo ready"));
+        watch.links.push(MAIN.parse().unwrap());
+        watch.note = note.into();
+        store
+            .subscribe(subscription_anchor(), watch, now, FOLLOWED)
+            .unwrap();
+    };
+    watch(&[], "watch");
+    store.hear(&workflow_run(1, "main"), now).unwrap();
+    wait_for_second_look(&store, now);
+    watch(&[], "updated");
+    assert_eq!(
+        wakes::stored_wakes(&store)[0]["kind"]["check"]["current"][0]["links"],
+        json!([WORKFLOW, MAIN])
+    );
+    assert_quiet(&store, now);
+    watch(&["release/1.2"], "updated");
+    let later = now + Duration::from_secs(60);
+    assert_quiet(&store, later - Duration::from_secs(1));
+    let Resolved::Fired(delivery) = run_check(one_check(&store, later), &store, later) else {
+        panic!("branch match")
+    };
+    let (text, ticket) = begun(&store, *delivery);
+    assert_only_run(&text, MAIN, 1);
+    assert!(
+        text.contains("updated") && !text.contains(WORKFLOW),
+        "{text}"
+    );
+    ticket.settle(HANDLED).unwrap();
+    assert_quiet(&store, later);
+}
+
+#[test]
+fn workflow_renewal_trusts_an_older_match_only_for_the_same_branch_selection() {
+    use crate::pr_subscription::Subscription;
+    let watch = workflow_watch(&["main", "next"], Some("echo ready"));
+    let mut subscription = Subscription::new(watch.links, vec![], watch.branches, watch.script);
+    subscription.hear(&workflow_run(1, "main"), 0);
+    let mut saved = serde_json::to_value(subscription).unwrap();
+    saved["check"]["queued"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("branch");
+    let mut restored: Subscription = serde_json::from_value(saved).unwrap();
+    let same = workflow_watch(&["next", "main"], Some("echo ready"));
+    restored.renew(vec![], same.branches, same.script);
+    assert!(restored.check_at().is_some());
+    restored.renew(vec![], vec![GitRefName::new("main").unwrap()], None);
+    assert!(!restored.has_waiting());
 }
 
 #[test]

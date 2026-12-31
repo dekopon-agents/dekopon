@@ -1061,11 +1061,17 @@ async fn load_directory(
     let mut credential_files = CredentialFiles::default();
     let mut capability_files = BTreeMap::new();
     let mut retired = Vec::new();
+    let mut refusals = Vec::new();
     for path in fragments {
         let bytes = read_owner_only(&path, owner, HARD_MAX_CONFIG_BYTES).await?;
+        let mapping = match yaml::from_slice::<serde_yaml::Mapping>(&bytes) {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                refusals.push(ConfigError::refused(&path, error, None));
+                continue;
+            }
+        };
         files.push(ConfigFile::at_root(&path, &bytes));
-        let mapping = yaml::from_slice::<serde_yaml::Mapping>(&bytes)
-            .map_err(|error| ConfigError::refused(&path, error, None))?;
         let file = path
             .file_name()
             .map_or_else(|| path.clone(), |name| directory.join(name));
@@ -1076,6 +1082,12 @@ async fn load_directory(
         retired.extend(retired_keys(&file, &mapping));
         sources.push((path.clone(), serde_yaml::Value::Mapping(mapping.clone())));
         parsed.push((path, mapping));
+    }
+    if refusals.len() > 1 {
+        return Err(ConfigError::MalformedFragments { problems: refusals });
+    }
+    if let Some(error) = refusals.pop() {
+        return Err(error);
     }
     if !retired.is_empty() {
         return Err(ConfigError::RetiredKeys { keys: retired });
@@ -2124,6 +2136,8 @@ pub enum ConfigError {
     EmptyConfigDirectory { path: PathBuf },
     #[error(transparent)]
     Fragments(#[from] FragmentError),
+    #[error("{}", dekopon_core::bounded_problems(.problems.iter().map(ToString::to_string)))]
+    MalformedFragments { problems: Vec<ConfigError> },
     #[error("broker policy file is not valid UTF-8: {path}")]
     PolicyNotUtf8 { path: PathBuf },
     #[error("peer attestor grant is invalid")]

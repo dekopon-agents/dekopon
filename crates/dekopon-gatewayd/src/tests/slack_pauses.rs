@@ -63,7 +63,7 @@ fn pending(channel: &str) -> Box<Pending> {
         request_name: None,
         request: "Format the result".to_owned(),
         agent: "reviewer".parse().unwrap(),
-        received: std::time::Instant::now(),
+        received: crate::follow::BidTime::now(),
         conversation: asked.conversation,
         subject: asked.subject.name().clone(),
         user_id: None,

@@ -1516,7 +1516,7 @@ async fn a_gif_is_refused_for_looking_before_any_download_and_still_reaches_a_co
     let document = dekopon_model::asset::MAX_ATTACHMENT_BYTES as u64;
     for (reported, size) in [
         (Some(GIF.len() as u64), kibibytes(GIF.len() as u64)),
-        (Some(MAX_VIEWED_IMAGE_BYTES + 1), "8.0 MB".to_owned()),
+        (Some(MAX_MODEL_MEDIA_BYTES + 1), "8.0 MB".to_owned()),
         (None, "size unknown".to_owned()),
     ] {
         let store = store(1 << 30);
@@ -1585,39 +1585,103 @@ fn a_command_can_take_any_picture_or_document_up_to_the_document_ceiling() {
 #[tokio::test(flavor = "multi_thread")]
 async fn heard_audio_from_any_transport_keeps_the_eight_mib_ceiling() {
     const LIMIT: usize = dekopon_core::asset::MAX_DECODED_ASSET_BYTES;
-    let store = store(1 << 30);
-    let access = access("slack-audio");
-    let id = store
-        .assets_for_access(
-            &access,
-            vec![PendingAsset {
-                name: "clip.ogg".into(),
-                mime: "audio/ogg".into(),
-                size: None,
-                source: Some(AssetSourceRef::Slack {
-                    file_id: "F0123".into(),
-                    url: "https://files.example.internal/clip.ogg".into(),
-                }),
-            }],
-            Instant::now(),
-        )
-        .arrived[0];
-    let gate = Gate::open(Box::leak(vec![b'O'; LIMIT + 1].into_boxed_slice()));
-    let mut session = session(&store, &access, &gate);
-    session.native_inputs.audio = [dekopon_model::model::AudioFormat::Ogg]
-        .into_iter()
-        .collect();
-    let refusal = tokio::task::spawn_blocking(move || session.fetch(id).unwrap_err())
-        .await
-        .unwrap();
-    assert_eq!(
-        refusal,
-        format!(
-            "The gateway cannot read chat-asset:{id}. It is at least {} bytes, over the {LIMIT} byte limit. Ask for a smaller copy or an extract from the original.",
-            LIMIT + 1
-        )
-    );
-    assert_eq!(gate.fetches(), 1);
+    let bytes: &[u8] = Box::leak(vec![b'O'; LIMIT + 1].into_boxed_slice());
+    let ogg = [AudioFormat::Ogg].into_iter().collect();
+    let native = NativeInputs {
+        audio: ogg,
+        ..NativeInputs::ALL
+    };
+    let listener = NativeInputs {
+        listener: ogg,
+        ..NativeInputs::ALL
+    };
+    let at_limit = Some(LIMIT as u64);
+    let over = Some(bytes.len() as u64);
+    let listen = " — hear it with listen_to_chat_asset";
+    for source in [
+        AssetSourceRef::Slack {
+            file_id: "F0123".into(),
+            url: "https://files.example.internal/clip.ogg".into(),
+        },
+        AssetSourceRef::Discord {
+            attachment_id: "1".into(),
+            channel_id: "2".into(),
+            message_id: "3".into(),
+            url: "https://files.example.internal/clip.ogg".into(),
+        },
+    ] {
+        let large = " — too large to hear (over 8.0 MB); a command can take it as chat-asset:";
+        for (size, inputs, advice, footer) in [
+            (at_limit, native, "", NOTE_FOOTER_AUDIO),
+            (at_limit, listener, listen, ""),
+            (over, native, large, ""),
+            (over, listener, large, ""),
+            (None, native, "", NOTE_FOOTER_AUDIO),
+            (None, listener, listen, ""),
+        ] {
+            let store = store(1 << 30);
+            let access = access("audio");
+            let registered = store.assets_for_access(
+                &access,
+                vec![PendingAsset {
+                    name: "clip.ogg".into(),
+                    mime: "audio/ogg".into(),
+                    size,
+                    source: Some(source.clone()),
+                }],
+                Instant::now(),
+            );
+            let id = registered.arrived[0];
+            let gate = Gate::open(bytes);
+            let mut session = session(&store, &access, &gate);
+            session.native_inputs = inputs;
+            let note = reference_note(
+                &registered,
+                inputs,
+                TextReader::Absent,
+                crate::transport::MAX_INBOUND_TEXT_BYTES,
+            );
+            let label = if size.is_some() {
+                "8.0 MB"
+            } else {
+                "size unknown"
+            };
+            let mut line = format!("chat-asset:{id} — clip.ogg (audio/ogg, {label}){advice}");
+            if size == over {
+                line.push_str(&id.to_string());
+            }
+            assert_eq!(
+                note.text,
+                format!("{NOTE_HEADER}\n  {line} — attached to this message{footer}]")
+            );
+            assert_eq!(session.list(TextReader::Absent).collect::<Vec<_>>(), [line]);
+            assert_eq!(gate.fetches(), 0);
+            if size == at_limit {
+                continue;
+            }
+            if size == over {
+                let input = session.resolve_input(id).await.unwrap();
+                assert_eq!(input.blob.read().unwrap(), bytes);
+            }
+            let refusal = tokio::task::spawn_blocking(move || {
+                if inputs.listener == ogg {
+                    session.listen(id).map(|_| ()).unwrap_err()
+                } else {
+                    session.fetch(id).unwrap_err()
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                refusal,
+                format!(
+                    "The gateway cannot read chat-asset:{id}. It is at least {} bytes, over the {LIMIT} byte limit. Ask for a smaller copy or an extract from the original.",
+                    LIMIT + 1
+                )
+            );
+            assert_eq!(gate.fetches(), 1);
+        }
+    }
 }
 
 #[tokio::test]

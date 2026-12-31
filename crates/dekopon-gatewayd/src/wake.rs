@@ -29,6 +29,7 @@ use sha2::{Digest as _, Sha256};
 use crate::{
     calls::TurnCalls,
     config::{ResolvedBroker, WakeBounds},
+    follow::BidTime,
     message_status::Tracking,
     routes::{BoundRoute, RoutingTable},
     session::TurnParticipation,
@@ -77,6 +78,7 @@ pub(crate) fn space_wake(message: &InboundMessage) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WakeOrigin {
     Scheduled,
+    Reminder(crate::store::ReminderState),
     Repeat(Option<CheckState>),
     Subscription(Box<crate::pr_subscription::Batch>),
     Digest(CheckState),
@@ -86,27 +88,29 @@ impl WakeOrigin {
     pub(crate) const fn batch(&self) -> Option<&crate::pr_subscription::Batch> {
         match self {
             Self::Subscription(target) => Some(target),
-            Self::Scheduled | Self::Repeat(_) | Self::Digest(_) => None,
+            Self::Reminder(_) | Self::Scheduled | Self::Repeat(_) | Self::Digest(_) => None,
         }
     }
 
     pub(crate) const fn is_digest(&self) -> bool {
         match self {
             Self::Digest(_) => true,
-            Self::Scheduled | Self::Repeat(_) | Self::Subscription(_) => false,
+            Self::Reminder(_) | Self::Scheduled | Self::Repeat(_) | Self::Subscription(_) => false,
         }
     }
 
     pub(crate) const fn repeats(&self) -> bool {
         match self {
             Self::Repeat(_) | Self::Subscription(_) => true,
-            Self::Scheduled | Self::Digest(_) => false,
+            Self::Reminder(_) | Self::Scheduled | Self::Digest(_) => false,
         }
     }
 
     pub(crate) const fn admission_trigger(&self) -> Option<&'static str> {
         match self {
-            Self::Scheduled | Self::Repeat(None | Some(CheckState::Failed)) => None,
+            Self::Reminder(_) | Self::Scheduled | Self::Repeat(None | Some(CheckState::Failed)) => {
+                None
+            }
             Self::Repeat(Some(CheckState::Ready)) => Some("repeat"),
             Self::Subscription(_) => Some("pr-subscription"),
             Self::Digest(_) => Some("digest"),
@@ -753,7 +757,7 @@ pub(crate) struct SessionWakes {
     audience: Audience,
     principal: Option<PrincipalId>,
     anchor: Anchor,
-    turn_received_at: std::time::Instant,
+    turn_received_at: BidTime,
     identifiers: IdSequence,
     store: Arc<WakeStore>,
     bounds: WakeBounds,
@@ -770,7 +774,7 @@ pub(crate) struct SessionWakes {
 
 impl SessionWakes {
     pub(crate) fn new(
-        (anchor, turn_received_at): (Anchor, std::time::Instant),
+        (anchor, turn_received_at): (Anchor, BidTime),
         identifiers: IdSequence,
         store: Arc<WakeStore>,
         (broker, routes): (ResolvedBroker, Arc<RoutingTable>),
@@ -893,7 +897,7 @@ impl SessionWakes {
 
     pub(crate) fn for_participant(
         &self,
-        (anchor, turn_received_at): (Anchor, std::time::Instant),
+        (anchor, turn_received_at): (Anchor, BidTime),
         space_access: bool,
     ) -> Self {
         Self {
@@ -1475,6 +1479,13 @@ pub(crate) fn posted_text(id: WakeId) -> String {
 
 pub(crate) fn reminder_text(note: &str, reason: &str) -> String {
     crate::transport::bound_outbound(&format!("Reminder: {note}\n\n{reason}"))
+}
+
+pub(crate) fn late_reminder(due: SystemTime) -> String {
+    format!(
+        "Late reminder (due at {}, agent was disabled)\n",
+        humantime::format_rfc3339_millis(due)
+    )
 }
 
 pub(crate) fn late_note(due: Option<CameDue>, now: SystemTime) -> String {

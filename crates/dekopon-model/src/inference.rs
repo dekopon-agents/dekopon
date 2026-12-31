@@ -520,7 +520,8 @@ impl ReplayStream {
     ) -> ControlFlow<()> {
         let text = match event {
             StreamEvent::ModelVerified => return self.flush(observe),
-            StreamEvent::Framing | StreamEvent::NonText => None,
+            StreamEvent::Framing => return ControlFlow::Continue(()),
+            StreamEvent::NonText => None,
             StreamEvent::Text(text) => Some(text),
         };
         if control.begin_retry_answer() && observe(TurnEvent::RetryAnswered).is_break() {
