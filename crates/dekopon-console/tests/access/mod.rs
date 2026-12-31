@@ -761,11 +761,45 @@ fn history(report: &str, place: &str, person: &str) -> String {
 }
 
 #[test]
+fn prompt_permission_without_an_allowed_call_gives_no_access_to_answers() {
+    let policy =
+        r#"@id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);"#;
+    let broker = BROKER.replace(
+        "principals:",
+        "principals:\n  projects: {subjects: [drn:discord:channel:99:42]}",
+    );
+    let deployment = Deployment::new(policy, &broker, SECRET_MAP);
+    let gateway = format!(
+        "{GATEWAY}  /slack/slack/group: {{agent: tracker-bot}}
+sessions:
+  memory: {{path: journal}}
+  assets: {{path: assets}}
+"
+    );
+    write_private(&deployment.path("gateway.yaml"), gateway.as_bytes());
+    let output = deployment.check();
+    assert!(output.status.success(), "{output:?}");
+    let report = stdout(&output);
+    for place in ["channel */*", "thread 99/42", "directMessage team/*"] {
+        assert_eq!(tools(&report, place, "ana"), "none");
+        assert_eq!(history(&report, place, "ana"), "", "{place}");
+    }
+    assert_eq!(tools(&report, "groupDirectMessage team/*", "ana"), "none");
+    assert_eq!(
+        history(&report, "groupDirectMessage team/*", "ana"),
+        "This speaker cannot ask, but their posts can shape answers to others in this group DM thread."
+    );
+}
+
+#[test]
 fn history_follows_the_selected_route_and_only_saved_turns_cross_grants() {
     let policy = r#"
 @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);
 @id("upper") permit(principal, action == Dekopon::Action::"cli-probe.upper", resource)
-unless { principal == Dekopon::Principal::"ben" };
+unless { principal == Dekopon::Principal::"cai" };
+@id("fetch") permit(principal, action == Dekopon::Action::"http-probe.fetch", resource)
+when { context.agent == "tracker-bot" }
+unless { principal == Dekopon::Principal::"ben" || principal == Dekopon::Principal::"cai" };
 "#;
     let broker = BROKER.replace(
         "principals:",
@@ -796,7 +830,10 @@ sessions:
             .join("\n")
     };
     assert_eq!(decisions(&paranoid), decisions(&relaxed));
-    for (person, calls) in [("ana", "cli-probe.upper"), ("ben", "none")] {
+    for (person, calls) in [
+        ("ana", "cli-probe.upper, http-probe.fetch"),
+        ("ben", "cli-probe.upper"),
+    ] {
         for kind in ["channel", "thread"] {
             let place = format!("{kind} */*");
             assert_eq!(tools(&paranoid, &place, person), calls);
@@ -816,11 +853,11 @@ sessions:
             let mapped = format!("{kind} 99/42");
             assert_eq!(tools(&paranoid, &mapped, person), calls);
             assert!(history(&paranoid, &mapped, person).contains(
-                "The room's allowed call names must match, even if personal tools differ."
+                "Everyone who can ask shares while the room's allowed call names stay the same, even if personal tools differ."
             ));
             assert_eq!(
                 history(&paranoid, &format!("{kind} */43"), person),
-                "No conversation history carries over between turns."
+                "No conversation history carries over between turns. Earlier attachments may still be available."
             );
         }
     }
@@ -828,6 +865,10 @@ sessions:
         history(&relaxed, "directMessage team/*", "ana"),
         "Only the sender can get answers based on this DM's history."
     );
+    for place in ["channel */*", "thread 99/42", "channel */43"] {
+        assert_eq!(tools(&relaxed, place, "cai"), "none");
+        assert_eq!(history(&relaxed, place, "cai"), "", "{place}");
+    }
     let resident = report(GATEWAY, "relaxed");
     let transient = history(&resident, "channel */*", "ben");
     assert!(
@@ -843,16 +884,31 @@ fn stored_group_dms_pool_only_within_one_dm_and_private_threads_stay_separate() 
         r#""drn:discord:user::2""#,
         r#""drn:discord:user::2", "drn:slack:user:team:u2""#,
     );
-    let deployment = Deployment::new(&[PROMPT, PUBLIC, SEARCH].concat(), &broker, SECRET_MAP);
-    for (level, scope) in [
-        ("thread", "Each thread in a group DM has its own history."),
+    let broker = broker.replace(
+        r#""drn:discord:user::3""#,
+        r#""drn:discord:user::3", "drn:slack:user:team:u3""#,
+    );
+    let deny = r#"@id("deny") forbid(principal == Dekopon::Principal::"cai", action == Dekopon::Action::"agent.prompt", resource);"#;
+    let deployment = Deployment::new(
+        &[PROMPT, PUBLIC, SEARCH, deny].concat(),
+        &broker,
+        SECRET_MAP,
+    );
+    for (level, scope, group_scope) in [
+        (
+            "thread",
+            "Each thread in a group DM has its own history.",
+            "in this group DM thread",
+        ),
         (
             "channel",
             "All threads in the same group DM share one history.",
+            "in this group DM",
         ),
     ] {
         let gateway = format!(
             "{GATEWAY}  /slack/slack/group: {{agent: tracker-bot, memory: {{level: {level}}}}}
+  /slack/slack/group/brief: {{id: g0, agent: tracker-bot, memory: {{forgetAfterMs: 0}}}}
 sessions:
   memory: {{path: journal}}
   assets: {{path: assets}}
@@ -862,11 +918,31 @@ sessions:
         let output = deployment.check();
         assert!(output.status.success(), "{output:?}");
         let report = stdout(&output);
+        assert!(
+            history(&report, "groupDirectMessage team/g0", "ana")
+                .starts_with("Only history saved in the current millisecond can carry over."),
+            "{report}"
+        );
+        let group = "groupDirectMessage team/*";
+        for (place, scope) in [
+            (group, group_scope),
+            (
+                "thread team/*",
+                "if the agent is invited to or follows this thread in a private channel",
+            ),
+        ] {
+            assert!(report.contains(&format!("  {place}  drn:slack:user:team:u3 -> cai via gateway (uid 501)  prompt=denied\n")), "{report}");
+            assert_eq!(
+                history(&report, place, "cai"),
+                format!(
+                    "This speaker cannot ask, but their posts can shape answers to others {scope}."
+                )
+            );
+        }
         for (person, calls) in [
             ("ana", "cli-probe.upper, http-probe.fetch"),
             ("ben", "cli-probe.upper"),
         ] {
-            let group = "groupDirectMessage team/*";
             assert_eq!(tools(&report, group, person), calls);
             let dm = history(&report, group, person);
             assert!(dm.starts_with(scope), "{dm}");
@@ -878,15 +954,15 @@ sessions:
             );
             assert!(
                 thread.contains(
-                    "Each private thread the agent is invited to or follows has a separate history."
+                    "In private channels, each thread the agent is invited to or follows has a separate history. In those threads,"
                 ),
                 "{thread}"
             );
             assert!(!thread.contains("group DM"), "{thread}");
             for text in [dm, thread] {
-                assert!(text.contains("Registered members who can ask share messages, replies and captured tool calls and results even when their tools differ."), "{text}");
+                assert!(text.contains("registered members who can ask share messages, replies and captured tool calls and results even when their tools differ."), "{text}");
                 assert!(
-                    text.contains("Private reasoning requires matching grants."),
+                    text.contains("Private reasoning requires matching grants. Posts from registered members who cannot ask can still influence answers."),
                     "{text}"
                 );
                 assert!(

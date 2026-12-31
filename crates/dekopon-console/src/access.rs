@@ -146,7 +146,7 @@ fn report(
     };
     writeln!(
         out,
-        "Prompt decisions show who may ask. Membership is unknown. Each * matches separate places."
+        "An answer requires prompt permission and at least one allowed call at run time. Membership is unknown. Each * matches separate places."
     )?;
     let mut gaps = Gaps::default();
     for (route, transport) in routes.routes() {
@@ -340,7 +340,8 @@ impl Listing<'_> {
                                     .map_or("unresolved", |p| p.as_str()),
                                 peer.context.principal()
                             )?;
-                            write_session(out, &session, pairing, case.history, memory)?;
+                            write_session(out, &session, pairing)?;
+                            case.history.write(out, &session, route, memory)?;
                             any = true;
                         }
                     }
@@ -392,8 +393,6 @@ fn write_session(
     out: &mut impl Write,
     session: &SessionAccess,
     pairing: Pairing,
-    history: History,
-    memory: ChatMemory,
 ) -> io::Result<()> {
     if let Some(space) = &session.space {
         write!(out, " space={space}")?;
@@ -438,16 +437,17 @@ fn write_session(
             Some(Access::Conditional(_)) | Some(Access::Allowed) | None => {}
         }
     }
-    writeln!(out)?;
-    history.write(out, session, memory)
+    writeln!(out)
 }
 
 #[derive(Clone, Copy)]
 enum History {
     None,
     Sender,
-    Ordinary { scope: &'static str, stored: bool },
-    Group(MemoryLevel),
+    Channel,
+    Thread,
+    GroupDm,
+    SharedGroup(MemoryLevel),
     PossiblyPrivateThread,
 }
 
@@ -464,28 +464,61 @@ impl History {
         {
             return Self::None;
         }
-        let scope = match chat.kind {
-            ConversationKind::DirectMessage => return Self::Sender,
-            ConversationKind::GroupDirectMessage if chat.thread.is_none() => "group DM",
-            ConversationKind::Channel if chat.thread.is_none() => "channel",
+        match chat.kind {
+            ConversationKind::DirectMessage => Self::Sender,
+            ConversationKind::GroupDirectMessage if chat.thread.is_none() => Self::GroupDm,
+            ConversationKind::Channel if chat.thread.is_none() => Self::Channel,
             ConversationKind::GroupDirectMessage
             | ConversationKind::Channel
-            | ConversationKind::Thread => "thread",
-        };
-        Self::Ordinary { scope, stored }
+            | ConversationKind::Thread => Self::Thread,
+        }
     }
 
     fn write(
         self,
         out: &mut impl Write,
         session: &SessionAccess,
+        route: &ResolvedRoute,
         memory: ChatMemory,
     ) -> io::Result<()> {
-        let room = match self {
+        let contribution = if session.tools.is_empty() {
+            Some(match self {
+                Self::SharedGroup(MemoryLevel::Thread) => "in this group DM thread",
+                Self::SharedGroup(MemoryLevel::Channel) => "in this group DM",
+                Self::PossiblyPrivateThread => {
+                    "if the agent is invited to or follows this thread in a private channel"
+                }
+                Self::None | Self::Sender | Self::Channel | Self::Thread | Self::GroupDm => {
+                    return Ok(());
+                }
+            })
+        } else {
+            None
+        };
+        let stored = route.memory_knobs.is_some();
+        if stored
+            && route
+                .memory
+                .window()
+                .is_some_and(|window| window.forget_after.is_zero())
+        {
+            writeln!(
+                out,
+                "    Only history saved in the current millisecond can carry over."
+            )?;
+        }
+        if let Some(scope) = contribution {
+            return writeln!(
+                out,
+                "    This speaker cannot ask, but their posts can shape answers to others {scope}."
+            );
+        }
+        let ordinary = |out: &mut _, scope| write_ordinary(out, scope, stored, session, memory);
+        let (room, where_shared) = match self {
             Self::None => {
                 return writeln!(
                     out,
-                    "    No conversation history carries over between turns."
+                    "    No conversation history carries over between turns. Earlier attachments may still be available."
                 );
             }
             Self::Sender => {
@@ -494,26 +527,37 @@ impl History {
                     "    Only the sender can get answers based on this DM's history."
                 );
             }
-            Self::Ordinary { scope, stored } => {
-                return write_ordinary(out, scope, stored, session, memory);
-            }
-            Self::Group(MemoryLevel::Thread) => "Each thread in a group DM has its own history.",
-            Self::Group(MemoryLevel::Channel) => {
-                "All threads in the same group DM share one history."
-            }
+            Self::Channel => return ordinary(out, "channel"),
+            Self::Thread => return ordinary(out, "thread"),
+            Self::GroupDm => return ordinary(out, "group DM"),
+            Self::SharedGroup(MemoryLevel::Thread) => (
+                "Each thread in a group DM has its own history.",
+                "Within each thread",
+            ),
+            Self::SharedGroup(MemoryLevel::Channel) => (
+                "All threads in the same group DM share one history.",
+                "Within that group DM",
+            ),
             Self::PossiblyPrivateThread => {
-                write_ordinary(out, "thread", true, session, memory)?;
-                "Each private thread the agent is invited to or follows has a separate history."
+                ordinary(out, "thread")?;
+                (
+                    "In private channels, each thread the agent is invited to or follows has a separate history.",
+                    "In those threads",
+                )
             }
         };
         writeln!(out, "    {room}")?;
         writeln!(
             out,
-            "    Registered members who can ask share messages, replies and captured tool calls and results even when their tools differ."
+            "    {where_shared}, registered members who can ask share messages, replies and captured tool calls and results even when their tools differ."
         )?;
         writeln!(
             out,
-            "    Private reasoning requires matching grants. Quoted posts from unregistered people can influence answers but do not let them ask."
+            "    Private reasoning requires matching grants. Posts from registered members who cannot ask can still influence answers."
+        )?;
+        writeln!(
+            out,
+            "    Quoted posts from unregistered people can influence answers but do not let them ask."
         )
     }
 }
@@ -528,7 +572,7 @@ fn write_ordinary(
     let shared = if stored {
         "messages, replies, saved tool results and files"
     } else {
-        "messages and replies"
+        "messages, replies and attachments"
     };
     write!(
         out,
@@ -538,7 +582,7 @@ fn write_ordinary(
         return writeln!(out, " even across different grants.");
     }
     let whose = if session.space.is_some() {
-        "The room's allowed call names must match, even if personal tools differ."
+        "Everyone who can ask shares while the room's allowed call names stay the same, even if personal tools differ."
     } else {
         "The speakers' allowed call names must match."
     };
@@ -628,7 +672,7 @@ impl Case {
                     && let Some(window) = route.memory.window()
                 {
                     history = match kind {
-                        ConversationKind::GroupDirectMessage => History::Group(window.level),
+                        ConversationKind::GroupDirectMessage => History::SharedGroup(window.level),
                         ConversationKind::Channel | ConversationKind::Thread if route.follow => {
                             History::PossiblyPrivateThread
                         }
