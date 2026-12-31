@@ -9,7 +9,8 @@ use crate::{
     children::{HelperId, Histories},
     session::Folder,
     store::{
-        AnchorRow, CameDue, Durability, DurableStore, Owed, Running, StoreFailed, Write, millis,
+        AnchorRow, CameDue, Durability, DurableStore, Owed, Running, StoreFailed, WaitLine, Write,
+        millis,
     },
     wake::SlackRoom,
 };
@@ -79,6 +80,10 @@ fn failed(operation: &'static str, error: &io::Error) {
 }
 
 impl JobFile {
+    pub(crate) const fn interrupted(&self) -> bool {
+        self.cut_after.is_some()
+    }
+
     pub(super) fn start(
         folder: &Folder,
         id: JobId,
@@ -531,11 +536,16 @@ impl Jobs {
             .into_iter()
             .filter_map(|((.., wake), (anchor, jobs))| {
                 let first = jobs.first()?;
-                let due = jobs
+                let mut due = jobs
                     .iter()
                     .find(|job| job.due.waited.is_some())
                     .unwrap_or(first)
                     .due;
+                if due.waited == Some(WaitLine::Said)
+                    && jobs.iter().any(|job| job.due.waited != due.waited)
+                {
+                    due.waited = Some(WaitLine::Owed);
+                }
                 let report = FinishedJob {
                     id: first.record.id,
                     anchor,
@@ -560,7 +570,7 @@ impl Jobs {
 }
 
 pub(super) fn notice(now: SystemTime, jobs: &[Arc<JobFile>], histories: &Histories) -> String {
-    let cut = jobs.iter().filter(|job| job.cut_after.is_some()).count();
+    let cut = jobs.iter().filter(|job| job.interrupted()).count();
     let ended = jobs.len() - cut;
     let was = if cut == 1 { "was" } else { "were" };
     let at = humantime::format_rfc3339_seconds(now);

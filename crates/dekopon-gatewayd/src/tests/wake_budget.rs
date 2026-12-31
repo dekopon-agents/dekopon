@@ -738,10 +738,128 @@ fn due_jobs(store: &WakeStore) -> Vec<Offered> {
 
 fn offer_job(notice: crate::wake::JobNotice) -> Offered {
     let crate::wake::JobReport::Finished(job) = notice.report else {
-        panic!("the job ended in this process");
+        panic!("expected a file-backed report");
     };
     let late = crate::wake::late_note(Some(notice.due), SystemTime::now());
     (job.message(&late), Some(notice.ticket))
+}
+
+fn reopen(previous: Room, models: &Arc<ModelScript>) -> Room {
+    let directory = previous.into_directory();
+    room(socket(directory.path()), directory, models)
+}
+
+async fn recovered_pair(models: &Arc<ModelScript>, interrupt_second: bool) -> (Room, Offered) {
+    let (previous, _) = room_with([]);
+    let inbound = previous.ends("make one");
+    let second = previous.starts_for(&inbound, "make two");
+    if interrupt_second {
+        previous.runner.jobs.seal();
+    }
+    drop(second);
+    let room = reopen(previous, models);
+    let mut reports = room.recover_jobs().await;
+    assert_eq!(reports.len(), 1);
+    (room, offer_job(reports.remove(0)))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovered_jobs_get_one_terminal_refusal_even_when_the_post_needs_a_restart() {
+    let too_big = refusal(Retry::Never).for_waiting_work().to_string();
+    for (interrupted, rejected, second) in [
+        (false, false, "Job 2 ended."),
+        (true, false, "The restart interrupted job 2."),
+        (true, true, "The restart interrupted job 2."),
+    ] {
+        let models = ModelScript::results([refused(Retry::Never)]);
+        let (mut room, report) = recovered_pair(&models, interrupted).await;
+        let line = format!("Job 1 ended. {second}\n\n{too_big}");
+        if rejected {
+            room.chat.refusals.store(1, Ordering::SeqCst);
+        }
+        run_together(&room, vec![report]).await;
+        assert_eq!(models.requests(), 1);
+        if rejected {
+            assert!(room.chat.posted().is_empty());
+            assert_eq!(room.owed_jobs(), 2);
+            room = reopen(room, &models);
+            let serving = room.serve().await;
+            room.posted_once_and_settled(&[&line]).await;
+            serving.stop().await;
+        }
+        assert_eq!(room.chat.posted(), [line]);
+        assert_eq!(models.requests(), 1);
+        assert_eq!(room.owed_jobs(), 0);
+        assert!(reopen(room, &models).recover_jobs().await.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_line_before_restart_only_covers_the_jobs_it_named() {
+    let now = Retry::After(Duration::ZERO);
+    let (previous, models) = room_with([refused(now), refused(now), refused(now)]);
+    let first = end_jobs(&previous, &["make one"]).await;
+    let second = previous.starts_for(&wakes::slack_message("start it"), "make two");
+    run_together(&previous, first).await;
+    let reason = format!("{} I'll look at it then.", refusal(now));
+    assert_eq!(
+        previous.chat.posted(),
+        [format!("Job 1 ended.\n\n{reason}")]
+    );
+    let due = previous.store.take_due(SystemTime::now()).unwrap().jobs[0].due;
+    previous.runner.jobs.seal();
+    drop(second);
+
+    let room = reopen(previous, &models);
+    let mut reports = room.recover_jobs().await;
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].due.time(), due.time());
+    run_together(&room, vec![offer_job(reports.remove(0))]).await;
+    let line = format!("Job 1 ended. The restart interrupted job 2.\n\n{reason}");
+    assert_eq!(room.chat.posted(), [line]);
+
+    let room = reopen(room, &models);
+    let reports = room.recover_jobs().await;
+    run_together(&room, reports.into_iter().map(offer_job).collect()).await;
+    assert_eq!(models.requests(), 3);
+    assert!(room.chat.posted().is_empty());
+    assert_eq!(room.owed_jobs(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovered_jobs_wait_together_and_only_name_outstanding_jobs() {
+    let now = Retry::After(Duration::ZERO);
+    for collect in [false, true] {
+        let models = ModelScript::results([refused(now), Ok(answer("read"))]);
+        let (room, report) = recovered_pair(&models, true).await;
+        let first = if collect {
+            let owner = crate::jobs::JobOwner::of(&report.0);
+            let waited = room.runner.jobs.wait(&owner, &[JobId::new(1)], &|| true);
+            assert!(waited[0].is_ok());
+            ""
+        } else {
+            "Job 1 ended. "
+        };
+        run_together(&room, vec![report]).await;
+        let line = format!(
+            "{first}The restart interrupted job 2.\n\n{} I'll look at it then.",
+            refusal(now)
+        );
+        assert_eq!(room.chat.posted(), [line.as_str()]);
+        assert_eq!(room.owed_jobs(), if collect { 1 } else { 2 });
+        run_together(&room, due_jobs(&room.store)).await;
+        assert_eq!(room.chat.posted(), [line.as_str(), "read"]);
+        assert_eq!(models.requests(), 2);
+        let late = request(&models, 1);
+        assert!(late.contains(LATE), "{late}");
+        assert_eq!(
+            late.contains("job 1, ended before that"),
+            !collect,
+            "{late}"
+        );
+        assert!(late.contains("job 2, cut after"), "{late}");
+        assert_eq!(room.owed_jobs(), 0);
+    }
 }
 
 #[tokio::test]
