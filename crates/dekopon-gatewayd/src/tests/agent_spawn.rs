@@ -3058,6 +3058,138 @@ fn call_warnings(text: &str) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_model_limit_offers_handoff_in_the_job_result_without_repeating_the_lookup() {
+    use super::memory::{router_answer, router_sse, vendor};
+    use crate::children::tests::routes_with;
+
+    let red = vendor(vec![
+        router_sse(json!({
+            "model":"lookup-9572",
+            "choices":[{"delta":{"tool_calls":[{
+                "index":0,"id":"lookup-1","type":"function",
+                "function":{"name":"bash","arguments":json!({"command":"dekopon agent models"}).to_string()}
+            }]},"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":1000,"completion_tokens":989000,"total_tokens":990000}
+        })),
+        router_answer("Found the model list."),
+    ]).await;
+    let blue = vendor(vec![router_answer("Finished.")]).await;
+    let routes = routes_with(|doc| {
+        let models = &mut doc["models"];
+        for (name, upstream, vendor) in [
+            ("red", "lookup-9572", &red),
+            ("blue", "blue-upstream", &blue),
+        ] {
+            models[name] = models["local-qwen"].clone();
+            models[name]["model"] = json!(upstream);
+            models[name]["endpoint"] = json!(vendor.endpoint);
+        }
+    })
+    .await;
+    let directory = temporary();
+    let policy = asking_policy().replace(
+        "/local-qwen",
+        &format!(r#"/red" || context.request.url.path == "{SUBAGENTS_PATH}/blue"#),
+    );
+    let mounted = Mounted::with_policy(directory.path(), &policy).await;
+    let writer = Arc::new(Steps::default());
+    let models = Arc::new(Models {
+        writer: Arc::new(Arc::clone(&writer)),
+        reviewer: Arc::new(crate::session::ConfiguredModels::default()),
+    });
+    let mut runner = runner_with(mounted.broker.clone(), models, 4);
+    Arc::get_mut(&mut runner).unwrap().metering = model_limit("red", 1_000_000);
+    let mut inbound = message_from(SUBJECT, "Review");
+    inbound.conversation = direct("second");
+    let room = AskingRoom::serve(mounted, runner, routes, Arc::default(), inbound);
+    let jobs = Arc::clone(&room.runner.jobs);
+    let observed = Arc::clone(&blue.bodies);
+    writer
+        .then(|_| script_call("dekopon agent spawn --model red 'Read once' &"))
+        .then(move |_| {
+            wait_for("red's job to finish", || jobs.activity().running == 0);
+            script_call("jobs --result 1")
+        })
+        .then(move |prompt| {
+            let result = &prompt.last().unwrap().1;
+            let id = run_id(result);
+            assert!(observed.lock().is_empty());
+            let command = format!("dekopon agent message {id} --model NAME 'Finish.'");
+            assert!(result.contains(&command), "{result}");
+            script_call(&command.replace("NAME", "blue"))
+        })
+        .then(|_| answer("Done."));
+    let mut bound = route(&room.routes, "writer");
+    bound.limits.max_steps = 8;
+    bound.limits.max_capability_calls = 8;
+    room.turn(&bound, room.inbound.clone()).await;
+    room.runner.thread_owner.drain().await;
+    let result = writer.last(2);
+    let id = run_id(&result);
+    room.serving
+        .finish(&[
+            ("POST", "/v1/subagents/red"),
+            ("GET", SUBAGENTS_PATH),
+            ("POST", &format!("{MESSAGE_PATH}/{id}")),
+        ])
+        .await;
+    let (json, line) = result.split_once("\n[exit code: 0]\n").unwrap();
+    let job: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(job["outcome"], "succeeded");
+    assert!(job.get("script").is_none());
+    assert_eq!(job["subagents"][0]["id"], id);
+    assert!(job["subagents"][0].get("report").is_none());
+    assert_eq!(job["output"], "Found the model list.");
+    assert!(
+        line.starts_with(&format!("[{id} out of tokens, findings above · red ")),
+        "{line}"
+    );
+    assert!(
+        line.contains("The model red is at 99% of its token budget"),
+        "{line}"
+    );
+    assert!(line.contains("Try again in "), "{line}");
+    assert!(
+        line.contains("If another allowed model has budget"),
+        "{line}"
+    );
+    assert!(!line.contains("cannot continue"), "{line}");
+    let finished = writer.last(3);
+    assert!(
+        finished.starts_with(&format!(
+            "Finished.\n[exit code: 0]\n[{id} completed · blue "
+        )),
+        "{finished}"
+    );
+
+    let original = red.bodies.lock();
+    assert_eq!(original.len(), 2);
+    let before = original[1]["messages"].as_array().unwrap();
+    assert!(
+        before.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("token budget for model red")
+    );
+    let resumed = blue.bodies.lock();
+    assert_eq!(resumed.len(), 1);
+    let after = resumed[0]["messages"].as_array().unwrap();
+    assert_eq!(after.len(), before.len() + 2);
+    assert_eq!(&after[..before.len()], before);
+    let call = &after[before.len() - 3]["tool_calls"];
+    assert_eq!(call.as_array().unwrap().len(), 1);
+    assert_eq!(call[0]["id"], "lookup-1");
+    let lookup = &after[before.len() - 2];
+    assert_eq!(lookup["tool_call_id"], "lookup-1");
+    assert!(lookup["content"].as_str().unwrap().contains("lookup-9572"));
+    assert_eq!(after[before.len()]["content"], "Found the model list.");
+    assert_eq!(
+        after[before.len() + 1]["content"],
+        "[message from your parent agent]\nFinish."
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn signed_handoff_keeps_the_tool_exchange_across_model_removal_and_restart() {
     use super::memory::{Router, router_answer, router_reasoned_call, vendor};
     use crate::children::{Histories, tests::routes_with};

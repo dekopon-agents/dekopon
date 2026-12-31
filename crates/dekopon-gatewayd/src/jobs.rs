@@ -18,7 +18,7 @@ use dekopon_core::{
 };
 use dekopon_process::{
     CallBudget, CancelHandle, CancelSignal, ExitCode, JobId, JobOutcome, JobState, JobSummary,
-    Limits as ShellLimits, SubagentId, TreeContext,
+    Limits as ShellLimits, SubagentId, SubagentReport, TreeContext,
 };
 use dekopon_shell::{
     FINISHED_JOBS, Interpreter, JobControl, JobOutput, JobProgress, JobRead, JobRefusal, JobResult,
@@ -2778,10 +2778,21 @@ impl JobControl for JobContext {
 
     fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {
         let read = self.jobs.result(&self.owner, id, self.assets.as_deref())?;
-        if let JobRead::Recovered { result, .. } = &read
-            && let Some((calls, _)) = &self.calls
-        {
-            calls.notes.lock().runs.collect(&result.subagents);
+        if let Some((calls, _)) = &self.calls {
+            match &read {
+                JobRead::Running(_) => {}
+                JobRead::Finished(result) => {
+                    let mut notes = calls.notes.lock();
+                    for run in &result.subagents {
+                        if let Some(SubagentReport::ModelLimited(_)) = run.report {
+                            notes.runs.collect(std::slice::from_ref(run));
+                        }
+                    }
+                }
+                JobRead::Recovered { result, .. } => {
+                    calls.notes.lock().runs.collect(&result.subagents);
+                }
+            }
         }
         Ok(read)
     }
