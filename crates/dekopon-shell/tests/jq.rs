@@ -71,6 +71,16 @@ fn numbers_and_standard_filters_keep_their_json_values() {
     }
 }
 
+fn assert_deletion(source: &str, input: Value, expected: Value) {
+    let outcome = filter(source, input);
+    assert_eq!(outcome.exit_code.get(), 0, "{source}: {outcome:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&outcome.output).unwrap(),
+        expected,
+        "{source}"
+    );
+}
+
 #[test]
 fn deletions_use_each_calls_original_positions_like_jq_1_7() {
     let document = |a: Value| json!({"a":a,"ok":false,"o":{},"empty":[]});
@@ -100,14 +110,41 @@ fn deletions_use_each_calls_original_positions_like_jq_1_7() {
             json!([[4]]),
         ),
     ] {
-        let outcome = filter(source, input.clone());
-        assert_eq!(outcome.exit_code.get(), 0, "{source}: {outcome:?}");
-        assert_eq!(
-            serde_json::from_str::<Value>(&outcome.output).unwrap(),
-            expected,
-            "{source}"
-        );
+        assert_deletion(source, input.clone(), expected);
     }
+}
+
+#[test]
+fn deletions_resolve_disjoint_slices_and_indices_together() {
+    for (source, expected) in [
+        ("del(.[2],.[:1])", json!([2, 4, 5])),
+        (r#"delpaths([[2],[{"start":0,"end":1}]])"#, json!([2, 4, 5])),
+        ("del(.[:1],.[-1])", json!([2, 3, 4])),
+        ("del(.[-1],.[:1])", json!([2, 3, 4])),
+        ("del(.[:2],.[-1])", json!([3, 4])),
+        ("del(.[3],.[0:2])", json!([3, 5])),
+        ("del(.[:-2],.[-1:])", json!([4])),
+        ("del(.[:0],.[-1])", json!([1, 2, 3, 4])),
+        ("del(.[-99:2],.[4])", json!([3, 4])),
+        ("del(.[1:3][0],.[-1])", json!([1, 3, 4])),
+        ("del(.[1:][-2:],.[0])", json!([2, 3])),
+    ] {
+        assert_deletion(source, json!([1, 2, 3, 4, 5]), expected);
+    }
+}
+
+#[test]
+fn deletions_skip_optional_lookups_through_null() {
+    assert_deletion(
+        "del(.[][0]?)",
+        json!([null, [1, 2, 3]]),
+        json!([null, [2, 3]]),
+    );
+    assert_deletion(
+        "del(.a[] | .b?)",
+        json!({"a":[1,null,{"b":"hi"}],"ok":false,"o":{},"empty":[]}),
+        json!({"a":[1,null,{}],"ok":false,"o":{},"empty":[]}),
+    );
 }
 
 #[test]

@@ -629,16 +629,25 @@ const HAS: &str = "!has";
 
 const DELETIONS: &str = r"
     def delpaths($paths):
-        def position($key):
-            if isarray and ($key | isnumber) then
-                length as $n | (if $key < 0 then $n + $key else $key end)
-                | select(0 <= . and . < $n)
-            else $key end;
+        def position($i): if $i < 0 then length + $i else $i end;
         def absolute($path):
             reduce $path[] as $key ({value: ., path: []};
-                (.value | position($key)) as $i
-                | {value: .value[$i], path: (.path + [$i])}) | .path;
-        reduce ([$paths[] as $path | absolute($path)] | unique | reverse[]) as $path
+                select(.value != null)
+                | if (.value | isarray) and ($key | isobject) then
+                    (.value | position($key.start // 0)) as $start
+                    | {value: .value[$key], path: .path,
+                       offset: ((.offset // 0) + ([0, $start] | max))}
+                  elif (.value | isarray) and ($key | isnumber) then
+                    (.value | position($key)) as $i
+                    | select(0 <= $i and $i < (.value | length))
+                    | {value: .value[$i], path: (.path + [(.offset // 0) + $i])}
+                  else {value: .value[$key], path: (.path + [$key])} end)
+            | if .offset == null then [.path, .path]
+              else select(.value != [])
+                | {start: .offset, end: (.offset + (.value | length))} as $slice
+                | [.path + [.offset], .path + [$slice]]
+              end;
+        reduce ([$paths[] as $path | absolute($path)] | unique | reverse[]) as [$position, $path]
             (.; getpath($path) |= empty);
     def del(f): delpaths([path(f)]);
 ";
