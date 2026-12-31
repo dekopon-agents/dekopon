@@ -172,7 +172,6 @@ fn later_redirects_leave_earlier_files_created_or_truncated_as_in_bash() {
         "echo stale > log; echo hello 2>log 2>&1 | cat; cat log",
         "echo stale > a; echo new > a > b; cat a; cat b",
         "echo hidden > created > /dev/null; cat created",
-        "echo new > a >> a; cat a",
     ] {
         compare_result(script, Diagnostics::Compare);
     }

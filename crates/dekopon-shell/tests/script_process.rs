@@ -1073,6 +1073,10 @@ fn a_script_cut_off_while_a_stage_waits_names_the_job() {
 }
 
 fn job_of(script: &str) -> (Provider, StartedSeed, TreeContext) {
+    started_job(&format!("{script} &"))
+}
+
+fn started_job(script: &str) -> (Provider, StartedSeed, TreeContext) {
     let provider = Provider {
         waiting: Some(WaitingJob::default()),
         ..Provider::default()
@@ -1081,7 +1085,7 @@ fn job_of(script: &str) -> (Provider, StartedSeed, TreeContext) {
         max_steps: u64::MAX,
         ..Limits::default()
     };
-    let outcome = interpreter(limits).run(&format!("{script} &"), &provider);
+    let outcome = interpreter(limits).run(script, &provider);
     assert_eq!(outcome.output, "[1]");
     let tree = TreeContext::new(limits, CallBudget::new(9), shell_threads());
     let waiting = provider.waiting.as_ref().unwrap();
@@ -1253,11 +1257,11 @@ fn a_refused_append_stops_the_stage_even_when_a_later_redirect_copies_stdout() {
 
 #[test]
 fn a_job_opens_an_overridden_append_only_when_it_runs() {
-    let (provider, job, tree) = job_of("upper sent 2>>notes.md 2>&1");
+    let (provider, job, tree) = started_job("{ upper sent 2>>notes.md >/dev/null 2>&1 & } | cat");
     assert!(provider.attempts.lock().is_empty());
     let outcome = job.run(&provider, &tree);
     assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
-    assert_eq!(outcome.output.render(), "SENT");
+    assert_eq!(outcome.output.render(), "");
     assert_eq!(*provider.attempts.lock(), ["fs", "upper"]);
 }
 
@@ -1269,10 +1273,20 @@ fn a_later_redirect_keeps_the_appended_file_and_expands_each_name_once() {
             "new\nold",
             &["fs", "upper"][..],
         ),
-        ("echo new >>notes.md 2>&1; cat notes.md", "old\nnew", &["fs"]),
+        (
+            "echo new >>notes.md 2>&1; cat notes.md",
+            "old\nnew",
+            &["fs"],
+        ),
         (
             "echo new >>notes.md 2>/dev/stdout; cat notes.md",
             "old\nnew",
+            &["fs"],
+        ),
+        ("echo new >busy.md >>busy.md; cat busy.md", "new", &[]),
+        (
+            "echo new >>notes.md >notes.md; cat notes.md",
+            "new",
             &["fs"],
         ),
     ] {

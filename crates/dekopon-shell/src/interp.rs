@@ -109,6 +109,17 @@ enum Sink {
     Buffer { name: String, append: bool },
 }
 
+impl Sink {
+    fn named(name: String, append: bool) -> Self {
+        match name.as_str() {
+            DEV_NULL => Self::Discard,
+            "/dev/stdout" | "/dev/fd/1" => Self::Value,
+            "/dev/stderr" | "/dev/fd/2" => Self::Diagnostics,
+            _ => Self::Buffer { name, append },
+        }
+    }
+}
+
 #[derive(Debug)]
 enum StageInput {
     Inherited,
@@ -3048,27 +3059,6 @@ impl<'a> Evaluator<'a> {
         Ok(Executed::Result(result))
     }
 
-    fn open_buffers(&mut self, sinks: &[&Sink]) -> Result<(), CommandFailure> {
-        let mut opened: Vec<(&String, Change, CapturedBytes)> = Vec::with_capacity(sinks.len());
-        for sink in sinks {
-            if let Sink::Buffer { name, append } = sink {
-                let open = self.buffers.contains_key(name)
-                    || opened.iter().any(|(earlier, ..)| *earlier == name);
-                let (change, bytes) = match (*append, open) {
-                    (true, true) => continue,
-                    (true, false) => (Change::Created, self.file_to_append(name)?),
-                    (false, _) => (Change::Replaced, CapturedBytes::default()),
-                };
-                opened.push((name, change, bytes));
-            }
-        }
-        for (name, change, bytes) in opened {
-            Arc::make_mut(&mut self.buffers).insert(name.clone(), bytes);
-            self.jobs.written.mark_command(name, change);
-        }
-        Ok(())
-    }
-
     fn expand_redirect_name(
         &mut self,
         word: &Word,
@@ -3109,13 +3099,27 @@ impl<'a> Evaluator<'a> {
                 })?
             }
         };
-        let (stdout, stderr) = follow_redirects(&redirects.output, Sink::Value, |target| {
-            self.expand_redirect_name(
-                target,
-                "dekopon-shell: a redirection target must expand to exactly one buffer name",
-            )
-        })?;
-        self.open_buffers(&[&stdout, &stderr])?;
+        let mut opened = BTreeMap::new();
+        let (stdout, stderr) =
+            follow_redirects(&redirects.output, Sink::Value, |target, append| {
+                let name = self.expand_redirect_name(
+                    target,
+                    "dekopon-shell: a redirection target must expand to exactly one buffer name",
+                )?;
+                let sink = Sink::named(name, append);
+                if let Sink::Buffer { name, .. } = &sink {
+                    if !append {
+                        opened.insert(name.clone(), (Change::Replaced, CapturedBytes::default()));
+                    } else if !self.buffers.contains_key(name) && !opened.contains_key(name) {
+                        opened.insert(name.clone(), (Change::Created, self.file_to_append(name)?));
+                    }
+                }
+                Ok::<_, CommandFailure>(sink)
+            })?;
+        for (name, (change, bytes)) in opened {
+            self.jobs.written.mark_command(&name, change);
+            Arc::make_mut(&mut self.buffers).insert(name, bytes);
+        }
         Ok(StageStreams {
             input,
             stdout,
@@ -5419,28 +5423,22 @@ fn unbound(name: &str) -> CommandFailure {
 fn follow_redirects<E>(
     redirects: &[Redirect],
     mut stdout: Sink,
-    mut name: impl FnMut(&Word) -> Result<String, E>,
+    mut open: impl FnMut(&Word, bool) -> Result<Sink, E>,
 ) -> Result<(Sink, Sink), E> {
     let mut stderr = Sink::Diagnostics;
     for redirect in redirects {
-        let sink = match &redirect.target {
-            RedirectTarget::Stream(Stream::Stdout) => stdout.clone(),
-            RedirectTarget::Stream(Stream::Stderr) => stderr.clone(),
+        let target = match &redirect.target {
+            RedirectTarget::Stream(Stream::Stdout) => Sink::Value,
+            RedirectTarget::Stream(Stream::Stderr) => Sink::Diagnostics,
             RedirectTarget::Stream(Stream::Both) => {
                 unreachable!("the lexer never produces `&` as a duplication target")
             }
-            RedirectTarget::Buffer { append, target } => {
-                let name = name(target)?;
-                match name.as_str() {
-                    DEV_NULL => Sink::Discard,
-                    "/dev/stdout" | "/dev/fd/1" => stdout.clone(),
-                    "/dev/stderr" | "/dev/fd/2" => stderr.clone(),
-                    _ => Sink::Buffer {
-                        name,
-                        append: *append,
-                    },
-                }
-            }
+            RedirectTarget::Buffer { append, target } => open(target, *append)?,
+        };
+        let sink = match target {
+            Sink::Value => stdout.clone(),
+            Sink::Diagnostics => stderr.clone(),
+            Sink::Buffer { .. } | Sink::Discard => target,
         };
         match redirect.source {
             Stream::Stdout => stdout = sink,
@@ -5481,9 +5479,10 @@ fn held_streams(statement: &Statement) -> Vec<Sink> {
         } else {
             Sink::Discard
         };
-        let Ok((stdout, stderr)) = follow_redirects(&redirects.output, stdout, |target| {
+        let Ok((stdout, stderr)) = follow_redirects(&redirects.output, stdout, |target, append| {
             // A name that needs expanding is the job's to expand, and is taken for a file.
-            Ok::<_, Infallible>(literal_text(&target.parts).unwrap_or_default().to_owned())
+            let name = literal_text(&target.parts).unwrap_or_default().to_owned();
+            Ok::<_, Infallible>(Sink::named(name, append))
         });
         held.extend([stdout, stderr]);
     }
