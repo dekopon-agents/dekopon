@@ -59,7 +59,8 @@ use crate::{
     },
     job::{
         Change, Collection, Definition, Files, FinishedFile, FinishedFiles, JobPart, JobRouting,
-        LocalJobs, ReturnedFile, ReturnedFiles, ScriptJobs, Started, Stored, Writer, WrittenFiles,
+        LocalJobs, ReturnedFile, ReturnedFiles, ScriptJobs, Started, Stored, Writer, Written,
+        WrittenFiles,
     },
     limits::{Audience, Budget, OutputBuffer, OutputStream},
     parser::{ParseError, Refusal, Script, arithmetic_integer, parse_subscript},
@@ -136,6 +137,11 @@ struct StageStreams {
     input: StageInput,
     stdout: Sink,
     stderr: Sink,
+}
+
+struct BeforeRedirect {
+    bytes: Option<CapturedBytes>,
+    written: Option<Written>,
 }
 
 enum BuiltinMode {
@@ -3099,22 +3105,20 @@ impl<'a> Evaluator<'a> {
                 })?
             }
         };
-        let before = redirects
-            .output
-            .iter()
-            .filter(|redirect| match redirect.target {
-                RedirectTarget::Buffer { .. } => true,
-                RedirectTarget::Stream(_) => false,
-            })
-            .nth(1)
-            .map(|_| (Arc::clone(&self.buffers), self.jobs.written.clone()));
+        let mut before = BTreeMap::new();
         let (stdout, stderr) =
             follow_redirects(&redirects.output, Sink::Value, |target, append| {
-                self.open_output(target, append)
+                self.open_output(target, append, &mut before)
             })
             .inspect_err(|_| {
-                if let Some(previous) = before {
-                    (self.buffers, self.jobs.written) = previous;
+                for (name, previous) in before {
+                    self.jobs.written.restore(&name, previous.written);
+                    let buffers = Arc::make_mut(&mut self.buffers);
+                    if let Some(bytes) = previous.bytes {
+                        buffers.insert(name, bytes);
+                    } else {
+                        buffers.remove(&name);
+                    }
                 }
             })?;
         Ok(StageStreams {
@@ -3124,7 +3128,12 @@ impl<'a> Evaluator<'a> {
         })
     }
 
-    fn open_output(&mut self, target: &Word, append: bool) -> Result<Sink, CommandFailure> {
+    fn open_output(
+        &mut self,
+        target: &Word,
+        append: bool,
+        before: &mut BTreeMap<String, BeforeRedirect>,
+    ) -> Result<Sink, CommandFailure> {
         let name = self.expand_redirect_name(
             target,
             "dekopon-shell: a redirection target must expand to exactly one buffer name",
@@ -3139,7 +3148,13 @@ impl<'a> Evaluator<'a> {
             } else {
                 (Change::Replaced, CapturedBytes::default())
             };
-            Arc::make_mut(&mut self.buffers).insert(name.clone(), bytes);
+            let previous = Arc::make_mut(&mut self.buffers).insert(name.clone(), bytes);
+            before
+                .entry(name.clone())
+                .or_insert_with(|| BeforeRedirect {
+                    bytes: previous,
+                    written: self.jobs.written.get(name),
+                });
             self.jobs.written.mark_command(name, change);
         }
         Ok(sink)

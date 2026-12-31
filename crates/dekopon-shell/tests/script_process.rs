@@ -1302,6 +1302,52 @@ fn a_later_redirect_keeps_the_appended_file_and_expands_each_name_once() {
 }
 
 #[test]
+fn a_refused_redirect_keeps_the_filename_helpers_log() {
+    let empty = "dekopon-shell: empty redirection name, supply a nonempty file or buffer name";
+    for command in [
+        "upper sent",
+        "{ upper sent; }",
+        "echo competing >log | upper sent",
+    ] {
+        for (redirects, diagnostic, status, attempts) in [
+            (r#">"$(pick)""#, empty, 1, &[][..]),
+            (r#">"$(pick)" 2>/dev/null"#, empty, 1, &[]),
+            (
+                r#">out 2>>"$(pick; echo busy.md)""#,
+                BUSY_APPEND,
+                75,
+                &["fs"],
+            ),
+            (
+                r#">"$(pick; echo log)" >log 2>>busy.md"#,
+                BUSY_APPEND,
+                75,
+                &["fs"],
+            ),
+            (
+                r#">>log 2>>"$(pick; echo busy.md)""#,
+                BUSY_APPEND,
+                75,
+                &["fs"],
+            ),
+        ] {
+            let provider = Provider::default();
+            let script = format!(
+                "echo previous >out; echo start >log; pick() {{ echo missing >>log; }}; \
+                 {command} {redirects}; echo $?; cat log; cat out"
+            );
+            let outcome = interpreter(Limits::default()).run(&script, &provider);
+            assert_eq!(
+                outcome.output,
+                format!("{diagnostic}\n{status}\nstart\nmissing\nprevious"),
+                "{script}"
+            );
+            assert_eq!(*provider.attempts.lock(), attempts, "{script}");
+        }
+    }
+}
+
+#[test]
 fn a_refused_redirect_restores_the_buffer_and_its_pipeline_write_priority() {
     for (producer, expected) in [("", "old"), ("echo winner >log | ", "winner")] {
         let provider = Provider::default();
