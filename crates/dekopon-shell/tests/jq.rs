@@ -318,6 +318,62 @@ fn empty_updates_remove_each_selected_slot_once_in_each_array() {
 }
 
 #[test]
+fn empty_updates_keep_selected_parents_readable_until_descendants_finish() {
+    assert_filter(
+        "(.. | objects | select(.id)) |= if .id == 1 then empty else .counts.x += 1 end",
+        json!({"old":{"id":1,"child":{"id":2}},"keep":{"id":3}}),
+        json!({"keep":{"id":3,"counts":{"x":1}}}),
+    );
+    assert_filter(
+        "(.. | objects | select(.id)) |= if .id == 1 then empty else .id *= 2 end",
+        json!([{"id":1,"child":{"id":2}},{"id":3}]),
+        json!([{"id":6}]),
+    );
+    assert_filter(
+        "(., .id) |= if type == \"object\" then empty else . * 2 end",
+        json!({"id":1}),
+        json!(null),
+    );
+}
+
+#[test]
+fn repeated_paths_read_the_last_stored_value_even_after_empty() {
+    assert_filter(
+        r#".[0,0,0] |= if . == 1 then 2 elif . == 2 then empty else error("lost value") end"#,
+        json!([1, 3]),
+        json!([3]),
+    );
+}
+
+#[test]
+fn empty_updates_resolve_slice_indices_before_removing_rows() {
+    assert_filter(
+        "(.items[-3:][] | select(.done)) |= empty",
+        json!({"items":[{"id":1},{"id":2,"done":true},{"id":3,"done":true},{"id":4}]}),
+        json!({"items":[{"id":1},{"id":4}]}),
+    );
+    assert_filter(
+        ".a[-2:][]? |= tonumber?",
+        json!({"a":["1","2","bad","x"]}),
+        json!({"a":["1","2"]}),
+    );
+    assert_filter(
+        "(.[-3:][0:2][], .[2]) |= empty",
+        json!([1, 2, 3, 4]),
+        json!([1, 4]),
+    );
+}
+
+#[test]
+fn overlapping_slices_remove_each_underlying_slot_once() {
+    assert_filter(
+        "(.[0:2][], .[1:3][]) |= empty",
+        json!([1, 2, 3, 4]),
+        json!([4]),
+    );
+}
+
+#[test]
 fn file_updates_evaluate_selected_rows_in_order_before_removing_slots() {
     let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
         r#"echo '[1,2,3,4]' > rows

@@ -712,11 +712,10 @@ fn update_path() -> jaq_core::native::Fun<data::JustLut<Val>> {
                         ))
                         .into());
                     }
-                    let defer = multiple && matches!(keys.first(), Some(Val::Num(_)));
-                    let removed = Cell::new(Vec::new());
+                    let defer = multiple && !matches!(keys.first(), Some(Val::Obj(_)));
+                    let removed = Cell::new(None);
                     let root = update_at(root, &keys, &update, defer.then_some(&removed))?;
-                    let mut path = removed.into_inner();
-                    if !path.is_empty() {
+                    if let Some(mut path) = removed.into_inner() {
                         path.reverse();
                         removals.insert(path);
                     }
@@ -731,28 +730,39 @@ fn update_path() -> jaq_core::native::Fun<data::JustLut<Val>> {
     )
 }
 
+fn array_position(index: isize, len: usize) -> isize {
+    if index < 0 {
+        len as isize + index
+    } else {
+        index
+    }
+}
+
 fn update_at<'a>(
     root: Val,
     keys: &[&Val],
     update: &impl Fn(Val) -> jaq_core::ValXs<'a, Val>,
-    removed: Option<&Cell<Vec<Val>>>,
+    removed: Option<&Cell<Option<Vec<Val>>>>,
 ) -> jaq_json::ValX<'a> {
+    let apply = |value: Val| {
+        let Some(removed) = removed else {
+            return update(value).next();
+        };
+        update(value.clone()).next().or_else(|| {
+            removed.set(Some(Vec::new()));
+            Some(Ok(value))
+        })
+    };
     let Some((&key, rest)) = keys.split_last() else {
-        return Ok(update(root).next().transpose()?.unwrap_or(Val::Null));
+        return Ok(apply(root).transpose()?.unwrap_or(Val::Null));
     };
     check_key(&root, key)?;
-    let mut absolute = None;
     let missing = match (&root, key) {
         (Val::Null, _) => true,
         (Val::Obj(fields), _) => !fields.contains_key(key),
-        (Val::Arr(items), Val::Num(number)) => number.as_isize().is_some_and(|i| {
-            if i < 0 {
-                absolute = Some(Val::from(items.len() as isize + i));
-                i.unsigned_abs() > items.len()
-            } else {
-                i.unsigned_abs() >= items.len()
-            }
-        }),
+        (Val::Arr(items), Val::Num(number)) => number
+            .as_isize()
+            .is_some_and(|i| !(0..items.len() as isize).contains(&array_position(i, items.len()))),
         _ => false,
     };
     if missing {
@@ -764,26 +774,32 @@ fn update_at<'a>(
         }
         return Ok(insert_missing(root, key, value)?);
     }
-    let key = absolute.as_ref().unwrap_or(key);
     let root = root.map_index(key, Opt::Essential, |child| {
         if rest.is_empty() {
-            update(child).next().or_else(|| {
-                removed?.set(vec![key.clone()]);
-                Some(Ok(Val::Null))
-            })
+            apply(child)
         } else {
             Some(update_at(child, rest, update, removed))
         }
         .into_iter()
     })?;
-    if !rest.is_empty()
-        && let Some(removed) = removed
+    if let Some(removed) = removed
+        && let Some(mut path) = removed.take()
     {
-        let mut path = removed.take();
-        if !path.is_empty() {
-            path.push(key.clone());
-            removed.set(path);
+        match (&root, key) {
+            (Val::Arr(items), Val::Num(number)) if let Some(i) = number.as_isize() => {
+                path.push(Val::from(array_position(i, items.len())));
+            }
+            (Val::Arr(items), Val::Obj(slice)) => {
+                if let Some(Val::Num(Num::Int(index))) = path.last_mut()
+                    && let Some(Val::Num(start)) = slice.get(&Val::utf8_str("start"))
+                    && let Some(start) = start.as_isize()
+                {
+                    *index += array_position(start, items.len()).max(0);
+                }
+            }
+            _ => path.push(key.clone()),
         }
+        removed.set(Some(path));
     }
     Ok(root)
 }
