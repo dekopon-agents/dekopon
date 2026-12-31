@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     ops::ControlFlow,
     sync::Arc,
@@ -15,7 +15,7 @@ use dekopon_model::model::{
 };
 use dekopon_model::{ModelText, TurnEvent, transcript::TranscriptSegments};
 use dekopon_model_token_governor::ModelUsage;
-use dekopon_process::SubagentLimit;
+use dekopon_process::{JobId, SubagentHandle, SubagentLimit};
 use dekopon_shell::{Kept, ScriptOutcome, WholeOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -594,6 +594,16 @@ pub enum DeclineOffer {
 const CUT_COMMAND: &str =
     "[gateway: a command was cut before its result and may have taken effect]";
 
+fn recovery_directions(children: impl IntoIterator<Item = SubagentHandle>) -> String {
+    let mut note = String::new();
+    for id in children {
+        note.push_str(&format!(
+            "\nThis script called {id}. Check its work with dekopon agent message {id} \"...\"."
+        ));
+    }
+    note
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HelperRequest {
@@ -628,7 +638,8 @@ impl HelperRequest {
         }
     }
 
-    pub fn interrupted(&mut self, waiting: &str) {
+    pub fn interrupted(&mut self, waiting: Vec<SubagentHandle>) {
+        let waiting = recovery_directions(waiting);
         let answered = self
             .messages
             .iter()
@@ -644,7 +655,7 @@ impl HelperRequest {
                 .map(|(index, call)| {
                     let mut text = CUT_COMMAND.to_owned();
                     if index == 0 {
-                        text.push_str(waiting);
+                        text.push_str(&waiting);
                     }
                     ModelMessage::tool(call.id.clone(), text)
                 })
@@ -683,12 +694,63 @@ pub struct ScriptNotes {
     pub failures: dekopon_shell::CommandCounts,
     pub turn: dekopon_process::SubagentTurn,
     pub runs: dekopon_process::SubagentNotes,
+    jobs: BTreeSet<JobId>,
+    job_children: BTreeMap<JobId, BTreeSet<SubagentHandle>>,
     warned_about_calls: bool,
     history: String,
     history_limit: usize,
 }
 
 impl ScriptNotes {
+    fn interrupted_jobs(
+        &self,
+        runs: &[dekopon_process::SubagentSummary],
+        limit: Option<SubagentLimit>,
+    ) -> Option<String> {
+        let children = self
+            .jobs
+            .iter()
+            .filter_map(|job| self.job_children.get(job))
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if children.is_empty() {
+            return None;
+        }
+        let offered = runs
+            .iter()
+            .filter(|run| run.offers_pickup(Some(self.turn), limit))
+            .map(|run| run.details.id.as_str())
+            .collect::<BTreeSet<_>>();
+        Some(recovery_directions(
+            children
+                .into_iter()
+                .filter(|id| !offered.contains(id.to_string().as_str())),
+        ))
+    }
+
+    pub fn started_job(&mut self, job: JobId, starter: Option<JobId>) {
+        if starter.is_none_or(|id| self.jobs.contains(&id)) {
+            self.jobs.insert(job);
+        }
+    }
+
+    pub fn job_child(&mut self, job: JobId, id: SubagentHandle) -> bool {
+        self.job_children.entry(job).or_default().insert(id) && self.jobs.contains(&job)
+    }
+
+    pub fn wait_for_jobs(&mut self, jobs: &[JobId]) -> Vec<SubagentHandle> {
+        let mut children = Vec::new();
+        for &job in jobs {
+            if self.jobs.insert(job)
+                && let Some(ids) = self.job_children.get(&job)
+            {
+                children.extend(ids);
+            }
+        }
+        children
+    }
+
     pub fn remember(&mut self, limits: HistoryLimits) {
         self.history_limit = limits.max_bytes;
     }
@@ -2275,11 +2337,16 @@ where
                 let exit = RecordedOutcome::Exit(outcome.exit_code.get());
                 let mut pending = None;
                 let mut suffix = String::new();
+                let mut recovery = None;
                 if let Some(notes) = notes {
                     let limit = limits.subagent_limit(cancellation, runtime.capability_calls_used());
                     let mut notes = notes.lock();
-                    notes.failures.collect(&mut outcome.failed_commands);
                     let runs = std::mem::take(&mut notes.runs).snapshot();
+                    if stopped.is_err() {
+                        recovery = notes.interrupted_jobs(&runs, limit);
+                    }
+                    notes.jobs.clear();
+                    notes.failures.collect(&mut outcome.failed_commands);
                     if turn.tool_calls.len() > 1 && !runs.is_empty() {
                         // The restart log needs this script now, but later tools can spend the last call.
                         suffix = notes.for_job().helper_lines(&runs, limit);
@@ -2288,7 +2355,7 @@ where
                         suffix = notes.finish_script(&runs, limit);
                     }
                 }
-                let uncertain = notes.is_some() && runtime.take_uncertain_call();
+                let uncertain = notes.is_some() && runtime.take_uncertain_call() || recovery.is_some();
                 if uncertain {
                     suffix.push('\n');
                     suffix.push_str(CUT_COMMAND);
@@ -2311,6 +2378,9 @@ where
                 let start = text.len();
                 text.push_str(&suffix);
                 let end = text.len();
+                if let Some(recovery) = recovery {
+                    text.push_str(&recovery);
+                }
                 if receipt.is_some() {
                     append_failures(&mut text, &outcome);
                 }
