@@ -274,6 +274,10 @@ impl Cut {
         UNIX_EPOCH + Duration::from_millis(self.opening.began_ms)
     }
 
+    fn received_at(&self) -> SystemTime {
+        self.opening.received_at.unwrap_or_else(|| self.began())
+    }
+
     fn note(&self, now: SystemTime) -> String {
         let how = match &self.shown {
             Shown::Nothing => "before you answered.",
@@ -464,8 +468,7 @@ impl Start<'_> {
                         &anchor.agent,
                         &anchor.conversation,
                     );
-                    let asked = cut.opening.received_at.unwrap_or_else(|| cut.began());
-                    if stops.covering(&key, asked).is_some() {
+                    if stops.covering(&key, cut.received_at()).is_some() {
                         cut.take(Line::MayFollow(MayFollow::Stopped));
                     }
                 }
@@ -573,7 +576,7 @@ impl Start<'_> {
                         agent: anchor.agent().clone(),
                         at: self.now,
                         asked: cut.opening.asked,
-                        may_follow: cut.opening.may_follow,
+                        bid: Bid::again(cut.opening.may_follow, cut.received_at()),
                         file: Arc::new(turns.defer(file)),
                         jobs: None,
                         owes_line: cut.opening.asked && cut.told.is_none(),

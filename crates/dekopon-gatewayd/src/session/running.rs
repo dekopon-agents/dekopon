@@ -157,7 +157,11 @@ impl Bid {
         }
     }
 
-    pub(super) const fn again(may: MayFollow, at: tokio::time::Instant) -> Self {
+    fn again(may: MayFollow, at: SystemTime) -> Self {
+        let at = BidTime::Recovered {
+            at,
+            restored: tokio::time::Instant::now(),
+        };
         match may {
             MayFollow::Unasked => Self::Nothing,
             MayFollow::WhenAsked => Self::Request(at),
@@ -478,7 +482,7 @@ pub(crate) struct Resumed {
     pub(crate) agent: dekopon_core::AgentId,
     pub(crate) at: SystemTime,
     pub(super) asked: bool,
-    pub(super) may_follow: MayFollow,
+    pub(super) bid: Bid,
     pub(super) file: Arc<CutFile>,
     pub(super) owes_line: bool,
     jobs: Option<String>,
@@ -1126,7 +1130,7 @@ mod tests {
                     FollowHome::Retained,
                     "/slack/dev/channel".parse().unwrap(),
                     Inviter::Answer {
-                        tagged_at: tokio::time::Instant::now(),
+                        tagged_at: BidTime::Live(tokio::time::Instant::now()),
                     },
                 )
                 .unwrap()
