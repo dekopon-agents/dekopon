@@ -1,5 +1,3 @@
-# Packages a published release's archives into ghcr.io/dekopon-agents/dekopon for linux/amd64 and
-# linux/arm64. A pull request that touches the image inputs packages the newest release and pushes nothing.
 name: Container image
 
 on:
@@ -44,10 +42,7 @@ permissions:
   contents: read
 
 concurrency:
-  # Under `workflow_call` both expressions read the caller's context: the ref is the pushed tag
-  # and the event is `push`, so a called run never cancels itself. The group is also distinct
-  # from `release.yml`'s `release-<tag>`, which matters — a called workflow that queued behind
-  # its own caller's concurrency group would wait for a job that is waiting for it.
+  # Not release.yml's group: a called workflow queued behind its own caller deadlocks.
   group: container-image-${{ github.ref }}-${{ inputs.variant || 'stock' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 

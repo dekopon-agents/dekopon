@@ -2,27 +2,17 @@ apiVersion: v2
 name: dekopon
 description: Dekopon capability broker and chat gateway as one pod, sharing a Unix socket
 
-# The two daemons are one deployment because dekopon-brokerd binds a protected Unix socket and
-# authenticates its peer with SO_PEERCRED. There is no TCP transport, so the gateway can only
-# reach the broker through a shared filesystem namespace — one pod, distinct UIDs.
+# One pod, because the broker knows the gateway by the UID on a shared Unix socket.
 type: application
 
-# Chart version. Independent of the application: this moves when the chart changes, and it is
-# published by a `dekopon-chart-<version>` tag. chart-publish.yml refuses to publish unless the tag
-# and this field agree, so the tree never disagrees with the registry about which version it is.
+# Moves with the chart, not the application. The tag dekopon-chart-<version> publishes it.
 version: 0.99.21
 
-# The application release this chart deploys. It is also what app.kubernetes.io/version reports on
-# every rendered object, so it has to track the image or the cluster answers `kubectl get pods -l
-# app.kubernetes.io/version` with a version nothing is running. Move it with the application, in
-# the release-prep commit. The image tag is the Git tag, so the rendered
-# reference is v<appVersion>, not <appVersion>.
+# Moves with the application, in the release-prep commit. The image tag is this with a v.
 appVersion: "0.132.0"
 
-# The broker is a sidecar container (an initContainer with restartPolicy: Always) so it is
-# started and probed before dekopon-gatewayd runs, and torn down after it. Native sidecars are beta and
-# enabled by default from 1.29 and stable from 1.33. Below 1.29 the field is silently dropped and
-# the pod deadlocks on an init container that never exits, so refuse to install instead.
+# The broker is a native sidecar. Below 1.29 its restartPolicy is dropped silently and the pod never
+# starts.
 kubeVersion: ">=1.29.0-0"
 
 keywords:

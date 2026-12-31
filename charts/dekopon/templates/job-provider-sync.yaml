@@ -41,8 +41,8 @@ spec:
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       initContainers:
-        # The Deployment init's providerSet step, run before the first pod exists. The claim root
-        # is reclaimed first: a 65532-owned 0700 root blocks root without CAP_DAC_OVERRIDE.
+        # The first pod may not exist yet, so this repeats the Deployment init's step. Root first: it
+        # can't enter a 0700 directory it doesn't own.
         - name: claim-provider-set
           image: {{ include "dekopon.initImage" . }}
           imagePullPolicy: {{ .Values.initImage.pullPolicy }}
@@ -67,8 +67,7 @@ spec:
           volumeMounts:
             - name: state
               mountPath: {{ .Values.paths.stateDir }}
-        # The manager reads the desired set with the hygiene the broker applies to its lock: a
-        # regular 0600 file owned by 65532, not a symlink into a ConfigMap.
+        # A copy, because the broker refuses a symlink into a ConfigMap.
         - name: prepare-provider-set
           image: {{ include "dekopon.initImage" . }}
           imagePullPolicy: {{ .Values.initImage.pullPolicy }}

@@ -28,15 +28,12 @@ env:
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 jobs:
-  # Branch protection makes the pull-request CI run the expensive formatting, lint, test,
-  # documentation, package, and dependency-policy checks. A release only needs to prove that the
-  # immutable tag agrees with the already-reviewed workspace, changelog, and publication plan.
+  # The pull request already ran the expensive checks.
   validate:
     name: validate release
     runs-on: ubuntu-24.04
     steps:
-      # A manual recovery can target a release older than these helper files. Stage the automation
-      # from the workflow revision before replacing the worktree with the immutable release tag.
+      # A manual recovery can target a release older than these files.
       - name: Check out release automation
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -246,8 +243,7 @@ jobs:
       id-token: write
       attestations: write
     outputs:
-      # The tag this job actually published, handed to the jobs that package it. A reusable
-      # workflow reads `github.*` from its caller, so it cannot re-derive the tag itself.
+      # A called workflow reads `github.*` from its caller, so it can't tell the tag itself.
       tag: ${{ steps.published.outputs.tag }}
     steps:
       - name: Check out release history
@@ -378,8 +374,6 @@ jobs:
       id-token: write
       attestations: write
       artifact-metadata: write
-    # No `secrets: inherit`: it authenticates to GHCR with `GITHUB_TOKEN`, which a called
-    # workflow always has, and it needs no repository secret.
     uses: ./.github/workflows/container-image.yml
     with:
       variant: stock
@@ -497,8 +491,7 @@ jobs:
     if: github.event_name == 'push'
     permissions:
       contents: read
-    # Inherited for TAP_APP_ID and TAP_APP_PRIVATE_KEY; the App token it mints from them is what
-    # reaches the other repository, never this workflow's `GITHUB_TOKEN`.
+    # For TAP_APP_ID and TAP_APP_PRIVATE_KEY: GITHUB_TOKEN can't reach another repository.
     secrets: inherit
     uses: ./.github/workflows/homebrew-tap.yml
     with:

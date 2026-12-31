@@ -1,6 +1,3 @@
-{{/*
-Name helpers.
-*/}}
 {{- define "dekopon.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
@@ -43,10 +40,7 @@ app.kubernetes.io/name: {{ include "dekopon.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
-{{/*
-Image reference. A digest wins over a tag; an empty tag means "v" + appVersion, because the
-container-image workflow publishes under the Git tag and the Git tag carries the v.
-*/}}
+{{/* The image is published under the Git tag, which carries the v. */}}
 {{- define "dekopon.image" -}}
 {{- if .Values.image.digest -}}
 {{- printf "%s@%s" .Values.image.repository .Values.image.digest -}}
@@ -80,9 +74,6 @@ container-image workflow publishes under the Git tag and the Git tag carries the
 {{- end -}}
 {{- end -}}
 
-{{/*
-Object names.
-*/}}
 {{- define "dekopon.configSecretName" -}}
 {{- printf "%s-config" (include "dekopon.fullname" .) -}}
 {{- end -}}
@@ -111,9 +102,6 @@ Object names.
 {{- end -}}
 {{- end -}}
 
-{{/*
-Whether each optional file has a source at all.
-*/}}
 {{- define "dekopon.hasPolicies" -}}
 {{- if or .Values.broker.policies.inline .Values.broker.policies.existingSecret -}}true{{- end -}}
 {{- end -}}
@@ -130,10 +118,7 @@ Whether each optional file has a source at all.
 {{- printf "%s-chatgpt" (include "dekopon.fullname" .) -}}
 {{- end -}}
 
-{{/*
-The ChatGPT credential directory, always a subdirectory of the persistent claim. Composed rather
-than configured: an emptyDir here would turn seed-once into seed-per-reschedule.
-*/}}
+{{/* Always on the claim: an emptyDir would seed the login again on every reschedule. */}}
 {{- define "dekopon.chatgptDir" -}}
 {{- printf "%s/%s" .Values.paths.stateDir .Values.gateway.chatgpt.subdir -}}
 {{- end -}}
@@ -170,29 +155,14 @@ than configured: an emptyDir here would turn seed-once into seed-per-reschedule.
 {{- printf "%s-broker-chatgpt" (include "dekopon.fullname" .) -}}
 {{- end -}}
 
-{{/*
-The broker's own ChatGPT credential directory. Composed for the same reason the gateway's is, and a
-separate directory on purpose: two holders of one credential file eventually present a retired
-refresh token and revoke the family for both.
-*/}}
 {{- define "dekopon.brokerChatgptDir" -}}
 {{- printf "%s/%s" .Values.paths.stateDir .Values.broker.chatgpt.subdir -}}
 {{- end -}}
 
-{{/*
-Unlike the gateway's, this does not depend on gateway.enabled: the consumer is dekopon-brokerd,
-which is always in the pod.
-*/}}
 {{- define "dekopon.brokerChatgptEnabled" -}}
 {{- if .Values.broker.chatgpt.enabled -}}true{{- end -}}
 {{- end -}}
 
-{{/*
-The managed provider set's directory as the INIT container sees it: a subdirectory of the claim,
-composed from paths.stateDir for the same reason the ChatGPT directories are. The broker sees the
-same subtree at broker.providerSet.mountPath, which is a separate value because the broker never
-mounts the claim root.
-*/}}
 {{- define "dekopon.providerSetDir" -}}
 {{- printf "%s/%s" .Values.paths.stateDir .Values.broker.providerSet.subdir -}}
 {{- end -}}
@@ -201,19 +171,7 @@ mounts the claim root.
 {{- if .Values.broker.providerSet.enabled -}}true{{- end -}}
 {{- end -}}
 
-{{/*
-The seed-once files, as a YAML list of
-{label, owner, file, source, dir, value, reseed, secret, key}. Kept
-apart from managedFiles because the handling is the opposite: managedFiles are overwritten on every
-start, these must survive every start after the first.
-
-`source` is the path inside the projected volume and `file` the destination leaf, because two
-credential families that both default to chatgpt-auth.json would otherwise collide on one projected
-path. `owner` selects which container identity the seeded file and its directory belong to — the
-gateway's 65533 or the broker's 65532 — because each daemon refuses a credential it does not own.
-The init container loops over this list, so a second seed needs no second copy of the seed-once
-logic.
-*/}}
+{{/* `source` keeps two logins that are both named chatgpt-auth.json apart in one projected volume. */}}
 {{- define "dekopon.seedFiles" -}}
 {{- if include "dekopon.chatgptEnabled" . }}
 - label: gateway ChatGPT credential
@@ -336,10 +294,6 @@ identities:
 {{- end }}
 {{- end -}}
 
-{{/*
-A configDirectory is opaque to the chart, so without an inline shutdown grace it requires an
-explicit drainBudget assumption rather than silently using the daemon's 120000 ms default.
-*/}}
 {{- define "dekopon.brokerShutdownGraceMs" -}}
 {{- $parsed := dict -}}
 {{- if .Values.broker.config.inline -}}
@@ -416,10 +370,7 @@ grammar. */}}
 {{- toYaml $volumes -}}
 {{- end -}}
 
-{{/*
-Startup guards. Every one of these is a configuration mistake whose only other symptom is a pod
-that starts and then refuses to serve, which is much harder to read than a template error.
-*/}}
+{{/* Mistakes whose only other symptom is a pod that never becomes ready. */}}
 {{- define "dekopon.validate" -}}
 {{- if hasKey .Values.broker "httpBind" -}}
 {{- fail "broker.httpBind is not supported" -}}
@@ -484,8 +435,6 @@ that starts and then refuses to serve, which is much harder to read than a templ
 {{- if and (regexMatch "(?m)^capabilities:" .Values.broker.config.inline) (not (include "dekopon.hasPolicies" .)) -}}
 {{- fail "broker.config.inline declares capabilities but no policy set was supplied; dekopon-brokerd refuses to start with executable capabilities and no policy" -}}
 {{- end -}}
-{{/* The probe is an ordinary authenticated client, so an unmapped broker UID is a pod that starts,
-answers every probe `unauthenticated`, and never becomes ready. */}}
 {{- $config := .Values.broker.config.inline | fromYaml -}}
 {{- $probeMapped := false -}}
 {{- range (dig "identities" (list) $config) -}}
@@ -578,8 +527,7 @@ answers every probe `unauthenticated`, and never becomes ready. */}}
 {{- fail "gateway.chatgpt.enabled has no effect without gateway.enabled: the credential is read by dekopon-gatewayd, not by the broker" -}}
 {{- end -}}
 
-{{/* The broker's own ChatGPT family. Every problem is collected and reported together, because an
-operator who fixes one only to be told about the next has to roll the release twice. */}}
+{{/* Collected, so an operator sees every problem at once. */}}
 {{- if include "dekopon.brokerChatgptEnabled" . -}}
 {{- $problems := list -}}
 {{- if and .Values.broker.chatgpt.inline .Values.broker.chatgpt.existingSecret -}}
@@ -700,8 +648,6 @@ operator who fixes one only to be told about the next has to roll the release tw
 {{- fail "gateway.wakes.enabled has no effect without gateway.enabled" -}}
 {{- end -}}
 
-{{/* The managed provider set. Collected the same way broker.chatgpt's problems are, and for the
-same reason: an operator who fixes one only to be told about the next has to roll twice. */}}
 {{- if include "dekopon.providerSetEnabled" . -}}
 {{- $problems := list -}}
 {{- $subdir := .Values.broker.providerSet.subdir -}}
@@ -721,8 +667,7 @@ same reason: an operator who fixes one only to be told about the next has to rol
 {{- if or (not (regexMatch "^/([A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+$" $mount)) (ne (clean $mount) $mount) -}}
 {{- $problems = append $problems (printf "broker.providerSet.mountPath must be a canonical absolute path of safe non-dot segments with no repeated or trailing slash, got %q" $mount) -}}
 {{- else -}}
-{{/* Only the broker's own mounts. paths.stateDir is deliberately absent: the broker does not mount
-the claim root, and the whole point of the default is a path underneath it. */}}
+{{/* paths.stateDir is left out on purpose: the broker doesn't mount the claim's root. */}}
 {{- $brokerMounts := dict "brokerAssets.rootPath" .Values.brokerAssets.rootPath "paths.configDir" .Values.paths.configDir "paths.runtimeDir" .Values.paths.runtimeDir "temporary directory" "/tmp" "packaged default providers" "/opt/dekopon/providers" "packaged optional providers" "/opt/dekopon/optional-providers" "packaged executables" "/usr/local/bin" "packaged documentation" "/usr/share/doc/dekopon" -}}
 {{- if include "dekopon.brokerChatgptEnabled" . -}}
 {{- $_ := set $brokerMounts "the broker ChatGPT credential directory" (include "dekopon.brokerChatgptDir" .) -}}
@@ -744,9 +689,6 @@ the claim root, and the whole point of the default is a path underneath it. */}}
 {{- end -}}
 {{- end -}}
 
-{{/* The containers stop in SEQUENCE, so the pod's grace is the sum of the gateway's wait for a pause
-and both drains, not the largest of them. Whichever daemon is still draining when the grace expires
-is SIGKILLed, and for the broker that lands mid-invocation. */}}
 {{- $brokerGraceMs := include "dekopon.brokerShutdownGraceMs" . | int64 -}}
 {{- $gatewayGraceMs := int64 0 -}}
 {{- $waitSeconds := int64 0 -}}
@@ -904,25 +846,19 @@ is SIGKILLed, and for the broker that lands mid-invocation. */}}
 {{- end -}}
 
 {{/*
-The broker container. Emitted either as a native sidecar (an initContainer with
-restartPolicy: Always, so it starts and passes its startup probe before dekopon-gatewayd runs and is torn
-down after dekopon-gatewayd stops) or, when the gateway is disabled, as the pod's only regular container.
+With the gateway, a native sidecar, so it starts first and stops last. Alone, the pod's only
+container.
 Arguments: dict "ctx" $ "sidecar" bool
 */}}
 {{- define "dekopon.brokerContainer" -}}
 {{- $ := .ctx -}}
 - name: broker
   {{- if .sidecar }}
-  # Native sidecar. This is the ordering primitive: Kubernetes does not start dekopon-gatewayd until this
-  # container's startup probe succeeds, and it terminates this container only after dekopon-gatewayd has
-  # stopped. Without it the gateway races the broker, and dekopon-gatewayd exits non-zero when the socket
-  # is absent, so the pod would crash-loop its way to a working state.
   restartPolicy: Always
   {{- end }}
   image: {{ include "dekopon.image" $ }}
   imagePullPolicy: {{ $.Values.image.pullPolicy }}
   terminationMessagePolicy: File
-  # No ENTRYPOINT in the image: the command selects which of the four binaries runs.
   command: ["dekopon-brokerd"]
   args: ["--config", "{{ $.Values.paths.configDir }}/{{ if $.Values.broker.configDirectory.configMap }}broker.d{{ else }}broker.yaml{{ end }}"{{- range include "dekopon.runtimeArgs" (dict "ctx" $ "daemon" "broker") | fromJsonArray }}, {{ . | quote }}{{- end }}]
   securityContext:
@@ -942,8 +878,6 @@ Arguments: dict "ctx" $ "sidecar" bool
   envFrom:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-  # Both probes are a real broker client over the real socket. `capabilities` is evaluated from
-  # policy and the constraint catalog and emits no audit record.
   startupProbe:
     exec:
       command: ["dekopon-brokerd"{{- range include "dekopon.runtimeArgs" (dict "ctx" $ "daemon" "broker") | fromJsonArray }}, {{ . | quote }}{{- end }}, "probe", "--socket", "{{ $.Values.paths.runtimeDir }}/broker.sock"]
@@ -971,9 +905,6 @@ Arguments: dict "ctx" $ "sidecar" bool
     - name: runtime
       mountPath: {{ $.Values.paths.runtimeDir }}
 {{- if include "dekopon.brokerChatgptEnabled" $ }}
-    # Only the broker-owned credential subdirectory, writable for token rotation — the same shape
-    # the gateway gets for its own family. The gateway mounts neither this directory nor the claim
-    # as a whole.
     - name: state
       mountPath: {{ include "dekopon.brokerChatgptDir" $ }}
       subPath: {{ $.Values.broker.chatgpt.subdir }}
@@ -982,12 +913,6 @@ Arguments: dict "ctx" $ "sidecar" bool
       mountPath: {{ $.Values.broker.oauth2Records.mountPath }}
       subPath: {{ $.Values.broker.oauth2Records.subdir }}
 {{- if include "dekopon.providerSetEnabled" $ }}
-    # The managed provider set, and only it: the generated lock and the content-addressed blob
-    # store `dekopon-brokerd provider sync` wrote onto the claim before this pod rolled. A second
-    # subPath view of the same claim, a sibling of the credential directory rather than a child of
-    # it, so the claim root stays unmounted here and unreachable from the gateway.
-    # The broker only reads these: it checks every blob's length and SHA-256 against the lock on the
-    # same read it hands to Wasmtime.
     - name: state
       mountPath: {{ $.Values.broker.providerSet.mountPath }}
       subPath: {{ $.Values.broker.providerSet.subdir }}

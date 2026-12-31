@@ -1,16 +1,5 @@
-# Publishes charts/dekopon to GHCR as an OCI artifact.
-#
-# Separate tag namespace on purpose. `v*.*.*` publishes crates, release archives, and the
-# container image; `dekopon-chart-*` publishes only the chart. A chart fix therefore ships without
-# forcing an application release, and an application release does not republish an unchanged
-# chart. The two version numbers are independent and both are real:
-#
-#   dekopon-chart-0.1.1  ->  chart version 0.1.1, whose appVersion still names the app release it
-#                            deploys and whose image tag still comes from that appVersion.
-#
-# Helm 3.8+ pushes to an OCI registry natively, so there is no plugin to install and no chart
-# index to maintain. Authentication is the same GITHUB_TOKEN login the container image workflow
-# uses, so this adds no credential.
+# A chart fix ships without an application release: dekopon-chart-<version> tags publish only the
+# chart.
 name: Chart publish
 
 on:
@@ -56,19 +45,16 @@ jobs:
             echo "::error::tag $REF_NAME does not carry a version after the dekopon-chart- prefix"
             exit 1
           fi
-          # helm package rejects a non-semver version anyway; failing here says why.
           if ! printf %s "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
             echo "::error::$version is not a semantic version"
             exit 1
           fi
-          # The tag is authoritative for what gets published, but Chart.yaml must agree, so the
-          # tree never disagrees with the registry about which chart version it is.
           declared=$(helm show chart charts/dekopon | awk '$1 == "version:" { print $2; exit }')
           if [ "$declared" != "$version" ]; then
             echo "::error::charts/dekopon/Chart.yaml declares version $declared but the tag asks for $version; bump Chart.yaml and retag"
             exit 1
           fi
-          # Derived, not hardcoded, so a fork cannot push to this repository's package.
+          # Derived, so a fork can't push to this repository's package.
           registry="ghcr.io/${OWNER,,}/charts"
           {
             echo "version=$version"
@@ -91,8 +77,7 @@ jobs:
           VERSION: ${{ steps.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          # No --app-version. appVersion names the application release this chart deploys and the
-          # image tag it renders; the chart tag must not silently move it.
+          # No --app-version: a chart tag must not move the application it deploys.
           helm package charts/dekopon --version="${VERSION}" --destination "${RUNNER_TEMP}"
 
       - name: Prove the packaged chart before publishing anything
@@ -101,8 +86,7 @@ jobs:
           VERSION: ${{ steps.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          # A published OCI tag is immutable, so the tarball is linted and rendered from the
-          # archive — not from the working tree — before it is pushed.
+          # A published tag is immutable, so check the archive itself first.
           tarball="${RUNNER_TEMP}/dekopon-${VERSION}.tgz"
           helm lint "$tarball"
           helm template dekopon "$tarball" > /dev/null
@@ -132,7 +116,5 @@ jobs:
           REGISTRY: ${{ steps.resolve.outputs.registry }}
         run: |
           set -euo pipefail
-          # Proves the tag resolves and the artifact is a chart, rather than trusting the push's
-          # own exit code. This runs authenticated; a new GHCR package is private until someone
-          # makes it public, which is a one-time manual step per package.
+          # This read is signed in: a new GHCR package stays private until somebody makes it public by hand.
           helm show chart "oci://${REGISTRY}/dekopon" --version "${VERSION}"

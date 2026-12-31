@@ -21,9 +21,8 @@
 coverage/
 __pycache__/
 
-# Code-review artifacts; system of record is the vagus vault, not git history.
+# Local code-review output.
 /docs/review-2026-07/
 
-# Container image build input, in case a release is ever extracted into the checkout rather than
-# into the scratch directory ci/stage-image-context.sh stages. Never repository content.
+# In case a release is unpacked here instead of in the scratch directory.
 /dist/

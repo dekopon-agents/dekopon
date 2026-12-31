@@ -26,15 +26,13 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  # Not configurable. Each seed-once ChatGPT credential rotates its refresh token, and two holders
-  # of one family eventually revoke it for both.
+  # One: two holders of a rotating ChatGPT login revoke it for both.
   replicas: 1
   revisionHistoryLimit: 2
   # A stopping pod may take its whole grace, and Recreate counts that against the deadline.
   progressDeadlineSeconds: {{ add (.Values.terminationGracePeriodSeconds | int64) 600 }}
   strategy:
-    # Never RollingUpdate. A rollout that briefly runs two pods runs two holders of each rotating
-    # credential, and the RWO volume cannot be attached twice either.
+    # Two pods, even briefly, would be two holders of each rotating login.
     type: Recreate
   selector:
     matchLabels:
@@ -43,9 +41,8 @@ spec:
     metadata:
       annotations:
         {{- /*
-          Each daemon reloads its own projected content, so a checksum would bypass live reload.
-          Neither ChatGPT seed contributes a checksum because the Secret goes stale at the first
-          refresh. Reseed values change the init arguments and roll the pod themselves.
+        No checksum annotation: each daemon reloads its own files, and a checksum would restart the
+        pod instead.
         */}}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -81,10 +78,8 @@ spec:
               gateway_gid=65533
               rc=0
 
-              # Take the directories back before writing anything. An emptyDir outlives an
-              # in-place pod restart, and after a previous run these are 0700 and owned by $uid,
-              # which root without CAP_DAC_OVERRIDE can neither enter nor write. Reclaiming them
-              # keeps the capability set at CHOWN plus FOWNER instead of adding DAC_OVERRIDE.
+              # A restarted pod keeps its emptyDirs, 0700 and owned by $uid. Taking them back first
+              # saves root needing DAC_OVERRIDE.
               for d in {{ $cfg }} {{ $run }} {{ $state }} {{ $assetsRoot }}{{ if .Values.providerStorage.enabled }} {{ $storageRoot }}{{ end }}; do
                 chown 0:0 "$d"
                 chmod 0700 "$d"
@@ -113,9 +108,6 @@ spec:
 {{- end }}
 {{- end }}
 
-              # Each credential becomes a fresh regular file: one link, mode
-              # 0600, owner $uid — no symlink for O_NOFOLLOW to reject, no root ownership for the
-              # euid comparison to reject, no group bits for `mode & 0o077` to reject.
               {{- range $bootstrap }}
               install -m 0600 -o "$uid" -g "$gid" "{{ $src }}/{{ .file }}" "{{ $cfg }}/{{ .file }}"
               {{- end }}
@@ -140,13 +132,7 @@ spec:
               fi
 {{- end }}
 
-              # Assert what the daemons assert, so a wrong file is an init failure naming the file
-              # rather than a broker that starts and then refuses to serve. `stat` does not follow
-              # symlinks here, so "regular file" is also the no-symlink assertion.
-              #
-              # This runs BEFORE the directories are handed over, on purpose: once {{ $cfg }} is
-              # 0700 and owned by $uid, root without CAP_DAC_OVERRIDE can no longer descend into
-              # it, which is exactly the property being established.
+              # Before the handover: root without CAP_DAC_OVERRIDE can't enter a 0700 directory it doesn't own.
               {{- range $bootstrap }}
               expected="$uid:$gid"
               got=$(stat -c '%u:%g:%a:%h:%F' "{{ $cfg }}/{{ .file }}")
@@ -160,28 +146,12 @@ spec:
 {{- $seedUid := ternary "$gateway_uid" "$uid" (eq .owner "gateway") }}
 {{- $seedGid := ternary "$gateway_gid" "$gid" (eq .owner "gateway") }}
 
-              # A seed-once credential: written on the first boot, then never touched again.
-              #
-              # Unlike everything above, this file is mutable at runtime and authoritative after
-              # the first boot. Its owner refreshes it, the refresh token rotates, and the rotated
-              # value is written back — so the copy in the Secret is a retired token the moment the
-              # daemon refreshes, and copying it back in would hand a working daemon a dead
-              # credential. The `[ -e ]` test below is the entire mechanism, because `install`
-              # overwrites unconditionally. `-e` and not `-f` or `-s`: anything at that path, even
-              # zero bytes, means seeded — do not clobber it.
-              #
-              # It lives under {{ $state }} rather than in an emptyDir because an emptyDir dies
-              # with the pod, which would make this "seed on every reschedule" instead.
-              #
-              # The directory is reclaimed to root first for the same reason the others are: after
-              # a previous run it is 0700 and owned by {{ $seedUid }}, and root without
-              # CAP_DAC_OVERRIDE cannot read through it to test whether the credential is there.
+              # The daemon's renewed login is newer than the Secret's, so never copy over it. `-e`,
+              # because even an empty file means seeded.
               [ -d "{{ .dir }}" ] || mkdir -p "{{ .dir }}"
               chown 0:0 "{{ .dir }}"
               chmod 0700 "{{ .dir }}"
 {{- if .reseed }}
-              # {{ .value }} is set. This discards the credential in the volume, which is almost
-              # certainly fresher than the exported one, and re-seeds from the Secret.
               echo "reseed: discarding {{ .dir }}/{{ .file }} and seeding from the Secret" >&2
               rm -f "{{ .dir }}/{{ .file }}"
 {{- end }}
@@ -196,10 +166,7 @@ spec:
                 echo "{{ .file }}: got $got, want {{ $seedUid }}:{{ $seedGid }}:600:1:regular file" >&2
                 rc=1
               fi
-              # 0700 on the directory is load-bearing, not hygiene: the daemon writes a sibling,
-              # chatgpt-auth.json.tmp-private-…, here and renames it over the target.
-              # dekopon-brokerd additionally refuses to start when a chatgptSubscription authFile
-              # sits in a directory it cannot write.
+              # The daemon renames a sibling file over the login, so it must own the directory too.
               chmod 0700 "{{ .dir }}"
               chown "{{ $seedUid }}:{{ $seedGid }}" "{{ .dir }}"
               got=$(stat -c '%u:%a:%F' "{{ .dir }}")
@@ -252,16 +219,8 @@ spec:
 {{- end }}
 {{- if include "dekopon.providerSetEnabled" . }}
 
-              # Sync must have written the lock and blobs before this pod rolls. This container
-              # establishes ownership before precompile writes cwasm and the broker reads it.
-              # The broker refuses a lock or a store that is not owned by its own UID, and refuses
-              # any ancestor that is group- or world-writable without the sticky bit; a fresh
-              # local-path volume arrives root-owned and 0777, so a first start without this
-              # refuses on an unreadable lock.
-              #
-              # Only this subtree, and not recursively. No other subdirectory of the claim is
-              # named: the gateway's credential directory keeps its own 65533, and the blobs the
-              # sync step wrote are already 65532.
+              # A fresh local-path volume is root-owned and 0777, which the broker refuses. Only this
+              # subtree: the gateway's login beside it keeps its own owner.
               [ -d "{{ $providerSetDir }}" ] || mkdir -p "{{ $providerSetDir }}"
               chown "$uid:$gid" "{{ $providerSetDir }}"
               chmod 0700 "{{ $providerSetDir }}"
@@ -272,10 +231,7 @@ spec:
               fi
 {{- end }}
 
-              # Private config, broker-assets and provider-storage parents must be 0700 and owned by
-              # the runtime UID, and every ancestor up to / must be a directory that is not
-              # group- or world-writable unless it is sticky. An emptyDir arrives root-owned and
-              # 0777 and a local-path volume arrives root-owned and 0777, so both need this.
+              # Volumes arrive root-owned and 0777, which the broker refuses.
               for d in {{ $cfg }} {{ $assetsRoot }}{{ if .Values.providerStorage.enabled }} {{ $storageRoot }}{{ end }}; do
                 chmod 0700 "$d"
                 chown "$uid:$gid" "$d"
@@ -285,7 +241,6 @@ spec:
                   rc=1
                 fi
               done
-              # Only IPC is group reachable; neither daemon owns the claim root.
               chmod 0710 "{{ $run }}"
               chown "$uid:65534" "{{ $run }}"
               chmod 0700 "{{ $state }}"
@@ -352,8 +307,7 @@ spec:
           securityContext:
             {{- toYaml (mergeOverwrite (deepCopy .Values.securityContext) (dict "runAsUser" 65533 "runAsGroup" 65533)) | nindent 12 }}
           env:
-            # Only used when gatewayd.yaml omits broker.socketPath; naming it in the file is
-            # clearer. Listed first so an operator entry of the same name wins.
+            # First, so your own entry of the same name wins.
             - name: DEKOPON_BROKER_SOCKET
               value: {{ $run }}/broker.sock
 {{- if .Values.otlp.caBundle.configMap }}
@@ -361,10 +315,7 @@ spec:
               value: /etc/dekopon-otlp/ca.pem
 {{- end }}
 {{- if include "dekopon.chatgptEnabled" . }}
-            # A chatgptSubscription model with no explicit authFile falls back to
-            # $XDG_CONFIG_HOME, then $HOME — which is on the read-only root filesystem, where
-            # save_credentials cannot create its temporary sibling. Naming it here means the
-            # fallback can never be reached. Naming authFile in gatewayd.yaml is clearer still.
+            # Without it the fallback is under $HOME, on the read-only root filesystem.
             - name: DEKOPON_CHATGPT_AUTH_FILE
               value: {{ $chatgptDir }}/{{ .Values.gateway.chatgpt.fileName }}
 {{- end }}
@@ -382,8 +333,7 @@ spec:
               protocol: TCP
 {{- end }}
 {{- if .Values.gateway.service.enabled }}
-          # The chart cannot parse an existing gatewayd.yaml. Keep this port equal to the
-          # WhatsApp transport's non-loopback bind port or the readiness probe fails closed.
+          # Must be the webhook transport's port, or the pod never becomes ready.
 {{- if not .Values.gateway.proxy.enabled }}
           ports:
 {{- end }}
@@ -397,11 +347,8 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 30
 {{- else }}
-          # Without an inbound Service, dekopon-gatewayd has no generic health endpoint. It probes the
-          # broker once at startup and exits non-zero when the broker does not answer.
 {{- end }}
-          # No liveness probe: restarting a gateway during model work can lose an acknowledged
-          # in-memory webhook delivery, and process failure is already visible to Kubernetes.
+          # No liveness probe: a restart can lose a webhook that is acknowledged but only in memory.
           resources:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
           volumeMounts:
@@ -419,8 +366,6 @@ spec:
               readOnly: true
 {{- end }}
 {{- if include "dekopon.chatgptEnabled" . }}
-            # Only the gateway-owned credential subdirectory, writable for token rotation.
-            # The broker mounts its separate sibling, never this directory or the claim root.
             - name: state
               mountPath: {{ $chatgptDir }}
               subPath: {{ .Values.gateway.chatgpt.subdir }}
@@ -507,8 +452,6 @@ spec:
 {{- end }}
 {{- end }}
         {{- else }}
-        # No gateway, so the broker is the pod's only regular container. A pod needs at least one,
-        # and with nothing to order against, the sidecar shape buys nothing.
         {{- include "dekopon.brokerContainer" (dict "ctx" . "sidecar" false) | nindent 8 }}
         {{- end }}
       volumes:
@@ -526,15 +469,10 @@ spec:
 {{- end }}
 {{- end }}
 {{- if $sources }}
-        # Only init mounts the sources for copied credentials.
         - name: config-source
           projected:
-            # Octal. Only the root init container reads these, and it reads them once.
             defaultMode: 0400
             sources:
-              {{- /* A bootstrap file's projected path is its own name; a seed's is `source`, which
-                     keeps two credential families that both default to chatgpt-auth.json from
-                     claiming one path in this volume. */}}
               {{- range $sources }}
               - secret:
                   name: {{ .secret }}
@@ -559,7 +497,7 @@ spec:
         - name: broker-config-directory
           {{- include "dekopon.brokerDirectoryVolume" (dict "source" . "peers" $.Values.broker.configDirectory.peers "name" (printf "%s-broker-peers" (include "dekopon.fullname" $))) | nindent 10 }}
 {{- end }}
-        # Memory-backed, so the broker's private files never reach the node's disk.
+        # Memory, so the broker's private files never reach the node's disk.
         - name: config
           emptyDir:
             medium: Memory
@@ -589,7 +527,6 @@ spec:
           secret:
             secretName: {{ .Values.gateway.control.tlsSecret | quote }}
 {{- end }}
-        # Chat payload leases use private scratch files, not pod memory.
         - name: gateway-tmp
           emptyDir:
             sizeLimit: {{ .Values.volumeSizes.gatewayTmp }}
@@ -598,7 +535,6 @@ spec:
             medium: Memory
             sizeLimit: {{ .Values.volumeSizes.runtime }}
 {{- range .Values.broker.secretSourceVolumes }}
-        # Broker-only source for the owner-authored private secret map; never mounted by gateway.
         - name: {{ .name }}
           {{- toYaml .volume | nindent 10 }}
 {{- end }}
@@ -625,16 +561,11 @@ spec:
         - name: broker-assets
           emptyDir:
             sizeLimit: {{ .Values.volumeSizes.brokerAssets }}
-        # Retained model-credential state on one real filesystem. The backing
-        # store has to honour no-follow opens, advisory exclusive locks, same-directory atomic
-        # rename, and file and directory fsync. tmpfs does not qualify and neither does anything
-        # networked; local-path on ext4 does.
+        # Needs no-follow opens, advisory locks, atomic rename and fsync: not tmpfs, not network storage.
         - name: state
           persistentVolumeClaim:
             claimName: {{ include "dekopon.stateClaimName" . }}
 {{- if .Values.providerStorage.enabled }}
-        # Broker-only provider data. The gateway has no mount of it; only the IPC group is shared
-        # with the gateway.
         - name: provider-storage
           persistentVolumeClaim:
             claimName: {{ include "dekopon.providerStorageClaimName" . }}

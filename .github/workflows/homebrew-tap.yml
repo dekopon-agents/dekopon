@@ -1,15 +1,6 @@
 name: Homebrew tap
 
-# A published release ends by pointing dekopon-agents/homebrew-tap at it.
-#
-# It remains a separate workflow file rather than steps inside the release job because re-running
-# only the tap update costs nothing, while re-running `release.yml` repeats the whole build matrix.
-# The `needs` edge does change one thing: the release object already exists when this runs, so a
-# failure here reddens a run whose release was published. That is the accurate report for a
-# release deliverable, which is why an unfinished tap credential setup skips rather than fails.
-#
-# It reads the release's assets and derives the formula's platforms from them.
-# Adding or dropping a target changes the release, and the next run follows it.
+# Its own file, so a failed tap update can be run again without the whole release build.
 
 on:
   workflow_call:
@@ -29,13 +20,12 @@ permissions:
   contents: read
 
 concurrency:
-  # One tap update at a time, and never cancelled. Deliberately not `release.yml`'s
-  # `release-<tag>` group: a called workflow queued behind its own caller would deadlock.
+  # Never cancelled, and not release.yml's group: a called workflow queued behind its own caller
+  # deadlocks.
   group: homebrew-tap
   cancel-in-progress: false
 
 env:
-  # Both entry points declare the same required input, so there is no event payload to read.
   RELEASE_TAG: ${{ inputs.tag }}
   TAP_REPOSITORY: dekopon-agents/homebrew-tap
 
@@ -51,14 +41,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAP_APP_ID: ${{ secrets.TAP_APP_ID }}
-          # Compared as a rendered boolean so the key itself never reaches the shell.
+          # So the key itself never reaches the shell.
           TAP_APP_KEY_SET: ${{ secrets.TAP_APP_PRIVATE_KEY != '' }}
         shell: bash
         run: |
           set -euo pipefail
-          # Read from the API rather than a release event payload: neither entry point carries
-          # one. This doubles as the assertion that the release exists — a tag with no release
-          # fails here rather than three steps later with a confusing download error.
+          # Also fails here, clearly, when the tag has no release.
           prerelease=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --json isPrerelease --jq .isPrerelease)
           if [ "$prerelease" = "true" ]; then
@@ -72,9 +60,8 @@ jobs:
             echo "present=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # Minted before anything is downloaded so an unfinished App setup costs one step. It is
-      # allowed to fail: holding both secrets says the App exists, not that it was installed on
-      # the tap, and `create-github-app-token` answers that with a 404 the next step translates.
+      # First, so an unfinished App setup costs one step. It may fail: GitHub answers 404 when the App
+      # isn't installed on the tap.
       - name: Mint a short-lived tap installation token
         id: tap-token
         if: steps.credential.outputs.present == 'true'
@@ -94,9 +81,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # A missing installation is the same operator situation as a missing secret: the
-          # credential half of the setup is not finished. It gets the same skip-with-explanation
-          # rather than an action stack trace, because nothing about the release is wrong.
           if [ "$MINT" = "success" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -150,9 +134,8 @@ jobs:
           set -euo pipefail
           version="${RELEASE_TAG#v}"
 
-          # Re-running an older release must not roll the tap backwards. The
-          # formula carries no explicit `version` stanza (brew audit --strict
-          # rejects restating what it scans), so read it back out of a URL.
+          # Re-running an older release must not roll the tap back. The formula has no `version` (brew
+          # audit --strict refuses one), so read it from a URL.
           existing=$(sed -n 's|.*/releases/download/v\([^/]*\)/.*|\1|p' \
             tap/Formula/dekopon.rb | head -n 1)
           if [ -n "$existing" ] && [ "$existing" != "$version" ]; then
@@ -179,7 +162,6 @@ jobs:
             --output tap/Formula/dekopon-console.rb
 
           cd tap
-          # Re-running the same release renders identical bytes and commits nothing.
           if git diff --quiet -- Formula/dekopon.rb Formula/dekopon-console.rb; then
             echo "::notice::Formula already matches $RELEASE_TAG; nothing to push."
             exit 0

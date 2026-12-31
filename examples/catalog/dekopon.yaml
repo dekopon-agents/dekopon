@@ -1,4 +1,3 @@
-# A local-only Dekopon catalog. Credential values are never stored here.
 apiVersion: dekopon.dev/v1alpha1
 kind: Agent
 metadata:
@@ -8,17 +7,14 @@ metadata:
 spec:
   description: Reviews pull requests without approval authority
   enabled: true
-  # Standing orders handed to the model as its system prompt. This is untrusted text: it
-  # shapes how the agent answers and can never grant, widen, or assert authority.
+  # The system prompt. It can't grant anything.
   instructions: >-
     Read the pull request, summarize the risky changes, and leave one review comment.
     Never claim to have approved anything.
-  # Skill directories, resolved relative to this file. Each holds a SKILL.md whose name and
-  # description the model sees in its instructions. Skill text is untrusted and grants nothing.
+  # Relative to this file. Each holds a SKILL.md, whose name and description the model sees.
   skills:
     - skills/pull-request-review
-  # Open a skill most turns need. This saves a model call each time it's needed and adds its
-  # text to every request, mostly at the cached price. Other skills open on demand.
+  # Opens a skill most turns need. That saves a model call and adds its text to every request.
   # openSkills: [pull-request-review]
   modelClass: reasoning
 status: Ready

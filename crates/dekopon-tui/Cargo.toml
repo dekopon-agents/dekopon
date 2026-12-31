@@ -39,7 +39,7 @@ prost.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
-# Same WAT parser/version as core v0.33.0's brokerd spawn test fixture.
+# The same version as brokerd's spawn test.
 wat = "=1.262.0"
 
 [lints]

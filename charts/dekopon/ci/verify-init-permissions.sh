@@ -1,23 +1,9 @@
 #!/usr/bin/env bash
-# Prove the init container produces files dekopon-brokerd and dekopon-gatewayd will accept, and that the
-# ChatGPT credential is seeded exactly once.
+# Run the rendered init container's real command against a copy of a projected volume, because a
+# manifest that looks right can still make files the daemons refuse.
 #
-# A rendered manifest that looks right is not the same as a file that survives O_NOFOLLOW plus an
-# owner and mode check, so this renders the chart, pulls the init container's *actual* command out
-# of the manifest, and runs it verbatim in a container under the securityContext the chart renders,
-# against a fixture built to match a Kubernetes projected volume exactly: real files under
-# ..<timestamp>/, ..data -> ..<timestamp>, and key -> ..data/key.
-#
-# It also asserts that the chart refuses to render when any of the six state subdirectories
-# (providerSet, journal, wakes, oauth2Records, either ChatGPT credential directory) is config-check,
-# with or without configCheck.enabled.
-#
-# It asserts the filesystem tiers as each distinct UID and runs the rendered config-check
-# init and the broker built from this checkout, on the image's runtime base, against a non-sticky
-# tmpfs before accepting the hook.
-#
-# Requires: helm, docker (with linux/arm64 emulation or an arm64 host), python3, and BROKER_BINARY,
-# a dekopon-brokerd built for PLATFORM.
+# Requires helm, docker (with linux/arm64 emulation or an arm64 host), python3, and BROKER_BINARY, a
+# dekopon-brokerd built for PLATFORM.
 #
 #   BROKER_BINARY=target/aarch64-unknown-linux-gnu/debug/dekopon-brokerd charts/dekopon/ci/verify-init-permissions.sh
 #   PLATFORM=linux/amd64 BROKER_BINARY=target/debug/dekopon-brokerd charts/dekopon/ci/verify-init-permissions.sh
@@ -60,9 +46,6 @@ runtime_base=$(sed -n 's/^FROM //p' "$chart_dir/../../Dockerfile")
 busybox=busybox@sha256:fc6dddc4c44b1bfe37f41cae8e67d1693828e8f42a91862816d7953e2c9d3f23
 python_image=python:3.13-alpine
 
-# --------------------------------------------------------------------------------------------
-# Helpers
-# --------------------------------------------------------------------------------------------
 extract='import yaml,sys
 docs=[d for d in yaml.safe_load_all(sys.stdin) if d]
 dep=[d for d in docs if d["kind"]=="Deployment"][0]
@@ -91,9 +74,7 @@ for c,uid in ((gateway,65533),(broker,65532)):
     assert not c["securityContext"]["allowPrivilegeEscalation"]
 gm={m["name"]:m for m in gateway["volumeMounts"]}
 bm={m["name"]:m for m in broker["volumeMounts"]}
-# Neither daemon mounts the claim root. Each reaches only its own subPath views of it: a credential
-# subdirectory when that family is enabled, and the broker-only OAuth records and managed provider
-# set. A mount of the claim itself has no subPath and fails here.
+# A mount of the claim root has no subPath and fails here.
 records={"name":"state","mountPath":"/var/lib/dekopon/oauth2-records","subPath":"broker-oauth2-records"}
 claim_views={"broker-chatgpt":"/var/lib/dekopon/broker-chatgpt","providers":"/var/lib/dekopon/providers",
              "broker-oauth2-records":records["mountPath"]}
@@ -156,8 +137,7 @@ render_init() {
   fi
 }
 
-# run_init <script-file> — the rendered securityContext: root, everything dropped except CHOWN and
-# FOWNER, no new privileges, read-only root filesystem.
+# run_init <script-file>
 run_init() {
   docker run --rm --platform "$platform" \
     --user 0:0 --group-add=65534 --cap-drop=ALL --cap-add=CHOWN --cap-add=FOWNER \
@@ -170,8 +150,7 @@ run_init() {
     "$busybox" /bin/sh -c "$(cat "$1")"
 }
 
-# on_state <shell> — an unrestricted helper against the claim, for building fixtures and reading
-# results back. Never the thing under test.
+# on_state <shell>: builds fixtures and reads results. Never the thing under test.
 on_state() {
   docker run --rm -i --platform "$platform" -v "${resource}-state":/var/lib/dekopon "$busybox" sh -s
 }
@@ -194,9 +173,7 @@ sha256sum /var/lib/dekopon/broker-chatgpt/chatgpt-auth.json | cut -d' ' -f1
 EOF
 }
 
-# run_as_runtime <script-file> — an unprivileged UID 65532 check against the broker's own mounts.
-# The claim root is root-owned 0700 and no daemon traverses it, so this mounts the broker credential
-# subdirectory by subPath exactly as the rendered broker container does.
+# run_as_runtime <script-file>: as UID 65532, with the broker's own mounts
 run_as_runtime() {
   docker run --rm -i --platform "$platform" --user 65532:65532 --cap-drop=ALL \
     --security-opt=no-new-privileges \
@@ -272,9 +249,6 @@ done
 chmod 0755 /dekopon-source
 FIXTURE
 
-# --------------------------------------------------------------------------------------------
-# Part 1: broker projections, bootstrap copy and filesystem permissions
-# --------------------------------------------------------------------------------------------
 render_init "$work/init.sh" --set-json 'broker.secretBootstrapFiles=[{"file":"vault-token","existingSecret":"vault","existingSecretKey":"token"}]'
 
 echo "==> (a) cold start"
@@ -386,9 +360,6 @@ docker run --rm -i --platform "$platform" --user 65532:65532 --group-add=65534 -
   -v "${resource}-etc":/etc/dekopon:ro -v "${resource}-run":/run/dekopon \
   -v "${resource}-live":/etc/dekopon/.@live:ro "$python_image" python3 - < "$work/check.py"
 
-# --------------------------------------------------------------------------------------------
-# Part 2: the ChatGPT credential, which is seeded once and then owned by the daemon
-# --------------------------------------------------------------------------------------------
 echo
 echo "==> (c) ChatGPT credential enabled: cold start with nothing in the volume"
 render_init "$work/init-chatgpt.sh" \
@@ -482,7 +453,6 @@ run_init "$work/init-storage.sh"
 root_perms=$(docker run --rm --platform "$platform" -v "${resource}-storage":/s "$busybox" \
   sh -c "stat -c '%u:%g:%a:%F' /s")
 assert_eq "provider storage root permissions" "$root_perms" "65532:65532:700:directory"
-# A restart copy never clears provider data.
 docker run --rm --platform "$platform" -v "${resource}-storage":/s "$busybox" \
   sh -c 'printf retained > /s/sentinel'
 run_init "$work/init-storage.sh"
@@ -490,7 +460,6 @@ retained=$(docker run --rm --platform "$platform" -v "${resource}-storage":/s "$
   sh -c 'cat /s/sentinel && rm /s/sentinel')
 assert_eq "provider storage survives a restart copy" "$retained" "retained"
 
-# Valid gateway render must not mount privileged storage.
 helm template dekopon "$chart_dir" -f "$values" \
   --set providerStorage.enabled=true > "$work/storage-render.yaml"
 python_check='import yaml,sys
@@ -588,7 +557,6 @@ docker run --rm -i --platform "$platform" --user 0:0 \
   -v "${resource}-assets":/var/lib/dekopon-assets \
   "$python_image" python3 - < "$chart_dir/ci/check-ipc-layout.py"
 
-# Missing/mismatched inline server pins cannot fall back to the gateway euid.
 for pin in absent 65533; do
   python3 - "$values" "$work/bad-pin.yaml" "$pin" <<'PIN'
 import sys
@@ -604,7 +572,6 @@ PIN
   echo "PASS refused $pin gateway server pin"
 done
 
-# Changing one UID or widening credential groups cannot silently remove the boundary.
 for argument in podSecurityContext.runAsUser=65533 podSecurityContext.runAsGroup=65533 \
   podSecurityContext.fsGroup=65534 'podSecurityContext.supplementalGroups[0]=65532'; do
   if helm template unsafe "$chart_dir" -f "$values" \
@@ -616,9 +583,6 @@ for argument in podSecurityContext.runAsUser=65533 podSecurityContext.runAsGroup
   echo "PASS refused $argument"
 done
 
-# --------------------------------------------------------------------------------------------
-# Part 3: the broker's own ChatGPT credential — a second, independent token family
-# --------------------------------------------------------------------------------------------
 echo
 echo "==> (i) broker ChatGPT credential: cold start, then seed-once across a rotation"
 render_init "$work/init-broker-chatgpt.sh" \
@@ -638,8 +602,6 @@ broker_source_digest=$(docker run --rm --platform "$platform" -v "${resource}-sr
 assert_eq "the broker credential was seeded from its own Secret" \
   "$broker_seeded" "$broker_source_digest"
 
-# The two families must be separate documents in separate directories. A shared file would have
-# both daemons spending one rotating refresh token, which revokes the family for both.
 gateway_seeded=$(credential_digest)
 if [ "$gateway_seeded" = "$broker_seeded" ]; then
   echo "FAIL both families were seeded from the same document" >&2
@@ -666,8 +628,6 @@ def ok(c, m):
     if not c:
         fail.append(m)
 
-# read_trusted_file(.., FileTier::Private, ..): regular, owner, mode & 0o077 == 0, one link,
-# opened O_NOFOLLOW.
 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
 st = os.fstat(fd)
 os.close(fd)
@@ -675,8 +635,7 @@ ok(stat.S_ISREG(st.st_mode) and st.st_uid == euid and (st.st_mode & 0o077) == 0
    and st.st_nlink == 1,
    f"authFile uid={st.st_uid} mode={oct(st.st_mode & 0o7777)} nlink={st.st_nlink}")
 
-# The parent must be owner-only AND writable: a rotated credential is persisted by creating a
-# sibling temporary file and renaming it over the target.
+# Writable too: a renewed login is a sibling file renamed over the old one.
 parent = os.path.dirname(path)
 pst = os.lstat(parent)
 ok(stat.S_ISDIR(pst.st_mode) and pst.st_uid == euid and (pst.st_mode & 0o077) == 0
@@ -757,8 +716,6 @@ for d in yaml.safe_load_all(sys.stdin):
   broker=next(c for c in spec["initContainers"] if c["name"]=="broker")
   broker_paths={m["mountPath"] for m in broker.get("volumeMounts",[])}
   assert STATE not in broker_paths, ("the broker must never mount the whole claim", broker_paths)
-  # The credential directory is the only view of the claim the broker has: its own subPath mount at
-  # the path the init container seeded.
   assert BROKER in broker_paths, broker_paths
   init=spec["initContainers"][0]
   assert BROKER in init["args"][0], "the init container must seed the broker credential"'
@@ -776,9 +733,6 @@ if helm template shared-subdir "$chart_dir" -f "$values" \
 fi
 echo "PASS the two ChatGPT families cannot share a directory"
 
-# --------------------------------------------------------------------------------------------
-# Part 4: the managed provider set — a broker-only subPath view of the claim
-# --------------------------------------------------------------------------------------------
 echo
 echo "==> (n) the init container creates the provider-set subtree and hands it to the broker UID"
 render_init "$work/init-provider-set.sh" --set broker.providerSet.enabled=true
@@ -788,8 +742,7 @@ set_perms=$(docker run --rm --platform "$platform" -v "${resource}-state":/var/l
   sh -c "stat -c '%u:%g:%a:%F' /var/lib/dekopon/providers")
 assert_eq "provider-set directory permissions" "$set_perms" "65532:65532:700:directory"
 
-# What the operator's `dekopon-brokerd provider sync` leaves behind, written as the UID that Job
-# runs as. The chart must never clear it and must never have to touch it again.
+# What `dekopon-brokerd provider sync` leaves. The chart must never clear it.
 on_state <<'EOF'
 set -eu
 umask 077
@@ -819,21 +772,18 @@ def ok(c, m):
     if not c:
         fail.append(m)
 
-# load_lock: a regular file this UID owns, opened O_NOFOLLOW.
 fd = os.open(f"{root}/providers.lock.yaml", os.O_RDONLY | os.O_NOFOLLOW)
 st = os.fstat(fd)
 os.close(fd)
 ok(stat.S_ISREG(st.st_mode) and st.st_uid == euid and (st.st_mode & 0o077) == 0,
    f"lock uid={st.st_uid} mode={oct(st.st_mode & 0o7777)}")
 
-# ProviderStore::open -> validate_directory(.., private): the store and both blob directories.
 for relative in ("store", "store/blobs", "store/blobs/sha256"):
     dst = os.lstat(f"{root}/{relative}")
     ok(stat.S_ISDIR(dst.st_mode) and dst.st_uid == euid and (dst.st_mode & 0o077) == 0,
        f"{relative} uid={dst.st_uid} mode={oct(dst.st_mode & 0o7777)}")
 
-# validate_ancestors: every ancestor is a directory that is not group- or world-writable unless it
-# is sticky. This is what a fresh root-owned 0777 local-path volume fails.
+# A fresh root-owned 0777 local-path volume fails this.
 path = root
 while True:
     ast = os.lstat(path)
@@ -887,7 +837,6 @@ for document in yaml.safe_load_all(sys.stdin):
     assert STATE not in broker_paths, ("the broker must never mount the whole claim", broker_paths)
     mount = next(m for m in broker["volumeMounts"] if m["mountPath"] == SET)
     assert mount["name"] == "state" and mount["subPath"] == "providers", mount
-    # The directory is the init container's to create and own; nothing else may write it.
     init = spec["initContainers"][0]
     assert init["name"] == "prepare-files", init["name"]
     assert 'chown "$uid:$gid" "' + SET + '"' in init["args"][0]
@@ -1036,7 +985,6 @@ docker run --rm --platform "$platform" \
   --mount "type=bind,source=$broker_binary,target=/usr/local/bin/dekopon-brokerd,readonly" \
   --entrypoint dekopon-brokerd "$runtime_base" check /check/broker.d \
     --provider-set=/check/provider-set/providers.yaml --store=/var/lib/dekopon/config-check --output=json
-# provider_manager::read_secure_file: validate_file_parent, then the file itself, O_NOFOLLOW.
 cat > "$work/config-check-set.py" <<'CHECKSET'
 import os, stat, sys
 path = os.environ["PROVIDER_SET"]
@@ -1065,9 +1013,6 @@ docker run --rm -i --platform "$platform" --user 65532:65532 --cap-drop=ALL \
   -v "${resource}-check":/check:ro \
   "$python_image" python3 - < "$work/config-check-set.py"
 
-# --------------------------------------------------------------------------------------------
-# Part 5: broker private files, copied into a broker-owned 0700 directory
-# --------------------------------------------------------------------------------------------
 echo
 echo "==> (r) broker.privateFiles: cold start, then an in-place restart over the handed-over directory"
 render_init "$work/init-private.sh" \

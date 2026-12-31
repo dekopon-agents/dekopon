@@ -1,10 +1,5 @@
-# A realistic override set: the pr-summarizer-linter deployment, moved onto the chart's paths.
-# Slack in, one agent, five narrow gh capabilities kept to one organization, one broker-injected
-# GitHub token, and every broker decision exported as an audit log record.
-#
-# The walkthrough itself lives with the provider it exercises, in dekopon-agents/dekopon-provider-gh.
-#
-# Every real secret is a reference. Nothing here holds a token.
+# A full example: Slack in, one agent, and five gh capabilities kept to one organization. Its
+# walkthrough is in dekopon-agents/dekopon-provider-gh.
 #
 #   helm template dekopon charts/dekopon -f charts/dekopon/values-pr-summarizer-linter.yaml
 
@@ -133,7 +128,6 @@ broker:
   env:
     - name: RUST_LOG
       value: info
-    # Ingest auth for telemetry. It never enters broker.yaml, argv, or a span attribute.
     - name: OTEL_EXPORTER_OTLP_HEADERS
       valueFrom:
         secretKeyRef:
@@ -143,8 +137,7 @@ broker:
 gateway:
   enabled: true
 
-  # Conversations, their attachments and scheduled wakes live on the state claim, so they survive a
-  # restart. Each `sessions` path below sits in the directory its switch mounts.
+  # Each `sessions` path below is in the directory its switch mounts.
   journal:
     enabled: true
   assets:

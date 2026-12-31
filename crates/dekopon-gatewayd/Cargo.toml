@@ -32,7 +32,6 @@ dekopon-model.workspace = true
 dekopon-model-auth.workspace = true
 dekopon-model-proxy.workspace = true
 dekopon-model-token-governor.workspace = true
-# The cancel handle a native Stop fires into the broker leg's in-flight command run.
 dekopon-process.workspace = true
 dekopon-shell.workspace = true
 dekopon-telemetry = { workspace = true, features = ["cli", "exporter"] }
@@ -91,8 +90,7 @@ dekopon-test-support = { path = "../dekopon-test-support" }
 dekopon-brokerd.workspace = true
 dekopon-storage-host.workspace = true
 dekopon-tui = { path = "../dekopon-tui" }
-# The paused clock the progress-policy tests drive: keep-alive ticks, coalescing windows, and a
-# wall-clock budget are all minutes long, and waiting them out is not a test suite.
+# The progress-policy tests drive a paused clock: their waits are minutes long.
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

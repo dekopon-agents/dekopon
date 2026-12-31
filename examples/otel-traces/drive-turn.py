@@ -159,8 +159,7 @@ permit(principal == Dekopon::Principal::"smoke-user",
                 "users": [{"id": "ualice", "name": "alice"},
                           {"id": "udekopon", "name": "dekopon", "bot": True}],
                 "directMessages": [{"id": "dalice", "members": ["ualice", "udekopon"]}]}]},
-            # The stub answers one JSON completion and ignores `stream`, which is exactly the
-            # endpoint `stream: false` exists for; the default asks for an event stream.
+            # The stub answers one JSON completion and ignores `stream`.
             "models": {"stub": {"kind": "openaiCompatible", "model": "smoke-model",
                 "endpoint": f"http://127.0.0.1:{model.server_port}/v1", "apiKeyEnv": "SMOKE_MODEL_KEY",
                 "timeoutMs": 15000, "classes": ["reasoning"], "stream": False}},
@@ -179,7 +178,6 @@ permit(principal == Dekopon::Principal::"smoke-user",
         assert len(calls) == 2 and not failures, "model exchange failed"
         stop(gateway)
         stop(broker)
-        # The audit record is the broker's own stdout JSON line, whatever the exporter did with it.
         records = [json.loads(line) for line in (directory / "dekopon-brokerd.log").read_text().splitlines()]
         assert any(r.get("audit.event") == "broker.execution" and r.get("capability.id") == "cli-probe.upper"
                    and r.get("outcome") == "Succeeded" and r.get("principal") == "smoke-user"

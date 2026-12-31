@@ -1,50 +1,23 @@
-# Follow authorization and operator setup: follow.md. Optional message triggers: message-trigger.md.
-# Slack app manifest for the dekopon-gatewayd gateway.
+# Slack app manifest for dekopon-gatewayd. For Follow see follow.md, for message triggers
+# message-trigger.md.
 #
-# For basic Socket Mode DMs, omit the optional entries below from your copy and leave the
-# other scopes and subscriptions intact. At https://api.slack.com/apps choose Create New App →
-# From a manifest, select the workspace and paste your copy. Workspace policy may require approval.
-# For an existing app, edit App Manifest in place to preserve its names and other features.
-# Save and reinstall after scope changes.
+# At https://api.slack.com/apps choose Create New App → From a manifest, select the workspace and
+# paste your copy, without the optional entries you don't want. Workspace policy may require approval.
+# For an existing app edit App Manifest in place, and reinstall after a scope change.
+# Then generate an app-level token with connections:write by hand: manifests can't declare one.
 #
-# Optional bot scopes (oauth_config.scopes.bot) and events (settings.event_subscriptions.bot_events)
-# - To stop Follow with a thumbs-down on the bot's reply, keep the reaction_added event,
-#   reactions:read for delivery and message lookup, and users:read to exclude bot reactors.
-#   Heart/fire ratings and thumbs-up wake also need all three. If you use none of these,
-#   omit reaction_added and reactions:read. Omit users:read only if nothing else looks up users.
-# - Omit reactions:write only with both working and seen reactions off. Automatic fallback
-#   still needs it.
-# - For canvas reads keep canvases:read. To edit, also add canvases:write. Give the bot
-#   matching access to the canvas. If the gateway and broker share a bot token, both get
-#   all its Slack scopes. The provider's canvas pin limits provider calls alone.
+# Optional:
+# - reaction_added, reactions:read and users:read are for a thumbs-down that stops Follow, heart and
+#   fire ratings, and thumbs-up wakes. Keep users:read if anything else looks up users.
+# - Omit reactions:write only with both working and seen reactions off.
+# - canvases:read reads canvases, and canvases:write as well edits them. Share the canvas with the bot
+#   too. If the gateway and broker share a bot token, both get all its scopes.
 #
-# Agent DMs are thread-scoped and `agents.sessions.setStatus(processing)` creates Slack's native
-# Working/Stop UI. After one explicitly addressed message is freshly authorized, the same
-# authenticated sender may continue inside that exact thread without repeating the mention. Dekopon
-# handles `agent_session_stopped` cooperatively and queues a best-effort return to `active`.
-# Slack also requires the `app_home_opened` bot event whenever `agent_view` is enabled; opening App
-# Home is not itself a prompt, so dekopon-gatewayd safely acknowledges and ignores that event.
-#
-# Slack's Agent features depend on the workspace plan and admin policy. Without them, Agent status
-# returns `feature_disabled` and dekopon-gatewayd uses the fixed `:tangerine:` reaction when
-# `indicators.reaction.working: auto` opts in. Stop words still cancel.
-#
-# The bot scope split is:
-# - `assistant:write`: declares the installed app as an Agent.
-# - `chat:write`: posts replies and manages Agent session status.
-# - `message.im`/`im:history`: direct-message prompts.
-# - `app_mention`/`app_mentions:read`: explicitly addressed channel prompts.
-# - `channels:read`, `groups:read`, `im:read`, `mpim:read` let the gateway look up a
-#   mention's conversation kind. If the lookup fails, the gateway ignores the mention and logs a warning.
-# - `message.channels`/`channels:history` and `message.groups`/`groups:history`: receive channel
-#   traffic for exact freshly authorized sender/thread continuations and active thread invitations.
-#   Other ambient messages are dropped before authorization, telemetry, or inference.
-# - `files:read`: lazy access to attachments the sender included, and finding the message that
-#   holds files the gateway shared.
-# - `files:write`: shares the one bounded PNG an explicitly image-enabled route generated.
-#
-# An xapp token with app-level `connections:write` is still generated manually; app manifests do
-# not declare app-level tokens.
+# Slack requires app_home_opened whenever agent_view is enabled. Its Agent features depend on the
+# workspace's plan and admin policy. Without them the gateway uses a :tangerine: reaction, if
+# indicators.reaction.working is auto.
+# channels:read, groups:read, im:read and mpim:read let the gateway look up where a mention came from.
+# Without that it ignores the mention.
 display_information:
   name: dekopon
   description: Your fresh and zesty agent

@@ -70,8 +70,7 @@ jobs:
           set -euo pipefail
           rustup toolchain install
           mkdir -p "$RUNNER_TEMP/checked-components" target/wit-package/provider-inspection
-          # Derived from the tree, never a list: a provider added without touching this workflow
-          # still has its component rebuilt, and compared when Git holds one.
+          # Read from the tree, so a new provider is never missed.
           shopt -s nullglob
           providers=()
           for script in examples/providers/*/build.sh; do

@@ -27,36 +27,16 @@ OFFERED = {
     "x86_64-unknown-linux-gnu": ("linux", "intel"),
 }
 
-# Targets a release may still carry that the tap deliberately does not offer.
-#
-# macOS Intel left the release matrix in dekopon-agents/dekopon#74, so 0.4.0
-# onward publishes no `x86_64-apple-darwin` archive. Rendering 0.3.0's copy of
-# it would be worse than declining to: `brew install` would succeed on an Intel
-# Mac and then dead-end, because the next `brew upgrade` would find nothing for
-# that platform. The tap serves the platforms the project supports, not every
-# archive that exists in history.
-#
-# Recognized rather than deleted, because the unknown-target error below means
-# "a target nobody wired up" and must keep meaning only that. Re-rendering a
-# historical release is a normal skip, not a failure.
-#
-# Note the Linux half of x86-64 is untouched: `x86_64-unknown-linux-gnu` stays
-# in OFFERED above.
+# No longer built. Listed so that rendering an old release skips it, and the error below still means a
+# target nobody wired up.
 RETIRED = {"x86_64-apple-darwin"}
 
-# The executables the daemon formula installs, in the order it names them:
-# (binary name, the one-line description `brew info` prints).
-#
-# One definition, exactly as OFFERED is for platforms: `bin.install`, the caveats count
-# and table, and the `brew test` smoke run are all derived from this tuple, so retiring
-# or adding a binary is one edit here rather than a hunt through the prose.
+# (binary name, the description `brew info` prints)
 EXECUTABLES = (
     ("dekopon-brokerd", "the authorization broker daemon (Unix only)"),
     ("dekopon-gatewayd", "the unprivileged chat gateway daemon (Unix only)"),
 )
 
-# The formula's prose spells its counts. A count with no word here is a hard error rather
-# than a digit rendered into the published tap.
 NUMBER_WORDS = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
 
 OS_ORDER = ["macos", "linux"]
