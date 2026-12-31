@@ -112,6 +112,17 @@ fn assignments_grow_arrays_and_read_the_original_input() {
         json!({"list":[{"k":1},null,null,3],"n":3}),
     );
     assert_filter(".[2].a += 1", json!(null), json!([null,null,{"a":1}]));
+    assert_filter(
+        ".list[.n/2] = .n",
+        json!({"n":4}),
+        json!({"n":4,"list":[null,null,4]}),
+    );
+    assert_filter(
+        r#"setpath(["a",2.0];1)"#,
+        json!({}),
+        json!({"a":[null,null,1]}),
+    );
+    assert_filter(".[2/2] += 1", json!([1, 2]), json!([1, 3]));
     assert_filter(".[1] |= . + 1", json!([2]), json!([2, 1]));
     assert_filter(".[-1] += 1", json!([2]), json!([3]));
     assert_filter(".[0,0] += 1", json!(null), json!([2]));
@@ -161,6 +172,66 @@ fn assignments_store_null_but_empty_updates_leave_missing_paths_alone() {
         assert_filter(source, json!({}), json!({}));
         assert_filter(source, json!({"a":{"b":1}}), json!({"a":{}}));
     }
+}
+
+#[test]
+fn assignments_only_build_paths_selected_by_the_whole_filter() {
+    assert_filter(
+        "(.[].a.b | select(. != null)) += 1",
+        json!([{},{"a":{"b":1}}]),
+        json!([{},{"a":{"b":2}}]),
+    );
+    assert_filter("(.[2] | select(.)) = 1", json!([]), json!([]));
+    assert_filter(".a[]? = 1", json!({}), json!({}));
+    assert_filter(r#"del(.a | getpath(["b"]))"#, json!({}), json!({}));
+    assert_filter("del(.[])", json!([1, 2, 3]), json!([]));
+    assert_filter(
+        "def leaf: .a | .b | select(. == null); leaf = null",
+        json!({}),
+        json!({"a":{"b":null}}),
+    );
+}
+
+#[test]
+fn assignments_before_the_start_only_fail_when_storing_a_value() {
+    for source in ["del(.[-1]?)", ".[-1] |= empty", ".[-1]? |= empty"] {
+        assert_filter(source, json!([]), json!([]));
+    }
+    assert_filter("del(.[-2])", json!([1]), json!([1]));
+    assert_filter(".[-1]? += 1", json!([1]), json!([2]));
+    for (source, reason) in [
+        (".[-1]? = 2", "index -1 out of bounds"),
+        (r#".[-1] |= error("failed")"#, "failed"),
+    ] {
+        let outcome = filter(source, json!([]));
+        assert_eq!(outcome.exit_code.get(), 1, "{source}: {outcome:?}");
+        assert_eq!(outcome.output, format!("jq: {}", json!(reason)));
+    }
+}
+
+#[test]
+fn assignments_validate_computed_keys_before_updating_null() {
+    assert_filter(
+        "map(.counts[.k]? += 1)",
+        json!([{},{"k":"a"}]),
+        json!([{},{"k":"a","counts":{"a":1}}]),
+    );
+    assert_filter(r#".a[true]? |= error("failed")"#, json!({}), json!({}));
+    assert_filter("has(null)", json!(null), json!(false));
+    for source in ["del(.a[.key])", r#".a[.key] |= error("failed")"#] {
+        let outcome = filter(source, json!({}));
+        assert_eq!(outcome.exit_code.get(), 1, "{source}: {outcome:?}");
+        assert_eq!(outcome.output, r#"jq: "Cannot index null with null""#);
+    }
+}
+
+#[test]
+fn assignments_build_large_tallies_within_the_script_limits() {
+    assert_filter(
+        "reduce range(35000) as $i ({}; .counts[$i|tostring] += 1) | .counts | length",
+        json!(null),
+        json!(35000),
+    );
 }
 
 #[test]
