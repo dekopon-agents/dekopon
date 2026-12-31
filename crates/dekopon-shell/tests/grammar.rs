@@ -1284,7 +1284,10 @@ fn grep_quiet_context_and_head_bytes_change_pipeline_effects() {
         output("printf 'a\\nP\\nb\\nc' | grep -C1 -A2 P"),
         "a\nP\nb\nc"
     );
-    assert_eq!(output("printf 'a\\nP\\nb\\nc' | grep -A2 -C1 P"), "a\nP\nb");
+    assert_eq!(
+        output("printf 'a\\nP\\nb\\nc' | grep -A2 -C1 P"),
+        "a\nP\nb\nc"
+    );
     assert_eq!(output("printf 'aé' | head -c 2 | base64"), "YcM=");
     assert_eq!(
         output("printf 'aé' | head -c 2 > buf; cat buf | base64"),
@@ -1305,6 +1308,76 @@ fn grep_quiet_context_and_head_bytes_change_pipeline_effects() {
         assert_eq!(code(script), 2, "{script}");
     }
     assert_eq!(code("set -o pipefail; printf a | grep -q z"), 1);
+}
+
+fn check_grep(input: &str, command: &str, status: ExitCode, stdout: &str, stderr: &str) {
+    for script in [
+        format!("printf '{input}' | {command}"),
+        format!("printf '{input}' > f; {command} f"),
+    ] {
+        let limits = Limits::default();
+        let tree = TreeContext::new(limits, CallBudget::new(0), shell_threads());
+        let outcome = Interpreter::new(limits, shell_threads()).run_child(
+            &script,
+            None,
+            &Fixture::default(),
+            &tree,
+        );
+        assert_eq!(outcome.exit_code, status, "{script}");
+        assert_eq!(outcome.output, stdout.as_bytes(), "{script}");
+        assert_eq!(outcome.stderr, stderr, "{script}");
+    }
+}
+
+const FAIL_LOG: &str = r"open\ntry\nFAIL\nretry\ncause\n";
+
+#[test]
+fn grep_uses_common_context_only_for_omitted_sides() {
+    let after = "2-try\n3:FAIL\n4-retry\n5-cause\n";
+    let before = "1-open\n2-try\n3:FAIL\n4-retry\n";
+    for (flags, expected) in [
+        ("-A2 -C1", after),
+        ("-C1 -A2", after),
+        ("-B2 -C1", before),
+        ("-C1 -B2", before),
+        ("--before-context=2 --context=1", before),
+        ("-A2 -B0 -C1", "3:FAIL\n4-retry\n5-cause\n"),
+        ("-C1", "2-try\n3:FAIL\n4-retry\n"),
+    ] {
+        let command = format!("grep -n {flags} FAIL");
+        check_grep(FAIL_LOG, &command, ExitCode::SUCCESS, expected, "");
+    }
+}
+
+#[test]
+fn grep_rejects_a_bad_side_count_even_before_common_context() {
+    check_grep(
+        FAIL_LOG,
+        "grep -A bad -C1 FAIL",
+        ExitCode::SYNTAX,
+        "",
+        "grep: count must be nonnegative decimal digits\n",
+    );
+}
+
+#[test]
+fn grep_marks_gaps_even_with_explicit_zero_context() {
+    let grouped = "FAIL1\n--\nFAIL2\nFAIL3\n";
+    for (command, expected) in [
+        ("grep -C0 FAIL", grouped),
+        ("grep -A0 FAIL", grouped),
+        ("grep -B0 FAIL", grouped),
+        ("grep FAIL", "FAIL1\nFAIL2\nFAIL3\n"),
+        ("grep -c -C0 FAIL", "3\n"),
+    ] {
+        check_grep(
+            r"FAIL1\nok\nFAIL2\nFAIL3",
+            command,
+            ExitCode::SUCCESS,
+            expected,
+            "",
+        );
+    }
 }
 
 #[test]
