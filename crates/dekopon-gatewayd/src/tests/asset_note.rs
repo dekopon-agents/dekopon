@@ -206,6 +206,54 @@ fn only_listed_files_the_model_can_open_get_a_fetch_hint() {
 }
 
 #[test]
+fn audio_advice_distinguishes_the_model_limit_from_the_transfer_limit() {
+    let limit = MAX_MODEL_MEDIA_BYTES;
+    let clip = |id, size| asset(id, "clip.ogg", "audio/ogg", Some(size));
+    let registered = Registered {
+        inventory: vec![
+            clip(1, 1024),
+            clip(2, limit + 1),
+            AssetRef {
+                source: Some(AssetSourceRef::Telegram {
+                    file_id: "clip".into(),
+                }),
+                ..clip(3, limit + 1)
+            },
+            AssetRef {
+                source: Some(AssetSourceRef::WhatsApp {
+                    media_id: "clip".into(),
+                    mime: "audio/ogg".into(),
+                }),
+                ..clip(4, limit + 1)
+            },
+        ],
+        arrived: vec![],
+    };
+    let inputs = NativeInputs {
+        audio: [AudioFormat::Ogg].into_iter().collect(),
+        ..NativeInputs::ALL
+    };
+    let note = reference_note(
+        &registered,
+        inputs,
+        TextReader::Absent,
+        MAX_INBOUND_TEXT_BYTES,
+    );
+    let refusal =
+        "exceeds the 8388608-byte transfer limit. Ask for a smaller upload or an extract.";
+    assert_eq!(
+        note.text,
+        format!(
+            "{NOTE_HEADER}\
+             \n  chat-asset:1 — clip.ogg (audio/ogg, 1 KB)\
+             \n  chat-asset:2 — clip.ogg (audio/ogg, 8.0 MB) — too large to hear (over 8.0 MB); a command can take it as chat-asset:2\
+             \n  chat-asset:3 — clip.ogg (audio/ogg, 8388609 bytes) — {refusal}\
+             \n  chat-asset:4 — clip.ogg (audio/ogg, 8388609 bytes) — {refusal}{NOTE_FOOTER_AUDIO}]"
+        )
+    );
+}
+
+#[test]
 fn a_file_the_chat_gave_no_type_is_offered_to_the_viewer_and_to_commands() {
     let file = asset(1, "notes.txt", "application/octet-stream", Some(7168));
     for reader in [TextReader::AssetCat, TextReader::Absent] {
