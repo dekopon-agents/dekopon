@@ -187,6 +187,70 @@ async fn a_cut_reminder_starts_again_by_its_own_row_and_finds_its_first_run() {
     }
 }
 
+#[tokio::test]
+async fn a_disabled_boot_settles_recorded_success_and_warns_about_interrupted_work_on_reload() {
+    for delivered in [true, false] {
+        let working = Working::on(
+            |room| {
+                once(
+                    &room.store,
+                    anchor(),
+                    "file the weekly ticket",
+                    Room::past(),
+                );
+            },
+            Vec::new(),
+        )
+        .await;
+        let (killed, _) = working.end(End::Kill).await;
+        if delivered {
+            let store = acquire(&killed.path().join("state.sqlite")).store;
+            let names = store.names("turn-*.jsonl");
+            assert_eq!(names.len(), 1);
+            store.running(names[0].clone()).append(&json!({
+                "over": {"delivered": true, "said": "filed"}
+            }));
+        }
+        let directory = temporary();
+        fs::rename(killed.path(), directory.path().join("state")).unwrap();
+        let broker = broker_back(directory.path(), Vec::new());
+        let models = ModelScript::new([answer("already filed")]);
+        let (room, gateway) = agent_change::with_settings(directory, broker, &models, false).await;
+        let serving = Serving::serve(gateway, std::future::pending());
+        let (capture, _guard) = capture_spans();
+        serving.send(wakes::slack_message("here")).await;
+        let rows = wakes::stored_wakes(&room.store);
+        if delivered {
+            assert!(rows.is_empty());
+        } else {
+            assert_eq!(rows[0]["pending"]["cut"], json!([]));
+        }
+        assert!(room.chat.posted().is_empty());
+        assert_eq!(models.requests(), 0);
+        agent_change::set_enabled(&room, true);
+        wait_for_events(&capture, &[("message", "gateway.reload.applied")], 1).await;
+        room.until(|| wakes::stored_wakes(&room.store).is_empty())
+            .await;
+        serving.stop().await;
+        assert_eq!(models.requests(), usize::from(!delivered));
+        if delivered {
+            assert!(room.chat.posted().is_empty());
+        } else {
+            assert_eq!(room.chat.posted().len(), 1);
+            in_order(
+                &text(&models.prompt(0)),
+                &[
+                    "filed-ticket-12",
+                    NOTE,
+                    "Late reminder",
+                    "wake 1 is due again",
+                    "Check what that did before you repeat any of it.",
+                ],
+            );
+        }
+    }
+}
+
 fn watching(room: &Room) {
     let now = SystemTime::now();
     subscriptions::follow(&room.store, anchor(), now);
