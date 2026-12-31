@@ -258,6 +258,40 @@ fn failed(slot: &Slot, kind: SummaryFailure) -> bool {
     matches!(slot, Slot::Error(error) if error.kind == kind)
 }
 
+pub(crate) fn assert_failed_summary(client: &dyn ChatModel, subject: Subject) {
+    let plan = fixture().plan.unwrap();
+    let call = Call {
+        agent: "reviewer".parse().unwrap(),
+        model: plan.model.clone(),
+        backend: "openai-compatible",
+        via: Via::Summary,
+        effort: None,
+    };
+    let task = SlotTask { subject, ..task() };
+    let result = match subject {
+        Subject::Record => complete_summary(
+            client,
+            call,
+            vec![Text::Owned("chat".into())],
+            &[],
+            task.part,
+            plan.parts[0],
+        ),
+        Subject::Asset(_) => super::assets::complete(
+            client,
+            call,
+            &task,
+            SummaryInput::Binary {
+                mime: "application/pdf".into(),
+                blob: dekopon_model::asset::DiskBlob::from_bytes(b"%PDF-1.4").unwrap(),
+            },
+            &[],
+            &plan,
+        ),
+    };
+    assert!(matches!(result, Completed::Slot(slot) if failed(&slot, SummaryFailure::ModelFailed)));
+}
+
 #[tokio::test]
 async fn a_summary_span_exports_the_reported_input_and_cached_counts() {
     use opentelemetry::{Value, trace::TracerProvider as _};

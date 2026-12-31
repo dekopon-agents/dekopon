@@ -340,7 +340,7 @@ impl InferenceModel for ModelClient {
         observe: &'a mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         control: &'a TurnControl,
     ) -> Result<AssistantTurn, InferenceError> {
-        self.generate_with_budget(request, observe, control, None)
+        self.generate_with_budget(request, observe, control, None, &mut None)
             .await
     }
 }
@@ -352,6 +352,7 @@ impl ModelClient {
         observe: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
         control: &TurnControl,
         mut budget: Option<CallBudget<'_>>,
+        usage: &mut Option<ModelUsage>,
     ) -> Result<AssistantTurn, InferenceError> {
         let mut backoffs = [2, 5].into_iter().map(Duration::from_secs);
         let mut retry: Option<Retry> = None;
@@ -403,6 +404,10 @@ impl ModelClient {
                         .await
                 }
             };
+            *usage = attempt
+                .result
+                .as_ref()
+                .map_or(attempt.usage, |turn| turn.usage);
             if let (Some(budget), Some(admission)) = (&budget, admission) {
                 settle(
                     budget,

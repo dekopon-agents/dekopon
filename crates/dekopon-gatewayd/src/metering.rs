@@ -701,12 +701,13 @@ fn images(messages: &[ModelMessage]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use crate::memory::{engine::tests::assert_failed_summary, record::Subject};
     use std::sync::atomic::AtomicI64;
 
     use dekopon_model::error::{ProtocolFailure, RequestError};
     use dekopon_model_token_governor::{ModelUsage, Retry, UnixMillis};
     use dekopon_test_support::{
-        CaptureLayer, OPENAI_CHAT_COMPLETIONS_TWO_DELTAS, ScriptedStreamModel,
+        CaptureLayer, OPENAI_CHAT_COMPLETIONS_TWO_DELTAS, Record, ScriptedStreamModel,
     };
     use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
@@ -781,7 +782,6 @@ mod tests {
     }
 
     fn assert_refusal_effort(capture: &CaptureLayer, kind: &str, expected: Option<&str>) {
-        use dekopon_test_support::Record;
         let records = capture.records();
         let span = records
             .iter()
@@ -1131,25 +1131,31 @@ mod tests {
         }
     }
 
-    async fn metered_chat(
+    async fn capture_chat<T: Send + 'static>(
         stream: bool,
-        body: &str,
-        source: &str,
-    ) -> Result<AssistantTurn, InferenceError> {
+        bodies: &[&str],
+        run: impl FnOnce(SharedModel, &Arc<Metering>) -> T + Send + 'static,
+    ) -> (T, CaptureLayer, u64) {
         use dekopon_model::{
             blocking::BlockingModel, inference::ModelClient, openai::OpenAiClient,
         };
-        use dekopon_test_support::{LoopbackServer, Record};
+        use dekopon_test_support::LoopbackServer;
 
         let content_type = if stream {
             "text/event-stream"
         } else {
             "application/json"
         };
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n{body}"
-        );
-        let server = LoopbackServer::until_stopped(response.as_bytes());
+        let response = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n{body}"
+            )
+            .into_bytes()
+        };
+        let server = match bodies {
+            [body] => LoopbackServer::until_stopped(&response(body)),
+            _ => LoopbackServer::sequence(bodies.iter().copied().map(response)),
+        };
         let timeout = Duration::from_secs(30);
         let client = OpenAiClient::new(server.url(), "fixture", None, timeout, &[])
             .unwrap()
@@ -1160,39 +1166,66 @@ mod tests {
             tokio::sync::watch::channel(false).1,
             timeout,
         );
-        let meter = metering(LIMIT);
-        let model = governed(Arc::new(inner), &meter);
         let capture = CaptureLayer::new();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
-        let result = tokio::task::spawn_blocking(move || {
+        let task = tokio::task::spawn_blocking(move || {
             let _guard = subscriber.set_default();
-            ask(&model)
-        })
-        .await
-        .unwrap();
-        assert_eq!(server.stop().len(), 1);
-        let charges = capture.events_where("meter", &[("message", "model.call.charged")]);
+            let meter = metering(LIMIT);
+            let result = run(Arc::new(inner), &meter);
+            (result, used(&meter))
+        });
+        if bodies.len() > 1 {
+            while !task.is_finished() {
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+        }
+        let (result, used) = task.await.unwrap();
+        if bodies.len() == 1 {
+            assert_eq!(server.stop().len(), 1);
+        } else {
+            assert_eq!(server.recorded().len(), bodies.len());
+            server.join();
+        }
+        (result, capture, used)
+    }
+
+    fn chat_charge(capture: &CaptureLayer) -> (Record, u64) {
+        let mut charges = capture.events_where("meter", &[("message", "model.call.charged")]);
         assert_eq!(charges.len(), 1);
-        let estimate = charges[0]
+        let charge = charges.pop().unwrap();
+        let estimate = charge
             .field("meter.estimate.input_tokens")
             .unwrap()
             .parse::<u64>()
             .unwrap();
-        assert_ne!(estimate, 700);
+        assert!(estimate > 0 && estimate != 700);
+        (charge, estimate)
+    }
+
+    fn model_values<'a>(records: &'a [Record], field: &str) -> Vec<&'a str> {
+        records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Span {
+                    name: "model.complete",
+                    fields,
+                    ..
+                } => fields.get(field),
+                Record::Span { .. } | Record::Event { .. } => None,
+            })
+            .collect()
+    }
+
+    async fn metered_chat(
+        stream: bool,
+        body: &str,
+        source: &str,
+    ) -> Result<AssistantTurn, InferenceError> {
+        let (result, capture, used) =
+            capture_chat(stream, &[body], |inner, meter| ask(&governed(inner, meter))).await;
+        let (charge, estimate) = chat_charge(&capture);
         let records = capture.records();
-        let values = |field: &str| {
-            records
-                .iter()
-                .filter_map(|record| match record {
-                    Record::Span {
-                        name: "model.complete",
-                        fields,
-                        ..
-                    } => fields.get(field),
-                    Record::Span { .. } | Record::Event { .. } => None,
-                })
-                .collect::<Vec<_>>()
-        };
+        let values = |field: &str| model_values(&records, field);
         let outcome = if result.is_ok() {
             "succeeded"
         } else {
@@ -1200,15 +1233,15 @@ mod tests {
         };
         assert_eq!(values("outcome"), [outcome]);
         assert_eq!(values("http.response.status_code"), ["200"]);
-        assert_eq!(charges[0].field("usage.source"), Some(source), "{body}");
+        assert_eq!(charge.field("usage.source"), Some(source), "{body}");
         if source == "reported" {
             assert_eq!(values("gen_ai.usage.input_tokens"), ["700"]);
             assert_eq!(values("gen_ai.usage.output_tokens"), ["90"]);
-            assert_eq!(used(&meter), 790);
+            assert_eq!(used, 790);
         } else {
             assert!(values("gen_ai.usage.input_tokens").is_empty());
             assert!(values("gen_ai.usage.output_tokens").is_empty());
-            assert_eq!(used(&meter), estimate);
+            assert_eq!(used, estimate);
         }
         result
     }
@@ -1217,13 +1250,97 @@ mod tests {
         serde_json::json!({"prompt_tokens":700,"completion_tokens":90})
     }
 
+    fn chat_error() -> serde_json::Value {
+        serde_json::json!({"error":{"code":500,"message":"failed"}})
+    }
+
+    async fn failed_summary(
+        subject: Subject,
+        stream: bool,
+        bodies: &[&str],
+        source: &str,
+        input: Option<u64>,
+        output: u64,
+    ) {
+        let ((), capture, used) = capture_chat(stream, bodies, move |inner, _| {
+            assert_failed_summary(inner.as_ref(), subject);
+        })
+        .await;
+        assert_eq!(used, 0);
+        let (charge, estimate) = chat_charge(&capture);
+        assert_eq!(charge.field("meter.via"), Some("summary"));
+        assert_eq!(charge.field("outcome"), Some("failed"));
+        assert_eq!(charge.field("error.kind"), Some("provider"));
+        assert_eq!(charge.field("usage.source"), Some(source));
+        let tokens = |field| charge.field(field).unwrap().parse::<u64>().unwrap();
+        assert_eq!(tokens("usage.input_tokens"), input.unwrap_or(estimate));
+        assert_eq!(tokens("usage.output_tokens"), output);
+        let records = capture.records();
+        let values = |field: &str| model_values(&records, field);
+        assert_eq!(values("outcome"), vec!["failed"; bodies.len()]);
+        assert_eq!(
+            values("http.response.status_code"),
+            vec!["200"; bodies.len()]
+        );
+        if source == "reported" || bodies.len() == 2 {
+            assert_eq!(values("gen_ai.usage.input_tokens"), ["700"]);
+            assert_eq!(values("gen_ai.usage.output_tokens"), ["90"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_summaries_keep_reported_counts_and_fall_back_per_missing_count() {
+        use serde_json::json;
+
+        for subject in [Subject::Record, Subject::Asset(1.try_into().unwrap())] {
+            for stream in [false, true] {
+                for (usage, source, input, output) in [
+                    (Some(chat_usage()), "reported", Some(700), 90),
+                    (None, "estimated", None, 0),
+                    (Some(json!({"completion_tokens":90})), "partial", None, 90),
+                    (Some(json!({"prompt_tokens":700})), "partial", Some(700), 0),
+                ] {
+                    let mut error = chat_error();
+                    if let Some(usage) = usage {
+                        error["usage"] = usage;
+                    }
+                    let (body, expected_output) = if stream && source == "partial" && output == 0 {
+                        let delta = json!({"choices":[{"delta":{"content":"hello"}}]});
+                        (format!("data: {delta}\n\ndata: {error}\n\n"), 2)
+                    } else if stream {
+                        (format!("data: {error}\n\n"), output)
+                    } else {
+                        (error.to_string(), output)
+                    };
+                    failed_summary(subject, stream, &[&body], source, input, expected_output).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_summary_never_borrows_usage_from_a_retryable_attempt() {
+        let report = serde_json::json!({"choices":[],"usage":chat_usage()});
+        let first = format!("data: {report}\n\n");
+        let last = format!("data: {}\n\n", chat_error());
+        failed_summary(
+            Subject::Record,
+            true,
+            &[&first, &last],
+            "estimated",
+            None,
+            0,
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn a_chat_error_charges_the_latest_usage_even_on_the_error_event() {
         use serde_json::json;
 
-        let error = json!({"code":500,"message":"failed"});
-        let failed = json!({"error":error});
-        let combined = json!({"error":error,"usage":chat_usage()});
+        let failed = chat_error();
+        let mut combined = chat_error();
+        combined["usage"] = chat_usage();
         let report = json!({"choices":[],"usage":chat_usage()});
         let earlier = json!({"choices":[],"usage":{"prompt_tokens":700,"completion_tokens":8}});
         for (stream, body, source) in [

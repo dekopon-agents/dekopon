@@ -889,6 +889,19 @@ pub trait ChatModel: Send + Sync {
         ModelKey::new(Backend::OpenAiCompatible, "portable")
     }
 
+    fn complete_with_usage(
+        &self,
+        request: GenerateRequest<'_>,
+        on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+    ) -> (Result<AssistantTurn, InferenceError>, Option<ModelUsage>) {
+        let result = self.complete(request.messages, request.tools, request.options, on_event);
+        let usage = match &result {
+            Ok(turn) => turn.usage,
+            Err(_) => None,
+        };
+        (result, usage)
+    }
+
     fn complete_metered(
         &self,
         request: GenerateRequest<'_>,
