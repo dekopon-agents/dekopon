@@ -72,6 +72,45 @@ fn numbers_and_standard_filters_keep_their_json_values() {
 }
 
 #[test]
+fn deletions_use_each_calls_original_positions_like_jq_1_7() {
+    let document = |a: Value| json!({"a":a,"ok":false,"o":{},"empty":[]});
+    let nested = document(json!([1,null,{"b":"hi"}]));
+    let last = document(json!([{"b":"hi"}]));
+    let letters = json!(["a", "b", "c"]);
+    for (source, input, expected) in [
+        ("del(.a[0],.a[1])", &nested, last.clone()),
+        (r#"delpaths([["a",0],["a",1]])"#, &nested, last.clone()),
+        (r#"delpaths([["a",1],["a",0]])"#, &nested, last),
+        ("del(.a[1,2])", &nested, document(json!([1]))),
+        (
+            "del(.a[] | select(.==null))",
+            &nested,
+            document(json!([1,{"b":"hi"}])),
+        ),
+        ("del(.[0,1])", &letters, json!(["c"])),
+        ("delpaths([[1],[0]])", &letters, json!(["c"])),
+        ("del(.[1,1])", &letters, json!(["a", "c"])),
+        ("del(.[0]) | del(.[1])", &letters, json!(["b"])),
+        ("del(.[-1,2,0])", &letters, json!(["b"])),
+        ("del(.[0,1,3]?)", &letters, json!(["c"])),
+        ("delpaths([])", &letters, letters.clone()),
+        (
+            "delpaths([[-1,-1],[1,0],[0]])",
+            &json!([[0, 1, 2], [3, 4, 5]]),
+            json!([[4]]),
+        ),
+    ] {
+        let outcome = filter(source, input.clone());
+        assert_eq!(outcome.exit_code.get(), 0, "{source}: {outcome:?}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&outcome.output).unwrap(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn an_object_index_error_reaches_the_shell_through_command_substitution() {
     let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
         r#"page='{"message":"Bad credentials"}'
@@ -96,6 +135,7 @@ fn non_string_object_indices_fail_with_the_key_type() {
         ("getpath([0])", "number"),
         ("has(0)", "number"),
         ("del(.[0])", "number"),
+        ("delpaths([[-2]])", "number"),
         ("path(.[0])", "number"),
         ("module {}; .[0]", "number"),
         ("0 as $i | .[$i]", "number"),
