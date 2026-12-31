@@ -899,12 +899,16 @@ fn broker_back(
 struct Chat {
     refusals: AtomicUsize,
     losses: AtomicUsize,
-    posted: Mutex<Vec<String>>,
+    posted: Mutex<Vec<(ReplyTarget, String)>>,
 }
 
 impl Chat {
     fn posted(&self) -> Vec<String> {
-        self.posted.lock().clone()
+        self.posted
+            .lock()
+            .iter()
+            .map(|(_, text)| text.clone())
+            .collect()
     }
 }
 
@@ -916,7 +920,7 @@ impl ChatDriver for Chat {
 
     async fn reply(
         &self,
-        _target: &ReplyTarget,
+        target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
         let left = |left: usize| left.checked_sub(1);
@@ -934,7 +938,7 @@ impl ChatDriver for Chat {
         {
             return Err(TransportError::Response);
         }
-        self.posted.lock().push(reply.text);
+        self.posted.lock().push((target.clone(), reply.text));
         Ok(())
     }
 }

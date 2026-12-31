@@ -447,47 +447,148 @@ async fn slack_uploads_svg_with_its_extension_and_media_type() {
     assert_eq!(slack.completions()[0]["files"][0]["title"], "asset-1.svg");
 }
 
+async fn queue_notes(directory: &Path) -> (ResolvedBroker, Vec<AssistantTurn>) {
+    let (broker, _) = stub_broker_assets(
+        directory,
+        vec![
+            plain_response(super::asset_ls::listing(&["cli-probe.upper", "asset.send"])),
+            plain_response(upper_proposal("notes")),
+            asset_response(b"notes", "text/plain"),
+            plain_response(invoked("asset.send", json!({}))),
+            queued_response(1),
+        ],
+    )
+    .await;
+    let steps = vec![
+        script_call("probe upper --text notes"),
+        script_call("asset send chat-asset:1"),
+    ];
+    (broker, steps)
+}
+
+fn assert_notes_only(slack: &SlackStandIn) {
+    assert_eq!(slack.calls_to("/upload"), ["notes"]);
+    let shares = slack.completions();
+    assert_eq!(shares.len(), 1);
+    let share = &shares[0];
+    assert_eq!(share["channel_id"], "c0123abc");
+    assert_eq!(share["thread_ts"], "1700000000.000001");
+    assert_eq!(share["files"], json!([{"id":"f-0","title":"asset-1.txt"}]));
+    assert!(share.get("initial_comment").is_none());
+    assert!(shared_answer(share).is_null(), "{share}");
+    assert!(slack.calls_to("/api/chat.postMessage").is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decline_sends_the_queued_slack_file_once_without_a_caption() {
     for max_steps in [4, 2] {
         let slack = SlackStandIn::start(None);
         let directory = temporary();
-        let (broker, _) = stub_broker_assets(
-            directory.path(),
-            vec![
-                plain_response(super::asset_ls::listing(&["cli-probe.upper", "asset.send"])),
-                plain_response(upper_proposal("notes")),
-                asset_response(b"notes", "text/plain"),
-                plain_response(invoked("asset.send", json!({}))),
-                queued_response(1),
-            ],
-        )
-        .await;
-        let models = ModelScript::new([
-            script_call("probe upper --text notes"),
-            script_call("asset send chat-asset:1"),
-            decline_reply(),
-        ]);
+        let (broker, mut steps) = queue_notes(directory.path()).await;
+        steps.push(decline_reply());
+        let models = ModelScript::new(steps);
         let mut route = persistent_route(model_config(), window());
         route.limits.max_steps = max_steps;
         run_session(
-            runner(broker, models, 4),
+            runner(broker, Arc::clone(&models), 4),
             route,
             owned_slack_message("Send the notes", true),
             crate::tests::slack(&slack.mock.base).driver(),
         )
         .await;
+        assert_notes_only(&slack);
 
-        assert_eq!(slack.calls_to("/upload"), ["notes"], "{max_steps}");
-        let shares = slack.completions();
-        assert_eq!(shares.len(), 1);
-        let share = &shares[0];
-        assert_eq!(share["channel_id"], "c0123abc");
-        assert_eq!(share["thread_ts"], "1700000000.000001");
-        assert_eq!(share["files"], json!([{"id":"f-0","title":"asset-1.txt"}]));
-        assert!(share.get("initial_comment").is_none());
-        assert!(shared_answer(share).is_null(), "{share}");
-        assert!(slack.calls_to("/api/chat.postMessage").is_empty());
+        let offered = models.tools.lock();
+        assert_eq!(offered.len(), 3);
+        assert!(offered.iter().all(|tools| tools == &offered[0]));
+        let description = |name| {
+            offered[0]
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap()
+                .description
+                .as_str()
+        };
+        assert_eq!(
+            (
+                description(DECLINE_REPLY_TOOL_NAME),
+                description("drop_unsent_reply")
+            ),
+            (
+                "End this turn without adding text. Held text and queued files still go out. Refused when a reply is required.",
+                "Discard only the text held because new input arrived. Use this when the new input cancels that text. Queued files still go out even if you decline.",
+            )
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_before_or_beside_a_decline_reports_and_sends_the_queued_slack_file() {
+    for (held, receipt) in [
+        (
+            false,
+            "No held text to drop. Queued files will still be sent.",
+        ),
+        (
+            true,
+            "Dropped the held text. Queued files will still be sent.",
+        ),
+    ] {
+        for together in [false, true] {
+            let slack = SlackStandIn::start(None);
+            let directory = temporary();
+            let (broker, mut steps) = queue_notes(directory.path()).await;
+            if held {
+                steps.push(answer("Here are the notes."));
+            }
+            let mut drop = tool_call("drop", "drop_unsent_reply", json!({}));
+            if together {
+                drop.tool_calls.extend(decline_reply().tool_calls);
+                steps.push(drop);
+            } else {
+                steps.extend([drop, decline_reply()]);
+            }
+            let count = steps.len();
+            let models = InterruptibleModel::at_request(steps, 3);
+            let journal = temporary();
+            let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+            let mut route = journal_route();
+            route.steering = crate::config::Steering::Boundary;
+            route.limits.max_steps = 6;
+            let driver = crate::tests::slack(&slack.mock.base).driver();
+            let run = |message| {
+                run_session(
+                    Arc::clone(&runner),
+                    route.clone(),
+                    message,
+                    Arc::clone(&driver),
+                )
+            };
+            let active = tokio::spawn(run(owned_slack_message("Send the notes", true)));
+            models.wait_until_entered().await;
+            if held {
+                let mut next = owned_slack_message("Skip the caption", true);
+                next.message_id = MessageId::Native("1700000000.000003".into());
+                run(next).await;
+            }
+            models.release();
+            active.await.unwrap();
+            assert_eq!(models.requests(), count);
+            assert_notes_only(&slack);
+            if together {
+                let saved = only_saved_turn(journal.path(), &route);
+                let items: Vec<Value> = serde_json::from_str(&saved).unwrap();
+                let drop = items
+                    .iter()
+                    .find(|item| item["exchange"]["call"]["id"] == "drop")
+                    .unwrap();
+                assert_eq!(drop["exchange"]["result"]["text"]["text"], receipt);
+            } else {
+                let prompt = models.prompt(count - 1);
+                let result = prompt.iter().rfind(|(role, _)| role == "tool").unwrap();
+                assert_eq!(result.1, receipt);
+            }
+        }
     }
 }
 

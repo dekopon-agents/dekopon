@@ -2770,6 +2770,22 @@ impl ReloadState {
             return;
         };
         let changed = digest != self.gateway_digest;
+        if changed && self.config.metering != candidate.config.metering {
+            let metering = Arc::clone(&self.metering);
+            let limits = candidate.config.metering.clone();
+            let reloaded = offload(move || limits.reload(&metering));
+            match reloaded.await {
+                Ok(Ok(())) => {}
+                Ok(Err(dekopon_model_token_governor::ReloadFailed)) => return,
+                Err(error) => {
+                    dekopon_core::error_event!(
+                        event: "gateway_metering_reload_task_failed",
+                        class: dekopon_core::TaskOutcome::from(error).category()
+                    );
+                    return;
+                }
+            }
+        }
         self.settle(candidate, observed, digest, refreshed_proxy);
         if changed {
             self.expire_absent_mail().await;
@@ -2936,15 +2952,6 @@ impl ReloadState {
             .log_route_warnings(&self.active.load().routes);
         self.credentials.set_active_models(&candidate.config.models);
         self.gate.resize(candidate.config.sessions.max_concurrent);
-        let metering = &candidate.config.metering;
-        self.metering.reload_limits(
-            metering
-                .budgets
-                .iter()
-                .map(|budget| (&budget.agent, budget.meters.as_slice()))
-                .collect(),
-            &metering.models,
-        );
         self.config = candidate.config;
         self.sources = sources;
         tracing::info!(

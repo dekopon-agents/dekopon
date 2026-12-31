@@ -213,6 +213,63 @@ struct Held {
     row: Option<RowId>,
 }
 
+pub struct Settlement<'a> {
+    metering: &'a Metering,
+    call: &'a Call,
+    reservations: [Option<Reservation>; 2],
+    actual: Tokens,
+    row: RowId,
+}
+
+impl Settlement<'_> {
+    #[must_use]
+    pub fn finish(self) -> (RowId, UnixMillis, Tokens) {
+        let at = self
+            .metering
+            .finish_reservations(self.call, self.reservations, self.actual);
+        (self.row, at, self.actual)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReloadFailed;
+
+pub struct LimitChange<'a> {
+    metering: &'a Metering,
+    agents: BTreeMap<&'a AgentId, &'a [MeterSpec]>,
+    models: &'a BTreeMap<String, Vec<MeterSpec>>,
+}
+
+impl LimitChange<'_> {
+    #[must_use]
+    pub fn apply(self) -> Openings {
+        let Self {
+            metering,
+            agents,
+            models,
+        } = self;
+        // Reversing the lock order in applicable would deadlock admissions during reload.
+        let mut updates = agents
+            .into_iter()
+            .filter_map(|(agent, specs)| Some((metering.budgets.get(agent)?.lock(), specs)))
+            .chain(models.iter().filter_map(|(model, specs)| {
+                Some((metering.models.get(model)?.lock(), specs.as_slice()))
+            }))
+            .collect::<Vec<_>>();
+        let now = metering.now();
+        let mut openings = Openings::new();
+        for (budget, specs) in &mut updates {
+            let next = budget.reload_limits(now, specs);
+            if !next.is_empty()
+                && let BudgetOwner::Agent(agent) = &budget.owner
+            {
+                openings.insert(agent.clone(), next);
+            }
+        }
+        openings
+    }
+}
+
 impl Metering {
     #[must_use]
     pub fn new(budgets: Vec<Budget>, now: Clock) -> Self {
@@ -384,19 +441,17 @@ impl Metering {
         &self,
         agents: BTreeMap<&AgentId, &[MeterSpec]>,
         models: &BTreeMap<String, Vec<MeterSpec>>,
-    ) {
-        // Reversing the lock order in applicable would deadlock admissions during reload.
-        let mut updates = agents
-            .into_iter()
-            .filter_map(|(agent, specs)| Some((self.budgets.get(agent)?.lock(), specs)))
-            .chain(models.iter().filter_map(|(model, specs)| {
-                Some((self.models.get(model)?.lock(), specs.as_slice()))
-            }))
-            .collect::<Vec<_>>();
-        let now = self.now();
-        for (budget, specs) in &mut updates {
-            budget.reload_limits(now, specs);
+    ) -> Result<(), ReloadFailed> {
+        let change = LimitChange {
+            metering: self,
+            agents,
+            models,
+        };
+        if let Some(ledger) = &self.ledger {
+            return (ledger.reload)(change);
         }
+        drop(change.apply());
+        Ok(())
     }
 
     // We can advance before commit because the store serializes writes and stops on failure.
@@ -511,9 +566,16 @@ impl Metering {
     }
 
     fn settle(&self, call: &Call, held: Held, actual: Tokens) {
-        let at = self.finish_reservations(call, held.reservations, actual);
         if let (Some(ledger), Some(row)) = (&self.ledger, held.row) {
-            (ledger.settled)(row, at, actual);
+            (ledger.settled)(Settlement {
+                metering: self,
+                call,
+                reservations: held.reservations,
+                actual,
+                row,
+            });
+        } else {
+            self.finish_reservations(call, held.reservations, actual);
         }
     }
 }
@@ -716,7 +778,11 @@ fn admission_and_reload_exclude_each_other_on_both_budgets() {
         )
         .with_ledger(Ledger {
             admitted: Box::new(|_| panic!("refused call reached the ledger")),
-            settled: Box::new(|_, _, _| panic!("refused call settled")),
+            settled: Box::new(|_| panic!("refused call settled")),
+            reload: Box::new(|change| {
+                assert!(change.apply().is_empty());
+                Ok(())
+            }),
         })
     });
     let refused = |personal| {
@@ -740,13 +806,15 @@ fn admission_and_reload_exclude_each_other_on_both_budgets() {
     refused(100);
     for (personal, shared) in [(200, 100), (100, 200)] {
         let meters = [rolling(personal)];
-        metering.reload_limits(
-            calls
-                .iter()
-                .map(|call| (&call.agent, meters.as_slice()))
-                .collect(),
-            &BTreeMap::from([("astra".into(), vec![rolling(shared)])]),
-        );
+        metering
+            .reload_limits(
+                calls
+                    .iter()
+                    .map(|call| (&call.agent, meters.as_slice()))
+                    .collect(),
+                &BTreeMap::from([("astra".into(), vec![rolling(shared)])]),
+            )
+            .unwrap();
         assert_eq!(locked_agents.swap(0, Ordering::Relaxed), calls.len());
         refused(personal);
     }

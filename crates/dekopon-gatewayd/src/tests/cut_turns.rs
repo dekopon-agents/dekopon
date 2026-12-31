@@ -494,6 +494,103 @@ async fn a_cut_turn_goes_on_once_with_its_finished_steps_and_no_command_runs_aga
 }
 
 #[tokio::test]
+async fn restart_replays_only_whole_script_arguments() {
+    const CAP: usize = 4096;
+    const WARNING: &str = "Any of its commands may have taken effect.";
+    const SHORTENED: &str = "The script's arguments were shortened";
+    const CHECK: &str = "Check what the cut script did before you repeat any of it.";
+    for (channel, padding, bytes) in [
+        (DIRECT, "x".repeat(5000), 5025),
+        (DIRECT, "x".repeat(4071), CAP),
+        (DIRECT, "x".repeat(4072), CAP + 1),
+        (ROOM, "界".repeat(1500), 4525),
+    ] {
+        let mut world = World::new().await;
+        let memory = &mut world.config["routes"][SLACK_FOLDER]["memory"];
+        memory["capture"] = json!({"maxItemBytes": CAP});
+        memory["maxBytes"] = json!(65536);
+        let completed = if bytes == CAP {
+            format!("{STEP} # {}", "x".repeat(5000))
+        } else {
+            STEP.to_owned()
+        };
+        let done = json!({"command": completed});
+        let interrupted = json!({"command": format!("sleep 60 # {padding}")});
+        assert_eq!(interrupted.to_string().len(), bytes);
+        let first = world.begin(End::Kill).await;
+        world.see(|chats| {
+            chats.scripted.extend([
+                tool_call("done", "bash", done.clone()),
+                tool_call("sleep", "bash", interrupted.clone()),
+            ]);
+        });
+        world.say(&said(channel, None, ASKER, "<@U0BOTBOT> file the notes"));
+        world.asleep(2).await;
+        first.end().await;
+        world.append(&[
+            json!({"helper": 7}),
+            json!({"took": [{"steer": "notice", "shown": "pending update"}]}),
+        ]);
+        let second = world.start().await;
+        world.answers(2).await;
+        assert_eq!(world.scripts_here(), 0);
+        assert_eq!(world.posted(), [GOES_ON, "answer 3"]);
+        world.see(|chats| {
+            assert_eq!(chats.asked.len(), 3);
+            let messages = chats.asked.last().unwrap();
+            let calls: Vec<_> = messages
+                .iter()
+                .filter_map(|m| m["tool_calls"].as_array())
+                .flatten()
+                .collect();
+            let results: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
+            let mut expected = vec![("done", done)];
+            if bytes == CAP {
+                expected.push(("sleep", interrupted));
+            }
+            assert_eq!(calls.len(), expected.len(), "{calls:?}");
+            assert_eq!(results.len(), expected.len());
+            for ((call, result), (id, arguments)) in calls.iter().zip(&results).zip(expected) {
+                assert_eq!(call["id"], id);
+                assert_eq!(call["function"]["name"], "bash");
+                assert_eq!(
+                    serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap())
+                        .unwrap(),
+                    arguments
+                );
+                assert_eq!(result["tool_call_id"], id);
+            }
+            assert!(
+                results[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("first-step-42")
+            );
+            let warning = messages
+                .iter()
+                .find(|m| m["content"].as_str().is_some_and(|s| s.contains(WARNING)))
+                .unwrap();
+            assert_eq!(warning["role"], if bytes == CAP { "tool" } else { "user" });
+            let text = shown(messages);
+            for line in [
+                "pending update",
+                "and cut this script.",
+                WARNING,
+                "s7 has no saved history",
+                NOTE,
+                GO_ON,
+                CHECK,
+            ] {
+                assert_eq!(text.matches(line).count(), 1, "{line}: {text}");
+            }
+            assert_eq!(text.matches(SHORTENED).count(), usize::from(bytes > CAP));
+        });
+        assert!(world.running().is_empty());
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn a_turn_that_went_on_and_is_cut_again_waits_for_the_person() {
     for how in [End::Kill, End::Stop] {
         let world = World::new().await;

@@ -170,6 +170,46 @@ async fn a_start_refused_for_undecodable_settings_never_shows_their_bytes() {
 }
 
 #[test]
+fn check_and_start_name_each_malformed_fragment_in_order_without_its_contents() {
+    let root = private_directory();
+    let directory = private_directory();
+    let path = directory.path();
+    let mut document = config_document(root.path());
+    document.as_object_mut().unwrap().remove("policiesPath");
+    fs::rename(
+        root.path().join("policies.cedar"),
+        path.join("policies.cedar"),
+    )
+    .unwrap();
+    write_owner_only(
+        &path.join("host.yaml"),
+        &serde_json::to_vec(&document).unwrap(),
+    );
+    write_owner_only(&path.join("b.yaml"), b"strict: \"sentinel-bravo\n");
+    write_owner_only(&path.join("a.yaml"), b"value: sentinel-alpha\nitems: [\n");
+
+    let check = finished(broker().arg("check").arg(path).args(["--output", "json"]));
+    let start = finished(broker().arg("--config").arg(path));
+    for output in [&check, &start] {
+        assert_eq!(output.status.code(), Some(1));
+        for sentinel in ["sentinel-alpha", "sentinel-bravo"] {
+            assert!(!output_text(output).contains(sentinel));
+        }
+    }
+    let mut report: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    let problems: [String; 2] = serde_json::from_value(report["problems"].take()).unwrap();
+    assert!(problems[0].contains("a.yaml, line 3, column 1"));
+    assert!(problems[1].contains("b.yaml, line 2, column 1"));
+    let cause = refused(&start);
+    assert!(cause.ends_with(&problems.join("; ")), "{cause}");
+    for name in ["a.yaml", "b.yaml"] {
+        assert_eq!(output_text(&check).matches(name).count(), 1);
+        assert_eq!(cause.matches(name).count(), 1);
+    }
+}
+
+#[test]
 fn a_collector_that_never_answers_does_not_keep_a_refused_broker_alive() {
     let directory = private_directory();
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();

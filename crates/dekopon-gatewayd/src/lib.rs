@@ -674,10 +674,11 @@ async fn acquire_store(
         .await
         .map_err(task)??;
     let answering = |anchor: &store::AnchorRow| {
-        routes.find(
+        routes.find_destination(
             anchor.transport.as_str(),
             &anchor.conversation,
             &anchor.subject,
+            anchor.comment.as_deref(),
         )
     };
     let mut skipped = 0usize;
