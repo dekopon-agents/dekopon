@@ -148,6 +148,17 @@ impl SubagentSummary {
         fmt::from_fn(move |f| self.write_line(f, turn, limit))
     }
 
+    pub fn offers_pickup(&self, turn: Option<SubagentTurn>, limit: Option<SubagentLimit>) -> bool {
+        match self.report {
+            Some(SubagentReport::Interrupted(_)) => {
+                limit.is_none()
+                    && self.details.unavailable.is_none()
+                    && (self.one_shot.is_none() || self.one_shot == turn)
+            }
+            Some(SubagentReport::Completed(_) | SubagentReport::Unavailable { .. }) | None => false,
+        }
+    }
+
     fn write_line(
         &self,
         f: &mut fmt::Formatter<'_>,
@@ -175,14 +186,13 @@ impl SubagentSummary {
                 SubagentReport::Completed(_) | SubagentReport::Interrupted(_) => None,
             }
         });
-        match (report, unavailable, limit) {
-            (_, Some(reason), _) => write!(f, " · cannot continue: {reason}")?,
-            (SubagentReport::Interrupted(_), None, None) => write!(
+        if let Some(reason) = unavailable {
+            write!(f, " · cannot continue: {reason}")?;
+        } else if self.offers_pickup(turn, limit) {
+            write!(
                 f,
                 r#" · dekopon agent message {id} "..." goes on from here"#
-            )?,
-            (SubagentReport::Interrupted(_), None, Some(_))
-            | (SubagentReport::Completed(_) | SubagentReport::Unavailable { .. }, None, _) => {}
+            )?;
         }
         f.write_str("]")
     }

@@ -617,13 +617,7 @@ impl Histories {
     ) -> Result<bool, serde_json::Error> {
         let mut identity: Identity = serde_json::from_str(identity)?;
         let mut request: HelperRequest = serde_json::from_str(request)?;
-        let mut note = String::new();
-        for id in identity.waiting.drain(..) {
-            note.push_str(&format!(
-                "\nThis script called {id}. Check its work with dekopon agent message {id} \"...\"."
-            ));
-        }
-        request.interrupted(&note);
+        request.interrupted(std::mem::take(&mut identity.waiting));
         let pending = serde_json::from_str::<Vec<String>>(pending)?
             .into_iter()
             .map(Shown::new)
@@ -994,12 +988,12 @@ impl Histories {
                     &[],
                 ),
             }
-            self.record_wait(parent, child, launch.jobs);
+            self.record_wait(&records, parent, child, launch.jobs);
         }
         Ok(attempt)
     }
 
-    fn record_wait(&self, parent: &ParentCall, child: &Subagent, jobs: &Jobs) {
+    fn record_wait(&self, records: &Records, parent: &ParentCall, child: &Subagent, jobs: &Jobs) {
         let id = child.id;
         match parent.origin.caller {
             Caller::Turn => parent.origin.turn.helper(id),
@@ -1009,14 +1003,44 @@ impl Histories {
                 }
             }
             Caller::Subagent(_) | Caller::Job(_) => {
-                if let Some(parent) = parent.origin.parent
-                    && let Some(store) = &self.store
-                    && let Err(StoreFailed) = store.waiting_for_helper(parent, id)
+                let Some(owner) = parent.origin.parent else {
+                    return;
+                };
+                if let Caller::Job(job) = parent.origin.caller
+                    && !live_helper(records, owner)
+                        .is_some_and(|helper| helper.notes.lock().job_child(job, id))
+                {
+                    return;
+                }
+                if let Some(store) = &self.store
+                    && let Err(StoreFailed) = store.waiting_for_helper(owner, id)
                 {
                     child.cancel(CancelledBy::Store);
                 }
             }
         }
+    }
+
+    pub(crate) fn wait_for_jobs(&self, parent: HelperId, jobs: &[dekopon_process::JobId]) {
+        let records = self.records.lock();
+        if let Some(helper) = live_helper(&records, parent)
+            && let Some(store) = &self.store
+        {
+            let children = helper.notes.lock().wait_for_jobs(jobs);
+            for id in children {
+                if let Err(StoreFailed) = store.waiting_for_helper(parent, id) {
+                    helper.cancel(CancelledBy::Store);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn live_helper(records: &Records, id: HelperId) -> Option<Arc<Subagent>> {
+    match &records.get(&id)?.phase {
+        Phase::Live { child, .. } => child.upgrade(),
+        Phase::Ended(_) | Phase::Lost { .. } => None,
     }
 }
 
