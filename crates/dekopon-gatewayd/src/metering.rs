@@ -16,8 +16,8 @@ use dekopon_model::{
     model::{AssistantTurn, ChatModel, CompletionOptions, ContentPart, ModelMessage, ModelTool},
 };
 use dekopon_model_token_governor::{
-    Budget, Call, Clock, Estimate, InputHint, Ledger, MeterSpec, Metering, Sizes, Tokens, Unsaved,
-    Via,
+    Budget, Call, Clock, Estimate, InputHint, Ledger, MeterSpec, Metering, ReloadFailed, Sizes,
+    Tokens, Unsaved, Via,
 };
 use serde::Deserialize;
 use thiserror::Error;
@@ -157,13 +157,13 @@ pub enum MeteringProblem {
     RetiredRestore,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResolvedMetering {
     pub budgets: Vec<ResolvedBudget>,
     pub models: BTreeMap<String, Vec<MeterSpec>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedBudget {
     pub agent: AgentId,
     pub models: Option<BTreeSet<String>>,
@@ -348,6 +348,18 @@ fn spec(
     spec
 }
 
+impl ResolvedMetering {
+    pub(crate) fn reload(&self, metering: &Metering) -> Result<(), ReloadFailed> {
+        metering.reload_limits(
+            self.budgets
+                .iter()
+                .map(|budget| (&budget.agent, budget.meters.as_slice()))
+                .collect(),
+            &self.models,
+        )
+    }
+}
+
 pub(crate) fn build(resolved: &ResolvedMetering, now: Clock) -> Metering {
     let since = now();
     let budgets = resolved
@@ -383,10 +395,16 @@ pub(crate) fn at_boot(
     let (openings, rows) = store.restore_spend(&metering)?;
     metering.restore(&openings, &rows);
     let settling = Arc::clone(&store);
+    let reloading = Arc::clone(&store);
     Ok(metering.with_ledger(Ledger {
         admitted: Box::new(move |call| store.call_admitted(call).map_err(|StoreFailed| Unsaved)),
-        settled: Box::new(move |row, at, tokens| {
-            match settling.call_settled(row, at, tokens) {
+        reload: Box::new(move |change| {
+            reloading
+                .reload_limits(change)
+                .map_err(|StoreFailed| ReloadFailed)
+        }),
+        settled: Box::new(move |settlement| {
+            match settling.call_settled(settlement) {
                 // Logging here would report the same store failure twice.
                 Ok(()) | Err(StoreFailed) => {}
             }

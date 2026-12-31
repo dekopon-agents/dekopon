@@ -595,7 +595,8 @@ async fn an_unsaved_watch_admission_never_sends_or_charges_the_request() {
             durable.deny_writes_for_test(true);
             Ok(RowId(1))
         }),
-        settled: Box::new(move |_, _, tokens| recorded.lock().push(tokens)),
+        reload: Box::new(|_| panic!("unexpected reload")),
+        settled: Box::new(move |settlement| recorded.lock().push(settlement.finish().2)),
     });
     Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(metering);
     run_together(&room, vec![watch]).await;
@@ -1068,7 +1069,10 @@ fn quote_budget(room: &mut Room, limit: u64, admitted: impl Fn(Tokens) + Send + 
             admitted(call.estimate);
             Ok(RowId(1))
         }),
-        settled: Box::new(|_, _, _| {}),
+        reload: Box::new(|_| panic!("unexpected reload")),
+        settled: Box::new(|settlement| {
+            let _settled = settlement.finish();
+        }),
     });
     Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(metering);
 }

@@ -2,7 +2,9 @@ use std::{collections::BTreeSet, fmt, time::Duration};
 
 use dekopon_core::AgentId;
 
-use crate::meter::{Meter, MeterKind, MeterSpec, Opening, Tokens, UnixMillis, Verdict, grouped};
+use crate::meter::{
+    Meter, MeterKind, MeterSpec, Opening, OpeningAt, Tokens, UnixMillis, Verdict, grouped,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BudgetOwner {
@@ -104,12 +106,24 @@ impl Budget {
         })
     }
 
-    pub(crate) fn reload_limits(&mut self, now: UnixMillis, specs: &[MeterSpec]) {
+    pub(crate) fn reload_limits(&mut self, now: UnixMillis, specs: &[MeterSpec]) -> Vec<Opening> {
         if self.meters.iter().map(Meter::spec).eq(specs) {
-            return;
+            return Vec::new();
         }
         for (meter, spec) in self.meters.iter_mut().zip(specs) {
             meter.reload_limits(now, *spec);
+        }
+        if self
+            .meters
+            .iter()
+            .any(|meter| meter.spec().kind() == MeterKind::Credit)
+        {
+            self.meters
+                .iter()
+                .filter_map(|meter| meter.opening(OpeningAt::Reload))
+                .collect()
+        } else {
+            Vec::new()
         }
     }
 
@@ -178,7 +192,7 @@ impl Budget {
         let after = history.iter().map(|(at, _)| at.0.saturating_add(1)).max();
         self.replayed(now, openings, history)
             .iter()
-            .filter_map(|meter| meter.opening(after))
+            .filter_map(|meter| meter.opening(OpeningAt::AfterPruning(after)))
             .collect()
     }
 
