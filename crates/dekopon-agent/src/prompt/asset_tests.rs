@@ -568,13 +568,18 @@ fn crossing_photo_is_named_but_prior_images_stay_in_the_model_request() {
 #[test]
 fn opening_fetch_limit_advice_uses_the_room_number_before_capture() {
     let assets = FixedAssets(vec![text_asset("x")]);
-    let model = ScriptedModel::new([asset_call(1), answer("done")]);
+    let mut skipped = asset_call(1);
+    skipped
+        .tool_calls
+        .push(super::decline_call("decline", json!({})));
+    let model = ScriptedModel::new([skipped, asset_call(1), answer("done")]);
     let mut replays = super::FetchReplays::default();
     let cap = 220;
     let (result, captured) = run_prompt_session(
         &model,
         &RecordingRuntime::new(0),
-        SessionInputs::new("read", limits(2, 2))
+        SessionInputs::new("read", limits(3, 4))
+            .with_decline_offer(super::DeclineOffer::EveryTurn)
             .with_native_asset_bytes(dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES)
             .with_capture_cap(cap)
             .with_assets(&assets)
@@ -585,7 +590,9 @@ fn opening_fetch_limit_advice_uses_the_room_number_before_capture() {
     let mut captured = captured.unwrap();
     let strategy = Default::default();
     replays.renumber(&mut captured, &[(1, 1001)].into(), cap, &strategy);
-    let result = &exchanges(&captured)[0].result;
+    let calls = exchanges(&captured);
+    assert_eq!(calls[0].result.text.text(), super::REQUIRED_REPLY_RESULT);
+    let result = &calls[2].result;
     assert_eq!(result.outcome, Outcome::Refused);
     let expected = super::model_asset_limit_note(1001, 1, 0);
     assert!(expected.len() > cap);

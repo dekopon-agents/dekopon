@@ -120,9 +120,6 @@ impl Arrival for Preview {
 }
 
 pub(super) fn stage_preview(steers: &SessionSteers, late: InboundMessage, by: Subject) -> Shown {
-    if let Some(id) = late.message_id.native_id() {
-        steers.previews.lock().stage(id);
-    }
     let target = if steers.opening.as_deref() == late.message_id.native_id() {
         format!("the opening post ({})", late.message_id)
     } else {
@@ -140,6 +137,13 @@ pub(super) fn stage_preview(steers: &SessionSteers, late: InboundMessage, by: Su
         steers
             .store
             .register_assets(&steers.access, late.assets, Instant::now(), steers.listing);
+    {
+        let mut previews = steers.previews.lock();
+        if let Some(id) = late.message_id.native_id() {
+            previews.stage(id);
+        }
+        previews.files.extend(&registered.arrived);
+    }
     let prompt = PromptFrame {
         inventory: Some(&steers.inventory),
         participant: None,

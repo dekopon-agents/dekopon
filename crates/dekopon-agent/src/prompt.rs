@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     ops::ControlFlow,
     sync::Arc,
@@ -3137,16 +3137,37 @@ pub fn model_asset_limit_note(id: u64, bytes: usize, remaining: usize) -> String
 }
 
 #[derive(Default)]
-pub struct FetchReplays(BTreeMap<u64, FetchAdvice>);
+pub struct FetchReplays {
+    successes: BTreeMap<u64, FetchAdvice>,
+    refusals: BTreeMap<u64, VecDeque<String>>,
+}
 
 enum FetchAdvice {
     Media,
     Preview(Box<dekopon_shell::limits::AssetPreview>),
 }
 
+impl CapturedTurn {
+    pub fn withhold_fetches(&mut self, files: &BTreeSet<u64>) {
+        if files.is_empty() {
+            return;
+        }
+        self.original.retain(|item| {
+            if let Item::Exchange(exchange) = item
+                && exchange.call.tool == crate::memory::Tool::FetchChatAsset
+                && let Ok(id) = asset_argument(ASSET_TOOL_NAME, exchange.call.arguments.text())
+                && files.contains(&id)
+            {
+                return false;
+            }
+            true
+        });
+    }
+}
+
 impl FetchReplays {
     pub fn renumber(
-        &self,
+        mut self,
         captured: &mut CapturedTurn,
         ids: &std::collections::HashMap<u64, u64>,
         cap: usize,
@@ -3162,16 +3183,24 @@ impl FetchReplays {
             {
                 exchange.call.arguments = Kept::new(&json!({"id": id}).to_string(), usize::MAX);
                 let text = match exchange.result.outcome {
-                    RecordedOutcome::Exit(0) => match self.0.get(&old) {
+                    RecordedOutcome::Exit(0) => match self.successes.get(&old) {
                         Some(FetchAdvice::Media) => {
                             dekopon_model::model::history::refetch_notice(id)
                         }
                         Some(FetchAdvice::Preview(preview)) => preview.render(id),
                         None => continue,
                     },
-                    RecordedOutcome::Refused
-                    | RecordedOutcome::Failed
-                    | RecordedOutcome::Exit(_) => continue,
+                    RecordedOutcome::Refused => {
+                        let Some(reason) = self.refusals.get_mut(&old).and_then(|attempts| {
+                            attempts.pop_front_if(|reason| {
+                                Kept::tool_result(reason, cap, strategy) == exchange.result.text
+                            })
+                        }) else {
+                            continue;
+                        };
+                        reason.replace(&format!("chat-asset:{old}"), &format!("chat-asset:{id}"))
+                    }
+                    RecordedOutcome::Failed | RecordedOutcome::Exit(_) => continue,
                 };
                 exchange.result.text = Kept::tool_result(&text, cap, strategy);
             }
@@ -3221,11 +3250,21 @@ fn fetch_asset_into(
     let carried = pin_carried(messages, pending_media);
     let fetched = source.fetch(id);
     drop(carried);
+    let refuse = |reason: String, replays: Option<&mut FetchReplays>| {
+        asset_refused(span, id, &reason);
+        if let Some(replays) = replays {
+            replays
+                .refusals
+                .entry(id)
+                .or_default()
+                .push_back(reason.clone());
+        }
+        ModelMessage::tool(call.id.clone(), reason)
+    };
     let asset = match fetched {
         Ok(asset) => asset,
         Err(reason) => {
-            asset_refused(span, id, &reason);
-            messages.push(ModelMessage::tool(call.id.clone(), reason));
+            messages.push(refuse(reason, replays));
             return Ok(AssetResult::Text(RecordedOutcome::Refused));
         }
     };
@@ -3250,8 +3289,7 @@ fn fetch_asset_into(
         dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES.saturating_sub(asset_bytes.total);
     if bytes > remaining {
         let reason = model_asset_limit_note(id, bytes, remaining);
-        asset_refused(span, id, &reason);
-        messages.push(ModelMessage::tool(call.id.clone(), reason));
+        messages.push(refuse(reason, replays));
         return Ok(AssetResult::OverLimit);
     }
     asset_bytes.total += bytes;
@@ -3274,14 +3312,14 @@ fn fetch_asset_into(
     if let Some(text) = text {
         if let (Some(replays), Some(preview)) = (replays, preview) {
             replays
-                .0
+                .successes
                 .insert(id, FetchAdvice::Preview(Box::new(preview)));
         }
         messages.push(ModelMessage::tool(call.id.clone(), text));
         return Ok(AssetResult::Text(RecordedOutcome::Exit(0)));
     }
     if let Some(replays) = replays {
-        replays.0.insert(id, FetchAdvice::Media);
+        replays.successes.insert(id, FetchAdvice::Media);
     }
     messages.push(ModelMessage::tool(
         call.id.clone(),

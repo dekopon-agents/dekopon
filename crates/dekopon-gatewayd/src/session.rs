@@ -4299,8 +4299,14 @@ impl SessionSteers {
             .native_id()
             .zip(steer.slack_room_text.as_ref())
             .map(|(id, room)| {
-                if room.preview_visible(&prompt) {
-                    self.previews.lock().stage(id);
+                if let crate::transport::SlackRoomText::WithPreview { uploads, .. } = room {
+                    let mut previews = self.previews.lock();
+                    previews
+                        .files
+                        .extend(registered.arrived.iter().skip(*uploads));
+                    if room.preview_visible(&prompt) {
+                        previews.stage(id);
+                    }
                 }
                 let post = (
                     id.to_owned(),
@@ -5874,6 +5880,9 @@ async fn session_turn(
         if let Some(crate::transport::SlackRoomText::WithPreview { uploads, .. }) =
             &message.slack_room_text
         {
+            opening_previews
+                .files
+                .extend(registered.arrived.iter().skip(*uploads));
             deferred.opening_files.truncate(*uploads);
         }
     }
@@ -6990,6 +6999,7 @@ async fn session_turn(
                         &mut steers.raw_texts.lock(),
                         deferred.memories.as_deref(),
                     );
+                    turn.withhold_fetches(&previews.files);
                     retain_completed_work(&mut turn, ToolReasoning::Drop);
                     deferred.opening = Some((turn, fetch_replays));
                 }

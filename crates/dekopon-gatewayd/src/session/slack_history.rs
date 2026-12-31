@@ -161,6 +161,7 @@ impl Posts {
 pub(super) struct Previews {
     staged: Vec<String>,
     sent: BTreeSet<String>,
+    pub(super) files: BTreeSet<u64>,
 }
 
 impl Previews {
