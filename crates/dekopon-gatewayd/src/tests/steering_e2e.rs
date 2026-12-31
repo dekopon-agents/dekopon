@@ -6,7 +6,7 @@ use crate::{
 use dekopon_test_support::Record;
 use tracing::instrument::WithSubscriber as _;
 
-pub(super) const KEPT: &str = "[gateway: The reply you just finished will be sent, with what you write next below it. Don't repeat it; answer only the new input. If the new input cancels that reply, call drop_unsent_reply and it won't be sent.]";
+pub(super) const KEPT: &str = "[gateway: The text you just finished will be sent, with what you write next below it. Don't repeat it. Answer only the new input. If the new input cancels that text, call drop_unsent_reply and it won't be sent.]";
 pub(super) const WITHHELD: &str = "[gateway: The reply or question you just wrote has not been sent, because new input arrived first. Only the one you finish with will be. If what you wrote is still wanted, give it again in full. If the new input cancels it, leave it out.]";
 
 async fn finish_run(task: tokio::task::JoinHandle<()>) {
