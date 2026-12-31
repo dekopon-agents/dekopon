@@ -463,7 +463,7 @@ fn an_asset_note_numbers_what_the_model_cannot_fetch() {
             vec![pending("clip.mp4", "video/mp4", 1024)],
             asset::NativeInputs::ALL,
             false,
-            &["video (video/mp4, 1 KB)", "chat-asset:"][..],
+            &["chat-asset:1 — clip.mp4 (video/mp4, 1 KB)"][..],
             &["fetch_chat_asset"][..],
         ),
     ] {
