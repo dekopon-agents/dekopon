@@ -226,7 +226,7 @@ fn cancelling_a_leased_digest_prevents_a_late_probe_from_resurrecting_it() {
 fn personal_subscription_space_watch_and_digest_rows_restore_distinctly() {
     let directory = temporary();
     let store = store(directory.path());
-    let now = SystemTime::now();
+    let now = crate::store::CameDue::at(SystemTime::now()).time();
     let person = Anchor::from_inbound(&wakes::slack_message("legacy"), &journal_route()).unwrap();
     let personal = store
         .register(

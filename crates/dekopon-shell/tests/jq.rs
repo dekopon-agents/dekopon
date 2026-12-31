@@ -455,6 +455,45 @@ fn deletions_use_each_calls_original_positions_like_jq_1_7() {
 }
 
 #[test]
+fn deletions_keep_unfinished_rows_when_the_oldest_is_done() {
+    let queue = json!([
+        {"id":1,"done":true},
+        {"id":2,"done":false},
+        {"id":3,"done":true},
+        {"id":4,"done":false}
+    ]);
+    for source in [
+        "del(.[:1],(.[]|select(.done)))",
+        "del((.[]|select(.done)),.[:1])",
+        "(.[:1],(.[]|select(.done))) |= empty",
+    ] {
+        assert_filter(
+            source,
+            queue.clone(),
+            json!([{"id":2,"done":false},{"id":4,"done":false}]),
+        );
+    }
+}
+
+#[test]
+fn deletions_remove_overlapping_positions_once_per_call_like_jq_1_7() {
+    for (source, expected) in [
+        ("del(.[:2],.[1])", json!([3, 4, 5])),
+        (r#"delpaths([[{"start":0,"end":2}],[1]])"#, json!([3, 4, 5])),
+        ("del(.[0:3],.[2:4])", json!([5])),
+        ("del(.[0:2],.[2:4])", json!([5])),
+        ("del(.[:2]) | del(.[1])", json!([3, 5])),
+    ] {
+        assert_filter(source, json!([1, 2, 3, 4, 5]), expected);
+    }
+    assert_filter(
+        r#"delpaths([["rows",{"start":0,"end":2}],["rows",1],["missing",{"start":0,"end":2}]])"#,
+        json!({"rows":[1,2,3,4,5]}),
+        json!({"rows":[3,4,5]}),
+    );
+}
+
+#[test]
 fn deletions_resolve_disjoint_slices_and_indices_together() {
     for (source, expected) in [
         ("del(.[2],.[:1])", json!([2, 4, 5])),
