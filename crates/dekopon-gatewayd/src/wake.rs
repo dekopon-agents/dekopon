@@ -126,7 +126,11 @@ pub(crate) enum WakeOperation {
     Expired,
     Failed,
     Closed,
-    Cancelled,
+    Cancelled(CancelledWake),
+    Ended(&'static str),
+    Waiting,
+    Triggered(&'static str),
+    Started,
 }
 
 impl WakeOperation {
@@ -138,7 +142,11 @@ impl WakeOperation {
             Self::Expired => "expired",
             Self::Failed => "failed",
             Self::Closed => "closed",
-            Self::Cancelled => "cancelled",
+            Self::Cancelled(_) => "cancelled",
+            Self::Ended(_) => "ended",
+            Self::Waiting => "waiting",
+            Self::Triggered(_) => "triggered",
+            Self::Started => "started",
         }
     }
 }

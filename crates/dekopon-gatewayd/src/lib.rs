@@ -708,6 +708,7 @@ async fn acquire_store_for(
                 dekopon_core::warn_event!(
                     event: "gateway_wake_restore_skipped",
                     class: "no-route",
+                    wake.schedule.trace_id = row.anchor.scheduled_in.map(|p| tracing::field::display(p.trace())),
                     wake.id = %row.id
                 );
                 None
