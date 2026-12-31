@@ -2828,8 +2828,12 @@ impl AssetStore {
                     retention.miss(id, row.asset.size.unwrap_or_default() as usize, "disabled");
                     return Err(BlobError::Disabled);
                 }
-                match &mut row.state {
-                    Attachment::Resident(digest) => retention.pin(digest, recency).map(Some),
+                match &row.state {
+                    Attachment::Resident(digest) => {
+                        let digest = digest.clone();
+                        drop(entries);
+                        retention.pin(&digest, recency).map(Some)
+                    }
                     Attachment::Registered | Attachment::Downloading(_) => Ok(None),
                     Attachment::NotStored(reason) => {
                         let error = match reason {
@@ -4874,6 +4878,51 @@ pub(crate) mod retention_tests {
         );
         assert_eq!(store.retention.lock().bytes, 3);
         assert_eq!(std::fs::read_dir(path.join("blobs")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn another_chat_can_take_its_delivery_notice_during_a_resident_pin() {
+        use std::sync::mpsc::sync_channel;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = AssetStore::with_retention(8, Duration::from_secs(3600), 3)
+            .with_storage(directory.path())
+            .unwrap();
+        let first = access("pin");
+        let second = access("notice");
+        let id = register(&store, &first);
+        drop(store.admit(&first, id, b"aaa").unwrap());
+        register(&store, &second);
+        let notice = UndeliveredFiles {
+            failed: vec!["report.txt".into()],
+            unconfirmed: vec![],
+        };
+        store.keep_undelivered_files(&second, notice.clone());
+
+        std::thread::scope(|scope| {
+            let (paused, ready) = sync_channel(1);
+            let (release, resume) = sync_channel(1);
+            store.retention.lock().before_recency_save = Some((paused, resume));
+            let pin = scope.spawn(|| store.pin(&first, id, Recency::Touch));
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+
+            let (send, received) = sync_channel(1);
+            let store = &store;
+            let reader = scope.spawn(move || {
+                let taken = store.take_undelivered_files(&second);
+                let again = store.take_undelivered_files(&second);
+                send.send((taken, again)).unwrap();
+            });
+            let result = received.recv_timeout(Duration::from_secs(3));
+            release.send(()).unwrap();
+            reader.join().unwrap();
+            let blob = pin.join().unwrap().unwrap().unwrap();
+            assert_eq!(blob.read().unwrap(), b"aaa");
+            assert_eq!(
+                result.expect("notice waited for the pin"),
+                (Some(notice), None)
+            );
+        });
     }
 
     #[test]
