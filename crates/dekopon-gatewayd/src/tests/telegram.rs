@@ -1,5 +1,58 @@
 use super::*;
 
+#[tokio::test]
+async fn a_refused_telegram_token_ends_startup_or_polling_without_reconnecting() {
+    for status in [401, 404] {
+        for (body, expected) in [
+            ("", None),
+            ("private detail", None),
+            (
+                r#"{"error_code":12345,"description":"private detail"}"#,
+                Some(12345),
+            ),
+        ] {
+            for connected in [false, true] {
+                let http = spawn_raw_http_mock(move |path| {
+                    if connected && path.ends_with("/getMe") {
+                        return (
+                            200,
+                            "application/json",
+                            telegram_handler(vec![])(path, "").to_string().into_bytes(),
+                        );
+                    }
+                    (status, "application/json", body.into())
+                });
+                let mut transport = crate::transport::recovery::RecoveringTransport::new(Box::new(
+                    telegram(&http.base),
+                ));
+                let error = tokio::time::timeout(Duration::from_secs(5), async {
+                    if connected {
+                        transport.connect().await.expect("getMe succeeds");
+                        transport.next().await.expect_err("getUpdates is refused")
+                    } else {
+                        transport.connect().await.expect_err("getMe is refused")
+                    }
+                })
+                .await
+                .expect("a refused token is final");
+                assert!(
+                    matches!(error, TransportError::LoginRefused { status: actual, service_code }
+                    if actual == status && service_code == expected),
+                    "{error:?}"
+                );
+                assert!(error.to_string().contains(&format!("HTTP {status}")));
+                assert!(!dekopon_core::error_chain(&error).contains("private detail"));
+                let calls = http.calls();
+                assert_eq!(calls.len(), if connected { 2 } else { 1 });
+                assert!(calls[0].0.ends_with("/getMe"));
+                if connected {
+                    assert!(calls[1].0.contains("/getUpdates?"));
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn telegram_group_messages_for_another_bot_neither_start_nor_stop_a_turn() {
     let group = |id, text| telegram_chat_message(-42, "supergroup", 7, false, id, text);

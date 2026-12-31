@@ -1508,6 +1508,14 @@ pub enum TransportError {
     RestCooldown,
     #[error("The chat service asked for a pause that is still running, so the call was not sent")]
     ProgressCooldown,
+    #[error(
+        "chat service refused login (HTTP {status}{})",
+        service_code.map_or_else(String::new, |code| format!(", service code {code}"))
+    )]
+    LoginRefused {
+        status: u16,
+        service_code: Option<i64>,
+    },
     #[error("chat service refused a reply (HTTP {status}, service code {service_code:?})")]
     ReplyRefused {
         status: u16,
@@ -1590,6 +1598,7 @@ impl TransportError {
             Self::MediaUpload(_)
             | Self::Misaddressed
             | Self::Service { .. }
+            | Self::LoginRefused { .. }
             | Self::RestCooldown
             | Self::ProgressCooldown
             | Self::Closed
@@ -1626,9 +1635,10 @@ impl TransportError {
             Self::EmptyCredential { .. } => "empty-credential",
             Self::NonUtf8Credential { .. } => "non-utf8-credential",
             Self::Request(_) => "request",
-            Self::Service { .. } | Self::ReplyRefused { .. } | Self::SessionStartLimit { .. } => {
-                "service"
-            }
+            Self::Service { .. }
+            | Self::LoginRefused { .. }
+            | Self::ReplyRefused { .. }
+            | Self::SessionStartLimit { .. } => "service",
             Self::RestCooldown => "rest-cooldown",
             Self::ProgressCooldown => "progress-cooldown",
             Self::AssetTooLarge { .. } => "asset-too-large",

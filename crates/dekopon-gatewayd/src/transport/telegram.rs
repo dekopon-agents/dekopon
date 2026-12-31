@@ -83,20 +83,27 @@ impl TelegramTransport {
         self.poll().await
     }
 
+    async fn read(&self, url: String) -> Result<Value, TransportError> {
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(super::request_failed)?;
+        // Telegram answers 401 to a revoked token and 404 to a malformed one.
+        if matches!(response.status().as_u16(), 401 | 404) {
+            return Err(super::recovery::login_refused(response, "error_code").await);
+        }
+        decode(response).await
+    }
+
     async fn poll(&mut self) -> Result<(), TransportError> {
         let url = format!(
             "{}?timeout={POLL_SECONDS}&offset={}",
             self.driver.url("getUpdates"),
             self.offset
         );
-        let body = decode(
-            self.http
-                .get(url)
-                .send()
-                .await
-                .map_err(super::request_failed)?,
-        )
-        .await?;
+        let body = self.read(url).await?;
         let updates = body["result"]
             .as_array()
             .ok_or(TransportError::Response)?
@@ -270,14 +277,7 @@ impl ChatTransport for TelegramTransport {
 
     fn connect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
         Box::pin(async move {
-            let body = decode(
-                self.http
-                    .get(self.driver.url("getMe"))
-                    .send()
-                    .await
-                    .map_err(super::request_failed)?,
-            )
-            .await?;
+            let body = self.read(self.driver.url("getMe")).await?;
             let handle = body["result"]["username"]
                 .as_str()
                 .ok_or(TransportError::Response)?
@@ -290,11 +290,7 @@ impl ChatTransport for TelegramTransport {
     }
 
     fn retryable(&self, error: &TransportError) -> bool {
-        // Telegram answers 401 to a revoked token and 404 to a malformed one.
-        !matches!(
-            error,
-            TransportError::Service { code } if matches!(code.as_str(), "http-401" | "http-404")
-        )
+        !matches!(error, TransportError::LoginRefused { .. })
     }
 
     fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {

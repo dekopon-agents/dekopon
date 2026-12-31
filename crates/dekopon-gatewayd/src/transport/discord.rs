@@ -405,6 +405,9 @@ impl DiscordTransport {
             .send()
             .await
             .map_err(super::request_failed)?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            return Err(super::recovery::login_refused(response, "code").await);
+        }
         let body = decode(response).await?;
         let gateway = body["url"].as_str().ok_or(TransportError::Response)?;
         let gateway = gateway_url(gateway, self.endpoint == DISCORD_ENDPOINT)?;
@@ -2669,17 +2672,16 @@ pub(super) fn snowflake(value: &str) -> Option<u64> {
 }
 
 fn is_fatal(error: &TransportError) -> bool {
-    matches!(error, TransportError::DisallowedIntents)
-        || matches!(
-            error,
-            TransportError::Service { code }
-                if code == "http-401"
-                    || code == "http-403"
-                    || code
-                        .strip_prefix("gateway-close-")
-                        .and_then(|code| code.parse::<u16>().ok())
-                        .is_some_and(|code| FATAL_GATEWAY_CLOSE_CODES.contains(&code))
-        )
+    matches!(
+        error,
+        TransportError::DisallowedIntents | TransportError::LoginRefused { .. }
+    ) || matches!(
+        error,
+        TransportError::Service { code }
+            if code.strip_prefix("gateway-close-")
+                .and_then(|code| code.parse::<u16>().ok())
+                .is_some_and(|code| FATAL_GATEWAY_CLOSE_CODES.contains(&code))
+    )
 }
 
 fn gateway_url(raw: &str, production: bool) -> Result<String, TransportError> {
@@ -2953,9 +2955,6 @@ mod unit_tests {
         assert!(!is_fatal(&TransportError::Service {
             code: "gateway-close-4009".into(),
         }));
-        for code in ["http-401", "http-403"] {
-            assert!(is_fatal(&TransportError::Service { code: code.into() }));
-        }
     }
 
     #[tokio::test(start_paused = true)]
