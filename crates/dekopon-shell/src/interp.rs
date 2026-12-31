@@ -1426,8 +1426,8 @@ impl<'a> Evaluator<'a> {
         self.flush_shared_stderr()
     }
 
-    fn shared_stderr(&mut self) -> Option<&mut StderrCapture> {
-        let capture = self.stderr_capture.last_mut()?;
+    fn shared_stderr(&self) -> Option<&StderrCapture> {
+        let capture = self.stderr_capture.last()?;
         match capture.flush {
             Flush::OnClose | Flush::BeforeNextCommand { .. } => None,
             Flush::WithStdout { depth } => (depth == self.captures.len()).then_some(capture),
