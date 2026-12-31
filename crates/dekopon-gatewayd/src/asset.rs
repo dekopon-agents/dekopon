@@ -4682,6 +4682,31 @@ pub(crate) mod retention_tests {
     }
 
     #[tokio::test]
+    async fn a_published_removal_is_not_refused_when_the_directory_cannot_sync() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let world = Journaled::new();
+        let owner = access("drafts");
+        let id = register(&world.store, &owner);
+        let mut inventory = world.store.inventory(&owner);
+        let turn = session(Arc::new(world.store), owner.clone());
+        let directory = world.directory.path().join("assets");
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let removal = turn.remove(id);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let reopened = AssetStore::new(1, Duration::ZERO)
+            .with_storage(&directory)
+            .unwrap();
+        reopened
+            .retention
+            .lock()
+            .exclude_removed(&owner.key.conversation.journal_stem(), &mut inventory);
+        assert!(inventory.is_empty());
+        removal.unwrap();
+        assert!(turn.store.inventory(&owner).is_empty());
+    }
+
+    #[tokio::test]
     async fn a_helper_removal_survives_a_stale_inventory_saved_after_it() {
         let world = Journaled::new();
         let owner = access("parent");

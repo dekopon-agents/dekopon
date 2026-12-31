@@ -1215,6 +1215,28 @@ impl World {
         message
     }
 
+    fn journal(&self) -> crate::memory::journal::Journal {
+        crate::memory::journal::Journal::open(
+            &self.directory.path().join("journal"),
+            Duration::from_secs(3600),
+        )
+        .unwrap()
+    }
+
+    fn assert_index_removal(&self, stem: &str, id: u64) {
+        let index: Value = serde_json::from_reader(
+            fs::File::open(self.directory.path().join("assets/index.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            index["removed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|file| file["stem"] == stem && file["id"] == id)
+        );
+    }
+
     fn downloads(&self) -> Vec<String> {
         self.see(|chats| {
             chats
@@ -1296,8 +1318,80 @@ async fn cut_after_removal(removed: u64, kept: u64, forget: bool) {
     assert!(live.contains(&survivor) && !live.contains(&gone), "{live}");
     assert_eq!(world.downloads(), [format!("row{removed}")]);
     first.end().await;
-    drop(world.broker.recorded());
+    check_removal_restarts(world, thread, removed, kept, forget).await;
+}
 
+#[tokio::test]
+async fn an_upload_imported_and_removed_in_one_script_keeps_its_number_retired() {
+    dekopon_test_support::supply_worker();
+    let mut world = World::granted(Grant::Assets).await;
+    let first = world.begin(End::Kill).await;
+    let root = world.draft(None, "row1");
+    world.say(&root);
+    world.answers(1).await;
+    let thread = Some(ts(&root));
+    let mut reply = world.draft(thread, "row2");
+    reply["files"][0]["id"] = json!("F0002");
+    world.post(&reply);
+    world.see(|chats| {
+        chats.scripted.extend([
+            script_call(&format!(
+                "chat slack import {} F0002; asset cat chat-asset:2; asset rm chat-asset:2; asset ls",
+                ts(&reply)
+            )),
+            script_call(CUT),
+        ]);
+    });
+    world.say(&said(DIRECT, thread, ASKER, "remove the obsolete draft"));
+    world.asleep(3).await;
+    let live = world.last_tool();
+    assert!(live.contains("row2"), "{live}");
+    let mut output = live.lines();
+    assert_eq!(
+        serde_json::from_str::<Value>(output.next().unwrap()).unwrap(),
+        json!({"asset": "chat-asset:2"})
+    );
+    assert_eq!(output.next(), Some("row2"));
+    assert_eq!(
+        serde_json::from_str::<Value>(output.next().unwrap()).unwrap(),
+        json!({"removed": "chat-asset:2"})
+    );
+    assert!(
+        live.contains("chat-asset:1 — draft.csv") && !live.contains("chat-asset:2 — draft.csv"),
+        "{live}"
+    );
+    assert_eq!(world.downloads(), ["row2"]);
+    first.end().await;
+    world.assert_commands(&["slack", "cat", "rm", "ls"]);
+    let lines = world.lines();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line["item"]["exchange"]["result"]["text"]["text"] == live)
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter_map(|line| line.get("file"))
+            .map(|file| file["id"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    let stem = lines[0]["turn"]["history"]["stem"].as_str().unwrap();
+    world.assert_index_removal(stem, 2);
+    check_removal_restarts(world, thread, 2, 1, false).await;
+}
+
+async fn check_removal_restarts(
+    mut world: World,
+    thread: Option<&str>,
+    removed: u64,
+    kept: u64,
+    forget: bool,
+) {
+    drop(world.broker.recorded());
+    let survivor = format!("chat-asset:{kept} — draft.csv");
+    let gone = format!("chat-asset:{removed} — draft.csv");
     let lines = world.lines();
     let stem = lines[0]["turn"]["history"]["stem"].as_str().unwrap();
     for restart in 1..=2 {
@@ -1333,23 +1427,22 @@ async fn cut_after_removal(removed: u64, kept: u64, forget: bool) {
         );
         world.assert_commands(&["ls", "cat"]);
         gateway.stop().await;
+        let history = world
+            .journal()
+            .record_snapshot(stem, true)
+            .unwrap()
+            .unwrap();
+        let recovered = &history.records[usize::from(!forget)].header;
+        assert_eq!(
+            recovered
+                .assets
+                .iter()
+                .map(|file| file.id)
+                .collect::<Vec<_>>(),
+            [kept]
+        );
+        assert_eq!(recovered.next_asset_id, 3);
     }
-    let journal = crate::memory::journal::Journal::open(
-        &world.directory.path().join("journal"),
-        Duration::from_secs(3600),
-    )
-    .unwrap();
-    let history = journal.record_snapshot(stem, true).unwrap().unwrap();
-    let recovered = &history.records[usize::from(!forget)].header;
-    assert_eq!(
-        recovered
-            .assets
-            .iter()
-            .map(|file| file.id)
-            .collect::<Vec<_>>(),
-        [kept]
-    );
-    assert_eq!(recovered.next_asset_id, 3);
 }
 
 #[tokio::test]
@@ -2404,15 +2497,28 @@ async fn a_second_restart_reoffers_the_cut_report_in_a_shared_chat() {
 #[tokio::test]
 async fn a_job_removal_outlives_its_starting_turn_and_a_cut_report() {
     dekopon_test_support::supply_worker();
-    for (channel, id) in [(DIRECT, 1), (ROOM, crate::asset::FIRST_ROOM_ASSET_ID)] {
+    for (channel, id, forget) in [
+        (DIRECT, 1, false),
+        (ROOM, crate::asset::FIRST_ROOM_ASSET_ID, false),
+        (DIRECT, 1, true),
+    ] {
         let mut world = World::granted(Grant::Assets).await;
+        if forget {
+            world.config["routes"][SLACK_FOLDER]["memory"]["forgetting"] = json!("on");
+        }
         let first = world.begin(End::Kill).await;
         world.see(|chats| {
             chats.scripted.extend([
                 script_call(&format!("build && asset rm chat-asset:{id} &")),
                 answer("started"),
                 script_call("asset ls"),
-                script_call(CUT),
+                if forget {
+                    script_call(&format!(
+                        "record find draft; record forget --topic draft 1; {CUT}"
+                    ))
+                } else {
+                    script_call(CUT)
+                },
             ]);
         });
         let mut draft = world.draft(None, "gone");
@@ -2441,6 +2547,27 @@ async fn a_job_removal_outlives_its_starting_turn_and_a_cut_report() {
         );
         assert_eq!(world.downloads(), ["gone"]);
         first.end().await;
+        let lines: Vec<Value> = world
+            .written()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let stem = lines
+            .iter()
+            .find_map(|line| line["turn"]["history"]["stem"].as_str())
+            .unwrap();
+        if forget {
+            assert!(lines.contains(&json!("forgot")));
+            assert!(lines.iter().all(|line| line.get("file").is_none()));
+            assert!(
+                world
+                    .journal()
+                    .record_snapshot(stem, true)
+                    .unwrap()
+                    .is_none()
+            );
+            world.assert_index_removal(stem, id);
+        }
         drop(world.broker.recorded());
 
         world.see(|chats| {
@@ -2461,6 +2588,14 @@ async fn a_job_removal_outlives_its_starting_turn_and_a_cut_report() {
         assert_eq!(world.downloads(), ["gone"]);
         world.assert_commands(&["ls"]);
         second.stop().await;
+        let history = world
+            .journal()
+            .record_snapshot(stem, true)
+            .unwrap()
+            .unwrap();
+        let recovered = &history.records[usize::from(!forget)].header;
+        assert!(recovered.assets.is_empty());
+        assert_eq!(recovered.next_asset_id, id + 1);
     }
 }
 

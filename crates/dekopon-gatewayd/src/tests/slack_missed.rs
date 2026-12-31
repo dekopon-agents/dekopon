@@ -170,10 +170,11 @@ impl Chats {
             return json!({"ok": false, "error": "thread_not_found"});
         };
         let oldest = query.get("oldest").map_or("", String::as_str);
+        let inclusive = query.get("inclusive").is_some_and(|value| value == "true");
         let mut rows: Vec<Value> = self
             .replies(channel, root)
             .into_iter()
-            .filter(|reply| ts(reply) > oldest)
+            .filter(|reply| ts(reply) > oldest || (inclusive && ts(reply) == oldest))
             .map(|reply| self.row(reply))
             .collect();
         rows.sort_by(|left, right| ts(left).cmp(ts(right)));
@@ -522,6 +523,7 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
                                 capability("asset.ls"),
                                 capability("asset.rm"),
                                 capability("asset.cat"),
+                                capability("chat.slack.asset.import"),
                             ],
                             Grant::Follow => vec![capability(STAY)],
                             Grant::Repeat => vec![
@@ -540,7 +542,7 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
                         },
                         match grant {
                             Grant::Nothing | Grant::Repeat => Vec::new(),
-                            Grant::Assets => vec!["asset".to_owned()],
+                            Grant::Assets => vec!["asset".to_owned(), "chat".to_owned()],
                             Grant::Follow => vec!["follow".to_owned()],
                             Grant::PicturesOnly => vec!["gpt-image".to_owned()],
                             Grant::PicturesWithPost => {
@@ -591,6 +593,18 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
                 ..
             } if grant == Grant::Assets && word == "asset" => {
                 slack.asset_command(argv, assets, descriptors, *streams)
+            }
+            BrokerRequest::Run { word, argv, .. } if grant == Grant::Assets && word == "chat" => {
+                use dekopon_broker_protocol::Arg::Text;
+                let [Text(service), Text(action), Text(timestamp), Text(file)] = argv.as_slice()
+                else {
+                    panic!("unexpected chat command {argv:?}");
+                };
+                assert_eq!((service.as_str(), action.as_str()), ("slack", "import"));
+                invoked(
+                    "chat.slack.asset.import",
+                    json!({"message_ts": timestamp, "file_id": file}),
+                )
             }
             BrokerRequest::Run { word, .. }
                 if grant == Grant::PicturesWithPost && word == "chat" =>
