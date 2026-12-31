@@ -1370,12 +1370,54 @@ async fn four_slack_posts_are_remembered_with_or_without_a_final_answer() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_declined_reply_keeps_the_post_and_its_attachment_when_the_journal_reopens() {
+    let mut repeated = decline_reply();
+    repeated.content = Some("update".into());
+    for decline in [decline_reply(), repeated] {
+        assert_eq!(
+            reopen_after_decline(true, decline).await,
+            ["", "tool", "update\n[attached chat-asset:1]"]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decline_without_a_post_leaves_no_assistant_text_when_the_journal_reopens() {
+    let mut decline = decline_reply();
+    decline.content = Some("update".into());
+    assert!(reopen_after_decline(false, decline).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decline_beside_a_drop_keeps_the_tool_exchange_without_the_unsent_text() {
+    let mut decline = decline_reply();
+    decline.content = Some("update".into());
+    let drop = tool_call(
+        "drop",
+        dekopon_agent::prompt::DROP_REPLY_TOOL_NAME,
+        json!({}),
+    );
+    decline.tool_calls.extend(drop.tool_calls);
+    assert_eq!(
+        reopen_after_decline(true, decline).await,
+        ["", "tool", "", "tool", "update\n[attached chat-asset:1]"]
+    );
+}
+
+async fn reopen_after_decline(post: bool, decline: AssistantTurn) -> Vec<String> {
     let directory = temporary();
     let journal = temporary();
-    let (responses, script) =
-        super::posts::photo_post(dekopon_agent::attachment::PostService::Slack, 1);
+    let mut turns = Vec::new();
+    let responses = if post {
+        let (responses, script) =
+            super::posts::photo_post(dekopon_agent::attachment::PostService::Slack, 1);
+        turns.push(script_call(&script));
+        responses
+    } else {
+        vec![plain_response(post_listing())]
+    };
     let (broker, _) = stub_broker_assets(directory.path(), responses).await;
-    let model = ModelScript::new([script_call(&script), decline_reply()]);
+    turns.push(decline);
+    let model = ModelScript::new(turns);
     let service = SlackStandIn::start(None);
     let driver = slack(&service.mock.base).driver();
     run_session(
@@ -1386,8 +1428,10 @@ async fn a_declined_reply_keeps_the_post_and_its_attachment_when_the_journal_reo
     )
     .await;
     let shares = service.completions();
-    assert_eq!(shares.len(), 1);
-    assert_eq!(shares[0]["initial_comment"], "update");
+    assert_eq!(shares.len(), usize::from(post));
+    if post {
+        assert_eq!(shares[0]["initial_comment"], "update");
+    }
     assert!(posted_texts(&service).is_empty());
 
     let restarted = temporary();
@@ -1402,12 +1446,27 @@ async fn a_declined_reply_keeps_the_post_and_its_attachment_when_the_journal_reo
         driver,
     )
     .await;
-    let replies: Vec<_> = model
-        .prompt(0)
+    let prompt = model.prompt(0);
+    assert!(
+        prompt
+            .iter()
+            .any(|(role, text)| role == "user" && text.contains("Send the photo"))
+    );
+    if post {
+        assert!(
+            prompt
+                .iter()
+                .any(|(role, text)| role == "tool" && text.contains("Slack confirmed the post"))
+        );
+    }
+    prompt
         .into_iter()
-        .filter_map(|(role, text)| (role == "assistant" && !text.is_empty()).then_some(text))
-        .collect();
-    assert_eq!(replies, ["update\n[attached chat-asset:1]"]);
+        .filter_map(|(role, text)| match role.as_str() {
+            "assistant" => Some(text),
+            "tool" => Some("tool".into()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]

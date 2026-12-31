@@ -7084,6 +7084,7 @@ async fn session_turn(
         &outcome,
         Ok(outcome) if outcome.disposition == ReplyDisposition::Suppress
     ) {
+        use dekopon_agent::memory::Item;
         if is_digest && let MessageId::Wake { id, .. } = &message.message_id {
             crate::wake::record_digest(*id, crate::wake::WakeOperation::Declined, Some("model"));
         }
@@ -7099,6 +7100,15 @@ async fn session_turn(
         let posts = progress.posted_text();
         let said = posts.clone();
         running::in_file(move || file.over(true, said, None)).await;
+        let mut captured = captured;
+        if let Some(turn) = &mut captured
+            && let Some(item @ Item::Assistant(_)) = turn
+                .original
+                .iter_mut()
+                .rfind(|item| !matches!(item, Item::Exchange(_)))
+        {
+            *item = Item::Step;
+        }
         let posts = posts.as_deref();
         commit_turn(&mut deferred, with_posts(captured, posts), posts);
         if posts.is_some() {
