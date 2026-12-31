@@ -24,10 +24,16 @@ SUMMARIZER_BEHAVIOURS = {
     "summarizer-fail": ("fail", {"503"}),
     "summarizer-refuse": ("refuse", {"refused"}),
 }
+FLOOD_TURNS = range(1, 21)
+FLOOD_MIN_BYTES = 32 * 1024
+FLOOD_ASSERTION = "model received a large tool result on every flood turn"
 
 
-def assertion_requirements(scenario):
+def assertion_requirements(meta):
+    scenario = meta["scenario"]
     names = ["every turn got a reply"]
+    if scenario == "flood" and meta["profile"] == "fake":
+        names.append(FLOOD_ASSERTION)
     if scenario in SUMMARIZER_BEHAVIOURS:
         names += ["configured summarizer behavior was exercised", "no reply waited on a summary",
                   "other routes did not wait on a summary"]
@@ -253,7 +259,7 @@ def build(run):
     if names:
         out.append("- top span names: " + ", ".join(f"{n} {c}" for n, c in names.most_common(8)))
     out += [""]
-    lines, assertions = verdicts(meta, turns, replies, summaries, slot_events, resets, ref8)
+    lines, assertions = verdicts(meta, turns, replies, chats, summaries, slot_events, resets, ref8)
     out += lines
     label = LABELS[meta["scenario"]]
     required = [a for a in assertions if a["required"]]
@@ -279,12 +285,12 @@ def build(run):
     return "\n".join(out), verdict
 
 
-def verdicts(meta, turns, replies, summaries, slot_events, resets, ref8):
+def verdicts(meta, turns, replies, chats, summaries, slot_events, resets, ref8):
     scenario = meta["scenario"]
     timeout = meta["summarizer_timeout_ms"]
     lines = ["## Verdict", ""]
     assertions = []
-    requirements = assertion_requirements(scenario)
+    requirements = assertion_requirements(meta)
 
     def assertion(name, passed, **numbers):
         result = "not-applicable" if passed is None else "pass" if passed else "fail"
@@ -331,7 +337,26 @@ def verdicts(meta, turns, replies, summaries, slot_events, resets, ref8):
                   turns=len(after), replies=sum(t["kind"] == "reply" for t in after))
         lines.append(f"- clean start: {'pass' if after and all(t['kind'] == 'reply' for t in after) else 'FAIL'}"
                      f" ({sum(1 for t in after if t['kind'] == 'reply')}/{len(after)} replies after boot)")
-    if scenario == "flood":
+    if FLOOD_ASSERTION in requirements:
+        expected = [f"summary-{n}" for n in FLOOD_TURNS]
+        observed = {f"{t['conversation']}-{t['turn']}" for t in turns}
+        missing = [turn for turn in expected if turn not in observed]
+        if missing or len(turns) != len(expected):
+            raise ValueError(f"invalid flood latency evidence: {len(turns)} rows, missing {missing}")
+        sizes = {}
+        for call in chats:
+            size = call.get("tool_result_bytes")
+            if call.get("status") == "answer-after-tool" and type(size) is int and size >= 0:
+                turn = call.get("tag", {}).get("turn")
+                sizes[turn] = max(size, sizes.get(turn, 0))
+        short = [turn for turn in expected if sizes.get(turn, 0) < FLOOD_MIN_BYTES]
+        assertion(FLOOD_ASSERTION, not short, minimum_bytes=FLOOD_MIN_BYTES, missing_or_short=len(short))
+        lines.append(f"- tool results ≥ {FLOOD_MIN_BYTES} B after shell truncation: "
+                     f"{len(expected) - len(short)} of {len(expected)}")
+        for turn in short:
+            detail = f"{sizes[turn]} B" if turn in sizes else "missing tool result"
+            lines.append(f"  - {turn}: {detail}")
+    elif scenario == "flood":
         lines.append("- tool output size: see Findings (the shell caps a script's output)")
     return lines + [""], assertions
 
