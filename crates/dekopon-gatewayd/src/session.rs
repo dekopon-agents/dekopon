@@ -7095,10 +7095,7 @@ async fn session_turn(
         running::in_file(move || file.over(true, said, None)).await;
         let mut captured = captured;
         if let Some(turn) = &mut captured
-            && let Some(item @ Item::Assistant(_)) = turn
-                .original
-                .iter_mut()
-                .rfind(|item| !matches!(item, Item::Exchange(_)))
+            && let Some(item @ Item::Assistant(_)) = turn.original.last_mut()
         {
             *item = Item::Step;
         }
