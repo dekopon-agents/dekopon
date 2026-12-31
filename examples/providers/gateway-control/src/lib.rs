@@ -25,7 +25,7 @@ const LOGS: &str = "[if agent.logs] `dekopon agent list` shows subagents in this
 
 const PARALLEL: &str = "As a subagent, use a & b & wait to run independent work together. Use wait before answering. Your answer stops unfinished jobs and they never start a chat turn.";
 
-const PICKUP: &str = "[if agent.message] If a finished subagent here already looked into this, message its ID whoever started it. It keeps what it read. Find the ID under the answer or in `jobs`. Run `dekopon agent message s7 \"Which test covers it?\"` to steer its next step or continue on the same model with your remaining budget. Use & for a background answer.";
+const PICKUP: &str = "[if agent.message] If a finished subagent here already looked into this, message its ID whoever started it. It keeps what it read. Find the ID under its answer or in `jobs`. Run `dekopon agent message s7 --model blue 'Finish.'` to continue on blue with its tool results and your remaining budget. While it runs, omit --model. Use & for a background answer.";
 
 struct Control;
 
@@ -79,7 +79,7 @@ enum AgentOperation {
     Spawn(SpawnInput),
     /// [if agent.message] Message a running or ended subagent or ask your parent
     #[command(
-        after_help = format!("{PICKUP} An ended subagent prints its answer here. Use --steer only while it runs.\n\nA running subagent reads the message at its next step. A script it is running finishes first.\nMessaging a running subagent costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message s7 --asset chat-asset:1001 'Check this picture too.'\n  dekopon agent message s7 \"r-7313\"  # answer the ID shown in the question\n  dekopon agent message parent \"which release?\"")
+        after_help = format!("{PICKUP} An ended subagent prints its answer here. Use --steer only while it runs.\n\nA running subagent reads the message at its next step. A script it is running finishes first.\nMessaging a running subagent costs less than a new subagent, which would start without what this one has learned.\nYou read a question only after your script ends. While the script waits for a subagent, that one can't ask, and a question from any other waits too. To be asked, start them and end the script.\n\nExamples:\n  dekopon agent message s7 --asset chat-asset:1001 'Check this picture too.'\n  dekopon agent message s7 \"r-7313\"  # answer the ID shown in the question\n  dekopon agent message parent \"which release?\"\n\n{MODELS_HINT}")
     )]
     Message(MessageInput),
 }

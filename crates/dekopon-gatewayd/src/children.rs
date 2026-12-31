@@ -117,8 +117,8 @@ pub(crate) enum ModelFailure {
 
 mod pickup;
 pub(crate) use pickup::{
-    Assignment, Destination, HelperId, HelperTurn, Histories, LogError, Unavailable, Undelivered,
-    Viewer, required_grant,
+    Assignment, Destination, HelperId, HelperTurn, Histories, LogError, ModelChange, Unavailable,
+    Undelivered, Viewer, required_grant,
 };
 
 mod report;
@@ -634,7 +634,37 @@ pub(crate) mod tests {
         }
     }
 
+    fn four_message_answer(messages: &[ModelMessage]) -> AssistantTurn {
+        let history = messages
+            .iter()
+            .skip_while(|m| matches!(m, ModelMessage::System { .. }))
+            .collect::<Vec<_>>();
+        let [
+            ModelMessage::User { .. },
+            ModelMessage::Assistant { turn },
+            ModelMessage::ToolResults {
+                tool_call_id,
+                content,
+            },
+            ModelMessage::User { .. },
+        ] = history.as_slice()
+        else {
+            panic!("expected a full four-message window: {history:?}");
+        };
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, *tool_call_id);
+        assert!(
+            turn.tool_calls[0]
+                .function
+                .arguments
+                .contains("probe create unique-write")
+        );
+        assert_eq!(content, "comment 81\n[exit code: 0]");
+        crate::tests::answer("comment already posted")
+    }
+
     struct Bound {
+        tiny: bool,
         script: Arc<Script>,
         runtime: Handle,
         cancel: watch::Receiver<bool>,
@@ -654,11 +684,12 @@ pub(crate) mod tests {
 
         fn build_bound(
             &self,
-            _model: &Arc<ModelConfig>,
+            model: &Arc<ModelConfig>,
             runtime: Handle,
             cancel: watch::Receiver<bool>,
         ) -> Result<SharedModel, SessionError> {
             Ok(Arc::new(Bound {
+                tiny: model.name() == "tiny",
                 script: Arc::clone(self),
                 runtime,
                 cancel,
@@ -709,6 +740,12 @@ pub(crate) mod tests {
                 .iter()
                 .filter(|message| matches!(message, ModelMessage::ToolResults { .. }))
                 .count();
+            if self.tiny {
+                return Ok(four_message_answer(messages));
+            }
+            if prompt.contains("[write]") && steps == 0 {
+                return Ok(crate::tests::script_call("probe create unique-write"));
+            }
             if prompt.contains("[two steps]") && steps < 2 {
                 let step = steps + 1;
                 Ok(AssistantTurn::new(
@@ -1454,7 +1491,12 @@ pub(crate) mod tests {
         else {
             panic!("missing {id}")
         };
-        Assignment::Continue(spawn, "continue".into(), None, Default::default())
+        Assignment::Continue(
+            spawn.pickup("local-qwen").unwrap(),
+            "continue".into(),
+            None,
+            Default::default(),
+        )
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1573,8 +1615,24 @@ pub(crate) mod tests {
         };
         run(task("review")).await.unwrap();
         fixture.drain().await;
-        let next = || follow_up(&fixture, &parent, first_id(&parent));
-        let (one, two) = tokio::join!(run(next()), run(next()));
+        let id = first_id(&parent);
+        let Some(Destination::Ended(spawn)) = fixture.live.histories.lookup(id, &parent, None)
+        else {
+            panic!("missing {id}")
+        };
+        let resume = |model| {
+            fixture.children.run(
+                Arc::clone(&parent),
+                model,
+                Assignment::Continue(
+                    spawn.pickup(model).unwrap(),
+                    "continue".into(),
+                    None,
+                    Default::default(),
+                ),
+            )
+        };
+        let (one, two) = tokio::join!(resume("local-qwen"), resume("second-model"));
         assert!(
             matches!(
                 (&one, &two),
@@ -1624,7 +1682,12 @@ pub(crate) mod tests {
             fixture.children.run(
                 parent,
                 "local-qwen",
-                Assignment::Continue(spawn, "[wait on pickup]".into(), None, Default::default()),
+                Assignment::Continue(
+                    spawn.pickup("local-qwen").unwrap(),
+                    "[wait on pickup]".into(),
+                    None,
+                    Default::default(),
+                ),
             )
         };
         let (one, two) = (resume(&first), resume(&second));
@@ -1799,17 +1862,10 @@ pub(crate) mod tests {
             panic!("{result:?}")
         };
         fixture.drain().await;
-        let Some(Destination::Ended(spawn)) = fixture.live.histories.lookup(id, &parent, None)
-        else {
-            panic!()
-        };
+        let next = follow_up(&fixture, &parent, id);
         fixture
             .children
-            .run(
-                parent,
-                "local-qwen",
-                Assignment::Continue(spawn, "continue".into(), None, Default::default()),
-            )
+            .run(parent, "local-qwen", next)
             .await
             .unwrap();
         for index in [1, 2] {

@@ -693,6 +693,10 @@ impl AssistantTurn {
         }
     }
 
+    pub fn clear_continuation(&mut self) {
+        self.continuation = Continuation::Portable { model: None };
+    }
+
     pub(crate) fn without_opaque(&self) -> Self {
         Self::new(self.content.clone(), self.tool_calls.clone(), self.usage)
     }

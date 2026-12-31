@@ -961,7 +961,11 @@ impl Subagents {
     }
 
     async fn traced_message(&self, scope: &Scope, id: &str, text: &str) -> (u16, String) {
-        let bytes = serde_json::to_vec(&json!({"text":text})).unwrap();
+        self.traced_body(scope, id, json!({"text":text})).await
+    }
+
+    async fn traced_body(&self, scope: &Scope, id: &str, body: serde_json::Value) -> (u16, String) {
+        let bytes = serde_json::to_vec(&body).unwrap();
         let token = self.token(MESSAGE_OPERATION, scope.clone(), &bytes);
         let request = Request::builder()
             .method(Method::POST)
@@ -2826,9 +2830,21 @@ async fn pickup_belongs_to_one_parent_and_only_one_authorized_sender_wins() {
         );
         fixture.broker.deny_spawn.store(false, Ordering::Release);
         let (first, second) = tokio::join!(
-            listener.message(&parent.scope, id, json!({"text":"[wait on pickup]"})),
+            listener.message(
+                &parent.scope,
+                id,
+                json!({"text":"[wait on pickup]", "model":"second-model"}),
+            ),
             async {
                 fixture.script.entered().await;
+                let switch = listener
+                    .message(
+                        &parent.scope,
+                        id,
+                        json!({"model":"local-qwen","text":"blocked"}),
+                    )
+                    .await;
+                assert_eq!(switch, (400, "only a finished subagent can switch models. Omit --model or wait until it ends".into()));
                 listener
                     .message(&parent.scope, id, json!({"text":"correction","steer":true}))
                     .await
@@ -2839,17 +2855,95 @@ async fn pickup_belongs_to_one_parent_and_only_one_authorized_sender_wins() {
             second,
             (200, format!("{id} accepted the message for its next step"))
         );
-        assert!(
-            fixture
-                .script
-                .prompts
-                .lock()
-                .last()
-                .unwrap()
-                .contains("correction")
-        );
+        let prompts = fixture.script.prompts.lock();
+        assert!(prompts.last().unwrap().contains("correction"));
+        assert!(prompts.iter().all(|prompt| !prompt.contains("blocked")));
     }
     assert_eq!(fixture.script.calls(), 6);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_handoffs_neither_start_a_model_nor_deliver_the_direction() {
+    use crate::children::tests::{Fixture, routes_with};
+    use dekopon_model_token_governor::{Budget, MeterSpec, Tokens, UnixMillis};
+
+    let budget = Budget::new(
+        "writer".parse().unwrap(),
+        Some(["local-qwen".to_owned(), "tiny".to_owned()].into()),
+        &[MeterSpec::Rolling {
+            limit: Tokens(1_000_000),
+            period: Duration::from_secs(5 * 3600),
+        }],
+        UnixMillis::now(),
+    );
+    let mut fixture = Fixture::new(false, vec![budget], 2).await;
+    fixture.routes = routes_with(|doc| {
+        doc["models"]["tiny"] = doc["models"]["local-qwen"].clone();
+        doc["routes"]["/fauxlack/dev/channel"]["models"] = json!(["hidden"]);
+    })
+    .await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    fixture.broker.workspace.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    let (_, line) = listener
+        .spawn(parent.scope.clone(), "local-qwen", "[write] [fail]")
+        .await;
+    let id = helper_failure(&line).0;
+    let send =
+        |scope, model: &str| listener.message(scope, id, json!({"model":model, "text":"blocked"}));
+    let other = fixture.subagent_of(&parent.scope);
+    assert_eq!(send(&other.scope, "tiny").await.0, 404);
+    fixture.broker.workspace.store(false, Ordering::Release);
+    assert_eq!(
+        send(&parent.scope, "tiny").await,
+        (
+            403,
+            "the subagent's access changed. Check its work before starting again".into()
+        )
+    );
+    fixture.broker.workspace.store(true, Ordering::Release);
+    for (model, status, reason) in [
+        ("hidden", 409, "model hidden is unavailable in this chat"),
+        ("absent", 404, "unknown model absent"),
+        ("second-model", 409, "unbudgeted model second-model"),
+    ] {
+        assert_eq!(
+            send(&parent.scope, model).await,
+            (status, format!("{reason}. {NO_LIST}"))
+        );
+    }
+    for (caller, target, body) in [
+        (
+            &parent.scope,
+            id,
+            json!({"model":"bad/name","text":"blocked"}),
+        ),
+        (&parent.scope, id, json!({"model":null,"text":"blocked"})),
+        (
+            &other.scope,
+            "parent",
+            json!({"model":"tiny","text":"blocked"}),
+        ),
+        (
+            &parent.scope,
+            id,
+            json!({"model":"tiny","text":"blocked","steer":true}),
+        ),
+    ] {
+        assert_eq!(listener.message(caller, target, body).await.0, 400);
+    }
+    assert_eq!(fixture.script.calls(), 2);
+    let answer = listener
+        .message(&parent.scope, id, json!({"text":"Finish.", "model":"tiny"}))
+        .await;
+    assert_eq!(answer, (200, "comment already posted".into()));
+    assert_eq!(fixture.script.calls(), 3);
+    assert_eq!(fixture.broker.comments.lock().as_slice(), ["unique-write"]);
+    let prompts = fixture.script.prompts.lock();
+    assert!(prompts.iter().all(|prompt| !prompt.contains("blocked")));
+    assert!(prompts[2].contains("Finish."));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3315,7 +3409,11 @@ async fn stopped_pickup(after: AfterStop) {
         AfterStop::Forget => ("unread", original),
         AfterStop::Resume => {
             let response = listener
-                .traced_message(&later.scope, &stopped.details.id, "correction")
+                .traced_body(
+                    &later.scope,
+                    &stopped.details.id,
+                    json!({"model":"second-model", "text":"correction"}),
+                )
                 .await;
             assert_eq!(response, (200, "child answer".into()));
             fixture.drain().await;
@@ -3460,7 +3558,9 @@ async fn relaxed_continues_across_grants_and_refreshed_tools_but_names_a_changed
         assert_eq!(code, 409);
         assert_eq!(
             reason,
-            format!("model local-qwen changed or is missing. {NO_LIST}")
+            format!(
+                "model local-qwen changed or is missing. Use `dekopon agent message {id} --model NAME 'Finish.'` to continue on another model. {NO_LIST}"
+            )
         );
     }
     assert_eq!(fixture.script.calls(), 3);
@@ -3647,7 +3747,16 @@ async fn pickup_checks_the_receiving_mount_for_live_and_finished_helpers() {
     let finished = listener
         .message(&restricted.scope, id, json!({"text":"blocked"}))
         .await;
-    assert_eq!([&live, &finished], [&refused, &refused]);
+    assert_eq!(live, refused);
+    assert_eq!(
+        finished,
+        (
+            409,
+            format!(
+                "model local-qwen is unavailable in this chat. Use `dekopon agent message {id} --model NAME 'Finish.'` to continue on another model. {LIST}"
+            )
+        )
+    );
     assert_eq!(fixture.script.calls(), 3);
     fixture.routes = routes_with(|doc| {
         restrict(doc);
@@ -3674,12 +3783,13 @@ fn a_job_and_its_nested_calls_recheck_chat_mounts_after_reload() {
 
     let messages = Messages::of(traced(assert_job_mounts_after_reload()));
     let sends = messages.sends();
-    assert_eq!(sends.len(), 5);
+    assert_eq!(sends.len(), 6);
     for (send, outcome) in sends.into_iter().zip([
         "unmounted-model",
         "unmounted-model",
         "accepted",
         "model-changed",
+        "accepted",
         "accepted",
     ]) {
         assert_eq!(
@@ -3730,7 +3840,16 @@ async fn assert_job_mounts_after_reload() {
     let finished = listener
         .message(&scope, &id, json!({"text":"blocked"}))
         .await;
-    assert_eq!([&live, &finished], [&refused, &refused]);
+    assert_eq!(live, refused);
+    assert_eq!(
+        finished,
+        (
+            409,
+            format!(
+                "model local-qwen is unavailable in this chat. Use `dekopon agent message {id} --model NAME 'Finish.'` to continue on another model. {NO_LIST}"
+            )
+        )
+    );
     for caller in [&scope, &child.scope, &nested.scope] {
         assert_eq!(
             listener.models(caller.clone()).await,
@@ -3761,7 +3880,9 @@ async fn assert_job_mounts_after_reload() {
             .await,
         (
             409,
-            format!("model local-qwen changed or is missing. {NO_LIST}")
+            format!(
+                "model local-qwen changed or is missing. Use `dekopon agent message {id} --model NAME 'Finish.'` to continue on another model. {NO_LIST}"
+            )
         )
     );
     assert_eq!(
@@ -3775,15 +3896,27 @@ async fn assert_job_mounts_after_reload() {
     generation.replace_routes_for_test(job_routes(&["local-qwen"]).await);
     assert_eq!(
         listener
+            .message(
+                &scope,
+                hidden,
+                json!({"text":"again", "model":"local-qwen"})
+            )
+            .await,
+        (200, "child answer".into())
+    );
+    assert_eq!(
+        listener
             .message(&scope, &id, json!({"text":"continue"}))
             .await,
         (200, "child answer".into())
     );
-    assert_eq!(fixture.script.calls(), 4);
+    assert_eq!(fixture.script.calls(), 5);
     {
         let prompts = fixture.script.prompts.lock();
         assert!(prompts.iter().all(|prompt| !prompt.contains("blocked")));
-        assert!(prompts[3].contains("[pause]"));
+        assert!(prompts[3].contains("finish"));
+        assert!(prompts[3].contains("again"));
+        assert!(prompts[4].contains("[pause]"));
     }
     drop((nested, child));
     job.stop().await;

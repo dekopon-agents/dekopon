@@ -47,7 +47,18 @@ pub(crate) use dekopon_process::SubagentHandle as HelperId;
 
 pub(crate) enum Assignment {
     Start(Task, String, Selection),
-    Continue(Arc<Spawn>, String, Option<ReadReceipt>, Selection),
+    Continue(Pickup, String, Option<ReadReceipt>, Selection),
+}
+
+pub(crate) struct Pickup {
+    previous: Arc<Spawn>,
+    handoff: Option<Arc<str>>,
+}
+
+impl Pickup {
+    pub(crate) fn body(&self) -> &str {
+        self.handoff.as_deref().unwrap_or(&self.previous.body)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -55,7 +66,7 @@ pub(crate) enum Assignment {
 pub(crate) struct Spawn {
     pub(crate) model: String,
     configuration: [u8; 32],
-    pub(crate) body: Arc<str>,
+    body: Arc<str>,
     pub(crate) id: HelperId,
     task: Arc<str>,
     #[serde(default)]
@@ -79,7 +90,7 @@ impl Spawn {
     fn new(
         child: &Subagent,
         parent: &ParentCall,
-        body: String,
+        body: Arc<str>,
         effort: Option<Effort>,
     ) -> Result<Self, ChildRefusal> {
         let note = &child.note.lock().details;
@@ -97,10 +108,43 @@ impl Spawn {
             id: child.id,
             task: Arc::clone(&child.task),
             run: 0,
-            body: body.into(),
+            body,
             effort,
             cache_key: crate::cache_key::for_subagent().map_err(failed)?,
         })
+    }
+
+    pub(crate) fn pickup(self: &Arc<Self>, model: &str) -> Result<Pickup, serde_json::Error> {
+        let handoff = if model == self.model {
+            None
+        } else if self.effort.is_some() {
+            let mut task: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&self.body)?;
+            task.remove("effort");
+            Some(serde_json::to_string(&task)?.into())
+        } else {
+            Some(Arc::clone(&self.body))
+        };
+        Ok(Pickup {
+            previous: Arc::clone(self),
+            handoff,
+        })
+    }
+
+    pub(crate) fn check_model(&self, parent: &ParentCall) -> Result<(), ModelChange> {
+        let model = &self.model;
+        let config = match parent.origin.helper_model(model) {
+            HelperModel::Mounted(config) => config,
+            HelperModel::Unmounted => return Err(ModelChange::Unmounted(model.clone())),
+            HelperModel::Unknown => return Err(ModelChange::Changed(model.clone())),
+        };
+        let configuration = fingerprint(config).inspect_err(|error| {
+            dekopon_core::warn_event!(event: "helper_model_unavailable", class: "configuration", error: error);
+        });
+        if !configuration.is_ok_and(|key| key == self.configuration) {
+            return Err(ModelChange::Changed(model.clone()));
+        }
+        Ok(())
     }
 
     fn bytes(&self) -> usize {
@@ -466,6 +510,9 @@ pub(crate) enum Destination {
     AccessChanged,
     Live(Arc<Spawn>, StateOwner),
     Ended(Arc<Spawn>),
+}
+
+pub(crate) enum ModelChange {
     Unmounted(String),
     Changed(String),
 }
@@ -474,14 +521,14 @@ impl Assignment {
     pub(super) fn id(&self) -> Result<HelperId, ChildRefusal> {
         match self {
             Self::Start(..) => Ok(HelperId(getrandom::u64().map_err(failed)?.max(1))),
-            Self::Continue(spawn, ..) => Ok(spawn.id),
+            Self::Continue(pickup, ..) => Ok(pickup.previous.id),
         }
     }
 
     pub(crate) fn original_task(&self) -> &str {
         match self {
             Self::Start(task, ..) => &task.task,
-            Self::Continue(spawn, ..) => &spawn.task,
+            Self::Continue(pickup, ..) => &pickup.previous.task,
         }
     }
 }
@@ -779,18 +826,6 @@ impl Histories {
         if !record.continuous(required) {
             return Some(Destination::AccessChanged);
         }
-        let model = &record.identity.spawn.model;
-        let config = match parent.origin.helper_model(model) {
-            HelperModel::Mounted(config) => config,
-            HelperModel::Unmounted => return Some(Destination::Unmounted(model.clone())),
-            HelperModel::Unknown => return Some(Destination::Changed(model.clone())),
-        };
-        let configuration = fingerprint(config).inspect_err(|error| {
-            dekopon_core::warn_event!(event: "helper_model_unavailable", class: "configuration", error: error);
-        });
-        if !configuration.is_ok_and(|key| key == record.identity.spawn.configuration) {
-            return Some(Destination::Changed(model.clone()));
-        }
         let spawn = Arc::clone(&record.identity.spawn);
         Some(match record.phase {
             Phase::Live { .. } => Destination::Live(spawn, viewer.owner.into_owned().subject),
@@ -873,7 +908,7 @@ impl Histories {
                 if records.contains_key(&id) {
                     return Err(ChildRefusal::Unavailable);
                 }
-                let spawn = Arc::new(Spawn::new(child, parent, body, task.effort)?);
+                let spawn = Arc::new(Spawn::new(child, parent, body.into(), task.effort)?);
                 let bytes = spawn.bytes()
                     + file_bytes(&selection.files)
                     + viewer.owner.bytes()
@@ -887,12 +922,19 @@ impl Histories {
                 }
                 (spawn, charge, Opening::Start(task, note))
             }
-            Assignment::Continue(spawn, direction, receipt, selection) => {
+            Assignment::Continue(pickup, direction, receipt, selection) => {
+                let spawn = pickup.previous;
                 let record = records
                     .get(&id)
                     .filter(|r| viewer.sees(r))
                     .ok_or(ChildRefusal::Unavailable)?;
                 record.check_pickup(&spawn, &viewer.owner, leg)?;
+                let switching = pickup.handoff.is_some();
+                let mut next = match pickup.handoff {
+                    Some(body) => Spawn::new(child, parent, body, None)?,
+                    None => (*spawn).clone(),
+                };
+                next.run = spawn.run + 1;
                 let record = records.remove(&id).ok_or(ChildRefusal::Unavailable)?;
                 if let (Some(assets), Some(parent)) = (launch.assets, &parent.origin.assets) {
                     files = record.identity.files;
@@ -914,6 +956,9 @@ impl Histories {
                     pending,
                     ..
                 } = *saved;
+                if switching {
+                    request.switch_model(launch.model.clone());
+                }
                 for shown in pending {
                     request.append_unread(shown);
                 }
@@ -931,10 +976,7 @@ impl Histories {
                     receipt.accept();
                 }
                 (
-                    Arc::new(Spawn {
-                        run: spawn.run + 1,
-                        ..(*spawn).clone()
-                    }),
+                    Arc::new(next),
                     record.charge,
                     Opening::Resume {
                         direction,

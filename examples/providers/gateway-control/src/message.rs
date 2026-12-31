@@ -128,6 +128,10 @@ pub(super) struct MessageInput {
     job: Address,
     /// Text to send, up to 8 KiB as a JSON string
     text: String,
+    /// Continue a finished subagent on this model for this and later messages
+    #[arg(long, value_parser = |name: &str| spawn::Model::try_from(name.to_owned()))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<spawn::Model>,
     /// Stop the reply it is writing. It hears you seconds sooner, and that reply's tokens are lost
     #[arg(long)]
     #[serde(default)]
@@ -141,6 +145,8 @@ pub(super) struct MessageInput {
 #[derive(Serialize)]
 struct Body {
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<spawn::Model>,
     steer: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     assets: Vec<String>,
@@ -179,6 +185,7 @@ impl Capability for Message {
         MessageInput {
             job,
             text,
+            model,
             steer,
             assets,
         }: MessageInput,
@@ -192,6 +199,7 @@ impl Capability for Message {
             settings,
             Body {
                 text,
+                model,
                 steer,
                 assets,
             }
@@ -211,6 +219,7 @@ fn the_message_limit_counts_json_escapes_and_quotes() {
     let encode = |text| {
         Body {
             text,
+            model: None,
             steer: false,
             assets: vec![],
         }
