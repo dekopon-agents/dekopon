@@ -3254,6 +3254,67 @@ async fn a_shared_turn_keeps_the_boundary_where_private_assistant_content_was_re
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_shared_decline_keeps_the_drop_without_the_drafts_reasoning() {
+    let directory = temporary();
+    let journal = temporary();
+    let server = LoopbackServer::sequence([
+        router_step(json!({
+            "content":"unsent-draft",
+            "reasoning_details":[{"index":0,"type":"reasoning.encrypted","id":"r0",
+                "format":"opaque","data":"private-reasoning-0"}],
+            "tool_calls":[
+                {"index":0,"id":"decline","type":"function","function":{"name":"decline_chat_reply","arguments":"{}"}},
+                {"index":1,"id":"drop","type":"function","function":{"name":"drop_unsent_reply","arguments":"{}"}}
+            ]
+        })),
+        router_answer(),
+    ]);
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            mapped("alice", "cli-probe.upper"),
+            mapped("bob", "cli-probe.upper"),
+        ],
+    )
+    .await;
+    let mut runner = journaled_runner(broker, automatic_router(&server), journal.path());
+    let (mut route, first) = followed_room(&mut runner, "Review");
+    route.steering = crate::config::Steering::Boundary;
+    let driver = Arc::new(RoomDriver::default());
+    run_session(
+        Arc::clone(&runner),
+        route.clone(),
+        first.clone(),
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    assert!(driver.0.lock().is_empty());
+    let [(_, body)] = room_rows(journal.path(), &route, &first)
+        .try_into()
+        .unwrap();
+    let next = said("u2", "1700000000.000002", ROOT, "Follow up");
+    run_session(runner, route, next, driver).await;
+    let requests = wire_requests(server);
+    assert_eq!(requests.len(), 2);
+    let replay = &requests[1];
+    assert!(
+        replay
+            .messages
+            .iter()
+            .any(|m| m.get().contains("drop_unsent_reply"))
+    );
+    assert!(
+        replay
+            .messages
+            .iter()
+            .any(|m| m.get().contains("Nothing is waiting to be sent."))
+    );
+    assert!(!body.to_string().contains("unsent-draft"));
+    assert!(!body.to_string().contains("private-reasoning-0"));
+    assert_eq!(reasoning_steps(replay), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn removing_a_slack_forward_omits_reasoning_for_the_whole_turn() {
     let authored = shared_tool_batches(SharedTurn::GroupDm).await;
     assert_eq!(reasoning_steps(&authored[5]), 4);

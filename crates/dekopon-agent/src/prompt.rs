@@ -1969,7 +1969,7 @@ where
             pending: Vec::new(),
         };
         if turn.tool_calls.len() > MAX_TOOL_CALLS_PER_STEP {
-            record.assistant(&turn);
+            record.assistant(&turn, false);
             let error = PromptError::TooManyToolCalls {
                 actual: turn.tool_calls.len(),
                 maximum: MAX_TOOL_CALLS_PER_STEP,
@@ -2012,7 +2012,7 @@ where
                     tool_span(model_steps, call).record("error.type", reason),
                 );
             }
-            record.assistant(&turn);
+            record.assistant(&turn, false);
             reject_empty_tool_call(model_steps, index + 1);
             return Err(PromptError::EmptyToolCallId);
         }
@@ -2052,10 +2052,7 @@ where
             let accepted = invalid.is_none()
                 && lease.permits_decline(reply_mode, to_report())
                 && !drops_the_answer;
-            if accepted {
-                turn.content = None;
-            }
-            record.assistant(&turn);
+            record.assistant(&turn, accepted);
             for (call, result) in drops {
                 let span = tool_span(model_steps, call).entered();
                 finish_tool(SpanOutcome::Succeeded, &span);
@@ -2179,7 +2176,7 @@ where
             continue;
         }
 
-        record.assistant(&turn);
+        record.assistant(&turn, false);
         let mut media = Vec::new();
         let undispatched = |messages: &mut Vec<ModelMessage>, from: usize| {
             messages.extend(turn.tool_calls[from..].iter().map(|call| {

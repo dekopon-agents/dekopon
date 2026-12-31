@@ -308,7 +308,7 @@ impl RecordBuilder {
         self.push(Item::Steer(Kept::new(recorded, self.cap)));
     }
 
-    pub(crate) fn assistant(&mut self, turn: &AssistantTurn) {
+    pub(crate) fn assistant(&mut self, turn: &AssistantTurn, declined: bool) {
         if let Some(model) = turn.model_key()
             && self.model != *model
         {
@@ -350,9 +350,12 @@ impl RecordBuilder {
             ),
         }
         if let Some(text) = &turn.content {
-            self.push(Item::Assistant(Kept::new(text, self.cap)));
-        }
-        if self.original.len() == before {
+            self.push(if declined {
+                Item::Step
+            } else {
+                Item::Assistant(Kept::new(text, self.cap))
+            });
+        } else if self.original.len() == before {
             self.push(Item::Step);
         }
     }
