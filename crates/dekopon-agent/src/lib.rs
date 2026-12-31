@@ -980,6 +980,13 @@ fn run_failure(error: ClientError) -> dekopon_shell::RunResult {
 }
 
 #[cfg(unix)]
+#[derive(Debug)]
+enum Completion {
+    Finished(CapabilityCallResult),
+    Uncertain(CapabilityCallResult),
+}
+
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 enum GatewayAction {
     ListAssets,
@@ -1111,7 +1118,7 @@ impl BrokerLeg {
         input: &Value,
         streams: dekopon_shell::Streams,
         tree: &TreeContext,
-    ) -> CapabilityCallResult {
+    ) -> Completion {
         let text = message_field(input, "text");
         let report = match &self.attachments {
             _ if self.script_stopped(tree) => attachment::PostError::Stopped.into(),
@@ -1119,7 +1126,8 @@ impl BrokerLeg {
             None => attachment::PostError::Unavailable.into(),
         };
         use attachment::PostService;
-        match (service, &report.outcome) {
+        let unknown = report.outcome_unknown();
+        let result = match (service, &report.outcome) {
             (PostService::Discord, Ok(())) => CapabilityCallResult::SucceededWithStderr(
                 "[gateway: Discord confirmed the post]".to_owned(),
             ),
@@ -1127,6 +1135,11 @@ impl BrokerLeg {
                 "[gateway: WhatsApp accepted the post]".to_owned(),
             ),
             (PostService::Slack, _) | (_, Err(_)) => Self::post_receipt(report, streams),
+        };
+        if unknown {
+            Completion::Uncertain(result)
+        } else {
+            Completion::Finished(result)
         }
     }
 
@@ -1177,21 +1190,42 @@ impl BrokerLeg {
         action: attachment::MessageAction<'_>,
         streams: dekopon_shell::Streams,
         tree: &TreeContext,
-    ) -> CapabilityCallResult {
+    ) -> Completion {
+        use attachment::{MessageAction, MessageError};
+        let changes_message = match action {
+            MessageAction::Edit { .. } | MessageAction::Delete { .. } => true,
+            MessageAction::Permalink { .. } => false,
+        };
         let answer = match &self.attachments {
-            _ if self.script_stopped(tree) => Err(attachment::MessageError::Stopped),
+            _ if self.script_stopped(tree) => Err(MessageError::Stopped),
             Some(slot) => slot.message(action, tree),
-            None => Err(attachment::MessageError::Unavailable),
+            None => Err(MessageError::Unavailable),
         };
         match answer {
             Ok(answer) => {
                 write_receipt(streams, &format!("{answer}\n"));
-                CapabilityCallResult::Succeeded
+                Completion::Finished(CapabilityCallResult::Succeeded)
             }
-            Err(error) => CapabilityCallResult::Exited {
-                status: std::num::NonZeroU8::MIN,
-                stderr: error.to_string(),
-            },
+            Err(error) => {
+                let result = CapabilityCallResult::Exited {
+                    status: std::num::NonZeroU8::MIN,
+                    stderr: error.to_string(),
+                };
+                match error {
+                    MessageError::Unclear { .. } if changes_message => {
+                        Completion::Uncertain(result)
+                    }
+                    MessageError::Unclear { .. }
+                    | MessageError::Unavailable
+                    | MessageError::Stopped
+                    | MessageError::NotOurs
+                    | MessageError::Elsewhere
+                    | MessageError::Empty
+                    | MessageError::TooLong
+                    | MessageError::Refused { .. }
+                    | MessageError::Unanswered { .. } => Completion::Finished(result),
+                }
+            }
         }
     }
 
@@ -1415,11 +1449,14 @@ impl BrokerLeg {
                     tree,
                     Some((&input, streams)),
                 );
-                RunResult::Invoked {
-                    capability: capability.to_string(),
-                    input,
-                    secret_use,
-                    result,
+                match result {
+                    Completion::Finished(result) => RunResult::Invoked {
+                        capability: capability.to_string(),
+                        input,
+                        secret_use,
+                        result,
+                    },
+                    Completion::Uncertain(result) => RunResult::Uncertain(result),
                 }
             }
         }
@@ -1432,7 +1469,7 @@ impl BrokerLeg {
         invocation: &str,
         tree: &TreeContext,
         receipt: Option<(&Value, dekopon_shell::Streams)>,
-    ) -> CapabilityCallResult {
+    ) -> Completion {
         let result = outcome.result;
         let result = match result.outcome {
             InvocationOutcome::Succeeded => {
@@ -1442,10 +1479,10 @@ impl BrokerLeg {
                         AgentRole::Job | AgentRole::Subagent => true,
                     }
                 {
-                    return CapabilityCallResult::Exited {
+                    return Completion::Finished(CapabilityCallResult::Exited {
                         status: std::num::NonZeroU8::MIN.saturating_add(125),
                         stderr: "follow: only the main script of the agent that was asked can follow or leave this chat. Nothing changed.".to_owned(),
-                    };
+                    });
                 }
                 let note = if let Some(slot) = &self.attachments {
                     slot.receive(
@@ -1516,19 +1553,19 @@ impl BrokerLeg {
         };
         let (Some(action), Some((input, streams))) = (GatewayAction::of(capability), receipt)
         else {
-            return result;
+            return Completion::Finished(result);
         };
         match (&result, action) {
-            (_, GatewayAction::ImportAsset) => self.import_thread_asset(
+            (_, GatewayAction::ImportAsset) => Completion::Finished(self.import_thread_asset(
                 ImportReach::CurrentThread(self.other_threads()),
                 input,
                 streams,
                 tree,
                 result,
+            )),
+            (_, GatewayAction::ImportOtherThreadAsset) => Completion::Finished(
+                self.import_thread_asset(ImportReach::NamedThread, input, streams, tree, result),
             ),
-            (_, GatewayAction::ImportOtherThreadAsset) => {
-                self.import_thread_asset(ImportReach::NamedThread, input, streams, tree, result)
-            }
             (
                 CapabilityCallResult::Denied { .. }
                 | CapabilityCallResult::Unanswered { .. }
@@ -1536,10 +1573,11 @@ impl BrokerLeg {
                 | CapabilityCallResult::Failed { .. }
                 | CapabilityCallResult::NotFound,
                 _,
-            ) => result,
-            (_, GatewayAction::ListAssets) => self
-                .runtime
-                .block_on(self.list_assets(streams, tree, result)),
+            ) => Completion::Finished(result),
+            (_, GatewayAction::ListAssets) => Completion::Finished(
+                self.runtime
+                    .block_on(self.list_assets(streams, tree, result)),
+            ),
             (_, GatewayAction::Post(service)) => self.post_message(service, input, streams, tree),
             (_, GatewayAction::Edit) => self.act_on_message(
                 attachment::MessageAction::Edit {
@@ -1654,7 +1692,13 @@ impl BrokerLeg {
                     Some((ref input, output)) => Some((input, output)),
                     None => None,
                 };
-                self.receive_outcome(outcome, capability, &invocation, tree, receipt)
+                match self.receive_outcome(outcome, capability, &invocation, tree, receipt) {
+                    Completion::Finished(result) => result,
+                    Completion::Uncertain(result) => {
+                        self.uncertain.store(true, Ordering::Release);
+                        result
+                    }
+                }
             }
             Some(Ok((Err(ClientError::Remote { code, message }), _)))
                 if code == ERROR_UNAUTHENTICATED =>
@@ -2790,13 +2834,11 @@ mod tests {
             );
         }
 
-        #[tokio::test(flavor = "multi_thread")]
-        async fn a_stop_or_a_spent_budget_refuses_every_slack_message_action() {
+        fn empty_attachments() -> crate::attachment::ReplyAttachments {
             use crate::attachment::{
-                AttachmentLimit, GeneratedAssetStore, GeneratedImage, MessageError, PostError,
-                ReplyAttachments,
+                AttachmentLimit, GeneratedAssetStore, GeneratedImage, ReplyAttachments,
             };
-            use std::{os::fd::OwnedFd, sync::atomic::Ordering};
+            use std::os::fd::OwnedFd;
             struct NoAssets;
             impl GeneratedAssetStore for NoAssets {
                 fn register(
@@ -2820,10 +2862,112 @@ mod tests {
                 }
                 fn delivery_failed(&self, _: crate::arrival::UndeliveredFiles) {}
             }
+            ReplyAttachments::new(AttachmentLimit::NONE, Arc::new(NoAssets), "test".into())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn only_chat_changes_with_unknown_outcomes_stay_unfinished() {
+            use crate::attachment::{
+                Attempt, MessageError, PostError, PostReport,
+                PostService::{Discord, Slack, WhatsApp},
+                PostedMessage,
+            };
+            use dekopon_broker_protocol::{BrokerResponse, ProtocolVersion};
+
+            let unclear = || PostError::Unconfirmed {
+                cause: "deadline".into(),
+            };
+            let partial = |rest| PostError::PartlyAccepted {
+                cause: "response".into(),
+                rest,
+            };
+            let rejected = PostError::Rejected {
+                cause: "closed".into(),
+            };
+            let refused = PostError::Partial { failed: vec![0] };
+            let message = || MessageError::Unclear { cause: "deadline" };
+            for (service, verb, post, pending) in [
+                (Slack, "post", Some(refused), 0),
+                (Slack, "post", Some(PostError::FilesUnclear), 1),
+                (Discord, "post", Some(unclear()), 1),
+                (WhatsApp, "post", Some(unclear()), 1),
+                (WhatsApp, "post", Some(PostError::Interrupted), 1),
+                (WhatsApp, "post", Some(partial(Attempt::Unconfirmed)), 1),
+                (WhatsApp, "post", Some(partial(Attempt::Refused)), 0),
+                (Discord, "post", Some(rejected), 0),
+                (Slack, "edit", None, 1),
+                (Slack, "delete", None, 1),
+                (Slack, "permalink", None, 0),
+            ] {
+                let name = format!("{service:?} {verb} {post:?}");
+                let (slot, expected) = if let Some(error) = post {
+                    let expected = error.to_string();
+                    let mut report = PostReport::from(error);
+                    if service == Slack {
+                        report.messages.push(PostedMessage {
+                            ts: "1700000000.000100".into(),
+                            permalink: None,
+                        });
+                    }
+                    let report = Mutex::new(Some(report));
+                    let slot = empty_attachments().with_service_post(
+                        service,
+                        |_| true,
+                        move |_, _, _| report.lock().take().unwrap(),
+                    );
+                    (slot, expected)
+                } else {
+                    let slot =
+                        empty_attachments().with_messages(Box::new(move |_, _| Err(message())));
+                    (slot, message().to_string())
+                };
+                let capability = service.capability().replace(".post", &format!(".{verb}"));
+                let directory = private_broker_directory();
+                let response = ResponseEnvelope {
+                    api_version: ProtocolVersion::V1Alpha2,
+                    response: BrokerResponse::Ran {
+                        outcome: RunOutcome::Invoked {
+                            capability: capability.parse().unwrap(),
+                            input: json!({"ts": "1700000000.000100", "text": "update"}),
+                            secret_use: None,
+                            result: result(InvocationOutcome::Succeeded, None),
+                            attached: vec![],
+                            removed: vec![],
+                            sent: vec![],
+                        },
+                    },
+                };
+                let leg = stub_leg(directory.path(), vec![response])
+                    .await
+                    .with_provider_attachments(Arc::new(slot));
+                let calls = dekopon_process::CallBudget::new(1);
+                let result = run_probe(leg, calls.clone()).await.unwrap();
+                assert_eq!(calls.used(), 1, "{name}");
+                assert_eq!(result.exit_code.get(), 1, "{name}");
+                assert!(
+                    result.output.contains(&expected),
+                    "{name}: {}",
+                    result.output
+                );
+                if service == Slack && verb == "post" {
+                    assert!(
+                        result.output.contains("1700000000.000100"),
+                        "{}",
+                        result.output
+                    );
+                }
+                assert_eq!(calls.unfinished(), pending, "{name}");
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_stop_or_a_spent_budget_refuses_every_slack_message_action() {
+            use crate::attachment::{MessageError, PostError};
+            use std::sync::atomic::Ordering;
             let acted = Arc::new(AtomicU32::new(0));
             let (posts, messages) = (Arc::clone(&acted), Arc::clone(&acted));
             let slot = Arc::new(
-                ReplyAttachments::new(AttachmentLimit::NONE, Arc::new(NoAssets), "slack".into())
+                empty_attachments()
                     .with_post(8, move |_, _, _| {
                         posts.fetch_add(1, Ordering::Relaxed);
                         PostError::Unavailable.into()
@@ -2871,7 +3015,7 @@ mod tests {
                         Some((&json!({"ts": "1", "text": "hi"}), streams().0)),
                     );
                     assert!(
-                        matches!(&answered, CapabilityCallResult::Exited { stderr, .. }
+                        matches!(&answered, crate::Completion::Finished(CapabilityCallResult::Exited { stderr, .. })
                             if stderr.contains("stopped") != reaches),
                         "{verb}: {answered:?}"
                     );

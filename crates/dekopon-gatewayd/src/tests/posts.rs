@@ -821,6 +821,69 @@ async fn stopping_before_broker_success_prevents_dispatch() {
 }
 
 #[tokio::test]
+async fn a_confirmed_caption_still_needs_a_report_if_the_next_file_is_unconfirmed() {
+    for (failure, steps) in [("/media", 2), ("/messages", 3)] {
+        let directory = temporary();
+        let (responses, script) = photo_post(WhatsApp, 2);
+        let (broker, _) = stub_broker_assets(directory.path(), responses).await;
+        let attempts = AtomicUsize::new(0);
+        let http = spawn_http_mock(move |path, body| {
+            if path.ends_with(failure) && attempts.fetch_add(1, Ordering::SeqCst) == 1 {
+                return json!({});
+            }
+            accepted(path, body)
+        });
+        let model = ModelScript::new([
+            script_call(&script),
+            decline_reply(),
+            answer("Check the second photo."),
+        ]);
+        let mut runner = runner(broker, Arc::clone(&model), 1);
+        let mut route = route(model_config());
+        route.follow = true;
+        let mut inbound = ask(WhatsApp, ConversationKind::DirectMessage);
+        inbound.message_id = MessageId::Follow("next".into(), 0);
+        let table = Arc::new(crate::follow::FollowTable::restored(
+            None,
+            vec![],
+            SystemTime::now(),
+        ));
+        table
+            .stay_and_write(
+                &route.follow_key(&inbound.conversation),
+                crate::follow::FollowHome::Memory,
+                SystemTime::now(),
+            )
+            .unwrap();
+        Arc::get_mut(&mut runner).unwrap().follow = Some(table);
+        run_session(runner, route, inbound, driver(WhatsApp, &http.base)).await;
+
+        let receipt = tool_message(&model, 1);
+        assert!(
+            receipt.contains("WhatsApp accepted part of the post"),
+            "{receipt}"
+        );
+        assert!(
+            receipt.contains("Do not repeat the post or its files."),
+            "{receipt}"
+        );
+        assert_eq!(model.requests(), steps, "{failure}");
+        let calls = http.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(path, _)| path.ends_with("/media"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            calls.last().unwrap().1.contains("Check the second photo."),
+            steps == 3
+        );
+    }
+}
+
+#[tokio::test]
 async fn whatsapp_keeps_the_accepted_caption_and_marks_only_the_uncertain_file_unclear() {
     let (capture, _guard) = capture_spans();
     let directory = temporary();

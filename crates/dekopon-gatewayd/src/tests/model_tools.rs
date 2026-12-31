@@ -357,6 +357,107 @@ async fn an_untagged_line_ends_in_silence_after_finished_calls_but_reports_unkno
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_unclear_thread_post_needs_a_report_even_after_a_successful_lookup() {
+    const REPORT: &str = "I couldn't confirm the update.";
+    const UNCLEAR: &str = "Slack delivery unclear (response). Do not retry this post.";
+    let wrong = || json!({"ok":true,"channel":"wrong","ts":"1700000000.000003"});
+    let confirmed = || json!({"ok":true,"channel":"c0123abc","ts":"1700000000.000003"});
+    for (steps, lookup, response, diagnostic, expected) in [
+        (4, false, wrong(), UNCLEAR, Some(REPORT)),
+        (2, false, wrong(), UNCLEAR, Some(UNREPORTED_WORK_REPLY)),
+        (4, true, wrong(), UNCLEAR, Some(REPORT)),
+        (4, false, confirmed(), "Slack confirmed the post", None),
+        (
+            4,
+            false,
+            json!({"ok":false,"error":"channel_not_found"}),
+            "Slack refused the post (channel_not_found)",
+            None,
+        ),
+    ] {
+        let directory = temporary();
+        let listing = ResponseEnvelope::capabilities(
+            vec![
+                capability("chat.slack.message.post"),
+                capability("chat.slack.message.permalink"),
+            ],
+            vec!["chat".into()],
+            BTreeMap::new(),
+        );
+        let mut responses = vec![listing, super::reply_attachments::post_proposal("update")];
+        let mut script = "chat slack message post update".to_owned();
+        if lookup {
+            script.push_str("; chat slack message permalink 1700000000.000001");
+            responses.push(invoked(
+                "chat.slack.message.permalink",
+                json!({"ts":"1700000000.000001"}),
+            ));
+        }
+        let (broker, _) = stub_broker(directory.path(), responses).await;
+        let last = if steps == 2 {
+            decline_reply()
+        } else {
+            answer(REPORT)
+        };
+        let models = ModelScript::new([script_call(&script), decline_reply(), last]);
+        let http = spawn_http_mock(move |path, body| {
+            if path.starts_with("/api/chat.getPermalink") {
+                return json!({"ok":true,"permalink":"https://example.invalid/thread"});
+            }
+            if serde_json::from_str::<Value>(body).unwrap()["text"] == "update" {
+                return response.clone();
+            }
+            json!({"ok":true,"channel":"c0123abc","ts":"1700000000.000004"})
+        });
+        let mut route = persistent_route(model_config(), window());
+        route.limits.max_steps = steps;
+        let mut inbound = owned_slack_message("Any news?", true);
+        inbound.mentions_only_others = lookup;
+        run_session(
+            runner(broker, Arc::clone(&models), 4),
+            route,
+            inbound,
+            slack(&http.base).driver(),
+        )
+        .await;
+
+        let receipt = tool_message(&models, 1);
+        assert!(receipt.contains(diagnostic), "{receipt}");
+        if lookup {
+            assert!(
+                receipt.contains("https://example.invalid/thread"),
+                "{receipt}"
+            );
+            assert!(receipt.ends_with("[exit code: 0]"), "{receipt}");
+        } else if expected.is_some() {
+            assert!(receipt.ends_with("[exit code: 1]"), "{receipt}");
+        }
+        assert_eq!(
+            models.requests(),
+            if expected.is_some() { 3 } else { 2 },
+            "{script}, {steps} steps"
+        );
+        let posts = http
+            .calls()
+            .into_iter()
+            .filter(|(path, _)| path == "/api/chat.postMessage")
+            .map(|(_, body)| {
+                let post: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(post["channel"], "c0123abc");
+                assert_eq!(post["thread_ts"], "1700000000.000001");
+                post["text"].clone()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            posts,
+            std::iter::once("update")
+                .chain(expected)
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_bound_route_opens_only_selected_skills_and_keeps_their_files_readable() {
     let directory = temporary();
     let skills = directory.path().join("skills");

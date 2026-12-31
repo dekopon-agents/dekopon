@@ -382,7 +382,7 @@ pub enum PostError {
     #[error("Stopped while sending. Delivery unclear. Do not retry.")]
     Interrupted,
     #[error("WhatsApp accepted part of the post ({cause}). Do not repeat the post or its files.")]
-    PartlyAccepted { cause: String },
+    PartlyAccepted { cause: String, rest: Attempt },
     #[error("Slack refused the post ({code})")]
     Refused { code: String },
     #[error("Slack delivery unclear ({cause}). Do not retry this post.")]
@@ -409,6 +409,32 @@ pub struct PostReport {
     pub files: Vec<Attempt>,
     pub outcome: Result<(), PostError>,
 }
+
+impl PostReport {
+    pub(crate) fn outcome_unknown(&self) -> bool {
+        self.files.contains(&Attempt::Unconfirmed)
+            || match &self.outcome {
+                Err(
+                    PostError::Unconfirmed { .. }
+                    | PostError::Interrupted
+                    | PostError::Unclear { .. }
+                    | PostError::FilesUnclear,
+                ) => true,
+                Err(PostError::PartlyAccepted { rest, .. }) => *rest == Attempt::Unconfirmed,
+                Ok(())
+                | Err(
+                    PostError::Unavailable
+                    | PostError::Empty
+                    | PostError::TooLong
+                    | PostError::Stopped
+                    | PostError::Rejected { .. }
+                    | PostError::Refused { .. }
+                    | PostError::Partial { .. },
+                ) => false,
+            }
+    }
+}
+
 impl From<PostError> for PostReport {
     fn from(error: PostError) -> Self {
         Self {

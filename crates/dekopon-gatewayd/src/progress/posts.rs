@@ -260,6 +260,7 @@ fn post_failure(error: TransportError, target: &ReplyTarget, receipt: &Receipt) 
     if receipt.has_confirmed() {
         return PostError::PartlyAccepted {
             cause: reason(&error),
+            rest: receipt.rest(),
         };
     }
     let cause = reason(&error);
