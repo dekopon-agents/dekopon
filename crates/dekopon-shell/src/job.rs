@@ -535,6 +535,18 @@ pub(crate) struct Written {
 pub(crate) struct WrittenFiles(BTreeMap<String, Written>);
 
 impl WrittenFiles {
+    pub(crate) fn get(&self, name: &str) -> Option<Written> {
+        self.0.get(name).copied()
+    }
+
+    pub(crate) fn restore(&mut self, name: &str, previous: Option<Written>) {
+        if let Some(written) = previous {
+            self.0.insert(name.to_owned(), written);
+        } else {
+            self.0.remove(name);
+        }
+    }
+
     pub(crate) fn mark(&mut self, name: &str, written: Written) {
         self.0
             .entry(name.to_owned())

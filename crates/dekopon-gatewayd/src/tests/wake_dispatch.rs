@@ -74,16 +74,7 @@ impl Serving {
     ) -> Gateway {
         let config = resolved(directory, input).await;
         let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
-        let cut = crate::session::Start {
-            histories: &crate::children::Histories::default(),
-            folder: &runner.running,
-            journal: runner.journal.as_deref(),
-            follow: runner.follow.as_ref(),
-            routes: &routes,
-            now: SystemTime::now(),
-        }
-        .recover(&BTreeMap::new())
-        .unwrap();
+        let cut = Self::recover(&runner, &routes);
         Gateway::new(
             runner,
             Arc::new(routes),
@@ -93,6 +84,19 @@ impl Serving {
         )
         .with_durable(None, None, Some(replay))
         .with_cut_turns(cut)
+    }
+
+    fn recover(runner: &SessionRunner, routes: &RoutingTable) -> crate::session::CutTurns {
+        crate::session::Start {
+            histories: &crate::children::Histories::default(),
+            folder: &runner.running,
+            journal: runner.journal.as_deref(),
+            follow: runner.follow.as_ref(),
+            routes,
+            now: SystemTime::now(),
+        }
+        .recover(&BTreeMap::new())
+        .unwrap()
     }
 
     fn serve(gateway: Gateway, asked: impl Future<Output = ()> + Send + 'static) -> Self {

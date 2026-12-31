@@ -37,7 +37,7 @@ fn shell_threads() -> dekopon_process::ShellThreads {
 struct Provider {
     cancelled: Vec<CancelSignal>,
     notes: Mutex<Vec<(String, Option<Duration>)>>,
-    sizes: Mutex<Vec<usize>>,
+    attempts: Mutex<Vec<String>>,
     dropped: Mutex<Vec<u64>>,
     waiting: Option<WaitingJob>,
     start_during_call: Option<&'static str>,
@@ -141,9 +141,7 @@ impl CapabilityInvoker for Provider {
     }
 
     fn run(&self, call: RunCall, streams: Streams, tree: &TreeContext) -> RunResult {
-        self.sizes
-            .lock()
-            .push(call.argv.iter().map(|arg| arg.to_string().len()).sum());
+        self.attempts.lock().push(call.word.clone());
         let _effect = tracing::info_span!("provider.effect", word = call.word).entered();
         if let Some(script) = self.start_during_call {
             assert_eq!(tree.calls().used(), 1);
@@ -571,7 +569,7 @@ fn a_stop_ends_the_check_and_names_the_command_it_cut_off() {
         };
         let outcome = std::thread::scope(|scope| {
             let check = scope.spawn(|| check_with(script, Limits::default(), &provider));
-            within(|| !provider.sizes.lock().is_empty());
+            within(|| !provider.attempts.lock().is_empty());
             stop.cancel();
             check.join().unwrap()
         });
@@ -621,7 +619,7 @@ fn a_file_read_cut_off_while_running_is_traced_as_stopped_and_not_as_denied() {
     };
     let stopped = std::thread::scope(|scope| {
         let check = scope.spawn(|| traced_read("held.md", whole, &provider));
-        while provider.sizes.lock().is_empty() {
+        while provider.attempts.lock().is_empty() {
             std::thread::sleep(Duration::from_millis(5));
         }
         stop.cancel();
@@ -778,7 +776,7 @@ fn a_later_call_refusal_preserves_filtered_answers() {
         let tree = TreeContext::new(limits, CallBudget::new(2), shell_threads());
         let outcome = shell.run_with_tree(&script, &provider, &tree);
         assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{script}");
-        assert_eq!(provider.sizes.lock().len(), 2, "{script}");
+        assert_eq!(provider.attempts.lock().len(), 2, "{script}");
         assert_eq!(tree.calls().used(), 2, "{script}");
         assert_eq!(
             outcome.output,
@@ -827,7 +825,7 @@ fn a_refused_file_read_preserves_finished_job_output_through_the_pipeline() {
             ),
             "{script}"
         );
-        assert_eq!(provider.sizes.lock().len(), 1, "{script}");
+        assert_eq!(provider.attempts.lock().len(), 1, "{script}");
     }
 }
 
@@ -1075,6 +1073,10 @@ fn a_script_cut_off_while_a_stage_waits_names_the_job() {
 }
 
 fn job_of(script: &str) -> (Provider, StartedSeed, TreeContext) {
+    started_job(&format!("{script} &"))
+}
+
+fn started_job(script: &str) -> (Provider, StartedSeed, TreeContext) {
     let provider = Provider {
         waiting: Some(WaitingJob::default()),
         ..Provider::default()
@@ -1083,7 +1085,7 @@ fn job_of(script: &str) -> (Provider, StartedSeed, TreeContext) {
         max_steps: u64::MAX,
         ..Limits::default()
     };
-    let outcome = interpreter(limits).run(&format!("{script} &"), &provider);
+    let outcome = interpreter(limits).run(script, &provider);
     assert_eq!(outcome.output, "[1]");
     let tree = TreeContext::new(limits, CallBudget::new(9), shell_threads());
     let waiting = provider.waiting.as_ref().unwrap();
@@ -1116,14 +1118,14 @@ fn check_last_call(script: &'static str, expected: &str) {
         if used == 0 {
             assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{first}: {output}");
             assert_eq!(output, expected);
-            assert_eq!(provider.sizes.lock().len(), 1);
+            assert_eq!(provider.attempts.lock().len(), 1);
         } else {
             assert_eq!(outcome.exit_code, ExitCode::SYNTAX, "{first}: {output}");
             assert_eq!(
                 output,
                 "dekopon-shell: the turn's capability-call budget of 1 is spent"
             );
-            assert!(provider.sizes.lock().is_empty());
+            assert!(provider.attempts.lock().is_empty());
         }
         assert_eq!(tree.calls().used(), 1, "{first}");
     }
@@ -1148,7 +1150,7 @@ fn a_job_and_its_providers_script_are_one_process_killed_if_it_ignores_a_stop() 
         let tree = tree.with_cancel(vec![signal]);
         let (outcome, took) = std::thread::scope(|scope| {
             let running = scope.spawn(|| job.run(&provider, &tree));
-            within(|| provider.sizes.lock().len() == 2);
+            within(|| provider.attempts.lock().len() == 2);
             let [process] = processes(0, std::process::id())[..] else {
                 panic!("one process for the job and the script in it");
             };
@@ -1231,6 +1233,137 @@ fn a_job_started_in_a_saved_file_or_its_function_is_the_files_own_statement() {
     }
 }
 
+const BUSY_APPEND: &str =
+    "`>> busy.md` did not run: out of memory; a name that isn't in the workspace starts empty";
+
+#[test]
+fn a_refused_append_stops_the_stage_even_when_a_later_redirect_copies_stdout() {
+    for stage in [
+        "upper sent 2>>busy.md | cat",
+        "upper sent 2>>busy.md |& cat",
+        "upper sent 2>>busy.md 2>&1 | cat",
+        "{ upper sent; } 2>>busy.md |& cat",
+        "upper sent 2>>busy.md >>notes.md | cat",
+        "upper sent 2>>busy.md >$(upper later) | cat",
+    ] {
+        let provider = Provider::default();
+        let script = format!(r#"{stage}; echo "${{PIPESTATUS[*]}}""#);
+        let outcome = interpreter(Limits::default()).run(&script, &provider);
+        assert_eq!(outcome.output, format!("{BUSY_APPEND}\n75 0"), "{stage}");
+        assert_eq!(*provider.attempts.lock(), ["fs"], "{stage}");
+    }
+}
+
+#[test]
+fn a_job_opens_an_overridden_append_only_when_it_runs() {
+    let (provider, job, tree) = started_job("{ upper sent 2>>notes.md >/dev/null 2>&1 & } | cat");
+    assert!(provider.attempts.lock().is_empty());
+    let outcome = job.run(&provider, &tree);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS);
+    assert_eq!(outcome.output.render(), "");
+    assert_eq!(*provider.attempts.lock(), ["fs", "upper"]);
+}
+
+#[test]
+fn a_later_redirect_keeps_the_appended_file_and_expands_each_name_once() {
+    for (script, expected, attempts) in [
+        (
+            "echo new 2>>notes.md >$(upper log) 2>&1; cat LOG; cat notes.md",
+            "new\nold",
+            &["fs", "upper"][..],
+        ),
+        (
+            "echo new >>notes.md 2>&1; cat notes.md",
+            "old\nnew",
+            &["fs"],
+        ),
+        (
+            "echo new >>notes.md 2>$(echo inner >>notes.md; echo err); cat notes.md",
+            "old\ninner\nnew",
+            &["fs"],
+        ),
+        (
+            "echo new >>notes.md 2>/dev/stdout; cat notes.md",
+            "old\nnew",
+            &["fs"],
+        ),
+        ("echo new >busy.md >>busy.md; cat busy.md", "new", &[]),
+        (
+            "echo new >>notes.md >notes.md; cat notes.md",
+            "new",
+            &["fs"],
+        ),
+    ] {
+        let provider = Provider::default();
+        let outcome = interpreter(Limits::default()).run(script, &provider);
+        assert_eq!(outcome.output, expected, "{script}");
+        assert_eq!(*provider.attempts.lock(), attempts, "{script}");
+    }
+}
+
+#[test]
+fn a_refused_redirect_keeps_the_filename_helpers_log() {
+    let empty = "dekopon-shell: empty redirection name, supply a nonempty file or buffer name";
+    for command in [
+        "upper sent",
+        "{ upper sent; }",
+        "echo competing >log | upper sent",
+    ] {
+        for (redirects, diagnostic, status, attempts) in [
+            (r#">"$(pick)""#, empty, 1, &[][..]),
+            (r#">"$(pick)" 2>/dev/null"#, empty, 1, &[]),
+            (
+                r#">out 2>>"$(pick; echo busy.md)""#,
+                BUSY_APPEND,
+                75,
+                &["fs"],
+            ),
+            (
+                r#">"$(pick; echo log)" >log 2>>busy.md"#,
+                BUSY_APPEND,
+                75,
+                &["fs"],
+            ),
+            (
+                r#">>log 2>>"$(pick; echo busy.md)""#,
+                BUSY_APPEND,
+                75,
+                &["fs"],
+            ),
+        ] {
+            let provider = Provider::default();
+            let script = format!(
+                "echo previous >out; echo start >log; pick() {{ echo missing >>log; }}; \
+                 {command} {redirects}; echo $?; cat log; cat out"
+            );
+            let outcome = interpreter(Limits::default()).run(&script, &provider);
+            assert_eq!(
+                outcome.output,
+                format!("{diagnostic}\n{status}\nstart\nmissing\nprevious"),
+                "{script}"
+            );
+            assert_eq!(*provider.attempts.lock(), attempts, "{script}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_redirect_restores_the_buffer_and_its_pipeline_write_priority() {
+    for (producer, expected) in [("", "old"), ("echo winner >log | ", "winner")] {
+        let provider = Provider::default();
+        let script = format!(
+            r#"echo old >log; {producer}upper sent 2>log >>"$(echo inner >>log; echo busy.md)"; echo $?; cat log"#
+        );
+        let outcome = interpreter(Limits::default()).run(&script, &provider);
+        assert_eq!(
+            outcome.output,
+            format!("{BUSY_APPEND}\n75\n{expected}"),
+            "{script}"
+        );
+        assert_eq!(*provider.attempts.lock(), ["fs"], "{script}");
+    }
+}
+
 #[test]
 fn an_append_in_a_scripts_own_process_stops_when_its_read_never_ran() {
     let outcome = interpreter(Limits::default()).run(
@@ -1239,7 +1372,7 @@ fn an_append_in_a_scripts_own_process_stops_when_its_read_never_ran() {
     );
     assert_eq!(
         outcome.output,
-        "`>> busy.md` did not run: out of memory; a name that isn't in the workspace starts empty\n75\ncat: out of memory"
+        format!("{BUSY_APPEND}\n75\ncat: out of memory")
     );
     assert_eq!(outcome.capability_calls, 0, "{outcome:?}");
 }
@@ -1317,7 +1450,7 @@ fn xargs_continues_after_provider_failures_and_preserves_their_diagnostics() {
         let outcome = check_with(script, Limits::default(), &provider);
         assert_eq!(outcome.exit_code.get(), 123, "{script}: {outcome:?}");
         assert_eq!(outcome.output, output, "{script}");
-        assert_eq!(provider.sizes.lock().len(), 2, "{script}");
+        assert_eq!(provider.attempts.lock().len(), 2, "{script}");
     }
 }
 

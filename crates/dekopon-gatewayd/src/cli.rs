@@ -53,6 +53,14 @@ pub struct Cli {
 /// Isolated operator operations.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Ask the gateway to log reminders waiting on disabled agents.
+    ///
+    /// Only signal a PID whose gateway.started log shows reminders.signal=SIGUSR1.
+    /// An older gateway can exit on SIGUSR1.
+    WaitingReminders {
+        #[arg(value_parser = gateway_pid)]
+        pid: rustix::process::Pid,
+    },
     /// Post into the pretend chat of a running gateway, as anyone in it, or print what it holds.
     ///
     /// The pretend chat has people, channels, threads, groups and direct messages, all declared
@@ -102,6 +110,16 @@ pub enum Command {
     /// no model login or journal is read, and no credential variable is read without --probe.
     /// To check Bedrock logins against the secret map, run dekopon-console check GATEWAY BROKER.
     Check(CheckArgs),
+}
+
+fn gateway_pid(value: &str) -> Result<rustix::process::Pid, String> {
+    let raw = value.parse::<i32>().map_err(|error| error.to_string())?;
+    if raw > 0
+        && let Some(pid) = rustix::process::Pid::from_raw(raw)
+    {
+        return Ok(pid);
+    }
+    Err("use the positive PID of the running gateway".to_owned())
 }
 
 const FAUXLACK_HELP: &str = r#"Example, for a gateway on the settings that examples/native-readonly/render.py writes:
@@ -464,6 +482,16 @@ mod tests {
     #[test]
     fn clap_definition_is_internally_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn reminder_reports_target_one_process() {
+        for pid in ["0", "-1", "-2", "2147483648"] {
+            let error =
+                Cli::try_parse_from(["gateway", "waiting-reminders", "--", pid]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+        Cli::try_parse_from(["gateway", "waiting-reminders", "1"]).unwrap();
     }
 
     #[test]
