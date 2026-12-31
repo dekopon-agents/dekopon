@@ -134,6 +134,65 @@ async fn model_lists_are_refused_with_a_working_map_example() {
 }
 
 #[tokio::test]
+async fn private_thread_models_are_refused_with_a_working_folder_example() {
+    let root = temporary();
+    let mut doc = document(root.path());
+    doc["transports"][0] = json!({
+        "name":"dev","kind":"slackSocketMode","appTokenEnv":"APP","botTokenEnv":"BOT"
+    });
+    doc["routes"] = json!({"/slack/dev":{"agent":"reviewer"}});
+    assert!(
+        resolved(root.path(), &doc).await.routes[0]
+            .thread_models
+            .is_empty()
+    );
+    let fragments = check_fixture(root.path(), "reviewer", &[]);
+    let path = fragments.join("chat.yaml");
+    doc["privateThreadModels"] = json!({"reviewer":["local-qwen"]});
+    write_source(
+        &path,
+        json!({
+            "transports": doc["transports"], "routes": doc["routes"],
+            "privateThreadModels": doc["privateThreadModels"]
+        })
+        .to_string(),
+    );
+    let Err(ConfigError::Decode { source, .. }) = load(root.path(), &doc).await else {
+        panic!("expected migration advice");
+    };
+    let message = source.to_string();
+    assert!(message.contains("privateThreadModels"), "{message}");
+    let (_, example) = message.split_once("e.g. ").expect("migration example");
+    let Err(ConfigError::DecodeFragment { path, source }) =
+        config::load(&fragments, crate::current_uid()).await
+    else {
+        panic!("expected migration advice in the fragment");
+    };
+    assert_eq!(path, fragments.join("chat.yaml"));
+    assert_eq!(source.to_string(), message);
+    let replacement: Value = serde_yaml::from_str(example).unwrap();
+    doc.as_object_mut().unwrap().remove("privateThreadModels");
+    doc["routes"] = replacement["routes"].clone();
+    let config = resolved(root.path(), &doc).await;
+    assert_eq!(config.routes[0].thread_models, ["local-qwen"]);
+    doc["routes"]["/slack/dev"]["menu"] = json!(["local-qwen", "local-qwen", "local-qwen"]);
+    doc["routes"]["/slack/dev/dm/other"] = json!({"agent":"writer","id":"uother"});
+    write_source(
+        &path,
+        json!({"transports":doc["transports"],"routes":doc["routes"]}).to_string(),
+    );
+    let config = config::load(&fragments, crate::current_uid())
+        .await
+        .unwrap();
+    let other = config
+        .routes
+        .iter()
+        .find(|r| r.agent.as_str() == "writer")
+        .unwrap();
+    assert_eq!(other.thread_models, ["local-qwen"]);
+}
+
+#[tokio::test]
 async fn folders_can_live_in_other_fragments_but_only_once() {
     let root = temporary();
     let fragments = root.path().join("gatewayd.d");

@@ -757,7 +757,7 @@ fn private_route(base: &str, transport: &str, choices: &[&str]) -> BoundRoute {
     });
     config["routes"] =
         json!({(format!("/slack/{transport}")): config["routes"]["/fauxlack/dev/dm"]});
-    config["privateThreadModels"] = json!({"reviewer":choices});
+    config["routes"][format!("/slack/{transport}")]["menu"] = json!(choices);
     config["models"]["alternate"] = config["models"]
         .as_object_mut()
         .unwrap()

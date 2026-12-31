@@ -242,6 +242,18 @@ async fn assert_repeating_wakes(broker: &Broker) {
 }
 
 async fn assert_thread_models(broker: &Broker) {
+    for (index, (id, model)) in [("uinherited", "second-model"), ("ucustom", "local-qwen")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut named = scope("reviewer", id);
+        named.subject = dekopon_core::Subject::slack_user("t0123abc", id).unwrap();
+        let (result, bytes) = invoke_as(broker, named, None, index + 210).await;
+        assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
+        let view: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(view["defaults"]["allowedThreadModels"], json!([model]));
+        assert_eq!(view["effective"]["threadModel"], "local-qwen");
+    }
     for (index, (patch, expected)) in [
         (None, "local-qwen"),
         (
@@ -351,7 +363,15 @@ async fn invoke(
     patch: Option<&str>,
     ordinal: usize,
 ) -> (InvocationResult, Vec<u8>) {
-    let mut scope = scope("reviewer", "first");
+    invoke_as(broker, scope("reviewer", "first"), patch, ordinal).await
+}
+
+async fn invoke_as(
+    broker: &Broker,
+    mut scope: Scope,
+    patch: Option<&str>,
+    ordinal: usize,
+) -> (InvocationResult, Vec<u8>) {
     scope.conversation.thread = Some("1700000000.000001".to_owned());
     scope.conversation.container = Some("t0123abc".to_owned());
     let principal: PrincipalId = "gateway".parse().unwrap();
@@ -550,8 +570,13 @@ async fn broker(
                 }}))
                 .unwrap(),
             ),
-        IdentityDirectory::new([("drn:slack:user:t0123abc:u9xyz".parse().unwrap(), actor)])
-            .unwrap(),
+        IdentityDirectory::new(["u9xyz", "uinherited", "ucustom"].map(|id| {
+            (
+                dekopon_core::Subject::slack_user("t0123abc", id).unwrap(),
+                actor.clone(),
+            )
+        }))
+        .unwrap(),
         BrokerLimits::default(),
     )
     .unwrap()

@@ -100,11 +100,12 @@ pub(super) async fn routes_with_authored_prompt(
     document["transports"][0] = json!({
         "name":"dev", "kind":"slackSocketMode", "appTokenEnv":"APP", "botTokenEnv":"BOT"
     });
-    document["privateThreadModels"] = json!({"reviewer":["second-model"]});
     document["models"]["second-model"] = document["models"]["local-qwen"].clone();
     document["routes"] = json!({
-     "/slack/dev":{"agent":"reviewer","model":"local-qwen","wakeOnThumbsUp":true},
-     "/slack/dev/dm/second":{"agent":"writer","model":"second-model","id":"usecond"}
+        "/slack/dev":{"agent":"reviewer","model":"local-qwen","wakeOnThumbsUp":true,"menu":["second-model"]},
+        "/slack/dev/dm/inherited":{"id":"uinherited"},
+        "/slack/dev/dm/custom":{"id":"ucustom","menu":["local-qwen","local-qwen"]},
+        "/slack/dev/dm/second":{"agent":"writer","model":"second-model","id":"usecond","menu":[]}
     });
     let config = crate::tests::load(directory.path(), &document)
         .await

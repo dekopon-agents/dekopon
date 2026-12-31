@@ -20,6 +20,7 @@ pub struct FolderSettings {
     pub(crate) id: Option<String>,
     pub agent: Option<AgentId>,
     pub model: Option<String>,
+    pub(crate) menu: Option<Vec<String>>,
     pub(crate) failover: Option<Vec<FailoverStepConfig>>,
     pub(crate) failover_sticky: Option<FailoverStickyConfig>,
     pub(crate) steering: Option<Steering>,
@@ -83,13 +84,18 @@ pub(crate) fn checked(
     for (folder, keys) in origins {
         for (&key, owner) in keys {
             let set_by = owner.to_string();
-            let value = key
+            let mut value = key
                 .split('.')
-                .fold(&source["routes"][&set_by], |value, part| &value[part]);
+                .fold(&source["routes"][&set_by], |value, part| &value[part])
+                .clone();
+            if let ("menu", serde_yaml::Value::Sequence(names)) = (key, &mut value) {
+                names.sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str()));
+                names.dedup();
+            }
             settings.push(CheckedSetting {
                 folder: folder.to_string(),
                 key,
-                value: value.clone(),
+                value,
                 set_by,
             });
         }
@@ -144,6 +150,7 @@ pub(crate) fn inherit(path: &FolderPath, folders: &Folders) -> Inherited {
         id: folders.get(path).and_then(|own| own.id.clone()),
         agent: up.nearest("agent", |f| f.agent.as_ref()),
         model: up.nearest("model", |f| f.model.as_ref()),
+        menu: up.nearest("menu", |f| f.menu.as_ref()),
         failover: up.nearest("failover", |f| f.failover.as_ref()),
         failover_sticky: up.nearest("failoverSticky", |f| f.failover_sticky.as_ref()),
         steering: up.nearest("steering", |f| f.steering.as_ref()),
@@ -214,16 +221,30 @@ pub(super) fn covers_slack_channel(path: &FolderPath) -> bool {
 
 pub(super) fn review(
     path: &FolderPath,
-    written: &FolderSettings,
+    written: &mut FolderSettings,
     models: &BTreeSet<String>,
     problems: &mut Vec<super::ConfigProblem>,
     warnings: &mut BTreeSet<FolderWarning>,
 ) -> Option<super::MessageTrigger> {
     let service = path.service();
+    if let Some(menu) = &mut written.menu {
+        menu.sort_unstable();
+        menu.dedup_by(|model, previous| {
+            if model != previous {
+                return false;
+            }
+            warnings.insert(FolderWarning::DuplicateMenuModel {
+                folder: path.clone(),
+                model: model.clone(),
+            });
+            true
+        });
+    }
     for model in written
         .model
         .iter()
         .chain(written.failover.iter().flatten().map(|step| &step.model))
+        .chain(written.menu.iter().flatten())
     {
         if !models.contains(model) {
             problems.push(
@@ -376,6 +397,8 @@ pub enum FolderProblem {
 
 #[derive(Clone, Debug, Eq, Error, Ord, PartialEq, PartialOrd)]
 pub enum FolderWarning {
+    #[error("{folder}: menu repeats model {model:?}, which appears only once")]
+    DuplicateMenuModel { folder: FolderPath, model: String },
     #[error("{folder} sets {key}, which does nothing there: {because}")]
     Unused {
         folder: FolderPath,
@@ -417,7 +440,7 @@ mod tests {
         doc["models"]["backup"] = doc["models"]["local-qwen"].clone();
         doc["routes"] = json!({
             "/":{
-                "agent":"reviewer", "model":"local-qwen", "failover":[{"model":"backup"}],
+                "agent":"reviewer", "model":"local-qwen", "menu":["backup"], "failover":[{"model":"backup"}],
                 "failoverSticky":"conversation", "steering":"queue", "progressDetail":"detailed",
                 "wakeOnThumbsUp":true, "trigger":{"match":"please"}, "githubEvents":["issues"],
                 "limits":{"maxSteps":12,"maxCapabilityCalls":8,"maxDurationMs":21000,
@@ -436,6 +459,7 @@ mod tests {
             id: Some(id),
             agent: Some(_),
             model: Some(_),
+            menu: Some(_),
             failover: Some(_),
             failover_sticky: Some(_),
             steering: Some(_),
@@ -482,7 +506,7 @@ mod tests {
             panic!("missing inherited setting: {settings:?}")
         };
         assert_eq!(id, "u1");
-        assert_eq!(owners.len(), 32);
+        assert_eq!(owners.len(), 33);
         let path = write_config(root.path(), &doc);
         let report = crate::check(&path, None, None).await;
         assert!(report.problems.is_empty(), "{report:?}");
