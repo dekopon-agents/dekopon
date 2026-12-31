@@ -82,6 +82,16 @@ fn authorized_for(
         .expect("test broker authorizes bounded fixture")
 }
 
+async fn http_probe_registry() -> BrokerProviderRegistry {
+    dekopon_broker_host::enable_test_component_memoization();
+    BrokerProviderRegistry::load(
+        [provider_fixture("http-probe-provider.wasm")],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .expect("HTTP provider loads without host calls during describe")
+}
+
 fn http_constraints(authority: String, method: &str) -> ExecutionConstraints {
     ExecutionConstraints {
         asset: None,
@@ -146,12 +156,7 @@ async fn rejects_generic_wasi_imports() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn loads_http_provider_and_executes_one_authorized_request() {
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("HTTP provider loads without host calls during describe");
+    let registry = http_probe_registry().await;
     let server = LoopbackServer::once(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Value: one\r\nX-Value: two\r\nSet-Cookie: secret=session\r\nWWW-Authenticate: secret\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
     );
@@ -212,12 +217,7 @@ async fn wit_send_and_stream_each_cross_one_pre_dns_decision() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let root = tempfile::tempdir().expect("asset root");
-    let mut registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("HTTP provider loads");
+    let mut registry = http_probe_registry().await;
     registry.set_assets(AssetDirectory::new(root.path().to_owned(), 1024 * 1024));
     let decisions = Arc::new(AtomicUsize::new(0));
     let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -293,12 +293,7 @@ async fn wit_send_and_stream_each_cross_one_pre_dns_decision() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn denies_http_when_authorization_has_no_http_grant() {
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("HTTP provider loads");
+    let registry = http_probe_registry().await;
     let capability = "http-probe.fetch"
         .parse()
         .expect("valid capability fixture");
@@ -332,12 +327,7 @@ async fn guest_code_cannot_mask_a_policy_rejection() {
     use dekopon_broker_host::HostCallRejection;
     use dekopon_http_host::PolicyViolation;
 
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("HTTP provider loads");
+    let registry = http_probe_registry().await;
     let refuse = async |granted: &str, input: Value| {
         let failure = registry
             .invoke(
@@ -1275,12 +1265,7 @@ async fn rejects_authorization_that_exceeds_host_ceilings() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dispatched_call_survives_a_failed_invocation_as_outcome_unknown() {
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("HTTP provider loads");
+    let registry = http_probe_registry().await;
     let stalled = LoopbackServer::stalled();
     let authority = stalled.authority().to_owned();
     let capability = "http-probe.fetch"
@@ -1367,12 +1352,7 @@ fn conditional_write_constraints(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_two_request_capability_leaves_two_evidence_entries() {
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("the probe loads without host calls during describe");
+    let registry = http_probe_registry().await;
     let server = LoopbackServer::sequence(vec![
         etagged_response("\"v1\""),
         json_http_response(&json!({"written": true})),
@@ -1412,12 +1392,7 @@ async fn a_two_request_capability_leaves_two_evidence_entries() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_without_post_authority_is_a_terminal_policy_rejection() {
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("the probe loads");
+    let registry = http_probe_registry().await;
     let server = LoopbackServer::sequence(vec![etagged_response("\"v1\"")]);
     let authority = server.authority().to_owned();
 
@@ -2204,12 +2179,7 @@ async fn a_caught_stream_transport_failure_is_the_guests_to_handle() {
     use dekopon_capability::AssetConstraints;
     use dekopon_http_host::asset::AssetDirectory;
     let root = tempfile::tempdir().unwrap();
-    let mut registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .unwrap();
+    let mut registry = http_probe_registry().await;
     registry.set_assets(AssetDirectory::new(root.path().to_owned(), 64 * 1024));
     let server = LoopbackServer::once(b"");
     let mut constraints = http_constraints(server.authority().to_owned(), "POST");
@@ -2252,12 +2222,7 @@ async fn real_guest_asset_effects_exist_only_on_success_and_caught_denials_stay_
     use dekopon_http_host::asset::AssetDirectory;
     let root = tempfile::tempdir().unwrap();
     let directory = AssetDirectory::new(root.path().to_owned(), 11);
-    let mut registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .unwrap();
+    let mut registry = http_probe_registry().await;
     registry.set_assets(directory.clone());
     for mode in ["attach", "fail", "trap", "timeout", "catch-denied"] {
         let (piped, stdout) = fixture::piped_stdout();
