@@ -20,11 +20,10 @@ use dekopon_broker_host::{
     PROVIDER_WIT, STORAGE_WIT, StorageRejection,
 };
 use dekopon_capability::{
-    AuthorizedInvocation, ConversationLevel, ExecutionConstraints, HttpConstraints,
-    ProposedInvocation, StorageAccess, StorageConstraints, StorageInterface, StorageIsolation,
-    StorageScope, broker::AuthorizationGate,
+    ConversationLevel, ExecutionConstraints, HttpConstraints, StorageAccess, StorageConstraints,
+    StorageInterface, StorageIsolation, StorageScope,
 };
-use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, TraceId};
+use dekopon_core::CapabilityId;
 use dekopon_storage_host::{
     StorageBounds, StorageFailureClass, StorageGrantRequest, StorageHost, StorageLimits,
 };
@@ -32,54 +31,12 @@ use dekopon_test_support::{LoopbackServer, provider_fixture, snapshot_tree};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+use fixture::{authorized, authorized_for, http_constraints};
+
 fn host_fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name)
-}
-
-fn authorized(
-    capability: CapabilityId,
-    input: Value,
-    constraints: ExecutionConstraints,
-) -> AuthorizedInvocation {
-    let provider = capability
-        .as_str()
-        .split('.')
-        .next()
-        .expect("fixture capability has a provider prefix")
-        .to_owned();
-    authorized_for(&provider, capability, input, constraints)
-}
-
-fn authorized_for(
-    provider: &str,
-    capability: CapabilityId,
-    input: Value,
-    constraints: ExecutionConstraints,
-) -> AuthorizedInvocation {
-    let proposal = ProposedInvocation::new(
-        "invoke-test"
-            .parse::<InvocationId>()
-            .expect("valid invocation fixture"),
-        capability,
-        Actor::Agent {
-            agent: "provider-test"
-                .parse::<AgentId>()
-                .expect("valid agent fixture"),
-        },
-        "0000000000000000000000000000f1c7"
-            .parse::<TraceId>()
-            .expect("valid trace fixture"),
-        input,
-    );
-    AuthorizationGate::new()
-        .authorize(
-            proposal,
-            provider.parse().expect("valid provider fixture"),
-            constraints,
-        )
-        .expect("test broker authorizes bounded fixture")
 }
 
 async fn http_probe_registry() -> BrokerProviderRegistry {
@@ -90,26 +47,6 @@ async fn http_probe_registry() -> BrokerProviderRegistry {
     )
     .await
     .expect("HTTP provider loads without host calls during describe")
-}
-
-fn http_constraints(authority: String, method: &str) -> ExecutionConstraints {
-    ExecutionConstraints {
-        asset: None,
-        timeout_ms: 5_000,
-        http: Some(HttpConstraints {
-            allowed_hosts: vec![authority],
-            allowed_methods: vec![method.to_owned()],
-            max_requests: 1,
-            max_request_bytes: 64 * 1024,
-            max_response_bytes: 64 * 1024,
-            allow_plaintext_loopback: true,
-            propagate_trace: false,
-            request_templates: Vec::new(),
-            signed_download: None,
-        }),
-        storage: None,
-        secret_use: None,
-    }
 }
 
 #[tokio::test]
