@@ -72,6 +72,81 @@ fn numbers_and_standard_filters_keep_their_json_values() {
 }
 
 #[test]
+fn an_object_index_error_reaches_the_shell_through_command_substitution() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        r#"page='{"message":"Bad credentials"}'
+if n=$(echo "$page" | jq -r '.[0].number // "none"'); then echo "newest: $n"; else echo 'unexpected answer'; fi"#,
+        &Invoker,
+    );
+    assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
+    assert_eq!(
+        outcome.output,
+        "jq: \"Cannot index object with number\"\nunexpected answer"
+    );
+}
+
+#[test]
+fn non_string_object_indices_fail_with_the_key_type() {
+    for (source, kind) in [
+        (".[0]", "number"),
+        (".[-1]", "number"),
+        ("first", "number"),
+        ("last", "number"),
+        ("nth(1)", "number"),
+        ("getpath([0])", "number"),
+        ("has(0)", "number"),
+        ("del(.[0])", "number"),
+        ("path(.[0])", "number"),
+        ("module {}; .[0]", "number"),
+        ("0 as $i | .[$i]", "number"),
+        ("def at(i): .[i]; at(0)", "number"),
+        ("[.] | .[][0]", "number"),
+        (". as [$x] | $x", "number"),
+        ("reduce . as {(.a):$x} (0; .+$x)", "number"),
+        (".[null]", "null"),
+        (".[true]", "boolean"),
+        (".[[]]", "array"),
+        (".[{}]", "object"),
+    ] {
+        let outcome = filter(source, json!({"a": 1}));
+        assert_eq!(outcome.exit_code.get(), 1, "{source}: {outcome:?}");
+        assert_eq!(
+            outcome.output,
+            format!("jq: \"Cannot index object with {kind}\""),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn object_index_errors_and_valid_lookups_match_jq_1_7() {
+    for (source, expected) in [
+        ("[.[0]?]", json!([])),
+        (r#"try .[0] catch "caught""#, json!("caught")),
+        (r#"try .[error("key")]? catch ."#, json!("key")),
+        (r#"[.["a",0,"b"]?]"#, json!([1, null])),
+        ("del(.[0]?)", json!({"a": 1})),
+        (r#"[null | .[0], .["a"], first]"#, json!([null, null, null])),
+        ("[[] | .[0], first, last]", json!([null, null, null])),
+        (r#"[{"0":"z"} | .["0"], .missing]"#, json!(["z", null])),
+        (
+            r#"[has("a"), has("b"), ([1] | has(0))]"#,
+            json!([true, false, true]),
+        ),
+        (r#"{k:"a", row:{a:1}} | .row[.k]"#, json!(1)),
+        ("[[[1,2],[3,4]] | .[][0,1]]", json!([1, 3, 2, 4])),
+    ] {
+        let outcome = filter(source, json!({"a": 1}));
+        assert_eq!(outcome.exit_code.get(), 0, "{source}: {outcome:?}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&outcome.output).unwrap(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn a_computed_whole_number_prints_without_a_fraction_and_a_written_one_as_written() {
     for (input, arguments, expected) in [
         ("10", "'./5'", "2"),
