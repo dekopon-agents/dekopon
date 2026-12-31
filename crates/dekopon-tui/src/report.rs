@@ -44,7 +44,6 @@ pub struct ErrorReport {
     pub error: String,
     pub refusal: Option<(String, String)>,
     pub note: Option<String>,
-    /// The error as the log may carry it: no address, remote text or panic payload.
     pub cause: Option<String>,
 }
 

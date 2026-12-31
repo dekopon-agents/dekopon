@@ -58,7 +58,6 @@ macro_rules! __event {
             $($($field)*)?
         })
     };
-    // Audit records keep their own vocabulary.
     ($level:ident, target: $target:expr, { audit.event = $($record:tt)+ }, $message:literal $(,)?) => {
         ::tracing::event!(name: $message, target: $target, ::tracing::Level::$level, { audit.event = $($record)+ }, $message)
     };

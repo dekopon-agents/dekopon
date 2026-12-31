@@ -358,8 +358,6 @@ struct TokenResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ChatGptCredentials {
     version: u32,
-    // These fields are exposed in the clear only for this struct's serialization; any other struct
-    // they end up in still redacts them by default.
     #[serde(serialize_with = "dekopon_core::serialize_exposed")]
     access: Redacted<String>,
     #[serde(serialize_with = "dekopon_core::serialize_exposed")]

@@ -177,7 +177,6 @@ impl Shortfall<'_> {
     }
 }
 
-// Why a script must end, told to it by whoever runs it. The first reason stands.
 #[derive(Clone, Debug, Default)]
 pub struct StopNotice(Arc<OnceLock<LimitExceeded>>);
 
@@ -223,7 +222,6 @@ impl Allowance {
         })
     }
 
-    // Everything counts as used until the lender grants some of it.
     fn borrowed(maximum: u64, lender: Lender) -> Arc<Self> {
         Arc::new(Self {
             used: AtomicU64::new(maximum),
@@ -316,8 +314,6 @@ impl CommandSummary {
     }
 }
 
-// A write end of the socket to the process a script runs in. A script that one of its commands'
-// providers starts joins that process through it.
 #[derive(Clone, Debug)]
 pub struct ProcessLink {
     pub socket: Arc<AsyncMutex<OwnedFd, Backpressure>>,

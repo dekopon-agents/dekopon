@@ -192,7 +192,6 @@ impl Workspace {
         let mut moved = Vec::with_capacity(candidates.len());
         let mut result = {
             let mut pools = self.pools.lock();
-            // Only the map and this snapshot may hold each pool, and a completed call may have touched it.
             if candidates.iter().any(|candidate| {
                 Arc::strong_count(&candidate.pool) != 2
                     || candidate.pool.last_used() != Some(candidate.used)
@@ -297,7 +296,6 @@ impl crate::StorageHost {
     }
 }
 
-// Records are written only by `finish`, as `<workspace token>.<unix nanoseconds>.<generation>`.
 fn parse_record(name: &str) -> Option<(&str, Retired)> {
     let mut fields = name.split('.');
     let workspace = fields.next()?;

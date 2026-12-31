@@ -799,9 +799,8 @@ impl BrokerLeg {
         let capability = capability.as_str();
         let cancelled = self.cancel.is_cancelled() || tree.is_cancelled();
         let calls_used = self.calls.used();
-        // Checks the capability exists before reporting it on the progress surface, since reporting
-        // an unvalidated identifier first would let a model put invented text on a person's chat
-        // line.
+        // An unknown capability is never reported, or a model could put invented text on a person's
+        // chat line.
         let reported = self.capabilities.contains_key(capability).then(|| {
             let id = self.next_call();
             let word = CommandWord::new(capability);
@@ -962,7 +961,6 @@ fn unanswered(error: &ClientError) -> CapabilityCallResult {
     }
 }
 
-// The broker had the command when Stop, the end of the parent's work or the time limit came.
 #[cfg(unix)]
 struct CutOff;
 
@@ -1319,7 +1317,6 @@ impl BrokerLeg {
                     assets,
                     async |upcall| self.answer(scope, upcall, tree, &dispatcher).await,
                 );
-                // Run distinguishes help from an invocation only on reply, so bound the quiet wait.
                 let pending = async {
                     tokio::pin!(reply);
                     tokio::select! {
@@ -1385,7 +1382,6 @@ impl BrokerLeg {
                     status,
                     stderr: error.message,
                 };
-                // Every other code says the command was never judged, so a retry may go through.
                 if error.code == Code::USAGE.as_str() {
                     RunResult::Returned(refused)
                 } else {
@@ -1581,9 +1577,8 @@ impl BrokerLeg {
         let Ok(parsed) = capability.parse::<CapabilityId>() else {
             return CapabilityCallResult::NotFound;
         };
-        // This is a visibility check only, not an authorization decision; it just avoids spending
-        // capability-call budget on probes with guessed identifiers, and any real refusal still
-        // comes from the broker.
+        // This is a visibility check and not an authorization decision, so probes with guessed
+        // identifiers don't spend the call budget.
         if !self.capabilities.contains_key(capability) {
             return CapabilityCallResult::NotFound;
         }
@@ -1607,12 +1602,9 @@ impl BrokerLeg {
         } else {
             None
         };
-        // Safe only because this runs on a blocking thread; calling block_on here from an
-        // ordinary runtime worker would deadlock the executor.
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
-        // A child script runs on its own scoped thread, never inside this future: its broker calls
-        // re-enter `Handle::block_on`, which panics on a thread already inside one. Cancel drops this
-        // future and its connection first; the scope then joins a child that sees the same cancel.
+        // A child script runs on its own scoped thread, because its broker calls re-enter
+        // `Handle::block_on`, which panics on a thread already inside one.
         let cancel = &self.cancel;
         let id = self.identifiers.next_invocation();
         let _call = self.watch_call(&id, tree);
@@ -1654,9 +1646,7 @@ impl BrokerLeg {
             None => CapabilityCallResult::Unanswered {
                 reason: "script-cancelled".to_owned(),
             },
-            // This refusal is permanent, the interpreter's non-retryable Denied rather than a
-            // retryable Failed, and produces no broker audit record since no proposal was ever
-            // submitted.
+            // No proposal was submitted, so this refusal leaves no broker audit record.
             Some(Err(refusal)) => self.asset_refusal(refusal.into()),
             Some(Ok((Ok(outcome), invocation))) => {
                 record_usage(tree, outcome.result.usage);
@@ -1677,8 +1667,8 @@ impl BrokerLeg {
             {
                 unanswered(&error)
             }
-            // Every ClientError renders without the socket path, since this is the one path that
-            // could otherwise leak DEKOPON_BROKER_SOCKET back into a script.
+            // A ClientError must render without the socket path, or this would leak
+            // DEKOPON_BROKER_SOCKET back into a script.
             Some(Ok((Err(error), _))) => {
                 before_start(&error).unwrap_or_else(|| CapabilityCallResult::Failed {
                     error: error.to_string(),
@@ -1941,8 +1931,7 @@ impl Default for IdSequence {
     }
 }
 
-// Always emit duration as whole milliseconds; a mixed type here makes the telemetry backend reject
-// later records.
+// Always whole milliseconds: a mixed type here makes the telemetry backend reject later records.
 pub(crate) fn milliseconds(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -3681,8 +3670,6 @@ mod tests {
                         let mut parent = accept(&listener).await;
                         let stdout = parent.upcall("probe --uri http://child/", None).await;
                         let mut child = accept(&listener).await;
-                        // The guest is waiting for status, not reading stdout. A real host
-                        // owns the descriptor; discard this fixture's copy to permit EOF.
                         child.descriptors.clear();
                         parked.send(()).expect("the test advances the clock");
                         let ended = child.hung_up().await;
@@ -4976,8 +4963,6 @@ mod tests {
 
         #[tokio::test(flavor = "multi_thread")]
         async fn a_capability_no_provider_owns_is_refused_without_reaching_a_progress_surface() {
-            // Check the capability is known before reporting progress, or an untrusted model-chosen
-            // word renders directly in chat.
             let directory = private_broker_directory();
             let leg = leg_for(&directory.path().join("absent.sock"));
             let (sink, progress) = recording_sink();

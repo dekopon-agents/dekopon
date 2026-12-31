@@ -525,7 +525,6 @@ async fn no_debug_rendering_error_or_log_line_shows_a_token_code_or_verifier() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("claude.json");
 
-        // The service echoes what it was sent.
         let pending = login(&["user:profile"]).unwrap();
         let verifier = pending.verifier.clone();
         let refused = |text: String| {

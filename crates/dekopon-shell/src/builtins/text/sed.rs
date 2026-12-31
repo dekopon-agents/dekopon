@@ -187,7 +187,6 @@ impl RangeState {
         let (number, _) = at;
         let (entered, on_first) = match (*self, first) {
             (Self::Open, _) => (true, false),
-            // An earlier `d` can keep the first or last line itself from this command.
             (Self::Unopened, Address::Line(line)) => (number >= line.get(), number == line.get()),
             (Self::Closed, Address::Line(_)) => (false, false),
             (Self::Unopened | Self::Closed, Address::Last | Address::Pattern(_)) => {
@@ -937,8 +936,8 @@ fn field(
 ) -> Result<Option<(String, &str)>, CommandFailure> {
     let (in_pattern, engine_reads_codes) = match kind {
         Field::Pattern(Syntax::Basic) => (true, false),
-        // Under `-E` the engine reads these itself: `\d` is a digit, and `\xc2` would be U+00C2
-        // where GNU reads a byte.
+        // Under `-E` the engine reads these itself, where `\d` is a digit and `\xc2` would be
+        // U+00C2 instead of GNU's byte.
         Field::Pattern(Syntax::Extended) => (true, true),
         Field::Replacement => (false, false),
     };
@@ -1427,7 +1426,6 @@ mod tests {
 
     #[test]
     fn delimiters_and_escapes_in_a_pattern_split_as_gnu_sed_splits_them() {
-        // Each row is what GNU sed 4.10 prints.
         for (script, input, expected) in [
             ("s/[^/]*$//", "a/b/c\n", "a/b/\n"),
             (r"s/[\/]/X/g", "a\\/b\n", "aXXb\n"),
@@ -1460,7 +1458,6 @@ mod tests {
 
     #[test]
     fn character_codes_name_the_character_gnu_sed_reads() {
-        // Each row is what GNU sed 4.10 prints.
         for (script, input, expected) in [
             (r"s/[\x00-\x1F]//g", "A1\tB\n", "A1B\n"),
             (r"s/[^\x20-\x7e]//g", "A1\tB\\\n", "A1B\\\n"),

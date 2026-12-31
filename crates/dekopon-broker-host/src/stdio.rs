@@ -58,7 +58,6 @@ pub enum StdioTrap {
     TooManyHandles,
     #[error("the provider asked to read zero bytes, which would read as end of input")]
     ZeroRead,
-    // A failed read is not end of input: a provider that saw one would act on a truncated stream.
     #[error("reading the provider's stdin failed: {kind}")]
     StdinReadFailed { kind: std::io::ErrorKind },
     #[error("reading the child script's output failed: {kind}")]
@@ -162,7 +161,6 @@ impl StdioState {
         Ok(())
     }
 
-    // The note is its own line and survives a full stderr, so the prefix gives way to it.
     pub(crate) fn note_zero_status(&mut self) {
         let room = MAX_STDERR_BYTES - ZERO_FAILURE_STATUS_NOTE.len() - 1;
         if self.stderr.len() > room {
@@ -205,7 +203,6 @@ pub(crate) fn admit(descriptor: OwnedFd) -> Result<UnixStream, StdioAdmissionErr
     Ok(UnixStream::from_std(stream)?)
 }
 
-// A provider's deadline measures its own work, so time parked on a stdio peer is not charged.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WorkClock(Arc<WorkClockInner>);
 
@@ -410,9 +407,8 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    /// A host end whose peer has delivered `sent` and will reset the connection when dropped.
-    /// A Unix socket peer that closes reads as end of input on macOS, so a TCP reset stands in for
-    /// the broken connection; the readers only call `read` on it.
+    // A Unix socket peer that closes reads as end of input on macOS, so a TCP reset stands in for
+    // the broken connection.
     pub(crate) fn breaking_stream(sent: &[u8]) -> (tokio::net::UnixStream, std::net::TcpStream) {
         use std::io::Write as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -454,7 +450,6 @@ pub(crate) mod tests {
             ),
             "{error:?}"
         );
-        // The audit record's error cause is this root cause.
         let cause = error.root_cause().to_string();
         assert_eq!(
             cause,

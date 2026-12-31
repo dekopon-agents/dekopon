@@ -25,11 +25,9 @@ pub(super) struct Array {
     count: usize,
 }
 
-// Keys stay in the order they were first set.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub(super) struct Table(IndexMap<String, String>);
 
-// Bash reads and writes a table named without a key at this one.
 const BARE_KEY: &str = "0";
 
 impl FromIterator<String> for Array {
@@ -165,7 +163,6 @@ pub(super) fn item_name(text: &str) -> Option<(&str, &str)> {
     is_variable_name(name).then_some((name, subscript))
 }
 
-// The text can be data a script read, so only names expand in it and no command runs.
 fn expands_only_names(parts: &[WordPart]) -> bool {
     parts.iter().all(|part| match part {
         WordPart::Literal(_) | WordPart::SingleQuoted(_) | WordPart::Asset(_) => true,
@@ -233,7 +230,6 @@ impl TextIndex<'_> {
                 ),
             ),
         };
-        // A sum can land on another index; a lone unset name is always index 0, the whole text.
         let effect = if matches!(expression.node(), ArithNode::Variable(_)) {
             format!(", so this would {effect} all of {variable}")
         } else {
@@ -359,7 +355,6 @@ impl Evaluator<'_> {
         if let SubscriptText::Expanded = written {
             return Ok(None);
         }
-        // Text that isn't a shell word can only be a key as it stands, and that one isn't there.
         let Ok(Some(word)) = parse_key(text) else {
             return Ok(None);
         };

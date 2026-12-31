@@ -86,7 +86,6 @@ async fn a_request_abandoned_at_the_deadline_is_marked_and_the_answered_one_is_n
         .await
         .expect("the first request is answered");
     answered.join();
-    // The invocation's deadline drops the second request while the server is still silent.
     tokio::time::timeout(
         Duration::from_millis(300),
         client.send(get(stalled.authority())),

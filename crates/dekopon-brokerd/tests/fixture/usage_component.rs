@@ -25,7 +25,6 @@ fn manifest(provider: &str) -> String {
     .to_string()
 }
 
-// `run` writes the `exit` record exactly as the canonical ABI laid it out in guest memory.
 pub fn component(provider: &str) -> tempfile::NamedTempFile {
     let manifest = manifest(provider);
     let proposal = |name: &str, input: serde_json::Value| {

@@ -121,8 +121,8 @@ impl FromStr for TraceId {
     type Err = TraceIdError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        // Uppercase hex is rejected rather than folded because W3C specifies lowercase, and
-        // accepting both would let one trace serialize two different ways.
+        // W3C specifies lowercase, and accepting both would let one trace serialize two different
+        // ways.
         if value.len() != TRACE_ID_HEX_DIGITS
             || !value
                 .bytes()

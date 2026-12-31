@@ -39,8 +39,6 @@ fn an_unresolved_socket_names_both_ways_out() {
 
 #[tokio::test]
 async fn a_stopped_broker_is_refused_by_the_exact_path_that_was_tried() {
-    // The whole point of probing at startup: without it this failure would arrive on the first hop,
-    // after the console had taken the screen, as a refusal naming nothing an operator can act on.
     let directory = tempfile::tempdir().expect("temporary directory");
     let absent = directory.path().join("broker.sock");
     let mut options = super::ConsoleOptions::new(
@@ -72,9 +70,6 @@ async fn a_stopped_broker_is_refused_by_the_exact_path_that_was_tried() {
     );
     assert!(message.contains("explicit"), "got: {message}");
 
-    // And the reason the probe has to exist at all: constructing a client against that same absent
-    // path succeeds, because `BrokerClient::new` validates a path's ownership and mode rather than
-    // connecting. Without one exchange, "no broker" would surface on the first hop instead.
     assert!(
         dekopon_broker_protocol::BrokerClient::new(&absent, 0, FrameLimits::default()).is_ok(),
         "if constructing a client ever starts probing, this test's premise is stale"

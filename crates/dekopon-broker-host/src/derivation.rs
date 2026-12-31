@@ -88,8 +88,6 @@ impl Derivable {
     }
 }
 
-// Each replaced reference's JSON pointer joins the key, so a literal "chat-asset:" elsewhere in
-// the input cannot stand in for the source.
 fn without_reference(
     input: &Value,
     reference: &str,

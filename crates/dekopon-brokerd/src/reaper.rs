@@ -48,8 +48,8 @@ async fn drain_after_server(
     deadline: &ShutdownDeadline,
     mut progress: SweepProgress,
 ) -> Result<(), BrokerdError> {
-    // Native deletion finishes before the storage root lease is released; past the shutdown
-    // deadline the process exits holding both, and the lease dies with it.
+    // Native deletion finishes before the storage root lease is released, and past the shutdown
+    // deadline the process exits holding both, so the lease dies with it.
     let cleanup = match deadline.get() {
         Some(deadline) => match tokio::time::timeout_at(deadline, sweep).await {
             Ok(result) => progress.finish(result),

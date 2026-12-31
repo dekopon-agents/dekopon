@@ -1184,7 +1184,6 @@ async fn a_left_out_runner_sends_what_naming_the_default_runner_sends() {
                         let mut logins: Value =
                             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap())
                                 .unwrap();
-                        // Each signing mints its own token, id and expiry.
                         for login in logins.as_array_mut().unwrap() {
                             for minted in ["value", "id", "expiresAt"] {
                                 assert!(login.as_object_mut().unwrap().remove(minted).is_some());

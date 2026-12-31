@@ -11,8 +11,8 @@ pub(crate) fn decode_failure(
     if sanitized == shown {
         return ProtocolFailure::Decode(source);
     }
-    // Serde error sources may quote upstream values; keeping the source would re-expose the
-    // token through Debug or source() even if the outer message is redacted.
+    // Serde errors may quote upstream values, so keeping the source would show the token again
+    // through Debug or source().
     ProtocolFailure::Decode(<serde_json::Error as serde::de::Error>::custom(sanitized))
 }
 

@@ -405,9 +405,8 @@ async fn reaches_ipv6_literal_loopback_destinations() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reuses_one_pinned_client_across_calls_to_the_same_authority() {
-    // Client-level pinning is deterministic, but whether hyper's connection pool reuses one TCP
-    // connection is a background-task race this crate doesn't control, so the fixture tolerates
-    // it without requiring it.
+    // Whether hyper's pool reuses one TCP connection is a background-task race, so the fixture
+    // tolerates it without requiring it.
     let server = LoopbackServer::pooled(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 2);
     let authority = server.authority().to_owned();
     let mut client = BufferedHttpClient::authorized(

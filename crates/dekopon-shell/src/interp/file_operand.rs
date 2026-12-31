@@ -186,7 +186,6 @@ impl Evaluator<'_> {
                 builtins::awk::StageReader::Ready(reader),
                 &mut budget,
                 &mut |bytes| {
-                    // Output computed at the end of input, such as a count, is wrong if the read failed.
                     if ended.load(atomic::Ordering::Relaxed)
                         && let Some(failure) =
                             read_failure(command, (path, pointer), read()?, &ended)
@@ -327,7 +326,6 @@ fn read_failure(
         CapabilityCallResult::Succeeded | CapabilityCallResult::SucceededWithStderr(_) => {
             return None;
         }
-        // The command took what it needed and closed the pipe, as `head` does.
         CapabilityCallResult::Exited { status, .. }
             if status.get() == READER_GONE && !ended.load(atomic::Ordering::Relaxed) =>
         {

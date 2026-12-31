@@ -77,8 +77,7 @@ pub(crate) fn read_skill_into(
     model_step: u32,
 ) -> Result<crate::memory::Outcome, ToolRejection> {
     let (name, resource) = skill_arguments(&call.function.name, &call.function.arguments)?;
-    // Never copy the model-chosen skill name into telemetry, since it is untrusted text an operator
-    // may read.
+    // The model chose this name, so it never goes into telemetry an operator may read.
     let Some(skill) = skills.iter().find(|skill| skill.name().as_str() == name) else {
         let mounted = skills
             .iter()

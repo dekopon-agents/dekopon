@@ -119,8 +119,6 @@ impl DiskBlob {
             if bytes.len() > MAX_ATTACHMENT_BYTES {
                 return Err(BlobError::TooLarge);
             }
-            // tempfile creates the directory 0700 and the file 0600 with an exclusive random name,
-            // so it cannot be made to follow a supplied symlink.
             let mut builder = tempfile::Builder::new();
             builder.prefix("dekopon-assets-");
             #[cfg(unix)]

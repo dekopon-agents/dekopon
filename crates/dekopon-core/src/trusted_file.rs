@@ -403,8 +403,6 @@ mod tests {
 
         let error = read_trusted_file(private.root.path(), private.uid, FileTier::Private, 8)
             .expect_err("a directory is not a regular file");
-        // Opening a directory read-only succeeds on Linux but fails with EISDIR elsewhere, so
-        // either way the caller must not be told it read a trusted file.
         assert!(
             matches!(
                 error,

@@ -156,8 +156,8 @@ impl Layout {
         let has_layout = initial_entries.iter().any(|name| name == "layout");
         let has_writer = initial_entries.iter().any(|name| name == "writer.lock");
 
-        // Once `layout` exists, every required root entry must already exist; recreating a missing
-        // one here would silently turn data loss into an apparently healthy empty store.
+        // Once `layout` exists, a missing root entry is data loss, and recreating it would make an
+        // empty store look healthy.
         if has_layout && !has_writer {
             return Err(corrupt_layout(root.path().to_path_buf()));
         }
@@ -183,8 +183,6 @@ impl Layout {
             .map_err(|source| writer_lock_failure(&root, source))?;
 
         let namespaces = if has_layout {
-            // Only an interrupted layout upgrade leaves a root temporary, and only the writer-lock
-            // holder may remove it, or a second opener could delete a live writer's file.
             for temporary in &upgrade_temporaries {
                 drop(root.open_private(temporary, false)?);
                 root.remove_file(temporary)?;
@@ -455,9 +453,7 @@ impl Directory {
         file: &File,
     ) -> Result<(), StorageHostError> {
         let metadata = file.metadata().map_err(|source| self.io_error(source))?;
-        // Every retained file is broker-owned, so group- or world-readable permissions are already
-        // a security loss; which check failed is logged, not returned, since `Corrupt` stays opaque
-        // to the guest.
+        // Which check failed is logged and not returned, since `Corrupt` stays opaque to the guest.
         if let Err(error) = dekopon_core::check_trusted_metadata(
             &self.diagnostic_child(name),
             &metadata,

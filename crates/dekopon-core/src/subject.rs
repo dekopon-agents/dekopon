@@ -677,7 +677,6 @@ impl AttestedSubject {
         }
     }
 
-    // Never decoded from a peer: the wire refuses a single GitHub form.
     #[must_use]
     pub const fn configured(subject: Subject) -> Self {
         Self(Forms::One(subject))

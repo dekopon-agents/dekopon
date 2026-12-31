@@ -313,7 +313,6 @@ pub(crate) struct Hold {
 }
 
 impl Hold {
-    // The wait stays with the first part, so one contended take is counted once.
     pub fn split(&self) -> Self {
         Self {
             take: self.take,

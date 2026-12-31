@@ -104,7 +104,6 @@ pub(crate) fn encode_component(part: &str) -> String {
     out
 }
 
-// Listings skip host names this encoding could not have produced.
 pub(crate) fn decode_component(encoded: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(encoded.len());
     let mut input = encoded.bytes();

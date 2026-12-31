@@ -422,7 +422,6 @@ fn run_script(args: &RunArgs, runtime: &tokio::runtime::Runtime) -> Result<ExitC
     Ok(ExitCode::from(printed.exit_code.get()))
 }
 
-// The shell drops the last line's newline.
 fn print_text(text: &str) -> Result<(), ConsoleError> {
     if text.is_empty() {
         return Ok(());
@@ -442,9 +441,8 @@ fn full_screen(
     let options = console_options(session, &selection, runtime);
     let agents = selection.catalog.agents().cloned().collect();
 
-    // The runtime comes up before the screen does, because connecting proves a broker is actually
-    // answering and that refusal has to reach a plain terminal rather than a frame the operator
-    // then has to quit out of.
+    // Connecting before the screen opens lets a refusal reach a plain terminal instead of a frame
+    // the operator has to quit.
     let (client, socket) = runtime.block_on(connect(&options))?;
     tracing::debug!(
         name: "console.opening",
@@ -493,7 +491,7 @@ mod mode_tests {
             let (started, ready) = tokio::sync::oneshot::channel();
             let worker = runtime.spawn_blocking(move || {
                 assert!(started.send(()).is_ok());
-                std::thread::sleep(Duration::from_secs(2)); // deliberately ignores cancel
+                std::thread::sleep(Duration::from_secs(2));
             });
             ready.blocking_recv().unwrap();
             let start = Instant::now();
@@ -636,8 +634,6 @@ fn run_console(
         eprintln!("warning: {}", telemetry::TelemetryError::Shutdown);
     }
     drop(entered);
-    // A script stopped at its limit may leave unabortable blocking work behind, and its output is
-    // already printed; do not let runtime Drop wait for that worker forever.
     shutdown_console_runtime(runtime, std::time::Duration::from_secs(5));
     result
 }

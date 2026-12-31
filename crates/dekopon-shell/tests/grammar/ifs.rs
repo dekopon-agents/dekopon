@@ -1,17 +1,6 @@
-// Corpus exclusions:
-// - Bare subshells, here-strings and process substitution: rejected parser syntax; use supported substitutions and input pipes.
-// - ANSI-C quoting, indirect expansion and unsupported parameter operators: outside the accepted language.
-// - printf -v, mapfile, unsupported read flags and unrelated OS commands: absent builtins/options; fixtures use the supported subset.
-// - Input NUL and non-UTF-8 bytes: shell values are UTF-8 text; malformed Bash output remains covered by explicit refusal assertions.
-// - Locales other than the fixed UTF-8 locale used by the oracle.
-// - Filesystem pathname expansion: this interpreter has no filesystem globbing.
-
-// Intentional differences from Bash:
-// - Agent diagnostics include [N] after &, failed command names and the reason set -e stopped a script.
-// - Pipeline diagnostics follow stdout unless a redirect joins the streams.
-// - A syntax error on any line prevents the entire script from running.
-// - The last stage of a pipe (including while read) keeps its variables.
-// - Outside $(...), nounset exits 1 instead of 127, as does wait for an unknown job.
+// Unlike Bash on purpose: pipeline diagnostics follow stdout unless a redirect joins the streams,
+// a syntax error on any line stops the whole script, the last stage of a pipe keeps its variables,
+// and outside $(...) nounset, like wait for an unknown job, exits 1 and not 127.
 
 use super::*;
 use std::{
@@ -122,7 +111,6 @@ fn compare_result(script: &str, diagnostics: Diagnostics) {
     compare_result_pair(script, script, diagnostics);
 }
 
-// Only repeatable scripts can separate stderr by running twice.
 fn compare_result_pair(script: &str, reference: &str, diagnostics: Diagnostics) {
     let scratch = tempfile::tempdir().expect("Bash scratch directory");
     let expected = bash_output(reference, scratch.path());
@@ -666,11 +654,9 @@ fn review_unset_function_prefix_reveals_the_enclosing_binding() {
     }
 }
 
-/// Bash 5.2 splits on IFS bytes, so when a value's multibyte character shares a byte with IFS, its
-/// fields depend on the C library and on the signedness of `char`: for `IFS=' éĠ' v='a à'`, x86_64
-/// glibc gives `a` and an empty field, aarch64 glibc `a` and a lone 0xA0 byte, macOS only `a`. The
-/// interpreter follows x86_64 glibc, so those rows are pinned here and compared with Bash on that
-/// platform only. `None` is the UTF-8 refusal.
+// Bash 5.2 splits on IFS bytes, so when a character shares a byte with IFS its fields depend on the
+// C library and on the signedness of `char`: these rows pin what x86_64 glibc gives and are
+// compared with Bash only there.
 const SHARED_BYTE_RESULTS: &[(usize, Option<&[&str]>)] = &[
     (0, None),
     (1, Some(&["a à"])),

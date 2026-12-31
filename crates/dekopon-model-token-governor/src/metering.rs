@@ -399,7 +399,7 @@ impl Metering {
         }
     }
 
-    // The store serializes pruning with writes and stops on a failed transaction.
+    // We can advance before commit because the store serializes writes and stops on failure.
     pub fn advance_windows(&self, now: UnixMillis) -> Vec<Range<UnixMillis>> {
         let mut ranges = Vec::new();
         for budget in self.budgets.values().chain(self.models.values()) {

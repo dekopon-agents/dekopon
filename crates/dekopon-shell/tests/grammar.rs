@@ -688,7 +688,6 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
     ]),
     ("read_reports_end_of_input_as_a_status_not_a_diagnostic", &[
         ends("echo one | while read line; do echo $line; done", "one", 0),
-        // No lines is a failing read.
         exits("printf '' | read x", 1),
     ]),
     ("read_binds_several_names_by_splitting_on_whitespace", &[
@@ -761,10 +760,7 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
         exits("nosuchcmd 2>/dev/null", 127),
     ]),
     ("two_to_one_leaves_a_quiet_command_s_value_and_its_type_alone", &[
-        // 2>&1 merges output only when there is an actual diagnostic to merge; otherwise a structured
-        // value must not be flattened into its own JSON text.
         prints("echo hi 2>&1", "hi"),
-        // A quiet provider command keeps its object.
         prints("probe object --a 1 2>&1 | jq -r .a", "1"),
     ]),
     ("two_to_one_carries_diagnostics_written_before_an_exit_or_return", &[
@@ -1925,9 +1921,6 @@ fn xargs_maps_a_command_over_a_list() {
 
 #[test]
 fn a_capability_shaped_word_is_an_ordinary_unknown_command() {
-    // A capability is only reachable through its provider's command word; a bare
-    // capability-identifier-shaped word is not itself callable, even for a capability this session
-    // holds.
     let fixture = Fixture::default();
     let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
         "wikipedia_page --title x; echo $?\ncli-probe.upper --text hi; echo $?",
@@ -2996,8 +2989,6 @@ fn a_redirection_covers_the_whole_body_of_the_function_it_is_written_on() {
 
 #[test]
 fn a_fatal_diagnostic_is_never_swallowed_by_a_redirection() {
-    // A fatal diagnostic must not be swallowed by a stderr redirect, or a model would see an empty
-    // result with no explanation.
     let outcome = run_with(
         "loop() { loop; }\nloop 2>/dev/null",
         Limits {

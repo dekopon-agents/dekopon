@@ -2461,7 +2461,6 @@ fn a_rollback_that_frees_space_spares_the_idle_workspace_on_upgrade() {
     put(&channel(&host, "active"), "remove", b"x").unwrap();
     host.save_workspace_counts().unwrap();
 
-    // Older brokers empty every stage at boot and unlink published files without saving counts.
     let files = walk(&fixture.root.join("workspace/pools"));
     for path in &files {
         if path.parent().unwrap().ends_with("stage") {

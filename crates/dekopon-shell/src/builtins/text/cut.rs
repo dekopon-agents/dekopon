@@ -79,7 +79,6 @@ impl Selection {
                 } else {
                     boundary.start
                 };
-                // Merged ranges leave a gap, so consuming the next start cannot skip a selection.
                 let end = last
                     .and_then(|last| boundaries.find(|(index, _)| *index == last))
                     .map_or(line_len, |(_, boundary)| boundary.start);

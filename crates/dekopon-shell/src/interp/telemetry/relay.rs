@@ -277,7 +277,6 @@ impl<'a> Replay<'a> {
                 self.open.insert(id, open);
             }
             TraceEvent::Record { id, mut fields } => {
-                // Every process counts its pipelines from 1, and one trace can hold several.
                 if let Some(theirs) = fields.0.get(PIPELINE).and_then(Value::as_u64) {
                     let ours = *self.pipelines.entry(theirs).or_insert_with(next_pipeline);
                     fields.0.insert(PIPELINE.to_owned(), ours.into());

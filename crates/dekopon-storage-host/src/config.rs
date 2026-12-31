@@ -32,7 +32,6 @@ impl Default for StorageLimits {
     }
 }
 
-// Not part of `StorageLimits`, so no configuration file can set these.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StorageBounds {
     pub read_bytes_per_call: u64,
@@ -55,7 +54,6 @@ impl Default for StorageBounds {
 }
 
 impl StorageLimits {
-    // Every entry is charged `ENTRY_CHARGE`, so a store within `maxRootBytes` never holds more.
     pub(crate) const fn max_entries(&self) -> u64 {
         self.max_root_bytes / ENTRY_CHARGE
     }

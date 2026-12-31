@@ -23,8 +23,6 @@ pub(crate) fn echo(
     let mut suppress_newline = false;
     let mut escapes = false;
     let mut words = arguments;
-    // -n, -e, -E and their bundles are consumed as flags, matching busybox echo; leaving -e
-    // unconsumed would print it as data, corrupting the value the script produced.
     while let Some(first) = words.first() {
         if !is_echo_flags(first) {
             break;
@@ -96,7 +94,6 @@ impl Escapes {
     }
 }
 
-// Bytes, not chars: `\302\240` is one character.
 #[derive(Default)]
 struct Decoded<'a> {
     bytes: Vec<u8>,
@@ -324,8 +321,6 @@ pub(crate) fn evaluate_test(
     arguments: &[String],
     invoker: &dyn CapabilityInvoker,
 ) -> Result<CommandResult, CommandFailure> {
-    // Leading !s are counted in a loop, not recursion: argv length is attacker-controlled via array
-    // expansion, and one stack frame per ! could build a 20,000-deep stack and abort the process.
     let mut negations = 0usize;
     let mut arguments = arguments;
     while arguments.first().is_some_and(|first| first == "!") {
@@ -511,7 +506,6 @@ pub(crate) fn sleep(
         ));
     }
 
-    // An astronomical length has no representable end, so only the deadline or a stop ends it.
     let end = Duration::try_from_secs_f64(seconds)
         .ok()
         .and_then(|length| Instant::now().checked_add(length));

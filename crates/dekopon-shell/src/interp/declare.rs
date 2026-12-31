@@ -127,8 +127,6 @@ impl Evaluator<'_> {
         )
     }
 
-    // As in Bash, a list is worked out before its name is made local, so
-    // `local a=("${a[@]}" more)` reads the outer one.
     pub(super) fn expand_declared(
         &mut self,
         argv: &[crate::Arg],

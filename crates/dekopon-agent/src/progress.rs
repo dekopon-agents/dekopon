@@ -63,11 +63,9 @@ pub enum ProgressEvent {
         id: CallId,
         word: CommandWord,
         outcome: ToolOutcome,
-        // Absent when the call was cancelled, even when its script read a status.
         exit: Option<ExitCode>,
         duration: Duration,
     },
-    // One call of the shell tool, whatever its script runs.
     StepStarted {
         remark: Option<ProgressNote>,
         doing: Option<ProgressNote>,
@@ -170,7 +168,6 @@ fn quoted(text: &str) -> String {
     if !text.is_empty() && text.chars().all(plain) {
         return text.chars().take(MAX_COMMAND_LINE_CHARS + 1).collect();
     }
-    // An argument past the limit is cut anyway, so only what can be shown is copied.
     let shown: String = text.chars().take(MAX_COMMAND_LINE_CHARS + 1).collect();
     format!("'{}'", shown.replace('\'', "'\\''"))
 }

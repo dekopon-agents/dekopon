@@ -97,7 +97,6 @@ impl Budget {
         self.charge(at, actual)
     }
 
-    // The time returned is the one charged, which a clock set back does not move back.
     pub(crate) fn charge(&mut self, at: UnixMillis, actual: Tokens) -> UnixMillis {
         self.meters.iter_mut().fold(at, |charged, meter| {
             meter.charge(at, actual);
@@ -175,7 +174,7 @@ impl Budget {
         openings: &[Opening],
         history: &[(UnixMillis, Tokens)],
     ) -> Vec<Opening> {
-        // A model can keep rows already folded into agent credit, including ties at the last millisecond.
+        // A model can retain rows already in agent credit, including ties in the last millisecond.
         let after = history.iter().map(|(at, _)| at.0.saturating_add(1)).max();
         self.replayed(now, openings, history)
             .iter()

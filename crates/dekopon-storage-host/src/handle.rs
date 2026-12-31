@@ -137,8 +137,8 @@ impl StorageHandle {
         limits: &StorageLimits,
         bounds: StorageBounds,
     ) -> Result<(FileLockGuard, Usage), StorageHostError> {
-        // This is the one defined lock order: `Namespace::resolve` already holds the base lease
-        // before the generation lease is taken here.
+        // This is the one lock order: `Namespace::resolve` already holds the base lease before the
+        // generation lease is taken here.
         let lease = namespace.directory.open_private("lease.lock", false)?;
         let lease = FileLock::new("storage.generation_lease", bounds.lock_timeout, None)
             .acquire_blocking(lease, None)
@@ -295,8 +295,6 @@ impl StorageHandle {
         Ok(identity)
     }
 
-    // Growth must be counted before private data is touched, or concurrent root users could
-    // overrun the accounted quota.
     pub(crate) fn reserve_candidate(
         &mut self,
         changes: &[(&str, Option<u64>)],
@@ -402,7 +400,6 @@ impl StorageHandle {
                 .observed_usage(&planned)
                 .inspect_err(StorageHostError::trace_io_failure),
         };
-        // An unmeasured result leaves the planned growth counted, so the total is never too low.
         let settled = measured.and_then(|usage| {
             self.ledger.settle(planned.counted_bytes, usage.bytes)?;
             self.usage = usage;

@@ -436,7 +436,6 @@ pub struct HttpError {
     transport_cause: Option<String>,
     refusal: Option<RequestRefusal>,
     login: Option<Box<login::RefusedLogin>>,
-    // Set when `message` names where the request was going, which the console never prints.
     console_message: Option<&'static str>,
 }
 
@@ -1347,7 +1346,6 @@ pub struct BufferedHttpClient {
     secret_grant: Option<SecretUseGrant>,
     credential: Option<BoundCredential>,
     logins: Option<HostLogins>,
-    // A server that heard one login can still echo it after a later request picked another.
     earlier_logins: Vec<SecretBytes>,
     slots: ChatSlotValues,
     ceilings: HttpHostCeilings,
@@ -1360,7 +1358,6 @@ pub struct BufferedHttpClient {
     asset_over_budget: bool,
     spool_failure: Option<SpanOutcome>,
     evidence: Vec<HttpCallEvidence>,
-    // The address a templated request asked for, until its span records that or the rebuilt one.
     asked_url: Option<String>,
     usage_format: Option<UsageFormat>,
     resolved: HashMap<String, Vec<SocketAddr>>,
@@ -1545,8 +1542,6 @@ impl BufferedHttpClient {
     pub async fn send(&mut self, mut request: Request) -> Result<Response, HttpError> {
         let span = self.open_request_span(&request);
         let evidence_index = self.evidence.len();
-        // This must use instrument, not enter: holding an entered guard across these awaits would
-        // leave the span current on whatever thread happens to poll unrelated tasks.
         let mut in_flight = InFlight::armed(&span);
         let result = self
             .send_with_metadata(&mut request, ResponseMetadata::Ordinary)
@@ -1584,9 +1579,8 @@ impl BufferedHttpClient {
         if let Some(address) = address {
             span.record("server.address", &*traced_text(&address, sent));
         }
-        // The exporter keeps every value recorded for a field, so a request a template may still
-        // rebuild waits for its final address, and one whose login is picked by host waits for the
-        // key that address must not show.
+        // The exporter keeps every value recorded for a field, so a request whose address or login
+        // can still change waits for its final address.
         if self.logins.is_some()
             || self
                 .grant
@@ -1734,9 +1728,6 @@ impl BufferedHttpClient {
         if let Some(transport) = &self.test_transport {
             transport.guest(guest);
         }
-        // Credential injection happens strictly after every guest-facing check, and its binding is
-        // narrower than the grant and fails closed: an allowed-but-unbound destination is refused
-        // rather than sent unauthenticated.
         if let Some(secret) = &self.secret_grant
             && self
                 .secret_injections
@@ -1748,8 +1739,8 @@ impl BufferedHttpClient {
                 "the authorized secret injection limit is exhausted",
             ));
         }
-        // Evidence is pushed before the credential decision so a binding refusal still leaves an
-        // accounted, status-less record rather than a silent gap.
+        // Evidence is pushed before the credential decision, so a binding refusal still leaves a
+        // record.
         let evidence_index = self.evidence.len();
         self.evidence.push(HttpCallEvidence {
             method: prepared.method.as_str().to_owned(),
@@ -1892,8 +1883,8 @@ impl BufferedHttpClient {
             ..
         } = &prepared;
 
-        // DNS resolution is cached for this context's lifetime, but every cached address is still
-        // validated on each call, so caching narrows latency, not what may be reached.
+        // Every cached address is still validated on each call, so caching never widens what may be
+        // reached.
         let answer = if let Some(answer) = self.resolved.get(authority) {
             answer.clone()
         } else {
@@ -2245,8 +2236,8 @@ impl RequestRules<'_> {
                 "URI user information and fragments are prohibited",
             ));
         }
-        // host_str() returns IPv6 addresses bracketed, but resolution, pinning, and credential
-        // matching all require the bare unbracketed form.
+        // host_str() returns IPv6 addresses bracketed, but resolution, pinning and credential
+        // matching need them bare.
         let host = unbracketed_host(
             url.host_str()
                 .ok_or_else(|| http_error(ErrorCode::InvalidUri, "URI has no host"))?,
@@ -2853,7 +2844,6 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         return is_forbidden_ipv4(ipv4);
     }
     let segments = ip.segments();
-    // Permit only global-unicast 2000::/3, then remove IETF special-purpose 2001::/23.
     (segments[0] & 0xe000) != 0x2000
         || (segments[0] == 0x2001 && (segments[1] & 0xfe00) == 0)
         || (segments[0] == 0x2001 && segments[1] == 0x0db8)
@@ -3025,9 +3015,6 @@ fn record_http_outcome(
     outcome
 }
 
-/// Marks an `http.request` span red if the request's future is dropped before it records an
-/// outcome: the invocation ran out of time, or its caller went away, while the server had not
-/// answered. A request that recorded its outcome settles this first.
 #[derive(Debug, Default)]
 pub(crate) struct InFlight(Option<tracing::Span>);
 

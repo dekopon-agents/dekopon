@@ -429,7 +429,6 @@ impl JobCompletion {
     }
 }
 
-// JSON in an unnamed file, so whoever passes its descriptor on never holds what is in it.
 #[derive(Debug)]
 pub(crate) struct Stored {
     pub(crate) file: File,
@@ -472,7 +471,6 @@ impl Stored {
     }
 }
 
-// Any parse of the same text numbers its definitions alike.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub(crate) struct Definition {
     pub(crate) text: usize,
@@ -595,7 +593,6 @@ pub(crate) fn head(text: &str) -> &str {
     &text[..text.floor_char_boundary(200)]
 }
 
-// It says nothing of what becomes of the job: a stop ends it too, and a deadline may not.
 pub(crate) fn cut_off(id: JobId, text: Option<&str>) -> String {
     let named = text.map_or_else(String::new, |text| format!(" ({})", head(text)));
     format!("job {id}{named}: still running when this script ended; see `jobs --result {id}`")

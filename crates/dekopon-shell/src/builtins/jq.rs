@@ -485,7 +485,7 @@ pub(crate) fn stream(
     let arena = Arena::default();
     let main = load::parse(&filter, |parser| parser.term()).map(|mut body| {
         format_numbers(&mut body);
-        // Only the loader may call the entry point, or an undefined _main would recurse.
+        // Only the loader may call the entry point, or an undefined `_main` would recurse.
         [
             Def {
                 name: "!filter",
@@ -812,8 +812,8 @@ fn describe_load_errors<P>(errors: &[(File<&str, P>, jaq_core::load::Error<&str>
                 .map(|(name, message)| format!("{name}: {message}"))
                 .collect::<Vec<_>>()
                 .join("; "),
-            // `Expect::as_str` panics for non-standard delimiters, so lex errors are described
-            // structurally instead. An untrusted filter must never be able to abort the process.
+            // `Expect::as_str` panics for non-standard delimiters, which an untrusted filter could
+            // use to abort the process.
             jaq_core::load::Error::Lex(entries) => entries
                 .iter()
                 .map(|(expected, found)| format!("expected {expected:?} near {found:?}"))

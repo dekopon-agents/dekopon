@@ -5,13 +5,10 @@ use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanProcessor};
 use parking_lot::Mutex;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-/// Spans as the OpenTelemetry pipeline exports them, so a test reads the status a collector would
-/// show rather than the tracing fields that feed it.
 #[derive(Clone, Debug, Default)]
 pub struct ExportedSpans(Arc<Mutex<Vec<SpanData>>>);
 
 impl ExportedSpans {
-    /// A subscriber for this thread that exports through the layer settings the daemons install.
     #[must_use]
     pub fn install() -> (Self, tracing::subscriber::DefaultGuard) {
         let exported = Self::default();
@@ -20,7 +17,6 @@ impl ExportedSpans {
         (exported, guard)
     }
 
-    /// The exporting layer, for a test that composes its own subscriber.
     #[must_use]
     pub fn layer<S>(&self) -> impl tracing_subscriber::Layer<S>
     where
@@ -34,7 +30,6 @@ impl ExportedSpans {
             .with_tracer(provider.tracer("dekopon-test-support"))
     }
 
-    /// The status of each ended span with this name, in the order they ended.
     #[must_use]
     pub fn statuses(&self, name: &str) -> Vec<Status> {
         self.0

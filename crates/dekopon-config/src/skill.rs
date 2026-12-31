@@ -492,8 +492,8 @@ fn read_bounded_text(
     let bytes = reader
         .read(&folder.declared.join(folder.relative(path)?), path)
         .map_err(|error| SkillError::source(path, error))?;
-    // The metadata length is only a hint a concurrent writer can outrun; the actual read length is
-    // what's enforced.
+    // The metadata length is only a hint a concurrent writer can outrun, so the length actually
+    // read is what's enforced.
     if bytes.len() > maximum {
         return Err(SkillError::TooLarge {
             path: path.to_path_buf(),

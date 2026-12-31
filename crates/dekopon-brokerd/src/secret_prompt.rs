@@ -58,8 +58,8 @@ fn read_typed(stdin: &Stdin, mut mode: Termios, prompt: &str) -> io::Result<Secr
             count => chunk.iter().take(count).for_each(|byte| typed.push(*byte)),
         }
     }
-    // A terminal that doesn't mark a paste sends the lines after the first one late, and the shell
-    // would show, run and keep them. A read now ends empty only once the terminal is quiet.
+    // A terminal that doesn't mark a paste sends its later lines late, and the shell would show,
+    // run and keep them, so a read now ends empty only once the terminal is quiet.
     mode.special_codes[SpecialCodeIndex::VMIN] = 0;
     mode.special_codes[SpecialCodeIndex::VTIME] = QUIET_TENTHS;
     tcsetattr(stdin, OptionalActions::Now, &mode)?;

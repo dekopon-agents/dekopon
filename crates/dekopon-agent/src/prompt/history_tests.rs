@@ -44,8 +44,7 @@ fn assert_window_is_well_formed(history: &History) {
             !fields.contains_key("tool_call_id"),
             "message {index} replays an orphaned tool result"
         );
-        // A replayed message must carry plain text content, or the ChatGPT backend silently
-        // drops it with no error.
+        // The ChatGPT backend silently drops a replayed message that has no plain text content.
         assert!(
             fields.contains_key("content"),
             "message {index} replays without content"

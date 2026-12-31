@@ -109,7 +109,6 @@ pub(crate) struct LoginDesk<'a> {
 }
 
 impl LoginDesk<'_> {
-    // One login is decided and resolved at most once a call, however many requests spend it.
     pub(crate) async fn serve(self, mut requests: Receiver<LoginRequest>) -> Infallible {
         let mut picked = BTreeMap::new();
         let mut nth = 0_u32;
@@ -521,7 +520,6 @@ impl Broker {
         }
     }
 
-    // One sentence whether the login is closed, unlisted or unknown, so it never says which exist.
     pub(crate) fn unusable_login(
         &self,
         context: &AuthenticatedContext,

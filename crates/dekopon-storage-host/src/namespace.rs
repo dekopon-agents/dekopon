@@ -27,7 +27,6 @@ const DATABASE: &str = "main.db";
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum StoredScope {
-    // Folders of this scope are still on disk, so their identity must decode, but no grant opens one.
     PrivateConversation,
     #[serde(untagged)]
     Granted(StorageScope),
@@ -130,8 +129,6 @@ pub fn copy_agent_database(
     let (mut database, length) = open_agent_database(namespaces, provider, agent)?;
     let (root_usage, _) = scan_root_usage(&layout, limits.max_entries())?;
     let encoded_identity = destination.encode()?;
-    // The whole copy must fit before its first entry: a copy that is stopped leaves its folder
-    // behind, and a store above `maxRootBytes` can't be opened again.
     let generation_bytes = (4 * ENTRY_CHARGE)
         .checked_add(length)
         .ok_or(StorageHostError::Arithmetic)?;
@@ -147,7 +144,6 @@ pub fn copy_agent_database(
         return Err(StorageHostError::QuotaExceeded.into());
     }
 
-    // The layout holds the exclusive writer lock through publication and cleanup.
     let temporary = namespaces.unique_temporary_name()?;
     let result = (|| {
         let staged = namespaces.ensure_directory(&temporary)?;

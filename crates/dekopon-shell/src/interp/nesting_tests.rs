@@ -164,7 +164,6 @@ fn a_saved_file_that_runs_itself_ends_at_the_depth_limit_on_a_two_mib_stack() {
         "echo reached; echo 'bash f.sh' > f.sh; bash f.sh".to_owned(),
         "echo reached; echo '. f.sh' > f.sh; . f.sh".to_owned(),
     ];
-    // Each file runs the next, so the last is parsed on top of thirty running ones.
     let files = (0..30)
         .map(|file| format!("echo '. {}.sh' > {file}.sh; ", file + 1))
         .collect::<String>();

@@ -47,8 +47,6 @@ fn render(value: &impl fmt::Display, maximum: usize) -> BoundedDisplay {
         bytes: 0,
         cut: false,
     };
-    // This assumes the sink itself never errors; if it ever could, a real sink failure would be
-    // miscounted as a truncated value.
     if write!(sink, "{value}").is_err() {
         sink.cut = true;
     }

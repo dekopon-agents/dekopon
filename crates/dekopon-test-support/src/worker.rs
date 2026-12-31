@@ -26,7 +26,6 @@ pub fn serve_as_the_worker(limit_allocator: impl FnOnce(u64) -> Result<(), Strin
 }
 
 pub fn supply_worker() {
-    // A test may have supplied the program under test already, and that one stands.
     let _supplied = dekopon_shell::set_worker_executable(worker_program());
 }
 

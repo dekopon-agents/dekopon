@@ -29,7 +29,6 @@ pub(crate) struct Control {
     runtime: Handle,
     stop: StopNotice,
     ended: AtomicBool,
-    // Sent with the end itself: a process killed between the two would have the gateway say it twice.
     closing: Mutex<Option<Vec<Printed>>>,
 }
 
@@ -326,7 +325,6 @@ impl CapabilityInvoker for Gateway {
         Some(&self.jobs)
     }
 
-    // Only `wake` and `ask` invoke directly, and the gateway runs those whole.
     fn invoke(&self, _: CommandProposal, _: Streams, _: &TreeContext) -> CapabilityCallResult {
         CapabilityCallResult::NotFound
     }
@@ -340,7 +338,6 @@ impl Control {
         tree: &TreeContext,
     ) -> Result<RunResult, LimitExceeded> {
         let word = call.word.clone();
-        // A script that this command's provider starts draws on the same turn.
         self.tell(&Message::ReturnSteps(tree.take_unused_steps()));
         let message = Message::Run {
             span: current_span(),
@@ -471,7 +468,6 @@ fn serve(limit_allocator: impl FnOnce(u64) -> Result<(), String>) -> Result<(), 
     let control = Control::new(UnixStream::from(socket), runtime.handle().clone())
         .map_err(|error| format!("could not open the gateway's socket: {error}"))?;
 
-    // One thread more than the scripts may use, for the first script itself.
     let threads = ShellThreads::new(
         start.shell_threads.saturating_add(1),
         runtime.handle().clone(),
@@ -534,7 +530,6 @@ async fn listen(
         };
         match told {
             Ok((ToProcess::Stop(limit), _)) => control.stop.give(limit),
-            // The gateway also hangs up once the script has said that it ended.
             Err(_gone) if control.ended.load(Ordering::Acquire) => return,
             Ok((ToProcess::Child(_), _)) | Err(_) => end_group(),
         }
@@ -563,7 +558,6 @@ fn step_lender(control: &Arc<Control>) -> Lender {
 struct Script {
     start: Start,
     control: Arc<Control>,
-    // A script's stdin, or a job's variables.
     sent: Option<OwnedFd>,
 }
 
@@ -667,7 +661,6 @@ impl Script {
             control: Arc::clone(&control),
             surface,
         };
-        // A job reads its copy before this, as nothing it traces can precede its first message.
         let relay = Arc::clone(&control);
         let relayed = tracing_subscriber::registry()
             .with(RelayLayer(move |event| relay.tell(&Message::Trace(event))));

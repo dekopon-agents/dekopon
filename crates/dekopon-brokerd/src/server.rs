@@ -199,8 +199,8 @@ impl BrokerServer {
             self.open_connections.send_replace(tasks.len());
             tokio::select! {
                 () = &mut shutdown => break,
-                // Without this branch, a finished connection's outcome is only logged once the next
-                // connection arrives, delaying the failure an operator must act on.
+                // Without this branch, a finished connection's failure is logged only when the next
+                // connection arrives.
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => observe_task(result),
                 accepted = listener.accept() => {
                     let stream = match accepted {
@@ -305,8 +305,6 @@ impl BrokerServer {
         }
     }
 
-    // A peer whose connect completed before admission closed is already connected and may have
-    // written its request, so it is served rather than reset with the listener.
     fn admit_backlog(
         &self,
         listener: UnixListener,
@@ -342,8 +340,8 @@ async fn capacity_refusal(limits: FrameLimits) -> Result<Vec<u8>, ProtocolError>
     Ok(frame)
 }
 
-// One non-blocking write into a fresh socket's empty buffer: the refusal never waits for a permit,
-// a task or the peer.
+// One non-blocking write into a fresh socket's empty buffer, so the refusal never waits for a
+// permit, a task or the peer.
 fn refuse_over_capacity(stream: UnixStream, frame: &[u8]) -> bool {
     stream
         .into_std()
@@ -495,8 +493,8 @@ async fn handle(
     let uid = credentials.uid();
     let mut stream = DescriptorStream::new(stream);
     let Some(peer) = identities.get(&uid) else {
-        // The wire refusal is deliberately opaque; an unmapped UID is also the usual reason a
-        // broker's readiness probe fails, since it connects as the broker's own UID.
+        // An unmapped UID is also the usual reason a broker's readiness probe fails, since it
+        // connects as the broker's own UID.
         dekopon_core::warn_event!(
             event: "broker_peer_unmapped",
             class: "unmapped-uid",
@@ -526,8 +524,6 @@ async fn handle(
     } = match received {
         Ok(request) => request,
         Err(error) => {
-            // Timeout, oversized frame, and bad JSON share one wire code; only the bounded message
-            // is logged, never the frame's bytes, so decoding can't leak data.
             dekopon_core::warn_event!(
                 event: "broker_request_frame_invalid",
                 class: protocol_error_kind(&error),
@@ -732,7 +728,6 @@ async fn handle(
                 return refuse_invalid_claim(&mut stream, limits).await;
             }
             let span = invocation_span(&invocation, trace_parent, attestation.as_ref());
-            // An alias is recorded, refused and reported as the command it runs.
             let resolved = broker.command_word(&word).unwrap_or(&word);
             let command_span = tracing::info_span!(
                 parent: &span, "broker.command_run", word = %resolved,
@@ -830,7 +825,6 @@ async fn handle(
                         RunOutcome::Refused {
                             error: dekopon_broker_protocol::ComponentFailure {
                                 code: dekopon_broker_protocol::ERROR_HOST_MEMORY.to_owned(),
-                                // The agent is shown the message and never the code.
                                 message: "host-memory-budget: The broker is out of memory right now. Nothing ran. Try again in a moment.".to_owned(),
                             },
                         },
@@ -1250,8 +1244,8 @@ struct Upcaller<'a> {
 }
 
 impl Upcaller<'_> {
-    // The hangup detector consumes a byte, so it runs only between upcalls; while one is open the
-    // reply read is what notices the gateway leaving.
+    // The hangup detector consumes a byte, so it runs only between upcalls, and while one is open
+    // the reply read is what notices the gateway leaving.
     async fn converse<F: Future>(
         &self,
         stream: &mut DescriptorStream,
@@ -1347,7 +1341,6 @@ impl Upcaller<'_> {
                 if !descriptors.is_empty() {
                     return Err(UpcallError::Frame(ProtocolError::UnexpectedDescriptors));
                 }
-                // The guest may already be gone; its exit then has no reader.
                 drop(reply.send(UpcallExit {
                     status,
                     stderr,

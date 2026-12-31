@@ -91,7 +91,6 @@ impl Broker {
             space: context.space.clone(),
             tools: BTreeMap::new(),
         };
-        // Only the prompt decision can vary with the unknowns after attestation succeeds.
         if context.via().is_none() {
             return Ok(session);
         }

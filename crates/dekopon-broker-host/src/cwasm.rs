@@ -15,8 +15,8 @@ use wasmtime::{Engine, component::Component};
 use crate::metadata::identify_bytes;
 
 const MAX_INDEX_BYTES: u64 = 4096;
-// Compiled artifacts can exceed the 64 MiB source ceiling; this bounds refusal only, never
-// allocation from an unchecked on-disk length, and promises nothing about resident memory.
+// Compiled artifacts can exceed the 64 MiB source ceiling, and this bounds only what is refused,
+// promising nothing about resident memory.
 const MAX_CWASM_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_CACHE_OBJECTS: usize = 1024;
@@ -441,7 +441,6 @@ fn publish(path: &Path, bytes: &[u8]) -> wasmtime::Result<()> {
         .ok_or_else(|| wasmtime::Error::msg("compiled artifact has no parent"))?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(bytes)?;
-    // Never overwrite a mapped inode; publishers hold the store lock.
     temporary.persist_noclobber(path).map_err(|error| {
         wasmtime::Error::msg(format!(
             "publish compiled artifact {}: {error}",

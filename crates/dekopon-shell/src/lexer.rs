@@ -514,8 +514,6 @@ impl<'a> Lexer<'a> {
                 '\'' => self.read_single_quoted()?,
                 '"' => self.read_double_quoted(Enclosure::DoubleQuoted)?,
                 '$' => self.read_dollar(index, Enclosure::Bare)?,
-                // Backticks are rejected by name rather than falling through as literal text, since
-                // silently treating them as text would make a script look like its command had run.
                 '`' => self.read_backtick()?,
                 '(' if self.position == Position::Command
                     && !self.word_started
@@ -753,7 +751,6 @@ impl<'a> Lexer<'a> {
         (name, Word { parts })
     }
 
-    // The text after a name's `[`, up to and with its `]`.
     fn read_item_subscript(&mut self) -> Result<Word, ParseError> {
         let line = self.line;
         self.in_parameter_lexer(line, |lexer| {
@@ -886,9 +883,6 @@ impl<'a> Lexer<'a> {
                 Ok(())
             }
             Some((_, character)) => {
-                // An escaped character is recorded as a single-quoted part, not merged into literal
-                // text, so a case pattern can tell an escaped asterisk from the bare wildcard
-                // default, which would otherwise capture everything.
                 self.push_part(WordPart::SingleQuoted(character.to_string()));
                 Ok(())
             }
@@ -1051,9 +1045,6 @@ impl<'a> Lexer<'a> {
                     self.chars.next();
                     quoted = true;
                     match self.chars.next() {
-                        // Folding a line continuation's newline into the here-document delimiter
-                        // would create a terminator no body line could match, swallowing the rest
-                        // of the script and skewing later line numbers.
                         Some((_, '\n')) => {
                             return Err(ParseError::lexical(line, LexError::SplitHereDelimiter));
                         }
@@ -1117,8 +1108,6 @@ impl<'a> Lexer<'a> {
                 line.push(character);
             }
 
-            // The <<- form strips leading tabs only, never spaces, from both body lines and the
-            // terminator, letting a here-document be indented with its surrounding block.
             let content = if specification.strip_tabs {
                 line.trim_start_matches('\t')
             } else {
@@ -1669,7 +1658,6 @@ impl<'a> Lexer<'a> {
             return Ok((Word::default(), '}'));
         }
         self.in_parameter_lexer(line, |lexer| {
-            // In `${x////-}` Bash takes the first slash after `//` as pattern text.
             if terminators.contains(&'/') && lexer.chars.next_if(|(_, ch)| *ch == '/').is_some() {
                 lexer.push_literal('/');
             }
@@ -1895,8 +1883,6 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    // Each subscript is read once, here: reading it again from the body would double the work at
-    // every level of nesting.
     fn read_balanced(&mut self, start: usize) -> Result<(&'a str, Vec<Subscript>), ParseError> {
         let opened = self.line;
         let mut depth = 2_usize;
@@ -1999,9 +1985,6 @@ impl<'a> Lexer<'a> {
     }
 
     fn read_operator(&mut self, character: char, grammar: Grammar) -> Result<(), ParseError> {
-        // A leading descriptor digit, as in 2>, belongs to the redirection operator, not to argv;
-        // treating it as an ordinary word would redirect the command's own output where the script
-        // never asked.
         let mut source = Stream::Stdout;
         let descriptor = match grammar {
             Grammar::Command => {

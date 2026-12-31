@@ -1301,7 +1301,6 @@ pub(crate) fn parse_subscript(source: &str) -> Result<ArithExpr, ParseError> {
     parse_arithmetic_tokens(tokens, 1, Depth::top(&RefCell::default()))
 }
 
-// `None` when a `]` inside the text closes the subscript early.
 pub(crate) fn parse_key(text: &str) -> Result<Option<Word>, ParseError> {
     let source = format!("{text}]");
     let definitions = RefCell::default();

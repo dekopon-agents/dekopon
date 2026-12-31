@@ -226,8 +226,6 @@ impl App {
         if !self.busy {
             return false;
         }
-        // Never "cancelled": a provider request the broker already accepted still finishes, and an
-        // operator who reads this as a rollback will not check the audit chain.
         self.notice = Some(Notice::info(
             "stopping at the next boundary; calls already sent to the broker still complete",
         ));

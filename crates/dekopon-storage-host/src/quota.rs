@@ -34,8 +34,8 @@ impl QuotaLedger {
         })
     }
 
-    // The store must never pass `maxRootBytes`, because one above it can't be opened again. So the
-    // growth is added in the same critical section that checks it, before the disk changes.
+    // A store above `maxRootBytes` can't be opened again, so growth is added in the same critical
+    // section that checks it, before the disk changes.
     pub(crate) fn grow(&self, namespace_after: u64, growth: u64) -> Result<(), StorageHostError> {
         let mut state = self.state.lock();
         let root_after = state

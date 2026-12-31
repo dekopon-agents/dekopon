@@ -27,8 +27,6 @@ spec:
 
 fn binary() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dekopon-console"));
-    // The subject is the one setting with no default, and it reads the environment. A developer
-    // machine that exports it would otherwise change what these tests assert.
     command.env_remove("DEKOPON_CONSOLE_SUBJECT");
     command.env_remove("DEKOPON_BROKER_UID");
     command
@@ -156,8 +154,6 @@ fn a_subject_no_service_could_issue_is_refused_at_the_command_line() {
         .output()
         .expect("the console binary starts");
 
-    // Exit 2, not a broker refusal several steps later where the operator learns nothing about
-    // which part was wrong.
     assert_eq!(output.status.code(), Some(2));
 }
 
@@ -226,8 +222,6 @@ fn explicit_profile_is_bound_to_its_agent() {
 
 #[test]
 fn explicit_subject_cannot_be_replaced_by_a_later_picker_profile() {
-    // Neither profile is selected at startup; without the conflict check a picker hop could
-    // silently replace the explicitly supplied subject with either authored identity.
     let profiles_text = "profiles:\n  - name: first\n    agent: reviewer\n    subject: drn:slack:user:t0123abc:u9xyz\n  - name: second\n    agent: other\n    subject: drn:slack:user:t0123abc:u8xyz\n";
     let (_dir, catalog, profiles) = profile_fixture(profiles_text);
     let output = binary()
@@ -607,7 +601,6 @@ fn pty_console(socket: &Path, catalog: &Path, direct: bool) -> String {
         }
         std::thread::sleep(Duration::from_millis(30));
     };
-    // Direct agent entry starts in composing mode, where 'q' edits the script rather than quits.
     stdin.write_all(b"\x03").unwrap();
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -671,7 +664,6 @@ fn run_refuses_an_implicit_default_profile_before_broker_connection() {
     );
 }
 
-// A container sets these once, so the flags of `run` read them too.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run(fixture: &PtyBroker, subject: &str) -> Command {
     let mut command = binary();
@@ -728,7 +720,6 @@ fn a_whole_script_prints_what_the_agent_reads_and_exits_with_its_last_code() {
 #[test]
 fn a_file_one_run_leaves_is_there_for_the_same_persons_next_run_only() {
     let fixture = pty_broker_fixture();
-    // The probe leaves a file and refuses to replace one already there.
     let storage = |subject| run(&fixture, subject).arg("storageprobe").output().unwrap();
     let first = storage(SUBJECT);
     assert_eq!(first.status.code(), Some(0), "{}", stdout(&first));

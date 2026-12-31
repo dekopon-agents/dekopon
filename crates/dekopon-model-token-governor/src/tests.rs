@@ -81,13 +81,9 @@ fn every_kind_reports_never_when_the_request_exceeds_its_whole_limit() {
 #[test]
 fn every_kind_reports_its_exact_wait() {
     let waits = [
-        // Fixed: until the UTC day ends.
         Duration::from_millis(u64::try_from(24 * HOUR - 10 * MINUTE).unwrap()),
-        // Rolling: the 5-minute bucket holding the charge leaves the 5-hour window.
         Duration::from_millis(u64::try_from(5 * HOUR + 5 * MINUTE).unwrap()),
-        // Session: the window that opened on the charge ends.
         Duration::from_millis(u64::try_from(5 * HOUR).unwrap()),
-        // Credit: 100 tokens an hour refill the one missing token in 36 seconds.
         Duration::from_secs(36),
     ];
     for (spec, expected) in specs().into_iter().zip(waits) {

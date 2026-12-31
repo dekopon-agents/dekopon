@@ -380,7 +380,6 @@ pub struct PrincipalConfig {
     pub(crate) tools: Vec<ToolSetName>,
 }
 
-// YAML can coerce null to an empty list, which would revoke every listed tool in a room.
 fn strict_tools<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
     input: D,
 ) -> Result<T, D::Error> {
@@ -681,7 +680,6 @@ impl ConfigSnapshot {
 
     pub(crate) fn digest(&self) -> Result<String, serde_json::Error> {
         use sha2::{Digest as _, Sha256};
-        // Arbitrary provider settings can contain private values; their contents are not evidence.
         let sources = self
             .sources
             .iter()
@@ -1087,7 +1085,6 @@ async fn load_directory(
         (Some(refusal), LoadMode::Boot | LoadMode::Reload { .. }) => return Err(refusal.into()),
         (refusal, _) => refusal.map(ConfigError::from),
     };
-    // A later refusal is reported as the collision it may well be caused by.
     let later = |error: ConfigError, refusal: Option<ConfigError>| refusal.unwrap_or(error);
     let snapshot = ConfigSnapshot::from_mapping(&merged);
     let config = match serde_yaml::from_value::<BrokerdConfig>(serde_yaml::Value::Mapping(merged)) {
@@ -1286,8 +1283,8 @@ pub(super) async fn resolve_map_path(path: &Path) -> Result<PathBuf, ConfigError
 fn expand_provider_entry(path: &Path, expected_uid: u32) -> Result<Vec<PathBuf>, ConfigError> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    // `symlink_metadata` rather than `metadata`: the path is already canonical, so a symlink here
-    // would be one planted between canonicalization and now.
+    // The path is already canonical, so a symlink here was planted since, and `metadata` would
+    // follow it.
     let metadata = std::fs::symlink_metadata(path).map_err(|source| ConfigError::ResolvePath {
         path: path.to_path_buf(),
         source,

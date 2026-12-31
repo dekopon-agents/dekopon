@@ -141,7 +141,6 @@ impl ThreadPermit {
             })?;
         Ok(async move {
             drop(completed.await);
-            // Closure completion precedes TLS destruction, so even the final join stays off workers.
             offload(move || match thread.join() {
                 Ok((_permit, result)) => result,
                 Err(payload) => Err(payload),

@@ -402,8 +402,6 @@ async fn a_repeated_system_message_silently_doubles_the_instructions() {
 
 #[tokio::test]
 async fn codex_requests_never_ask_the_provider_to_retain_the_conversation() {
-    // store: false is a data-retention decision, not a tuning knob, since flipping it would
-    // send conversation content into the provider's storage.
     let assistant = scripted_turn(1, "call_1", "ls | wc -l");
     let opening = request_body_json(
         "gpt-test",

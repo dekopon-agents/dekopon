@@ -59,7 +59,6 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, app: &App) {
         table_area,
     );
 
-    // Provider-authored help pages, exactly as the model's script tool receives them.
     let mut help = Vec::new();
     for (word, page) in &session.command_word_help {
         help.push(Line::styled(

@@ -166,7 +166,6 @@ pub enum QuotaLimit {
 }
 
 impl QuotaLimit {
-    // These strings reach agents and logs, so each names its `storage.fs` key.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -187,7 +186,6 @@ impl QuotaLimit {
     }
 }
 
-// For `FreeDisk`, `used` is the free space and `cap` the floor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QuotaRefusal {
     pub limit: QuotaLimit,

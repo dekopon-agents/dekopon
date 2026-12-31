@@ -711,8 +711,8 @@ impl wit::HostHandle for StoreState {
     }
 }
 
-// bindgen normally lifts anonymous lists into Vec eagerly; this import uses WasmList instead so the
-// length is checked in guest memory before any payload is allocated.
+// bindgen would lift this anonymous list into a Vec first, so WasmList checks its length in guest
+// memory before any payload is allocated.
 pub(crate) fn link_bounded_writer(
     linker: &mut wasmtime::component::Linker<StoreState>,
 ) -> wasmtime::Result<()> {
@@ -2527,7 +2527,6 @@ mod tests {
                 Some(directory.clone()),
             ),
         );
-        // Stdout closes only once the guest is done, so the budget is spent on the held job alone.
         let spend_budget_after_guest = async {
             let mut output = String::new();
             peer.read_to_string(&mut output).await.unwrap();

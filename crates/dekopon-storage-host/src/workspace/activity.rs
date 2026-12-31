@@ -22,7 +22,6 @@ impl Activity {
     fn create(directory: &Path) -> io::Result<()> {
         let root = directory.parent().ok_or(io::ErrorKind::InvalidInput)?;
         private_dir(root)?;
-        // The caller holds the activity lock and has no entry for this folder, so one already here is a leftover without a lease.
         if directory.try_exists()? {
             Self::remove(directory)?;
         }
@@ -161,7 +160,6 @@ impl Activity {
 }
 
 impl crate::StorageHost {
-    // A broker restart gives a surviving smoke console a fresh conversation without a new capabilities request.
     pub fn follow_workspace_session(&self, key: &str, channel: &str) {
         let mut turns = self.inner.workspace.activity.lock();
         if let Some(turn) = turns.iter_mut().find(|turn| turn.directory.ends_with(key))

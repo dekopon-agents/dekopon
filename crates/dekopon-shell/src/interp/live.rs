@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use super::CommandFailure;
 
-// A variable whose value is made at each read, until the script sets it.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) enum Live {
     Random,
@@ -32,7 +31,6 @@ fn random(
     Ok((u16::from_ne_bytes(bytes) & 0x7fff).to_string())
 }
 
-// An `Instant` means nothing in a job's own process, so the time passed so far crosses instead.
 mod elapsed {
     use std::time::{Duration, Instant};
 

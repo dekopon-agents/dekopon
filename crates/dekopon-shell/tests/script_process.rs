@@ -44,7 +44,6 @@ struct Provider {
     endless: Option<EndlessJob>,
 }
 
-// Keeps a job's process until its test runs it.
 #[derive(Default)]
 struct WaitingJob(Mutex<Option<StartedSeed>>);
 
@@ -68,7 +67,6 @@ impl JobControl for WaitingJob {
     }
 }
 
-// A job that outlasts whoever waits for it.
 struct EndlessJob;
 
 impl JobControl for EndlessJob {
@@ -726,7 +724,6 @@ fn a_command_the_gateway_cannot_start_stops_the_check_before_a_later_stage_answe
     let limits = Limits::default();
     let shell = interpreter(limits);
 
-    // A provider's command in a pipe, and a file a builtin reads through one.
     for refused in ["upper x | wc -c", "wc -c report.txt | cat"] {
         let threads = shell_threads();
         let full = TreeContext::new(limits, CallBudget::new(9), threads.clone());
@@ -846,8 +843,8 @@ fn a_check_shares_its_turns_steps_with_everything_else_in_the_turn() {
         let outcome = shell.run_probe(script, ProbeRun::Initial(tree), &Provider::default());
         (outcome.output, outcome.exit_code)
     };
-    // `loops(150)` takes 1,812 steps, and is lent 2,048.
-    // `nested-steps` takes 3,000 of the turn's steps, as a script a provider starts does.
+    // `loops(150)` takes 1,812 steps and is lent 2,048, and `nested-steps` takes 3,000 of the
+    // turn's.
     let loops = |count: u32| format!("i=0; while [ $i -lt {count} ]; do i=$((i+1)); done");
     let turn = tree();
     let (output, exit) = check(&format!("nested-steps; {}", loops(300)), &turn);
@@ -938,7 +935,6 @@ fn processes(column: usize, wanted: u32) -> Vec<u32> {
     String::from_utf8(listed.stdout)
         .unwrap()
         .lines()
-        // An ended process stays listed until its new parent collects it.
         .filter(|line| !line.contains('Z') && !line.ends_with("ps"))
         .map(|line| {
             line.split_whitespace()

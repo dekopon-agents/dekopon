@@ -126,7 +126,6 @@ impl Memory {
         }
     }
 
-    // A wake in a mapped channel runs as the channel, which has no database of its own to open.
     fn has_owner(&self, context: &AuthenticatedContext) -> bool {
         match &self.database {
             Database::Deployment | Database::Agent { .. } => true,
@@ -239,7 +238,6 @@ impl Broker {
         }
     }
 
-    // One answer whether the memory is unknown or closed, so it never says which exist.
     pub(crate) fn memory_closed(
         &self,
         context: &AuthenticatedContext,

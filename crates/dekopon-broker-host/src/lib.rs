@@ -391,8 +391,8 @@ const fn fuel_yield_interval(fuel: u64) -> u64 {
     }
 }
 
-// Bounds one word's cached `--help` page: enough for a top-level usage/subcommand listing, not
-// enough for a runaway component to bloat every session's baked-in prompt prefix.
+// Every session's prompt carries this page, so it has room for a top-level listing and not for a
+// runaway component's output.
 const MAX_COMMAND_WORD_HELP_BYTES: usize = 2048;
 
 impl BrokerHostLimits {
@@ -665,7 +665,6 @@ impl StoreState {
             table,
             ..
         } = self;
-        // Workspace commits have moved to the session, leaving unfinished stages in the table.
         drop(table);
         limits.release_memory();
         let mut outputs = assets.finish();
@@ -992,8 +991,8 @@ fn read_source(
     path: &Path,
     expected: Option<&LockedProviderSource>,
 ) -> Result<(Vec<u8>, metadata::ArtifactIdentity), BrokerHostError> {
-    // Reads once, capped one byte over the limit, since a second read can't prove it matches what
-    // Cranelift consumed and concurrent growth could otherwise allocate unbounded memory.
+    // Read once and capped one byte over the limit, since a second read can't prove it matches what
+    // Cranelift compiled and a growing file could allocate unbounded memory.
     let file = std::fs::File::open(path).map_err(|error| BrokerHostError::ArtifactMetadata {
         path: path.to_path_buf(),
         source: error,
@@ -1114,8 +1113,6 @@ impl BrokerWasmProvider {
                 actual: manifest.id,
             });
         }
-        // Checked at load from the component's own type, so a manifest promising command words it
-        // can't run fails immediately rather than mid-session on first use.
         if let Err(problem) = check_command_export(&manifest, &command_export) {
             return Err(match problem {
                 CommandExportProblem::Missing => BrokerHostError::MissingCommandExport {
@@ -1240,7 +1237,6 @@ impl BrokerWasmProvider {
                     timeout_ms: operation_timeout.as_millis() as u64,
                 });
         record_store_outcome(&mut store, Some(self.runtime.limits.fuel));
-        // Check refused host reads before the trap surfaces or their cause is lost.
         if store.data().clock.attempted() || store.data().settings.attempted() {
             return Err(BrokerHostError::RunCommandUsedHostImport {
                 path: self.source.clone(),
@@ -1479,16 +1475,14 @@ impl BrokerWasmProvider {
         )
         .await
         .map_err(|source| BrokerHostError::AssetInput { source })?;
-        // Reads the actual initial fuel balance rather than assuming the configured budget applies,
-        // since an unavailable observation must not be treated as zero usage.
         let initial_fuel = store.get_fuel().ok();
         store
             .data_mut()
             .limits
             .observe_invocation(capability.as_str(), initial_fuel);
         let started = tokio::time::Instant::now();
-        // The store outlives the guest on every path, including a timeout dropping the operation
-        // future, so dispatched-call evidence is harvested exactly once regardless of outcome.
+        // The store outlives the guest on every path, even a timeout that drops the operation
+        // future, so the calls it sent are recorded exactly once.
         let mut executed = self
             .execute_in_store(
                 &mut store,
@@ -1516,8 +1510,6 @@ impl BrokerWasmProvider {
                 timeout_ms: constraints.timeout_ms,
             });
         }
-        // A caught, typed disk failure stays terminal even if later guest work times out or is
-        // refused; never infer exhaustion from cancellation itself.
         if matches!(
             store.data().assets.violation().map(|failure| failure.code),
             Some(dekopon_provider_sdk::asset::AssetErrorCode::OverBudget)
@@ -1645,8 +1637,8 @@ impl BrokerWasmProvider {
             operation: format!("invoke {capability}"),
             timeout_ms: constraints.timeout_ms,
         })?;
-        // Host policy violations win even if the guest catches the error or a failing destructor
-        // turns it into a trap; check policy before trusting the guest's result.
+        // Host policy violations are checked before the guest's result, since the guest can catch
+        // the error and a failing destructor can turn it into a trap.
         if let Some(reason) = store.data().clock.failure() {
             return Err(BrokerHostError::HostCallRejected {
                 provider: self.manifest.id.clone(),
@@ -2493,7 +2485,6 @@ async fn describe_component(
                 timeout_ms: operation_timeout.as_millis() as u64,
             });
     record_store_outcome(&mut store, Some(runtime.limits.fuel));
-    // Check refused host reads before the trap surfaces or their cause is lost.
     if store.data().clock.attempted() || store.data().settings.attempted() {
         return Err(BrokerHostError::DescribeUsedHostImport {
             path: source.to_path_buf(),
@@ -3083,8 +3074,6 @@ mod tests {
         let at_bound = "x".repeat(MAX_COMMAND_WORD_HELP_BYTES);
         assert_eq!(bounded_command_word_help(at_bound.clone()), at_bound);
 
-        // Each "€" is three bytes, so byte 2048 falls mid-character; the cut lands two bytes
-        // earlier, at the last complete character, rather than splitting one.
         let past_bound = "€".repeat(700);
         let bounded = bounded_command_word_help(past_bound.clone());
         assert_eq!(&bounded[..2046], &past_bound[..2046]);

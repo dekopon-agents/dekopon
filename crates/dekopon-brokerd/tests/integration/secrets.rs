@@ -538,7 +538,6 @@ fn refused_files(root: &Path) -> [(PathBuf, String); 4] {
     }
     fs::set_permissions(&readable, fs::Permissions::from_mode(0o644)).unwrap();
     std::os::unix::fs::symlink(&target, &linked).unwrap();
-    // Changing a file's owner needs root, so anyone else borrows a file root already owns.
     let (foreign, owner) = if uid == 0 {
         let foreign = root.join("foreign.key");
         write_owner_only(&foreign, b"made-up-fixture-good-key\n");
@@ -1106,7 +1105,6 @@ fn set_from_pipe(config: &Path, drn: &str, key: &str) -> (bool, String) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // A name or source refused before the key is read closes the pipe first.
     if let Err(error) = child.stdin.take().unwrap().write_all(key.as_bytes()) {
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
     }
@@ -1220,7 +1218,6 @@ impl Terminal {
         status.success()
     }
 
-    // As a terminal emulator does, sends the rest of a long paste as the queue drains.
     fn send(&mut self, mut keys: &[u8]) {
         let until = Instant::now() + Duration::from_secs(30);
         while !keys.is_empty() {
@@ -1367,7 +1364,6 @@ fn a_key_file_that_logins_share_must_suit_and_name_them_all() {
     let mut fixture = Fixture::new();
     let [a, b] = ["drn:secret:api/a", "drn:secret:api/b"];
     fixture.file(a, "a.example.test", Some(OLD));
-    // The same file through a link to its folder.
     let alias = fixture.path("alias");
     std::os::unix::fs::symlink(fixture.root.path(), &alias).unwrap();
     let source = json!({"kind": "secureFile", "path": alias.join("a")});
@@ -1639,7 +1635,6 @@ fn a_login_the_command_cannot_fill_is_refused_before_it_reads_a_key() {
             format!("cannot write in {}", absent.display()),
         ),
     ];
-    // Root writes in a folder of any mode.
     if dekopon_brokerd::current_uid() != 0 {
         refused.push((
             "drn:secret:api/locked",
@@ -1886,7 +1881,6 @@ async fn one_of_ten_keys_pasted_at_once_is_saved_and_the_next_call_uses_it() {
     let answers = futures_util::future::join_all(keys.iter().map(|key| link.paste(key))).await;
     let mut won = Vec::new();
     for (key, answer) in keys.iter().zip(answers) {
-        // A connection the closed page never took ends in an error, which is no win either.
         match answer {
             Ok((200, page)) => {
                 assert!(page.contains("Saved."), "{page}");
@@ -1988,7 +1982,6 @@ async fn a_document_that_logins_share_keeps_its_lines_and_a_failed_save_leaves_t
 
 #[tokio::test]
 async fn a_key_whose_folder_cannot_be_synced_is_saved_once_with_a_warning() {
-    // Root opens a folder of any mode.
     if dekopon_brokerd::current_uid() == 0 {
         return;
     }
@@ -1998,7 +1991,6 @@ async fn a_key_whose_folder_cannot_be_synced_is_saved_once_with_a_warning() {
     let source = json!({"kind": "secureFile", "path": folder.join("typed")});
     fixture.bind(TYPED, "api.example.test", source);
     let config = fixture.finish("api.example.test");
-    // Files can be made and replaced here, but the folder can't be opened to sync it.
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o300)).unwrap();
     let warning = "the new key is in place, but a power failure could bring the old one back: ";
 
@@ -2007,7 +1999,6 @@ async fn a_key_whose_folder_cannot_be_synced_is_saved_once_with_a_warning() {
     let first = "made-up-fixture-first-key";
     let (status, page) = link.paste(first).await.unwrap();
     assert_eq!(status, 200, "{page}");
-    // The page may already have stopped taking connections, which refuses the key as well.
     if let Ok((status, page)) = link.paste("made-up-fixture-second-key").await {
         assert_eq!(status, 410, "{page}");
     }

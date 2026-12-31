@@ -120,7 +120,6 @@ fn build_bash() -> io::Result<PathBuf> {
         "extract the verified source with tar",
     )?;
     let source = staging.path().join(RELEASE);
-    // The oracle is noninteractive, so it can omit Readline and its termcap dependency.
     run(
         Command::new("./configure")
             .args(["--without-bash-malloc", "--disable-readline"])

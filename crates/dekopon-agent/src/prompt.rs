@@ -364,7 +364,6 @@ impl<'a> MailboxLease<'a> {
         };
         let mut steers = loop {
             match mailbox.seal_or_take() {
-                // What was taken can turn out to have nothing to show, and that holds back no answer.
                 Handoff::Steers(steers) if steers.is_empty() => {}
                 Handoff::Steers(steers) => break steers,
                 Handoff::Sealed(seal) => {
@@ -1601,7 +1600,6 @@ where
         if let Some(progress) = progress {
             progress.tools_done();
         }
-        // What arrived at the last seal counts before a limit asks whether the turn may stay silent.
         reply_mode = lease.read_into(reply_mode, &mut reply_notice, messages, record);
         if closing.is_none() && reached.is_none() {
             if completed_steps == limits.max_steps {
@@ -2738,7 +2736,6 @@ impl<'a> Rejections<'a> {
     ) -> Result<(), PromptError> {
         const MAX_REJECTED_STEPS: u8 = 3;
         self.remaining -= calls.len();
-        // A valid sibling can still rescue the batch until the last call is rejected.
         if *self.consecutive + 1 == MAX_REJECTED_STEPS
             && self.remaining > 0
             && let [call] = calls
@@ -2823,8 +2820,6 @@ fn script_tool(
         words.sort();
         words.dedup();
         description.push_str(&format!("\n\nCommand words: {}.", words.join(", ")));
-        // One broker render per provider maps to each of its words, so byte-identical pages are
-        // one provider's page and are sent once.
         let mut pages: Vec<(&str, Vec<&str>)> = Vec::new();
         for word in &words {
             let Some(page) = help.get(word) else {
@@ -3138,8 +3133,7 @@ fn fetch_asset_into(
     if text.is_some() {
         asset_bytes.text += bytes;
     }
-    // Only size and media type are logged, never the bytes or the sender's file name, since the
-    // file name is untrusted.
+    // Only size and media type are logged, since the sender's file name is untrusted.
     tracing::info!(
         name: "agent.asset.fetched",
         target: "dekopon_agent::audit",

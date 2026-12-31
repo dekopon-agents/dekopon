@@ -17,7 +17,6 @@ use http_probe::{http_probe_broker, invoke_as_caller, request};
 
 static SEQUENTIAL: Mutex<()> = Mutex::const_new(());
 
-/// Captures both the tracing fields and the status the OpenTelemetry exporter derives from them.
 fn install() -> (CaptureLayer, ExportedSpans) {
     static INSTALLED: OnceLock<(CaptureLayer, ExportedSpans)> = OnceLock::new();
     let (captured, exported) = INSTALLED.get_or_init(|| {

@@ -37,7 +37,6 @@ pub(crate) enum Pieces {
 }
 
 impl Pieces {
-    // An escaped newline leaves its word open for the next line, so a caller ends the input with "\n".
     pub(crate) fn next<'a>(
         &mut self,
         rest: &mut Chars<'a>,

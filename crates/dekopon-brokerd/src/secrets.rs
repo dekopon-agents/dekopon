@@ -3640,8 +3640,8 @@ async fn read_kubernetes_projection(
     if !root_metadata.is_dir() {
         return Err(SourceError::Insecure);
     }
-    // Kubelet's AtomicWriter root is commonly mode 01777; that's safe only because the chart
-    // always mounts it read-only, otherwise another process could swap data mid-snapshot.
+    // Kubelet's AtomicWriter root is commonly mode 01777, which is safe only when mounted
+    // read-only, or another process could swap data mid-snapshot.
     if root_metadata.permissions().mode() & 0o022 != 0
         && !read_only(root).map_err(|error| match error {
             ProjectionError::Io { source, .. } => classified(SourceError::Io, &source),
@@ -3909,8 +3909,8 @@ fn project(bytes: Vec<u8>, projection: &Projection) -> Result<Vec<u8>, SourceErr
             selected_document_scalar(&value, projection.pointer.as_deref())?
         }
         DocumentFormat::Yaml => {
-            // YAML alias and tag syntax is rejected before parsing to block alias-expansion attacks
-            // and hidden scalar reinterpretation; JSON or raw projection is the escape hatch.
+            // Alias and tag syntax is refused before parsing, against alias expansion and hidden
+            // scalar reinterpretation, and JSON or raw projection is the way out.
             if bytes.iter().any(|byte| matches!(byte, b'&' | b'*' | b'!')) {
                 return Err(SourceError::Malformed);
             }
@@ -4164,8 +4164,6 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
             "secret.source.cause.classified"
         );
     } else if let Some(source) = any.downcast_ref::<FileHygieneError>() {
-        // EACCES on a private secret file is a FileHygieneError::Io, not an io::Error, so it skips
-        // the branch above; its errno appears one hop down the chain.
         let cause = io_cause(source);
         tracing::debug!(
             name: "secret.source.cause.classified",
@@ -4187,8 +4185,8 @@ pub(crate) fn trace_source_cause<E: fmt::Debug + 'static>(category: &str, source
             "secret.source.cause.classified"
         );
     } else {
-        // Unrecognized dependency error types are logged only by type name and category, since
-        // rendering them directly could leak secret-derived byte offsets.
+        // An unrecognized error is logged only by type name and category, since its text could leak
+        // secret-derived byte offsets.
         tracing::debug!(
             name: "secret.source.cause.classified",
             category,

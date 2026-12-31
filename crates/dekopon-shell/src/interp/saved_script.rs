@@ -1,6 +1,5 @@
 use super::*;
 
-// What `bash FILE` starts without and gives back; files and output stay with the script around it.
 struct Shell {
     globals: Arc<BTreeMap<String, Binding>>,
     frames: Vec<Frame>,
@@ -138,7 +137,6 @@ impl Evaluator<'_> {
         let status = match flow {
             Ok(Flow::Return(status) | Flow::Exit(status)) => status,
             Ok(Flow::Normal | Flow::Break(_) | Flow::Continue(_)) => shell.last_status,
-            // Bash runs the file in a process of its own, so the file's error ends no more than that.
             Err(error) if error.is_the_scripts_own() => {
                 self.write_line(&fatal_message(&error));
                 telemetry::fatal_exit_code(&error)
@@ -178,7 +176,6 @@ impl Evaluator<'_> {
     }
 
     fn saved_script(&mut self, command: &str, file: &str) -> Result<Arc<Script>, CommandFailure> {
-        // The shared refusal of an attachment says to pipe it in, which a script can't be.
         if dekopon_core::AssetNumber::parse(file).is_some() {
             return Err(CommandFailure::failed(format!(
                 "{command}: {file} is an attachment; save it first: `asset cat {file} > NAME`, then `{command} NAME`"

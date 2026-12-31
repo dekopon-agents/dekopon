@@ -464,8 +464,8 @@ impl ProviderManager {
             let report = dekopon_broker_host::precompile(sources.clone(), store.root.join("cwasm"))
                 .await
                 .map_err(ProviderManagerError::Host)?;
-            // Loading describes each component, which is what compares its declared provider ID
-            // with the lock; the cache just written spares a second compile.
+            // Loading is what compares each component's declared provider ID with the lock, and the
+            // cache just written spares a second compile.
             BrokerProviderRegistry::load_locked_with_options(
                 sources,
                 BrokerHostLimits::default(),
@@ -1633,8 +1633,8 @@ impl RegistryClient {
                     source: Some(Box::new(error)),
                 }
             })?;
-            // Registry response text is untrusted and must never reach the surfaced error or
-            // ordinary logs.
+            // Registry response text is untrusted and must never reach the surfaced error or the
+            // logs.
             bounded_response_bytes(response, HARD_MAX_REGISTRY_ERROR_BYTES, operation.label())
                 .await?;
             let token = self.fetch_token(reference, &challenge).await?;
@@ -1909,8 +1909,6 @@ fn validate_manifest(
         ));
     }
     validate_digest(&layer.digest)?;
-    // Report the raw layer size on overflow instead of a hardcoded zero, so the value the registry
-    // actually sent isn't hidden.
     let Ok(size) = u64::try_from(layer.size) else {
         return Err(ProviderManagerError::registry_detail(
             COMPONENT_SIZE,

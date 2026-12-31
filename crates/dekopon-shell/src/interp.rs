@@ -808,7 +808,6 @@ enum FrameKind {
 struct Frame {
     kind: FrameKind,
     locals: BTreeMap<String, Option<Binding>>,
-    // Without its own, a frame sees those of the frame around it.
     positional: Option<Vec<Value>>,
 }
 
@@ -1265,7 +1264,6 @@ struct Evaluator<'a> {
     last_status: ExitCode,
     last_substitution_status: (ExitCode, Option<Completion>),
     jobs: ScriptJobs,
-    // Reported beside the fatal message: a redirect must not hide a write that may have happened.
     stopped_calls: Vec<String>,
     failures: Failures,
 }
@@ -2165,7 +2163,6 @@ impl<'a> Evaluator<'a> {
         files: Files,
         pending: Option<&FatalError>,
     ) -> Result<(), FatalError> {
-        // A command's own writes land on top of the files of the jobs it waited for.
         self.collect_waited(forwarded, pending)?;
         self.keep_files(files, None);
         Ok(())
@@ -2199,7 +2196,6 @@ impl<'a> Evaluator<'a> {
         } = setup;
         let mut stage = self.snapshot(writer);
         for capture in &mut stage.stderr_capture {
-            // Inside the stage, `Pipe` is its own pipe, not the one its stderr was sent to outside.
             if capture.destination == Destination::Pipe {
                 capture.destination = Destination::Diagnostics;
             }
@@ -2964,7 +2960,6 @@ impl<'a> Evaluator<'a> {
             }
         };
 
-        // `--help` wins only when the script wrote it as the command's one bare, unquoted word.
         let literal_help = argv.len() == command.words.len()
             && matches!(
                 command.words.as_slice(),
@@ -3023,9 +3018,8 @@ impl<'a> Evaluator<'a> {
             self.active_buffer = active_buffer;
         }
         self.stdout_redirected = redirected;
-        // The stderr capture is removed before the fallible step that follows can return early, so
-        // a fatal error can never leave a capture installed that silently swallows the rest of the
-        // script's diagnostics.
+        // The capture is popped before anything below can return early, or a fatal error would
+        // leave it swallowing the rest of the script's diagnostics.
         let diagnostics = capturing
             .then(|| self.stderr_capture.pop())
             .flatten()
@@ -5449,8 +5443,8 @@ fn follow_redirects<E>(
     Ok((stdout, stderr))
 }
 
-// Bash's rule: in `{ slow > f & }` the job lets go of the stdout around it, and in
-// `{ { slow > f; } & }` or `{ true && slow > f & }` a shell around `slow` still holds it.
+// As in Bash, the job in `{ slow > f & }` lets go of the stdout around it, and in `{ { slow > f; }
+// & }` or `{ true && slow > f & }` a shell around `slow` still holds it.
 fn held_streams(statement: &Statement) -> Vec<Sink> {
     let commands = match statement {
         Statement::List(AndOrList { first, rest }) if rest.is_empty() => &first.commands,
@@ -5606,7 +5600,7 @@ pub(crate) fn check_host_action(
     }
     let unopened = |error| HostActionFailure::Unanswered(unopened(capability, &error));
     let (sink, stdout) = crate::Streams::socket_pair().map_err(unopened)?;
-    // These capabilities do not return data. Do not let an unexpected writer block.
+    // These capabilities return no data, and one that writes anyway must not block.
     sink.shutdown(std::net::Shutdown::Read).map_err(unopened)?;
     tree.calls().charge()?;
     let result = invoker.invoke(

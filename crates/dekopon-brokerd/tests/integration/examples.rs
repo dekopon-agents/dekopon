@@ -702,7 +702,6 @@ fn write_chart_sample_broker(
             .replace("/run/dekopon", directory),
     )
     .expect("the sample is a mapping");
-    // Checking a provider set resolves it from its registry, so the fetched component stands in.
     config
         .as_object_mut()
         .expect("the sample is a mapping")
@@ -876,7 +875,6 @@ async fn the_chart_sample_works_in_its_own_organization_and_is_refused_in_anothe
     write_broker_fixture(&token, "stand-in-token-value");
     let uid = dekopon_brokerd::current_uid();
     let config = write_chart_sample_broker(root, &sample, |config| {
-        // The broker refuses a peer whose UID cannot reach its socket, so only the gateway's row stays.
         config["identities"]
             .as_array_mut()
             .expect("the sample lists its peers")

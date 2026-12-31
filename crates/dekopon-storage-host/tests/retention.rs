@@ -79,7 +79,6 @@ fn logical_usage(directory: &std::path::Path) -> (u64, u64) {
     let mut entries = 0;
     for entry in fs::read_dir(directory).unwrap() {
         let entry = entry.unwrap();
-        // The workspace pools keep their own quota, outside the namespace root's.
         if entry.file_name() == "workspace" {
             continue;
         }
@@ -691,7 +690,6 @@ fn partial_sweep_preserves_metadata_and_releases_quota() {
             .map(|entry| entry.unwrap().path())
             .find(|entry| entry.is_dir())
             .unwrap();
-        // The sweep removes generations in name order and stops at the protected one.
         let (other, protected) = match ceiling {
             Ceiling::Namespaces => {
                 let other = path.join("f".repeat(64));

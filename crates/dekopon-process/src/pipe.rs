@@ -88,7 +88,7 @@ impl<C> PipeReader<C> {
         context: C,
         observe: fn(usize, &C),
     ) -> std::io::Result<Self> {
-        // The timeout belongs to the socket, so it crosses to another process with it. macOS
+        // The timeout belongs to the socket, so it crosses to another process with it, and macOS
         // refuses to set one after the writer has gone.
         socket.set_read_timeout(Some(POLL))?;
         Ok(Self::from_timed_socket(socket, context, observe))
