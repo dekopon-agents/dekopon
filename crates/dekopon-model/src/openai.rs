@@ -886,8 +886,8 @@ impl ChatStream {
         if let Some(error) = chunk.error {
             return Err(stream_failure(error, secrets).into());
         }
-        // Overwrite, not accumulate: some endpoints send one final usage chunk, others repeat a
-        // running total each chunk.
+        // Overwritten and not added up: some endpoints send one final usage chunk, others repeat a
+        // running total in each.
         if let Some(usage) = chunk.usage {
             self.usage = Some(ModelUsage::from(usage));
         }
@@ -958,7 +958,7 @@ impl ChatStream {
 
         let slot = match existing {
             // Ollama reports every parallel call at index 0, so a fragment naming a function when
-            // that index already has one starts a new call rather than continuing it.
+            // that index already has one starts a new call.
             Some(position)
                 if kind != held_kind
                     || (name.is_some() && !self.calls[position].name.is_empty()) =>
@@ -987,8 +987,6 @@ impl ChatStream {
         if let Some(name) = name {
             call.name = name;
         }
-        // llama.cpp has answered with the whole argument document in one fragment and OpenAI sends
-        // it a few characters at a time; appending is the same operation for both.
         if let Some(arguments) = arguments {
             call.arguments
                 .get_or_insert_with(String::new)

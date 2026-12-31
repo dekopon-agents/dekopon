@@ -78,13 +78,8 @@ fn build() -> Result<PathBuf, String> {
     Ok(binary)
 }
 
-/// The target these tests were compiled for, recorded by the build script.
 const COMPILATION_TARGET: &str = env!("DEKOPON_TEST_SUPPORT_TARGET");
 
-/// Splits a test executable's path into Cargo's target root and, when the tests were built with
-/// `--target`, the triple directory under it. Only the actual compilation target counts as a
-/// triple directory. A host-layout target root that happens to carry that exact name yields the
-/// same output directory and architecture either way.
 fn layout<'a>(executable: &'a Path, target: &str) -> Option<(&'a Path, Option<&'a OsStr>)> {
     let above_profile = executable
         .parent()

@@ -123,7 +123,6 @@ fn loopback(root: &Path, github: &LoopbackServer, git_remote: &LoopbackServer) -
         write_broker_fixture(&path, &format!("fixture-for-{name}"));
         entry["source"] = json!({"kind":"secureFile", "path":path});
     }
-    // The HTTP probe stands in for git.fetch, which core does not ship.
     let git = include_str!("../../../../../examples/github-app/git-fetch.yaml")
         .replace("git.fetch", "http-probe.fetch")
         .replace("git:", "http-probe:");

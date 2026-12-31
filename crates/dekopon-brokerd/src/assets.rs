@@ -54,8 +54,8 @@ pub async fn initialize(config: &AssetsConfig) -> Result<AssetDirectory, AssetsS
         for entry in fs::read_dir(&root).map_err(io_error)? {
             let entry = entry.map_err(io_error)?;
             let kind = entry.file_type().map_err(io_error)?;
-            // Uses file_type, not metadata, so a symlink is unlinked rather than followed into
-            // remove_dir_all and deleted recursively.
+            // `file_type` and not `metadata`, so a symlink is unlinked instead of followed into
+            // `remove_dir_all`.
             if kind.is_dir() {
                 fs::remove_dir_all(entry.path()).map_err(io_error)?;
             } else {

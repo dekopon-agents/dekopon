@@ -128,7 +128,6 @@ impl TestWorkspaceSession {
     }
 }
 
-// A host error here is a trap in a real component, so the native call panics as the guest would die.
 fn trap<T>(result: wasmtime::Result<T>) -> T {
     result.unwrap_or_else(|error| panic!("the workspace host trapped: {error:#}"))
 }

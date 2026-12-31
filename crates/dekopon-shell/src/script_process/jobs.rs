@@ -19,7 +19,6 @@ use crate::{
 
 #[derive(Deserialize, Serialize)]
 enum Ask {
-    // Its variables are a file of their own, which only the job's process reads.
     Start {
         text: Arc<str>,
         part: JobPart,

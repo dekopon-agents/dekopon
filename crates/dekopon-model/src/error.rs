@@ -346,7 +346,6 @@ pub struct ProviderFailure {
     pub request_id: Option<String>,
     pub retry_after: Option<std::time::Duration>,
     pub status: Option<u16>,
-    /// The provider's own words, unless `source` wrote them.
     pub diagnostic: dekopon_core::RemoteText,
     origin: Option<Box<Origin>>,
 }
@@ -479,7 +478,6 @@ impl ProviderFailure {
         let named = self
             .upstream()
             .is_some_and(|upstream| upstream.provider.is_some() || upstream.code.is_some());
-        // A stream answers HTTP 200, so only the error's own code can say it was a login refusal.
         named && !self.refused_by_policy() && !matches!(self.code.as_deref(), Some("401" | "403"))
     }
 
@@ -741,8 +739,6 @@ mod tests {
 
     #[test]
     fn a_logged_credential_refusal_keeps_no_part_of_a_long_reply() {
-        // The token endpoint's detail is already as long as a diagnostic may be, so the
-        // failure's own prefix pushes the reply's tail past any copy cut to that length.
         let max = crate::model::MAX_ERROR_BODY_BYTES as usize;
         let detail = format!("lunch {}", "x".repeat(max - "lunch ".len()));
         let source = ChatGptError::TokenRefused {
@@ -784,7 +780,6 @@ mod tests {
                 format!("{wrapped}: HTTP 400: [46 bytes of remote text]")
             );
         }
-        // A one-word reply can be the person's own word echoed back.
         for echoed in ["lunch", "meet-me-at-noon", "rate_limit_exceeded"] {
             let error = InferenceError::Provider(ProviderFailure::new(429, echoed));
             assert_eq!(

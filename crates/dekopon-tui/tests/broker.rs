@@ -38,7 +38,6 @@ dekopon_test_support::script_worker!();
 
 fn sink() -> Streams {
     let (stdout, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
-    // Drain without retaining fixture output; a real stream endpoint is required by the wire.
     drop(std::thread::spawn(move || {
         std::io::copy(&mut reader, &mut std::io::sink()).unwrap();
     }));
@@ -453,7 +452,6 @@ async fn published_client_against_real_broker_allows_only_attested_agent_surface
 
 #[tokio::test]
 async fn executed_asset_effect_registers_descriptor_through_real_broker() {
-    // Verified v0.33.0 broker and provider component; no model or paid provider call.
     let Some(fixture) = broker_with_telemetry(true, true, false, None).await else {
         eprintln!("asset fixture env absent; integration not exercised");
         return;
@@ -501,11 +499,8 @@ async fn executed_asset_effect_registers_descriptor_through_real_broker() {
     );
 }
 
-// The verified http-probe Wasm exposes assetMode in its capability input schema but not in
-// its CLI argv parser. This test-only command-word parser supplies that *same* broker-granted
-// proposal to ShellRuntime; all effect execution, asset descriptors, registration and stderr
-// handling still run through the real broker and the console's LegHandle. It is not evidence
-// that an operator can type this command against the stock http-probe provider CLI.
+// http-probe takes assetMode in its input schema and not on its command line, so this parser
+// supplies the proposal.
 struct AssetFixtureCommand(LegHandle);
 
 impl AssetFixtureCommand {

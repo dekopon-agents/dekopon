@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 static ALLOCATOR: cap::Cap<std::alloc::System> = cap::Cap::new(std::alloc::System, usize::MAX);
 
 // The allocator keeps the highest peak its program ever had, so each test measures in a program of
-// its own, where no other test has raised it. Says whether this was the caller that started one.
+// its own.
 fn ran_alone(test: &str) -> bool {
     const ALONE: &str = "DEKOPON_TEST_RUNS_ALONE";
     if std::env::var_os(ALONE).is_some() {

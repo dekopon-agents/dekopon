@@ -1138,8 +1138,6 @@ async fn memory_and_fuel_summary_survives_timeout_and_caller_cancellation() {
     }
 }
 
-/// Answers the first request after `delay`, then holds the second open without a word until the
-/// client goes away.
 fn answer_then_stall(delay: std::time::Duration) -> (String, std::thread::JoinHandle<()>) {
     use std::io::{Read as _, Write as _};
 
@@ -1231,7 +1229,6 @@ async fn a_request_the_deadline_abandons_is_marked_and_the_answered_one_is_not()
             .any(|record| record.field("outcome") == Some("succeeded")),
         "the read was answered: {requests:?}"
     );
-    // The answered read records an outcome and no status; only the abandoned write is red.
     assert_eq!(
         requests
             .iter()

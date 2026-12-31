@@ -106,7 +106,6 @@ impl Drop for BrokerFixture {
     }
 }
 
-// An invocation answer queued behind a run that invoked a capability is that run's own result.
 pub fn next_broker_reply(
     request: &RequestEnvelope,
     responses: &mut VecDeque<Reply>,

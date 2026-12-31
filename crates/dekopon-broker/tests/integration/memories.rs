@@ -413,7 +413,6 @@ async fn a_database_written_before_the_change_opens_under_its_new_name() {
     }
 }
 
-// `write-note` is declared as `python.sqlite-eval` is: instance storage in the namespace `turso`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_capability_with_instance_storage_keeps_the_persons_database_a_memory_also_opens() {
     let temporary = tempfile::tempdir().unwrap();

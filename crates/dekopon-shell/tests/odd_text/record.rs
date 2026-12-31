@@ -3,7 +3,6 @@ use std::process::Command;
 #[test]
 #[ignore = "cargo test --locked -p dekopon-shell --lib record_bash_answers -- --ignored"]
 fn record_bash_answers() {
-    // An unquoted expansion must have no files to match.
     let empty = tempfile::tempdir().unwrap();
     let mut rows = Vec::new();
     for (name, text) in super::corpus::odd_texts() {

@@ -1130,7 +1130,6 @@ fn two_folders_growing_at_once_never_pass_the_root_cap() {
                     let file = writer.vfs_open("shared.db", write).expect("open");
                     (0..ROUNDS)
                         .map(|_| {
-                            // Every round starts with both files empty.
                             let emptied = writer.vfs_truncate(file, 0);
                             barrier.wait();
                             let grown = writer.vfs_write_at(file, 0, &[b'a'; GROWTH]);
@@ -1370,7 +1369,6 @@ fn a_copy_that_does_not_fit_is_refused_before_it_makes_a_folder() {
     ] {
         namespaces.set_modified(untouched).expect("set time");
         assert!(refused(copy(&limits)), "{limits:?}");
-        // A folder that was made and removed again would still have changed this time.
         assert_eq!(
             namespaces
                 .metadata()

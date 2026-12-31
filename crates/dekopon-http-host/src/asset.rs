@@ -281,7 +281,6 @@ impl Spool {
     ) -> Result<(AssetFile, Option<crate::HttpUsage>), AssetIoError> {
         let jobs = self.jobs.clone();
         jobs.run(move || {
-            // A failed reopen must drop the intact sink before releasing its reservation.
             let file = match &self.sink {
                 Sink::File { path, .. } => File::open(path)?,
             };

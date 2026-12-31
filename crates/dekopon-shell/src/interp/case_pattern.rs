@@ -325,13 +325,11 @@ fn ranges<'a>(
         .char_indices()
         .map(|(start, _)| start)
         .chain([subject.len()]);
-    // One-based offsets keep a missing match and a match at byte zero distinct in one word.
     let mut ends = Vec::with_capacity(subject.chars().count() + 1);
     for (index, start) in starts.clone().enumerate() {
         check_deadline(index, budget)?;
         ends.push(NonZeroUsize::new(start + 1));
     }
-    // Each entry is the best byte end of the remaining pattern at one character boundary.
     for token in tokens.iter().rev() {
         budget.check_deadline()?;
         match token {

@@ -187,8 +187,7 @@ impl Conversation {
                     && thread.is_none_or(canonical_positive_service_decimal)
                     && match self.kind {
                         // A Telegram private chat id is the sender's own user id, so a direct
-                        // message claiming a different chat id is claiming someone else's
-                        // conversation.
+                        // message claiming another one claims someone else's conversation.
                         ConversationKind::DirectMessage => {
                             canonical_positive_service_decimal(&self.id) && self.id == subject.id()
                         }
@@ -204,8 +203,7 @@ impl Conversation {
                     && self.kind == ConversationKind::DirectMessage
                     && container.is_some_and(canonical_whatsapp_container)
                     && canonical_meta_decimal(&self.id)
-                    // For WhatsApp, the sender is the conversation; an individual message can't be
-                    // addressed to anything else.
+                    // A WhatsApp individual message can't be addressed to anything but its sender.
                     && self.id == subject.id()
                     && thread.is_none()
             }

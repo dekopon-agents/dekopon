@@ -450,7 +450,6 @@ impl fmt::Display for ControlError {
                 f,
                 "the broker could not send the gateway control request: {code}"
             ),
-            // The host supplies the denial and only the caller knows which advice applies.
             Self::SpawnDenied => Ok(()),
             Self::Unsent(code) => write!(f, "the message was not sent ({code})"),
             Self::UncertainSpawn(code) => write!(f, "the subagent may have started, but its answer was lost ({code}); `dekopon agent list`, if you have it, or `jobs` for background work shows whether it runs"),

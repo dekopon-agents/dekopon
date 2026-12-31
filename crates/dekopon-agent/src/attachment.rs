@@ -951,8 +951,8 @@ impl ChatAssetInputs {
             assets
                 .descriptors
                 .push(blob.descriptor().map_err(ChatAssetRefusal::Storage)?);
-            // A held lock means another stage, perhaps of this very pipeline, is deriving from
-            // the same bytes; waiting could deadlock, so this call runs without reuse.
+            // A held lock means another stage, perhaps of this very pipeline, is deriving from the
+            // same bytes, and waiting for it could deadlock.
             if offering
                 && let Some(lock) = self.source.derivation_lock(id)
                 && let Ok(guard) = lock.try_lock_owned()

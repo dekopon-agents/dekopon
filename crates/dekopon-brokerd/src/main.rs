@@ -556,9 +556,8 @@ async fn execute(cli: Cli, log: Option<dekopon_telemetry::LogFile>) -> ExitCode 
                     .await
                     .ok()
                     .flatten();
-            // Telemetry setup must never block broker startup: authorization and audit are the
-            // service's contract, observability is not, so a telemetry failure costs a missing
-            // dashboard, not a working authority boundary.
+            // A telemetry failure must never stop the broker from starting: it costs a dashboard,
+            // and authorization and audit go on without it.
             let exporter = settings.as_ref().map(|telemetry| &telemetry.settings);
             let logger_provider =
                 dekopon_telemetry::optional_logger_provider(exporter, "dekopon-brokerd");

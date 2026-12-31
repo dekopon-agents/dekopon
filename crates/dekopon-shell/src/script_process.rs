@@ -97,7 +97,6 @@ enum Work {
         prev: Option<String>,
         surface: Surface,
     },
-    // Its file of variables comes with it, and its surface once it has read them.
     Job {
         part: JobPart,
         variables: u64,
@@ -258,7 +257,6 @@ async fn reply<T: Serialize>(
         .await
 }
 
-// Only a script can be this big, and only the gateway sends one.
 fn to_process() -> FrameLimits {
     FrameLimits {
         max_frame_bytes: HARD_MAX_FRAME_BYTES,
@@ -625,7 +623,6 @@ impl<'env> Host<'env> {
     fn admit(self, asked: &Asked) -> Result<dekopon_process::ThreadPermit, LimitExceeded> {
         match asked {
             Asked::Run { .. } | Asked::Act { .. } => self.tree.check_active()?,
-            // A script that is ending still collects the jobs that finished.
             Asked::Jobs { .. } => {}
         }
         let [permit] = self.tree.shell_threads().reserve()?;
@@ -1052,7 +1049,6 @@ impl Script<'_> {
     }
 }
 
-// A process that has its copy of the variables and waits to be told to run. Dropping it ends it.
 pub struct StartedSeed {
     connection: Connection,
     copied: OwnedFd,

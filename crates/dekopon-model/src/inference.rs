@@ -445,7 +445,6 @@ impl ModelClient {
             }
             let deadline = (retry.map_or(now + RETRY_BUDGET, |retry| retry.deadline) + delay)
                 .min(control.deadline());
-            // An answering retry may outlive the limit, so a later failure can find it already spent.
             if now >= deadline {
                 return Err(error);
             }

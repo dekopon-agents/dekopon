@@ -277,8 +277,6 @@ impl RequestPeek {
         Self::peek(body, Keys::Routing)
     }
 
-    // Only a caller that replaces generation settings may refuse their duplicates; elsewhere a
-    // repeated settings key is the guest's own business and is forwarded untouched.
     pub fn with_settings(body: &[u8]) -> Result<Self, PeekError> {
         Self::peek(body, Keys::Settings)
     }

@@ -38,7 +38,6 @@ fn bounded_message(value: &str) -> Cow<'_, str> {
         return Cow::Borrowed(value);
     }
     let half = MAX_FAILURE_MESSAGE_BYTES / 2;
-    // Rounding to a UTF-8 boundary can shorten either half by up to three bytes.
     let side = half - 3..=half;
     if side.clone().any(|start| {
         value

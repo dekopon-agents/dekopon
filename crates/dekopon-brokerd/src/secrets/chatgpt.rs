@@ -55,8 +55,8 @@ impl ChatGptSubscription {
             )
         })?;
         let auth_digest = Sha256::digest(&bytes).into();
-        // The auth-file parent must be writable, since a read-only parent would leave a
-        // rotated-but-unsaved retired token on disk for reuse.
+        // The parent must be writable, or a rotated token could not be saved and the retired one
+        // would be left on disk for reuse.
         socket::validate_private_parent(auth_file, expected_uid).map_err(|source| {
             format!(
                 "{drn} authFile {} needs an owner-only parent directory: {}",

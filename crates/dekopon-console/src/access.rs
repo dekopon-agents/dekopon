@@ -534,7 +534,6 @@ impl Listing<'_> {
             mut unknown,
         } = Case::sample(transport, kind, subject, unused);
         if matches!(transport, TransportConfig::CheckWebhook { .. }) {
-            // A check runs only on its one fixed direct message.
             return if kind == ConversationKind::DirectMessage {
                 vec![Case {
                     conversation,

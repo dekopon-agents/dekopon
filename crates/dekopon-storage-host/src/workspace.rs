@@ -594,7 +594,8 @@ impl Workspace {
     pub(crate) fn save_counts(&mut self) -> io::Result<()> {
         self.flush()?;
         let pools = self.pools.get_mut();
-        // A rollback must invalidate the save too, and older brokers empty every stage at boot.
+        // The counts are saved in a stage, which older brokers empty at boot, so a rollback can't
+        // leave a stale save behind.
         let Some(first) = pools.values().map(|pool| &pool.dir).min() else {
             return Ok(());
         };
@@ -649,7 +650,6 @@ fn restore_counts(
     found: &[(PoolIdentity, PathBuf)],
     trees: &mut [TreeCount],
 ) -> io::Result<()> {
-    // Each row has a 64-byte pool token and two decimal u64s.
     if file.metadata()?.len() > 128 * (found.len() as u64 + 1) {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -738,7 +738,6 @@ fn carry_tree(
     Ok(())
 }
 
-// The mtime and the bytes come from one descriptor: a turn may replace the source file meanwhile.
 fn carry_file(
     from: &PoolState,
     into: &Arc<Pool>,
@@ -828,7 +827,7 @@ pub struct PoolState {
 }
 
 // A path alone could name a file an agent wrote over a spool, so eviction also matches the inode,
-// length and mtime the broker wrote. The device is left out because a remount may renumber it.
+// length and mtime, but not the device, which a remount may renumber.
 #[derive(Debug)]
 struct SpoolRecord {
     id: String,
@@ -905,7 +904,6 @@ impl SpoolRecord {
     }
 }
 
-// Oldest first, so eviction order survives a restart; records whose file is gone are dropped.
 fn load_spools(dir: &Path, tree: &Path) -> VecDeque<SpoolRecord> {
     let text = match fs::read_to_string(dir.join(SPOOL_RECORDS)) {
         Ok(text) => text,
@@ -1175,8 +1173,6 @@ impl PoolState {
 }
 
 impl Pool {
-    // Lock-free: the handle pins the opened file, so later commits, renames and removes don't
-    // change what it reads.
     pub fn open(&self, raw: &str) -> Result<WorkspaceFile, WorkspaceError> {
         self.open_in(&Roots::new(), raw)
     }
@@ -1231,7 +1227,6 @@ impl PoolState {
         let path = WsPath::parse(raw).map_err(|failure| WorkspaceError::at(raw, failure))?;
         let dir = resolve(self, roots, &path)?;
         let max = usize::try_from(max_entries.clamp(1, MAX_LIST_ENTRIES)).unwrap_or(1);
-        // The page plus one, to learn whether more follow; memory stays bounded by the page.
         let mut smallest = BinaryHeap::with_capacity(max + 2);
         let _guard = (!path.is_root() && queue::edge(roots, &path).is_none())
             .then(|| self.lock_paths(&[&path]))
@@ -1626,8 +1621,6 @@ impl WorkspaceFile {
     }
 }
 
-// Dropping it unpublished deletes the file and returns its quota: discard, a failed invocation
-// and an abandoned handle all end here.
 #[derive(Debug)]
 struct Staging {
     path_bytes: usize,
@@ -1677,8 +1670,6 @@ impl Pool {
 }
 
 impl Staging {
-    // Admission counts allocation, not length: filling a hole allocates without growing the file,
-    // and the filesystem allocates whole blocks.
     fn reserve_write(&mut self, offset: u64, end: u64) -> Result<DiskHold, WorkspaceError> {
         let start = offset.min(self.reserved) / BLOCK * BLOCK;
         self.pool

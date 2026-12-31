@@ -333,8 +333,6 @@ fn load_agent_skills(
                     continue;
                 }
             };
-            // Two skill directories sharing one name would give a model two indistinguishable read
-            // targets, so the second is refused rather than shadowing the first.
             if let Some(first) = names.insert(skill.name().clone(), path.display().to_string()) {
                 problems.push(CatalogProblem::DuplicateSkill {
                     agent: agent_id.to_string(),
@@ -426,8 +424,6 @@ impl DiscoveryContext {
                 Ok(metadata) if metadata.is_file() => return Ok(path.clone()),
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                // A permission or traversal error might be hiding a higher-precedence config, so
-                // this refuses rather than silently falling through to a lower-precedence file.
                 Err(source) => {
                     return Err(ConfigError::Candidate {
                         path: path.display().to_string(),

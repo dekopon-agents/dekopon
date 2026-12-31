@@ -363,7 +363,6 @@ impl Window {
         if !footer.is_empty() {
             parts.push(footer.as_str());
         }
-        // The cut may drop the end of the output, but never which command may have gone through.
         if !self.stopped.is_empty()
             && !head.contains(&self.stopped)
             && !tail.contains(&self.stopped)

@@ -1165,7 +1165,6 @@ async fn an_empty_account_or_a_full_context_is_classed_by_the_routers_own_type_o
             Some(ContextTooLong),
         ),
         (413, Value::Null, Some(ContextTooLong)),
-        // An upstream's empty account is not this one.
         (
             429,
             json!({"provider_name":"Example AI","provider_code":"insufficient_quota"}),

@@ -327,7 +327,6 @@ pub fn command_not_found(word: &str) -> String {
     format!("dekopon-shell: {word}: command not found")
 }
 
-/// Invoke an explicitly registered authorization capability before a host-owned action.
 pub fn authorize_host_action(
     invoker: &dyn CapabilityInvoker,
     capability: &str,
@@ -740,7 +739,6 @@ impl Interpreter {
     }
 }
 
-// These tests read the evaluator directly; what crosses to a script's process is tested in `tests/`.
 #[cfg(test)]
 pub(crate) mod in_place {
     use super::{

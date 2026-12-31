@@ -162,7 +162,6 @@ fn build(
             dekopon_core::error_chain(error)
         ))
     };
-    // Check the source grammar and depth before introducing nested Unicode classes.
     let scalar = regex_bites::RegexBuilder::new(compiled)
         .size_limit(EXTENDED_PATTERN_SIZE_LIMIT)
         .nest_limit(EXTENDED_PATTERN_NEST_LIMIT)

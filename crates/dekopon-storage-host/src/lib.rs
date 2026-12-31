@@ -526,7 +526,7 @@ impl StorageHost {
         if request.interface == StorageInterface::Workspace {
             return self.materialize_pool(request);
         }
-        // One deadline covers all of a grant's waits; per-wait timeouts would let the k-th
+        // One deadline covers all of a grant's waits, since per-wait timeouts would let the k-th
         // contender behind the lease wait k times as long.
         let deadline = deadline_after(self.inner.bounds.lock_timeout)?;
         #[cfg(test)]

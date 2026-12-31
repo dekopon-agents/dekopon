@@ -156,7 +156,6 @@ impl Host {
         arguments["catchError"] = true.into();
         let serve = async {
             let (_, mut stream) = self.accept(body_bytes).await;
-            // A refused call hangs up before the whole body is sent.
             stream.write_all(&vec![b'x'; body_bytes]).await.ok();
         };
         let read = async {
@@ -237,7 +236,6 @@ async fn concurrent_responses_stay_inside_the_budget_and_refuse_what_does_not_fi
     let rest = vec![b'x'; PIECE];
     for _ in 1..BODY / PIECE {
         for (_, stream) in &mut streams {
-            // A refused call hangs up before its whole body is sent.
             stream.write_all(&rest).await.ok();
         }
     }

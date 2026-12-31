@@ -110,8 +110,6 @@ impl HttpRequestFacts {
                 request.push(("body".to_owned(), body));
                 None
             }
-            // A body policy cannot read is present as a non-record, so any attribute test on it
-            // errors and denies instead of reading as absent.
             Some(Err(kind)) => {
                 request.push((
                     "body".to_owned(),

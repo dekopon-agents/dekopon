@@ -90,8 +90,6 @@ pub async fn connect(
     let socket = BrokerSocketDiscovery::from_process(options.socket.clone())
         .resolve()
         .ok_or(SessionError::SocketUnresolved)?;
-    // The caller's own effective UID is right for a per-user broker sharing one owner-UID trust
-    // domain; a dedicated service account is the case that passes it explicitly.
     let server_uid = options
         .server_uid
         .unwrap_or_else(|| rustix::process::geteuid().as_raw());

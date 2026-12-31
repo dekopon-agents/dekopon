@@ -810,7 +810,6 @@ fn a_script_starts_with_only_its_marker() {
         fn command_words(&self) -> Vec<String> {
             vec!["look".to_owned()]
         }
-        // The script waits for this answer, so its process is still running.
         fn run(
             &self,
             _: dekopon_shell::RunCall,

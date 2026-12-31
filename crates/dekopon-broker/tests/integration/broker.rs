@@ -1365,7 +1365,6 @@ async fn a_response_over_the_memory_budget_names_only_a_write_that_was_answered(
             let (mut stream, request) = accept_request(&listener).await;
             let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", 12 * MIB);
             stream.write_all(head.as_bytes()).await.unwrap();
-            // A refused call hangs up before the whole body is sent.
             stream.write_all(&vec![b'x'; 12 * MIB]).await.ok();
             request
         };
@@ -1408,7 +1407,6 @@ async fn a_call_with_no_memory_to_start_says_it_sent_no_request() {
             note(id, "POST", &authority),
         )
     };
-    // Each running component holds over 1 MiB, so a third doesn't fit beside two waiting ones.
     let third = async {
         let held = [
             accept_request(&listener).await,
@@ -2594,7 +2592,6 @@ async fn a_login_service_that_does_not_answer_marks_the_span_an_error_and_leaves
     );
     assert_eq!(failures.len(), 1, "{}", audit.text());
     assert_eq!(records[1].field("http.calls"), None);
-    // A secret store that can't answer is a fault.
     assert_eq!(
         exported.statuses("broker.execute"),
         [opentelemetry::trace::Status::error("secret-resolution")]

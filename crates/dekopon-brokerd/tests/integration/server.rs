@@ -2666,9 +2666,6 @@ async fn an_ungranted_proposal_answers_not_granted() {
     assert_eq!(audits, 0);
 }
 
-// Provider `fs` with `fs.read` and `fs.list`, and alias `ll` for `fs ls -l`. Its command proposes
-// `fs.list` for exactly `ls -l x`, answers `ls -l y` with output that is not a command outcome,
-// traps on `ls -l z`, and answers anything else with usage.
 fn aliased_fs_component() -> tempfile::NamedTempFile {
     use std::io::Write as _;
 
@@ -3206,7 +3203,6 @@ async fn an_alias_is_refused_traced_and_reported_as_the_command_it_runs() {
 async fn a_command_word_without_memory_says_so_and_works_once_memory_is_free() {
     use dekopon_broker_protocol::{Arg, RunOutcome};
 
-    // Room for one running probe, which starts with 17 pages, and not for two.
     const MEMORY_BYTES: usize = 24 * 65_536;
     install_capture();
     dekopon_broker_host::enable_test_component_memoization();

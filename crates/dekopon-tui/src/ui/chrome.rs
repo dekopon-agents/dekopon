@@ -14,8 +14,6 @@ pub fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         .session
         .as_ref()
         .map_or("picker", |session| session.agent.as_str());
-    // A single overflowing line used to clip off the live-effects warning at 80 columns.
-    // Keep that warning on its own first row; identity and scope have bounded separate rows.
     let [warning, context, identity, scope] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -171,7 +169,6 @@ fn error_paragraph(app: &App) -> Paragraph<'static> {
 #[must_use]
 pub fn error_max_scroll(app: &App) -> u16 {
     let (width, height) = app.shell_viewport;
-    // The pane spans the whole frame less its top and bottom rules.
     let rows = error_paragraph(app).line_count(width.saturating_add(2).max(1));
     let visible = usize::from(height.saturating_add(8));
     u16::try_from(rows.saturating_sub(visible)).unwrap_or(u16::MAX)

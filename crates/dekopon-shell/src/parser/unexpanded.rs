@@ -74,8 +74,6 @@ fn join(into: &mut Vec<usize>, mut from: Vec<usize>) {
     into.append(&mut from);
 }
 
-// As in Bash, a brace closes at the first `}` of its own level after a `,` or `..` there; an
-// earlier `}` is text. One pass serves every opening brace, so a run of them stays linear.
 fn brace_closes(units: &[Unit]) -> Vec<Option<usize>> {
     let mut closes = vec![None; units.len()];
     let mut levels: Vec<Level> = Vec::new();

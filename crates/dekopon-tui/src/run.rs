@@ -35,9 +35,8 @@ impl TerminalGuard {
     fn enter() -> io::Result<(Self, Terminal<CrosstermBackend<Stdout>>)> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        // No mouse capture. Every mouse event this loop received was discarded, and capturing them
-        // took the terminal's own text selection and scrollback away from the operator to do it —
-        // which is exactly what an operator wants after revealing a field.
+        // No mouse capture: it takes the terminal's own text selection and scrollback away from the
+        // operator.
         if let Err(error) = execute!(stdout, EnterAlternateScreen) {
             if let Err(restore_error) = disable_raw_mode() {
                 eprintln!("warning: raw mode cleanup failed: {restore_error}");
@@ -54,8 +53,7 @@ impl TerminalGuard {
 
         let previous = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            // Restore first, then let the default hook print: a backtrace drawn into the alternate
-            // screen vanishes with it, which is how a panic becomes a silent exit.
+            // Restore first, since a backtrace drawn into the alternate screen vanishes with it.
             restore();
             previous(info);
         }));
@@ -151,8 +149,6 @@ async fn drive_event_loop(
             return Ok(());
         }
 
-        // One select over both inputs, so a churning command keeps redrawing while keys stay live —
-        // which is what makes Esc able to stop it.
         tokio::select! {
             key = keys.next() => match key {
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
@@ -306,8 +302,6 @@ pub fn on_key(app: &mut App, key: KeyEvent, stop: &StopFlag) -> Option<Action> {
             app.mode = Mode::Composing;
         }
         KeyCode::Enter if app.pane == Pane::Agents => return Some(Action::Enter),
-        // A stop is requested through the state machine first, so the console and the session agree
-        // on whether there was anything to stop.
         KeyCode::Esc if app.request_stop() => stop.request(),
         _ => {}
     }
@@ -468,8 +462,8 @@ async fn dispatch_in_context(
                 )));
                 return;
             }
-            // A hop (including a refused hop) must never leave
-            // the prior agent usable under the newly selected subject.
+            // A hop, even a refused one, must never leave the prior agent usable under the newly
+            // selected subject.
             clear_agent_context(app);
             app.subject = options.subject.to_string();
             let assets = Arc::new(crate::session::assets::ConsoleAssets::default());

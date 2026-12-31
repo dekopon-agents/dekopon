@@ -14,7 +14,6 @@ enum Encoded<'a> {
     Base64(String),
 }
 
-// A character is at most four bytes, so text is never split inside one.
 pub(crate) fn parts(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || {
         let mut end = bytes.len().min(PART);

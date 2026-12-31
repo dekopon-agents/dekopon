@@ -55,7 +55,6 @@ struct Ledger {
 pub struct Permit {
     // Fields drop in order: return the units before recording the hold.
     raw: OwnedSemaphorePermit,
-    // Boxed because a permit is carried inside turns, jobs and threads.
     hold: Option<Box<Hold>>,
 }
 

@@ -685,7 +685,6 @@ fn refusal(status: reqwest::StatusCode, body: &[u8], refresh: &Redacted<String>)
     } else {
         SourceError::Rejected
     };
-    // The server can echo credentials even in the error field.
     let known = code.ok().filter(|value| {
         (reauthorize
             || temporary

@@ -654,7 +654,6 @@ async fn a_space_denied_egress_push_keeps_the_space_decision_in_its_record() {
     assert_eq!(decision.field("space.policy.ids"), Some("space-forbid"));
     assert_eq!(decision.field("provider"), Some("http-probe"));
     assert_eq!(decision.field("decision.reason"), Some("egress-denied"));
-    // A policy refusal is not a fault: the reason stays, the span is not red.
     assert_eq!(
         exported.statuses("broker.execute"),
         [opentelemetry::trace::Status::Unset]

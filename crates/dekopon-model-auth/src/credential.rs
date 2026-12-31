@@ -307,8 +307,6 @@ pub type CredentialFile<S> = Credential<S, File<<S as Subscription>::Credentials
 
 impl<S: Subscription> fmt::Debug for CredentialFile<S> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Debug on CredentialFile must render only the path field, since the struct also holds a
-        // live access token and refresh token.
         formatter
             .debug_struct("CredentialFile")
             .field("path", &self.path())
@@ -501,8 +499,6 @@ impl<S: Subscription> LockedStore<S> for CredentialFile<S> {
         }
     }
 
-    // A turn's deadline can equal the refresh timeout, so waiting here would end a turn whose
-    // token is already in memory.
     fn contention(&self, rejected: Option<&Redacted<String>>) -> Result<Contention, S::Error> {
         Ok(match self.usable(rejected)? {
             Some(_) => Contention::Refuse,

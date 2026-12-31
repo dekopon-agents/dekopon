@@ -114,8 +114,6 @@ fn hostile_agent_text_reaches_the_buffer_without_its_control_sequences() {
 
 #[test]
 fn the_shell_pane_says_state_does_not_carry_over() {
-    // Otherwise it is discovered by setting a variable and watching it vanish, which reads as a bug
-    // in the interpreter rather than as how one script per line works.
     let mut app = console(Vec::new());
     app.pane = Pane::Shell;
     let drawn = frame(&app);

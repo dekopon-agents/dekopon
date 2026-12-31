@@ -121,7 +121,6 @@ fn component(body: &str) -> tempfile::NamedTempFile {
     file
 }
 
-// The 0.3.0 shape: `invoke` lifted a JSON string and `run-command` took the piped text.
 fn component_0_3_0() -> tempfile::NamedTempFile {
     let manifest = manifest();
     let response = r#"{"outcome":"succeeded","output":{}}"#;
@@ -698,8 +697,8 @@ async fn a_zero_byte_read_traps_rather_than_reading_as_end_of_input() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_broken_stdin_fails_the_call_before_a_read_to_end_writer_writes() {
-    // A Unix socket peer that closes reads as end of input on macOS; a TCP reset is a stream
-    // socket too, and breaks the connection on every platform.
+    // A Unix socket peer that closes reads as end of input on macOS, and a TCP reset breaks the
+    // connection on every platform.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let stdin_host = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (mut stdin_peer, _) = listener.accept().unwrap();

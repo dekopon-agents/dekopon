@@ -8,8 +8,6 @@ use crate::{
     JobSeed, JobWait, RunCall, RunResult, ScriptOutcome, Streams, in_place::Interpreter,
 };
 
-// Runs the calling test in a program of its own, where nothing else allocates beside it, and says
-// whether this was the caller that did.
 pub(super) fn ran_alone(module: &str, test: &str) -> bool {
     const ALONE: &str = "DEKOPON_TEST_RUNS_ALONE";
     if std::env::var_os(ALONE).is_some() {
@@ -59,7 +57,6 @@ impl JobControl for Jobs {
     }
 }
 
-// `mark` lets the heap grow this much from where it runs.
 struct Invoker(usize);
 impl CapabilityInvoker for Invoker {
     fn granted(&self) -> Vec<String> {
@@ -86,7 +83,6 @@ impl CapabilityInvoker for Invoker {
     }
 }
 
-// A larger heap ends the test's own program, which says how much it asked for.
 pub(super) fn allow_growth(bytes: usize) {
     ALLOCATOR.set_limit(usize::MAX).unwrap();
     ALLOCATOR

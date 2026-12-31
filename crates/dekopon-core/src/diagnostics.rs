@@ -7,7 +7,6 @@ pub fn error_chain(error: &dyn Error) -> String {
     let mut source = error.source();
     while let Some(current) = source {
         let text = current.to_string();
-        // A wrapper that prints its source has already said it.
         if !rendered.ends_with(&text) {
             rendered.push_str(": ");
             rendered.push_str(&text);
@@ -17,11 +16,8 @@ pub fn error_chain(error: &dyn Error) -> String {
     rendered
 }
 
-/// Text another party wrote, such as a provider's error body or a chat service's error
-/// description. A person's screen shows it whole. A logged cause chain shows only its length,
-/// however short, because a service can echo the message or credential it was sent. Text this
-/// program wrote, a status number, or a code matched against a list the service documents is a
-/// code, and a logged chain keeps it.
+// A logged cause chain shows only this text's length, however short, because a service can echo the
+// message or credential it was sent.
 #[derive(Clone, Debug)]
 pub struct RemoteText(Remote);
 
@@ -43,7 +39,6 @@ impl RemoteText {
         Self(Remote::Prose(text))
     }
 
-    /// A status the service sent as a number, such as `http-429` or `50013`.
     #[must_use]
     pub fn numbered(prefix: &'static str, number: i64) -> Self {
         Self(Remote::Code(Cow::Owned(format!("{prefix}{number}"))))
@@ -65,7 +60,6 @@ impl RemoteText {
         }
     }
 
-    /// How a logged cause chain prints this text.
     #[must_use]
     pub fn logged(&self) -> Cow<'_, str> {
         match &self.0 {
@@ -91,14 +85,12 @@ impl fmt::Display for RemoteText {
 
 impl Error for RemoteText {}
 
-/// Text the other party wrote.
 impl From<String> for RemoteText {
     fn from(text: String) -> Self {
         Self(Remote::Prose(text))
     }
 }
 
-/// A code written into this program, which no service reply can supply.
 impl From<&'static str> for RemoteText {
     fn from(code: &'static str) -> Self {
         Self(Remote::Code(Cow::Borrowed(code)))
@@ -142,8 +134,8 @@ fn safe_chain(error: &(dyn Error + 'static)) -> String {
         return own;
     };
     let cause = safe_chain(source);
-    // A wrapper that prints its source, or its source's whole chain, would repeat the text the
-    // source's own rendering removed. Wrappers print their source last, so the last match is it.
+    // A wrapper that prints its source would repeat the text the source's own rendering removed,
+    // and wrappers print it last, so the last match is it.
     for quoted in [error_chain(source), source.to_string()] {
         if let Some(at) = own.rfind(&quoted).filter(|_| !quoted.is_empty()) {
             return format!("{}{cause}{}", &own[..at], &own[at + quoted.len()..]);
@@ -156,7 +148,6 @@ fn safe_text(error: &(dyn Error + 'static)) -> String {
     if let Some(text) = error.downcast_ref::<RemoteText>() {
         return text.logged().into_owned();
     }
-    // Serde quotes the value it refused, which can be message text or a credential.
     if let Some(json) = error.downcast_ref::<serde_json::Error>()
         && json.is_data()
     {
@@ -166,7 +157,6 @@ fn safe_text(error: &(dyn Error + 'static)) -> String {
             json.column()
         );
     }
-    // YAML parsing exists only on Unix builds of this crate.
     #[cfg(unix)]
     if let Some(yaml) = error.downcast_ref::<serde_yaml::Error>().or_else(|| {
         match error.downcast_ref::<crate::yaml::YamlError>() {
@@ -176,7 +166,6 @@ fn safe_text(error: &(dyn Error + 'static)) -> String {
     }) {
         return without_quoted(&yaml.to_string());
     }
-    // A panic's payload is whatever the panicking code wrote.
     #[cfg(feature = "tokio-task")]
     if let Some(join) = error.downcast_ref::<tokio::task::JoinError>() {
         let outcome: crate::TaskOutcome = if join.is_panic() {
@@ -189,7 +178,7 @@ fn safe_text(error: &(dyn Error + 'static)) -> String {
     error.to_string()
 }
 
-/// Serde quotes a refused value as `"…"` and a refused key, variant or number as `` `…` ``.
+// Serde quotes a refused value as `"…"` and a refused key, variant or number as `` `…` ``.
 #[cfg(unix)]
 fn without_quoted(text: &str) -> String {
     let mut kept = String::with_capacity(text.len());
@@ -210,7 +199,6 @@ fn without_quoted(text: &str) -> String {
             }
             None
         });
-        // An unclosed quote runs to the end.
         rest = close.map_or("", |close| &quoted[close + 1..]);
     }
     kept.push_str(rest);
@@ -383,7 +371,6 @@ mod tests {
             let expected = format!("HTTP 400: {code}");
             assert_eq!(cause_chain(&Refused { text: code }), expected);
         }
-        // A reply that looks like a code is still the service's text.
         for withheld in ["lunch", "meet-me-at-noon", "channel_not_found", "429"] {
             let refused = Refused {
                 text: withheld.to_owned().into(),

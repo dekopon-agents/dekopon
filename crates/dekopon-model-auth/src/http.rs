@@ -10,7 +10,6 @@ use crate::{
 
 pub const MAX_BUFFERED_BYTES: usize = 10 * 1024 * 1024;
 
-// An error body without an OAuth code is not shown: it can carry what a success would have.
 pub(crate) const UNRECOGNIZED_ERROR: &str = "the response names no OAuth error";
 
 #[must_use]

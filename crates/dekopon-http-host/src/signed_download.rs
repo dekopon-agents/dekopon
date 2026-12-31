@@ -120,7 +120,6 @@ pub(super) struct Destination {
     authority: String,
     request_bytes: u64,
     span: tracing::Span,
-    /// Armed while a storage request is out, so an abandoned one is marked red.
     in_flight: super::InFlight,
 }
 

@@ -103,8 +103,6 @@ impl ConsoleFormat {
                         .with_current_span(true),
                 ))
                 .with_writer(writer)
-                // Provider input and web addresses belong on the trace, not on every nested
-                // console event.
                 .with_filter(filter.and(filter_fn(|metadata| {
                     !metadata.is_span()
                         || !matches!(metadata.name(), "provider.invoke" | "http.request")
@@ -663,7 +661,6 @@ pub fn optional_logger_provider(
     }
 }
 
-// Without an exporter the layer only activates span contexts, so every span gets ids whatever the console shows.
 fn id_spans() -> tracing_subscriber::filter::FilterFn<fn(&tracing::Metadata<'_>) -> bool> {
     tracing_subscriber::filter::filter_fn(|metadata| metadata.is_span())
 }

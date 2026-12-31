@@ -126,7 +126,6 @@ fn chat_id(expr: &Value) -> bool {
         && expr["."]["left"] == json!({".":{"left":{"Var":"context"},"attr":"conversation"}})
 }
 
-// Only exact tests are constant on the remaining chats; leave patterns and computed values to Cedar.
 fn exclude_named_chats(expr: &mut Value, ids: &mut BTreeSet<String>) {
     if let Value::Object(fields) = expr {
         for op in ["==", "!="] {

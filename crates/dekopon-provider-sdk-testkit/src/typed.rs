@@ -1167,7 +1167,6 @@ impl FakePort {
     }
 }
 
-// The session leaves with the port, and the harness finishes it once the exit status is known.
 impl Drop for FakePort {
     fn drop(&mut self) {
         *self.finished.lock() = self.workspace.take();

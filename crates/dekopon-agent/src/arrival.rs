@@ -85,8 +85,6 @@ impl Words {
             Self::Fact(Fact::Unanswered) => Some(
                 "[gateway: nobody answered your question; put it in your final answer]".to_owned(),
             ),
-            // GitHub facts are rendered after coalescing, inside the session span, and landed mail
-            // when the turn takes it, so the notice never lists mail the turn has since read.
             Self::Fact(Fact::GithubBatch | Fact::MailLanded) => None,
         }
     }
@@ -461,7 +459,6 @@ pub fn companion(input: impl Arrival) -> Option<String> {
 pub(crate) enum Expects {
     #[default]
     Nothing,
-    // Ends a turn's silence only where a subagent's question allowed it.
     Reply,
     Answer,
 }

@@ -208,8 +208,8 @@ where
     coordination.drain_credentials().await;
     drop(coordination);
 
-    // Checking result before cleanup here is deliberate: propagating cleanup's error first would
-    // mask the real failure and skip logging broker.stopped.
+    // `result` is checked first, because cleanup's error would mask the real failure and skip
+    // logging broker.stopped.
     let cleanup = socket_guard.cleanup();
     if let Err(error) = &cleanup {
         dekopon_core::warn_event!(
@@ -616,7 +616,6 @@ impl Coordination {
         for credential in credentials {
             credential.drain().await;
         }
-        // An endpoint may already have spent the old token, so the new one is saved before exit.
         self.rotations.closed().await;
     }
 
@@ -888,7 +887,6 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                         kinds: scope.kinds().iter().map(ToString::to_string).collect(),
                     }),
             );
-            // A Check load leaves a providerSet's providers for this function to resolve.
             let resolved = match (config.providers.is_empty(), providers) {
                 (true, Some(providers)) if relaxed => {
                     let result = provider_manager::probe_provider_set(
@@ -1367,9 +1365,6 @@ async fn private_inputs(
     warnings: &mut Vec<StartupWarning>,
 ) -> Option<PrivateInputs> {
     match socket::validate_socket_parent(&config.socket_path, uid) {
-        // An owner-only socket under a private parent means other configured UIDs could never
-        // connect — the broker starts healthy while peers loop on EACCES — so every unreachable
-        // peer is checked at startup.
         Ok(parent) if dekopon_broker_protocol::ipc_socket_mode(&parent) == 0o600 => {
             let configured = config
                 .identities
@@ -1387,8 +1382,8 @@ async fn private_inputs(
         Ok(_) => {}
         Err(error) => problems.push(error.into()),
     }
-    // A compilation cache holds compiled code the broker will execute. Anyone who can write into
-    // it can choose what the privileged process runs, so it must sit under a private parent.
+    // Whoever can write the compilation cache chooses the code this process runs, so it must sit
+    // under a private parent.
     if let Some(cache) = &config.host_options.cwasm_dir
         && let Err(error) = socket::validate_private_parent(cache, uid)
     {
@@ -1681,7 +1676,6 @@ fn validate_unmanaged_providers(
     resident_registry: Option<&BrokerProviderRegistry>,
     uid: u32,
 ) -> Result<(), BrokerdError> {
-    // Locked artifacts were checked at boot; a pruned old blob is not a new authority source.
     let locked = match resident_registry {
         Some(_) => config.locked_providers.as_ref().map_or(0, Vec::len),
         None => 0,
@@ -1974,7 +1968,6 @@ async fn prepare(
             },
         );
     }
-    // A principal's subjects are all of one kind, or the configuration is refused.
     let people = config
         .principals
         .iter()
@@ -2383,7 +2376,6 @@ impl BrokerdError {
 
 #[must_use]
 pub fn policy_cause(error: &PolicyBuildError) -> String {
-    // Cedar's parse messages quote the policy text, so a parse failure shows only positions.
     let PolicyBuildError::Parse { offsets, .. } = error else {
         return error_chain(error);
     };

@@ -230,7 +230,6 @@ impl MemoryNotice {
     pub fn filter_thread_hint(instruction: &mut String, reader: Option<ThreadReader>) {
         let mut start = 0;
         for line in instruction.split_inclusive('\n') {
-            // Capture can end partway through the command.
             if [ThreadReader::Slack, ThreadReader::Discord]
                 .iter()
                 .any(|candidate| candidate.hint().starts_with(line))

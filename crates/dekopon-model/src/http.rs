@@ -648,8 +648,6 @@ impl Progress {
         if self.deltas > 0 {
             span.record("stream.deltas", self.deltas);
         }
-        // A completed turn records its own `output.partial`, since only the adapter knows its
-        // finish reason.
         if result.is_err() {
             span.record("output.partial", self.deltas > 0);
         }

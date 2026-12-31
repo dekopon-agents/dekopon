@@ -881,7 +881,6 @@ impl SecretCatalog {
                     | SecretSinkKind::AwsSigV4
                     | SecretSinkKind::VmPrecondition
                     | SecretSinkKind::Nothing => true,
-                    // The runner sends these requests; the capability itself never reaches the host.
                     SecretSinkKind::VmEgressProfile => false,
                 };
                 if reaches_hosts
@@ -1169,7 +1168,8 @@ fn take_wake_event(
     if fields.is_empty() && capability.as_str() != FOLLOW_COMMENTS_CAPABILITY {
         return Ok(None);
     }
-    // The target belongs to the broker's decision. The gateway-actions component takes no input.
+    // The target belongs to the broker's decision, and the gateway-actions component takes no
+    // input.
     let target = std::mem::replace(input, serde_json::json!({}));
     let event = if matches!(
         capability.as_str(),
@@ -1575,7 +1575,6 @@ fn granted_help(page: &mut String, owner: &ProviderManifest, granted: &BTreeSet<
                 visible.push_str(prefix);
                 visible.push_str(text);
             } else if prefix.is_empty() {
-                // A title covers the rest of the page even when the SDK prepends a usage error.
                 break;
             }
         } else {
@@ -1636,8 +1635,6 @@ impl Broker {
             });
         }
         if leniency == Leniency::Tolerant {
-            // Unrouted constraint sets must be dropped before validate runs, since validate cannot
-            // prove a set with no route either way.
             for capability in constraints.retain_routed(&registry) {
                 warnings.push(StartupWarning::UnroutedConstraintSet { capability });
             }
@@ -1752,9 +1749,8 @@ impl Broker {
         memory: Option<&MemoryName>,
         event: Option<WakeEvent>,
     ) -> Result<CapabilityDecision, Refusal> {
-        // This check is the actual enforcement under Leniency::Tolerant, not just defense in
-        // depth; never weaken it into an assertion or fold it into the policy decision, or an
-        // unrouted but policy-anticipated capability would stop being denied.
+        // This check is the only enforcement under Leniency::Tolerant, so an assertion or the
+        // policy decision in its place would let an unrouted capability through.
         let Some(mut set) = self.constraints.get(capability).cloned() else {
             return Err(unevaluated_refusal("unconstrained-capability"));
         };
@@ -2334,7 +2330,6 @@ impl Broker {
             .run_command(word, argv, stdin_piped)
             .await
             .map(|mut outcome| {
-                // A provider with no help page may read `--help` as work to do.
                 if only_help && matches!(&outcome, CommandRunOutcome::Proposed { .. }) {
                     return CommandRunOutcome::Rendered {
                         stdout: String::new(),
@@ -2382,7 +2377,6 @@ impl Broker {
         (result, outcome)
     }
 
-    /// The command word `name` runs: `name` itself, or the word it is an alias for.
     #[must_use]
     pub fn command_word(&self, name: &str) -> Option<&str> {
         self.registry
@@ -2542,7 +2536,6 @@ impl Broker {
         if alternatives.is_empty() {
             return Some(ungranted_word(word));
         }
-        // The invocation refuses a memory itself, with the names open here and an audit record.
         if self
             .constraints
             .get(capability)
@@ -3225,9 +3218,8 @@ impl Broker {
             let mut decision = match self.authorize_request(context, &mut request) {
                 Ok(authorized) => authorized,
                 Err(refusal) => {
-                    // A policy error denies exactly like a non-match; this is recorded as a flag
-                    // rather than the error text so denial explanations can't become a
-                    // per-request channel leaking policy source or entity data.
+                    // A policy error is recorded as a flag and not as text, which would leak policy
+                    // source or entity data one request at a time.
                     if let Some(evaluation) = &refusal.evaluation {
                         authorize.record("policy.errors_present", evaluation.errors_present);
                         if evaluation.errors_present {
@@ -3546,8 +3538,8 @@ impl Broker {
         assets: dekopon_broker_host::asset::AssetInputs,
         outputs: &mut dekopon_broker_host::asset::AssetOutputs,
     ) -> Result<(InvocationResult, SpanOutcome), BrokerError> {
-        // Deliberately non-mutating here: the authorization decision must be recorded before
-        // materialize can create a namespace or update lifecycle state.
+        // Nothing is changed here, because the authorization decision must be recorded before
+        // materialize can create a namespace.
         let authority = decision_authority(
             context,
             self.identities.principal_kind(context.principal()),
@@ -3734,7 +3726,6 @@ impl Broker {
 
         let resolving = async {
             match &login {
-                // The desk resolves the login a request picks and hangs the egress push on it.
                 CommandLogin::ByHost { .. } => return Ok(None),
                 CommandLogin::Named
                 | CommandLogin::Anonymous
@@ -3895,7 +3886,6 @@ impl Broker {
                     ..
                 } = failure.error.as_ref()
                 {
-                    // A login picked by host records its own refusal; one bound up front does here.
                     if let Some(host) = denial.unbound_login_host() {
                         self.record_unbound_grant(
                             &LoginUse {
@@ -4901,7 +4891,6 @@ fn answered_writes(http_calls: &[HttpCallEvidence]) -> Option<String> {
         [write] => Some(format!(
             "The {write} was sent and answered, so it may have gone through. Check before trying again."
         )),
-        // Keep the advice ahead of a list whose middle may be cut.
         writes => Some(format!(
             "These were sent and answered, so they may have gone through. Check before trying again: {}.",
             writes.join(", ")
@@ -5111,8 +5100,6 @@ fn public_host_error(error: &BrokerHostError) -> &'static str {
         BrokerHostError::UnknownCapability { .. }
         | BrokerHostError::ProviderDoesNotImplement { .. }
         | BrokerHostError::UnknownCommandWord { .. } => "capability-unavailable",
-        // These startup-only variants are named explicitly rather than wildcarded, so a future
-        // variant can never be silently misclassified here.
         BrokerHostError::ConflictingProviders { .. }
         | BrokerHostError::MissingCommandExport { .. }
         | BrokerHostError::CommandExportSignature { .. }
@@ -5203,8 +5190,6 @@ pub enum CarryError {
 }
 
 impl CarryError {
-    // A fault, a closing host or a race can clear; a name or file type the destination refuses
-    // or a panic comes back on every attempt.
     #[must_use]
     pub const fn may_pass(&self) -> bool {
         match self {

@@ -146,7 +146,6 @@ impl From<LimitExceeded> for FatalError {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FatalError {
-    // Flow::Exit stops at a pipeline stage or command substitution, but ask must end the script.
     Asked,
     Limit(LimitExceeded),
     OutOfMemory,
@@ -157,7 +156,6 @@ pub(crate) enum FatalError {
 }
 
 impl FatalError {
-    // The script's own error, which ends the file `bash FILE` runs. Every other ends its caller too.
     pub(crate) fn is_the_scripts_own(&self) -> bool {
         match self {
             Self::Unsupported(_) | Self::Assertion(_) | Self::IncompleteCapture { .. } => true,
@@ -165,7 +163,6 @@ impl FatalError {
         }
     }
 
-    // Of a pipeline's errors the first counts, unless a later one ends more than the first.
     pub(crate) fn after(self, first: Option<Self>) -> Self {
         match first {
             Some(first) if !first.is_the_scripts_own() || self.is_the_scripts_own() => first,

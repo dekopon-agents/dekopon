@@ -140,7 +140,6 @@ secrets:
         allowedPaths: [{ match: segmentPrefix, path: /v1 }]
 "#;
 
-// Tabs are written as `|`, so the columns show here.
 const TABLE: &str = "\
 Who may hold each credential. Cedar decides which people and places.
 credential|drn:secret:example/app-a

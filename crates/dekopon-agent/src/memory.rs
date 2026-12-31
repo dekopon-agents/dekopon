@@ -205,10 +205,8 @@ pub enum TurnLine<'a> {
         item: &'a Item,
         script_output: Option<&'a str>,
     },
-    // `replace_instruction` changes the first item after it was handed on.
     Instruction(Option<&'a Kept>),
     Script(&'a Call),
-    // The stop that ends the turn cut the script whose result came just before.
     Interrupted,
     Model(&'a ModelKey),
     Forgot,

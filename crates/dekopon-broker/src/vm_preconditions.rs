@@ -59,7 +59,6 @@ pub fn is_exact_https_origin(text: &str) -> bool {
         .is_ok_and(|url| url.scheme() == "https" && url.origin().ascii_serialization() == text)
 }
 
-// A site is recorded before it is checked, and a pasted URL can carry a token in its query or userinfo.
 fn recorded_site(slot: &VmPrecondition) -> Option<BoundedDisplay> {
     let site = slot.site.as_deref()?;
     Some(bounded_display(&if is_exact_https_origin(site) {
@@ -222,7 +221,6 @@ fn shared_exec_scope(bearer: &SecretUseGrant, bindings: &[&SecretUseBinding]) ->
     }
     let paths = std::iter::once(&bearer.allowed_paths)
         .chain(bindings.iter().map(|binding| &binding.allowed_paths));
-    // A shared route has an exact exec path or extends the longest matching segment prefix.
     let mut checked = BTreeSet::new();
     paths
         .clone()

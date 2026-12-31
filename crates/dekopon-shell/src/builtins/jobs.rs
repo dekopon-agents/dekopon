@@ -264,7 +264,6 @@ pub(crate) fn kill(
             "usage: kill [-s SIG | -SIG] job-or-subagent ...",
         ));
     }
-    // A job's number is above its starter's, so `kill 1 2` never finds 2 already ended by 1.
     ids.sort_unstable_by(|left, right| right.cmp(left));
     let mut refusal = None;
     for id in ids {

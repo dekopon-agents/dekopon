@@ -31,8 +31,6 @@ const EXACT_PATHS: &str = "        allowedPaths:
           - { match: exact, path: /v1/messages/count_tokens }
 ";
 
-// The checked-in http-probe component stands in for the VM provider, which lives in its own
-// repository; everything else is the documented example.
 struct VmLogin {
     root: tempfile::TempDir,
 }

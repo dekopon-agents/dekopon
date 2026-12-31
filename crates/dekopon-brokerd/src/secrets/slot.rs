@@ -53,7 +53,6 @@ pub enum SecretSlotError {
 
 pub struct SecretSlot {
     entry: SecretEntry,
-    // Other logins that read the same file, so they get this key too.
     sharing: Vec<SecretEntry>,
     path: PathBuf,
 }
@@ -221,7 +220,6 @@ fn sharing(
             .map(|path| (path.as_path(), "a provider")),
     );
     for (file, holder) in files {
-        // The configuration resolves links in some of its paths, so a key's own path can be one.
         if is_target(file) || linked.as_deref() == Some(file) {
             return Err(taken(holder.to_owned()));
         }

@@ -321,8 +321,6 @@ impl PolicyEngine {
     }
 
     fn resource_policies(&self, secret: &SecretDrn) -> Vec<SecretUsePolicy> {
-        // The principal and the whole context stay unknown, so a policy drops out only when Cedar
-        // proves it can't apply to this secret, whatever its conditions look like.
         let request = RequestBuilder::default()
             .action(entity_uid(&self.entity_types.action, SECRET_USE_ACTION))
             .resource(entity_uid(&self.entity_types.secret, secret.as_str()))

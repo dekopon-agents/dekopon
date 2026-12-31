@@ -1,4 +1,3 @@
-// `dekopon-test-support` links another build of this crate, whose types these tests cannot use.
 use crate::{
     CapabilityInvoker, CommandProposal, CommandRun, RunCall, RunResult, Streams, render_command,
     render_run,

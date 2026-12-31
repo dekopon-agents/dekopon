@@ -11,7 +11,6 @@ pub enum PoolIsolation {
     Provider(ProviderId),
 }
 
-// The gateway attests every field; guests never supply any of it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttestedConversation {
     pub transport_kind: String,
@@ -139,7 +138,6 @@ impl PoolIdentity {
             })
     }
 
-    // Level and isolation come first and fix the depth, so the path parses back unambiguously.
     pub(crate) fn components(&self) -> Vec<String> {
         let mut parts = vec![
             encode_key(&self.agent),

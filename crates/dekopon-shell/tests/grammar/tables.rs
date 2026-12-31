@@ -4,7 +4,6 @@ use dekopon_shell::Interpreter;
 use super::ifs::compare;
 use super::{WithJobs, output, run, shell_threads};
 
-// Bash lists keys in no order of its own, so every row that lists them sorts.
 const SHOW: &str =
     r#"show() { for k in "${!m[@]}"; do printf '<%s=%s>\n' "$k" "${m[$k]}"; done | sort; }; "#;
 
@@ -312,7 +311,6 @@ fn items_nested_too_deep_are_refused_and_never_overflow_the_stack() {
             format!("a[{inner}{}]", "+0".repeat(operators))
         })
     };
-    // Each item is a level, and so is every fourth operator of a sum around it.
     for (depth, operators, runs) in [
         (8, 0, true),
         (8, 7, true),
@@ -356,7 +354,6 @@ fn items_nested_too_deep_are_refused_and_never_overflow_the_stack() {
         "{refused}"
     );
     for depth in [8, 200, 20_000] {
-        // Text too deep to be read as a word is a key that isn't there.
         let removal = format!(
             "declare -A a; unset 'a[{}]'; echo ran",
             nested(depth, 0, "$0")

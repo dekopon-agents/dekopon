@@ -211,7 +211,6 @@ async fn a_refusal_adds_one_to_its_row_and_opens_no_span() {
     if TRACE_COMPILED_IN {
         emit_rows("semaphore.refuse").await;
         let site = format!("{}:{line}", file!());
-        // The holder and the two refused lines: a try on a closed semaphore counts nowhere.
         assert_eq!(capture.records().len(), 3);
         let rows = capture.events_where(
             "sync",

@@ -456,7 +456,6 @@ async fn run_step(
         .as_ref()
         .ok()
         .and_then(|(_, memory)| memory.as_ref());
-    // A refused grant is reported before a command that didn't parse.
     let authorized = broker.authorize_invocation(&context, &step.capability, memory);
     let (named, mut decision) = match (proposed, authorized) {
         (Ok((named, _)), Ok(decision)) => (named, decision),
@@ -537,8 +536,7 @@ fn provider(
         })
 }
 
-// Canonical for the kind and subject; a Slack DM carries the thread an Agent DM has, so a template
-// that needs it is a miss on an unthreaded DM rather than a false red on an Agent DM.
+// Give the sample Slack DM a thread because Agent DMs have one and templates may require it.
 #[must_use]
 pub fn sample_conversation(
     transport: ChatTransportKind,

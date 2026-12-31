@@ -349,8 +349,8 @@ impl PolicyWorld {
     }
 
     fn schema_json(&self) -> serde_json::Value {
-        // Every routing attribute must be declared optional in the schema, or Cedar's strict
-        // validator rejects any policy referencing an absent one.
+        // Every routing attribute must be optional in the schema, or Cedar's strict validator
+        // rejects any policy referencing an absent one.
         const ROUTING: [&str; 5] = [
             "subject",
             "transportKind",
@@ -364,8 +364,8 @@ impl PolicyWorld {
                 json!({ "type": "String", "required": false }),
             )
         }));
-        // Conversation is a nested record, not flat strings, so a policy reading container must
-        // guard with has first or Cedar's strict validator refuses it at load time.
+        // A nested record, so a policy reading container must guard it with has, or Cedar's strict
+        // validator refuses it at load time.
         routing_attributes.insert(
             "conversation".to_owned(),
             json!({
@@ -391,8 +391,8 @@ impl PolicyWorld {
                 }
             }),
         );
-        // Fields added here must be schema-required only if the broker always stamps them on the
-        // request, or Cedar evaluation can fail.
+        // A field added here may be required only if the broker always stamps it on the request, or
+        // Cedar evaluation can fail.
         let context = |required: &[&str]| {
             let mut attributes = routing_attributes.clone();
             attributes.extend(
@@ -418,8 +418,8 @@ impl PolicyWorld {
             }
         });
         let prompt_context = context(&[]);
-        // Capability, provider and sink are required together on secret.use so a request cannot
-        // satisfy policy via a binding different from the one it is actually trusted for.
+        // Capability, provider and sink are required together, so a request can't satisfy policy
+        // through a binding other than the one it is trusted for.
         let secret_context = context(&["capability", "provider", "sink", "selection"]);
 
         let mut actions = serde_json::Map::new();
@@ -444,7 +444,6 @@ impl PolicyWorld {
                 };
                 (capability, resources)
             })
-            // An unloaded capability's configuration isn't known, so a rule may name either.
             .chain(
                 self.phantom_capabilities
                     .iter()
@@ -846,8 +845,8 @@ impl PolicyEngine {
             policy_count,
         } = Self::prepare_source(policy_text, generated)?;
 
-        // Classification must run before schema generation; a tolerated name needs to already be in
-        // the schema before Cedar's strict validator runs.
+        // Classification runs before schema generation, since a tolerated name must already be in
+        // the schema when Cedar's strict validator runs.
         let mut resources = BTreeSet::new();
         let (referenced_capabilities, unresolved) =
             classify_policies(&policies, world, handling, &mut resources)?;
@@ -1690,9 +1689,9 @@ fn classify_policies(
                         .as_ref()
                         .is_some_and(|provider| world.providers.contains(provider));
                     if !declared {
-                        // A literal outside the identifier grammar is treated as a typo, not
-                        // tolerated, since tolerating it would drop it from the phantom set and
-                        // surface as an unexplained raw Cedar failure.
+                        // A literal outside the identifier grammar is a typo, and tolerating it
+                        // would drop it from the phantom set and surface as an unexplained Cedar
+                        // failure.
                         if parsed.is_none() || handling == Handling::Refuse {
                             return Err(PolicyBuildError::UnknownProvider {
                                 policy: id.clone(),

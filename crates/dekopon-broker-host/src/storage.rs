@@ -156,8 +156,8 @@ impl StorageState {
         .await
         {
             Ok(result) => result,
-            // A worker panic or cancellation must still pass through the terminal-state path below;
-            // returning early would let the guest report success despite the failure.
+            // A worker panic or cancellation must still pass through the terminal state below, or
+            // the guest could report success despite it.
             Err(error) => {
                 dekopon_core::warn_event!(
                     event: "storage_worker_failed",
@@ -192,7 +192,6 @@ impl StorageState {
         } = self
         {
             let Some(session) = session.take() else {
-                // A cancelled call leaves the worker owning the session, whose drop discards the queue.
                 if !commit {
                     return Ok(None);
                 }

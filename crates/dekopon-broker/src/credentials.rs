@@ -889,7 +889,6 @@ impl Broker {
                 if let Some(call) = call {
                     unnamed.entry(call).or_default().push(capability.clone());
                 }
-                // Cedar refuses a capability no permit names before any login matters.
                 if let Some(gap) = gap.filter(|_| self.policy.names_in_a_permit(capability)) {
                     gaps.entry(gap).or_default().push(capability.clone());
                 }
@@ -1000,7 +999,6 @@ impl Broker {
             CredentialRole::Pick | CredentialRole::Egress => false,
         });
         let mut policies = self.policy.secret_use_policies(secret);
-        // The built-in permit admits a credential only as some agent's listed default.
         policies.retain(|policy| is_default || policy.id != DEFAULT_SECRET_USE_POLICY_ID);
         CredentialRow {
             secret: secret.clone(),

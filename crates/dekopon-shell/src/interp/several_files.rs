@@ -103,7 +103,6 @@ impl Evaluator<'_> {
         Ok(match (matched, failed) {
             (true, None) => ExitCode::SUCCESS,
             (true, Some(_)) if operation.stops_at_a_match() => ExitCode::SUCCESS,
-            // 1 would say that no line matched.
             (true | false, Some(_)) => ExitCode::SYNTAX,
             (false, None) => ExitCode::FAILURE,
         })
@@ -150,7 +149,8 @@ impl Evaluator<'_> {
                 return Err(failure);
             }
             let (_, mut target) = WriteTarget::split(evaluator);
-            // Two numbers in two files stay two numbers.
+            // Without it, a number at the end of one file and one at the start of the next become
+            // one number.
             whole.write(&mut target, b"\n")?;
             Ok(ControlFlow::Continue(()))
         })?;

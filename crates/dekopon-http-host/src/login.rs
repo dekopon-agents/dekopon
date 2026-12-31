@@ -173,7 +173,6 @@ impl LoginRequest {
     }
 
     pub fn answer(self, login: Result<HostLogin, LoginRefusal>) {
-        // A request that hit its deadline or left with its peer no longer waits for the answer.
         let _gone = self.reply.send(login);
     }
 }
@@ -291,7 +290,6 @@ impl BufferedHttpClient {
                     .secret_binding
                     .as_ref()
                     .map(|identity| identity.grant.clone());
-                // Installed before any refusal, so the refused address is checked against this key.
                 self.credential = Some(*credential);
                 let assertion = self.assertion_scope();
                 if secret_raw_path_is_ambiguous(raw_uri, assertion) {

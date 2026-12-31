@@ -281,15 +281,14 @@ impl HttpClient for OtlpHttpClient {
         let request: reqwest::Request = request.try_into()?;
         let client = self.client.clone();
         // The SDK's batch threads poll this future under `futures_executor`, which has no tokio
-        // reactor or timer; the request must run on the daemon's runtime.
+        // reactor or timer, so the request must run on the daemon's runtime.
         #[expect(
             clippy::disallowed_methods,
             reason = "owner: this call awaits the handle; bound: each SDK batch thread runs one export at a time"
         )]
         let exported = self.runtime.spawn(async move {
-            // This deliberately skips `error_for_status()`: converting a 4xx to an `Err` here
-            // would force it down the SDK's generic network-error branch, indistinguishable from a
-            // dead socket.
+            // No `error_for_status()`: a 4xx turned into an `Err` would look like a dead socket to
+            // the SDK.
             let mut response = client.execute(request).await?;
             let headers = std::mem::take(response.headers_mut());
             let status = response.status();

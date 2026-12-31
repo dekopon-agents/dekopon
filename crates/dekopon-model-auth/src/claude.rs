@@ -26,8 +26,8 @@ pub use crate::credential::{
     RefreshClient, RefreshOutcome,
 };
 
-// Claude Code's own public client id, as its 2.1.351 release ships it. Anthropic can retire it or
-// tie the redirect to Claude Code; every login and refresh then fails until this constant follows.
+// Claude Code's own public client id, from its 2.1.351 release: Anthropic can retire it or tie the
+// redirect to Claude Code, and every login and refresh then fails until this constant follows.
 const CLAUDE_CODE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const AUTHORIZE_URL: &str = "https://claude.com/cai/oauth/authorize";
 const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";

@@ -300,7 +300,6 @@ fn assert_unbound(result: &AssetInvocationResult, told: &str) {
     );
 }
 
-// No git provider is fetched for tests, so the http-probe component stands in for `git.fetch`.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_agent_listing_the_credential_fetches_a_private_path_through_the_test_component_standing_in_for_git_fetch()
  {

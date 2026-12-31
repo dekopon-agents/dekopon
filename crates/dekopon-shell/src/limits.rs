@@ -92,7 +92,6 @@ impl Budget {
         output
     }
 
-    // The gateway shows what a job prints while it runs, so a job's process keeps none of it back.
     pub(crate) fn job_output(&self, progress: JobProgress) -> OutputBuffer {
         let mut output = OutputBuffer::over(progress.0);
         if let Some(gateway) = &self.gateway {
@@ -197,7 +196,6 @@ pub(crate) enum OutputStream {
     Stderr,
 }
 
-// What a script's process did to its output, for the gateway to do to its own.
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Printed {
     Bytes(
@@ -265,7 +263,6 @@ impl ChildOutput {
     }
 }
 
-// Raw bytes as the script wrote them, before the display cut or lossy decoding touches them.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct Capture {
     strategy: Arc<Strategy>,
@@ -287,7 +284,6 @@ struct JobPreview {
     result: Arc<crate::JobResult>,
 }
 
-// Held in memory until the output passes the spool size, so a short result never opens a file.
 #[derive(Debug)]
 enum Spill {
     Held,
@@ -409,7 +405,6 @@ impl Capture {
         if self.previews.is_empty() || self.bound.is_some() {
             return None;
         }
-        // Reserved result metadata can already exceed the budget, leaving no room for previews.
         if let Some(bound) = self.total.bound(&self.strategy.budget) {
             return Some(Self {
                 total: self.total,
@@ -808,7 +803,6 @@ impl OutputBuffer {
         if self.child.is_some() || self.is_truncated() || result.output.receipt.bytes == 0 {
             return None;
         }
-        // Each preview keeps its job's result in the gateway until the script ends.
         if self.previewed == crate::FINISHED_JOBS {
             self.show_previews();
             return None;
@@ -818,7 +812,6 @@ impl OutputBuffer {
         Some(result.output.retained_bytes())
     }
 
-    // A result printed whole is fitted to the room left, which counts only what is already shown.
     pub(crate) fn show_previews(&mut self) {
         self.relay(|| Printed::ShowPreviews);
         self.whole.lock().expand_previews();

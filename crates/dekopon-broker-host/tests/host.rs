@@ -1517,7 +1517,6 @@ async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace()
             "c0123abc:1712345678.000200",
         ))
     });
-    // Below `lock_timeout`, so a distinct grant stuck behind the blocked base fails here.
     let distinct = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         tokio::select! {
             biased;
@@ -1775,7 +1774,6 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
             }
         };
         if interface == StorageInterface::Workspace {
-            // Opening a workspace marks its pool as used, so an earlier use makes that mark first.
             let earlier = storage.grant(request()).expect("earlier grant");
             drop(storage.begin_workspace(earlier).expect("earlier use"));
         }
@@ -2310,8 +2308,8 @@ async fn real_guest_asset_effects_exist_only_on_success_and_caught_denials_stay_
             assert_eq!(bytes, b"{\"ok\":true}\n");
         }
         if mode == "timeout" {
-            // The deadline leaves no time to drain, so a file job can outlive the call. It unlinks
-            // its file before it returns the bytes, so only a full-size write shows it has ended.
+            // A file job can outlive the call and unlinks its file before it returns the bytes, so
+            // only a full-size write shows it has ended.
             tokio::time::timeout(Duration::from_secs(60), async {
                 while std::fs::read_dir(root.path()).unwrap().count() != 0
                     || directory

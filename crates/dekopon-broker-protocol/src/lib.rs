@@ -99,7 +99,6 @@ pub const ERROR_STORAGE_TIMEOUT: &str = "storage-timeout";
 pub const ERROR_STORAGE_CORRUPT: &str = "storage-corrupt";
 pub const ERROR_STORAGE_IO: &str = "storage-io";
 pub const ERROR_STORAGE_ABSENT: &str = "storage-absent";
-// Covers every root the gateway's bounded scan of a moved group DM can list.
 pub const MAX_CARRIED_THREADS: usize = 8_000;
 
 pub const ERROR_CAPACITY_EXHAUSTED: &str = "capacity-exhausted";
@@ -1478,7 +1477,6 @@ pub enum BrokerResponse {
         message: String,
     },
     Generation(Generation),
-    // One verdict for each asked request, in order.
     WouldPass {
         passes: Vec<bool>,
     },
@@ -1616,8 +1614,6 @@ where
     T: Serialize,
 {
     let limits = limits.validate()?;
-    // Counting the payload before writing lets the frame allocate exactly once at final size and
-    // refuse an oversized value before holding any of it.
     let mut counter = BoundedJsonCounter::new(limits.max_frame_bytes);
     if let Err(source) = serde_json::to_writer(&mut counter, value) {
         return Err(frame_write_failure(
@@ -2508,8 +2504,8 @@ const fn response_failure(source: ProtocolError) -> ClientError {
     }
 }
 
-// macOS drops a refused connection's peer credentials before its refusal frame is read; only the
-// broker's own capacity refusal is believed from a peer whose identity could not be checked.
+// macOS drops a refused connection's peer credentials before its refusal frame is read, so from
+// such a peer only the broker's own capacity refusal is believed.
 #[cfg(unix)]
 async fn refusal_before_credentials(
     stream: &mut DescriptorStream,
@@ -2531,8 +2527,6 @@ async fn refusal_before_credentials(
     ClientError::PeerCredentials { source }
 }
 
-// A broker over its connection limit writes its refusal without reading the request and closes,
-// so the request write can fail while the refusal is still readable.
 #[cfg(unix)]
 async fn refusal_after_write_failure(
     stream: &mut DescriptorStream,

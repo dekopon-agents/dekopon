@@ -117,8 +117,8 @@ impl DecodeRefusal {
 }
 
 impl Fault {
-    // Serde offers its verdict only as text, between a path and a position when it read a file,
-    // and everything but the name of a missing key can quote that file.
+    // Serde offers its verdict only as text, and everything in it but the name of a missing key can
+    // quote the file.
     fn of(error: &serde_yaml::Error) -> Self {
         let text = error.to_string();
         // serde_yaml leaves the position out at 1:1, where an " at " can only be the file's own.
@@ -183,7 +183,6 @@ impl<'de> Deserializer<'de> for &mut StructKeys {
     }
 }
 
-// YAML exposes key positions only on a decode error, so stop at the exact key in the already validated document.
 pub(crate) fn key_line(bytes: &[u8], path: &[&str]) -> Option<usize> {
     match yaml::from_slice_seed(bytes, KeyPath(path)) {
         Err(YamlError::Syntax(error)) => error.location().map(|at| at.line()),
