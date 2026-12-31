@@ -51,7 +51,18 @@ async fn restart(
 ) -> Room {
     let config = resolved(directory.path(), &document).await;
     let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
-    let (durable, _, saved) = crate::acquire_store(&config, &routes).await.unwrap();
+    restore_room(directory, document, broker, models, &config, &routes).await
+}
+
+async fn restore_room(
+    directory: tempfile::TempDir,
+    document: Value,
+    broker: ResolvedBroker,
+    models: &Arc<ModelScript>,
+    config: &crate::ResolvedConfig,
+    routes: &RoutingTable,
+) -> Room {
+    let (durable, _, saved) = crate::acquire_store(config, routes).await.unwrap();
     let durable = durable.unwrap();
     let wakes = WakeStore::restored(
         Some(&durable),
@@ -546,4 +557,305 @@ async fn a_reminder_the_new_agent_may_not_deliver_is_named_in_the_log() {
     ];
     assert_eq!(capture.events_where("dekopon_gatewayd", &named).len(), 1);
     serving.stop().await;
+}
+
+async fn with_settings(
+    directory: tempfile::TempDir,
+    broker: ResolvedBroker,
+    models: &Arc<ModelScript>,
+    enabled: bool,
+) -> (Room, Gateway) {
+    write_source(
+        directory.path().join("dekopon.yaml"),
+        catalog_text(enabled, Some("reasoning")),
+    );
+    let mut document = routed_to(directory.path(), "reviewer");
+    document["broker"]["serverUid"] = json!(crate::current_uid());
+    let config = resolved(directory.path(), &document).await;
+    let routes = active_routes(&config);
+    let mut room = restore_room(directory, document, broker, models, &config, &routes).await;
+    let path = config.source.clone();
+    let candidate = crate::Candidate {
+        sources: gateway_sources(&config).await,
+        config,
+        routes,
+        files: Vec::new(),
+        prepared: None,
+    };
+    let driver = Arc::clone(&room.chat) as Arc<dyn ChatDriver>;
+    let gateway = reloading_gateway(
+        Arc::clone(&room.runner),
+        path,
+        candidate,
+        BTreeMap::from([("dev".to_owned(), driver)]),
+    )
+    .with_durable(None, None, room.replay.take());
+    (room, gateway)
+}
+
+fn set_enabled(room: &Room, enabled: bool) {
+    publish_file(
+        &room.directory.path().join("dekopon.yaml"),
+        catalog_text(enabled, Some("reasoning")).as_bytes(),
+    );
+}
+
+async fn waiting(room: &Room, original: &Value, models: &ModelScript, serving: &Serving) {
+    serving.send(wakes::slack_message("here")).await;
+    room.until(|| {
+        wakes::stored_wakes(&room.store)
+            .first()
+            .is_some_and(|row| row["kind"]["state"] == "waitingForAgent")
+    })
+    .await;
+    let (capture, _guard) = capture_spans();
+    let at = original_due(original);
+    for count in 1..=2 {
+        assert!(room.store.next_at().is_none());
+        assert!(due(&room.store, SystemTime::now() + DAY).is_empty());
+        assert!(
+            std::process::Command::new("kill")
+                .args(["-USR1", &std::process::id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        wait_for_events(
+            &capture,
+            &[
+                ("message", "gateway.reminder.waiting.count"),
+                ("wake.count", "1"),
+            ],
+            count,
+        )
+        .await;
+    }
+    let entries = capture.events_where(
+        "dekopon_gatewayd",
+        &[
+            ("message", "gateway.reminder.waiting"),
+            ("wake.id", "1"),
+            ("agent", "reviewer"),
+            ("reason", "agent-disabled"),
+            ("due", &humantime::format_rfc3339_millis(at).to_string()),
+        ],
+    );
+    assert_eq!(entries.len(), 2);
+    assert!(!format!("{entries:?}").contains("standup"));
+    let rows = wakes::stored_wakes(&room.store);
+    assert_eq!(rows.len(), 1);
+    for field in ["id", "anchor", "note", "nextAtMs", "pending"] {
+        assert_eq!(rows[0][field], original[field]);
+    }
+    assert!(room.chat.posted().is_empty());
+    assert_eq!(models.requests(), 0);
+}
+
+fn original_due(row: &Value) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_millis(row["nextAtMs"].as_u64().unwrap())
+}
+
+#[tokio::test]
+async fn a_disabled_reminder_resumes_once_on_reload_or_enabled_restart() {
+    for (off_at_boot, restart_enabled) in
+        [(true, false), (false, true), (false, false), (true, true)]
+    {
+        let directory = temporary();
+        let mut original = Value::Null;
+        save(directory.path(), |store| {
+            once(store, anchor(), "standup", Room::past());
+            if restart_enabled && !off_at_boot {
+                assert_eq!(due(store, SystemTime::now()).len(), 1);
+            }
+            original = wakes::stored_wakes(store).remove(0);
+        });
+        let broker = broker_back(directory.path(), Vec::new());
+        let models = ModelScript::new([answer("standup now"), answer("twice")]);
+        let (mut room, mut gateway) =
+            with_settings(directory, broker.clone(), &models, !off_at_boot).await;
+        if !off_at_boot {
+            set_enabled(&room, false);
+            gateway.reconcile().await;
+        }
+        assert!(
+            gateway
+                .route_for_test(&wakes::slack_message("here"))
+                .is_none()
+        );
+        let mut serving = Serving::serve(gateway, std::future::pending());
+        waiting(&room, &original, &models, &serving).await;
+        if off_at_boot || restart_enabled {
+            serving.stop().await;
+            (room, gateway) =
+                with_settings(room.into_directory(), broker.clone(), &models, false).await;
+            serving = Serving::serve(gateway, std::future::pending());
+            waiting(&room, &original, &models, &serving).await;
+        }
+        let (capture, _guard) = capture_spans();
+        if restart_enabled {
+            serving.stop().await;
+            (room, gateway) =
+                with_settings(room.into_directory(), broker.clone(), &models, true).await;
+            serving = Serving::serve(gateway, std::future::pending());
+        } else {
+            set_enabled(&room, true);
+            wait_for_events(&capture, &[("message", "gateway.reload.applied")], 1).await;
+        }
+        let at = original_due(&original);
+        let label = format!(
+            "Late reminder (due at {}, agent was disabled)",
+            humantime::format_rfc3339_millis(at)
+        );
+        let expected = format!("{label}\nstandup now");
+        room.posted_once_and_settled(&[&expected]).await;
+        assert_eq!(
+            room.chat.posted.lock()[0].0,
+            wakes::slack_message("here").reply
+        );
+        let prompt = models.prompt(0).pop().unwrap().1;
+        assert!(
+            prompt.contains(&label)
+                && prompt.contains("standup")
+                && !prompt.contains("token budget"),
+            "{prompt}"
+        );
+        assert!(wakes::stored_wakes(&room.store).is_empty());
+        room.store.report_waiting();
+        assert_eq!(
+            capture
+                .events_where(
+                    "dekopon_gatewayd",
+                    &[
+                        ("message", "gateway.reminder.waiting.count"),
+                        ("wake.count", "0")
+                    ]
+                )
+                .len(),
+            1
+        );
+        publish_file(
+            &room.directory.path().join("dekopon.yaml"),
+            catalog_text(true, Some("reasoning"))
+                .replace("briefly", "clearly")
+                .as_bytes(),
+        );
+        wait_for_events(
+            &capture,
+            &[("message", "gateway.reload.applied")],
+            if restart_enabled { 1 } else { 2 },
+        )
+        .await;
+        assert!(due(&room.store, SystemTime::now() + DAY).is_empty());
+        serving.stop().await;
+        assert_eq!(room.chat.posted(), [expected]);
+        let document = room.document.clone();
+        let mut settled = restart(room.into_directory(), document, broker, &models).await;
+        assert!(settled.replay.as_ref().unwrap().wakes.is_empty());
+        assert!(settled.store.next_at().is_none());
+        let serving = settled.serve().await;
+        serving.stop().await;
+        assert!(settled.chat.posted().is_empty());
+        assert_eq!(models.requests(), 1);
+    }
+}
+
+#[tokio::test]
+async fn enabling_before_the_deadline_delivers_an_ordinary_reminder_on_time() {
+    let directory = temporary();
+    save(directory.path(), |store| later(store, anchor()));
+    let models = ModelScript::new([answer("standup now")]);
+    let broker = broker_back(directory.path(), Vec::new());
+    let (room, mut gateway) = with_settings(directory, broker, &models, false).await;
+    let due = room.store.next_at().unwrap();
+    set_enabled(&room, true);
+    gateway.reconcile().await;
+    assert!(
+        gateway
+            .route_for_test(&wakes::slack_message("here"))
+            .is_some()
+    );
+    assert!(SystemTime::now() < due);
+    let serving = Serving::serve(gateway, std::future::pending());
+    room.posted_once_and_settled(&["standup now"]).await;
+    assert!(SystemTime::now() >= due);
+    serving.stop().await;
+    assert_eq!(models.requests(), 1);
+    assert!(wakes::stored_wakes(&room.store).is_empty());
+}
+
+#[tokio::test]
+async fn only_the_disabled_readers_reminder_survives_the_stale_row_sweep() {
+    let directory = temporary();
+    let mut document = reader_dm(directory.path());
+    document["routes"]["/slack/dev"] =
+        json!({"agent":"planner","memory":{"mode":"persistent","summaries":"off"}});
+    let config = resolved(directory.path(), &document).await;
+    let reviewer = catalog_text(false, Some("reasoning"));
+    let planner = catalog_text(true, Some("reasoning")).replace("reviewer", "planner");
+    write_source(&config.catalog_path, format!("{reviewer}---\n{planner}"));
+    let off = active_routes(&config);
+    let on = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
+    let message = comment_in_dm();
+    let now = Room::past();
+    let acquired = acquire(&directory.path().join("state").join("state.sqlite"));
+    let (store, _) = restored(&acquired, now);
+    let id = once(
+        &store,
+        Anchor::from_inbound(&message, &journal_route()).unwrap(),
+        "standup",
+        now,
+    );
+    once(&store, anchor_in("another"), "expired", now);
+    drop(store);
+    assert!(off.route(&message).is_none());
+    for (days, routes) in [(31, &off), (62, &off), (63, &on), (64, &on)] {
+        let saved = acquired
+            .store
+            .restore_for(now + DAY * days, Some(routes))
+            .unwrap();
+        assert_eq!(saved.wakes.len(), 1);
+        assert_eq!(saved.wakes[0].1.id, id);
+    }
+    drop(acquired);
+    let writer = slack_room_journal::mapped("writer", "gateway-actions.deliver-wake");
+    let (broker, mut observed) = stub_broker(directory.path(), vec![writer, denied()]).await;
+    let models = ModelScript::forbidden();
+    let mut room = restart(directory, document, broker, &models).await;
+    let serving = room.serve().await;
+    room.until(|| wakes::stored_wakes(&room.store).is_empty())
+        .await;
+    serving.stop().await;
+    writer_claim(observed.try_recv().unwrap(), &message);
+    let BrokerRequest::Invoke { invocation, .. } = observed.try_recv().unwrap().request else {
+        panic!("expected delivery authorization");
+    };
+    assert_eq!(
+        invocation.capability.as_str(),
+        "gateway-actions.deliver-wake"
+    );
+    assert!(room.chat.posted().is_empty());
+    assert_eq!(models.requests(), 0);
+}
+
+#[tokio::test]
+async fn cancelling_before_or_after_the_disabled_wait_stays_final_on_reload() {
+    let directory = temporary();
+    let config = resolved(directory.path(), &routed_to(directory.path(), "reviewer")).await;
+    let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
+    let acquired = acquire(&directory.path().join("state.sqlite"));
+    let (store, _) = restored(&acquired, SystemTime::now());
+    for cancel_first in [true, false] {
+        let id = once(&store, anchor(), "standup", Room::past());
+        let ticket = due(&store, SystemTime::now()).remove(0).ticket;
+        if cancel_first {
+            store.cancel_for(&anchor(), None, id).unwrap();
+            ticket.wait_for_agent().unwrap();
+        } else {
+            ticket.wait_for_agent().unwrap();
+            store.cancel_for(&anchor(), None, id).unwrap();
+        }
+        store.resume_reminders(&routes);
+        assert!(store.next_at().is_none());
+        assert!(wakes::stored_wakes(&store).is_empty());
+    }
 }

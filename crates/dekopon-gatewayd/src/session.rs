@@ -4544,7 +4544,8 @@ async fn session_turn(
     let repeating_check = match message.message_id.wake_origin() {
         Some(crate::wake::WakeOrigin::Repeat(Some(crate::store::CheckState::Ready))) => true,
         Some(
-            crate::wake::WakeOrigin::Scheduled
+            crate::wake::WakeOrigin::Reminder(_)
+            | crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Repeat(None | Some(crate::store::CheckState::Failed))
             | crate::wake::WakeOrigin::Subscription(_)
             | crate::wake::WakeOrigin::Digest(_),
@@ -4559,6 +4560,7 @@ async fn session_turn(
         Some(crate::wake::WakeOrigin::Digest(crate::store::CheckState::Failed)) => true,
         Some(
             crate::wake::WakeOrigin::Digest(crate::store::CheckState::Ready)
+            | crate::wake::WakeOrigin::Reminder(_)
             | crate::wake::WakeOrigin::Scheduled
             | crate::wake::WakeOrigin::Repeat(_)
             | crate::wake::WakeOrigin::Subscription(_),
@@ -7116,6 +7118,16 @@ async fn session_turn(
                 } else {
                     text
                 }
+            };
+            let text = if let MessageId::Wake {
+                origin: crate::wake::WakeOrigin::Reminder(crate::store::ReminderState::Late),
+                due,
+                ..
+            } = &message.message_id
+            {
+                bound_outbound(&format!("{}{text}", crate::wake::late_reminder(*due)))
+            } else {
+                text
             };
             let mut reply = if is_digest || images.is_empty() {
                 OutboundReply::text(text)
