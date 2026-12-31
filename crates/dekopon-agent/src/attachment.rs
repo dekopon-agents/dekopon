@@ -382,7 +382,7 @@ pub enum PostError {
     #[error("Stopped while sending. Delivery unclear. Do not retry.")]
     Interrupted,
     #[error("WhatsApp accepted part of the post ({cause}). Do not repeat the post or its files.")]
-    PartlyAccepted { cause: String, rest: Attempt },
+    PartlyAccepted { cause: String },
     #[error("Slack refused the post ({code})")]
     Refused { code: String },
     #[error("Slack delivery unclear ({cause}). Do not retry this post.")]
@@ -406,6 +406,7 @@ pub struct PostedMessage {
 pub struct PostReport {
     pub messages: Vec<PostedMessage>,
     pub rate_limit_wait: std::time::Duration,
+    pub rest: Attempt,
     pub files: Vec<Attempt>,
     pub outcome: Result<(), PostError>,
 }
@@ -417,10 +418,11 @@ impl PostReport {
                 Err(
                     PostError::Unconfirmed { .. }
                     | PostError::Interrupted
-                    | PostError::Unclear { .. }
                     | PostError::FilesUnclear,
                 ) => true,
-                Err(PostError::PartlyAccepted { rest, .. }) => *rest == Attempt::Unconfirmed,
+                Err(PostError::Unclear { .. } | PostError::PartlyAccepted { .. }) => {
+                    self.rest == Attempt::Unconfirmed
+                }
                 Ok(())
                 | Err(
                     PostError::Unavailable
@@ -440,6 +442,7 @@ impl From<PostError> for PostReport {
         Self {
             messages: Vec::new(),
             rate_limit_wait: std::time::Duration::ZERO,
+            rest: Attempt::Held,
             files: Vec::new(),
             outcome: Err(error),
         }

@@ -146,6 +146,7 @@ impl ProgressPolicy {
                 return PostReport {
                     messages: Vec::new(),
                     rate_limit_wait: Duration::ZERO,
+                    rest: receipt.rest(),
                     files,
                     outcome,
                 };
@@ -191,6 +192,7 @@ impl ProgressPolicy {
             PostReport {
                 messages,
                 rate_limit_wait,
+                rest: receipt.rest(),
                 files,
                 outcome,
             }
@@ -260,7 +262,6 @@ fn post_failure(error: TransportError, target: &ReplyTarget, receipt: &Receipt) 
     if receipt.has_confirmed() {
         return PostError::PartlyAccepted {
             cause: reason(&error),
-            rest: receipt.rest(),
         };
     }
     let cause = reason(&error);

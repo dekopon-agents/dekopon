@@ -2818,6 +2818,7 @@ mod tests {
                     permalink: None,
                 }],
                 rate_limit_wait: Duration::from_millis(200),
+                rest: crate::attachment::Attempt::Confirmed,
                 files: Vec::new(),
                 outcome: Ok(()),
             };
@@ -2868,7 +2869,8 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         async fn only_chat_changes_with_unknown_outcomes_stay_unfinished() {
             use crate::attachment::{
-                Attempt, MessageError, PostError, PostReport,
+                Attempt::{Confirmed, Refused, Unconfirmed},
+                MessageError, PostError, PostReport,
                 PostService::{Discord, Slack, WhatsApp},
                 PostedMessage,
             };
@@ -2877,32 +2879,63 @@ mod tests {
             let unclear = || PostError::Unconfirmed {
                 cause: "deadline".into(),
             };
-            let partial = |rest| PostError::PartlyAccepted {
+            let partial = || PostError::PartlyAccepted {
                 cause: "response".into(),
-                rest,
+            };
+            let later = || PostError::Unclear {
+                cause: "undelivered",
             };
             let rejected = PostError::Rejected {
                 cause: "closed".into(),
             };
             let refused = PostError::Partial { failed: vec![0] };
-            let message = || MessageError::Unclear { cause: "deadline" };
-            for (service, verb, post, pending) in [
-                (Slack, "post", Some(refused), 0),
-                (Slack, "post", Some(PostError::FilesUnclear), 1),
-                (Discord, "post", Some(unclear()), 1),
-                (WhatsApp, "post", Some(unclear()), 1),
-                (WhatsApp, "post", Some(PostError::Interrupted), 1),
-                (WhatsApp, "post", Some(partial(Attempt::Unconfirmed)), 1),
-                (WhatsApp, "post", Some(partial(Attempt::Refused)), 0),
-                (Discord, "post", Some(rejected), 0),
-                (Slack, "edit", None, 1),
-                (Slack, "delete", None, 1),
-                (Slack, "permalink", None, 0),
+            let message = "Slack gave no clear answer (deadline). A change may have been made.";
+            let retry = "Delivery unclear (deadline). Do not retry this post.";
+            let repeat = "Do not repeat the post or its files.";
+            let undelivered = "Slack delivery unclear (undelivered). Do not retry this post.";
+            for (service, verb, post, pending, expected) in [
+                (
+                    Slack,
+                    "post",
+                    Some((refused, Confirmed)),
+                    0,
+                    "Do not repeat the post.",
+                ),
+                (
+                    Slack,
+                    "post",
+                    Some((PostError::FilesUnclear, Confirmed)),
+                    1,
+                    repeat,
+                ),
+                (Slack, "post", Some((later(), Refused)), 0, undelivered),
+                (Slack, "post", Some((later(), Unconfirmed)), 1, undelivered),
+                (Discord, "post", Some((unclear(), Unconfirmed)), 1, retry),
+                (WhatsApp, "post", Some((unclear(), Unconfirmed)), 1, retry),
+                (
+                    WhatsApp,
+                    "post",
+                    Some((PostError::Interrupted, Unconfirmed)),
+                    1,
+                    "Delivery unclear. Do not retry.",
+                ),
+                (WhatsApp, "post", Some((partial(), Unconfirmed)), 1, repeat),
+                (WhatsApp, "post", Some((partial(), Refused)), 0, repeat),
+                (
+                    Discord,
+                    "post",
+                    Some((rejected, Refused)),
+                    0,
+                    "Post refused (closed). Report the refusal.",
+                ),
+                (Slack, "edit", None, 1, message),
+                (Slack, "delete", None, 1, message),
+                (Slack, "permalink", None, 0, message),
             ] {
                 let name = format!("{service:?} {verb} {post:?}");
-                let (slot, expected) = if let Some(error) = post {
-                    let expected = error.to_string();
+                let slot = if let Some((error, rest)) = post {
                     let mut report = PostReport::from(error);
+                    report.rest = rest;
                     if service == Slack {
                         report.messages.push(PostedMessage {
                             ts: "1700000000.000100".into(),
@@ -2910,16 +2943,15 @@ mod tests {
                         });
                     }
                     let report = Mutex::new(Some(report));
-                    let slot = empty_attachments().with_service_post(
+                    empty_attachments().with_service_post(
                         service,
                         |_| true,
                         move |_, _, _| report.lock().take().unwrap(),
-                    );
-                    (slot, expected)
+                    )
                 } else {
-                    let slot =
-                        empty_attachments().with_messages(Box::new(move |_, _| Err(message())));
-                    (slot, message().to_string())
+                    empty_attachments().with_messages(Box::new(|_, _| {
+                        Err(MessageError::Unclear { cause: "deadline" })
+                    }))
                 };
                 let capability = service.capability().replace(".post", &format!(".{verb}"));
                 let directory = private_broker_directory();
@@ -2945,7 +2977,7 @@ mod tests {
                 assert_eq!(calls.used(), 1, "{name}");
                 assert_eq!(result.exit_code.get(), 1, "{name}");
                 assert!(
-                    result.output.contains(&expected),
+                    result.output.contains(expected),
                     "{name}: {}",
                     result.output
                 );

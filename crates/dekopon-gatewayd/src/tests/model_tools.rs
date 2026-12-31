@@ -360,18 +360,36 @@ async fn an_untagged_line_ends_in_silence_after_finished_calls_but_reports_unkno
 async fn an_unclear_thread_post_needs_a_report_even_after_a_successful_lookup() {
     const REPORT: &str = "I couldn't confirm the update.";
     const UNCLEAR: &str = "Slack delivery unclear (response). Do not retry this post.";
+    const SERVICE: &str = "Slack delivery unclear (service). Do not retry this post.";
     let wrong = || json!({"ok":true,"channel":"wrong","ts":"1700000000.000003"});
     let confirmed = || json!({"ok":true,"channel":"c0123abc","ts":"1700000000.000003"});
-    for (steps, lookup, response, diagnostic, expected) in [
-        (4, false, wrong(), UNCLEAR, Some(REPORT)),
-        (2, false, wrong(), UNCLEAR, Some(UNREPORTED_WORK_REPLY)),
-        (4, true, wrong(), UNCLEAR, Some(REPORT)),
-        (4, false, confirmed(), "Slack confirmed the post", None),
+    for (steps, lookup, response, diagnostic, exit, expected) in [
+        (4, false, wrong(), UNCLEAR, 1, Some(REPORT)),
+        (2, false, wrong(), UNCLEAR, 1, Some(UNREPORTED_WORK_REPLY)),
+        (4, true, wrong(), UNCLEAR, 0, Some(REPORT)),
+        (4, false, confirmed(), "Slack confirmed the post", 0, None),
+        (
+            4,
+            false,
+            json!({"ok":false,"error":"ratelimited"}),
+            SERVICE,
+            1,
+            None,
+        ),
+        (
+            4,
+            false,
+            json!({"ok":false,"error":"internal_error"}),
+            SERVICE,
+            1,
+            Some(REPORT),
+        ),
         (
             4,
             false,
             json!({"ok":false,"error":"channel_not_found"}),
             "Slack refused the post (channel_not_found)",
+            1,
             None,
         ),
     ] {
@@ -428,10 +446,11 @@ async fn an_unclear_thread_post_needs_a_report_even_after_a_successful_lookup() 
                 receipt.contains("https://example.invalid/thread"),
                 "{receipt}"
             );
-            assert!(receipt.ends_with("[exit code: 0]"), "{receipt}");
-        } else if expected.is_some() {
-            assert!(receipt.ends_with("[exit code: 1]"), "{receipt}");
         }
+        assert!(
+            receipt.ends_with(&format!("[exit code: {exit}]")),
+            "{receipt}"
+        );
         assert_eq!(
             models.requests(),
             if expected.is_some() { 3 } else { 2 },
