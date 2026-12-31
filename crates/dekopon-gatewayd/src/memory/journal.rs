@@ -319,6 +319,21 @@ impl records::Header {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct AssetReferences {
+    pub(crate) files: HashSet<ChatFile>,
+    pub(crate) lowest_next: Option<u64>,
+}
+
+impl AssetReferences {
+    fn include(&mut self, stem: &str, header: &records::Header) {
+        self.files.extend(header.chat_files(stem));
+        // Forgetting a later turn can make any surviving header the newest one.
+        let next = header.next_asset_id();
+        self.lowest_next = Some(self.lowest_next.map_or(next, |prior| prior.min(next)));
+    }
+}
+
 const DEFAULT_AGENT_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) struct Limits {
@@ -477,9 +492,14 @@ impl Journal {
     ) -> Result<(), JournalError> {
         let _lock = self.lock.lock();
         *self.assets.lock() = Some(std::sync::Arc::downgrade(assets));
-        let mut references = HashSet::new();
-        self.visit_headers(|stem, header| references.extend(header.chat_files(stem)))?;
-        assets.lock().reconcile(&references).map_err(blob_error)
+        let mut conversations = HashMap::<String, AssetReferences>::new();
+        self.visit_headers(|stem, header| {
+            conversations
+                .entry(stem.to_owned())
+                .or_default()
+                .include(stem, header);
+        })?;
+        assets.lock().reconcile(conversations).map_err(blob_error)
     }
 
     fn attached_assets(&self) -> Option<Arc<Mutex<crate::asset::Retention>>> {
@@ -489,13 +509,14 @@ impl Journal {
             .and_then(std::sync::Weak::upgrade)
     }
 
-    fn asset_references(&self, stem: &str) -> Result<HashSet<ChatFile>, JournalError> {
-        Ok(self
-            .record_snapshot(stem, true)?
-            .iter()
-            .flat_map(|snapshot| &snapshot.records)
-            .flat_map(|head| head.header.chat_files(stem))
-            .collect())
+    fn asset_references(&self, stem: &str) -> Result<AssetReferences, JournalError> {
+        let mut references = AssetReferences::default();
+        if let Some(snapshot) = self.record_snapshot(stem, true)? {
+            for head in snapshot.records {
+                references.include(stem, &head.header);
+            }
+        }
+        Ok(references)
     }
 
     fn finish_pending_assets(&self, stem: &str, next_id: u64) -> Result<(), JournalError> {

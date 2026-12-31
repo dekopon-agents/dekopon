@@ -1223,11 +1223,15 @@ impl World {
         .unwrap()
     }
 
-    fn assert_index_removal(&self, stem: &str, id: u64) {
-        let index: Value = serde_json::from_reader(
+    fn asset_index(&self) -> Value {
+        serde_json::from_reader(
             fs::File::open(self.directory.path().join("assets/index.json")).unwrap(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn assert_index_removal(&self, stem: &str, id: u64) {
+        let index = self.asset_index();
         assert!(
             index["removed"]
                 .as_array()
@@ -1325,30 +1329,19 @@ async fn cut_after_removal(removed: u64, kept: u64, forget: bool) {
     check_removal_restarts(world, thread, removed, kept, forget).await;
 }
 
-#[tokio::test]
-async fn an_upload_imported_and_removed_in_one_script_keeps_its_number_retired() {
-    dekopon_test_support::supply_worker();
-    let mut world = World::granted(Grant::Assets).await;
-    let first = world.begin(End::Kill).await;
-    let root = world.draft(None, "row1");
-    world.say(&root);
-    world.answers(1).await;
-    let thread = Some(ts(&root));
-    let mut reply = world.draft(thread, "row2");
-    reply["files"][0]["id"] = json!("F0002");
-    world.post(&reply);
-    world.see(|chats| {
-        chats.scripted.extend([
-            script_call(&format!(
-                "chat slack import {} F0002; asset cat chat-asset:2; asset rm chat-asset:2; asset ls",
-                ts(&reply)
-            )),
-            script_call(CUT),
-        ]);
-    });
-    world.say(&said(DIRECT, thread, ASKER, "remove the obsolete draft"));
-    world.asleep(3).await;
-    let live = world.last_tool();
+impl World {
+    fn import_and_remove(&self, thread: Option<&str>) -> String {
+        let mut reply = self.draft(thread, "row2");
+        reply["files"][0]["id"] = json!("F0002");
+        self.post(&reply);
+        format!(
+            "chat slack import {} F0002; asset cat chat-asset:2; asset rm chat-asset:2; asset ls",
+            ts(&reply)
+        )
+    }
+}
+
+fn assert_import_and_removal(live: &str) {
     assert!(live.contains("row2"), "{live}");
     let mut output = live.lines();
     assert_eq!(
@@ -1364,6 +1357,27 @@ async fn an_upload_imported_and_removed_in_one_script_keeps_its_number_retired()
         live.contains("chat-asset:1 — draft.csv") && !live.contains("chat-asset:2 — draft.csv"),
         "{live}"
     );
+}
+
+#[tokio::test]
+async fn an_upload_imported_and_removed_in_one_script_keeps_its_number_retired() {
+    dekopon_test_support::supply_worker();
+    let mut world = World::granted(Grant::Assets).await;
+    let first = world.begin(End::Kill).await;
+    let root = world.draft(None, "row1");
+    world.say(&root);
+    world.answers(1).await;
+    let thread = Some(ts(&root));
+    let script = world.import_and_remove(thread);
+    world.see(|chats| {
+        chats
+            .scripted
+            .extend([script_call(&script), script_call(CUT)]);
+    });
+    world.say(&said(DIRECT, thread, ASKER, "remove the obsolete draft"));
+    world.asleep(3).await;
+    let live = world.last_tool();
+    assert_import_and_removal(&live);
     assert_eq!(world.downloads(), ["row2"]);
     first.end().await;
     world.assert_commands(&["slack", "cat", "rm", "ls"]);
@@ -2496,6 +2510,81 @@ async fn a_second_restart_reoffers_the_cut_report_in_a_shared_chat() {
             third.stop().await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_job_removal_before_the_report_keeps_its_number_retired() {
+    dekopon_test_support::supply_worker();
+    let mut world = World::granted(Grant::Assets).await;
+    let first = world.begin(End::Kill).await;
+    let root = world.draft(None, "row1");
+    world.say(&root);
+    world.answers(1).await;
+    let thread = Some(ts(&root));
+    let script = world.import_and_remove(thread);
+    world.see(|chats| {
+        chats.scripted.extend([
+            script_call(&format!(
+                "{{ build wait; {script}; echo done-$((20 + 3)); sleep 60; }} &"
+            )),
+            answer("started"),
+        ]);
+    });
+    world.say(&said(DIRECT, thread, ASKER, "remove the obsolete draft"));
+    world
+        .until("only the blocked job remains", |world| {
+            world.see(|chats| chats.build_stdout.is_some() && chats.posts.len() == 2)
+                && world.running() == ["job-1.jsonl"]
+        })
+        .await;
+    drop(world.see(|chats| chats.build_stdout.take().unwrap()));
+    world
+        .until("the job saved its output", |world| {
+            world.written().contains("done-23")
+        })
+        .await;
+    first.end().await;
+    assert_eq!(world.running(), ["job-1.jsonl"]);
+    world.assert_commands(&["wait", "slack", "cat", "rm", "ls"]);
+    assert_eq!(world.downloads(), ["row2"]);
+    let index = world.asset_index();
+    let stem = index["removed"][0]["stem"].as_str().unwrap();
+    assert_eq!(index["removed"][0]["id"], 2);
+
+    world.see(|chats| chats.scripted.push_back(script_call("jobs --result 1")));
+    let second = world.start().await;
+    world.answers(3).await;
+    let result = world.last_tool();
+    let job: Value = serde_json::from_str(result.lines().next().unwrap()).unwrap();
+    assert_eq!(job["outcome"], "interrupted");
+    assert_import_and_removal(job["output"].as_str().unwrap());
+    second.stop().await;
+    let history = world
+        .journal()
+        .record_snapshot(stem, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.records.last().unwrap().header.next_asset_id, 3);
+
+    world.see(|chats| {
+        chats.scripted.push_back(script_call(
+            "asset ls; asset cat chat-asset:2; asset cat chat-asset:1",
+        ))
+    });
+    let third = world.start().await;
+    world.say(&world.draft(thread, "row3"));
+    world.answers(4).await;
+    let result = world.last_tool();
+    assert!(result.contains("chat-asset:3 — draft.csv"), "{result}");
+    assert!(!result.contains("chat-asset:2 — draft.csv"), "{result}");
+    assert!(
+        result.contains("chat-asset:2: the conversation has no attachment"),
+        "{result}"
+    );
+    assert!(result.lines().any(|line| line == "row1"), "{result}");
+    assert_eq!(world.downloads(), ["row2", "row1"]);
+    world.assert_commands(&["ls", "cat"]);
+    third.stop().await;
 }
 
 #[tokio::test]

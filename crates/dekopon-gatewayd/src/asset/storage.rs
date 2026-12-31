@@ -1,4 +1,5 @@
 use super::*;
+use crate::memory::journal::AssetReferences;
 use dekopon_core::private_file::{
     Placed, TemporarySweep, place_private_file_with, sweep_stale_temporaries,
 };
@@ -874,6 +875,22 @@ impl Retention {
         Ok(())
     }
 
+    pub(super) fn recover_inventory(
+        &self,
+        stem: &str,
+        inventory: &mut Vec<AssetRef>,
+        next_id: u64,
+    ) -> u64 {
+        let next_id = inventory
+            .iter()
+            .map(|file| file.id)
+            .chain(self.removed_ids(stem))
+            .map(|id| id.saturating_add(1))
+            .fold(next_id, u64::max);
+        self.exclude_removed(stem, inventory);
+        next_id
+    }
+
     pub(super) fn removed_ids(&self, stem: &str) -> impl Iterator<Item = u64> {
         self.index
             .removed
@@ -1038,40 +1055,62 @@ impl Retention {
         self.collect()
     }
 
+    fn prune_removals(&mut self, conversations: &HashMap<String, AssetReferences>, all: bool) {
+        let mut highest = HashMap::<String, u64>::new();
+        for file in &self.index.removed {
+            if let Some(saved) = conversations.get(&file.stem)
+                && saved.lowest_next.is_some_and(|next| file.id < next)
+            {
+                continue;
+            }
+            let id = highest.entry(file.stem.clone()).or_default();
+            *id = (*id).max(file.id);
+        }
+        self.index.removed.retain(|file| {
+            (!all && !conversations.contains_key(&file.stem))
+                || self.running.contains_key(file.stem.as_str())
+                || highest.get(&file.stem) == Some(&file.id)
+                || conversations
+                    .get(&file.stem)
+                    .is_some_and(|saved| saved.files.contains(file))
+        });
+    }
+
     pub(crate) fn reconcile_conversations(
         &mut self,
-        conversations: HashMap<String, HashSet<ChatFile>>,
+        conversations: HashMap<String, AssetReferences>,
     ) -> Result<(), BlobError> {
+        self.prune_removals(&conversations, false);
         self.index.bindings.retain_mut(|binding| {
             let Some(references) = conversations.get(&binding.key.file.stem) else {
                 return true;
             };
-            if references.contains(&binding.key.file) {
+            if references.files.contains(&binding.key.file) {
                 binding.retained = true;
                 true
             } else {
                 !binding.retained
             }
         });
-        self.index.removed.retain(|file| {
-            self.running.contains_key(file.stem.as_str())
-                || conversations
-                    .get(&file.stem)
-                    .is_none_or(|current| current.contains(file))
-        });
         self.references
             .retain(|file| !conversations.contains_key(&file.stem));
         self.references
-            .extend(conversations.into_values().flatten());
+            .extend(conversations.into_values().flat_map(|saved| saved.files));
         self.collect()
     }
 
-    pub(crate) fn reconcile(&mut self, references: &HashSet<ChatFile>) -> Result<(), BlobError> {
-        self.index.removed.retain(|file| references.contains(file));
-        self.references.clone_from(references);
+    pub(crate) fn reconcile(
+        &mut self,
+        conversations: HashMap<String, AssetReferences>,
+    ) -> Result<(), BlobError> {
+        self.prune_removals(&conversations, true);
+        self.references = conversations
+            .into_values()
+            .flat_map(|saved| saved.files)
+            .collect();
         let starting = self.starting;
         self.index.bindings.retain_mut(|binding| {
-            if references.contains(&binding.key.file) {
+            if self.references.contains(&binding.key.file) {
                 binding.retained = true;
                 true
             } else {
@@ -1125,12 +1164,13 @@ impl TurnInventory {
             return;
         }
         retention.running.remove(&self.stem);
+        let highest = retention.removed_ids(&self.stem).max();
         let Retention {
             index, references, ..
         } = &mut *retention;
-        index
-            .removed
-            .retain(|file| file.stem != self.stem.as_ref() || references.contains(file));
+        index.removed.retain(|file| {
+            file.stem != self.stem.as_ref() || Some(file.id) == highest || references.contains(file)
+        });
     }
 }
 
