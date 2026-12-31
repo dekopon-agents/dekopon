@@ -846,26 +846,9 @@ fn insert_missing(root: Val, key: &Val, value: Val) -> jaq_json::ValR {
 
 const DELETIONS: &str = r"
     def delpaths($paths):
-        def position($i): if $i < 0 then length + $i else $i end;
-        def absolute($path):
-            reduce $path[] as $key ({value: ., path: []};
-                select(.value != null)
-                | if (.value | isarray) and ($key | isobject) then
-                    (.value | position($key.start // 0)) as $start
-                    | {value: .value[$key], path: .path,
-                       offset: ((.offset // 0) + ([0, $start] | max))}
-                  elif (.value | isarray) and ($key | isnumber) then
-                    (.value | position($key)) as $i
-                    | select(0 <= $i and $i < (.value | length))
-                    | {value: .value[$i], path: (.path + [(.offset // 0) + $i])}
-                  else {value: .value[$key], path: (.path + [$key])} end)
-            | if .offset == null then [.path, .path]
-              else select(.value != [])
-                | {start: .offset, end: (.offset + (.value | length))} as $slice
-                | [.path + [.offset], .path + [$slice]]
-              end;
-        reduce ([$paths[] as $path | absolute($path)] | unique | reverse[]) as [$position, $path]
-            (.; getpath($path) |= empty);
+        def reachable($path):
+            reduce $path[] as $key (.; select(. != null) | .[$key]) | $path;
+        getpath(reachable($paths[])) |= empty;
     def del(f): delpaths([path(f)]);
 ";
 
