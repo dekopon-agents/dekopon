@@ -1,11 +1,9 @@
-use std::sync::Arc;
-
 use dekopon_core::{AgentId, PrincipalId};
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::{
-    config::ModelConfig,
+    routes::MountedModel,
     settings::{Overrides, Owner, Patch, PatchError, PrivateThread, ThreadTurn, ValidatedPatch},
 };
 
@@ -36,7 +34,7 @@ impl DurableStore {
         principal: &PrincipalId,
         agent: &AgentId,
         thread: &PrivateThread,
-    ) -> Result<(Overrides, Option<Arc<ModelConfig>>), StoreFailed> {
+    ) -> Result<(Overrides, Option<MountedModel>), StoreFailed> {
         if self.fatal.first.lock().is_none() {
             return Err(StoreFailed);
         }
@@ -209,7 +207,7 @@ mod tests {
         let thread = PrivateThread {
             stem: "reviewer/thread".to_owned(),
             turn: ThreadTurn::Opening(crate::tests::journal_route().model),
-            choices: Arc::default(),
+            choices: Default::default(),
         };
         acquired
             .store

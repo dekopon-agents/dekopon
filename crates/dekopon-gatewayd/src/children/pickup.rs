@@ -88,8 +88,8 @@ impl Spawn {
             configuration: fingerprint(
                 parent
                     .origin
-                    .routes
-                    .models
+                    .route
+                    .mounted
                     .get(&note.model)
                     .ok_or(ChildRefusal::UnknownModel)?,
             )
@@ -784,7 +784,7 @@ impl Histories {
             return Some(Destination::AccessChanged);
         }
         let model = &record.identity.spawn.model;
-        if !parent.origin.routes.models.get(model).is_some_and(|config| {
+        if !parent.origin.route.mounted.get(model).is_some_and(|config| {
             fingerprint(config).inspect_err(|error| {
                 dekopon_core::warn_event!(event: "helper_model_unavailable", class: "configuration", error: error);
             }).is_ok_and(|key| key == record.identity.spawn.configuration)

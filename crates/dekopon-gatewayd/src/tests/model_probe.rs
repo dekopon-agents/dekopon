@@ -215,6 +215,7 @@ async fn changed_model_is_compared_with_active_memory_not_the_overwritten_source
     let root = catalog_root();
     let mut document = document(root.path());
     document["models"]["router"] = openrouter_model("vendor/kept", 5_000);
+    document["models"]["router"]["mount"] = json!(false);
     let path = write_config(root.path(), &document);
     let active = config::load(&path, crate::current_uid()).await.unwrap();
     let active_routes = active_routes(&active);
@@ -255,6 +256,7 @@ async fn model_ca_only_changes_reprobe_otherwise_unchanged_models() {
     let mut document = document(root.path());
     document["extraCABundles"] = json!([ca]);
     document["models"]["router"] = openrouter_model("vendor/accepted", 5_000);
+    document["models"]["router"]["mount"] = json!(false);
     let path = write_config(root.path(), &document);
     let active = config::load(&path, crate::current_uid()).await.unwrap();
     let active_routes = active_routes(&active);
@@ -295,6 +297,7 @@ async fn changed_model_probe_refusal_or_outage_never_prepares_a_candidate_and_re
     let mut candidate = document(root.path());
     for (model, status) in [("vendor/refused", 400), ("vendor/outage", 503)] {
         candidate["models"]["router"] = openrouter_model(model, 5_000);
+        candidate["models"]["router"]["mount"] = json!(false);
         let path = write_config(root.path(), &candidate);
         let (prepared, report) = crate::load_candidate_against(
             &path,
@@ -312,6 +315,7 @@ async fn changed_model_probe_refusal_or_outage_never_prepares_a_candidate_and_re
         )), "{report:?}");
     }
     candidate["models"]["router"] = openrouter_model("vendor/accepted", 5_000);
+    candidate["models"]["router"]["mount"] = json!(false);
     candidate["models"]["subscription"] = json!({
         "kind": "chatgptSubscription", "model": "gpt-test", "timeoutMs": 5_000
     });
@@ -560,7 +564,7 @@ async fn a_probe_fragment_supplies_the_budget_to_directory_check() {
 }
 
 #[tokio::test]
-async fn rebinding_an_unchanged_model_is_probed_but_unchanged_bindings_are_not() {
+async fn mounting_only_for_helpers_checks_credentials_and_probes_the_new_binding() {
     let vendor = spawn_fake_vendor();
     let root = catalog_root();
     let mut document = document(root.path());
@@ -569,6 +573,7 @@ async fn rebinding_an_unchanged_model_is_probed_but_unchanged_bindings_are_not()
         "second": openrouter_model("vendor/second", 5_000)
     });
     document["routes"]["/fauxlack/dev/dm"]["model"] = json!("first");
+    document["models"]["second"]["mount"] = json!(false);
     let path = write_config(root.path(), &document);
     let live = root.path().join("live.json");
     fs::copy(&path, &live).unwrap();
@@ -581,10 +586,15 @@ async fn rebinding_an_unchanged_model_is_probed_but_unchanged_bindings_are_not()
     let report = probed(&path, &scope, &vendor).await;
     assert!(report.problems.is_empty(), "{report:?}");
     assert!(vendor.requests.lock().is_empty());
-    document["routes"]["/fauxlack/dev/dm"]["model"] = json!("second");
+    let checks_second = |report: &crate::CheckReport| {
+        report.warnings.iter().any(|warning| matches!(warning, crate::CheckWarning::ModelCredential {model, ..} if model == "second"))
+    };
+    assert!(!checks_second(&report));
+    document["routes"]["/fauxlack/dev/dm"]["models"] = json!(["second"]);
     write_config(root.path(), &document);
     let report = probed(&path, &scope, &vendor).await;
     assert!(report.problems.is_empty(), "{report:?}");
+    assert!(checks_second(&report));
     assert_eq!(vendor.asked.lock().as_slice(), ["vendor/second"]);
     assert_eq!(vendor.requests.lock().len(), 1);
     assert_canary_request(&vendor.requests.lock()[0], 1);

@@ -209,8 +209,8 @@ pub struct CheckArgs {
     /// Send one short completion for each changed OpenRouter model using its credential variable.
     #[arg(long)]
     pub probe: bool,
-    /// Live configuration file or directory; a model is changed when its name is absent there or
-    /// its parsed settings differ. Without it, every model is probed.
+    /// Compare with this live configuration. New mounts and primary selections can also trigger
+    /// paid probes. Without a baseline, probe every registered OpenRouter model.
     #[arg(long, value_name = "CONFIG", requires = "probe")]
     pub against: Option<PathBuf>,
     #[arg(

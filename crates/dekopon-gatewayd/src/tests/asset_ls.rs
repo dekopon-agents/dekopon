@@ -378,8 +378,7 @@ async fn helpers_see_only_the_picture_shared_at_spawn_or_by_message_and_can_refe
         if images {
             Arc::get_mut(&mut fixture.routes)
                 .unwrap()
-                .models
-                .insert("local-qwen".into(), Arc::new(image_model()));
+                .mount_for_test("local-qwen".into(), Arc::new(image_model()));
         }
         fixture.assets = Some(Arc::new(two_pictures()));
         let tree = fixture.tree(Duration::from_secs(30));

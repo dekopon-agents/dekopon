@@ -205,7 +205,7 @@ async fn a_sticky_openrouter_retry_replays_thinking_after_an_anthropic_attempt()
         *model = MODEL.into();
     }
     route.failover = Some(Arc::new(crate::session::Failover::new(
-        vec![Arc::clone(&route.model), Arc::new(fallback)],
+        vec![route.model.clone(), fallback.into()],
         Some(crate::config::FailoverSticky::Conversation),
         1,
     )));

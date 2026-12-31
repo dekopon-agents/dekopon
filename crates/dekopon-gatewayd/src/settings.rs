@@ -16,8 +16,8 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::{
-    config::ModelConfig,
     progress::{FooterFields, FooterTemplate, ProgressDetail, TemplateView},
+    routes::MountedModel,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,11 +60,11 @@ impl From<&PrincipalId> for Owner {
 pub(crate) struct PrivateThread {
     pub(crate) stem: String,
     pub(crate) turn: ThreadTurn,
-    pub(crate) choices: Arc<BTreeMap<String, Arc<ModelConfig>>>,
+    pub(crate) choices: Arc<BTreeMap<String, MountedModel>>,
 }
 
 pub(crate) enum ThreadTurn {
-    Opening(Arc<ModelConfig>),
+    Opening(MountedModel),
     Reply,
     Background,
 }

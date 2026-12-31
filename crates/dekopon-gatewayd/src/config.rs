@@ -185,16 +185,30 @@ where
 
 const MODEL_MAP: &str = "a map keyed by model name, e.g. models: {local: {kind: openaiCompatible, endpoint: 'http://127.0.0.1:8080/v1', model: qwen, timeoutMs: 15000}}";
 
+#[derive(Clone, Debug)]
+pub struct RegisteredModels {
+    models: Vec<ModelConfig>,
+    implicit: BTreeSet<String>,
+}
+
+impl std::ops::Deref for RegisteredModels {
+    type Target = [ModelConfig];
+
+    fn deref(&self) -> &Self::Target {
+        &self.models
+    }
+}
+
 fn registered_models<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Vec<ModelConfig>, D::Error> {
+) -> Result<RegisteredModels, D::Error> {
     use serde::de::{Error as _, MapAccess, Visitor, value::MapAccessDeserializer};
     use serde_yaml::Value;
 
     struct Models;
 
     impl<'de> Visitor<'de> for Models {
-        type Value = Vec<ModelConfig>;
+        type Value = RegisteredModels;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str(MODEL_MAP)
@@ -203,6 +217,7 @@ fn registered_models<'de, D: serde::Deserializer<'de>>(
         fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
             let entries: BTreeMap<String, Value> = unique_map(MapAccessDeserializer::new(map))?;
             let mut models = Vec::with_capacity(entries.len());
+            let mut implicit = BTreeSet::new();
             let mut problems = Vec::new();
             for (name, mut settings) in entries {
                 if let Some(fields) = settings.as_mapping_mut()
@@ -214,13 +229,25 @@ fn registered_models<'de, D: serde::Deserializer<'de>>(
                         "model {name:?}: remove the name field, the map key already names the model"
                     ));
                 }
+                match settings
+                    .as_mapping_mut()
+                    .and_then(|fields| fields.remove("mount"))
+                {
+                    None | Some(Value::Bool(true)) => {
+                        implicit.insert(name.clone());
+                    }
+                    Some(Value::Bool(false)) => {}
+                    Some(_) => {
+                        problems.push(format!("model {name:?}: mount must be true or false"))
+                    }
+                }
                 match serde_yaml::from_value(settings) {
                     Ok(model) => models.push(model),
                     Err(source) => problems.push(format!("model {name:?}: {source}")),
                 }
             }
             if problems.is_empty() {
-                Ok(models)
+                Ok(RegisteredModels { models, implicit })
             } else {
                 Err(A::Error::custom(problems.join("\n")))
             }
@@ -248,7 +275,7 @@ pub struct GatewaydConfig {
     #[serde(default)]
     pub fauxlack: Option<crate::fauxlack::FauxlackConfig>,
     #[serde(deserialize_with = "registered_models")]
-    pub models: Vec<ModelConfig>,
+    pub models: RegisteredModels,
     #[serde(default, rename = "extraCABundles")]
     pub extra_ca_bundles: Vec<PathBuf>,
     #[serde(default, deserialize_with = "folders::read")]
@@ -2116,7 +2143,7 @@ fn resolve_with_service(
 
     let mut problems = Vec::new();
     let (bundles, ca_sources) = model_ca_bundles(&config.extra_ca_bundles, mode, &mut problems);
-    for model in &mut config.models {
+    for model in &mut config.models.models {
         model.set_ca_bundles(&bundles);
         model.default_prompt_cache();
     }
@@ -2242,7 +2269,7 @@ fn resolve_with_service(
     }
 
     let mut model_names = BTreeSet::new();
-    for model in &config.models {
+    for model in config.models.iter() {
         let name = model.name().to_owned();
         if model
             .description()
@@ -2327,6 +2354,7 @@ fn resolve_with_service(
             Err(source) => problems.push(FolderProblem::Path { path: name, source }.into()),
         }
     }
+    written.entry(FolderPath::Root).or_default();
     let mut triggers = BTreeMap::new();
     for (path, own) in &mut written {
         if let Some(trigger) =
@@ -2353,7 +2381,8 @@ fn resolve_with_service(
     let mut origins = folders::Origins::new();
     let mut effective = BTreeMap::new();
     for path in written.keys() {
-        let (settings, set_by) = folders::inherit(path, &written).into_parts();
+        let (settings, set_by) =
+            folders::inherit(path, &written, &config.models.implicit, &mut warnings);
         origins.insert(path.clone(), set_by);
         effective.insert(path.clone(), settings);
     }
@@ -2431,7 +2460,7 @@ fn resolve_with_service(
     let mut routes = Vec::new();
     for (path, mut route) in effective {
         let own = &written[&path];
-        let sources = &origins[&path];
+        let sources = &origins[&path].keys;
         let github_route = path.service() == Some(ChatTransportKind::Github);
         let mut memory = route.memory;
         let one_shot = github_route || memory.mode == Some(MemoryMode::OneShot);
@@ -2448,7 +2477,7 @@ fn resolve_with_service(
             &model_names,
             |problem| {
                 let authored = match &problem {
-                    PolicyProblem::Parts | PolicyProblem::UnknownModel => {
+                    PolicyProblem::Parts | PolicyProblem::UnknownModel(_) => {
                         own.memory.summaries.is_some()
                     }
                     PolicyProblem::Decider(_) => own.memory.selection.is_some(),
@@ -2464,6 +2493,12 @@ fn resolve_with_service(
                 }
             },
         );
+        let listen = route
+            .agent
+            .as_ref()
+            .and_then(|agent| config.listen_models.get(agent))
+            .filter(|_| path.connection().is_some());
+        origins[&path].validate(&path, own, listen, &model_names, &mut problems);
         let owner = sources.get("limits.toolOutput");
         let tool_output = Arc::clone(
             outputs
@@ -2560,7 +2595,7 @@ fn resolve_with_service(
         routes.push(ResolvedRoute {
             tool_output,
             thread_models,
-            listen_model: config.listen_models.get(&agent).cloned(),
+            listen_model: listen.cloned(),
             wake_on_thumbs_up: slack && route.wake_on_thumbs_up.unwrap_or_default(),
             transport: transport.to_owned(),
             github_events: if github_route {
@@ -2749,7 +2784,7 @@ fn resolve_with_service(
                     connect_window,
                 },
                 transports,
-                models: config.models,
+                models: config.models.models,
                 routes,
                 origins,
                 chat_ids,
@@ -4709,7 +4744,7 @@ routes:
     }
 
     const FAILOVER_MODELS: &str = "\x20 sol: {kind: openaiCompatible, endpoint: 'http://127.0.0.1:11434/v1', model: s, timeoutMs: 1000}\n\
-         \x20 direct: {kind: anthropic, model: claude, apiKeyEnv: ANTHROPIC_API_KEY}\n\
+         \x20 direct: {kind: anthropic, model: claude, apiKeyEnv: ANTHROPIC_API_KEY, mount: false}\n\
          transports:\n\
          \x20 - name: dev\n\
          \x20   kind: fauxlack\n\
@@ -4952,7 +4987,8 @@ routes:
         );
         assert_eq!(table.serving("sol"), ["dev:reviewer"]);
         let baseline = crate::routes::RoutingTable::bind(
-            &resolved(&failover_document(&["model: m"])).unwrap(),
+            &resolved(&failover_document(&["model: m"]).replace("sol: {", "sol: {mount: false, "))
+                .unwrap(),
             &catalog,
         )
         .expect("the baseline binds");

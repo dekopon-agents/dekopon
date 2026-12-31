@@ -17,6 +17,7 @@ pub(crate) fn journal_route_for(agent: &dekopon_core::AgentId) -> crate::routes:
 }
 
 pub(crate) fn route(model: ModelConfig) -> crate::routes::BoundRoute {
+    let model = crate::routes::MountedModel::from(model);
     crate::routes::BoundRoute {
         path: "/fauxlack/dev/dm".parse().unwrap(),
         transport: "dev".to_owned(),
@@ -29,7 +30,8 @@ pub(crate) fn route(model: ModelConfig) -> crate::routes::BoundRoute {
         thread_models: Arc::default(),
         listen_model: None,
         skills: Arc::from(Vec::new()),
-        model: Arc::new(model),
+        mounted: Arc::new(BTreeMap::from([(model.name().to_owned(), model.clone())])),
+        model,
         failover: None,
         limits: PromptLimits {
             max_steps: 4,

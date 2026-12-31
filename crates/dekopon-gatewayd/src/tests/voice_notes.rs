@@ -623,11 +623,13 @@ async fn retry_listening() {
         _ => streamed(&answer_events("a cat meows")),
     });
     let mut route = listening_route(&agent, &listener);
-    let model = Arc::make_mut(route.listen_model.as_mut().unwrap());
+    let mut listener = route.listen_model.as_ref().unwrap().as_ref().clone();
+    let model = &mut listener;
     let config::ModelConfig::OpenaiCompatible { stream, .. } = model else {
         panic!("{model:?}")
     };
     *stream = true;
+    route.listen_model = Some(listener.into());
     let journal = temporary();
     let driver = Arc::new(RecordingDriver::default());
     run_session(

@@ -2557,7 +2557,7 @@ async fn opening_notes_extend_the_wire_history_across_failures_restart_and_failo
         };
         let mut route = persistent_route(configured("first"), window());
         route.failover = Some(Arc::new(crate::session::Failover::new(
-            vec![Arc::clone(&route.model), Arc::new(configured("second"))],
+            vec![route.model.clone(), configured("second").into()],
             Some(crate::config::FailoverSticky::Conversation),
             1,
         )));

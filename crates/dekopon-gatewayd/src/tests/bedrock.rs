@@ -414,7 +414,7 @@ async fn an_openai_route_shows_the_pdf_unless_bedrock_can_take_over() {
         let mut route = persistent_route(model_config(), window());
         if fallback {
             route.failover = Some(Arc::new(crate::session::Failover::new(
-                vec![Arc::clone(&route.model), Arc::new(bedrock_config(None))],
+                vec![route.model.clone(), bedrock_config(None).into()],
                 None,
                 1,
             )));
@@ -788,7 +788,7 @@ async fn bedrock_retry_signs_the_exact_profile_path_again_and_explains_a_refusal
         "kind":"openaiCompatible","name":"first","model":"first","endpoint":first.url(),"timeoutMs":30000
     })).unwrap());
     route.failover = Some(Arc::new(crate::session::Failover::new(
-        vec![Arc::clone(&route.model), Arc::new(signed_model())],
+        vec![route.model.clone(), signed_model().into()],
         None,
         1,
     )));
@@ -931,9 +931,9 @@ async fn temporary_signing_failures_retry_then_switch_models_without_spending_to
         .sync_scope(server.url(), || ConfiguredModels::new(&broker).unwrap());
     let runner = metered_runner(broker, Arc::new(models), "reviewer", 1_000_000);
     let mut route = route(signed_model());
-    let backup = serde_json::from_value(json!({"name":"backup","kind":"bedrock","region":"us-west-2","model":"second","login":"drn:secret:example/inference","timeoutMs":30000})).unwrap();
+    let backup: ModelConfig = serde_json::from_value(json!({"name":"backup","kind":"bedrock","region":"us-west-2","model":"second","login":"drn:secret:example/inference","timeoutMs":30000})).unwrap();
     route.failover = Some(Arc::new(crate::session::Failover::new(
-        vec![Arc::clone(&route.model), Arc::new(backup)],
+        vec![route.model.clone(), backup.into()],
         None,
         1,
     )));

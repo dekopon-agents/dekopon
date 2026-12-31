@@ -87,6 +87,7 @@ async fn model_decode_errors_identify_every_invalid_entry() {
     doc["models"]["local-qwen"]["name"] = json!("local-qwen");
     doc["models"]["spare"] = doc["models"]["local-qwen"].clone();
     doc["models"]["incomplete"] = json!({"model": "qwen"});
+    doc["models"]["spare"]["mount"] = json!("false");
     let Err(ConfigError::Decode { source, .. }) = load(root.path(), &doc).await else {
         panic!("invalid model settings must not decode");
     };
@@ -94,6 +95,7 @@ async fn model_decode_errors_identify_every_invalid_entry() {
     for detail in [
         "model \"local-qwen\": remove the name field",
         "model \"spare\": remove the name field",
+        "model \"spare\": mount must be true or false",
         "model \"incomplete\": missing field `kind`",
     ] {
         assert!(message.contains(detail), "{message}");

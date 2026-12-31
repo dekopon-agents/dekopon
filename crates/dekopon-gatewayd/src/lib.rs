@@ -974,11 +974,7 @@ impl CheckedRoutes {
                 let agents = self
                     .routes
                     .routes()
-                    .filter(|route| {
-                        route.binds(name)
-                            || memory::generation::plan(route, None)
-                                .is_some_and(|plan| plan.model == *name)
-                    })
+                    .filter(|route| route.binds(name))
                     .map(|route| &route.agent)
                     .collect::<std::collections::BTreeSet<_>>();
                 if agents.is_empty() {

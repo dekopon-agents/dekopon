@@ -78,6 +78,7 @@ impl<'a> Ending<'a> {
             Err(ChildRefusal::RunningForOther(_)) => Self::Refused("running-for-other"),
             Err(ChildRefusal::Finishing) => Self::Refused("finishing"),
             Err(ChildRefusal::AccessChanged) => Self::Refused("access-changed"),
+            Err(ChildRefusal::UnmountedModel) => Self::Refused("unmounted-model"),
             Err(ChildRefusal::UnknownModel) => Self::Refused("unknown-model"),
             Err(ChildRefusal::UnbudgetedModel) => Self::Refused("unbudgeted-model"),
             Err(ChildRefusal::Busy) => Self::Busy,
@@ -281,6 +282,11 @@ fn helper_refusals_keep_their_reason_and_only_faults_turn_red() {
         (
             ChildRefusal::UnknownModel,
             "unknown-model",
+            "refused_by_policy",
+        ),
+        (
+            ChildRefusal::UnmountedModel,
+            "unmounted-model",
             "refused_by_policy",
         ),
         (ChildRefusal::Unavailable, "unavailable", "failed"),

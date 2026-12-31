@@ -852,6 +852,12 @@ fn broker_back(
                 continue;
             };
             let response = match request.request {
+                BrokerRequest::ObserveGeneration => ResponseEnvelope {
+                    api_version: dekopon_broker_protocol::ProtocolVersion::V1Alpha2,
+                    response: dekopon_broker_protocol::BrokerResponse::Generation(
+                        broker_generation(dekopon_broker_protocol::GenerationOutcome::Active),
+                    ),
+                },
                 BrokerRequest::Capabilities { .. } => ResponseEnvelope::chat_capabilities(
                     FIXTURE_WAKE_ACTIONS
                         .iter()
@@ -878,7 +884,6 @@ fn broker_back(
                 | BrokerRequest::ResolveWriter { .. }
                 | BrokerRequest::SignAwsPost { .. }
                 | BrokerRequest::WouldPass { .. }
-                | BrokerRequest::ObserveGeneration
                 | BrokerRequest::ManageSpools { .. } => {
                     ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![])
                 }
@@ -2598,4 +2603,60 @@ async fn waiting_for_one_recovered_job_withdraws_only_its_part_of_the_report() {
             assert!(room.store.next_at().is_none());
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduled_wake_and_new_turn_use_the_destination_mounts_after_reload() {
+    let directory = catalog_root();
+    let broker = broker_back(directory.path(), Vec::new());
+    let old = ModelScript::forbidden();
+    let new = ModelScript::new([answer("reminder"), answer("reply")]);
+    let models = crate::tests::agent_spawn::Models {
+        writer: Arc::new(Arc::clone(&new)),
+        reviewer: Arc::new(Arc::clone(&old)),
+    };
+    let mut room = Room::new(directory, broker, Arc::new(models), (4, 16));
+    let doc = &mut room.document;
+    doc["broker"]["serverUid"] = json!(crate::current_uid());
+    doc["models"]["local-qwen"]["mount"] = json!(false);
+    doc["models"]["second-model"] = doc["models"]["local-qwen"].clone();
+    doc["routes"]["/slack/dev"]["models"] = json!(["second-model"]);
+    doc["routes"]["/slack/dev/channel"] = json!({"models":["local-qwen"],"model":"local-qwen"});
+    doc["routes"]["/slack/dev/dm"] = json!({"models":["local-qwen"],"model":"local-qwen"});
+    let path = write_config(room.directory.path(), doc);
+    let (candidate, report) =
+        crate::load_candidate(&path, None, config::LoadMode::Check, None).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    let mut gateway = room
+        .gateway(Arc::<Chat>::clone(&room.chat))
+        .await
+        .with_reload(path, candidate.unwrap(), "b".repeat(64))
+        .unwrap();
+    let mut channel = owned_slack_message("hello", false);
+    channel.transport = "dev".into();
+    let snapshot = gateway.route_for_test(&channel).unwrap();
+    assert_eq!(snapshot.model.name(), "local-qwen");
+    once(&room.store, channel_anchor(), "standup", Room::past());
+    room.document["routes"]["/slack/dev/channel"] = json!({});
+    write_config(room.directory.path(), &room.document);
+    gateway.reconcile().await;
+    assert!(
+        !gateway
+            .route_for_test(&channel)
+            .unwrap()
+            .binds("local-qwen")
+    );
+    assert!(snapshot.binds("local-qwen"));
+    assert!(
+        gateway
+            .route_for_test(&wakes::slack_message("dm"))
+            .unwrap()
+            .binds("local-qwen")
+    );
+    let serving = Serving::serve(gateway, std::future::pending());
+    room.posted_once_and_settled(&["reminder"]).await;
+    serving.send(channel).await;
+    room.posted_once_and_settled(&["reminder", "reply"]).await;
+    serving.stop().await;
+    assert_eq!((old.requests(), new.requests()), (0, 2));
 }

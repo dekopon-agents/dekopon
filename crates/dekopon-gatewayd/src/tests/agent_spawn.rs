@@ -30,9 +30,9 @@ const MESSAGE: &str = "gateway-control.agent.message";
 const ACTION: &str = "gateway-control.agent.spawn";
 const SECRET: &str = "drn:secret:control/assertion";
 
-struct Models {
-    writer: Arc<dyn ModelFactory>,
-    reviewer: Arc<dyn ModelFactory>,
+pub(super) struct Models {
+    pub(super) writer: Arc<dyn ModelFactory>,
+    pub(super) reviewer: Arc<dyn ModelFactory>,
 }
 
 impl ModelFactory for Models {
@@ -610,7 +610,7 @@ async fn listing_tracks_the_private_thread_choice_and_a_live_failover() {
     .unwrap()
     .store;
     let mut bound = route(&routes, "writer");
-    bound.thread_models = Arc::new(routes.models.clone());
+    bound.thread_models = Arc::clone(&bound.mounted);
     store
         .patch_settings(
             &"alice".parse().unwrap(),
@@ -655,10 +655,7 @@ async fn listing_tracks_the_private_thread_choice_and_a_live_failover() {
             };
         } else {
             bound.failover = Some(Arc::new(crate::session::Failover::new(
-                vec![
-                    Arc::clone(&bound.model),
-                    Arc::clone(&routes.models["local-qwen"]),
-                ],
+                vec![bound.model.clone(), bound.mounted["local-qwen"].clone()],
                 None,
                 1,
             )));
@@ -4916,8 +4913,7 @@ async fn a_background_spawn_and_pickup_share_only_the_requested_pictures() {
     let mut routes = routes().await;
     Arc::get_mut(&mut routes)
         .unwrap()
-        .models
-        .insert("local-qwen".into(), Arc::new(image_model()));
+        .mount_for_test("local-qwen".into(), Arc::new(image_model()));
     let mut inbound = message_from(SUBJECT, "Review");
     inbound.conversation = direct("second");
     inbound.assets = vec![

@@ -338,8 +338,8 @@ pub enum PolicyProblem {
     Bound(&'static str),
     #[error("summaries.parts must hold 1 to 255 entries")]
     Parts,
-    #[error("summaries.model names an unknown model")]
-    UnknownModel,
+    #[error("summaries.model names an unknown model, {0:?}")]
+    UnknownModel(String),
     #[error("selection.decider has an empty {0}")]
     Decider(&'static str),
 }
@@ -479,7 +479,7 @@ pub(super) fn resolve_knobs(
                 None => SummaryModel::Route,
                 Some(name) => {
                     if !models.contains(&name) {
-                        report(PolicyProblem::UnknownModel);
+                        report(PolicyProblem::UnknownModel(name.clone()));
                     }
                     SummaryModel::Named(name)
                 }

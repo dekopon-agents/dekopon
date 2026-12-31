@@ -207,7 +207,7 @@ fn resources(
     });
     let mut routes = RoutingTable::default();
     if configured {
-        routes.models.insert("summary".to_owned(), Arc::new(serde_json::from_value(serde_json::json!({"kind":"openaiCompatible","name":"summary","endpoint":"http://127.0.0.1:9","model":"fixture","modalities":["image"],"timeoutMs":1000})).unwrap()));
+        routes.mount_for_test("summary".to_owned(), Arc::new(serde_json::from_value(serde_json::json!({"kind":"openaiCompatible","name":"summary","endpoint":"http://127.0.0.1:9","model":"fixture","modalities":["image"],"timeoutMs":1000})).unwrap()));
     }
     (
         Resources {
@@ -1172,7 +1172,7 @@ async fn held_listener() -> (
 
 pub(crate) fn live_resources(journal: Arc<Journal>, endpoint: &str, timeout_ms: u64) -> Resources {
     let mut routes = RoutingTable::default();
-    routes.models.insert("summary".to_owned(), Arc::new(serde_json::from_value(serde_json::json!({"kind":"openaiCompatible","name":"summary","endpoint":endpoint,"model":"fixture","effort":"none","modalities":["image"],"timeoutMs":timeout_ms})).unwrap()));
+    routes.mount_for_test("summary".to_owned(), Arc::new(serde_json::from_value(serde_json::json!({"kind":"openaiCompatible","name":"summary","endpoint":endpoint,"model":"fixture","effort":"none","modalities":["image"],"timeoutMs":timeout_ms})).unwrap()));
     Resources {
         assets: Arc::new(AssetStore::new(16, Duration::from_secs(3600))),
         journal,
@@ -2242,4 +2242,74 @@ async fn passive_quotes_stay_out_of_generated_accounts_and_keep_their_source_on_
     };
     assert!(account.contains("Generated account of mixed material"));
     assert!(account.contains(&quote.by.header()) && account.ends_with("ask"));
+}
+
+#[tokio::test]
+async fn queued_summaries_resolve_current_chat_mounts_or_only_root_after_restart() {
+    use crate::children::tests::{claim, direct};
+    use crate::tests::{active_routes, catalog_root, document, resolved};
+    use serde_json::json;
+    let root = catalog_root();
+    let mut doc = document(root.path());
+    doc["models"]["summary"] = doc["models"]["local-qwen"].clone();
+    doc["models"]["summary"]["classes"] = json!([]);
+    doc["models"]["summary"]["mount"] = json!(false);
+    let path = "/fauxlack/dev/dm";
+    doc["routes"][path]["models"] = json!(["summary"]);
+    let mounted = Arc::new(active_routes(&resolved(root.path(), &doc).await));
+    doc["routes"][path]["models"] = json!([]);
+    let removed = Arc::new(active_routes(&resolved(root.path(), &doc).await));
+    doc["routes"]["/"] = json!({"models":["summary"]});
+    let global = Arc::new(active_routes(&resolved(root.path(), &doc).await));
+    let chat = claim(
+        "reviewer",
+        dekopon_broker_protocol::ChatTransportKind::Fauxlack,
+        direct("dev"),
+        None,
+    );
+    let mut lost = chat.clone();
+    lost.scope.as_mut().unwrap().transport = "gone".parse().unwrap();
+    for (saved, current, allowed) in [
+        (Some(chat.clone()), &mounted, true),
+        (Some(chat), &removed, false),
+        (Some(lost), &mounted, false),
+        (None, &mounted, false),
+        (None, &global, true),
+    ] {
+        let (_dir, journal) = journal();
+        let mut row = fixture();
+        row.plan.as_mut().unwrap().claim = saved;
+        journal.append_record(STEM, &row, Vec::new()).unwrap();
+        let (resources, script) = resources(Arc::clone(&journal), [Action::Text("ok")], false);
+        resources
+            .current
+            .replace_routes_for_test(Arc::clone(&mounted));
+        let mut boot = journal.load_summary_tasks(64.try_into().unwrap()).unwrap();
+        resources
+            .current
+            .replace_routes_for_test(Arc::clone(current));
+        let next = run(
+            Arc::new(resources),
+            Queued {
+                task: boot.tasks.pop().unwrap(),
+                since: Instant::now(),
+            },
+            watch::channel(false).1,
+        )
+        .await;
+        assert_eq!(script.calls.load(Ordering::Relaxed), usize::from(allowed));
+        if allowed {
+            assert!(matches!(next, Next::Continue(_)));
+        } else {
+            assert!(matches!(next, Next::Stop));
+            assert!(
+                slots(&journal)
+                    .iter()
+                    .all(|slot| failed(slot, SummaryFailure::Unconfigured))
+            );
+            assert!(
+                matches!(&slots(&journal)[0],Slot::Error(error) if error.detail.contains("not mounted"))
+            );
+        }
+    }
 }
