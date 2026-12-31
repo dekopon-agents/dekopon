@@ -712,10 +712,9 @@ fn update_path() -> jaq_core::native::Fun<data::JustLut<Val>> {
                         ))
                         .into());
                     }
-                    let defer = multiple && !matches!(keys.first(), Some(Val::Obj(_)));
-                    let removed = Cell::new(None);
-                    let root = update_at(root, &keys, &update, defer.then_some(&removed))?;
-                    if let Some(mut path) = removed.into_inner() {
+                    let removed = Cell::new(Vec::new());
+                    let root = update_at(root, &keys, &update, multiple.then_some(&removed))?;
+                    for mut path in removed.into_inner() {
                         path.reverse();
                         removals.insert(path);
                     }
@@ -742,14 +741,21 @@ fn update_at<'a>(
     root: Val,
     keys: &[&Val],
     update: &impl Fn(Val) -> jaq_core::ValXs<'a, Val>,
-    removed: Option<&Cell<Option<Vec<Val>>>>,
+    removed: Option<&Cell<Vec<Vec<Val>>>>,
 ) -> jaq_json::ValX<'a> {
     let apply = |value: Val| {
         let Some(removed) = removed else {
             return update(value).next();
         };
         update(value.clone()).next().or_else(|| {
-            removed.set(Some(Vec::new()));
+            let paths = match (keys.first(), &value) {
+                (Some(Val::Obj(_)), Val::Arr(items)) => {
+                    (0..items.len()).map(|i| vec![Val::from(i)]).collect()
+                }
+                (Some(Val::Obj(_)), _) => return None,
+                _ => vec![Vec::new()],
+            };
+            removed.set(paths);
             Some(Ok(value))
         })
     };
@@ -782,24 +788,25 @@ fn update_at<'a>(
         }
         .into_iter()
     })?;
-    if let Some(removed) = removed
-        && let Some(mut path) = removed.take()
-    {
-        match (&root, key) {
-            (Val::Arr(items), Val::Num(number)) if let Some(i) = number.as_isize() => {
-                path.push(Val::from(array_position(i, items.len())));
-            }
-            (Val::Arr(items), Val::Obj(slice)) => {
-                if let Some(Val::Num(Num::Int(index))) = path.last_mut()
-                    && let Some(Val::Num(start)) = slice.get(&Val::utf8_str("start"))
-                    && let Some(start) = start.as_isize()
-                {
-                    *index += array_position(start, items.len()).max(0);
+    if let Some(removed) = removed {
+        let mut paths = removed.take();
+        for path in &mut paths {
+            match (&root, key) {
+                (Val::Arr(items), Val::Num(number)) if let Some(i) = number.as_isize() => {
+                    path.push(Val::from(array_position(i, items.len())));
                 }
+                (Val::Arr(items), Val::Obj(slice)) => {
+                    if let Some(Val::Num(Num::Int(index))) = path.last_mut()
+                        && let Some(Val::Num(start)) = slice.get(&Val::utf8_str("start"))
+                        && let Some(start) = start.as_isize()
+                    {
+                        *index += array_position(start, items.len()).max(0);
+                    }
+                }
+                _ => path.push(key.clone()),
             }
-            _ => path.push(key.clone()),
         }
-        removed.set(Some(path));
+        removed.set(paths);
     }
     Ok(root)
 }
