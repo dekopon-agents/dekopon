@@ -1,6 +1,6 @@
 use super::{Chat, Delivery, ProgressPolicy, UndeliveredAnswer, chat::CALL_DEADLINE};
 use crate::transport::{
-    ChatDriver, MAX_OUTBOUND_TEXT_BYTES, OutboundReply, PostFate, ReplyTarget, TransportError,
+    ChatDriver, MAX_OUTBOUND_TEXT_BYTES, OutboundReply, ReplyTarget, TransportError,
     deadline::within,
     receipt::{Attempt, Receipt},
     slack::Sent,
@@ -122,7 +122,10 @@ impl ProgressPolicy {
                     let error = match result {
                         Some(Ok(Ok(()))) => return Ok(()),
                         Some(Ok(Err(error))) => post_failure(error, &target, &receipt),
-                        Some(Err(_elapsed)) => return Err(PostError::Unconfirmed { cause: "deadline".to_owned() }),
+                        Some(Err(_elapsed)) if receipt.may_have_landed() => {
+                            return Err(PostError::Unconfirmed { cause: "deadline".to_owned() });
+                        }
+                        Some(Err(_elapsed)) => return Err(PostError::DeadlineBeforeDelivery),
                         None if receipt.may_have_landed() => return Err(PostError::Interrupted),
                         None => return Err(PostError::Stopped),
                     };
@@ -146,6 +149,7 @@ impl ProgressPolicy {
                 return PostReport {
                     messages: Vec::new(),
                     rate_limit_wait: Duration::ZERO,
+                    rest: receipt.rest(),
                     files,
                     outcome,
                 };
@@ -191,6 +195,7 @@ impl ProgressPolicy {
             PostReport {
                 messages,
                 rate_limit_wait,
+                rest: receipt.rest(),
                 files,
                 outcome,
             }
@@ -263,8 +268,9 @@ fn post_failure(error: TransportError, target: &ReplyTarget, receipt: &Receipt) 
         };
     }
     let cause = reason(&error);
-    match error.fate() {
-        PostFate::Refused => PostError::Rejected { cause },
-        PostFate::Unconfirmed => PostError::Unconfirmed { cause },
+    if receipt.may_have_landed() {
+        PostError::Unconfirmed { cause }
+    } else {
+        PostError::Rejected { cause }
     }
 }

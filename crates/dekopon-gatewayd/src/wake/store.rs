@@ -2085,6 +2085,7 @@ impl WakeStore {
             return self.cancel_where(owned);
         };
         let mut outcome = CancelledWake::LinkRemoved;
+        let mut released = None;
         let removed = self.mutate(
             |_| WakeOperation::Cancelled,
             |wakes| {
@@ -2117,6 +2118,11 @@ impl WakeStore {
                         })
                 };
                 if withdraw && let Some(pending) = &mut wake.pending {
+                    if pending.turn.state() == TurnState::Waiting
+                        && let Some(ids) = pending.delivery.cut.take()
+                    {
+                        released = Some((wake.anchor.clone(), ids));
+                    }
                     if pending.offer.at().is_some() {
                         wake.pending = None;
                     } else {
@@ -2128,6 +2134,9 @@ impl WakeStore {
                 Ok(None)
             },
         )??;
+        if let Some((anchor, ids)) = released {
+            self.release_jobs(&anchor, &ids);
+        }
         Ok(removed.map_or(outcome, |wake| self.cancelled(&wake)))
     }
 
@@ -2151,15 +2160,19 @@ impl WakeStore {
         match state {
             None | Some(TurnState::Waiting | TurnState::Cancelled) => {
                 if let Some(ids) = wake.cut_jobs() {
-                    for job in &mut self.state.lock().jobs {
-                        if job.paired_with(&wake.anchor, ids) {
-                            job.offer = Offer::At(SystemTime::now());
-                        }
-                    }
+                    self.release_jobs(&wake.anchor, ids);
                 }
                 CancelledWake::BeforeItsTurn
             }
             Some(TurnState::Started) => wake.cancelled_during_turn(),
+        }
+    }
+
+    fn release_jobs(&self, anchor: &Anchor, ids: &[JobId]) {
+        for job in &mut self.state.lock().jobs {
+            if job.paired_with(anchor, ids) {
+                job.offer = Offer::At(SystemTime::now());
+            }
         }
     }
 
@@ -2496,7 +2509,7 @@ impl WakeStore {
             }
             Delivered::Job(id) => {
                 let job = state.jobs.iter().find(|job| job.id() == id)?;
-                Some((Promised::Job(id), job.due.waited))
+                Some((job.report.promised()?, job.due.waited))
             }
         }
     }

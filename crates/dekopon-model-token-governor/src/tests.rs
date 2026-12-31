@@ -863,7 +863,12 @@ fn with_ledger(limit: u64, refuse: bool) -> (Arc<Metering>, Arc<Mutex<Vec<Saved>
             saved.push(Saved::Admitted(call.model.to_owned(), call.estimate.0));
             Ok(RowId(i64::try_from(saved.len()).unwrap()))
         }),
-        settled: Box::new(move |row, _, tokens| {
+        reload: Box::new(|change| {
+            assert!(change.apply().is_empty());
+            Ok(())
+        }),
+        settled: Box::new(move |settlement| {
+            let (row, _, tokens) = settlement.finish();
             settled.lock().push(Saved::Settled(row.0, tokens.0));
         }),
     });
@@ -880,10 +885,12 @@ fn reload_keeps_spend_and_settles_a_held_call_once_on_both_budgets() {
         .unwrap()
         .settle(Outcome::Succeeded);
     let held = metering.admit(call("astra"), estimate(60)).unwrap();
-    metering.reload_limits(
-        BTreeMap::from([(&agent(), [rolling(120)].as_slice())]),
-        &BTreeMap::from([("astra".into(), vec![rolling(150)])]),
-    );
+    metering
+        .reload_limits(
+            BTreeMap::from([(&agent(), [rolling(120)].as_slice())]),
+            &BTreeMap::from([("astra".into(), vec![rolling(150)])]),
+        )
+        .unwrap();
     let balances = || {
         let guest = Call {
             agent: "other".parse().unwrap(),

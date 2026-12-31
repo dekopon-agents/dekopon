@@ -2,6 +2,20 @@ use crate::tests::*;
 
 tokio::task_local! {
     pub(crate) static GATEWAY_STORE: Arc<std::sync::OnceLock<std::sync::Weak<crate::store::DurableStore>>>;
+    pub(crate) static BEFORE_RESUME: Arc<ResumePause>;
+}
+
+#[derive(Default)]
+pub(crate) struct ResumePause {
+    pub(crate) follows: std::sync::OnceLock<std::sync::Weak<crate::follow::FollowTable>>,
+    pub(crate) release: tokio::sync::Notify,
+}
+
+pub(crate) async fn before_resume(follow: Option<&Arc<crate::follow::FollowTable>>) {
+    if let Ok(pause) = BEFORE_RESUME.try_with(Arc::clone) {
+        pause.follows.set(Arc::downgrade(follow.unwrap())).unwrap();
+        pause.release.notified().await;
+    }
 }
 
 pub(crate) fn observe_store(store: &Arc<crate::store::DurableStore>) {

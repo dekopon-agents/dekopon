@@ -9,6 +9,7 @@ use crate::transport::{
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Delivery {
     pub(crate) reply_id: Option<String>,
+    pub(crate) retained_excerpt: Option<String>,
     pub(crate) words: Words,
     pub(crate) files: Vec<Attempt>,
     pub(crate) owed: Option<String>,
@@ -85,6 +86,7 @@ impl Delivery {
             words,
             files: receipt.files(),
             reply_id: receipt.reply_id,
+            retained_excerpt: None,
             owed,
         }
     }
@@ -101,6 +103,7 @@ impl Delivery {
             words,
             files: Vec::new(),
             reply_id: None,
+            retained_excerpt: None,
             owed: None,
         }
     }

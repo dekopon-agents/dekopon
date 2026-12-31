@@ -900,7 +900,8 @@ async fn a_call_whose_budget_row_cannot_be_saved_is_not_sent_and_does_not_read_a
     let unsaved = Arc::into_inner(metering(100_000)).unwrap().with_ledger(
         dekopon_model_token_governor::Ledger {
             admitted: Box::new(|_| Err(Unsaved)),
-            settled: Box::new(|_, _, _| panic!("no call was admitted")),
+            reload: Box::new(|_| panic!("unexpected reload")),
+            settled: Box::new(|_| panic!("no call was admitted")),
         },
     );
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -941,7 +942,11 @@ async fn a_call_whose_vm_leaves_while_its_row_is_written_is_not_charged() {
                 released.lock().recv().unwrap();
                 Ok(RowId(7))
             }),
-            settled: Box::new(move |row, _, tokens| settled.send((row, tokens)).unwrap()),
+            reload: Box::new(|_| panic!("unexpected reload")),
+            settled: Box::new(move |settlement| {
+                let (row, _, tokens) = settlement.finish();
+                settled.send((row, tokens)).unwrap();
+            }),
         },
     );
     let proxy = ModelProxy::new(Vec::new(), HashMap::new(), Arc::new(metering)).unwrap();

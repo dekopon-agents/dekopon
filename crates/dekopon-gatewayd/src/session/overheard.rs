@@ -656,7 +656,7 @@ impl SessionGate {
         &self,
         (transport, kind): (&str, ChatTransportKind),
         conversation: &Conversation,
-        at: tokio::time::Instant,
+        at: (tokio::time::Instant, SystemTime),
     ) -> bool {
         let mut changed = false;
         let key = chat_key(transport, kind, conversation);
@@ -677,7 +677,7 @@ impl SessionGate {
         &self,
         key: &AdmissionKey,
         cancellation: &SessionCancellation,
-        follow: impl FnOnce(tokio::time::Instant) -> Option<PendingFollow>,
+        follow: impl FnOnce(BidTime) -> Option<PendingFollow>,
     ) -> Option<PendingFollow> {
         let mut floor = self.in_flight.lock();
         let Some(Holder::Session(mailbox)) = floor.holders.get_mut(key) else {
@@ -797,7 +797,7 @@ impl Invites {
     pub(crate) fn stay(
         &self,
         route: &FolderPath,
-        invite: impl FnOnce(Option<tokio::time::Instant>) -> Result<PendingFollow, FollowError>,
+        invite: impl FnOnce(Option<BidTime>) -> Result<PendingFollow, FollowError>,
     ) -> Result<PendingFollow, FollowError> {
         let mut floor = self.gate.in_flight.lock();
         let turn = match floor.holders.get_mut(&self.key) {

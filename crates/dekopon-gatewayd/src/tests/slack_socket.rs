@@ -424,34 +424,42 @@ async fn a_slack_reconnect_stops_when_the_bot_token_was_revoked() {
     );
 }
 
-#[test]
-fn only_a_refused_token_is_final() {
+#[tokio::test]
+async fn only_a_refused_token_is_final() {
     let slack = slack("http://127.0.0.1:9");
-    let telegram = telegram("http://127.0.0.1:9");
-    let cases: [(&dyn ChatTransport, &str, bool); 14] = [
-        (&slack, "account_inactive", false),
-        (&slack, "invalid_auth", false),
-        (&slack, "not_allowed_token_type", false),
-        (&slack, "not_authed", false),
-        (&slack, "token_expired", false),
-        (&slack, "token_revoked", false),
-        (&slack, "ratelimited", true),
-        (&slack, "internal_error", true),
-        (&slack, "http-503", true),
-        (&telegram, "http-401", false),
-        (&telegram, "http-404", false),
-        (&telegram, "http-409", true),
-        (&telegram, "http-429", true),
-        (&telegram, "http-502", true),
-    ];
-    for (transport, code, retryable) in cases {
+    for (code, retryable) in [
+        ("account_inactive", false),
+        ("invalid_auth", false),
+        ("not_allowed_token_type", false),
+        ("not_authed", false),
+        ("token_expired", false),
+        ("token_revoked", false),
+        ("ratelimited", true),
+        ("internal_error", true),
+        ("http-503", true),
+    ] {
         let error = TransportError::Service { code: code.into() };
-        assert_eq!(
-            transport.retryable(&error),
-            retryable,
-            "{}: {code}",
-            transport.name()
-        );
+        assert_eq!(slack.retryable(&error), retryable, "Slack: {code}");
+    }
+    for (status, retryable) in [
+        (200, true),
+        (401, false),
+        (403, true),
+        (404, false),
+        (409, true),
+        (429, true),
+        (502, true),
+    ] {
+        let http = spawn_raw_http_mock(move |_| {
+            (
+                status,
+                "application/json",
+                br#"{"ok":false,"description":"http-401"}"#.to_vec(),
+            )
+        });
+        let mut transport = telegram(&http.base);
+        let error = transport.connect().await.expect_err("getMe failed");
+        assert_eq!(transport.retryable(&error), retryable, "Telegram: {status}");
     }
 }
 

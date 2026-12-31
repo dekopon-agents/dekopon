@@ -2614,6 +2614,13 @@ impl JobControl for JobContext {
         }
         context.tally = Arc::clone(&run.tally);
         context.job = Some(id);
+        if let Some(helper) = &self.helper {
+            let starter = match self.origin {
+                Origin::Turn(_) => None,
+                Origin::Tree(_) => self.job,
+            };
+            helper.notes.lock().started_job(id, starter);
+        }
         context.recording = run.file.clone().map_or(Recording::None, Recording::Job);
         if let Some((calls, _)) = &mut context.calls {
             calls.freeze_for_job(id, Arc::clone(&run.tally));
@@ -2749,6 +2756,12 @@ impl JobControl for JobContext {
         ids: &[JobId],
         keep_waiting: &dyn Fn() -> bool,
     ) -> Vec<Result<JobWait, JobRefusal>> {
+        if let Some((calls, _)) = &self.calls
+            && let Origin::Turn(_) = self.origin
+            && let Some(parent) = calls.parent
+        {
+            calls.live.histories.wait_for_jobs(parent, ids);
+        }
         let results = self
             .jobs
             .wait_in(&self.owner, ids, keep_waiting, &self.recording);

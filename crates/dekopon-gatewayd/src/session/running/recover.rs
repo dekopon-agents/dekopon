@@ -274,6 +274,23 @@ impl Cut {
         UNIX_EPOCH + Duration::from_millis(self.opening.began_ms)
     }
 
+    fn received_at(&self) -> SystemTime {
+        self.opening.received_at.unwrap_or_else(|| self.began())
+    }
+
+    fn bid(&self) -> Bid {
+        let time = BidTime::Recovered {
+            at: self.received_at(),
+            restored: tokio::time::Instant::now(),
+        };
+        match self.opening.may_follow {
+            MayFollow::Unasked => Bid::Nothing,
+            MayFollow::WhenAsked => Bid::Request(time),
+            MayFollow::AfterAnswer => Bid::Tag(time),
+            MayFollow::Stopped => Bid::Stopped,
+        }
+    }
+
     fn note(&self, now: SystemTime) -> String {
         let how = match &self.shown {
             Shown::Nothing => "before you answered.",
@@ -468,8 +485,7 @@ impl Start<'_> {
                         &anchor.agent,
                         &anchor.conversation,
                     );
-                    let asked = cut.opening.received_at.unwrap_or_else(|| cut.began());
-                    if stops.covering(&key, asked).is_some() {
+                    if stops.covering(&key, cut.received_at()).is_some() {
                         cut.take(Line::MayFollow(MayFollow::Stopped));
                     }
                 }
@@ -577,7 +593,7 @@ impl Start<'_> {
                         agent: anchor.agent().clone(),
                         at: self.now,
                         asked: cut.opening.asked,
-                        may_follow: cut.opening.may_follow,
+                        bid: cut.bid(),
                         file: Arc::new(turns.defer(file)),
                         jobs: None,
                         owes_line: cut.opening.asked && cut.told.is_none(),
@@ -861,7 +877,7 @@ impl Start<'_> {
             };
             let by = Inviter::Agent {
                 expected: None,
-                asked_at: None,
+                asked_at: cut.bid().asked_at(),
             };
             if let Ok(follow) = table.invite(key, home, route.path.clone(), by) {
                 follow.write();

@@ -10,11 +10,11 @@ use tracing::Span;
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
     transport::{
-        AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, LivenessTarget,
-        MessageId, MessageRef, OutboundReply, PostFate, RateLimitRetry, ReplyTarget, SteerAck,
-        StreamLimits, StreamedText, TextStream, TextUnit, TransportError, TransportEvent,
-        TransportIdentity, TypingLease, asset_buffer, bound_inbound, credential_client,
-        floor_boundary,
+        AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, InputRefusal,
+        LivenessTarget, MessageId, MessageRef, OutboundReply, PostFate, RateLimitRetry,
+        ReplyTarget, SteerAck, StreamLimits, StreamedText, TextStream, TextUnit, TransportError,
+        TransportEvent, TransportIdentity, TypingLease, asset_buffer, bound_inbound,
+        credential_client, floor_boundary,
         limits::telegram::{
             ATTACHMENTS_PER_REPLY, MAX_MEDIA_CAPTION_CHARS, MAX_MESSAGE_CHARS, MAX_STREAM_CHARS,
         },
@@ -83,20 +83,27 @@ impl TelegramTransport {
         self.poll().await
     }
 
+    async fn read(&self, url: String) -> Result<Value, TransportError> {
+        let response = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(super::request_failed)?;
+        // Telegram answers 401 to a revoked token and 404 to a malformed one.
+        if matches!(response.status().as_u16(), 401 | 404) {
+            return Err(super::recovery::login_refused(response, "error_code").await);
+        }
+        decode(response).await
+    }
+
     async fn poll(&mut self) -> Result<(), TransportError> {
         let url = format!(
             "{}?timeout={POLL_SECONDS}&offset={}",
             self.driver.url("getUpdates"),
             self.offset
         );
-        let body = decode(
-            self.http
-                .get(url)
-                .send()
-                .await
-                .map_err(super::request_failed)?,
-        )
-        .await?;
+        let body = self.read(url).await?;
         let updates = body["result"]
             .as_array()
             .ok_or(TransportError::Response)?
@@ -119,10 +126,6 @@ impl TelegramTransport {
         Ok(())
     }
 
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "reshaped by the unit that next rewrites this"
-    )]
     fn routable(
         &self,
         message: &Value,
@@ -135,14 +138,6 @@ impl TelegramTransport {
         ) else {
             return Ok(None);
         };
-        let text = message["text"]
-            .as_str()
-            .or_else(|| message["caption"].as_str())
-            .unwrap_or_default();
-        let assets = Self::pending_assets(message);
-        if text.trim().is_empty() && assets.is_empty() {
-            return Ok(None);
-        }
         if from.get("is_bot").and_then(Value::as_bool) == Some(true) {
             return Ok(None);
         }
@@ -167,9 +162,25 @@ impl TelegramTransport {
             (_, None) => ConversationKind::Channel,
             (_, Some(_)) => ConversationKind::Thread,
         };
+        let text = message["text"]
+            .as_str()
+            .or_else(|| message["caption"].as_str())
+            .unwrap_or_default();
+        let assets = Self::pending_assets(message);
+        let input_refusal = if !text.trim().is_empty() || !assets.is_empty() {
+            None
+        } else if kind == ConversationKind::DirectMessage
+            && (message["sticker"].is_object() || message["poll"].is_object())
+        {
+            Some(InputRefusal::TEXT_OR_PHOTO)
+        } else {
+            return Ok(None);
+        };
         let reply_to = match kind {
             ConversationKind::DirectMessage => None,
-            _ => Some(message_id),
+            ConversationKind::GroupDirectMessage
+            | ConversationKind::Channel
+            | ConversationKind::Thread => Some(message_id),
         };
         let conversation = Conversation {
             kind,
@@ -213,7 +224,7 @@ impl TelegramTransport {
             arrival: None,
             tracking: Default::default(),
             asset_overflow: false,
-            input_refusal: None,
+            input_refusal,
         }))
     }
 
@@ -266,14 +277,7 @@ impl ChatTransport for TelegramTransport {
 
     fn connect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
         Box::pin(async move {
-            let body = decode(
-                self.http
-                    .get(self.driver.url("getMe"))
-                    .send()
-                    .await
-                    .map_err(super::request_failed)?,
-            )
-            .await?;
+            let body = self.read(self.driver.url("getMe")).await?;
             let handle = body["result"]["username"]
                 .as_str()
                 .ok_or(TransportError::Response)?
@@ -286,11 +290,7 @@ impl ChatTransport for TelegramTransport {
     }
 
     fn retryable(&self, error: &TransportError) -> bool {
-        // Telegram answers 401 to a revoked token and 404 to a malformed one.
-        !matches!(
-            error,
-            TransportError::Service { code } if matches!(code.as_str(), "http-401" | "http-404")
-        )
+        !matches!(error, TransportError::LoginRefused { .. })
     }
 
     fn next(&mut self) -> BoxFuture<'_, Result<TransportEvent, TransportError>> {
@@ -1025,10 +1025,8 @@ impl TelegramDriver {
     ) -> Result<Value, TransportError> {
         let mut retry = sending.retry();
         loop {
-            let response = sending
-                .send(request().map_err(super::request_failed)?)
-                .await
-                .map_err(super::request_failed)?;
+            let request = request().map_err(super::request_failed)?;
+            let response = sending.send(request, super::request_failed).await?;
             let status = response.status();
             let header = super::retry_after_header(&response);
             let read = response.bytes().await.map_err(super::request_failed);

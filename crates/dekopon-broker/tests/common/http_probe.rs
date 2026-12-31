@@ -8,7 +8,7 @@ use dekopon_capability::{ExecutionConstraints, HttpConstraints};
 use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, PrincipalId, Subject};
 use dekopon_test_support::provider_fixture;
 
-pub(crate) const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
+const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
 
 const POLICY: &str = r#"
 @id("http-fetch")
@@ -27,23 +27,31 @@ pub(crate) fn principal(name: &str) -> PrincipalId {
     name.parse().expect("valid principal fixture")
 }
 
-pub(crate) async fn invoke_as_caller(
-    broker: &Broker,
-    request: InvocationRequest,
-) -> Result<AssetInvocationResult, BrokerError> {
-    let gateway = AuthenticatedContext::new(
+pub(crate) fn gateway() -> AuthenticatedContext {
+    AuthenticatedContext::new(
         principal("gateway"),
         Actor::Service {
             principal: principal("gateway"),
         },
     )
-    .expect("gateway context binds");
-    let attestation = Attestation::for_subject(
+    .expect("gateway context binds")
+}
+
+pub(crate) fn claim(invocation: &InvocationId) -> Attestation {
+    Attestation::for_subject(
         dekopon_core::AttestedSubject::one(SUBJECT.parse::<Subject>().expect("canonical subject"))
             .expect("one-form subject"),
         "provider-test".parse::<AgentId>().expect("valid agent"),
     )
-    .bound_to(request.id.clone());
+    .bound_to(invocation.clone())
+}
+
+pub(crate) async fn invoke_as_caller(
+    broker: &Broker,
+    request: InvocationRequest,
+) -> Result<AssetInvocationResult, BrokerError> {
+    let gateway = gateway();
+    let attestation = claim(&request.id);
     let (host, mut stdout) = std::os::unix::net::UnixStream::pair().expect("test stdout pipe");
     let capture = std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -106,13 +114,7 @@ fn loopback_constraints(authority: &str) -> ExecutionConstraints {
     }
 }
 
-pub(crate) async fn http_probe_broker(authority: &str) -> Broker {
-    let registry = BrokerProviderRegistry::load(
-        [provider_fixture("http-probe-provider.wasm")],
-        BrokerHostLimits::default(),
-    )
-    .await
-    .expect("provider");
+pub(crate) fn policy() -> PolicyEngine {
     let world = PolicyWorld::new(
         [principal("caller")],
         [(
@@ -121,21 +123,39 @@ pub(crate) async fn http_probe_broker(authority: &str) -> Broker {
         )],
     )
     .expect("world");
+    PolicyEngine::new(POLICY, &world).expect("policy")
+}
+
+pub(crate) fn loopback_catalog(authority: &str) -> ConstraintCatalog {
+    ConstraintCatalog::new([(
+        "http-probe.fetch".parse().expect("capability"),
+        ConstraintSet {
+            egress_profile: None,
+            provider: "http-probe".parse().expect("provider"),
+            constraints: loopback_constraints(authority),
+        },
+    )])
+    .expect("catalog")
+}
+
+pub(crate) fn identities() -> IdentityDirectory {
+    IdentityDirectory::new([(SUBJECT.parse().expect("subject"), principal("caller"))])
+        .expect("directory")
+}
+
+pub(crate) async fn http_probe_broker(authority: &str) -> Broker {
+    let registry = BrokerProviderRegistry::load(
+        [provider_fixture("http-probe-provider.wasm")],
+        BrokerHostLimits::default(),
+    )
+    .await
+    .expect("provider");
     Broker::new(
         registry,
         principal("broker-test"),
-        PolicyEngine::new(POLICY, &world).expect("policy"),
-        ConstraintCatalog::new([(
-            "http-probe.fetch".parse().expect("capability"),
-            ConstraintSet {
-                egress_profile: None,
-                provider: "http-probe".parse().expect("provider"),
-                constraints: loopback_constraints(authority),
-            },
-        )])
-        .expect("catalog"),
-        IdentityDirectory::new([(SUBJECT.parse().expect("subject"), principal("caller"))])
-            .expect("directory"),
+        policy(),
+        loopback_catalog(authority),
+        identities(),
         BrokerLimits::default(),
     )
     .expect("broker")

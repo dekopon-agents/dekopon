@@ -15,10 +15,8 @@ use dekopon_broker_host::{
     BrokerHostError, BrokerHostLimits, BrokerHostOptions, BrokerProviderRegistry,
     CommandRunOutcome, CompiledCacheMode,
 };
-use dekopon_capability::{
-    AuthorizedInvocation, ExecutionConstraints, ProposedInvocation, broker::AuthorizationGate,
-};
-use dekopon_core::{Actor, AgentId, CallUsage, CapabilityId, InvocationId, TraceId};
+use dekopon_capability::{AuthorizedInvocation, ExecutionConstraints};
+use dekopon_core::{CallUsage, CapabilityId};
 use dekopon_test_support::{CaptureLayer, provider_fixture};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -86,7 +84,7 @@ fn assert_one_store_each(capture: &CaptureLayer, name: &str, count: usize) {
 }
 
 fn authorized(provider: &str, capability: CapabilityId, input: Value) -> AuthorizedInvocation {
-    authorized_with(
+    fixture::authorized_for(
         provider,
         capability,
         input,
@@ -98,36 +96,6 @@ fn authorized(provider: &str, capability: CapabilityId, input: Value) -> Authori
             secret_use: None,
         },
     )
-}
-
-fn authorized_with(
-    provider: &str,
-    capability: CapabilityId,
-    input: Value,
-    constraints: ExecutionConstraints,
-) -> AuthorizedInvocation {
-    let proposal = ProposedInvocation::new(
-        "invoke-test"
-            .parse::<InvocationId>()
-            .expect("valid invocation fixture"),
-        capability,
-        Actor::Agent {
-            agent: "provider-test"
-                .parse::<AgentId>()
-                .expect("valid agent fixture"),
-        },
-        "0000000000000000000000000000f1c7"
-            .parse::<TraceId>()
-            .expect("valid trace fixture"),
-        input,
-    );
-    AuthorizationGate::new()
-        .authorize(
-            proposal,
-            provider.parse().expect("valid provider fixture"),
-            constraints,
-        )
-        .expect("test broker authorizes bounded fixture")
 }
 
 fn probe() -> PathBuf {
@@ -1177,7 +1145,7 @@ async fn a_request_the_deadline_abandons_is_marked_and_the_answered_one_is_not()
     capture.clear();
     let failure = registry
         .invoke(
-            authorized_with(
+            fixture::authorized_for(
                 "http-probe",
                 "http-probe.conditional-write".parse().unwrap(),
                 json!({"uri": format!("http://{authority}/resource")}),

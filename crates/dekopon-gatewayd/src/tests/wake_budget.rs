@@ -516,7 +516,10 @@ fn empty_budget(room: &mut Room) -> impl FnOnce() + use<> {
 fn due_watch(room: &Room) -> Offered {
     let mut due = room.store.take_due(SystemTime::now() + DAY / 2).unwrap();
     assert_eq!(due.fired.len(), 1);
-    let watch = due.fired.remove(0);
+    offer_watch(due.fired.remove(0))
+}
+
+fn offer_watch(watch: Delivery) -> Offered {
     (watch.fired.into_inbound(), Some(watch.ticket))
 }
 
@@ -646,7 +649,8 @@ async fn an_unsaved_watch_admission_never_sends_or_charges_the_request() {
             durable.deny_writes_for_test(true);
             Ok(RowId(1))
         }),
-        settled: Box::new(move |_, _, tokens| recorded.lock().push(tokens)),
+        reload: Box::new(|_| panic!("unexpected reload")),
+        settled: Box::new(move |settlement| recorded.lock().push(settlement.finish().2)),
     });
     Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(metering);
     run_together(&room, vec![watch]).await;
@@ -774,16 +778,139 @@ async fn end_jobs(room: &Room, scripts: &[&str]) -> Vec<Offered> {
 }
 
 fn due_jobs(store: &WakeStore) -> Vec<Offered> {
-    let due = store.take_due(SystemTime::now()).unwrap().jobs;
-    due.into_iter()
-        .map(|notice| {
-            let crate::wake::JobReport::Finished(job) = notice.report else {
-                panic!("the job ended in this process");
-            };
-            let late = crate::wake::late_note(Some(notice.due), SystemTime::now());
-            (job.message(&late), Some(notice.ticket))
-        })
+    store
+        .take_due(SystemTime::now())
+        .unwrap()
+        .jobs
+        .into_iter()
+        .map(offer_job)
         .collect()
+}
+
+fn offer_job(notice: crate::wake::JobNotice) -> Offered {
+    let crate::wake::JobReport::Finished(job) = notice.report else {
+        panic!("expected a file-backed report");
+    };
+    let late = crate::wake::late_note(Some(notice.due), SystemTime::now());
+    (job.message(&late), Some(notice.ticket))
+}
+
+fn reopen(previous: Room, models: &Arc<ModelScript>) -> Room {
+    let directory = previous.into_directory();
+    room(socket(directory.path()), directory, models)
+}
+
+async fn recovered_pair(models: &Arc<ModelScript>, interrupt_second: bool) -> (Room, Offered) {
+    let (previous, _) = room_with([]);
+    let inbound = previous.ends("make one");
+    let second = previous.starts_for(&inbound, "make two");
+    if interrupt_second {
+        previous.runner.jobs.seal();
+    }
+    drop(second);
+    let room = reopen(previous, models);
+    let mut reports = room.recover_jobs().await;
+    assert_eq!(reports.len(), 1);
+    (room, offer_job(reports.remove(0)))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovered_jobs_get_one_terminal_refusal_even_when_the_post_needs_a_restart() {
+    let too_big = refusal(Retry::Never).for_waiting_work().to_string();
+    for (interrupted, rejected, second) in [
+        (false, false, "Job 2 ended."),
+        (true, false, "The restart interrupted job 2."),
+        (true, true, "The restart interrupted job 2."),
+    ] {
+        let models = ModelScript::results([refused(Retry::Never)]);
+        let (mut room, report) = recovered_pair(&models, interrupted).await;
+        let line = format!("Job 1 ended. {second}\n\n{too_big}");
+        if rejected {
+            room.chat.refusals.store(1, Ordering::SeqCst);
+        }
+        run_together(&room, vec![report]).await;
+        assert_eq!(models.requests(), 1);
+        if rejected {
+            assert!(room.chat.posted().is_empty());
+            assert_eq!(room.owed_jobs(), 2);
+            room = reopen(room, &models);
+            let serving = room.serve().await;
+            room.posted_once_and_settled(&[&line]).await;
+            serving.stop().await;
+        }
+        assert_eq!(room.chat.posted(), [line]);
+        assert_eq!(models.requests(), 1);
+        assert_eq!(room.owed_jobs(), 0);
+        assert!(reopen(room, &models).recover_jobs().await.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_line_before_restart_only_covers_the_jobs_it_named() {
+    let now = Retry::After(Duration::ZERO);
+    let (previous, models) = room_with([refused(now), refused(now), refused(now)]);
+    let first = end_jobs(&previous, &["make one"]).await;
+    let second = previous.starts_for(&wakes::slack_message("start it"), "make two");
+    run_together(&previous, first).await;
+    let reason = format!("{} I'll look at it then.", refusal(now));
+    assert_eq!(
+        previous.chat.posted(),
+        [format!("Job 1 ended.\n\n{reason}")]
+    );
+    let due = previous.store.take_due(SystemTime::now()).unwrap().jobs[0].due;
+    previous.runner.jobs.seal();
+    drop(second);
+
+    let room = reopen(previous, &models);
+    let mut reports = room.recover_jobs().await;
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].due.time(), due.time());
+    run_together(&room, vec![offer_job(reports.remove(0))]).await;
+    let line = format!("Job 1 ended. The restart interrupted job 2.\n\n{reason}");
+    assert_eq!(room.chat.posted(), [line]);
+
+    let room = reopen(room, &models);
+    let reports = room.recover_jobs().await;
+    run_together(&room, reports.into_iter().map(offer_job).collect()).await;
+    assert_eq!(models.requests(), 3);
+    assert!(room.chat.posted().is_empty());
+    assert_eq!(room.owed_jobs(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovered_jobs_wait_together_and_only_name_outstanding_jobs() {
+    let now = Retry::After(Duration::ZERO);
+    for collect in [false, true] {
+        let models = ModelScript::results([refused(now), Ok(answer("read"))]);
+        let (room, report) = recovered_pair(&models, true).await;
+        let first = if collect {
+            let owner = crate::jobs::JobOwner::of(&report.0);
+            let waited = room.runner.jobs.wait(&owner, &[JobId::new(1)], &|| true);
+            assert!(waited[0].is_ok());
+            ""
+        } else {
+            "Job 1 ended. "
+        };
+        run_together(&room, vec![report]).await;
+        let line = format!(
+            "{first}The restart interrupted job 2.\n\n{} I'll look at it then.",
+            refusal(now)
+        );
+        assert_eq!(room.chat.posted(), [line.as_str()]);
+        assert_eq!(room.owed_jobs(), if collect { 1 } else { 2 });
+        run_together(&room, due_jobs(&room.store)).await;
+        assert_eq!(room.chat.posted(), [line.as_str(), "read"]);
+        assert_eq!(models.requests(), 2);
+        let late = request(&models, 1);
+        assert!(late.contains(LATE), "{late}");
+        assert_eq!(
+            late.contains("job 1, ended before that"),
+            !collect,
+            "{late}"
+        );
+        assert!(late.contains("job 2, cut after"), "{late}");
+        assert_eq!(room.owed_jobs(), 0);
+    }
 }
 
 #[tokio::test]
@@ -941,6 +1068,88 @@ async fn a_wait_shorter_than_the_delay_after_a_failed_offer_ends_when_the_budget
         assert!(next >= before + wait && next <= SystemTime::now() + wait);
         let due = store.take_due(SystemTime::now() + wait).unwrap();
         assert_eq!(due.fired.len() + due.jobs.len(), count);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_the_last_news_releases_the_paired_job_to_the_subscriber() {
+    use dekopon_core::github::GithubLink;
+
+    for (remove, queued) in [
+        (None, false),
+        (Some(18), false),
+        (Some(17), false),
+        (Some(17), true),
+    ] {
+        let (mut room, models) = room_with([Ok(answer("Built.")), Ok(answer("Checked."))]);
+        let refill = empty_budget(&mut room);
+        let pull = |number| subscriptions::subscription_target("acme/widget", number);
+        let mut watch = subscriptions::request(pull(17), "watch".into());
+        watch.links.push(GithubLink::Pull(pull(18)));
+        let now = SystemTime::now();
+        room.store.subscribe(anchor(), watch, now, DAY).unwrap();
+        room.store
+            .hear(&subscriptions::finished(1, 1), now)
+            .unwrap();
+        let later = now + Duration::from_secs(2 * 3_600);
+        let waiting = room.store.take_due(now).unwrap().fired.remove(0);
+        let id = waiting.fired.id();
+        let (subscriber, ticket) = end_jobs(&room, &["subscriber-build"]).await.remove(0);
+        room.store.pair_cut_wake(id, ticket).unwrap();
+        run_together(&room, vec![offer_watch(waiting)]).await;
+        assert_eq!(models.requests(), 0);
+        assert_eq!(room.store.paired_jobs().len(), 1);
+
+        let queued = queued.then(|| room.store.take_due(later).unwrap().fired.remove(0));
+        let link = remove.map(|number| GithubLink::Pull(pull(number)));
+        room.store
+            .cancel_subscription(&anchor(), None, id, link.as_ref())
+            .unwrap();
+        refill();
+        if let Some(waiting) = queued {
+            run_together(&room, vec![offer_watch(waiting)]).await;
+            assert_eq!(models.requests(), 0);
+        }
+        assert!(room.store.next_at().unwrap() <= later);
+        let mut due = room.store.take_due(later).unwrap();
+        let paired = remove == Some(18);
+        assert_eq!(room.store.paired_jobs().len(), usize::from(paired));
+        assert_eq!(due.fired.len(), usize::from(paired));
+        assert_eq!(due.jobs.len(), usize::from(!paired));
+        let offered = if paired {
+            offer_watch(due.fired.remove(0))
+        } else {
+            offer_job(due.jobs.remove(0))
+        };
+        assert_eq!(offered.0.subject, subscriber.subject);
+        assert_eq!(offered.0.conversation, subscriber.conversation);
+        assert_eq!(offered.0.reply, subscriber.reply);
+        run_together(&room, vec![offered]).await;
+        assert_eq!(models.requests(), 1);
+        let prompt = request(&models, 0);
+        assert_eq!(prompt.matches("subscriber-build").count(), 1, "{prompt}");
+        assert_eq!(prompt.contains("#1 finished"), paired, "{prompt}");
+        assert_eq!(
+            room.chat.posted().iter().filter(|s| *s == "Built.").count(),
+            1
+        );
+        assert_eq!(room.owed_jobs(), 0);
+        let again = room.store.take_due(later).unwrap();
+        assert!(again.jobs.is_empty() && again.fired.is_empty());
+
+        if remove == Some(17) {
+            let mut fresh = subscriptions::finished(2, 1);
+            fresh.numbers = vec![pull(18).number];
+            room.store.hear(&fresh, later).unwrap();
+            run_together(&room, vec![due_watch(&room)]).await;
+            assert_eq!(models.requests(), 2);
+            let prompt = request(&models, 1);
+            assert!(prompt.contains("#2 finished"), "{prompt}");
+            assert!(
+                !prompt.contains("#1 finished") && !prompt.contains("subscriber-build"),
+                "{prompt}"
+            );
+        }
     }
 }
 
@@ -1119,7 +1328,10 @@ fn quote_budget(room: &mut Room, limit: u64, admitted: impl Fn(Tokens) + Send + 
             admitted(call.estimate);
             Ok(RowId(1))
         }),
-        settled: Box::new(|_, _, _| {}),
+        reload: Box::new(|_| panic!("unexpected reload")),
+        settled: Box::new(|settlement| {
+            let _settled = settlement.finish();
+        }),
     });
     Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(metering);
 }

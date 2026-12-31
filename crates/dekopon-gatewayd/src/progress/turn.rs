@@ -144,9 +144,12 @@ pub(super) async fn run(
             }
             Ended::Cancelled => {
                 let terminal = turn.answer.stopped();
-                let delivery = turn.deliver(terminal).await;
+                let mut delivery = turn.deliver(terminal).await;
                 if delivery.accepted() {
-                    let answered = chat.accepted.lock().as_deref().map(crate::summary::excerpt);
+                    let answered = delivery
+                        .retained_excerpt
+                        .take()
+                        .or_else(|| chat.accepted.lock().as_deref().map(crate::summary::excerpt));
                     tally.reply(answered, &delivery);
                     crate::session::reply_delivered(crate::session::MessageOutcome::Cancelled);
                 }
