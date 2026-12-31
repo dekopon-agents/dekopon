@@ -3114,13 +3114,14 @@ async fn a_running_chat_hears_when_a_reload_revokes_its_prompt_permit() {
         "principals": {"alice": {"subjects": [SLACK_SUBJECT]}},
         "capabilities": {"fs": {
             "constraints": {"timeoutMs": 5_000},
-            "capabilities": {"fs.list": {}}
+            "capabilities": {"fs.list": {}, "fs.read": {}}
         }}
     });
     write_owner_only(&config, &serde_json::to_vec(&document).unwrap());
-    let list = r#"@id("list") permit(principal, action == Dekopon::Action::"fs.list", resource);"#;
+    let files = r#"@id("list") permit(principal, action == Dekopon::Action::"fs.list", resource);
+        @id("read") permit(principal, action == Dekopon::Action::"fs.read", resource);"#;
     let permitted = format!(
-        r#"{list}
+        r#"{files}
         @id("prompt") permit(principal, action == Dekopon::Action::"agent.prompt", resource);"#
     );
     write_owner_only(&policies, permitted.as_bytes());
@@ -3170,24 +3171,33 @@ async fn a_running_chat_hears_when_a_reload_revokes_its_prompt_permit() {
 
     assert_eq!(shell("fs ls -l x").await.exit_code, ExitCode::SUCCESS);
     spans.assert_outcome("provider.invoke", "succeeded");
-    reload(list).await;
+    reload(files).await;
     assert!(matches!(
         client.session_surface(Some(claim)).await,
         Err(ClientError::SessionRefused(SessionRefusal::AgentDenied { principal }))
             if principal.as_str() == "alice"
     ));
-    for script in ["fs ls -l x", "ll x", "invented", "fs --help"] {
+    let refusal = "This chat can no longer use this agent. Nothing ran. A different command won't help. Ask the operator to check access.";
+    let message = format!("{refusal}\n");
+    let append = format!(
+        "`>> notes.md` did not run: {refusal}; a name that isn't in the workspace starts empty\n"
+    );
+    for (script, expected) in [
+        ("fs ls -l x", &message),
+        ("ll x", &message),
+        ("invented", &message),
+        ("fs --help", &message),
+        ("echo a b | xargs -n1 ll", &message),
+        ("echo new >> notes.md && cat notes.md", &append),
+    ] {
         spans.clear();
         let result = shell(script).await;
         assert_eq!(result.exit_code, ExitCode::NOT_FOUND, "{script}");
         assert!(result.output.is_empty(), "{script}: {result:?}");
-        assert_eq!(
-            result.stderr,
-            "This chat can no longer use this agent. Nothing ran. A different command won't help. Ask the operator to check access.\n",
-            "{script}"
-        );
+        assert_eq!(&result.stderr, expected, "{script}");
         assert!(spans.find("provider.invoke", &[]).is_none());
         for name in ["broker.command_run", "broker.invocation"] {
+            assert_eq!(spans.statuses(name).len(), 1, "{script}: {name}");
             spans.assert_outcome(name, "refused_by_policy");
         }
     }
