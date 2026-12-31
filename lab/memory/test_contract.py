@@ -173,9 +173,15 @@ fi
 
     def record(self, wall, other_wall=1):
         (self.recorded / "meta.json").write_text(json.dumps(self.meta))
+        (self.recorded / "traces.jsonl").write_text('{"resourceSpans": []}\n')
         with (self.recorded / "latency.csv").open("w", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(["turn", "kind", "conversation", "phase", "wall_ms", "summary_in_flight"])
+            if self.meta["scenario"] == "flood":
+                for turn in range(1, 21):
+                    writer.writerow([turn, "reply", "summary", "main", wall, "no"])
+                self.record_calls(self.flood_results())
+                return
             for turn in range(1, 11):
                 writer.writerow([turn, "reply", "summary", "run", wall, "yes"])
                 writer.writerow([turn, "reply", "none", "run", other_wall, "no"])
@@ -183,8 +189,15 @@ fi
         statuses = {"hang": "hung-client-gone", "fail": "503", "refuse": "refused"}
         call = {"kind": "summary", "tag": {"turn": "summary-1", "sum": behaviour},
                 "status": statuses.get(behaviour, "summary")}
-        (self.recorded / "model-calls.jsonl").write_text(json.dumps(call) + "\n")
-        (self.recorded / "traces.jsonl").write_text('{"resourceSpans": []}\n')
+        self.record_calls([call])
+
+    def record_calls(self, calls):
+        (self.recorded / "model-calls.jsonl").write_text("".join(json.dumps(c) + "\n" for c in calls))
+
+    @staticmethod
+    def flood_results():
+        return [{"kind": "chat", "tag": {"turn": f"summary-{n}"}, "status": "answer-after-tool",
+                 "tool_result_bytes": 32 * 1024} for n in range(1, 21)]
 
     def tamper_verdict(self, change):
         (self.root / "verdict_fault.py").write_text(
@@ -254,6 +267,38 @@ fi
         self.assertEqual(job.returncode, expected, job.stderr)
         self.assertIn(f"| {name} | {label} | {result.returncode} |", summary.read_text())
         self.assertIn(f"| {self.meta['sha']} | separate UIDs |", summary.read_text())
+
+    def test_fake_flood_requires_a_large_tool_result_on_each_turn(self):
+        self.meta["scenario"] = "flood"
+        self.record(1)
+        self.run_lab(0, "lab: pass: every required assertion passed")
+        calls = self.flood_results()
+        ordinary = [{"kind": "chat", "tag": c["tag"], "status": "answer"} for c in calls]
+        for case, rows, detail in (
+            ("ordinary", ordinary, "summary-1: missing tool result"),
+            ("short", calls[:-1] + [dict(calls[-1], tool_result_bytes=73)], "summary-20: 73 B"),
+            ("missing", calls[:-1], "summary-20: missing tool result"),
+            ("duplicate", calls[:-1] + [calls[0]], "summary-20: missing tool result"),
+        ):
+            with self.subTest(case=case):
+                self.record_calls(rows)
+                result = self.run_lab(1, "lab: fail: model received a large tool result on every flood turn")
+                self.assertIn(detail, result.stdout)
+
+    def test_fake_flood_requires_all_twenty_summary_turns(self):
+        self.meta["scenario"] = "flood"
+        self.record(1)
+        latency = self.recorded / "latency.csv"
+        latency.write_text(latency.read_text().replace("20,reply,summary", "19,reply,summary"))
+        result = self.run_lab(4, "lab: missing-evidence: report.py failed")
+        self.assertIn("summary-20", result.stderr)
+
+    def test_real_flood_does_not_require_fake_tool_measurements(self):
+        self.meta.update(scenario="flood", profile="real")
+        self.record(1)
+        self.record_calls([])
+        self.run_lab(0, "lab: pass: every required assertion passed", "--profile", "real",
+                     OPENROUTER_API_KEY="placeholder")
 
     def test_lost_reply_fails_the_required_run_and_job(self):
         for scenario in ("baseline", "flood"):

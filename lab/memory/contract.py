@@ -31,7 +31,7 @@ def verdict_exit(run, scenario):
         raise ValueError("verdict scenario does not match the run")
     if verdict["label"] != report.LABELS[scenario]:
         raise ValueError("invalid verdict label")
-    requirements = report.assertion_requirements(scenario)
+    requirements = report.assertion_requirements(meta)
     outcome = verdict["outcome"]
     if outcome not in {"pass", "fail", "not-applicable", "exploratory"} or not verdict["reason"]:
         raise ValueError("invalid verdict outcome")
