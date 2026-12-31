@@ -765,6 +765,12 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
         ends("{ echo warning >&2; echo done >> log; } 2>>log; cat log", "warning\ndone", 0),
         ends("{ echo warning >&2; echo done > log; } 2>log; cat log", "done", 0),
     ]),
+    ("a_loop_at_the_end_of_a_pipeline_sees_its_error_log_between_commands", &[
+        ends(r"{ printf 'x\n' | while read x; do echo bad >&2; cat log > snapshot; done; } 2>log; cat snapshot; echo ---; cat log", "bad\n---\nbad", 0),
+        ends(r"{ printf 'x\n' | while read x; do echo bad >&2; echo done > log; done; } 2>log; cat log", "done", 0),
+        ends(r#"echo old > log; f() { printf 'x\ny\n' | while read x; do echo "$x" >&2; cat log; echo ---; done; }; f 2>>log; cat log"#, "old\nx\n---\nold\nx\ny\n---\nold\nx\ny", 0),
+        ends(r"printf 'x\n' | while read x; do echo bad >&2; cat log > snapshot; done 2>log; cat snapshot; echo ---; cat log", "bad\n---\nbad", 0),
+    ]),
     ("two_to_one_leaves_a_quiet_command_s_value_and_its_type_alone", &[
         prints("echo hi 2>&1", "hi"),
         prints("probe object --a 1 2>&1 | jq -r .a", "1"),
