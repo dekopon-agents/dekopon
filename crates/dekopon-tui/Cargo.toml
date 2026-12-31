@@ -40,7 +40,7 @@ serde_json.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
 # The same version as brokerd's spawn test.
-wat = "=1.262.0"
+wat = "=1.264.0"
 
 [lints]
 workspace = true
