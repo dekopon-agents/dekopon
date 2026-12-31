@@ -566,6 +566,36 @@ fn crossing_photo_is_named_but_prior_images_stay_in_the_model_request() {
 }
 
 #[test]
+fn opening_fetch_limit_advice_uses_the_room_number_before_capture() {
+    let assets = FixedAssets(vec![text_asset("x")]);
+    let model = ScriptedModel::new([asset_call(1), answer("done")]);
+    let mut replays = super::FetchReplays::default();
+    let cap = 220;
+    let (result, captured) = run_prompt_session(
+        &model,
+        &RecordingRuntime::new(0),
+        SessionInputs::new("read", limits(2, 2))
+            .with_native_asset_bytes(dekopon_core::asset::MAX_DECODED_INVOCATION_BYTES)
+            .with_capture_cap(cap)
+            .with_assets(&assets)
+            .with_fetch_replays(&mut replays),
+        &[],
+    );
+    result.unwrap();
+    let mut captured = captured.unwrap();
+    let strategy = Default::default();
+    replays.renumber(&mut captured, &[(1, 1001)].into(), cap, &strategy);
+    let result = &exchanges(&captured)[0].result;
+    assert_eq!(result.outcome, Outcome::Refused);
+    let expected = super::model_asset_limit_note(1001, 1, 0);
+    assert!(expected.len() > cap);
+    assert_eq!(
+        result.text.text(),
+        dekopon_shell::context_slice(&strategy, &expected, cap)
+    );
+}
+
+#[test]
 fn a_textual_asset_within_the_bound_reaches_the_model_verbatim() {
     let model = ScriptedModel::new([asset_call(1), answer("It is a log line.")]);
     let runtime = RecordingRuntime::new(0);

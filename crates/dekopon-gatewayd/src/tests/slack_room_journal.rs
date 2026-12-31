@@ -3986,31 +3986,38 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
 }
 
 fn replayed_fetch(models: &ModelScript, request: usize) -> Value {
-    let prompts = models.prompts.lock();
-    let arguments = prompts[request]
+    let [call]: [Value; 1] = replayed_fetches(models, request).try_into().unwrap();
+    call
+}
+
+fn replayed_fetches(models: &ModelScript, request: usize) -> Vec<Value> {
+    models.prompts.lock()[request]
         .iter()
-        .find_map(|message| {
+        .filter_map(|message| {
             if let ModelMessage::Journal {
                 message: dekopon_model::replay::ReplayMessage::Assistant { calls, .. },
             } = message
             {
-                calls
-                    .iter()
-                    .find(|call| call.name == "fetch_chat_asset")
-                    .map(|call| text_of(&call.arguments))
+                Some(calls)
             } else {
                 None
             }
         })
-        .unwrap();
-    serde_json::from_str(&arguments).unwrap()
+        .flatten()
+        .filter(|call| call.name == "fetch_chat_asset")
+        .map(|call| serde_json::from_str(&text_of(&call.arguments)).unwrap())
+        .collect()
 }
 
-async fn replay_opening_fetch(
-    mime: &str,
-    bytes: &'static [u8],
+async fn opening_room(
     route: crate::routes::BoundRoute,
-) -> (Value, String) {
+    mut turns: Vec<AssistantTurn>,
+) -> SharedRoom {
+    turns.extend([
+        script_call("follow stay"),
+        answer("following"),
+        answer("again"),
+    ]);
     let mut room = SharedRoom::new(
         route,
         vec![
@@ -4029,23 +4036,151 @@ async fn replay_opening_fetch(
             )),
             bob(),
         ],
-        vec![
-            tool_call("opening", "fetch_chat_asset", json!({"id":"chat-asset:1"})),
-            script_call("follow stay"),
-            answer("following"),
-            answer("again"),
-        ],
+        turns,
     )
     .await;
     follow_nobody_yet(&mut room.runner);
-    room.serve(Uploads::new(&[("upload", bytes)]));
-    let mut first = said("u1", ROOT, ROOT, "look");
+    room
+}
+
+async fn follow_and_ask_again(room: &SharedRoom, mut first: InboundMessage) {
     first.conversation.kind = ConversationKind::Thread;
-    first.assets = vec![pending("upload", mime, bytes.len() as u64)];
     room.turn(first).await;
+    ask_again(room).await;
+}
+
+async fn ask_again(room: &SharedRoom) {
     let mut next = said("u2", "1700000000.000002", ROOT, "again");
     next.conversation.kind = ConversationKind::Thread;
     room.turn(next).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_preview_fetches_stay_out_of_another_speakers_replay() {
+    const PRIVATE: &[u8] = b"private preview contents";
+    for late in [false, true] {
+        let id = if late { 1 } else { 2 };
+        let mut room = opening_room(
+            private_image_route("dev"),
+            vec![fetch_asset_call(id), fetch_asset_call(id + 1)],
+        )
+        .await;
+        room.serve(Uploads::new(&[
+            ("private.txt", PRIVATE),
+            ("private.png", PHOTO),
+        ]));
+        let files = vec![
+            pending("private.txt", "text/plain", PRIVATE.len() as u64),
+            pending("private.png", "image/png", PHOTO.len() as u64),
+        ];
+        if late {
+            let mut first = said("u1", ROOT, ROOT, "look");
+            first.conversation.kind = ConversationKind::Thread;
+            let mut preview = first.clone();
+            preview.text = "private preview".into();
+            preview.assets = files;
+            let session = run_session(
+                Arc::clone(&room.runner),
+                room.route.clone(),
+                first,
+                Arc::clone(&room.driver) as Arc<dyn ChatDriver>,
+            );
+            room.runner.gate.enrich(Box::new(preview)).unwrap();
+            session.await;
+            ask_again(&room).await;
+        } else {
+            let mut first = quoting_post("u1", ROOT, ROOT, "look");
+            first.slack_room_text = Some(crate::transport::SlackRoomText::WithPreview {
+                authored: "look".into(),
+                uploads: 1,
+            });
+            first.assets = vec![pending("direct.png", "image/png", PHOTO.len() as u64)];
+            first.assets.extend(files);
+            follow_and_ask_again(&room, first).await;
+        }
+        assert_eq!(tool_message(&room.models, 1).as_bytes(), PRIVATE);
+        assert_picture(&room.models, 2, id + 1, PHOTO);
+        let prompt = room.models.prompt(4);
+        assert_eq!(listed(&prompt), if late { vec![] } else { vec![1001] });
+        assert!(joined(&prompt).contains("following"));
+        assert!(!joined(&prompt).contains("private preview contents"));
+        assert!(!joined(&prompt).contains(&dekopon_model::model::history::refetch_notice(id + 1)));
+        assert!(replayed_fetches(&room.models, 4).is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_fetch_refusal_and_retry_each_use_the_room_number_before_capture() {
+    struct Retry(AtomicUsize);
+    impl AssetFetcher for Retry {
+        fn fetch(
+            &self,
+            _: &AssetSourceRef,
+            _: u64,
+        ) -> BoxFuture<'_, Result<Vec<u8>, TransportError>> {
+            let attempt = self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if attempt == 0 {
+                    Err(TransportError::Closed)
+                } else {
+                    Ok(PHOTO.to_vec())
+                }
+            })
+        }
+    }
+    let mut route = private_image_route("dev");
+    let cap = 40;
+    route.memory_knobs.as_mut().unwrap().capture_max_item_bytes = cap;
+    let mut room = opening_room(route, vec![fetch_asset_call(1), fetch_asset_call(1)]).await;
+    room.serve(Arc::new(Retry(AtomicUsize::new(0))));
+    follow_and_ask_again(&room, upload("u1", ROOT, ROOT, "photo.png")).await;
+    let refusal = tool_message(&room.models, 1);
+    assert!(
+        refusal.starts_with("chat-asset:1 could not be read"),
+        "{refusal}"
+    );
+    assert_picture(&room.models, 2, 1, PHOTO);
+    let prompt = room.models.prompt(4);
+    assert_eq!(listed(&prompt), [1001]);
+    assert_eq!(
+        replayed_fetches(&room.models, 4),
+        [json!({"id":1001}), json!({"id":1001})]
+    );
+    let results: Vec<_> = prompt
+        .iter()
+        .filter(|(role, _)| role == "tool")
+        .map(|(_, text)| text.as_str())
+        .collect();
+    let shorten =
+        |text: &str| dekopon_shell::context_slice(&room.route.tool_output, text, cap as usize);
+    assert_eq!(
+        results[0],
+        shorten("chat-asset:1001 could not be read (closed).")
+    );
+    assert_eq!(
+        results[1],
+        shorten(&dekopon_model::model::history::refetch_notice(1001))
+    );
+}
+
+async fn replay_opening_fetch(
+    mime: &str,
+    bytes: &'static [u8],
+    route: crate::routes::BoundRoute,
+) -> (Value, String) {
+    let mut room = opening_room(
+        route,
+        vec![tool_call(
+            "opening",
+            "fetch_chat_asset",
+            json!({"id":"chat-asset:1"}),
+        )],
+    )
+    .await;
+    room.serve(Uploads::new(&[("upload", bytes)]));
+    let mut first = said("u1", ROOT, ROOT, "look");
+    first.assets = vec![pending("upload", mime, bytes.len() as u64)];
+    follow_and_ask_again(&room, first).await;
     let prompt = room.models.prompt(3);
     assert_eq!(listed(&prompt), [1001]);
     let result = prompt
