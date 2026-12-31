@@ -9,7 +9,7 @@ use super::*;
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String")]
-struct Model(String);
+pub(super) struct Model(String);
 
 impl TryFrom<String> for Model {
     type Error = ControlError;

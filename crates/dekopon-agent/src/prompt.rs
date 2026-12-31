@@ -638,6 +638,15 @@ impl HelperRequest {
         }
     }
 
+    pub fn switch_model(&mut self, model: dekopon_model::model::ModelKey) {
+        self.model = model;
+        for message in &mut self.messages {
+            if let ModelMessage::Assistant { turn } = message {
+                turn.clear_continuation();
+            }
+        }
+    }
+
     pub fn interrupted(&mut self, waiting: Vec<SubagentHandle>) {
         let waiting = recovery_directions(waiting);
         let answered = self

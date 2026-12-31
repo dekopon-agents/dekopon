@@ -44,7 +44,7 @@ impl ModelFactory for Models {
     ) -> Result<SharedModel, SessionError> {
         match model.name() {
             "second-model" => self.writer.as_ref(),
-            "local-qwen" => self.reviewer.as_ref(),
+            "local-qwen" | "red" | "blue" => self.reviewer.as_ref(),
             name => panic!("unexpected model {name}"),
         }
         .build_bound(model, runtime, cancel)
@@ -3055,6 +3055,189 @@ const EMPTY_ANSWER: &str = "failed: model returned neither tool calls nor a fina
 
 fn call_warnings(text: &str) -> usize {
     text.lines().filter(|line| *line == NO_CALLS).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_handoff_keeps_the_tool_exchange_across_model_removal_and_restart() {
+    use super::memory::{Router, router_answer, router_reasoned_call, vendor};
+    use crate::children::{Histories, tests::routes_with};
+
+    let directory = temporary();
+    let store = durable_store(directory.path());
+    let red = vendor(vec![
+        router_reasoned_call("lookup-1", "dekopon agent models", "red-only"),
+        router_answer(""),
+    ])
+    .await;
+    let blue = vendor(vec![router_answer("Finished."), router_answer("Checked.")]).await;
+    let mut id = String::new();
+    let mut keys = Vec::new();
+    for (run, name) in ["red", "blue", "blue"].into_iter().enumerate() {
+        let root = temporary();
+        let routes = routes_with(|doc| {
+            let models = &mut doc["models"];
+            if run == 0 {
+                models["red"] = models["local-qwen"].clone();
+                models["red"]["model"] = json!("lookup-9572");
+            }
+            models["blue"] = models["local-qwen"].clone();
+            models["blue"]["model"] = json!("blue-upstream");
+            models["blue"]["endpoint"] = json!(blue.endpoint);
+            models["blue"]["effort"] = json!("low");
+        })
+        .await;
+        let mut policy = asking_policy().replace("/local-qwen", &format!("/{name}"));
+        if run != 0 {
+            policy.push_str(&format!(r#"
+                @id("default-effort") forbid(principal, action == Dekopon::Action::"{ACTION}", resource)
+                    when {{ context has request }}
+                    unless {{ context.request has body
+                        && context.request.body == {{ task: "Read once", input: "" }} }};
+            "#));
+        }
+        let mounted = Mounted::with_policy(root.path(), &policy).await;
+        let writer = Arc::new(Steps::default());
+        let command = match run {
+            0 => "dekopon agent spawn --model red --effort high 'Read once'".to_owned(),
+            1 => format!("dekopon agent message {id} unavailable"),
+            _ => format!("dekopon agent message {id} 'Again.'"),
+        };
+        writer.then(move |_| script_call(&command));
+        if run == 0 {
+            writer.then(|prompt| {
+                let id = failed_helper(&prompt.last().unwrap().1);
+                script_call(&format!("dekopon agent message {id} --model blue denied"))
+            });
+        } else if run == 1 {
+            let command = format!("dekopon agent message {id} --model blue 'Finish.'");
+            writer.then(move |_| script_call(&command));
+        }
+        writer.then(|_| answer("Done."));
+        let models = Arc::new(Models {
+            writer: Arc::new(Arc::clone(&writer)),
+            reviewer: if run == 0 {
+                Arc::new(Router::new(&red))
+            } else {
+                Arc::new(crate::session::ConfiguredModels::default())
+            },
+        });
+        let runner = journaled_runner(mounted.broker.clone(), models, &root.path().join("journal"));
+        let calls = Arc::new(LiveCalls::new(
+            Histories::restore(Arc::clone(&store), SystemTime::now()).unwrap(),
+        ));
+        let mut inbound = message_from(SUBJECT, "Review");
+        inbound.conversation = direct("second");
+        let room = AskingRoom::serve(mounted, runner, routes, calls, inbound);
+        let mut bound = route(&room.routes, "writer");
+        bound.memory = MemoryPolicy::Persistent(window());
+        bound.memory_knobs = Some(knobs(window()));
+        bound.limits.max_steps = 8;
+        bound.limits.max_capability_calls = 8;
+        room.turn(&bound, room.inbound.clone()).await;
+        room.runner.thread_owner.drain().await;
+        let first = writer.last(1);
+        let mut expected = Vec::new();
+        if run == 0 {
+            id = failed_helper(&first).to_owned();
+            assert!(first.contains("· red high · "), "{first}");
+            let refusal = writer.last(2);
+            assert!(
+                refusal.contains("you can't start this subagent's model"),
+                "{refusal}"
+            );
+            expected.extend([("POST", "/v1/subagents/red"), ("GET", SUBAGENTS_PATH)]);
+        }
+        let path = format!("{MESSAGE_PATH}/{id}");
+        if run != 0 {
+            let result = if run == 1 {
+                assert!(first.contains("model red changed or is missing"), "{first}");
+                expected.push(("POST", path.as_str()));
+                writer.last(2)
+            } else {
+                first
+            };
+            let answer = if run == 1 { "Finished." } else { "Checked." };
+            assert!(result.starts_with(answer), "{result}");
+            assert!(
+                result.contains(&format!("[{id} completed · blue low · ")),
+                "{result}"
+            );
+        }
+        expected.push(("POST", &path));
+        room.serving.finish(&expected).await;
+        store
+            .read_helpers(SystemTime::UNIX_EPOCH, |identity, request, _, _| {
+                let saved = serde_json::from_str::<Value>(identity)?;
+                let spawn = &saved["spawn"];
+                assert_eq!(spawn["model"], name);
+                assert_eq!(spawn["run"], run);
+                assert_eq!(request.contains("cipher-red-only"), run == 0);
+                keys.push(spawn["cache_key"].as_str().unwrap().to_owned());
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(keys.len(), run + 1);
+    }
+
+    assert_ne!(keys[0], keys[1]);
+    assert_eq!(keys[1], keys[2]);
+    let original = red.bodies.lock();
+    assert_eq!(original.len(), 2);
+    assert!(original[1].to_string().contains("cipher-red-only"));
+    assert_portable_lookup(&original[1], &blue.bodies.lock(), &keys[1]);
+}
+
+fn assert_portable_lookup(red: &Value, requests: &[Value], cache_key: &str) {
+    assert_eq!(requests.len(), 2);
+    for (i, request) in requests.iter().enumerate() {
+        assert_eq!(request["model"], "blue-upstream");
+        assert_eq!(request["reasoning_effort"], "low");
+        assert_eq!(request["prompt_cache_key"], cache_key);
+        assert!(!request.to_string().contains("red-only"));
+        let messages = request["messages"].as_array().unwrap();
+        let history = messages
+            .iter()
+            .skip_while(|m| m["role"] == "system")
+            .collect::<Vec<_>>();
+        assert_eq!(history.len(), 4 + 2 * i, "{history:?}");
+        assert!(
+            history[0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Read once\n")
+        );
+        let calls = history[1]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["id"], "lookup-1");
+        assert_eq!(calls[0]["function"]["name"], "bash");
+        assert_eq!(
+            serde_json::from_str::<Value>(calls[0]["function"]["arguments"].as_str().unwrap())
+                .unwrap(),
+            json!({"command":"dekopon agent models"})
+        );
+        assert_eq!(history[2]["tool_call_id"], "lookup-1");
+        assert_eq!(
+            history[2]["content"],
+            red["messages"].as_array().unwrap().last().unwrap()["content"]
+        );
+        assert!(
+            history[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("lookup-9572")
+        );
+        assert_eq!(
+            history[3]["content"],
+            "[message from your parent agent]\nFinish."
+        );
+        if i == 1 {
+            assert_eq!(history[4]["content"], "Finished.");
+            assert_eq!(
+                history[5]["content"],
+                "[message from your parent agent]\nAgain."
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

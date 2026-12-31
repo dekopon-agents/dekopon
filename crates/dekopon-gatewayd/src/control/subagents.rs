@@ -33,8 +33,8 @@ use tracing::Instrument as _;
 use crate::{
     calls::ParentCall,
     children::{
-        Assignment, ChildRefusal, Destination, HelperId, LogError, MODEL_NAME_BYTES, ModelFailure,
-        Task, Undelivered, named,
+        Assignment, ChildRefusal, Destination, HelperId, LogError, MODEL_NAME_BYTES, ModelChange,
+        ModelFailure, Task, Undelivered, named,
     },
     config::ModelConfig,
 };
@@ -110,6 +110,8 @@ enum Unlisted {
     Unnamed,
     #[error("invalid spawn capability")]
     Capability(#[from] dekopon_core::IdentifierError),
+    #[error("could not prepare the saved task for the new model: {0}")]
+    Task(#[from] serde_json::Error),
     #[error("the broker could not be asked")]
     Broker(#[from] ClientError),
 }
@@ -210,10 +212,18 @@ pub(super) async fn signed_body(
 #[serde(deny_unknown_fields)]
 struct Message {
     text: String,
+    #[serde(default, deserialize_with = "requested_model")]
+    #[schemars(with = "String")]
+    model: Option<String>,
     #[serde(default)]
     steer: When,
     #[serde(default)]
     assets: Vec<String>,
+}
+
+fn requested_model<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    use serde::Deserialize as _;
+    String::deserialize(value).map(Some)
 }
 
 impl Message {
@@ -332,8 +342,9 @@ enum Unsent {
     Unavailable(HelperId),
     Lookup(HelperId),
     TurnEnded,
-    Unmounted(String, &'static str),
-    Changed(String, &'static str),
+    ModelChanged(ModelChange, String),
+    ModelWhileRunning,
+    InvalidModel,
     Admitted(StatusCode, String),
     Undelivered(Undelivered),
     SteeredHelper,
@@ -360,8 +371,10 @@ impl Unsent {
             Self::Unavailable(_) => "unavailable",
             Self::Lookup(_) => "lookup-failed",
             Self::TurnEnded => "turn-ended",
-            Self::Unmounted(..) => crate::children::UNMOUNTED_MODEL,
-            Self::Changed(..) => "model-changed",
+            Self::ModelChanged(ModelChange::Unmounted(_), _) => crate::children::UNMOUNTED_MODEL,
+            Self::ModelChanged(ModelChange::Changed(_), _) => "model-changed",
+            Self::ModelWhileRunning => "model-while-running",
+            Self::InvalidModel => "invalid-model",
             Self::Undelivered(Undelivered::RunningForOther(_)) => "running-for-other",
             Self::Undelivered(Undelivered::AccessChanged) => "access-changed",
             Self::Undelivered(Undelivered::Mailbox(crate::children::Refused::Finished)) => {
@@ -401,13 +414,21 @@ impl IntoResponse for Unsent {
                 StatusCode::REQUEST_TIMEOUT,
                 "the turn ended before the message was sent".to_owned(),
             ),
-            Self::Unmounted(name, advice) => {
-                text(StatusCode::CONFLICT, unmounted_model(&name, advice))
-            }
-            Self::Changed(name, advice) => text(
+            Self::ModelChanged(change, advice) => text(
                 StatusCode::CONFLICT,
-                format!("model {name} changed or is missing. {advice}"),
+                match change {
+                    ModelChange::Unmounted(name) => unmounted_model(&name, &advice),
+                    ModelChange::Changed(name) => {
+                        format!("model {name} changed or is missing. {advice}")
+                    }
+                },
             ),
+            Self::ModelWhileRunning => usage(
+                "only a finished subagent can switch models. Omit --model or wait until it ends",
+            ),
+            Self::InvalidModel => {
+                usage("use --model with a short model name such as blue, without the vendor")
+            }
             Self::Undelivered(Undelivered::RunningForOther(id)) => text(
                 StatusCode::CONFLICT,
                 dekopon_shell::JobRefusal::RunningForOther(id).to_string(),
@@ -457,7 +478,9 @@ impl IntoResponse for Unsent {
                 StatusCode::REQUEST_TIMEOUT,
                 "file selection interrupted. Try again next turn".to_owned(),
             ),
-            Self::Body => usage(r#"send {"text": string} with an optional boolean "steer""#),
+            Self::Body => usage(
+                r#"send {"text": string} with an optional boolean "steer" or a "model" name for a finished subagent"#,
+            ),
             Self::TooLong => usage("the message is over 8192 bytes as JSON; shorten it"),
             Self::Refused(reason) => refused(&reason),
         }
@@ -665,6 +688,7 @@ impl Sending {
                     .instrument(self.span.clone())
                     .await
             }
+            Target::Parent if message.model.is_some() => Err(Unsent::ModelWhileRunning),
             Target::Parent if !message.assets.is_empty() => Err(Unsent::InvalidAsset),
             Target::Parent => {
                 let landed = self.ask(jobs, message, sent).await?;
@@ -731,6 +755,12 @@ impl Sending {
                 return Err(Unsent::Undelivered(Undelivered::AccessChanged));
             }
             Destination::Live(spawn, owner) => {
+                if message.model.is_some() {
+                    return Err(Unsent::ModelWhileRunning);
+                }
+                spawn
+                    .check_model(&parent)
+                    .map_err(|change| Unsent::ModelChanged(change, advice().to_owned()))?;
                 let arrival = crate::session::FromParent {
                     owner,
                     selection,
@@ -766,12 +796,23 @@ impl Sending {
                 });
             }
             Destination::Ended(spawn) => spawn,
-            Destination::Unmounted(name) => return Err(Unsent::Unmounted(name, advice())),
-            Destination::Changed(name) => return Err(Unsent::Changed(name, advice())),
         };
+        let model = message.model.as_deref().unwrap_or(&spawn.model);
+        if model == spawn.model {
+            spawn
+                .check_model(&parent)
+                .map_err(|change| Unsent::ModelChanged(change, format!(
+                    "Use `dekopon agent message {id} --model NAME 'Finish.'` to continue on another model. {}", advice()
+                )))?;
+        } else if !named(model) {
+            return Err(Unsent::InvalidModel);
+        }
         if let When::Interrupt = message.steer {
             return Err(Unsent::SteeredHelper);
         }
+        let pickup = spawn
+            .pickup(model)
+            .map_err(|error| Unsent::Check(Unlisted::Task(error)))?;
         let check = async {
             let question = Question {
                 client: state.children.client()?,
@@ -782,7 +823,7 @@ impl Sending {
                 invocation: self.scope.invocation.clone(),
                 provider: "gateway-control".parse()?,
             };
-            let request = spawn_request(state, &spawn.model, spawn.body.to_string());
+            let request = spawn_request(state, model, pickup.body().to_owned());
             question
                 .passes(&SPAWN_CAPABILITY.parse()?, &[request])
                 .await
@@ -805,24 +846,16 @@ impl Sending {
             return Err(Unsent::TurnEnded);
         }
         let receipt = sent.map(|sent| ReadReceipt::offered(sent, &self.span));
-        let task =
-            Assignment::Continue(Arc::clone(&spawn), message.text, receipt.clone(), selection);
-        let report = run_child(
-            state,
-            parent,
-            &self.scope,
-            &spawn.model,
-            task,
-            self.asked_in,
-        )
-        .await
-        .map_err(|(status, line)| {
-            if receipt.as_ref().is_some_and(ReadReceipt::was_accepted) {
-                Unsent::Admitted(status, line)
-            } else {
-                Unsent::Child(status, line)
-            }
-        })?;
+        let task = Assignment::Continue(pickup, message.text, receipt.clone(), selection);
+        let report = run_child(state, parent, &self.scope, model, task, self.asked_in)
+            .await
+            .map_err(|(status, line)| {
+                if receipt.as_ref().is_some_and(ReadReceipt::was_accepted) {
+                    Unsent::Admitted(status, line)
+                } else {
+                    Unsent::Child(status, line)
+                }
+            })?;
         Ok(Taken {
             receivers: 1,
             report,

@@ -101,7 +101,13 @@ async fn a_killed_helper_keeps_each_exchange_once_and_waits_for_a_message() {
             if restart == 2 {
                 let turn = fixture.writer_call();
                 let listener = Subagents::serve(&fixture).await;
-                let send = || listener.message(&turn.scope, &key, json!({"text":"continue"}));
+                let send = || {
+                    listener.message(
+                        &turn.scope,
+                        &key,
+                        json!({"text":"continue", "model":"second-model"}),
+                    )
+                };
                 broker.deny_spawn.store(true, Ordering::Release);
                 assert_eq!(send().await.0, 403);
                 assert_eq!(model.requests(), 0);

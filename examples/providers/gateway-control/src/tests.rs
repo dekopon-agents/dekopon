@@ -498,6 +498,10 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
     for (args, wanted) in [
         (&["--help"][..], PICKUP),
         (&["agent", "message", "--help"], PICKUP),
+        (
+            &["agent", "message", "--help"],
+            "dekopon agent message s7 --model blue 'Finish.'",
+        ),
         (&["agent", "spawn", "--help"], PICKUP),
         (&["agent", "spawn", "--help"], "--asset <chat-asset:N>"),
         (&["agent", "message", "--help"], "--asset <chat-asset:N>"),
@@ -559,6 +563,16 @@ fn message_help_explains_the_cost_and_its_example_queues_by_default() {
         assert_eq!(input, json!({"job":"s7","text":"wrap it up","steer":steer}));
         assert!(secret_use.is_none());
     }
+    let CommandRunOutcome::Proposed { input, .. } = propose(
+        &["agent", "message", "s7", "--model", "blue", "Finish."],
+        false,
+    ) else {
+        panic!("no handoff proposal")
+    };
+    assert_eq!(
+        input,
+        json!({"job":"s7","model":"blue","text":"Finish.","steer":false})
+    );
     let question = propose(&["agent", "message", "parent", "which release?"], false);
     assert!(matches!(
         question,
