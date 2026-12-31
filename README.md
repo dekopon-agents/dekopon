@@ -77,9 +77,12 @@ brew pin dekopon
 ```
 
 [Release archives](https://github.com/dekopon-agents/dekopon/releases) cover Apple silicon and Linux
-on ARM64 and x86-64. Neither they nor the formula include providers. Each comes from its own
-repository's releases, except `gateway-actions` and `gateway-control`, which come with Dekopon's
-own. [Deploy](https://github.com/dekopon-agents/dekopon/blob/main/docs/deploy.md) covers accounts,
+on ARM64 and x86-64. Neither they nor the formula include providers. For `gateway-actions` or
+`gateway-control`, look up `ghcr.io/dekopon-agents/provider-<name>:<version>` using the Dekopon
+release tag without the leading `v` as `<version>`, then
+[pin the manifest digest](https://dekopon-agents.github.io/providers/ship/#install).
+Other providers come from their own repositories' releases.
+[Deploy](https://github.com/dekopon-agents/dekopon/blob/main/docs/deploy.md) covers accounts,
 the Slack app, alerts and upgrades.
 
 ## Contributing
