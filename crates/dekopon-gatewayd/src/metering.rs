@@ -1113,6 +1113,153 @@ mod tests {
         }
     }
 
+    async fn metered_chat(
+        stream: bool,
+        body: &str,
+        source: &str,
+    ) -> Result<AssistantTurn, InferenceError> {
+        use dekopon_model::{
+            blocking::BlockingModel, inference::ModelClient, openai::OpenAiClient,
+        };
+        use dekopon_test_support::{LoopbackServer, Record};
+
+        let content_type = if stream {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n{body}"
+        );
+        let server = LoopbackServer::until_stopped(response.as_bytes());
+        let timeout = Duration::from_secs(30);
+        let client = OpenAiClient::new(server.url(), "fixture", None, timeout, &[])
+            .unwrap()
+            .with_streaming(stream);
+        let inner = BlockingModel::new(
+            Arc::new(ModelClient::OpenAiCompatible(client)),
+            tokio::runtime::Handle::current(),
+            tokio::sync::watch::channel(false).1,
+            timeout,
+        );
+        let meter = metering(LIMIT);
+        let model = governed(Arc::new(inner), &meter);
+        let capture = CaptureLayer::new();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            let _guard = subscriber.set_default();
+            ask(&model)
+        })
+        .await
+        .unwrap();
+        assert_eq!(server.stop().len(), 1);
+        let charges = capture.events_where("meter", &[("message", "model.call.charged")]);
+        assert_eq!(charges.len(), 1);
+        let estimate = charges[0]
+            .field("meter.estimate.input_tokens")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert_ne!(estimate, 700);
+        let records = capture.records();
+        let values = |field: &str| {
+            records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Span {
+                        name: "model.complete",
+                        fields,
+                        ..
+                    } => fields.get(field),
+                    Record::Span { .. } | Record::Event { .. } => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let outcome = if result.is_ok() {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        assert_eq!(values("outcome"), [outcome]);
+        assert_eq!(values("http.response.status_code"), ["200"]);
+        assert_eq!(charges[0].field("usage.source"), Some(source), "{body}");
+        if source == "reported" {
+            assert_eq!(values("gen_ai.usage.input_tokens"), ["700"]);
+            assert_eq!(values("gen_ai.usage.output_tokens"), ["90"]);
+            assert_eq!(used(&meter), 790);
+        } else {
+            assert!(values("gen_ai.usage.input_tokens").is_empty());
+            assert!(values("gen_ai.usage.output_tokens").is_empty());
+            assert_eq!(used(&meter), estimate);
+        }
+        result
+    }
+
+    fn chat_usage() -> serde_json::Value {
+        serde_json::json!({"prompt_tokens":700,"completion_tokens":90})
+    }
+
+    #[tokio::test]
+    async fn a_chat_error_charges_the_latest_usage_even_on_the_error_event() {
+        use serde_json::json;
+
+        let error = json!({"code":500,"message":"failed"});
+        let failed = json!({"error":error});
+        let combined = json!({"error":error,"usage":chat_usage()});
+        let report = json!({"choices":[],"usage":chat_usage()});
+        let earlier = json!({"choices":[],"usage":{"prompt_tokens":700,"completion_tokens":8}});
+        for (stream, body, source) in [
+            (true, format!("data: {failed}\n\n"), "estimated"),
+            (false, failed.to_string(), "estimated"),
+            (
+                true,
+                format!("data: {report}\n\ndata: {failed}\n\n"),
+                "reported",
+            ),
+            (true, format!("data: {combined}\n\n"), "reported"),
+            (
+                true,
+                format!("data: {earlier}\n\ndata: {combined}\n\n"),
+                "reported",
+            ),
+            (false, combined.to_string(), "reported"),
+        ] {
+            let error = metered_chat(stream, &body, source).await.unwrap_err();
+            assert!(matches!(error, InferenceError::Provider(failure)
+                if failure.status == Some(200) && failure.code.as_deref() == Some("500")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_length_limited_chat_charges_usage_even_when_tool_arguments_are_truncated() {
+        use serde_json::json;
+
+        for arguments in ["{}", "{"] {
+            let message = json!({"tool_calls":[{"id":"call_1","type":"function",
+                "function":{"name":"lookup","arguments":arguments}}]});
+            for stream in [true, false] {
+                let key = if stream { "delta" } else { "message" };
+                let choices = json!([{(key):message,"finish_reason":"length"}]);
+                let response = json!({"choices":choices,"usage":chat_usage()});
+                let body = if stream {
+                    format!("data: {response}\n\ndata: [DONE]\n\n")
+                } else {
+                    response.to_string()
+                };
+                let result = metered_chat(stream, &body, "reported").await;
+                if arguments == "{" {
+                    assert!(
+                        matches!(result, Err(InferenceError::Protocol(ProtocolFailure::Decode(source))) if source.is_eof())
+                    );
+                } else {
+                    let turn = result.unwrap();
+                    assert_eq!(turn.tool_calls.len(), 1);
+                    assert_eq!(turn.tool_calls[0].function.arguments, arguments);
+                }
+            }
+        }
+    }
+
     #[test]
     fn success_settles_to_the_reported_usage() {
         let metering = metering(LIMIT);
