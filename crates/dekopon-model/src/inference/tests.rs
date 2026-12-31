@@ -383,6 +383,8 @@ async fn a_permanent_status_stops_retries_even_if_its_body_breaks() {
 
 #[tokio::test(start_paused = true)]
 async fn dropped_connections_and_silent_streams_retry_with_the_longer_delay() {
+    let quota =
+        |status| MockResponse::failure(status, json!({"error":{"code":"insufficient_quota"}}));
     for (response, delay) in [
         (MockResponse::hang_up(), 2),
         (
@@ -397,6 +399,9 @@ async fn dropped_connections_and_silent_streams_retry_with_the_longer_delay() {
         ),
         (failure(429).header("retry-after", "7"), 7),
         (failure(429).header("retry-after", "300"), 300),
+        (quota(429).header("retry-after", "7"), 7),
+        (quota(429).header("retry-after", "0"), 2),
+        (quota(503), 2),
         (failure(599).header("retry-after", "1"), 2),
         (failure(502).header("retry-after", "invalid"), 2),
         (failure(503).header("retry-after", "8").interrupted_at(1), 8),

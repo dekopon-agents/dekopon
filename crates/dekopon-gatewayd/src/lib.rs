@@ -304,6 +304,8 @@ async fn serve_with_service(
     for transport in transports {
         readers.spawn(read_transport(Box::new(transport), sender.clone(), refusal));
     }
+    #[cfg(test)]
+    tests::before_resume(follow.as_ref()).await;
 
     let journal_dir = config.journal.as_ref().map(|journal| journal.dir.clone());
     let cache_keys = offload(move || match journal_dir {
@@ -674,10 +676,11 @@ async fn acquire_store(
         .await
         .map_err(task)??;
     let answering = |anchor: &store::AnchorRow| {
-        routes.find(
+        routes.find_destination(
             anchor.transport.as_str(),
             &anchor.conversation,
             &anchor.subject,
+            anchor.comment.as_deref(),
         )
     };
     let mut skipped = 0usize;

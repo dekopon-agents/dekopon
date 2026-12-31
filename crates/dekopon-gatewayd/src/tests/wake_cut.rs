@@ -294,7 +294,10 @@ async fn cut_before_admission(
                         }
                         Ok(RowId(1))
                     }),
-                    settled: Box::new(|_, _, _| {}),
+                    reload: Box::new(|_| panic!("unexpected reload")),
+                    settled: Box::new(|settlement| {
+                        let _settled = settlement.finish();
+                    }),
                 });
             Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(metering);
         },

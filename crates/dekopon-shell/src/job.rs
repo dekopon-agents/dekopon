@@ -121,7 +121,7 @@ impl JobOutput {
     pub fn last_line(&self) -> Option<&str> {
         match &self.text {
             JobText::Inline(text, _) => text,
-            JobText::Cut(window) => window.tail(),
+            JobText::Cut(window) => &window.last_line,
         }
         .lines()
         .next_back()

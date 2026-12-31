@@ -266,13 +266,26 @@ builtins! {
 -t prints function, builtin, keyword or file (a granted command).";
     Jobs => "jobs", "list the jobs you started in this chat, then the room left.
   -p          numbers only
-  --result N  one job as JSON: exit, outcome, output (a window), truncated, bytes, lines,
+  --result N  one job as JSON: id, exit, outcome, output (a window), truncated, bytes, lines,
               kept.spool or kept.nowhere, assets
 While a job is running, --result shows output so far with outcome running and exit null.
 After a restart, jobs that were cut are listed as interrupted. Nothing starts them again: read --result N, then run what's missing.
 Example: `sleep 5 & jobs --result \"$!\"; wait`
 Reading leaves the output for `wait` and does not cancel the completion notice.
 Start one with `command &`. `$!` is its number, and `wait` prints what it wrote.
+Bare `wait` returns 0 even if a check fails. Use the job number to match each result to its check.
+```bash
+declare -A checks
+{
+  sleep 2 && echo green & build=$!; checks[$build]=build
+  sleep 1 && echo red && false & checks[$!]=lint
+  checks[$build]=\"release ${checks[$build]}\"
+  wait
+} >/dev/null
+for id in \"${!checks[@]}\"; do
+  jobs --result \"$id\" | jq -c --arg name \"${checks[$id]}\" '[$name, .output, .exit]'
+done | jq -sc .
+```
 In a pipeline, a stage waits for the jobs that write into its pipe, so
 `for u in a b; do fetch $u & done | sort` sorts all of it.
 Worth it for commands that take many seconds and don't need each other: a clone, a subagent, a long
@@ -522,6 +535,49 @@ pub(crate) fn parse_flags(
     })
 }
 
+// Clap strips a leading '=' from attached short values, so pass those values separately.
+fn split_short_values<'a>(grammar: &clap::Command, arguments: &'a [String]) -> Vec<&'a str> {
+    let trailing = grammar
+        .get_positionals()
+        .any(clap::Arg::is_trailing_var_arg_set);
+    let mut words = arguments.iter().map(String::as_str);
+    let mut result = Vec::with_capacity(arguments.len());
+    while let Some(word) = words.next() {
+        if word == "--" || (trailing && (word == "-" || !word.starts_with('-'))) {
+            result.push(word);
+            break;
+        }
+        let (option, value) = if let Some(long) = word.strip_prefix("--") {
+            (
+                grammar.get_opts().find(|arg| arg.get_long() == Some(long)),
+                "",
+            )
+        } else if let Some(shorts) = word.strip_prefix('-') {
+            let mut letters = shorts.chars();
+            let option =
+                letters.find_map(|c| grammar.get_opts().find(|arg| arg.get_short() == Some(c)));
+            (option, letters.as_str())
+        } else {
+            result.push(word);
+            continue;
+        };
+        if value.starts_with('=') {
+            let (flags, value) = word.split_at(word.len() - value.len());
+            result.extend([flags, value]);
+        } else {
+            result.push(word);
+            if value.is_empty()
+                && let Some(arg) = option
+            {
+                let count = arg.get_num_args().unwrap_or_default().min_values();
+                result.extend(words.by_ref().take(count));
+            }
+        }
+    }
+    result.extend(words);
+    result
+}
+
 pub(crate) fn parse_flags_or(
     mut grammar: clap::Command,
     arguments: &[String],
@@ -533,6 +589,8 @@ pub(crate) fn parse_flags_or(
         .no_binary_name(true)
         .disable_help_flag(true)
         .args_override_self(true);
+    grammar.build();
+    let arguments = split_short_values(&grammar, arguments);
     grammar
         .try_get_matches_from_mut(arguments)
         .map_err(|mut error| {

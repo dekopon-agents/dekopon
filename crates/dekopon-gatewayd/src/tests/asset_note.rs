@@ -13,6 +13,7 @@ fn asset(id: u64, name: &str, mime: &str, size: Option<u64>) -> AssetRef {
         }),
         arrived: SystemTime::UNIX_EPOCH,
         encoding: AssetEncoding::Identity,
+        decoded_size: None,
         sent: false,
     }
 }
@@ -157,6 +158,50 @@ fn the_file_list_offers_commands_only_within_the_uploads_transfer_limit() {
              \n  chat-asset:5 — over.pdf (application/pdf, 104857601 bytes) — exceeds the 104857600-byte transfer limit. Ask for a smaller upload or an extract.\
              \n  chat-asset:6 — page.pdf (application/pdf, 1 KB) — attached to this message{NOTE_FOOTER}]"
         )
+    );
+}
+
+#[test]
+fn only_listed_files_the_model_can_open_get_a_fetch_hint() {
+    let mut clip = asset(2, "clip.ogg", "audio/ogg", Some(9 * 1024 * 1024));
+    clip.source = Some(AssetSourceRef::Generated {
+        capability: "audio.edit".into(),
+        invocation: "clip".into(),
+        derivation: None,
+    });
+    let registered = Registered {
+        inventory: vec![asset(1, "small.png", "image/png", Some(1024)), clip],
+        arrived: vec![],
+    };
+    let ogg = [AudioFormat::Ogg].into_iter().collect();
+    let inputs = NativeInputs {
+        audio: ogg,
+        ..NativeInputs::ALL
+    };
+    let note =
+        |inputs, budget| reference_note(&registered, inputs, TextReader::Absent, budget).text;
+    let large = "\n  chat-asset:2 — clip.ogg (audio/ogg, 9.0 MB) — too large to hear (over 8.0 MB); a command can take it as chat-asset:2";
+    assert_eq!(
+        note(inputs, MAX_INBOUND_TEXT_BYTES),
+        format!(
+            "{NOTE_HEADER}\n  chat-asset:1 — small.png (image/png, 1 KB){large}{NOTE_FOOTER_AUDIO}]"
+        )
+    );
+    let short = format!(
+        "{NOTE_HEADER}\n  1 older files, chat-asset:1 to chat-asset:1, are not listed for space; each number still works.{large}]"
+    );
+    assert_eq!(note(inputs, short.len()), short);
+    let listener = NativeInputs {
+        listener: ogg,
+        ..NativeInputs::ALL
+    };
+    assert_eq!(note(listener, short.len()), short);
+    let wav = NativeInputs {
+        audio: [AudioFormat::Wav].into_iter().collect(),
+        ..NativeInputs::ALL
+    };
+    assert!(
+        note(wav, MAX_INBOUND_TEXT_BYTES).contains("this agent's model hears wav audio, not ogg")
     );
 }
 

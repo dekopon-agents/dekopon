@@ -8,25 +8,27 @@ use std::sync::{
 
 use async_trait::async_trait;
 use dekopon_broker::{
-    AssetInvocationResult, Attestation, AttestorGrant, AuthenticatedContext, Broker, BrokerError,
-    BrokerLimits, ConstraintCatalog, ConstraintSet, IdentityDirectory, InvocationRequest,
-    PolicyEngine, PolicyWorld, SecretCatalog, SecretMaterial, SecretResolutionError,
+    AttestorGrant, Broker, BrokerLimits, SecretCatalog, SecretMaterial, SecretResolutionError,
     SecretResolver, SecretUseBinding,
 };
 use dekopon_broker_host::{BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{AskedRequest, SendQuestion};
-use dekopon_capability::{ExecutionConstraints, HttpConstraints, HttpPathRule, InvocationOutcome};
-use dekopon_core::{
-    Actor, AgentId, CapabilityId, InvocationId, PrincipalId, ProviderId, SecretDrn, SecretSinkKind,
-    Subject,
-};
+use dekopon_capability::{HttpPathRule, InvocationOutcome};
+use dekopon_core::{InvocationId, SecretDrn, SecretSinkKind};
 use dekopon_test_support::{CaptureLayer, LoopbackServer, Record, provider_fixture};
 use sha2::{Digest, Sha256};
 use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
-const SECRET: &str = "audit-log-record-must-never-see-this";
+#[path = "common/http_probe.rs"]
+#[expect(
+    dead_code,
+    reason = "the audit test builds its own two-provider broker"
+)]
+mod http_probe;
 
-const SUBJECT: &str = "drn:slack:user:t0123abc:u9xyz";
+use http_probe::{claim, gateway, invoke_as_caller, principal, request};
+
+const SECRET: &str = "audit-log-record-must-never-see-this";
 
 const SECRET_DRN: &str = "drn:secret:fetch/token";
 
@@ -41,42 +43,6 @@ impl SecretResolver for StaticSecretResolver {
         RESOLVED.fetch_add(1, Ordering::Relaxed);
         Ok(SecretMaterial::new(SECRET.as_bytes().to_vec()))
     }
-}
-
-const POLICY: &str = r#"
-@id("http-fetch")
-permit(principal == Dekopon::Principal::"caller",
-       action == Dekopon::Action::"http-probe.fetch",
-       resource == Dekopon::Provider::"http-probe")
-when { context.agent == "provider-test" };
-
-@id("prompt")
-permit(principal == Dekopon::Principal::"caller",
-       action == Dekopon::Action::"agent.prompt",
-       resource == Dekopon::Agent::"provider-test");
-"#;
-
-fn principal(name: &str) -> PrincipalId {
-    name.parse().expect("valid principal fixture")
-}
-
-fn gateway() -> AuthenticatedContext {
-    AuthenticatedContext::new(
-        principal("gateway"),
-        Actor::Service {
-            principal: principal("gateway"),
-        },
-    )
-    .expect("gateway context binds")
-}
-
-fn claim(invocation: &InvocationId) -> Attestation {
-    Attestation::for_subject(
-        dekopon_core::AttestedSubject::one(SUBJECT.parse::<Subject>().expect("canonical subject"))
-            .expect("one-form subject"),
-        "provider-test".parse::<AgentId>().expect("valid agent"),
-    )
-    .bound_to(invocation.clone())
 }
 
 fn assert_a_question_leaves_one_info_record(
@@ -170,74 +136,6 @@ fn assert_a_question_leaves_one_info_record(
     );
 }
 
-async fn invoke_as_caller(
-    broker: &Broker,
-    request: InvocationRequest,
-) -> Result<AssetInvocationResult, BrokerError> {
-    let gateway = gateway();
-    let attestation = claim(&request.id);
-    let (host, mut stdout) = std::os::unix::net::UnixStream::pair().expect("test stdout pipe");
-    let capture = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut stdout, &mut bytes).expect("capture stdout");
-        bytes
-    });
-    let result = broker
-        .invoke(
-            &gateway,
-            Some(&AttestorGrant { namespaces: None }),
-            Some(&attestation),
-            request,
-            dekopon_broker_host::asset::AssetInputs {
-                streams: Some(dekopon_broker_host::Streams {
-                    stdin: None,
-                    stdout: host.into(),
-                }),
-                ..Default::default()
-            },
-        )
-        .await;
-    let _stdout = capture.join().expect("stdout capture thread");
-    result
-}
-
-fn request(id: &str, capability: &str, input: serde_json::Value) -> InvocationRequest {
-    InvocationRequest {
-        id: id
-            .parse::<InvocationId>()
-            .expect("valid invocation fixture"),
-        capability: capability
-            .parse::<CapabilityId>()
-            .expect("valid capability fixture"),
-        trace_parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-            .parse()
-            .expect("valid traceparent fixture"),
-        input,
-        memory: None,
-        secret_use: None,
-    }
-}
-
-fn loopback_constraints(authority: &str) -> ExecutionConstraints {
-    ExecutionConstraints {
-        asset: None,
-        timeout_ms: 5_000,
-        http: Some(HttpConstraints {
-            allowed_hosts: vec![authority.to_owned()],
-            allowed_methods: vec!["GET".to_owned()],
-            max_requests: 1,
-            max_request_bytes: 64 * 1024,
-            max_response_bytes: 64 * 1024,
-            allow_plaintext_loopback: true,
-            propagate_trace: false,
-            request_templates: Vec::new(),
-            signed_download: None,
-        }),
-        storage: None,
-        secret_use: None,
-    }
-}
-
 fn fetch_token_catalog(authority: &str) -> SecretCatalog {
     SecretCatalog::new(
         vec![SecretUseBinding {
@@ -316,42 +214,17 @@ async fn each_decision_emits_one_audit_record_inside_its_own_span() {
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
     );
     let authority = server.authority().to_owned();
-    let world = PolicyWorld::new(
-        [principal("caller")],
-        [(
-            "http-probe.fetch"
-                .parse::<CapabilityId>()
-                .expect("capability"),
-            "http-probe".parse::<ProviderId>().expect("provider"),
-        )],
-    )
-    .expect("distinct fixtures build a world");
     let broker = Broker::new(
         registry,
         principal("broker-test"),
-        PolicyEngine::new(POLICY, &world).expect("fixture policy validates"),
-        ConstraintCatalog::new([(
-            "http-probe.fetch"
-                .parse::<CapabilityId>()
-                .expect("capability"),
-            ConstraintSet {
-                egress_profile: None,
-                provider: "http-probe".parse::<ProviderId>().expect("provider"),
-                constraints: loopback_constraints(&authority),
-            },
-        )])
-        .expect("one capability builds a catalog")
-        .with_agent_credentials(
+        http_probe::policy(),
+        http_probe::loopback_catalog(&authority).with_agent_credentials(
             serde_json::from_value(serde_json::json!({
                 "provider-test": { "http-probe": [SECRET_DRN] }
             }))
             .expect("credential lists"),
         ),
-        IdentityDirectory::new([(
-            SUBJECT.parse::<Subject>().expect("canonical subject"),
-            principal("caller"),
-        )])
-        .expect("one mapping builds a directory"),
+        http_probe::identities(),
         BrokerLimits::default(),
     )
     .expect("the defaulted constraint set builds")

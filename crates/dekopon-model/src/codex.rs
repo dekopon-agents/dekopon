@@ -1330,9 +1330,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn reasoning_lifts_the_retry_limit_before_text() {
-        let prefix =
-            "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"thinking\"}\n\n";
+    async fn reasoning_lifts_the_retry_limit_after_an_empty_message_item() {
+        let prefix = concat!(
+            r#"data: {"type":"response.output_item.added","item":{"type":"message","id":"m","content":[]}}"#,
+            "\n\ndata: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"thinking\"}\n\n",
+        );
         let body = format!("{prefix}{}", include_str!("fixtures/codex-answer.sse"));
         let (answer, _ready, release) = MockResponse::sse(&body).stalled_after(prefix.len());
         let (_directory, _server, client) = fixture(vec![

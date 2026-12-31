@@ -187,6 +187,11 @@ pub(crate) fn printf(
 ) -> Result<CommandResult, CommandFailure> {
     let arguments = match arguments {
         [first, rest @ ..] if first == "--" => rest,
+        [first, ..] if first.starts_with("-v") => {
+            return Err(CommandFailure::usage(
+                "printf: -v is unsupported. Use name=$(printf 'report-%d' 7)",
+            ));
+        }
         rest => rest,
     };
     let Some((format, values)) = arguments.split_first_mut() else {
@@ -582,7 +587,9 @@ mod tests {
         CapabilityCallResult, CapabilityInvoker,
         builtins::{
             CommandFailure,
-            test_support::{cat as Cat, run_builtin, run_builtin_with, run_builtin_with_invoker},
+            test_support::{
+                NoCapabilities, cat as Cat, run_builtin, run_builtin_with, run_builtin_with_invoker,
+            },
         },
         in_place::Interpreter,
     };
@@ -743,6 +750,42 @@ mod tests {
             json!("100%")
         );
         assert!(run_builtin(Printf, &["%q", "x"], None).is_err());
+    }
+
+    #[test]
+    fn printf_refuses_leading_v_and_suggests_a_working_assignment() {
+        let interpreter = Interpreter::new(Limits::default(), crate::test_threads());
+        let assignment = "name=$(printf 'report-%d' 7)";
+        let error = format!("printf: -v is unsupported. Use {assignment}");
+        for (script, status, expected) in [
+            (
+                "printf -v name 'report-%d' 7",
+                ExitCode::SYNTAX,
+                error.as_str(),
+            ),
+            ("printf -v x hi && echo ok", ExitCode::SYNTAX, &error),
+            ("printf -vx '%s' hi", ExitCode::SYNTAX, &error),
+            ("printf -v", ExitCode::SYNTAX, &error),
+            ("printf -v x hi 2>/dev/null", ExitCode::SYNTAX, ""),
+            (
+                r#"printf -v name 'report-%d' 7; echo "saved as $name.csv""#,
+                ExitCode::SUCCESS,
+                &format!("{error}\nsaved as .csv"),
+            ),
+            (
+                &format!(r#"{assignment}; echo "$name""#),
+                ExitCode::SUCCESS,
+                "report-7",
+            ),
+            (r"printf -- '-v\n'", ExitCode::SUCCESS, "-v"),
+            (r"printf '%s\n' -v", ExitCode::SUCCESS, "-v"),
+            (r"printf '- %s\n' a", ExitCode::SUCCESS, "- a"),
+            (r"printf -- '- %s\n' a b", ExitCode::SUCCESS, "- a\n- b"),
+        ] {
+            let result = interpreter.run(script, &NoCapabilities);
+            assert_eq!(result.exit_code, status, "{script}");
+            assert_eq!(result.output, expected, "{script}");
+        }
     }
 
     #[test]

@@ -195,6 +195,42 @@ async fn an_anthropic_billing_or_size_refusal_is_classed_by_its_status() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_start_and_ping_keep_the_retry_deadline_and_saved_failure() {
+    use tokio::time::{Instant, advance};
+
+    let body = format!("{START}{TEXT}{TAIL}");
+    let after_ping_and_extension = body.find(r#"data: {"type":"content_block_start""#).unwrap();
+    let (response, _, release) = MockResponse::sse(&body).stalled_after(after_ping_and_extension);
+    let server = MockServer::start(vec![MockResponse::failure(503, json!({})), response]);
+    let client = client(&server);
+    let control = TurnControl::new(
+        tokio::sync::watch::channel(false).1,
+        Duration::from_secs(300),
+    )
+    .unwrap();
+    let mut call = ModelCall::default();
+    let trace = call.trace.clone();
+    let deadline = Instant::now() + Duration::from_secs(80);
+    let error = {
+        let mut run = std::pin::pin!(call.run(&client, &control, &[2]));
+        while !trace.text().contains("unknown.anthropic.event") {
+            assert!(futures_util::poll!(&mut run).is_pending());
+            tokio::task::yield_now().await;
+        }
+        advance(deadline - Instant::now() - Duration::from_secs(1)).await;
+        assert!(futures_util::poll!(&mut run).is_pending());
+        advance(Duration::from_secs(1)).await;
+        run.await.unwrap_err()
+    };
+    drop(release);
+    assert_eq!(Instant::now(), deadline);
+    assert_eq!(call.retries, [deadline]);
+    assert_eq!(call.answered_retries, 0);
+    assert!(error.allows_failover());
+    assert!(matches!(error, InferenceError::Provider(context) if context.status == Some(503)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn anthropic_retries_a_silent_disconnect_but_never_replays_visible_text() {
     let prefix = format!("{START}{TEXT}");
     let server = MockServer::start(vec![

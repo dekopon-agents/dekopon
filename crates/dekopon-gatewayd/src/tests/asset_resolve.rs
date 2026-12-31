@@ -1516,7 +1516,7 @@ async fn a_gif_is_refused_for_looking_before_any_download_and_still_reaches_a_co
     let document = dekopon_model::asset::MAX_ATTACHMENT_BYTES as u64;
     for (reported, size) in [
         (Some(GIF.len() as u64), kibibytes(GIF.len() as u64)),
-        (Some(MAX_VIEWED_IMAGE_BYTES + 1), "8.0 MB".to_owned()),
+        (Some(MAX_MODEL_MEDIA_BYTES + 1), "8.0 MB".to_owned()),
         (None, "size unknown".to_owned()),
     ] {
         let store = store(1 << 30);

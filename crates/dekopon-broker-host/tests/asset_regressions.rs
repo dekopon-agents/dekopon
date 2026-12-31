@@ -6,82 +6,15 @@ mod fixture;
 use dekopon_broker_host::asset::AssetInputs;
 use dekopon_broker_host::{BrokerHostError, BrokerHostLimits, BrokerProviderRegistry};
 use dekopon_broker_protocol::{AssetEncoding, AssetRow};
-use dekopon_capability::AssetConstraints;
-use dekopon_capability::{
-    AuthorizedInvocation, ExecutionConstraints, HttpConstraints, ProposedInvocation,
-    broker::AuthorizationGate,
-};
+use dekopon_capability::{AssetConstraints, ExecutionConstraints};
 use dekopon_core::base64::{Engine as _, STANDARD};
-use dekopon_core::{Actor, AgentId, CapabilityId, InvocationId, TraceId};
 use dekopon_http_host::asset::AssetDirectory;
 use dekopon_test_support::{CaptureLayer, LoopbackServer, provider_fixture};
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
-fn authorized(
-    capability: CapabilityId,
-    input: Value,
-    constraints: ExecutionConstraints,
-) -> AuthorizedInvocation {
-    let provider = capability
-        .as_str()
-        .split('.')
-        .next()
-        .expect("fixture capability has a provider prefix")
-        .to_owned();
-    authorized_for(&provider, capability, input, constraints)
-}
-
-fn authorized_for(
-    provider: &str,
-    capability: CapabilityId,
-    input: Value,
-    constraints: ExecutionConstraints,
-) -> AuthorizedInvocation {
-    let proposal = ProposedInvocation::new(
-        "invoke-test"
-            .parse::<InvocationId>()
-            .expect("valid invocation fixture"),
-        capability,
-        Actor::Agent {
-            agent: "provider-test"
-                .parse::<AgentId>()
-                .expect("valid agent fixture"),
-        },
-        "0000000000000000000000000000f1c7"
-            .parse::<TraceId>()
-            .expect("valid trace fixture"),
-        input,
-    );
-    AuthorizationGate::new()
-        .authorize(
-            proposal,
-            provider.parse().expect("valid provider fixture"),
-            constraints,
-        )
-        .expect("test broker authorizes bounded fixture")
-}
-
-fn http_constraints(authority: String, method: &str) -> ExecutionConstraints {
-    ExecutionConstraints {
-        asset: None,
-        timeout_ms: 5_000,
-        http: Some(HttpConstraints {
-            allowed_hosts: vec![authority],
-            allowed_methods: vec![method.to_owned()],
-            max_requests: 1,
-            max_request_bytes: 64 * 1024,
-            max_response_bytes: 64 * 1024,
-            allow_plaintext_loopback: true,
-            propagate_trace: false,
-            request_templates: Vec::new(),
-            signed_download: None,
-        }),
-        storage: None,
-        secret_use: None,
-    }
-}
+use fixture::{authorized, http_constraints};
 
 #[tokio::test(flavor = "multi_thread")]
 #[expect(clippy::too_many_lines, reason = "one long test scenario")]

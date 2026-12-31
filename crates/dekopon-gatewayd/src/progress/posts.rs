@@ -1,9 +1,9 @@
 use super::{Chat, Delivery, ProgressPolicy, UndeliveredAnswer, chat::CALL_DEADLINE};
 use crate::transport::{
-    ChatDriver, MAX_OUTBOUND_TEXT_BYTES, OutboundReply, PostFate, ReplyTarget, TransportError,
+    MAX_OUTBOUND_TEXT_BYTES, OutboundReply, ReplyTarget, TransportError,
     deadline::within,
     receipt::{Attempt, Receipt},
-    slack::Sent,
+    slack::{PostTurn, Sent},
 };
 use dekopon_agent::attachment::{
     AttachmentReference, PostError, PostReport, PostService, ReplyAttachments,
@@ -86,13 +86,12 @@ impl ProgressPolicy {
         &self,
         service: PostService,
         attachments: ReplyAttachments,
-        driver: Arc<dyn ChatDriver>,
-        target: ReplyTarget,
+        turn: Option<PostTurn>,
         stop: dekopon_process::CancelSignal,
     ) -> ReplyAttachments {
         let chat = Arc::clone(&self.chat);
         let runtime = tokio::runtime::Handle::current();
-        let fits = target.fits_one_message();
+        let fits = chat.inputs.reply.fits_one_message();
         let send = move |text: &str,
                          images: Vec<dekopon_agent::attachment::GeneratedImage>,
                          tree: &dekopon_process::TreeContext| {
@@ -103,6 +102,8 @@ impl ProgressPolicy {
             {
                 return PostError::Stopped.into();
             }
+            let driver = chat.inputs.driver.as_ref();
+            let target = &chat.inputs.reply;
             let files: Vec<_> = images
                 .iter()
                 .enumerate()
@@ -117,12 +118,15 @@ impl ProgressPolicy {
                         biased;
                         () = stop.cancelled() => None,
                         () = tree.cancelled() => None,
-                        result = within(tree.remaining(), driver.send(&target, reply, &mut receipt)) => Some(result),
+                        result = within(tree.remaining(), driver.send(target, reply, &mut receipt)) => Some(result),
                     };
                     let error = match result {
                         Some(Ok(Ok(()))) => return Ok(()),
-                        Some(Ok(Err(error))) => post_failure(error, &target, &receipt),
-                        Some(Err(_elapsed)) => return Err(PostError::Unconfirmed { cause: "deadline".to_owned() }),
+                        Some(Ok(Err(error))) => post_failure(error, target, &receipt),
+                        Some(Err(_elapsed)) if receipt.may_have_landed() => {
+                            return Err(PostError::Unconfirmed { cause: "deadline".to_owned() });
+                        }
+                        Some(Err(_elapsed)) => return Err(PostError::DeadlineBeforeDelivery),
                         None if receipt.may_have_landed() => return Err(PostError::Interrupted),
                         None => return Err(PostError::Stopped),
                     };
@@ -132,7 +136,7 @@ impl ProgressPolicy {
                         () = tree.cancelled() => {}
                         _ = within(tree.remaining(), async {
                             if let Some(line) = receipt.take_files_line() {
-                                Delivery::send(&*driver, &target, OutboundReply::text(line)).await;
+                                Delivery::send(driver, target, OutboundReply::text(line)).await;
                             }
                         }) => {}
                     }
@@ -146,12 +150,16 @@ impl ProgressPolicy {
                 return PostReport {
                     messages: Vec::new(),
                     rate_limit_wait: Duration::ZERO,
+                    rest: receipt.rest(),
                     files,
                     outcome,
                 };
             }
-            let Some(slack) = driver.slack() else {
+            let (Some(slack), Some(turn)) = (driver.slack(), &turn) else {
                 return PostError::Unavailable.into();
+            };
+            let Ok(context) = runtime.block_on(slack.post_context(turn, &stop, tree)) else {
+                return PostError::Stopped.into();
             };
             let mut receipt = Receipt::default();
             let mut sent = Sent::new(&mut receipt);
@@ -160,7 +168,7 @@ impl ProgressPolicy {
                     biased;
                     result = within(
                         tree.remaining(),
-                        slack.post_now(&target, reply, &stop, &mut sent),
+                        slack.post_now(&context, reply, &stop, &mut sent),
                     ) => {
                         result.unwrap_or(Err(PostError::Unclear {
                             cause: "deadline",
@@ -182,7 +190,7 @@ impl ProgressPolicy {
                     biased;
                     _ = within(
                         tree.remaining(),
-                        slack.name_posts(&target, sent, &mut messages),
+                        slack.name_posts(sent, &mut messages),
                     ) => {}
                     () = stop.cancelled() => {}
                     () = tree.cancelled() => {}
@@ -191,6 +199,7 @@ impl ProgressPolicy {
             PostReport {
                 messages,
                 rate_limit_wait,
+                rest: receipt.rest(),
                 files,
                 outcome,
             }
@@ -263,8 +272,9 @@ fn post_failure(error: TransportError, target: &ReplyTarget, receipt: &Receipt) 
         };
     }
     let cause = reason(&error);
-    match error.fate() {
-        PostFate::Refused => PostError::Rejected { cause },
-        PostFate::Unconfirmed => PostError::Unconfirmed { cause },
+    if receipt.may_have_landed() {
+        PostError::Unconfirmed { cause }
+    } else {
+        PostError::Rejected { cause }
     }
 }

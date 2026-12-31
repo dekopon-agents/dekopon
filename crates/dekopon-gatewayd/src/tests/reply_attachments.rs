@@ -447,47 +447,148 @@ async fn slack_uploads_svg_with_its_extension_and_media_type() {
     assert_eq!(slack.completions()[0]["files"][0]["title"], "asset-1.svg");
 }
 
+async fn queue_notes(directory: &Path) -> (ResolvedBroker, Vec<AssistantTurn>) {
+    let (broker, _) = stub_broker_assets(
+        directory,
+        vec![
+            plain_response(super::asset_ls::listing(&["cli-probe.upper", "asset.send"])),
+            plain_response(upper_proposal("notes")),
+            asset_response(b"notes", "text/plain"),
+            plain_response(invoked("asset.send", json!({}))),
+            queued_response(1),
+        ],
+    )
+    .await;
+    let steps = vec![
+        script_call("probe upper --text notes"),
+        script_call("asset send chat-asset:1"),
+    ];
+    (broker, steps)
+}
+
+fn assert_notes_only(slack: &SlackStandIn) {
+    assert_eq!(slack.calls_to("/upload"), ["notes"]);
+    let shares = slack.completions();
+    assert_eq!(shares.len(), 1);
+    let share = &shares[0];
+    assert_eq!(share["channel_id"], "c0123abc");
+    assert_eq!(share["thread_ts"], "1700000000.000001");
+    assert_eq!(share["files"], json!([{"id":"f-0","title":"asset-1.txt"}]));
+    assert!(share.get("initial_comment").is_none());
+    assert!(shared_answer(share).is_null(), "{share}");
+    assert!(slack.calls_to("/api/chat.postMessage").is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decline_sends_the_queued_slack_file_once_without_a_caption() {
     for max_steps in [4, 2] {
         let slack = SlackStandIn::start(None);
         let directory = temporary();
-        let (broker, _) = stub_broker_assets(
-            directory.path(),
-            vec![
-                plain_response(super::asset_ls::listing(&["cli-probe.upper", "asset.send"])),
-                plain_response(upper_proposal("notes")),
-                asset_response(b"notes", "text/plain"),
-                plain_response(invoked("asset.send", json!({}))),
-                queued_response(1),
-            ],
-        )
-        .await;
-        let models = ModelScript::new([
-            script_call("probe upper --text notes"),
-            script_call("asset send chat-asset:1"),
-            decline_reply(),
-        ]);
+        let (broker, mut steps) = queue_notes(directory.path()).await;
+        steps.push(decline_reply());
+        let models = ModelScript::new(steps);
         let mut route = persistent_route(model_config(), window());
         route.limits.max_steps = max_steps;
         run_session(
-            runner(broker, models, 4),
+            runner(broker, Arc::clone(&models), 4),
             route,
             owned_slack_message("Send the notes", true),
             crate::tests::slack(&slack.mock.base).driver(),
         )
         .await;
+        assert_notes_only(&slack);
 
-        assert_eq!(slack.calls_to("/upload"), ["notes"], "{max_steps}");
-        let shares = slack.completions();
-        assert_eq!(shares.len(), 1);
-        let share = &shares[0];
-        assert_eq!(share["channel_id"], "c0123abc");
-        assert_eq!(share["thread_ts"], "1700000000.000001");
-        assert_eq!(share["files"], json!([{"id":"f-0","title":"asset-1.txt"}]));
-        assert!(share.get("initial_comment").is_none());
-        assert!(shared_answer(share).is_null(), "{share}");
-        assert!(slack.calls_to("/api/chat.postMessage").is_empty());
+        let offered = models.tools.lock();
+        assert_eq!(offered.len(), 3);
+        assert!(offered.iter().all(|tools| tools == &offered[0]));
+        let description = |name| {
+            offered[0]
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap()
+                .description
+                .as_str()
+        };
+        assert_eq!(
+            (
+                description(DECLINE_REPLY_TOOL_NAME),
+                description("drop_unsent_reply")
+            ),
+            (
+                "End this turn without adding text. Held text and queued files still go out. Refused when a reply is required.",
+                "Discard only the text held because new input arrived. Use this when the new input cancels that text. Queued files still go out even if you decline.",
+            )
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_before_or_beside_a_decline_reports_and_sends_the_queued_slack_file() {
+    for (held, receipt) in [
+        (
+            false,
+            "No held text to drop. Queued files will still be sent.",
+        ),
+        (
+            true,
+            "Dropped the held text. Queued files will still be sent.",
+        ),
+    ] {
+        for together in [false, true] {
+            let slack = SlackStandIn::start(None);
+            let directory = temporary();
+            let (broker, mut steps) = queue_notes(directory.path()).await;
+            if held {
+                steps.push(answer("Here are the notes."));
+            }
+            let mut drop = tool_call("drop", "drop_unsent_reply", json!({}));
+            if together {
+                drop.tool_calls.extend(decline_reply().tool_calls);
+                steps.push(drop);
+            } else {
+                steps.extend([drop, decline_reply()]);
+            }
+            let count = steps.len();
+            let models = InterruptibleModel::at_request(steps, 3);
+            let journal = temporary();
+            let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+            let mut route = journal_route();
+            route.steering = crate::config::Steering::Boundary;
+            route.limits.max_steps = 6;
+            let driver = crate::tests::slack(&slack.mock.base).driver();
+            let run = |message| {
+                run_session(
+                    Arc::clone(&runner),
+                    route.clone(),
+                    message,
+                    Arc::clone(&driver),
+                )
+            };
+            let active = tokio::spawn(run(owned_slack_message("Send the notes", true)));
+            models.wait_until_entered().await;
+            if held {
+                let mut next = owned_slack_message("Skip the caption", true);
+                next.message_id = MessageId::Native("1700000000.000003".into());
+                run(next).await;
+            }
+            models.release();
+            active.await.unwrap();
+            assert_eq!(models.requests(), count);
+            assert_notes_only(&slack);
+            if together {
+                let saved = only_saved_turn(journal.path(), &route);
+                let items: Vec<Value> = serde_json::from_str(&saved).unwrap();
+                let drop = items
+                    .iter()
+                    .find(|item| item["exchange"]["call"]["id"] == "drop")
+                    .unwrap();
+                assert_eq!(drop["exchange"]["result"]["text"]["text"], receipt);
+            } else {
+                let prompt = models.prompt(count - 1);
+                let result = prompt.iter().rfind(|(role, _)| role == "tool").unwrap();
+                assert_eq!(result.1, receipt);
+            }
+        }
     }
 }
 
@@ -1274,8 +1375,8 @@ pub(super) fn post_proposal(text: &str) -> ResponseEnvelope {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn four_slack_posts_precede_the_short_answer_with_or_without_native_status() {
-    for status in [false, true] {
+async fn four_slack_posts_are_remembered_with_or_without_a_final_answer() {
+    for (status, decline) in [(false, false), (true, false), (false, true)] {
         let directory = temporary();
         let mut responses = vec![post_listing()];
         let mut script = String::new();
@@ -1291,9 +1392,14 @@ async fn four_slack_posts_precede_the_short_answer_with_or_without_native_status
         }
         responses.push(post_listing());
         let (broker, _) = stub_broker(directory.path(), responses).await;
-        let model = ModelScript::new([script_call(&script), answer("five"), answer("six")]);
+        let last = if decline {
+            decline_reply()
+        } else {
+            answer("five")
+        };
+        let model = ModelScript::new([script_call(&script), last, answer("six")]);
         let runner = runner(broker, Arc::clone(&model), 4);
-        let mut inbound = owned_slack_message("Count to five", false);
+        let mut inbound = owned_slack_message("Count to five", decline);
         if status {
             inbound.liveness = Some(LivenessTarget::Slack {
                 channel_id: inbound.conversation.id.clone(),
@@ -1327,7 +1433,10 @@ async fn four_slack_posts_precede_the_short_answer_with_or_without_native_status
             .filter(|(path, _)| path == "/api/chat.postMessage")
             .map(|(_, body)| serde_json::from_str::<Value>(body).unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(posts.len(), 5, "{calls:?}");
+        let mut expected = vec!["one", "two", "three", "four"];
+        if !decline {
+            expected.push("five");
+        }
         let written = posts
             .iter()
             .map(|body| {
@@ -1336,11 +1445,7 @@ async fn four_slack_posts_precede_the_short_answer_with_or_without_native_status
                 body["text"].as_str().unwrap()
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            written,
-            ["one", "two", "three", "four", "five"],
-            "{calls:?}"
-        );
+        assert_eq!(written, expected, "{calls:?}");
         assert!(
             calls
                 .iter()
@@ -1355,16 +1460,114 @@ async fn four_slack_posts_precede_the_short_answer_with_or_without_native_status
         let mut next = owned_slack_message("continue", false);
         next.message_id = MessageId::Native("1700000000.000003".into());
         run_session(runner, route, next, driver).await;
-        assert!(
-            model
-                .prompt(2)
-                .iter()
-                .any(|(role, text)| role == "assistant"
-                    && text == "one\n\ntwo\n\nthree\n\nfour\n\nfive"),
-            "{:?}",
-            model.prompt(2)
+        let replies: Vec<_> = model
+            .prompt(2)
+            .into_iter()
+            .filter_map(|(role, text)| (role == "assistant").then_some(text))
+            .collect();
+        assert_eq!(replies, [expected.join("\n\n")]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_reply_keeps_the_post_and_its_attachment_when_the_journal_reopens() {
+    let mut repeated = decline_reply();
+    repeated.content = Some("update".into());
+    for decline in [decline_reply(), repeated] {
+        assert_eq!(
+            reopen_after_decline(true, decline).await,
+            ["", "tool", "update\n[attached chat-asset:1]"]
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decline_without_a_post_leaves_no_assistant_text_when_the_journal_reopens() {
+    let mut decline = decline_reply();
+    decline.content = Some("update".into());
+    assert!(reopen_after_decline(false, decline).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decline_beside_a_drop_keeps_the_tool_exchange_without_the_unsent_text() {
+    let mut decline = decline_reply();
+    decline.content = Some("update".into());
+    let drop = tool_call(
+        "drop",
+        dekopon_agent::prompt::DROP_REPLY_TOOL_NAME,
+        json!({}),
+    );
+    decline.tool_calls.extend(drop.tool_calls);
+    assert_eq!(
+        reopen_after_decline(true, decline).await,
+        ["", "tool", "", "tool", "update\n[attached chat-asset:1]"]
+    );
+}
+
+async fn reopen_after_decline(post: bool, decline: AssistantTurn) -> Vec<String> {
+    let directory = temporary();
+    let journal = temporary();
+    let mut turns = Vec::new();
+    let responses = if post {
+        let (responses, script) =
+            super::posts::photo_post(dekopon_agent::attachment::PostService::Slack, 1);
+        turns.push(script_call(&script));
+        responses
+    } else {
+        vec![plain_response(post_listing())]
+    };
+    let (broker, _) = stub_broker_assets(directory.path(), responses).await;
+    turns.push(decline);
+    let model = ModelScript::new(turns);
+    let service = SlackStandIn::start(None);
+    let driver = slack(&service.mock.base).driver();
+    run_session(
+        journaled_runner(broker, Arc::new(model), journal.path()),
+        journal_route(),
+        owned_slack_message("Send the photo", true),
+        Arc::clone(&driver),
+    )
+    .await;
+    let shares = service.completions();
+    assert_eq!(shares.len(), usize::from(post));
+    if post {
+        assert_eq!(shares[0]["initial_comment"], "update");
+    }
+    assert!(posted_texts(&service).is_empty());
+
+    let restarted = temporary();
+    let (broker, _) = stub_broker(restarted.path(), vec![post_listing()]).await;
+    let model = ModelScript::new([answer("next")]);
+    let mut next = owned_slack_message("What did you send?", false);
+    next.message_id = MessageId::Native("1700000000.000003".into());
+    run_session(
+        journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path()),
+        journal_route(),
+        next,
+        driver,
+    )
+    .await;
+    let prompt = model.prompt(0);
+    assert!(
+        prompt
+            .iter()
+            .any(|(role, text)| role == "user" && text.contains("Send the photo"))
+    );
+    if post {
+        assert!(
+            prompt
+                .iter()
+                .any(|(role, text)| role == "tool" && text.contains("Slack confirmed the post"))
+        );
+    }
+    prompt
+        .into_iter()
+        .filter_map(|(role, text)| match role.as_str() {
+            "assistant" => Some(text),
+            "tool" => Some("tool".into()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2104,9 +2307,44 @@ pub(super) async fn act(
     calls: &[(&str, Value)],
     outcome: InvocationOutcome,
 ) -> String {
+    act_as(
+        driver,
+        inbound,
+        calls,
+        (&MESSAGE_CAPABILITIES, outcome),
+        "reviewer",
+        None,
+    )
+    .await
+}
+
+async fn act_as(
+    driver: &Arc<dyn ChatDriver>,
+    inbound: InboundMessage,
+    calls: &[(&str, Value)],
+    (grants, outcome): (&[&str], InvocationOutcome),
+    agent: &str,
+    store: Option<Arc<crate::store::DurableStore>>,
+) -> String {
     let directory = temporary();
+    let (script, responses) = message_script(calls, grants, outcome);
+    let (broker, _) = stub_broker(directory.path(), responses).await;
+    let model = ModelScript::new([script_call(&script), answer("done")]);
+    let mut runner = runner(broker, Arc::clone(&model), 8);
+    Arc::get_mut(&mut runner).unwrap().durable = store;
+    let mut route = route(model_config());
+    route.agent = agent.parse().unwrap();
+    run_session(runner, route, inbound, Arc::clone(driver)).await;
+    tool_message(&model, 1)
+}
+
+fn message_script(
+    calls: &[(&str, Value)],
+    grants: &[&str],
+    outcome: InvocationOutcome,
+) -> (String, Vec<ResponseEnvelope>) {
     let mut responses = vec![ResponseEnvelope::capabilities(
-        MESSAGE_CAPABILITIES.map(capability).to_vec(),
+        grants.iter().copied().map(capability).collect(),
         vec!["chat".into()],
         BTreeMap::new(),
     )];
@@ -2121,16 +2359,7 @@ pub(super) async fn act(
             vec![],
         ));
     }
-    let (broker, _) = stub_broker(directory.path(), responses).await;
-    let model = ModelScript::new([script_call(&script), answer("done")]);
-    run_session(
-        runner(broker, Arc::clone(&model), 8),
-        route(model_config()),
-        inbound,
-        Arc::clone(driver),
-    )
-    .await;
-    tool_message(&model, 1)
+    (script, responses)
 }
 
 fn threaded(thread: &str) -> InboundMessage {
@@ -2150,9 +2379,11 @@ fn numbered_slack() -> HttpMock {
     spawn_http_mock(move |path, body| {
         let request = serde_json::from_str::<Value>(body).unwrap_or_default();
         match path.split('?').next().unwrap_or_default() {
+            "/api/auth.test" => json!({"ok":true, "user_id":BOT_USER, "team_id":TEAM}),
+            "/api/apps.connections.open" => json!({"ok":true, "url":spawn_socket_mock(vec![]).url}),
             "/api/chat.postMessage" => {
                 let n = count.fetch_add(1, Ordering::SeqCst);
-                json!({"ok": true, "channel": "c0123abc", "ts": format!("1700000001.{n:06}")})
+                json!({"ok": true, "channel": request["channel"], "ts": format!("1700000001.{n:06}")})
             }
             "/api/chat.update" | "/api/chat.delete" => {
                 json!({"ok": true, "channel": request["channel"], "ts": request["ts"]})
@@ -2169,6 +2400,449 @@ fn changes(mock: &HttpMock) -> Vec<(String, Value)> {
         .filter(|(path, _)| path == "/api/chat.update" || path == "/api/chat.delete")
         .map(|(path, body)| (path, serde_json::from_str(&body).unwrap()))
         .collect()
+}
+
+async fn reopened(
+    directory: &Path,
+    http: &HttpMock,
+    inbound: InboundMessage,
+    calls: &[(&str, Value)],
+) -> Vec<Value> {
+    receipts(
+        &act_as(
+            &slack(&http.base).driver(),
+            inbound,
+            calls,
+            (&MESSAGE_CAPABILITIES, InvocationOutcome::Succeeded),
+            "reviewer",
+            Some(durable_store(directory)),
+        )
+        .await,
+    )
+}
+
+fn direct_post(thread: Option<&str>) -> InboundMessage {
+    let mut message = threaded(THREAD);
+    message.conversation.kind = ConversationKind::DirectMessage;
+    message.conversation.id = "d0123abc".into();
+    message.conversation.thread = thread.map(str::to_owned);
+    message.thread_continuation = None;
+    message.reply = ReplyTarget::Slack {
+        channel: message.conversation.id.clone(),
+        thread_ts: message.conversation.thread.clone(),
+    };
+    message
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_post_survives_restarts_until_deleted() {
+    for thread in [Some(THREAD), None] {
+        let directory = temporary();
+        let http = numbered_slack();
+        let turn = |calls| reopened(directory.path(), &http, direct_post(thread), calls);
+        let original = [("post", json!({"text":"teh report"}))];
+        let post = turn(&original).await;
+        let [receipt] = post.as_slice() else {
+            panic!("{post:?}")
+        };
+        let ts = receipt["ts"].as_str().unwrap();
+        let edit = [("edit", json!({"ts":ts,"text":"the report"}))];
+        let delete = [("delete", json!({"ts":ts}))];
+        let changed = json!({"ok":true,"channel":"d0123abc","ts":ts});
+        assert_eq!(turn(&edit).await, std::slice::from_ref(&changed));
+        assert_eq!(turn(&delete).await, [changed]);
+        assert!(turn(&edit).await.is_empty());
+
+        let posts: Vec<Value> = http
+            .calls()
+            .into_iter()
+            .filter(|(path, _)| path == "/api/chat.postMessage")
+            .map(|(_, body)| serde_json::from_str::<Value>(&body).unwrap())
+            .filter(|post| post["text"] != "done")
+            .collect();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["text"], "teh report");
+        assert_eq!(posts[0]["thread_ts"], json!(thread));
+        let writes = changes(&http);
+        let [(update, edited), (remove, deleted)] = writes.as_slice() else {
+            panic!("{writes:?}")
+        };
+        assert_eq!(update, "/api/chat.update");
+        assert_eq!(edited["ts"], ts);
+        assert_eq!(edited["channel"], "d0123abc");
+        assert_eq!(edited["text"], "the report");
+        assert_eq!(remove, "/api/chat.delete");
+        assert_eq!(deleted, &json!({"channel":"d0123abc","ts":ts}));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_needs_the_same_agent_installation_conversation_and_current_grant() {
+    for durable in [false, true] {
+        let directory = temporary();
+        let http = numbered_slack();
+        let driver = slack(&http.base).driver();
+        let store = durable.then(|| durable_store(directory.path()));
+        let post = act_as(
+            &driver,
+            direct_post(Some(THREAD)),
+            &[("post", json!({"text":"teh report"}))],
+            (&MESSAGE_CAPABILITIES, InvocationOutcome::Succeeded),
+            "reviewer",
+            store.clone(),
+        )
+        .await;
+        let ts = &receipts(&post)[0]["ts"];
+        let calls = [
+            ("edit", json!({"ts":ts,"text":"mine"})),
+            ("delete", json!({"ts":ts})),
+        ];
+        let other_thread = "1700000000.000900";
+        let same = || direct_post(Some(THREAD));
+        let mut team = same();
+        team.conversation.container = Some("t4567xyz".into());
+        let mut connection = same();
+        connection.transport = "another-slack".into();
+        for (inbound, agent) in [
+            (same(), "editor"),
+            (team, "reviewer"),
+            (connection, "reviewer"),
+            (direct_post(None), "reviewer"),
+            (direct_post(Some(other_thread)), "reviewer"),
+            (threaded(THREAD), "reviewer"),
+        ] {
+            let refused = act_as(
+                &driver,
+                inbound,
+                &calls,
+                (&MESSAGE_CAPABILITIES, InvocationOutcome::Succeeded),
+                agent,
+                store.clone(),
+            )
+            .await;
+            assert!(receipts(&refused).is_empty(), "{refused}");
+        }
+        let denied = act_as(
+            &driver,
+            same(),
+            &calls,
+            (&MESSAGE_CAPABILITIES[..1], InvocationOutcome::Denied),
+            "reviewer",
+            store.clone(),
+        )
+        .await;
+        assert!(receipts(&denied).is_empty(), "{denied}");
+        assert!(changes(&http).is_empty());
+        drop(store);
+        if durable {
+            assert_eq!(
+                reopened(directory.path(), &http, same(), &calls)
+                    .await
+                    .len(),
+                2
+            );
+        } else {
+            act(&driver, same(), &calls, InvocationOutcome::Succeeded).await;
+        }
+        assert_eq!(changes(&http).len(), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turns_started_before_slack_login_can_post_and_correct_across_restarts() {
+    let directory = temporary();
+    let http = numbered_slack();
+    let mut ts = Value::Null;
+    for verb in ["post", "edit", "delete"] {
+        let mut transport = slack_before_login(&http.base);
+        let input = match verb {
+            "post" => json!({"text":"teh report"}),
+            "edit" => json!({"ts":ts,"text":"the report"}),
+            "delete" => json!({"ts":ts}),
+            _ => unreachable!(),
+        };
+        let broker_dir = temporary();
+        let (script, responses) = message_script(
+            &[(verb, input)],
+            &MESSAGE_CAPABILITIES,
+            InvocationOutcome::Succeeded,
+        );
+        let (broker, _) = stub_broker(broker_dir.path(), responses).await;
+        let model = InterruptibleModel::new([script_call(&script), answer("done")]);
+        let mut runner = runner_with(broker, Arc::new(Arc::clone(&model)), 1);
+        Arc::get_mut(&mut runner).unwrap().durable = Some(durable_store(directory.path()));
+        if verb == "edit" {
+            transport.connect().await.unwrap();
+        }
+        let turn = run_session(
+            runner,
+            route(model_config()),
+            threaded(THREAD),
+            transport.driver(),
+        );
+        let login = async {
+            model.wait_until_entered().await;
+            if verb != "edit" {
+                transport.connect().await.unwrap();
+            }
+            model.release();
+        };
+        tokio::join!(turn, login);
+        let prompt = model.prompt(1);
+        let (_, tool) = prompt.iter().rfind(|(role, _)| role == "tool").unwrap();
+        let result = receipts(tool);
+        assert_eq!(result.len(), 1, "{verb}: {tool}");
+        if verb == "post" {
+            ts = result[0]["ts"].clone();
+        } else {
+            assert_eq!(result[0]["ts"], ts);
+        }
+    }
+    let writes = changes(&http);
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].0, "/api/chat.update");
+    assert_eq!(writes[0].1["text"], "the report");
+    assert_eq!(writes[1].0, "/api/chat.delete");
+    assert!(writes.iter().all(|(_, body)| body["ts"] == ts));
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_slack_login_respects_the_command_deadline_and_stop() {
+    let http = numbered_slack();
+    let mut transport = slack_before_login(&http.base);
+    let driver = transport.driver();
+    let slack = driver.slack().unwrap();
+    let turn = crate::transport::slack::PostTurn::new(
+        &threaded(THREAD),
+        &route(model_config()).agent,
+        None,
+    );
+    let tree = super::wakes::probe_tree().with_timeout(Duration::from_secs(5));
+    let never = CancelSignal::never();
+    let (cancel, stop) = CancelSignal::pair();
+    let waiting = slack.post_context(&turn, &stop, &tree);
+    tokio::pin!(waiting);
+    assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+    cancel.cancel();
+    assert!(matches!(waiting.await, Err(TransportError::AnswerStopped)));
+    assert!(matches!(
+        slack.post_context(&turn, &never, &tree).await,
+        Err(TransportError::ConnectTimeout)
+    ));
+    tokio::time::resume();
+    let tree = super::wakes::probe_tree();
+    let waiting = slack.post_context(&turn, &never, &tree);
+    tokio::pin!(waiting);
+    assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+    assert!(http.calls().is_empty());
+    transport.connect().await.unwrap();
+    waiting.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_the_installed_bot_cannot_transfer_a_post() {
+    let directory = temporary();
+    let mut ts = Value::Null;
+    for (turn, bot) in [BOT_USER, "u2other", BOT_USER].into_iter().enumerate() {
+        let socket = spawn_socket_mock(vec![]);
+        let handler = slack_handler(vec![socket.url]);
+        let http = spawn_http_mock(move |path, body| match path {
+            "/api/auth.test" => json!({"ok":true, "user_id":bot, "team_id":TEAM}),
+            "/api/chat.getPermalink" => json!({"ok":false,"error":"message_not_found"}),
+            _ => handler(path, body),
+        });
+        let mut transport = slack_before_login(&http.base);
+        transport.connect().await.unwrap();
+        let call = if turn == 0 {
+            ("post", json!({"text":"original"}))
+        } else {
+            ("edit", json!({"ts":ts,"text":"edited"}))
+        };
+        let tool = act_as(
+            &transport.driver(),
+            threaded(THREAD),
+            &[call],
+            (&MESSAGE_CAPABILITIES, InvocationOutcome::Succeeded),
+            "reviewer",
+            Some(durable_store(directory.path())),
+        )
+        .await;
+        if turn == 0 {
+            ts = receipts(&tool)[0]["ts"].clone();
+        }
+        assert_eq!(changes(&http).len(), usize::from(turn == 2), "{tool}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_file_share_keeps_its_own_timestamp_after_restart() {
+    let directory = temporary();
+    let service = SlackStandIn::start(None);
+    let broker_dir = temporary();
+    let (broker, _) = stub_broker_assets(
+        broker_dir.path(),
+        vec![
+            plain_response(post_listing()),
+            plain_response(upper_proposal("create")),
+            asset_response(b"report", "text/plain"),
+            plain_response(upper_proposal("send")),
+            queued_response(1),
+            plain_response(post_proposal("teh report")),
+            queued_response_of(vec![]),
+        ],
+    )
+    .await;
+    let model = ModelScript::new([
+        script_call("probe upper --text create"),
+        script_call("probe upper --text send; chat slack message post 'teh report'"),
+        answer("done"),
+    ]);
+    let mut runner = runner(broker, Arc::clone(&model), 4);
+    Arc::get_mut(&mut runner).unwrap().durable = Some(durable_store(directory.path()));
+    run_session(
+        runner,
+        route(model_config()),
+        slack_inbound(),
+        slack(&service.mock.base).driver(),
+    )
+    .await;
+    assert_eq!(service.completions().len(), 1);
+    let post = receipts(&tool_message(&model, 2));
+    assert_eq!(post[0]["ts"], SHARE_TS);
+    for call in [
+        ("edit", json!({"ts": SHARE_TS, "text":"the report"})),
+        ("delete", json!({"ts":SHARE_TS})),
+    ] {
+        reopened(directory.path(), &service.mock, slack_inbound(), &[call]).await;
+    }
+    reopened(
+        directory.path(),
+        &service.mock,
+        slack_inbound(),
+        &[("edit", json!({"ts":SHARE_TS,"text":"gone"}))],
+    )
+    .await;
+    let writes = changes(&service.mock);
+    let [(update, edited), (delete, deleted)] = writes.as_slice() else {
+        panic!("{writes:?}")
+    };
+    assert_eq!(update, "/api/chat.update");
+    assert_eq!(edited["ts"], SHARE_TS);
+    assert_eq!(edited["text"], "the report");
+    assert_eq!(delete, "/api/chat.delete");
+    assert_eq!(deleted["ts"], SHARE_TS);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_confirmed_ids_survive_even_without_a_permalink() {
+    let directory = temporary();
+    let http = spawn_http_mock(|path, body| {
+        if path.starts_with("/api/chat.getPermalink") {
+            return json!({"ok":false,"error":"message_not_found"});
+        }
+        if path == "/api/chat.delete" {
+            return json!({"ok":false,"error":"cant_delete_message"});
+        }
+        let request: Value = serde_json::from_str(body).unwrap();
+        match request["text"].as_str() {
+            Some("unclear") => json!({"ok":true,"channel":"wrong","ts":"1700000001.000001"}),
+            Some("confirmed") => json!({"ok":true,"channel":"c0123abc","ts":"1700000001.000002"}),
+            _ => json!({"ok":true,"channel":"c0123abc","ts":"1700000001.000003"}),
+        }
+    });
+    let receipts = reopened(
+        directory.path(),
+        &http,
+        threaded(THREAD),
+        &[
+            ("post", json!({"text":"unclear"})),
+            ("post", json!({"text":"confirmed"})),
+        ],
+    )
+    .await;
+    assert_eq!(
+        receipts,
+        [json!({"ts":"1700000001.000002","permalink":null})]
+    );
+    let ts = &receipts[0]["ts"];
+    let refused = reopened(
+        directory.path(),
+        &http,
+        threaded(THREAD),
+        &[("delete", json!({"ts":ts}))],
+    )
+    .await;
+    assert!(refused.is_empty());
+    let edits = [1, 2, 3].map(|n| {
+        (
+            "edit",
+            json!({"ts":format!("1700000001.{n:06}"),"text":"better"}),
+        )
+    });
+    reopened(directory.path(), &http, threaded(THREAD), &edits).await;
+    let writes = changes(&http);
+    let [(delete, deleted), (update, edited)] = writes.as_slice() else {
+        panic!("{writes:?}")
+    };
+    assert_eq!(delete, "/api/chat.delete");
+    assert_eq!(update, "/api/chat.update");
+    assert_eq!(&deleted["ts"], ts);
+    assert_eq!(&edited["ts"], ts);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_connection_evicts_its_oldest_post_across_threads_and_restarts() {
+    let directory = temporary();
+    let http = numbered_slack();
+    let edit = |n| {
+        (
+            "edit",
+            json!({"ts":format!("1700000002.{n:06}"),"text":"better"}),
+        )
+    };
+    drop(durable_store(directory.path()));
+    assert!(
+        reopened(directory.path(), &http, threaded(THREAD), &[edit(0)])
+            .await
+            .is_empty()
+    );
+    {
+        let driver = slack(&http.base).driver();
+        let slack = driver.slack().unwrap();
+        let turn = crate::transport::slack::PostTurn::new(
+            &threaded(THREAD),
+            &route(model_config()).agent,
+            Some(durable_store(directory.path())),
+        );
+        let context = slack
+            .post_context(&turn, &CancelSignal::never(), &super::wakes::probe_tree())
+            .await
+            .unwrap();
+        let full = (0..1024)
+            .map(|n| format!("1700000002.{n:06}"))
+            .collect::<Vec<_>>();
+        slack.confirm_posts(&context, &full);
+    }
+    let other = threaded("1700000000.000900");
+    reopened(
+        directory.path(),
+        &http,
+        other,
+        &[("post", json!({"text":"next"}))],
+    )
+    .await;
+    reopened(
+        directory.path(),
+        &http,
+        threaded(THREAD),
+        &[edit(0), edit(1), edit(1023)],
+    )
+    .await;
+    let written = changes(&http)
+        .into_iter()
+        .map(|(_, body)| body["ts"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(written, ["1700000002.000001", "1700000002.001023"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2249,7 +2923,8 @@ async fn only_the_gateways_own_messages_in_this_conversation_can_be_changed() {
     )
     .await;
     assert_eq!(
-        tool.matches("only its own messages here").count(),
+        tool.matches("I have no record that this agent posted")
+            .count(),
         calls.len(),
         "{tool}"
     );
@@ -2435,12 +3110,21 @@ async fn only_the_uploads_own_share_can_be_changed_when_the_file_is_shared_elsew
                 let replier = driver.slack().expect("a Slack driver");
                 let mut receipt = crate::transport::receipt::Receipt::default();
                 let mut sent = crate::transport::slack::Sent::new(&mut receipt);
+                let turn = crate::transport::slack::PostTurn::new(
+                    &inbound,
+                    &route(model_config()).agent,
+                    None,
+                );
+                let context = replier
+                    .post_context(&turn, &CancelSignal::never(), &super::wakes::probe_tree())
+                    .await
+                    .unwrap();
                 replier
-                    .post_now(&inbound.reply, reply, &CancelSignal::never(), &mut sent)
+                    .post_now(&context, reply, &CancelSignal::never(), &mut sent)
                     .await
                     .expect("the post is shared");
                 let mut posted = Vec::new();
-                replier.name_posts(&inbound.reply, sent, &mut posted).await;
+                replier.name_posts(sent, &mut posted).await;
                 let named = posted
                     .iter()
                     .map(|post| post.ts.as_str())

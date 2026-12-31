@@ -142,7 +142,7 @@ pub(crate) fn excerpt(text: &str) -> String {
     let mut chars = text.chars();
     let mut line: String = chars
         .by_ref()
-        .take(200)
+        .take(dekopon_shell::limits::SUMMARY_CHARS)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     if chars.next().is_some() {

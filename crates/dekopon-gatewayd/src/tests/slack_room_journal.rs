@@ -1948,6 +1948,73 @@ fn level_route(level: MemoryLevel) -> crate::routes::BoundRoute {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_decline_shows_the_next_room_speaker_only_confirmed_posts() {
+    for post in [false, true] {
+        let directory = temporary();
+        let journal = temporary();
+        let mut responses = vec![ResponseEnvelope::chat_capabilities(
+            vec![capability("chat.slack.message.post")],
+            vec!["chat".into()],
+            BTreeMap::new(),
+            Some("alice".parse().unwrap()),
+        )];
+        let mut turns = Vec::new();
+        if post {
+            responses.extend(
+                ["first", "second", "refused"].map(super::reply_attachments::post_proposal),
+            );
+            turns.push(script_call("chat slack message post first; chat slack message post second; chat slack message post refused"));
+        }
+        responses.push(mapped("bob", "cli-probe.reverse"));
+        let (broker, _) = stub_broker(directory.path(), responses).await;
+        turns.extend([decline_reply(), answer("ok")]);
+        let models = ModelScript::new(turns);
+        let mut runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), journal.path());
+        let (route, first) = followed_room(&mut runner, "any news?");
+        let http = spawn_http_mock(|_, body| {
+            if body.contains("refused") {
+                return json!({"ok": false, "error": "access_denied"});
+            }
+            let ts = if body.contains("first") {
+                "1700000000.000002"
+            } else {
+                "1700000000.000003"
+            };
+            json!({"ok": true, "channel": "GROOM", "ts": ts})
+        });
+        let driver = slack(&http.base).driver();
+        run_session(
+            Arc::clone(&runner),
+            route.clone(),
+            first,
+            Arc::clone(&driver),
+        )
+        .await;
+        let sent = http
+            .calls()
+            .into_iter()
+            .filter(|(path, _)| path == "/api/chat.postMessage")
+            .count();
+        assert_eq!(sent, if post { 3 } else { 0 });
+        if post {
+            assert!(tool_message(&models, 1).contains("access_denied"));
+        }
+        let next = said("u2", "1700000000.000004", ROOT, "and now?");
+        run_session(runner, route, next, driver).await;
+        let prompt = models.prompt(1 + usize::from(post));
+        let replies: Vec<_> = prompt
+            .iter()
+            .filter_map(|(role, text)| (role == "assistant").then_some(text.as_str()))
+            .collect();
+        if post {
+            assert_eq!(replies, ["", "first\n\nsecond"]);
+        } else {
+            assert!(replies.is_empty(), "{replies:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn unanswered_room_messages_reset_the_pause_even_when_the_resumed_turn_is_silent() {
     for (quiet_minutes, expected) in [(35, None), (60, Some("1 hour"))] {
         let directory = temporary();

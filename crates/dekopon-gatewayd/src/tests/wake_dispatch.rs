@@ -899,12 +899,16 @@ fn broker_back(
 struct Chat {
     refusals: AtomicUsize,
     losses: AtomicUsize,
-    posted: Mutex<Vec<String>>,
+    posted: Mutex<Vec<(ReplyTarget, String)>>,
 }
 
 impl Chat {
     fn posted(&self) -> Vec<String> {
-        self.posted.lock().clone()
+        self.posted
+            .lock()
+            .iter()
+            .map(|(_, text)| text.clone())
+            .collect()
     }
 }
 
@@ -916,7 +920,7 @@ impl ChatDriver for Chat {
 
     async fn reply(
         &self,
-        _target: &ReplyTarget,
+        target: &ReplyTarget,
         reply: OutboundReply,
     ) -> Result<(), TransportError> {
         let left = |left: usize| left.checked_sub(1);
@@ -934,7 +938,7 @@ impl ChatDriver for Chat {
         {
             return Err(TransportError::Response);
         }
-        self.posted.lock().push(reply.text);
+        self.posted.lock().push((target.clone(), reply.text));
         Ok(())
     }
 }
@@ -1100,9 +1104,12 @@ impl Room {
     }
 
     fn ends_for(&self, inbound: &InboundMessage, text: &str) {
+        drop(self.starts_for(inbound, text));
+    }
+
+    fn starts_for(&self, inbound: &InboundMessage, text: &str) -> crate::jobs::Admitted {
         let anchor = Anchor::for_job(inbound, &journal_route()).unwrap();
-        let admitted = self
-            .runner
+        self.runner
             .jobs
             .admit(
                 (
@@ -1114,8 +1121,16 @@ impl Room {
                 Arc::from(text),
                 &self.runner.shell_threads,
             )
-            .unwrap();
-        drop(admitted);
+            .unwrap()
+    }
+
+    async fn recover_jobs(&self) -> Vec<crate::wake::JobNotice> {
+        let config = resolved(self.directory.path(), &self.document).await;
+        let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
+        self.runner
+            .jobs
+            .recover(Default::default(), Arc::new(routes), BTreeMap::new())
+            .await
     }
 
     fn admit_build(
@@ -2568,13 +2583,7 @@ async fn waiting_for_one_recovered_job_withdraws_only_its_part_of_the_report() {
         Arc::new(ModelScript::forbidden()),
         (4, 16),
     );
-    let config = resolved(room.directory.path(), &room.document).await;
-    let routes = RoutingTable::bind(&config, &reviewer_and_planner()).unwrap();
-    let reports = room
-        .runner
-        .jobs
-        .recover(Default::default(), Arc::new(routes), BTreeMap::new())
-        .await;
+    let reports = room.recover_jobs().await;
     assert_eq!(reports.len(), 1);
     drop(reports);
     let owner = crate::jobs::JobOwner::of(&inbound);

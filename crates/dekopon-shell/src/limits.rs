@@ -179,6 +179,7 @@ impl Budget {
 }
 
 const MAX_STOPPED_CALL_BYTES: usize = 1024;
+pub const SUMMARY_CHARS: usize = 200;
 
 #[derive(Debug)]
 pub struct OutputBuffer {
@@ -271,10 +272,41 @@ struct Capture {
     reserved: usize,
     #[serde(skip)]
     previews: Vec<JobPreview>,
+    #[serde(skip)]
+    last_line: Option<LastLine>,
     head: Arc<Vec<u8>>,
     tail: Vec<u8>,
     gap: bool,
     stopped: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LastLine(Vec<u8>);
+
+impl LastLine {
+    fn push(&mut self, previous: &Counts, bytes: &[u8]) {
+        // Inline output drops one final newline before taking the last line.
+        if previous.bytes != 0 && !previous.open {
+            self.append(b"\n");
+        }
+        let text = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+        for part in text.split_inclusive(|&byte| byte == b'\n') {
+            self.append(part);
+        }
+    }
+
+    fn append(&mut self, part: &[u8]) {
+        const LIMIT: usize = (SUMMARY_CHARS + 1) * 4;
+        if self.0.ends_with(b"\n") {
+            self.0.clear();
+        }
+        let keep = part.len().min(LIMIT - self.0.len());
+        self.0.extend_from_slice(&part[..keep]);
+        if keep < part.len() && part.ends_with(b"\n") {
+            self.0.truncate(LIMIT - 1);
+            self.0.push(b'\n');
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -342,6 +374,7 @@ impl Capture {
             bound: None,
             reserved: 0,
             previews: Vec::new(),
+            last_line: None,
             head: Arc::default(),
             tail: Vec::new(),
             gap: false,
@@ -362,6 +395,9 @@ impl Capture {
                 return self.push(bytes);
             }
             self.bound = bound;
+        }
+        if let Some(line) = &mut self.last_line {
+            line.push(&self.total, bytes);
         }
         self.total = total;
         if !self.strategy.keep.tail.is_empty() {
@@ -411,6 +447,7 @@ impl Capture {
                 bound: Some(bound),
                 head: Arc::clone(&self.head),
                 tail: self.tail.clone(),
+                last_line: self.last_line.clone(),
                 stopped: self.stopped.clone(),
                 ..Self::new(Arc::clone(&self.strategy))
             });
@@ -469,6 +506,7 @@ impl Capture {
             rendered[index] = text;
         }
         let mut expanded = Self::new(Arc::clone(&self.strategy));
+        expanded.last_line = self.last_line.as_ref().map(|_| LastLine::default());
         expanded.stopped.clone_from(&self.stopped);
         let mut cursor = 0;
         for (preview, text) in self.previews.iter().zip(rendered) {
@@ -514,6 +552,9 @@ impl Capture {
         self.bound.get_or_insert(Unit::Bytes);
         self.gap = true;
         self.tail.clear();
+        if let Some(line) = &mut self.last_line {
+            line.0.clear();
+        }
     }
 
     fn render(&self, path: Option<&str>) -> String {
@@ -713,6 +754,7 @@ impl OutputBuffer {
     }
 
     pub(crate) fn for_job(progress: JobProgress, routing: JobRouting) -> Self {
+        progress.0.lock().last_line = Some(LastLine::default());
         let mut output = Self::over(progress.0);
         output.channels = match routing {
             JobRouting::Combined => Channels::Combined,
@@ -937,7 +979,10 @@ impl OutputBuffer {
             } else {
                 Kept::Nowhere
             };
-            let (window, receipt) = whole.settle_window(kept);
+            let (mut window, receipt) = whole.settle_window(kept);
+            if let Some(line) = self.whole.lock().last_line.take() {
+                window.last_line = String::from_utf8_lossy(&line.0).into_owned();
+            }
             crate::JobOutput::cut(window, receipt)
         } else {
             self.whole.lock().job_view("within the spool threshold")
@@ -1439,6 +1484,37 @@ mod tests {
         let (shown, receipt) = whole.settle(Kept::Nowhere);
         assert_eq!(receipt.bytes, 30004);
         assert_eq!(shown.matches('�').count(), 2000);
+    }
+
+    #[test]
+    fn cut_job_lines_match_inline_output_across_writes() {
+        let run = |before: &[u8], line: &str| {
+            let mut output = OutputBuffer::for_job(Default::default(), super::JobRouting::Combined);
+            output.capture(before);
+            for chunk in line.as_bytes().chunks(11) {
+                output.capture(chunk);
+            }
+            output.settle_job(|_| Kept::Nowhere)
+        };
+        let mut before = vec![b'x'; 41_000];
+        before.push(b'\n');
+        for line in [
+            "finished🙂",
+            "finished🙂\n",
+            "finished🙂\r\n",
+            "done\n\n",
+            "done\n\n\n",
+        ] {
+            let inline = run(b"", line);
+            let cut = run(&before, line);
+            assert_eq!(cut.last_line(), inline.last_line(), "{line:?}");
+        }
+        assert_eq!(run(b"", "").last_line(), None);
+        let long = "🙂".repeat(12_000);
+        let output = run(b"", &long);
+        let prefix = output.last_line().unwrap();
+        assert!(long.starts_with(prefix));
+        assert_eq!(prefix.chars().count(), super::SUMMARY_CHARS + 1);
     }
 
     #[test]

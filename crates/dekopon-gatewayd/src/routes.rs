@@ -6,7 +6,8 @@ use std::{
 
 use dekopon_agent::{meta::ReactionsView, prompt::PromptLimits};
 use dekopon_broker_protocol::{
-    ChatIds, ChatTransportKind, Connection, Conversation, ConversationKind, FolderPath,
+    ChatIds, ChatTransportKind, CommentOrigin, Connection, Conversation, ConversationKind,
+    FolderPath,
 };
 use dekopon_config::{LocalCatalog, Skill};
 use dekopon_core::{
@@ -475,13 +476,11 @@ impl RoutingTable {
     }
 
     pub fn route(&self, message: &InboundMessage) -> Option<&BoundRoute> {
-        self.find(
+        self.find_destination(
             &message.transport,
             &message.conversation,
-            message.comment.as_ref().map_or_else(
-                || message.subject.name(),
-                |origin| origin.destination.name(),
-            ),
+            message.subject.name(),
+            message.comment.as_deref(),
         )
         .filter(|route| {
             message
@@ -495,12 +494,13 @@ impl RoutingTable {
         claim: &dekopon_broker_protocol::Attestation,
     ) -> Option<&BoundRoute> {
         let scope = claim.scope.as_ref()?;
-        let subject = claim
-            .comment
-            .as_ref()
-            .map_or_else(|| claim.subjects.name(), |origin| origin.destination.name());
-        self.find(scope.transport.as_str(), &scope.conversation, subject)
-            .filter(|route| route.agent == claim.agent && route.path.service() == Some(scope.kind))
+        self.find_destination(
+            scope.transport.as_str(),
+            &scope.conversation,
+            claim.subjects.name(),
+            claim.comment.as_deref(),
+        )
+        .filter(|route| route.agent == claim.agent && route.path.service() == Some(scope.kind))
     }
 
     pub(crate) fn summary_models(
@@ -518,14 +518,23 @@ impl RoutingTable {
     }
 
     pub(crate) fn answering(&self, anchor: &Anchor) -> Option<&BoundRoute> {
-        self.find(
+        self.find_destination(
             anchor.transport().as_str(),
             anchor.conversation(),
-            anchor
-                .comment
-                .as_ref()
-                .map_or_else(|| anchor.subject(), |origin| origin.destination.name()),
+            anchor.subject(),
+            anchor.comment.as_deref(),
         )
+    }
+
+    pub(crate) fn find_destination(
+        &self,
+        transport: &str,
+        conversation: &Conversation,
+        subject: &Subject,
+        comment: Option<&CommentOrigin>,
+    ) -> Option<&BoundRoute> {
+        let destination = comment.map_or(subject, |origin| origin.destination.name());
+        self.find(transport, conversation, destination)
     }
 
     pub(crate) fn find(

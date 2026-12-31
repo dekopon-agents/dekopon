@@ -183,15 +183,18 @@ async fn an_empty_account_or_a_full_context_says_so_in_chat() {
     ] {
         let (capture, _guard) = capture_spans();
         let body = json!({"error":error});
-        let response = if status == 200 {
-            format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {body}\n\n").into_bytes()
+        let (content_type, response) = if status == 200 {
+            (
+                "text/event-stream",
+                format!("data: {body}\n\n").into_bytes(),
+            )
         } else {
-            super::failover::response(status, body)
+            ("application/json", serde_json::to_vec(&body).unwrap())
         };
-        let base = serve_http(move |_, _, _| response.clone());
+        let http = spawn_raw_http_mock(move |_| (status, content_type, response.clone()));
         let model = serde_json::from_value(json!({
             "kind": "openaiCompatible", "name": "local", "model": "fixture",
-            "endpoint": format!("{base}/v1"), "timeoutMs": 60_000
+            "endpoint": format!("{}/v1", http.base), "timeoutMs": 60_000
         }))
         .unwrap();
         let directory = temporary();
@@ -211,8 +214,11 @@ async fn an_empty_account_or_a_full_context_says_so_in_chat() {
             tokio::time::advance(Duration::from_millis(1)).await;
         }
         assert_eq!(driver.replies(), [expected], "{status} {error}");
+        if expected == CREDIT {
+            assert_eq!(http.calls().len(), 1, "{status} {error}");
+        }
         let records = capture.records();
-        let mut classes = records
+        let classes = records
             .iter()
             .filter_map(|record| match record {
                 dekopon_test_support::Record::Span {
@@ -223,7 +229,6 @@ async fn an_empty_account_or_a_full_context_says_so_in_chat() {
                 | dekopon_test_support::Record::Event { .. } => None,
             })
             .collect::<Vec<_>>();
-        classes.dedup();
         assert_eq!(
             classes,
             class.into_iter().collect::<Vec<_>>(),

@@ -494,6 +494,103 @@ async fn a_cut_turn_goes_on_once_with_its_finished_steps_and_no_command_runs_aga
 }
 
 #[tokio::test]
+async fn restart_replays_only_whole_script_arguments() {
+    const CAP: usize = 4096;
+    const WARNING: &str = "Any of its commands may have taken effect.";
+    const SHORTENED: &str = "The script's arguments were shortened";
+    const CHECK: &str = "Check what the cut script did before you repeat any of it.";
+    for (channel, padding, bytes) in [
+        (DIRECT, "x".repeat(5000), 5025),
+        (DIRECT, "x".repeat(4071), CAP),
+        (DIRECT, "x".repeat(4072), CAP + 1),
+        (ROOM, "界".repeat(1500), 4525),
+    ] {
+        let mut world = World::new().await;
+        let memory = &mut world.config["routes"][SLACK_FOLDER]["memory"];
+        memory["capture"] = json!({"maxItemBytes": CAP});
+        memory["maxBytes"] = json!(65536);
+        let completed = if bytes == CAP {
+            format!("{STEP} # {}", "x".repeat(5000))
+        } else {
+            STEP.to_owned()
+        };
+        let done = json!({"command": completed});
+        let interrupted = json!({"command": format!("sleep 60 # {padding}")});
+        assert_eq!(interrupted.to_string().len(), bytes);
+        let first = world.begin(End::Kill).await;
+        world.see(|chats| {
+            chats.scripted.extend([
+                tool_call("done", "bash", done.clone()),
+                tool_call("sleep", "bash", interrupted.clone()),
+            ]);
+        });
+        world.say(&said(channel, None, ASKER, "<@U0BOTBOT> file the notes"));
+        world.asleep(2).await;
+        first.end().await;
+        world.append(&[
+            json!({"helper": 7}),
+            json!({"took": [{"steer": "notice", "shown": "pending update"}]}),
+        ]);
+        let second = world.start().await;
+        world.answers(2).await;
+        assert_eq!(world.scripts_here(), 0);
+        assert_eq!(world.posted(), [GOES_ON, "answer 3"]);
+        world.see(|chats| {
+            assert_eq!(chats.asked.len(), 3);
+            let messages = chats.asked.last().unwrap();
+            let calls: Vec<_> = messages
+                .iter()
+                .filter_map(|m| m["tool_calls"].as_array())
+                .flatten()
+                .collect();
+            let results: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
+            let mut expected = vec![("done", done)];
+            if bytes == CAP {
+                expected.push(("sleep", interrupted));
+            }
+            assert_eq!(calls.len(), expected.len(), "{calls:?}");
+            assert_eq!(results.len(), expected.len());
+            for ((call, result), (id, arguments)) in calls.iter().zip(&results).zip(expected) {
+                assert_eq!(call["id"], id);
+                assert_eq!(call["function"]["name"], "bash");
+                assert_eq!(
+                    serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap())
+                        .unwrap(),
+                    arguments
+                );
+                assert_eq!(result["tool_call_id"], id);
+            }
+            assert!(
+                results[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("first-step-42")
+            );
+            let warning = messages
+                .iter()
+                .find(|m| m["content"].as_str().is_some_and(|s| s.contains(WARNING)))
+                .unwrap();
+            assert_eq!(warning["role"], if bytes == CAP { "tool" } else { "user" });
+            let text = shown(messages);
+            for line in [
+                "pending update",
+                "and cut this script.",
+                WARNING,
+                "s7 has no saved history",
+                NOTE,
+                GO_ON,
+                CHECK,
+            ] {
+                assert_eq!(text.matches(line).count(), 1, "{line}: {text}");
+            }
+            assert_eq!(text.matches(SHORTENED).count(), usize::from(bytes > CAP));
+        });
+        assert!(world.running().is_empty());
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn a_turn_that_went_on_and_is_cut_again_waits_for_the_person() {
     for how in [End::Kill, End::Stop] {
         let world = World::new().await;
@@ -2577,5 +2674,214 @@ async fn a_waiting_tag_is_answered_without_following_after_a_stop_and_restart() 
                 .meta_for_test("follow-stop/")
                 .is_empty()
         );
+    }
+}
+
+#[tokio::test]
+async fn a_missed_stop_still_ends_a_resumed_stay_after_a_second_kill() {
+    let world = World::new().await;
+    let first = world.begin(End::Kill).await;
+    let tag = said(ROOM, None, ASKER, INVITE);
+    world.see(|chats| chats.parked.insert(("model", "")));
+    world.say(&tag);
+    world
+        .until("the tag starts a turn", |world| world.asked().len() == 1)
+        .await;
+    first.end().await;
+
+    world.post(&said(ROOM, Some(ts(&tag)), COLLEAGUE, "stop"));
+    let read = ("conversations.history", ROOM);
+    world.see(|chats| {
+        chats.parked.insert(read);
+        chats.scripted.push_back(script_call("follow stay"));
+    });
+    let second = world.begin(End::Kill).await;
+    world
+        .until("the resumed turn has asked to stay", |world| {
+            world.asked().len() == 3 && world.written().contains(r#""follow":"#)
+        })
+        .await;
+    world.see(|chats| chats.parked.remove(&read));
+    world.wait_for_stop_commit().await;
+    second.end().await;
+    assert_eq!(world.posted(), [GOES_ON]);
+    world.see(|chats| chats.parked.clear());
+    let third = world.start().await;
+    world.answers(2).await;
+    third.stop().await;
+    assert_eq!(world.posted(), [GOES_ON, WHEN_TOLD]);
+    let store = durable_store(world.directory.path());
+    assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+}
+
+#[tokio::test]
+async fn a_missed_stop_prevents_a_resumed_answer_from_following() {
+    resumed_tag(Invitation::Answer).await;
+}
+
+#[tokio::test]
+async fn a_missed_stop_prevents_a_resumed_follow_stay() {
+    dekopon_test_support::supply_worker();
+    resumed_tag(Invitation::ResumedStay).await;
+}
+
+#[tokio::test]
+async fn a_missed_stop_ends_the_first_follow_requested_before_the_cut() {
+    resumed_tag(Invitation::FirstStay).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Invitation {
+    Answer,
+    ResumedStay,
+    FirstStay,
+}
+
+async fn resumed_tag(invitation: Invitation) {
+    let stay = invitation == Invitation::ResumedStay;
+    for (channel, read) in [
+        (ROOM, "conversations.history"),
+        (CHANNEL, "conversations.replies"),
+    ] {
+        for stopped in [false, true] {
+            let world = World::new().await;
+            let first = world.begin(End::Kill).await;
+            let (root, mut posts) = match invitation {
+                Invitation::FirstStay => {
+                    world.see(|chats| chats.scripted.push_back(script_call("follow stay")));
+                    (None, Vec::new())
+                }
+                Invitation::Answer | Invitation::ResumedStay => {
+                    (Some(world.followed(channel).await), vec!["answer 1"])
+                }
+            };
+            world.see(|chats| chats.parked.insert(("model", "")));
+            let tag = said(
+                channel,
+                root.as_deref(),
+                ASKER,
+                "<@U0BOTBOT> file the notes",
+            );
+            let thread = Some(root.as_deref().unwrap_or_else(|| ts(&tag)));
+            world.say(&tag);
+            world
+                .until("the tagged request reaches the model", |world| {
+                    world.asked().len() == 2
+                })
+                .await;
+            first.end().await;
+            assert_eq!(world.posted(), posts);
+            if invitation == Invitation::FirstStay {
+                assert!(world.written().contains(r#""follow":"#));
+                let store = durable_store(world.directory.path());
+                assert!(store.restore(SystemTime::now()).unwrap().follows.is_empty());
+            }
+            let anchor: crate::store::AnchorRow =
+                serde_json::from_value(world.lines()[0]["turn"]["anchor"].clone()).unwrap();
+            let key = crate::routes::follow_key(
+                anchor.transport.as_str(),
+                &anchor.agent,
+                &anchor.conversation,
+            );
+
+            if stopped {
+                world.post(&said(channel, thread, COLLEAGUE, "stop"));
+            }
+            let (second, table) = world.resume_while_reading(channel, read, stay).await;
+            in_order(&world.shown(), &["file the notes", GO_ON]);
+            world.see(|chats| chats.parked.remove(&(read, channel)));
+            world.dispatched_while_parked(1).await;
+            if stopped {
+                world.wait_for_stop_commit().await;
+                table.wait_for_group_stop(&key).await;
+                assert!(table.invited(&key).is_none(), "{channel}");
+            }
+            posts.push(GOES_ON);
+            assert_eq!(world.posted(), posts);
+            world.see(|chats| chats.parked.clear());
+            posts.push("Filed.");
+            world.answers(posts.len()).await;
+            assert_eq!(world.posted(), posts);
+            if stay {
+                assert_eq!(world.shown().contains("not following this chat"), stopped);
+            }
+            if !stopped {
+                let operation = if stay { "invited" } else { "refreshed" };
+                assert_eq!(
+                    world
+                        .logs
+                        .events_where(
+                            "dekopon_gatewayd",
+                            &[("audit.event", "gateway.follow"), ("operation", operation)]
+                        )
+                        .len(),
+                    1
+                );
+            }
+            assert_eq!(table.invited(&key).is_none(), stopped, "{channel}");
+            drop(table);
+            if stopped {
+                let chatter = said(channel, thread, THIRD, "the release is ready");
+                world.say(&chatter);
+                world.acknowledged(&chatter).await;
+                world.settled().await;
+                world.assert_answers(posts.len());
+                assert_eq!(world.asked().len(), 3 + usize::from(stay));
+            }
+            second.stop().await;
+            let store = durable_store(world.directory.path());
+            assert_eq!(
+                store.restore(SystemTime::now()).unwrap().follows.len(),
+                usize::from(!stopped)
+            );
+            drop(store);
+            if stopped {
+                let third = world.start().await;
+                world.caught_up(2).await;
+                world.say(&said(channel, thread, THIRD, "<@U0BOTBOT> watch again"));
+                world.answers(posts.len() + 1).await;
+                third.stop().await;
+                let store = durable_store(world.directory.path());
+                assert_eq!(store.restore(SystemTime::now()).unwrap().follows.len(), 1);
+            }
+        }
+    }
+}
+
+impl World {
+    async fn resume_while_reading(
+        &self,
+        channel: &'static str,
+        read: &'static str,
+        stay: bool,
+    ) -> (Running, Arc<crate::follow::FollowTable>) {
+        self.see(|chats| {
+            chats.calls.clear();
+            chats.parked.insert((read, channel));
+            chats.parked.insert(("scripted", ""));
+            if stay {
+                chats.scripted.push_back(script_call("follow stay"));
+            }
+            chats.scripted.push_back(answer("Filed."));
+        });
+        let pause = Arc::new(ResumePause::default());
+        let second = self.boot_with_pause(Duration::ZERO, Some(Arc::clone(&pause)));
+        self.until("the opened socket starts catch-up", |world| {
+            world.see(|chats| {
+                chats
+                    .calls
+                    .iter()
+                    .any(|(method, query)| method == read && query["channel"] == channel)
+            })
+        })
+        .await;
+        let table = pause.follows.get().unwrap().upgrade().unwrap();
+        assert_eq!(table.active_invitations(SystemTime::now()).len(), 1);
+        pause.release.notify_one();
+        self.until("the model resumes before Slack returns history", |world| {
+            world.asked().len() == 3
+        })
+        .await;
+        (second, table)
     }
 }
