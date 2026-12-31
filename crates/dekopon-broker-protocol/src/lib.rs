@@ -67,7 +67,7 @@ pub const STDERR_TRUNCATION_MARKER: &str = "\u{2026}[truncated]";
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub const ERROR_UNAUTHENTICATED: &str = "unauthenticated";
 const ERROR_UNMAPPED_SUBJECT: &str = "unmapped-subject";
-const ERROR_AGENT_DENIED: &str = "agent-denied";
+pub const ERROR_AGENT_DENIED: &str = "agent-denied";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionRefusal {
