@@ -7,11 +7,14 @@ usage() {
   exit 2
 }
 
-lab="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ "${LAB_SUPERVISED:-}" != 1 ]; then
   command -v python3 >/dev/null || { echo "lab: infrastructure: missing required command: python3" >&2; exit 5; }
-  exec python3 "$lab/contract.py" "$@"
+  exec python3 "${BASH_SOURCE[0]%run.sh}contract.py" "$@"
 fi
+unset model_key OPENROUTER_API_KEY
+IFS= read -r model_key
+exec </dev/null
+lab="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 trap 'echo "lab: infrastructure: runner command failed" >&2; exit 5' ERR
 [ "$#" -ge 2 ] || usage
 ref="$1"
@@ -27,7 +30,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 case "$profile" in fake | real) ;; *) usage ;; esac
-if [ "$profile" = real ] && [ -z "${OPENROUTER_API_KEY:-}" ]; then
+if [ "$profile" = real ] && [ -z "$model_key" ]; then
   echo "--profile real reads OPENROUTER_API_KEY from the environment; it is unset" >&2
   exit 5
 fi
@@ -149,12 +152,16 @@ with open(path, "w") as out:
 PYMETA
 
 lab_status=0
-python3 "$lab/lab.py" --run "$run" --state "$state" --bin "$state/bin" --scenario "$scenario" \
-  --profile "$profile" --otlp "http://127.0.0.1:$otlp_port" \
-  --broker-uid "$broker_uid" --gateway-uid "$gateway_uid" --ipc-gid "$ipc_gid" \
-  ${LAB_RUST_LOG:+--rust-log "$LAB_RUST_LOG"} ${LAB_REAL_MODEL:+--real-model "$LAB_REAL_MODEL"} \
-  --cost-cap "${LAB_COST_CAP_USD:-2}" \
-  || lab_status=$?
+(
+  if [ "$profile" = real ]; then
+    export OPENROUTER_API_KEY="$model_key"
+  fi
+  python3 "$lab/lab.py" --run "$run" --state "$state" --bin "$state/bin" --scenario "$scenario" \
+    --profile "$profile" --otlp "http://127.0.0.1:$otlp_port" \
+    --broker-uid "$broker_uid" --gateway-uid "$gateway_uid" --ipc-gid "$ipc_gid" \
+    ${LAB_RUST_LOG:+--rust-log "$LAB_RUST_LOG"} ${LAB_REAL_MODEL:+--real-model "$LAB_REAL_MODEL"} \
+    --cost-cap "${LAB_COST_CAP_USD:-2}"
+) || lab_status=$?
 
 collector_status=0
 collector_running="$(docker inspect --format '{{.State.Running}}' "$container")"

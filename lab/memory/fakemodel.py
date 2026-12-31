@@ -39,23 +39,30 @@ class Budget:
         self.price_in = price_in / 1e6
         self.price_out = price_out / 1e6
         self.spent = 0.0
+        self.reserved = 0.0
         self.prompt_tokens = 0
         self.completion_tokens = 0
         self.exceeded = threading.Event()
         self.lock = threading.Lock()
 
-    def admit(self, request_bytes):
-        worst = request_bytes / 3 * self.price_in + REAL_MAX_TOKENS * self.price_out
+    def reserve(self, request_bytes):
+        estimate = request_bytes / 3 * self.price_in + REAL_MAX_TOKENS * self.price_out
         with self.lock:
-            if self.spent + worst > self.cap:
+            if self.spent + self.reserved + estimate > self.cap:
                 self.exceeded.set()
-                return False
-            return True
+                return None
+            self.reserved += estimate
+            return estimate
 
-    def charge(self, usage):
-        prompt = int(usage.get("prompt_tokens") or 0)
-        completion = int(usage.get("completion_tokens") or 0)
+    def settle(self, estimate, usage):
+        if not isinstance(usage, dict):
+            return
+        prompt = usage.get("prompt_tokens")
+        completion = usage.get("completion_tokens")
+        if any(type(n) is not int or n < 0 for n in (prompt, completion)):
+            return
         with self.lock:
+            self.reserved -= estimate
             self.prompt_tokens += prompt
             self.completion_tokens += completion
             self.spent += prompt * self.price_in + completion * self.price_out
@@ -65,6 +72,7 @@ class Budget:
     def snapshot(self):
         with self.lock:
             return {"cap_usd": self.cap, "spent_usd": round(self.spent, 6),
+                    "reserved_usd": round(self.reserved, 6),
                     "prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
                     "exceeded": self.exceeded.is_set()}
 
@@ -73,6 +81,7 @@ class FakeModel:
     def __init__(self, calls_path, real=None):
         self.calls_path = calls_path
         self.real = real
+        self.api_key = os.environ.pop("OPENROUTER_API_KEY") if real else None
         self.lock = threading.Lock()
         self.calls = []
         self.started = threading.Condition(self.lock)
@@ -236,19 +245,20 @@ class FakeModel:
         budget = self.real["budget"]
         request = dict(request, model=self.real["model"], stream=False, max_tokens=REAL_MAX_TOKENS)
         data = json.dumps(request).encode()
-        if not budget.admit(len(data)):
+        estimate = budget.reserve(len(data))
+        if estimate is None:
             self.reply(handler, 402, {"error": {"message": "lab cost cap reached"}})
             return "cap-refused"
         upstream = urllib.request.Request(OPENROUTER, data=data, method="POST", headers={
             "Content-Type": "application/json",
-            "Authorization": "Bearer " + os.environ["OPENROUTER_API_KEY"]})
+            "Authorization": "Bearer " + self.api_key})
         context = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE") or None)
         try:
             with urllib.request.urlopen(upstream, timeout=120, context=context) as response:
                 code, payload = response.status, json.loads(response.read())
         except urllib.error.HTTPError as error:
             code, payload = error.code, {"error": {"message": f"upstream {error.code}"}}
-        budget.charge(payload.get("usage") or {})
+        budget.settle(estimate, payload.get("usage"))
         row["usage"] = payload.get("usage")
         self.reply(handler, code, payload)
         return f"real-{code}"

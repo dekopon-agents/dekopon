@@ -1,4 +1,5 @@
 import csv
+from io import BytesIO
 import json
 import os
 import resource
@@ -10,11 +11,59 @@ import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import lab
 import report
 
 LAB = Path(__file__).resolve().parent
+
+
+class RealProfile(unittest.TestCase):
+    def setUp(self):
+        self.budget = lab.fakemodel.Budget(0.01, 0.15, 0.60)
+        self.budget.spent = 0.0072
+        key = patch.dict(os.environ, OPENROUTER_API_KEY="placeholder")
+        key.start()
+        self.addCleanup(key.stop)
+        self.model = lab.fakemodel.FakeModel(None, {"model": "example", "budget": self.budget})
+        self.addCleanup(self.model.server.server_close)
+        self.model.reply = lambda *_: None
+        self.request = {"messages": [{"role": "user", "content": "[lab:lat=0;slat=0] " + "x" * 40000}]}
+
+    def test_overlapping_chat_and_summary_cannot_spend_the_same_balance(self):
+        def upstream(*args, **kwargs):
+            if send.call_count == 1:
+                self.assertEqual(self.model.summarize(None, self.request, {}), "cap-refused")
+            return self.response({"prompt_tokens": 10000, "completion_tokens": 100})
+
+        with patch("urllib.request.urlopen", side_effect=upstream) as send:
+            self.assertEqual(self.model.chat(None, self.request, {}), "real-200")
+            self.assertEqual(send.call_count, 1)
+        self.assertAlmostEqual(self.budget.snapshot()["spent_usd"], 0.00876)
+        self.assertEqual(self.budget.snapshot()["reserved_usd"], 0)
+
+    @staticmethod
+    def response(usage):
+        response = BytesIO(json.dumps({"usage": usage}).encode())
+        response.status = 200
+        return response
+
+    def test_known_usage_releases_unused_budget_but_unknown_usage_stays_reserved(self):
+        usage = {"prompt_tokens": 100, "completion_tokens": 100}
+        with patch("urllib.request.urlopen", side_effect=[self.response(usage), self.response(None)]) as send:
+            for _ in range(2):
+                self.assertEqual(self.model.forward(None, self.request, {}), "real-200")
+            self.assertEqual(self.model.forward(None, self.request, {}), "cap-refused")
+            self.assertEqual(send.call_count, 2)
+        self.assertGreater(self.budget.snapshot()["reserved_usd"], 0.002)
+
+    def test_timeout_keeps_the_reservation(self):
+        with patch("urllib.request.urlopen", side_effect=TimeoutError) as send:
+            with self.assertRaises(TimeoutError):
+                self.model.forward(None, self.request, {})
+            self.assertEqual(self.model.forward(None, self.request, {}), "cap-refused")
+            self.assertEqual(send.call_count, 1)
 
 
 class FauxlackTurn(unittest.TestCase):
@@ -114,7 +163,12 @@ class ExitContract(unittest.TestCase):
 
     def stub(self, name, script):
         file = self.bin / name
-        file.write_text("#!/usr/bin/env bash\nset -e\n" + script + "\n")
+        file.write_text("""#!/usr/bin/env bash
+set -e
+if [[ -n "${OPENROUTER_API_KEY:-}" ]]; then
+  echo "${0##*/} ${1##*/}" >> "$STUB_ROOT/key-recipients"
+fi
+""" + script + "\n")
         file.chmod(0o755)
 
     def record(self, wall, other_wall=1):
@@ -148,6 +202,16 @@ class ExitContract(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         self.assertIn(reason, result.stderr.splitlines())
         return result
+
+    def test_only_the_real_model_process_receives_the_key_after_supervision(self):
+        self.record(1)
+        for profile in ("real", "fake"):
+            recipients = self.root / "key-recipients"
+            recipients.write_text("")
+            self.run_lab(0, "lab: pass: every required assertion passed", "--profile", profile,
+                         OPENROUTER_API_KEY="placeholder")
+            self.assertEqual(recipients.read_text().splitlines(),
+                             ["python3 contract.py"] + (["python3 lab.py"] if profile == "real" else []))
 
     def test_a_reply_at_eighty_percent_of_the_summary_timeout_is_a_behavioural_failure(self):
         self.run_lab(1, "lab: fail: no reply waited on a summary")

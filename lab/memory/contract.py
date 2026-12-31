@@ -74,10 +74,12 @@ def main(args):
     with tempfile.TemporaryDirectory(prefix="memory-lab-") as scratch:
         pointer = Path(scratch) / "run"
         env = dict(os.environ, LAB_SUPERVISED="1", LAB_RUN_POINTER=str(pointer))
+        key = env.pop("OPENROUTER_API_KEY", "")
         child = subprocess.Popen(["bash", str(Path(__file__).with_name("run.sh")), *args],
-                                 env=env, start_new_session=True)
+                                 env=env, stdin=subprocess.PIPE, start_new_session=True)
         try:
-            status = child.wait(timeout=deadline)
+            child.communicate(input=key.encode() + b"\n", timeout=deadline)
+            status = child.returncode
         except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
             os.killpg(child.pid, signal.SIGTERM)
             try:

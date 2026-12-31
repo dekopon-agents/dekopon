@@ -65,7 +65,6 @@ jobs:
       PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'fake' }}
       SCENARIOS: ${{ inputs.scenarios || 'baseline flood summarizer-hang summarizer-fail summarizer-refuse unloadable-journal restart-mid-summary summaries-off-vs-on' }}
       LAB_COST_CAP_USD: ${{ inputs.max_usd || '2' }}
-      OPENROUTER_API_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.profile == 'real' && secrets.LAB_OPENROUTER_API_KEY || '' }}
     steps:
       - name: Check out the reviewed tree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,6 +72,8 @@ jobs:
           persist-credentials: false
       - name: Validate inputs and fetch the exact candidate
         id: prepare
+        env:
+          HAS_MODEL_KEY: ${{ secrets.LAB_OPENROUTER_API_KEY != '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -91,7 +92,7 @@ jobs:
           profile = os.environ['PROFILE']
           if profile not in ('fake', 'real'):
               reject('profile must be fake or real')
-          if profile == 'real' and not os.environ['OPENROUTER_API_KEY']:
+          if profile == 'real' and os.environ['HAS_MODEL_KEY'] != 'true':
               reject('LAB_OPENROUTER_API_KEY is absent')
           try:
               cap = float(os.environ['LAB_COST_CAP_USD'])
@@ -111,10 +112,12 @@ jobs:
           cat >> "$RUNNER_TEMP/memory-lab.bash" <<'BASH'
           run_scenario() {
             local scenario="$1" status=0
-            sudo -E env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            sudo --preserve-env=OPENROUTER_API_KEY,LAB_COST_CAP_USD,CARGO_INCREMENTAL,CARGO_TERM_COLOR \
+              env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
               "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
               bash lab/memory/run.sh "$CANDIDATE" "$scenario" --profile "$PROFILE" \
               >"$RUNNER_TEMP/memory-lab-results/$scenario.log" 2>&1 || status=$?
+            unset OPENROUTER_API_KEY
             cat "$RUNNER_TEMP/memory-lab-results/$scenario.log"
             printf '%s\n' "$status" >"$RUNNER_TEMP/memory-lab-results/$scenario.code"
             return "$status"
@@ -123,34 +126,43 @@ jobs:
       - name: baseline (required)
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(fromJSON(steps.prepare.outputs.selected || '[]'), 'baseline') }}
         shell: bash
+        env: &scenario-env
+          OPENROUTER_API_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.profile == 'real' && secrets.LAB_OPENROUTER_API_KEY || '' }}
         run: run_scenario baseline
       - name: flood (required)
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(fromJSON(steps.prepare.outputs.selected || '[]'), 'flood') }}
         shell: bash
+        env: *scenario-env
         run: run_scenario flood
       - name: summarizer-hang (required)
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(fromJSON(steps.prepare.outputs.selected || '[]'), 'summarizer-hang') }}
         shell: bash
+        env: *scenario-env
         run: run_scenario summarizer-hang
       - name: summarizer-fail (required)
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(fromJSON(steps.prepare.outputs.selected || '[]'), 'summarizer-fail') }}
         shell: bash
+        env: *scenario-env
         run: run_scenario summarizer-fail
       - name: summarizer-refuse (required)
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(fromJSON(steps.prepare.outputs.selected || '[]'), 'summarizer-refuse') }}
         shell: bash
+        env: *scenario-env
         run: run_scenario summarizer-refuse
       - name: unloadable-journal (required)
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(fromJSON(steps.prepare.outputs.selected || '[]'), 'unloadable-journal') }}
         shell: bash
+        env: *scenario-env
         run: run_scenario unloadable-journal
       - name: restart-mid-summary (exploratory)
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(fromJSON(steps.prepare.outputs.selected || '[]'), 'restart-mid-summary') }}
         shell: bash
+        env: *scenario-env
         run: run_scenario restart-mid-summary
       - name: summaries-off-vs-on (exploratory)
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' && contains(fromJSON(steps.prepare.outputs.selected || '[]'), 'summaries-off-vs-on') }}
         shell: bash
+        env: *scenario-env
         run: run_scenario summaries-off-vs-on
       - name: Summarize every scenario and enforce required results
         if: ${{ always() }}
