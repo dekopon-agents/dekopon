@@ -94,6 +94,7 @@ pub(crate) struct Start<'a> {
     pub(crate) histories: &'a crate::children::Histories,
     pub(crate) folder: &'a Arc<Folder>,
     pub(crate) journal: Option<&'a Journal>,
+    pub(crate) assets: &'a AssetStore,
     pub(crate) follow: Option<&'a Arc<FollowTable>>,
     pub(crate) routes: &'a RoutingTable,
     pub(crate) now: SystemTime,
@@ -440,7 +441,7 @@ struct Saving<'a> {
     captured: &'a CapturedTurn,
     room_message: Option<RoomMessage>,
     arrivals: &'a [Vec<u64>],
-    files: &'a [AssetRow],
+    files: Vec<AssetRow>,
 }
 
 impl Start<'_> {
@@ -703,6 +704,7 @@ impl Start<'_> {
                     .collect(),
             ),
         };
+        let files = std::mem::take(&mut cut.files);
         let kept = self.append(
             journal,
             cut,
@@ -713,7 +715,7 @@ impl Start<'_> {
                 captured: &record,
                 room_message,
                 arrivals: &arrivals,
-                files: &cut.files,
+                files,
             },
         );
         if !kept {
@@ -741,7 +743,7 @@ impl Start<'_> {
                     captured: &record,
                     room_message: Some(message),
                     arrivals: &[],
-                    files: &[],
+                    files: Vec::new(),
                 },
             );
         }
@@ -801,23 +803,20 @@ impl Start<'_> {
         {
             return true;
         }
-        let mut inventory = prior.assets;
-        for file in saving.files {
-            if !inventory.iter().any(|asset| asset.id == file.id) {
-                inventory.push(file.clone().registered());
-            }
-        }
         let first = if saving.room_message.is_some() {
             asset::FIRST_ROOM_ASSET_ID
         } else {
             1
         };
-        let next_asset_id = saving
-            .files
-            .iter()
-            .map(|file| file.id.saturating_add(1))
-            .chain([first, prior.next_asset_id])
-            .fold(first, u64::max);
+        let mut inventory = prior.assets;
+        inventory.extend(saving.files.into_iter().map(AssetRow::registered));
+        let next_asset_id = self.assets.recover_inventory(
+            saving.stem,
+            &mut inventory,
+            first.max(prior.next_asset_id),
+        );
+        let mut seen = BTreeSet::new();
+        inventory.retain(|asset| seen.insert(asset.id));
         let appended = journal.append_turn(
             saving.stem,
             Vec::new(),

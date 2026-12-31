@@ -602,6 +602,7 @@ async fn dropping_an_unstarted_continuation_retires_it_off_the_chat_thread() {
     put_running(&store, "turn-1.jsonl", include_str!("cut-turn.jsonl"));
     let routes = slack_routes(dir.path(), &["dm"]).await;
     let mut cut = crate::session::Start {
+        assets: &AssetStore::new(1, Duration::ZERO),
         histories: &crate::children::Histories::default(),
         folder: &crate::session::Folder::new(Some(Arc::clone(&store))),
         journal: None,

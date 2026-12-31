@@ -88,6 +88,7 @@ impl Serving {
 
     fn recover(runner: &SessionRunner, routes: &RoutingTable) -> crate::session::CutTurns {
         crate::session::Start {
+            assets: &runner.assets,
             histories: &crate::children::Histories::default(),
             folder: &runner.running,
             journal: runner.journal.as_deref(),

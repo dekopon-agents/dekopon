@@ -4399,6 +4399,7 @@ async fn recover_room_turn(room: (ConversationKind, crate::config::MemoryLevel),
     for _ in 0..2 {
         put_running(runner.running.store.as_ref().unwrap(), &path, &file);
         let recovered = crate::session::Start {
+            assets: &runner.assets,
             histories: &crate::children::Histories::default(),
             folder: &runner.running,
             journal: runner.journal.as_deref(),

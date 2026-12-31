@@ -1,5 +1,5 @@
 mod storage;
-pub(crate) use storage::{ChatFile, Publication, Retention};
+pub(crate) use storage::{ChatFile, Publication, Retention, TurnInventory};
 use storage::{RefetchOutcome, StoreFailure};
 
 use dekopon_concurrency::{AsyncMutex, Backpressure, Deadline, Mutex, Semaphore};
@@ -621,17 +621,21 @@ impl AssetStore {
     pub fn restore(
         &self,
         access: &AssetAccess,
-        recalled: Vec<AssetRef>,
+        mut recalled: Vec<AssetRef>,
         next_id: u64,
         now: Instant,
     ) {
-        access.advance_asset_id(next_id);
-        if recalled.is_empty() {
-            return;
-        }
         access.with_active(|state_key| {
             let mut entries = self.entries.lock();
             let mut retention = self.retention.lock();
+            access.advance_asset_id(retention.recover_inventory(
+                &state_key.conversation.journal_stem(),
+                &mut recalled,
+                next_id,
+            ));
+            if recalled.is_empty() {
+                return;
+            }
             Self::expire(&mut entries, &mut retention, self.one_shot_idle, now);
             Self::refresh_states(&mut entries, &mut retention);
             // A new participant can join a room whose live inventory supersedes the journal.
@@ -646,6 +650,17 @@ impl AssetStore {
             }));
             entry.assets.sort_by_key(|row| row.asset.id);
         });
+    }
+
+    pub(crate) fn recover_inventory(
+        &self,
+        stem: &str,
+        inventory: &mut Vec<AssetRef>,
+        next_id: u64,
+    ) -> u64 {
+        self.retention
+            .lock()
+            .recover_inventory(stem, inventory, next_id)
     }
 
     pub fn inventory(&self, access: &AssetAccess) -> Vec<AssetRef> {
@@ -4663,6 +4678,165 @@ pub(crate) mod retention_tests {
                 &[("message", "gateway.asset.reclaim.failed")],
             )
             .len()
+    }
+
+    #[tokio::test]
+    async fn a_published_removal_is_not_refused_when_the_directory_cannot_sync() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if crate::current_uid() == 0 {
+            return;
+        }
+        let world = Journaled::new();
+        let (capture, _guard) = crate::tests::capture_spans();
+        let owner = access("drafts");
+        let id = register(&world.store, &owner);
+        let mut inventory = world.store.inventory(&owner);
+        let turn = session(Arc::new(world.store), owner.clone());
+        let directory = world.directory.path().join("assets");
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let removal = turn.remove(id);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let reopened = AssetStore::new(1, Duration::ZERO)
+            .with_storage(&directory)
+            .unwrap();
+        reopened
+            .retention
+            .lock()
+            .exclude_removed(&owner.key.conversation.journal_stem(), &mut inventory);
+        assert!(inventory.is_empty());
+        removal.unwrap();
+        assert!(turn.store.inventory(&owner).is_empty());
+        let warnings = capture.events_where(
+            "dekopon_gatewayd",
+            &[
+                ("message", "gateway.asset.removal.unsynced"),
+                ("error.kind", "PermissionDenied"),
+            ],
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].field("error").is_some());
+    }
+
+    #[tokio::test]
+    async fn an_empty_inventory_keeps_the_highest_removal_until_saved() {
+        let world = Journaled::new();
+        let owner = room_participants("drafts").0;
+        let stem = owner.key.conversation.journal_stem();
+        let pending = |store: &AssetStore| {
+            store
+                .retention
+                .lock()
+                .removed_ids(&stem)
+                .collect::<Vec<_>>()
+        };
+        let last = FIRST_ROOM_ASSET_ID + 1;
+        let now = SystemTime::now();
+        journal_inventory(&world.journal, &owner, &[], now);
+        let turn = session(Arc::new(world.store), owner.clone());
+        let inventory = TurnInventory::open(&turn.store, &stem);
+        for id in FIRST_ROOM_ASSET_ID..=last {
+            assert_eq!(register(&turn.store, &owner), id);
+            turn.remove(id).unwrap();
+        }
+        journal_inventory(&world.journal, &owner, &[], now);
+        inventory.close();
+        assert_eq!(pending(&turn.store), [last]);
+        drop(turn);
+
+        let store = Journaled::attach(world.directory.path(), &world.journal);
+        let records = world
+            .journal
+            .record_snapshot(&stem, true)
+            .unwrap()
+            .unwrap()
+            .records;
+        assert_eq!(records[1].header.next_asset_id, last + 1);
+        let forget = |index: usize| {
+            world
+                .journal
+                .forget(
+                    &stem,
+                    &std::collections::BTreeSet::from([records[index].header.turn]),
+                    &mut |_| {},
+                )
+                .unwrap();
+        };
+        forget(1);
+        assert_eq!(pending(&store), [last]);
+        drop(store);
+        for _ in 0..2 {
+            let store = Journaled::attach(world.directory.path(), &world.journal);
+            let fresh = room_participants("drafts").0;
+            store.restore(
+                &fresh,
+                Vec::new(),
+                records[0].header.next_asset_id,
+                Instant::now(),
+            );
+            assert_eq!(fresh.next_asset_id(), last + 1);
+            let other = room_participants("copy").0;
+            store.restore(&other, Vec::new(), 1, Instant::now());
+            assert_eq!(other.next_asset_id(), FIRST_ROOM_ASSET_ID);
+        }
+        let store = Journaled::attach(world.directory.path(), &world.journal);
+        journal_inventory(&world.journal, &owner, &[], now);
+        forget(0);
+        assert!(pending(&store).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_helper_removal_survives_a_stale_inventory_saved_after_it() {
+        let world = Journaled::new();
+        let owner = access("parent");
+        let other = access("other");
+        let now = SystemTime::now();
+        world.file(&owner, b"aaa", now);
+        world.file(&other, b"bbb", now);
+        let stale = world.store.inventory(&owner);
+        let parent = session(Arc::new(world.store), owner.clone());
+        let helper = parent.helper(&crate::tests::image_model(), CancelSignal::never());
+        let arg = dekopon_shell::Arg::Asset(1u64.try_into().unwrap());
+        helper.accept(
+            parent.select(&[arg]).await.unwrap(),
+            &mut SharedFiles::new(),
+        );
+        helper.remove(1).unwrap();
+        journal_inventory(&world.journal, &owner, &stale, now);
+        drop(helper);
+        drop(parent);
+
+        let store = Journaled::attach(world.directory.path(), &world.journal);
+        let owner = access("parent");
+        let other = access("other");
+        for access in [&owner, &other] {
+            let recalled = world
+                .journal
+                .recall(
+                    &access.key.conversation.journal_stem(),
+                    &crate::memory::journal::records::Audience::Grant(test_grant()),
+                    durable_window(),
+                    now,
+                )
+                .unwrap();
+            store.restore(
+                access,
+                recalled.assets,
+                recalled.next_asset_id,
+                Instant::now(),
+            );
+        }
+        assert!(store.inventory(&owner).is_empty());
+        assert_eq!(register(&store, &owner), 2);
+        assert_eq!(
+            store
+                .pin(&other, 1, Recency::Keep)
+                .unwrap()
+                .unwrap()
+                .read()
+                .unwrap(),
+            b"bbb"
+        );
     }
 
     #[test]

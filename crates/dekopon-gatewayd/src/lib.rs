@@ -269,10 +269,13 @@ async fn serve_with_service(
         }
     }
 
+    let assets_path = config.assets.clone();
+    let conversations = config.sessions.max_conversations;
+    let budget = config.sessions.asset_retention_bytes;
     let running = session::Folder::new(durable.clone());
     // Before a chat is read, so what is read finds the marks past a cut turn's own messages, and
     // before the assets are attached, which deletes every file that no saved turn names.
-    let (mut cut, histories) = {
+    let (mut cut, histories, store) = {
         let marks = drivers
             .iter()
             .filter_map(|(name, driver)| Some((name.clone(), Arc::clone(driver.catchup_marks()?))))
@@ -286,7 +289,15 @@ async fn serve_with_service(
                 Some(store) => children::Histories::restore(store, now)?,
                 None => children::Histories::default(),
             };
+            let assets = AssetStore::with_retention(conversations, ONE_SHOT_ASSET_IDLE, budget);
+            let assets = match assets_path {
+                Some(path) => assets
+                    .with_storage(&path)
+                    .map_err(|error| GatewaydError::AssetStore { error })?,
+                None => assets,
+            };
             let cut = session::Start {
+                assets: &assets,
                 histories: &histories,
                 folder: &running,
                 journal: journal.as_deref(),
@@ -295,7 +306,7 @@ async fn serve_with_service(
                 now,
             }
             .recover(&marks)?;
-            Ok::<_, GatewaydError>((cut, histories))
+            Ok::<_, GatewaydError>((cut, histories, assets))
         })
         .await
         .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))??
@@ -348,18 +359,8 @@ async fn serve_with_service(
     .await
     .map_err(|source| GatewaydError::TransportTask(dekopon_core::TaskOutcome::from(source)))??;
     let metering = Arc::new(metering);
-    let assets_path = config.assets.clone();
-    let conversations = config.sessions.max_conversations;
-    let budget = config.sessions.asset_retention_bytes;
     let journal_assets = journal.clone();
     let assets = offload(move || {
-        let store = AssetStore::with_retention(conversations, ONE_SHOT_ASSET_IDLE, budget);
-        let store = match assets_path {
-            Some(path) => store
-                .with_storage(&path)
-                .map_err(|error| GatewaydError::AssetStore { error })?,
-            None => store,
-        };
         if let Some(journal) = journal_assets {
             store
                 .attach_journal(&journal)

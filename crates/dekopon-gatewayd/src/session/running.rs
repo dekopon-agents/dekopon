@@ -629,7 +629,7 @@ struct Open {
     pick_up: PickUp,
     pending_notice: Option<(PickUp, Shown)>,
     may_follow: MayFollow,
-    history: bool,
+    history: Option<asset::TurnInventory>,
     files: BTreeSet<u64>,
     cut: bool,
 }
@@ -656,7 +656,7 @@ impl Open {
             .write(kind, |rows| {
                 for line in lines
                     .iter()
-                    .filter(|line| self.history || !line.is_history())
+                    .filter(|line| self.history.is_some() || !line.is_history())
                 {
                     if let Line::Turn(_) = line {
                         rows.start(line)?;
@@ -791,9 +791,16 @@ impl TurnFile {
         }
     }
 
-    pub(super) fn observe(&self, line: TurnLine<'_>, inventory: &[asset::AssetRef]) {
+    pub(super) fn observe(
+        &self,
+        line: TurnLine<'_>,
+        assets: &AssetStore,
+        inventory: &[asset::AssetRef],
+    ) {
         let line = match line {
-            TurnLine::Began { model, opening } => return self.begin(model, opening, inventory),
+            TurnLine::Began { model, opening } => {
+                return self.begin(model, opening, assets, inventory);
+            }
             TurnLine::RecordRead(item) => Line::RecordRead(item.clone()),
             TurnLine::Item { item, .. } => Line::Item(item.clone()),
             TurnLine::Instruction(text) => Line::Instruction(text.cloned()),
@@ -806,7 +813,13 @@ impl TurnFile {
         self.write(line);
     }
 
-    fn begin(&self, model: &ModelKey, items: &[Item], inventory: &[asset::AssetRef]) {
+    fn begin(
+        &self,
+        model: &ModelKey,
+        items: &[Item],
+        assets: &AssetStore,
+        inventory: &[asset::AssetRef],
+    ) {
         let mut state = self.state.lock();
         let State::Waiting(first, early) = &mut *state else {
             return;
@@ -825,7 +838,10 @@ impl TurnFile {
             pick_up: opening.pick_up(),
             pending_notice: None,
             may_follow: opening.may_follow,
-            history: opening.history.is_some(),
+            history: opening
+                .history
+                .as_ref()
+                .map(|history| asset::TurnInventory::open(assets, &history.stem)),
             files: BTreeSet::new(),
             cut: false,
         };
@@ -856,7 +872,7 @@ impl TurnFile {
 
     pub(super) fn history_record(&self) -> Option<Running> {
         match &*self.state.lock() {
-            State::Open(open) if open.history => Some(open.record.clone()),
+            State::Open(open) if open.history.is_some() => Some(open.record.clone()),
             State::Waiting(..) | State::Open(_) | State::Unkept | State::Ended => None,
         }
     }
@@ -987,7 +1003,7 @@ impl TurnFile {
         if let State::Open(open) = &mut *self.state.lock()
             && !open.cut
         {
-            let said = said.filter(|_| open.history);
+            let said = said.filter(|_| open.history.is_some());
             let over = Line::Over { delivered, said };
             if let Some(request) = refused_room_request {
                 open.finish_refusal(request, &over);
@@ -1001,6 +1017,11 @@ impl TurnFile {
         let state = std::mem::replace(&mut *self.state.lock(), State::Ended);
         if let State::Open(open) = state {
             open.record.remove();
+            if let Some(inventory) = open.history
+                && !self.store_failed()
+            {
+                inventory.close();
+            }
         }
     }
 }
@@ -1102,7 +1123,7 @@ mod tests {
         };
         let model = opening.model.clone();
         turn.opens_with(*opening);
-        turn.begin(&model, &[], &[]);
+        turn.begin(&model, &[], &AssetStore::new(1, Duration::ZERO), &[]);
         turn
     }
 

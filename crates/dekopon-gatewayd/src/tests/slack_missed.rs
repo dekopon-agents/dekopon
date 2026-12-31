@@ -29,6 +29,7 @@ const CHANNEL: &str = "C0123ABC";
 const PRIVATE: &str = "C0PRIVATE";
 const DIRECT: &str = "D0123ABC";
 const STAY: &str = "dekopon-provider-follow.stay";
+const IMPORT: &str = "chat.slack.asset.import";
 const INVITE: &str = "<@U0BOTBOT> answer in this thread";
 
 fn ago(seconds: u64) -> String {
@@ -100,6 +101,7 @@ struct Chats {
     asked: Vec<Vec<Value>>,
     scripted: VecDeque<AssistantTurn>,
     build_stdout: Option<std::os::fd::OwnedFd>,
+    block_unbind: Option<PathBuf>,
 }
 
 impl Chats {
@@ -169,10 +171,11 @@ impl Chats {
             return json!({"ok": false, "error": "thread_not_found"});
         };
         let oldest = query.get("oldest").map_or("", String::as_str);
+        let inclusive = query.get("inclusive").is_some_and(|value| value == "true");
         let mut rows: Vec<Value> = self
             .replies(channel, root)
             .into_iter()
-            .filter(|reply| ts(reply) > oldest)
+            .filter(|reply| ts(reply) > oldest || (inclusive && ts(reply) == oldest))
             .map(|reply| self.row(reply))
             .collect();
         rows.sort_by(|left, right| ts(left).cmp(ts(right)));
@@ -310,6 +313,9 @@ async fn fake_http(State(slack): State<Arc<FakeSlack>>, request: Request) -> Res
         query.clone()
     };
     slack.chats.lock().calls.push((method.clone(), args));
+    if let Some(csv) = method.strip_prefix("/files/") {
+        return Response::new(Body::from(format!("{csv}\n")));
+    }
     slack.unparked(&method, &channel).await;
     let refusal = slack
         .chats
@@ -342,6 +348,49 @@ async fn fake_http(State(slack): State<Arc<FakeSlack>>, request: Request) -> Res
 }
 
 impl FakeSlack {
+    fn asset_command(
+        &self,
+        argv: &[dekopon_broker_protocol::Arg],
+        assets: &[dekopon_broker_protocol::AssetRow],
+        mut descriptors: Vec<std::os::fd::OwnedFd>,
+        streams: dekopon_broker_protocol::StreamDescriptors,
+    ) -> ResponseEnvelope {
+        use dekopon_broker_protocol::{Arg, RunOutcome, Streams};
+        use std::io::Write as _;
+
+        let streams = Streams::split_from(&mut descriptors, streams).unwrap();
+        let mut stdout = fs::File::from(streams.stdout);
+        match (argv, assets) {
+            ([Arg::Text(sub)], []) if sub == "ls" => invoked("asset.ls", json!({})),
+            ([Arg::Text(sub), Arg::Asset(_)], [row]) if sub == "rm" => {
+                let pending = self.chats.lock().block_unbind.take();
+                if let Some(path) = pending {
+                    fs::create_dir(path).unwrap();
+                }
+                let source = format!("chat-asset:{}", row.id);
+                writeln!(stdout, "{}", json!({"removed": source})).unwrap();
+                let mut reply = invoked("asset.rm", json!({"source": source}));
+                let BrokerResponse::Ran {
+                    outcome: RunOutcome::Invoked { removed, .. },
+                } = &mut reply.response
+                else {
+                    panic!("expected an invocation")
+                };
+                removed.push(row.id);
+                reply
+            }
+            ([Arg::Text(sub), Arg::Asset(_)], [row]) if sub == "cat" => {
+                let mut file = fs::File::from(descriptors.pop().unwrap());
+                std::io::copy(&mut file, &mut stdout).unwrap();
+                invoked(
+                    "asset.cat",
+                    json!({"source": format!("chat-asset:{}", row.id)}),
+                )
+            }
+            _ => panic!("unexpected asset command {argv:?}"),
+        }
+    }
+
     async fn unparked(&self, method: &str, channel: &str) {
         loop {
             let changed = self.changed.notified();
@@ -444,10 +493,20 @@ impl FakeSlack {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Grant {
     Nothing,
+    Assets,
     Follow,
     Repeat,
     PicturesWithPost,
     PicturesOnly,
+}
+
+fn import_proposal(argv: &[dekopon_broker_protocol::Arg]) -> ResponseEnvelope {
+    use dekopon_broker_protocol::Arg::Text;
+    let [Text(service), Text(action), Text(timestamp), Text(file)] = argv else {
+        panic!("unexpected chat command {argv:?}");
+    };
+    assert_eq!((service.as_str(), action.as_str()), ("slack", "import"));
+    invoked(IMPORT, json!({"message_ts": timestamp, "file_id": file}))
 }
 
 fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixture {
@@ -470,6 +529,12 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
                     who => ResponseEnvelope::chat_capabilities(
                         match grant {
                             Grant::Nothing => vec![capability("cli-probe.upper")],
+                            Grant::Assets => vec![
+                                capability("asset.ls"),
+                                capability("asset.rm"),
+                                capability("asset.cat"),
+                                capability(IMPORT),
+                            ],
                             Grant::Follow => vec![capability(STAY)],
                             Grant::Repeat => vec![
                                 capability("gateway-actions.repeat"),
@@ -487,6 +552,7 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
                         },
                         match grant {
                             Grant::Nothing | Grant::Repeat => Vec::new(),
+                            Grant::Assets => vec!["asset".to_owned(), "chat".to_owned()],
                             Grant::Follow => vec!["follow".to_owned()],
                             Grant::PicturesOnly => vec!["gpt-image".to_owned()],
                             Grant::PicturesWithPost => {
@@ -528,6 +594,18 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
                         .unwrap();
                 slack.chats.lock().build_stdout = Some(streams.stdout);
                 rendered("", "", 0)
+            }
+            BrokerRequest::Run {
+                word,
+                argv,
+                streams,
+                assets,
+                ..
+            } if grant == Grant::Assets && word == "asset" => {
+                slack.asset_command(argv, assets, descriptors, *streams)
+            }
+            BrokerRequest::Run { word, argv, .. } if grant == Grant::Assets && word == "chat" => {
+                import_proposal(argv)
             }
             BrokerRequest::Run { word, .. }
                 if grant == Grant::PicturesWithPost && word == "chat" =>

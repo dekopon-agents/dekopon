@@ -4155,6 +4155,7 @@ async fn a_shared_turn_stopped_for_shutdown_names_the_helper_it_was_waiting_for(
     let now = SystemTime::now();
     let restored = crate::children::Histories::restore(Arc::clone(store), now).unwrap();
     crate::session::Start {
+        assets: &room.runner.assets,
         histories: &restored,
         folder: &room.runner.running,
         journal: room.runner.journal.as_deref(),

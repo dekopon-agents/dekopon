@@ -1,6 +1,7 @@
 use super::*;
+use crate::memory::journal::AssetReferences;
 use dekopon_core::private_file::{
-    TemporarySweep, replace_private_file_with, sweep_stale_temporaries,
+    Placed, TemporarySweep, place_private_file_with, sweep_stale_temporaries,
 };
 use sha2::{Digest, Sha256};
 #[cfg(test)]
@@ -80,6 +81,14 @@ pub(crate) struct ChatFile {
 }
 
 impl ChatFile {
+    fn of(stem: String, asset: &AssetRef) -> Self {
+        Self::new(
+            stem,
+            asset.id,
+            asset.arrived.duration_since(UNIX_EPOCH).unwrap_or_default(),
+        )
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         size_of::<Self>() + self.stem.len()
     }
@@ -109,11 +118,7 @@ impl Sought {
     pub(super) fn of(key: &AssetStateKey, asset: &AssetRef) -> Self {
         Self {
             key: StoredKey {
-                file: ChatFile::new(
-                    key.conversation.journal_stem(),
-                    asset.id,
-                    asset.arrived.duration_since(UNIX_EPOCH).unwrap_or_default(),
-                ),
+                file: ChatFile::of(key.conversation.journal_stem(), asset),
                 grant: key.grant.as_ref().clone(),
             },
             continuity: key.continuity,
@@ -178,6 +183,8 @@ struct Index {
     version: u8,
     clock: u64,
     bindings: Vec<Binding>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    removed: HashSet<ChatFile>,
     files: HashMap<String, StoredFile>,
 }
 
@@ -202,6 +209,7 @@ pub(crate) struct Retention {
     index: Index,
     persisted: Option<[u8; 32]>,
     references: HashSet<ChatFile>,
+    running: HashMap<Arc<str>, usize>,
     orphans: Vec<DiskBlob>,
     starting: bool,
     publications: Vec<Arc<PublicationRange>>,
@@ -222,6 +230,7 @@ impl Retention {
             dir: None,
             persisted: None,
             references: HashSet::new(),
+            running: HashMap::new(),
             orphans: Vec::new(),
             starting: false,
             publications: Vec::new(),
@@ -235,6 +244,7 @@ impl Retention {
                 version: 2,
                 clock: 0,
                 bindings: Vec::new(),
+                removed: HashSet::new(),
                 files: HashMap::new(),
             },
         }
@@ -335,13 +345,23 @@ impl Retention {
     }
 
     fn persist(&mut self) -> Result<(), BlobError> {
+        match self.place_index()? {
+            Placed::Synced => Ok(()),
+            Placed::Unsynced(error) => {
+                self.persisted = None;
+                Err(error.source.into())
+            }
+        }
+    }
+
+    fn place_index(&mut self) -> Result<Placed, BlobError> {
         if let Some(dir) = &self.dir {
             let digest = self.index_digest()?;
             if self.persisted == Some(digest) {
-                return Ok(());
+                return Ok(Placed::Synced);
             }
             validate_pending_index(&dir.join("index.pending"))?;
-            replace_private_file_with(&dir.join("index.json"), |file| {
+            let placed = place_private_file_with(&dir.join("index.json"), |file| {
                 if file.metadata()?.uid() != crate::current_uid() {
                     return Err(io::Error::from(io::ErrorKind::PermissionDenied));
                 }
@@ -351,8 +371,9 @@ impl Retention {
             })
             .map_err(|error| error.source)?;
             self.persisted = Some(digest);
+            return Ok(placed);
         }
-        Ok(())
+        Ok(Placed::Synced)
     }
 
     pub(super) fn miss(&self, id: u64, bytes: usize, reason: &'static str) {
@@ -818,19 +839,75 @@ impl Retention {
         asset: &AssetRef,
     ) -> Result<(), BlobError> {
         let sought = Sought::of(key, asset);
-        if let Some(index) = self
+        let binding = self
             .index
             .bindings
             .iter()
             .position(|binding| sought.finds(&binding.key))
-        {
-            let binding = self.index.bindings.remove(index);
-            if let Err(error) = self.persist() {
-                self.index.bindings.insert(index, binding);
+            .map(|index| (index, self.index.bindings.remove(index)));
+        let file = sought.file();
+        let added = self.dir.is_some()
+            && key.generation.is_some()
+            && asset.is_inbound()
+            && self.index.removed.insert(file.clone());
+        if binding.is_none() && !added {
+            return Ok(());
+        }
+        match self.place_index() {
+            Ok(Placed::Synced) => (),
+            Ok(Placed::Unsynced(error)) => dekopon_core::warn_event!(
+                event: "gateway_asset_removal_unsynced",
+                class: "io",
+                error: &error.source,
+                error.kind = ?error.source.kind(),
+                asset.id = asset.id
+            ),
+            Err(error) => {
+                if added {
+                    self.index.removed.remove(&file);
+                }
+                if let Some((index, binding)) = binding {
+                    self.index.bindings.insert(index, binding);
+                }
                 return Err(error);
             }
         }
         Ok(())
+    }
+
+    pub(super) fn recover_inventory(
+        &self,
+        stem: &str,
+        inventory: &mut Vec<AssetRef>,
+        next_id: u64,
+    ) -> u64 {
+        let next_id = inventory
+            .iter()
+            .map(|file| file.id)
+            .chain(self.removed_ids(stem))
+            .map(|id| id.saturating_add(1))
+            .fold(next_id, u64::max);
+        self.exclude_removed(stem, inventory);
+        next_id
+    }
+
+    pub(super) fn removed_ids(&self, stem: &str) -> impl Iterator<Item = u64> {
+        self.index
+            .removed
+            .iter()
+            .filter(move |file| file.stem == stem)
+            .map(|file| file.id)
+    }
+
+    pub(super) fn exclude_removed(&self, stem: &str, inventory: &mut Vec<AssetRef>) {
+        if !self.index.removed.is_empty() {
+            inventory.retain(|asset| {
+                !self
+                    .index
+                    .removed
+                    .contains(&ChatFile::of(stem.to_owned(), asset))
+            });
+        }
     }
 
     pub(super) fn release_all(&mut self, key: &AssetStateKey, rows: impl IntoIterator<Item = Row>) {
@@ -978,15 +1055,37 @@ impl Retention {
         self.collect()
     }
 
+    fn prune_removals(&mut self, conversations: &HashMap<String, AssetReferences>, all: bool) {
+        let mut highest = HashMap::<String, u64>::new();
+        for file in &self.index.removed {
+            if let Some(saved) = conversations.get(&file.stem)
+                && saved.lowest_next.is_some_and(|next| file.id < next)
+            {
+                continue;
+            }
+            let id = highest.entry(file.stem.clone()).or_default();
+            *id = (*id).max(file.id);
+        }
+        self.index.removed.retain(|file| {
+            (!all && !conversations.contains_key(&file.stem))
+                || self.running.contains_key(file.stem.as_str())
+                || highest.get(&file.stem) == Some(&file.id)
+                || conversations
+                    .get(&file.stem)
+                    .is_some_and(|saved| saved.files.contains(file))
+        });
+    }
+
     pub(crate) fn reconcile_conversations(
         &mut self,
-        conversations: HashMap<String, HashSet<ChatFile>>,
+        conversations: HashMap<String, AssetReferences>,
     ) -> Result<(), BlobError> {
+        self.prune_removals(&conversations, false);
         self.index.bindings.retain_mut(|binding| {
             let Some(references) = conversations.get(&binding.key.file.stem) else {
                 return true;
             };
-            if references.contains(&binding.key.file) {
+            if references.files.contains(&binding.key.file) {
                 binding.retained = true;
                 true
             } else {
@@ -996,15 +1095,22 @@ impl Retention {
         self.references
             .retain(|file| !conversations.contains_key(&file.stem));
         self.references
-            .extend(conversations.into_values().flatten());
+            .extend(conversations.into_values().flat_map(|saved| saved.files));
         self.collect()
     }
 
-    pub(crate) fn reconcile(&mut self, references: &HashSet<ChatFile>) -> Result<(), BlobError> {
-        self.references.clone_from(references);
+    pub(crate) fn reconcile(
+        &mut self,
+        conversations: HashMap<String, AssetReferences>,
+    ) -> Result<(), BlobError> {
+        self.prune_removals(&conversations, true);
+        self.references = conversations
+            .into_values()
+            .flat_map(|saved| saved.files)
+            .collect();
         let starting = self.starting;
         self.index.bindings.retain_mut(|binding| {
-            if references.contains(&binding.key.file) {
+            if self.references.contains(&binding.key.file) {
                 binding.retained = true;
                 true
             } else {
@@ -1029,6 +1135,42 @@ impl Retention {
             self.starting = false;
         }
         Ok(())
+    }
+}
+
+pub(crate) struct TurnInventory {
+    retention: Arc<Mutex<Retention>>,
+    stem: Arc<str>,
+}
+
+impl TurnInventory {
+    pub(crate) fn open(store: &AssetStore, stem: &str) -> Self {
+        let stem: Arc<str> = stem.into();
+        let retention = Arc::clone(&store.retention);
+        *retention
+            .lock()
+            .running
+            .entry(Arc::clone(&stem))
+            .or_default() += 1;
+        Self { retention, stem }
+    }
+
+    pub(crate) fn close(self) {
+        let mut retention = self.retention.lock();
+        if let Some(count) = retention.running.get_mut(&self.stem)
+            && *count > 1
+        {
+            *count -= 1;
+            return;
+        }
+        retention.running.remove(&self.stem);
+        let highest = retention.removed_ids(&self.stem).max();
+        let Retention {
+            index, references, ..
+        } = &mut *retention;
+        index.removed.retain(|file| {
+            file.stem != self.stem.as_ref() || Some(file.id) == highest || references.contains(file)
+        });
     }
 }
 
@@ -1119,6 +1261,35 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    #[test]
+    fn recovery_counts_only_own_removals_and_filters_only_the_original_arrival() {
+        let store = AssetStore::new(1, Duration::ZERO);
+        store.retention.lock().index.removed.extend([
+            ChatFile::new("direct".into(), 5, Duration::ZERO),
+            ChatFile::new("room".into(), u64::MAX, Duration::ZERO),
+        ]);
+        let draft = PendingAsset {
+            name: "draft.csv".into(),
+            mime: "text/csv".into(),
+            size: Some(5),
+            source: None,
+        };
+        let mut files = vec![draft.registered(5, UNIX_EPOCH + Duration::from_secs(1))];
+        assert_eq!(store.recover_inventory("direct", &mut files, 1), 6);
+        assert_eq!(files.len(), 1);
+        assert_eq!(store.recover_inventory("direct", &mut files, 9), 9);
+        let mut empty = Vec::new();
+        assert_eq!(store.recover_inventory("direct", &mut empty, 1), 6);
+        assert_eq!(
+            store.recover_inventory("room", &mut empty, FIRST_ROOM_ASSET_ID),
+            u64::MAX
+        );
+        assert_eq!(
+            store.recover_inventory("copy", &mut empty, FIRST_ROOM_ASSET_ID),
+            FIRST_ROOM_ASSET_ID
+        );
+    }
 
     #[test]
     fn index_restart_preserves_the_published_index_and_retries_abandoned_writes() {
