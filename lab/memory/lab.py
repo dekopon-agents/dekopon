@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import fakemodel
+from report import FLOOD_TURNS
 
 SERVER = "lab"
 BOT = "ubot"
@@ -346,7 +347,7 @@ def run_baseline(lab):
 
 def run_flood(lab):
     conversation = lab.conversation("summary")
-    for turn in range(1, 21):
+    for turn in FLOOD_TURNS:
         conversation.send(turn, act="tool-big")
     tool = [c for c in lab.model.calls if c.get("status") == "answer-after-tool"]
     sizes = [c.get("tool_result_bytes", 0) for c in tool]
