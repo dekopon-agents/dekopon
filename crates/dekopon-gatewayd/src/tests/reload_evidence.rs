@@ -634,6 +634,7 @@ async fn a_refused_proxy_rebuild_names_the_model_and_variable_it_lacks() {
     config["models"]["claude"] = json!({
         "kind": "anthropic",
         "model": "claude-opus-4-1",
+        "mount": false,
         "apiKeyEnv": "DEKOPON_RELOAD_WITNESS_FIRST_KEY"
     });
     config["proxy"] = json!({

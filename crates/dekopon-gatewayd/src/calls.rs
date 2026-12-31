@@ -94,6 +94,7 @@ pub(crate) struct Origin {
     pub(crate) tally: Arc<Tally>,
 }
 
+#[derive(Clone)]
 pub(crate) struct ParentCall {
     pub(crate) claim: Option<Attestation>,
     pub(crate) principal: Option<PrincipalId>,

@@ -20,6 +20,7 @@ pub struct FolderSettings {
     pub(crate) id: Option<String>,
     pub agent: Option<AgentId>,
     pub model: Option<String>,
+    pub(crate) models: Vec<String>,
     pub(crate) menu: Option<Vec<String>>,
     pub(crate) failover: Option<Vec<FailoverStepConfig>>,
     pub(crate) failover_sticky: Option<FailoverStickyConfig>,
@@ -73,7 +74,54 @@ pub(super) fn read<'de, D: serde::Deserializer<'de>>(
     }
 }
 
-pub(crate) type Origins = BTreeMap<FolderPath, BTreeMap<&'static str, FolderPath>>;
+pub(crate) type Origins = BTreeMap<FolderPath, Sources>;
+
+#[derive(Debug)]
+pub(crate) struct Sources {
+    pub(crate) keys: BTreeMap<&'static str, FolderPath>,
+    pub(crate) mounts: BTreeMap<String, FolderPath>,
+}
+
+impl FolderSettings {
+    fn references(&self) -> impl Iterator<Item = &String> {
+        self.model
+            .iter()
+            .chain(self.failover.iter().flatten().map(|step| &step.model))
+            .chain(self.menu.iter().flatten())
+    }
+}
+
+impl Sources {
+    pub(super) fn validate(
+        &self,
+        folder: &FolderPath,
+        own: &FolderSettings,
+        listen: Option<&String>,
+        registered: &BTreeSet<String>,
+        problems: &mut Vec<super::ConfigProblem>,
+    ) {
+        let summary = match &own.memory.summaries {
+            Some(super::memory::SummariesConfig::On(parts)) => parts.model.as_ref(),
+            Some(super::memory::SummariesConfig::Off(_)) | None => None,
+        };
+        for model in own
+            .references()
+            .chain(listen)
+            .chain(summary)
+            .collect::<BTreeSet<_>>()
+        {
+            if registered.contains(model) && !self.mounts.contains_key(model) {
+                problems.push(
+                    FolderProblem::UnmountedModel {
+                        folder: folder.clone(),
+                        model: model.clone(),
+                    }
+                    .into(),
+                );
+            }
+        }
+    }
+}
 
 pub(crate) fn checked(
     origins: &Origins,
@@ -81,8 +129,8 @@ pub(crate) fn checked(
 ) -> Result<Vec<CheckedSetting>, ConfigError> {
     let source = serde_yaml::Value::Mapping(super::merged_mapping(written)?);
     let mut settings = Vec::new();
-    for (folder, keys) in origins {
-        for (&key, owner) in keys {
+    for (folder, sources) in origins {
+        for (&key, owner) in &sources.keys {
             let set_by = owner.to_string();
             let mut value = key
                 .split('.')
@@ -97,6 +145,14 @@ pub(crate) fn checked(
                 key,
                 value,
                 set_by,
+            });
+        }
+        for (model, owner) in &sources.mounts {
+            settings.push(CheckedSetting {
+                folder: folder.to_string(),
+                key: "models",
+                value: serde_yaml::Value::String(model.clone()),
+                set_by: owner.to_string(),
             });
         }
     }
@@ -133,22 +189,37 @@ impl<'a> Chain<'a> {
     }
 }
 
-pub(crate) struct Inherited {
-    settings: FolderSettings,
-    set_by: BTreeMap<&'static str, FolderPath>,
-}
-
-impl Inherited {
-    pub(crate) fn into_parts(self) -> (FolderSettings, BTreeMap<&'static str, FolderPath>) {
-        (self.settings, self.set_by)
-    }
-}
-
-pub(crate) fn inherit(path: &FolderPath, folders: &Folders) -> Inherited {
+pub(crate) fn inherit(
+    path: &FolderPath,
+    folders: &Folders,
+    implicit: &BTreeSet<String>,
+    warnings: &mut BTreeSet<FolderWarning>,
+) -> (FolderSettings, Sources) {
     let mut up = Chain::new(path, folders);
+    let mut mounts: BTreeMap<_, _> = implicit
+        .iter()
+        .map(|name| (name.clone(), FolderPath::Root))
+        .collect();
+    for &(folder, own) in up.folders.iter().rev() {
+        for model in &own.models {
+            match mounts.entry(model.clone()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(folder.clone());
+                }
+                std::collections::btree_map::Entry::Occupied(_) if folder == path => {
+                    warnings.insert(FolderWarning::RedundantMount {
+                        folder: folder.clone(),
+                        model: model.clone(),
+                    });
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {}
+            }
+        }
+    }
     let settings = FolderSettings {
         id: folders.get(path).and_then(|own| own.id.clone()),
         agent: up.nearest("agent", |f| f.agent.as_ref()),
+        models: mounts.keys().cloned().collect(),
         model: up.nearest("model", |f| f.model.as_ref()),
         menu: up.nearest("menu", |f| f.menu.as_ref()),
         failover: up.nearest("failover", |f| f.failover.as_ref()),
@@ -208,10 +279,13 @@ pub(crate) fn inherit(path: &FolderPath, folders: &Folders) -> Inherited {
     if settings.id.is_some() {
         up.set_by.insert("id", path.clone());
     }
-    Inherited {
+    (
         settings,
-        set_by: up.set_by,
-    }
+        Sources {
+            keys: up.set_by,
+            mounts,
+        },
+    )
 }
 
 pub(super) fn covers_slack_channel(path: &FolderPath) -> bool {
@@ -240,12 +314,7 @@ pub(super) fn review(
             true
         });
     }
-    for model in written
-        .model
-        .iter()
-        .chain(written.failover.iter().flatten().map(|step| &step.model))
-        .chain(written.menu.iter().flatten())
-    {
+    for model in written.references().chain(&written.models) {
         if !models.contains(model) {
             problems.push(
                 FolderProblem::UnknownModel {
@@ -384,6 +453,8 @@ pub enum FolderProblem {
     ChatId(#[from] ChatIdProblem),
     #[error("{folder} names an unknown model, {model:?}")]
     UnknownModel { folder: FolderPath, model: String },
+    #[error("{folder}: model {model:?} is not mounted here. Add it to models here or above")]
+    UnmountedModel { folder: FolderPath, model: String },
     #[error("{folder}: trigger.match isn't a pattern: {source}")]
     Trigger {
         folder: FolderPath,
@@ -397,6 +468,8 @@ pub enum FolderProblem {
 
 #[derive(Clone, Debug, Eq, Error, Ord, PartialEq, PartialOrd)]
 pub enum FolderWarning {
+    #[error("{folder}: model {model:?} is already mounted")]
+    RedundantMount { folder: FolderPath, model: String },
     #[error("{folder}: menu repeats model {model:?}, which appears only once")]
     DuplicateMenuModel { folder: FolderPath, model: String },
     #[error("{folder} sets {key}, which does nothing there: {because}")]
@@ -454,11 +527,17 @@ mod tests {
             (chat):{"id":"u1"}
         });
         let folders: Folders = serde_json::from_value(doc["routes"].clone()).unwrap();
-        let (settings, owners) = inherit(&chat.parse().unwrap(), &folders).into_parts();
+        let (settings, owners) = inherit(
+            &chat.parse().unwrap(),
+            &folders,
+            &BTreeSet::new(),
+            &mut BTreeSet::new(),
+        );
         let FolderSettings {
             id: Some(id),
             agent: Some(_),
             model: Some(_),
+            models: _,
             menu: Some(_),
             failover: Some(_),
             failover_sticky: Some(_),
@@ -506,12 +585,12 @@ mod tests {
             panic!("missing inherited setting: {settings:?}")
         };
         assert_eq!(id, "u1");
-        assert_eq!(owners.len(), 33);
+        assert_eq!(owners.keys.len(), 33);
         let path = write_config(root.path(), &doc);
         let report = crate::check(&path, None, None).await;
         assert!(report.problems.is_empty(), "{report:?}");
         let mut rows = report.settings.into_iter().filter(|row| row.folder == chat);
-        for key in owners.keys() {
+        for key in owners.keys.keys() {
             let row = rows.next().unwrap();
             let source = if *key == "id" { chat } else { "/" };
             assert_eq!(row.key, *key);
@@ -519,7 +598,10 @@ mod tests {
             let value = key.split('.').fold(&doc["routes"][source], |v, k| &v[k]);
             assert_eq!(serde_json::to_value(row.value).unwrap(), *value);
         }
-        assert!(rows.next().is_none());
+        assert_eq!(
+            rows.map(|row| row.key).collect::<Vec<_>>(),
+            ["models", "models"]
+        );
     }
 
     #[test]
@@ -531,7 +613,12 @@ mod tests {
             "/slack":{"limits":{"maxSteps":4},"memory":{"maxTurns":6}},
             "/slack/chat/dm":{"indicators":{"reaction":{"working":"on"}},"failover":[{"model":"three"}]}
         })).unwrap();
-        let (chat, _) = inherit(&"/slack/chat/dm".parse().unwrap(), &folders).into_parts();
+        let (chat, _) = inherit(
+            &"/slack/chat/dm".parse().unwrap(),
+            &folders,
+            &BTreeSet::new(),
+            &mut BTreeSet::new(),
+        );
         assert_eq!(chat.id, None);
         assert_eq!(chat.limits.max_steps, Some(4));
         assert_eq!(chat.limits.max_duration_ms, Some(700));

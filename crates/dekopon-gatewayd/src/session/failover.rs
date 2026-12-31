@@ -1,5 +1,5 @@
 use super::{ModelConfig, SessionError, SharedModel};
-use crate::config::FailoverSticky;
+use crate::{config::FailoverSticky, routes::MountedModel};
 use dekopon_concurrency::Mutex;
 use dekopon_model::{
     TurnEvent,
@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 #[derive(Debug)]
 pub(crate) struct Failover {
-    pub(crate) steps: Vec<Arc<ModelConfig>>,
+    pub(crate) steps: Vec<MountedModel>,
     sticky: Option<FailoverSticky>,
     capacity: usize,
     conversations: Mutex<HashMap<String, Choice>>,
@@ -25,7 +25,7 @@ struct Choice {
 
 impl Failover {
     pub(crate) fn new(
-        steps: Vec<Arc<ModelConfig>>,
+        steps: Vec<MountedModel>,
         sticky: Option<FailoverSticky>,
         capacity: usize,
     ) -> Self {
@@ -90,7 +90,7 @@ impl Failover {
     }
 }
 
-type Bind<'a> = dyn Fn(&Arc<ModelConfig>) -> Result<SharedModel, SessionError> + Sync + 'a;
+type Bind<'a> = dyn Fn(&MountedModel) -> Result<SharedModel, SessionError> + Sync + 'a;
 
 pub(super) struct Model<'a> {
     pub chain: &'a Failover,

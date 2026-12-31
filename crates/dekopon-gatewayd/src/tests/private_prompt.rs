@@ -163,7 +163,7 @@ async fn a_private_prompt_override_reaches_only_its_owners_next_slack_dm() {
     route.private_prompt_overrides = true;
     route.thread_models = Arc::new(BTreeMap::from([(
         route.model.name().to_owned(),
-        Arc::clone(&route.model),
+        route.model.clone(),
     )]));
     let [native, wake, job, local]: [fn(&mut InboundMessage); 4] =
         [|_| {}, as_wake, as_job, as_local];

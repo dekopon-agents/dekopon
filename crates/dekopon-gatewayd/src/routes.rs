@@ -27,6 +27,26 @@ use crate::{
 };
 
 #[derive(Clone, Debug)]
+pub(crate) struct MountedModel(Arc<ModelConfig>);
+
+impl std::ops::Deref for MountedModel {
+    type Target = Arc<ModelConfig>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl From<ModelConfig> for MountedModel {
+    fn from(model: ModelConfig) -> Self {
+        Self(Arc::new(model))
+    }
+}
+
+type Mounted = BTreeMap<String, MountedModel>;
+
+#[derive(Clone, Debug)]
 pub(crate) struct BoundRoute {
     pub path: FolderPath,
     pub transport: String,
@@ -37,9 +57,10 @@ pub(crate) struct BoundRoute {
     pub instructions: Option<String>,
     pub private_prompt_overrides: bool,
     pub skills: Arc<[Skill]>,
-    pub model: Arc<ModelConfig>,
-    pub thread_models: Arc<BTreeMap<String, Arc<ModelConfig>>>,
-    pub listen_model: Option<Arc<ModelConfig>>,
+    pub mounted: Arc<Mounted>,
+    pub model: MountedModel,
+    pub thread_models: Arc<Mounted>,
+    pub listen_model: Option<MountedModel>,
     pub failover: Option<Arc<crate::session::Failover>>,
     pub limits: PromptLimits,
     pub max_duration: Option<Duration>,
@@ -82,21 +103,14 @@ impl BoundRoute {
         self.wake_on_thumbs_up && self.agent == *agent
     }
 
-    pub(crate) fn models(&self) -> &[Arc<ModelConfig>] {
+    pub(crate) fn models(&self) -> &[MountedModel] {
         self.failover
             .as_ref()
             .map_or(std::slice::from_ref(&self.model), |chain| &chain.steps)
     }
 
     pub(crate) fn binds(&self, model: &str) -> bool {
-        self.bound_models().any(|bound| bound.name() == model)
-    }
-
-    fn bound_models(&self) -> impl Iterator<Item = &Arc<ModelConfig>> {
-        self.models()
-            .iter()
-            .chain(self.thread_models.values())
-            .chain(&self.listen_model)
+        self.mounted.contains_key(model)
     }
 
     pub(crate) fn claim_level(&self) -> Option<dekopon_broker_protocol::ConversationLevel> {
@@ -191,12 +205,24 @@ pub(crate) struct RoutingTable {
     connections: BTreeMap<String, Connection>,
     chat_ids: ChatIds,
     pub(crate) models: BTreeMap<String, Arc<ModelConfig>>,
+    root: Mounted,
     pub(crate) warnings: BTreeSet<FolderWarning>,
     guests: crate::proxy::Grants,
     descriptions: BTreeMap<String, String>,
 }
 
 impl RoutingTable {
+    #[cfg(test)]
+    pub(crate) fn mount_for_test(&mut self, name: String, model: Arc<ModelConfig>) {
+        self.models.insert(name.clone(), Arc::clone(&model));
+        self.root
+            .insert(name.clone(), MountedModel(Arc::clone(&model)));
+        for route in self.routes.values_mut().flatten() {
+            Arc::make_mut(&mut route.mounted)
+                .insert(name.clone(), MountedModel(Arc::clone(&model)));
+        }
+    }
+
     pub(crate) fn description(&self, agent: &AgentId) -> Option<&str> {
         self.descriptions.get(agent.as_str()).map(String::as_str)
     }
@@ -249,6 +275,17 @@ impl RoutingTable {
             .iter()
             .map(|model| (model.name().to_owned(), Arc::new(model.clone())))
             .collect();
+        let mounted = |folder: &FolderPath| -> Mounted {
+            config.origins[folder]
+                .mounts
+                .keys()
+                .filter_map(|name| {
+                    by_name
+                        .get(name)
+                        .map(|config| (name.clone(), MountedModel(Arc::clone(config))))
+                })
+                .collect()
+        };
         let mut routes = BTreeMap::new();
         let mut connections = BTreeMap::new();
         for path in config.origins.keys() {
@@ -266,23 +303,23 @@ impl RoutingTable {
                 config
                     .origins
                     .get(&route.path)
-                    .and_then(|keys| keys.get(key))
+                    .and_then(|sources| sources.keys.get(key))
                     .unwrap_or(&route.path)
             };
-            let selected = match (&route.model, agent.spec.model_class.as_deref()) {
-                (Some(name), _) => by_name
-                    .get(name)
-                    .ok_or_else(|| RouteProblem::UnknownModel {
-                        route: route.path.clone(),
-                    })
-                    .map(Some),
-                (None, Some(class)) => {
-                    model_for_class(&by_name, route.path.clone(), &route.agent, class).map(Some)
-                }
-                (None, None) => Ok(None),
-            };
-            let model = match selected {
-                Ok(Some(model)) if agent.spec.enabled => model,
+            let available = mounted(&route.path);
+            let selected = select_models(
+                route,
+                &available,
+                agent.spec.model_class.as_deref(),
+                config.sessions.max_conversations,
+            );
+            let Selection {
+                model,
+                failover,
+                thread_models,
+                listen_model,
+            } = match selected {
+                Ok(Some(selection)) if agent.spec.enabled => selection,
                 Ok(_) => {
                     if agent.spec.enabled {
                         warnings.insert(FolderWarning::NoModel {
@@ -297,42 +334,14 @@ impl RoutingTable {
                     continue;
                 }
             };
-            let failover = match &route.failover {
-                None => None,
-                Some(failover) => match failover
-                    .steps
-                    .iter()
-                    .map(|step| by_name.get(step).cloned())
-                    .collect::<Option<Vec<_>>>()
-                {
-                    Some(steps) => Some(Arc::new(crate::session::Failover::new(
-                        steps,
-                        failover.sticky,
-                        config.sessions.max_conversations,
-                    ))),
-                    None => {
-                        problems.push(RouteProblem::UnknownModel {
-                            route: route.path.clone(),
-                        });
-                        continue;
-                    }
-                },
-            };
             if let Some(summaries) = route.class_summaries() {
                 warnings.extend(summaries.doubts(
                     source("memory.summaries"),
-                    Some(model),
+                    Some(&model),
                     &config.metering,
                     config.memory.summaries.queue,
                 ));
             }
-            let (thread_models, listen_model) = match side_models(route, &by_name) {
-                Ok(models) => models,
-                Err(problem) => {
-                    problems.push(problem);
-                    continue;
-                }
-            };
             routes.insert(
                 route.path.clone(),
                 Some(BoundRoute {
@@ -350,7 +359,8 @@ impl RoutingTable {
                     },
                     private_prompt_overrides: config.private_prompt_overrides,
                     skills: Arc::from(catalog.agent_skills(&route.agent).to_vec()),
-                    model: Arc::clone(model),
+                    model,
+                    mounted: Arc::new(available),
                     failover,
                     limits: PromptLimits {
                         max_steps: route.limits.max_steps(),
@@ -376,6 +386,7 @@ impl RoutingTable {
             routes,
             connections,
             chat_ids: config.chat_ids.clone(),
+            root: mounted(&FolderPath::Root),
             models: by_name,
             warnings,
             guests: crate::proxy::Grants::new(),
@@ -398,9 +409,9 @@ impl RoutingTable {
     pub fn bound_models(&self) -> Vec<&ModelConfig> {
         let mut seen = BTreeSet::new();
         self.routes()
-            .flat_map(BoundRoute::bound_models)
+            .flat_map(|route| route.mounted.values())
             .filter(|model| seen.insert(model.name().to_owned()))
-            .map(AsRef::as_ref)
+            .map(|model| model.as_ref())
             .collect()
     }
 
@@ -412,7 +423,11 @@ impl RoutingTable {
                     .routes
                     .get(&route.path)
                     .and_then(Option::as_ref)
-                    .is_some_and(|old| old.agent == route.agent && old.binds(model))
+                    .is_some_and(|old| {
+                        old.agent == route.agent
+                            && old.binds(model)
+                            && (route.model.name() != model || old.model.name() == model)
+                    })
             })
     }
 
@@ -473,6 +488,28 @@ impl RoutingTable {
                 .reaction_agent()
                 .is_none_or(|agent| route.accepts_reaction(agent))
         })
+    }
+
+    pub(crate) fn route_for_claim(
+        &self,
+        claim: &dekopon_broker_protocol::Attestation,
+    ) -> Option<&BoundRoute> {
+        let scope = claim.scope.as_ref()?;
+        let subject = claim
+            .comment
+            .as_ref()
+            .map_or_else(|| claim.subjects.name(), |origin| origin.destination.name());
+        self.find(scope.transport.as_str(), &scope.conversation, subject)
+            .filter(|route| route.agent == claim.agent && route.path.service() == Some(scope.kind))
+    }
+
+    pub(crate) fn summary_models(
+        &self,
+        claim: Option<&dekopon_broker_protocol::Attestation>,
+    ) -> &Mounted {
+        claim
+            .and_then(|claim| self.route_for_claim(claim))
+            .map_or(&self.root, |route| &route.mounted)
     }
 
     pub(crate) fn route_for_anchor(&self, anchor: &Anchor) -> Option<&BoundRoute> {
@@ -540,14 +577,13 @@ fn check_agents(
     }
     (problems, warnings)
 }
-type NamedModels = BTreeMap<String, Arc<ModelConfig>>;
 
 fn model_for_class<'a>(
-    models: &'a NamedModels,
+    models: &'a Mounted,
     route: FolderPath,
     agent: &AgentId,
     class: &str,
-) -> Result<&'a Arc<ModelConfig>, RouteProblem> {
+) -> Result<&'a MountedModel, RouteProblem> {
     let matches = models
         .values()
         .filter(|model| model.classes().iter().any(|offered| offered == class))
@@ -571,17 +607,45 @@ fn model_for_class<'a>(
     }
 }
 
-fn side_models(
+struct Selection {
+    model: MountedModel,
+    failover: Option<Arc<crate::session::Failover>>,
+    thread_models: Mounted,
+    listen_model: Option<MountedModel>,
+}
+
+fn select_models(
     route: &ResolvedRoute,
-    by_name: &NamedModels,
-) -> Result<(NamedModels, Option<Arc<ModelConfig>>), RouteProblem> {
+    mounted: &Mounted,
+    class: Option<&str>,
+    capacity: usize,
+) -> Result<Option<Selection>, RouteProblem> {
     let named = |name: &String| {
-        by_name
+        mounted
             .get(name)
             .cloned()
             .ok_or_else(|| RouteProblem::UnknownModel {
                 route: route.path.clone(),
+                model: name.clone(),
             })
+    };
+    let model = match (&route.model, class) {
+        (Some(name), _) => named(name)?,
+        (None, Some(class)) => {
+            model_for_class(mounted, route.path.clone(), &route.agent, class)?.clone()
+        }
+        (None, None) => return Ok(None),
+    };
+    let failover = match &route.failover {
+        None => None,
+        Some(chain) => {
+            let steps = chain.steps.iter().map(named).collect::<Result<_, _>>()?;
+            Some(Arc::new(crate::session::Failover::new(
+                steps,
+                chain.sticky,
+                capacity,
+            )))
+        }
     };
     let thread_models = route
         .thread_models
@@ -589,7 +653,12 @@ fn side_models(
         .map(|name| named(name).map(|model| (name.clone(), model)))
         .collect::<Result<_, _>>()?;
     let listen_model = route.listen_model.as_ref().map(named).transpose()?;
-    Ok((thread_models, listen_model))
+    Ok(Some(Selection {
+        model,
+        failover,
+        thread_models,
+        listen_model,
+    }))
 }
 
 #[derive(Debug, Error)]
@@ -604,11 +673,11 @@ pub enum RouteProblem {
     Proxy(crate::proxy::ProxyProblem),
     #[error("{route} names an agent which is not in the catalog")]
     UnknownAgent { route: FolderPath },
-    #[error("{route} names a model which is not configured")]
-    UnknownModel { route: FolderPath },
     #[error(
-        "{route}: agent {agent:?} needs model class {class:?}, which no configured model offers"
+        "{route}: model {model:?} is not mounted here. Check models on this folder and its ancestors"
     )]
+    UnknownModel { route: FolderPath, model: String },
+    #[error("{route}: agent {agent:?} needs model class {class:?}, which no mounted model offers")]
     NoModelForClass {
         route: FolderPath,
         agent: String,

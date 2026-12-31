@@ -77,6 +77,7 @@ pub(crate) enum ChildRefusal {
     Finishing,
     RunningForOther(HelperId),
     UnknownModel,
+    UnmountedModel,
     UnbudgetedModel,
     Busy,
     OverBudget(Refusal, Result<HelperId, Unavailable>),
@@ -137,10 +138,10 @@ impl Children {
     ) -> impl Iterator<Item = &'a ModelConfig> {
         parent
             .origin
-            .routes
-            .models
+            .route
+            .mounted
             .values()
-            .map(AsRef::as_ref)
+            .map(|model| model.as_ref())
             .filter(|model| {
                 named(model.name())
                     && self
@@ -169,11 +170,17 @@ impl Children {
     ) -> Result<PromptOutcome, ChildRefusal> {
         let config = parent
             .origin
-            .routes
-            .models
+            .route
+            .mounted
             .get(model)
             .cloned()
-            .ok_or(ChildRefusal::UnknownModel)?;
+            .ok_or_else(|| {
+                if parent.origin.routes.models.contains_key(model) {
+                    ChildRefusal::UnmountedModel
+                } else {
+                    ChildRefusal::UnknownModel
+                }
+            })?;
         if !self
             .metering
             .covers(&parent.origin.route.agent, config.name())
@@ -287,7 +294,7 @@ impl Children {
     async fn child(
         &self,
         parent: &Arc<ParentCall>,
-        config: Arc<ModelConfig>,
+        config: crate::routes::MountedModel,
         task: Assignment,
         ticket: Ticket,
         running: &subagent::Running,
@@ -799,6 +806,7 @@ pub(crate) mod tests {
         pub(crate) relaxed: Arc<AtomicBool>,
         pub(crate) deny_spawn: Arc<AtomicBool>,
         pub(crate) comments: Arc<Mutex<Vec<String>>>,
+        pub(crate) listing: Arc<AtomicBool>,
         pub(crate) messaging: Arc<AtomicBool>,
         pub(crate) logs: Arc<AtomicBool>,
         held: Arc<Notify>,
@@ -853,16 +861,14 @@ pub(crate) mod tests {
             let held = Arc::new(Notify::new());
             let closed = Arc::new(AtomicBool::new(false));
             let comments = Arc::new(Mutex::new(Vec::new()));
-            let deny_spawn = Arc::new(AtomicBool::new(false));
-            let workspace = Arc::new(AtomicBool::new(false));
-            let relaxed = Arc::new(AtomicBool::new(false));
-            let messaging = Arc::new(AtomicBool::new(false));
-            let logs = Arc::new(AtomicBool::new(false));
+            let [deny_spawn, workspace, relaxed, listing, messaging, logs] =
+                std::array::from_fn(|_| Arc::new(AtomicBool::new(false)));
             let server = tokio::spawn({
                 let comments = Arc::clone(&comments);
                 let deny_spawn = Arc::clone(&deny_spawn);
                 let workspace = Arc::clone(&workspace);
                 let relaxed = Arc::clone(&relaxed);
+                let listing = Arc::clone(&listing);
                 let messaging = Arc::clone(&messaging);
                 let logs = Arc::clone(&logs);
                 let requests = Arc::clone(&requests);
@@ -879,6 +885,7 @@ pub(crate) mod tests {
                         let passes = !deny_spawn.load(Ordering::Acquire);
                         let workspace = workspace.load(Ordering::Acquire);
                         let relaxed = relaxed.load(Ordering::Acquire);
+                        let listing = listing.load(Ordering::Acquire);
                         let messaging = messaging.load(Ordering::Acquire);
                         let logs = logs.load(Ordering::Acquire);
                         tokio::spawn(async move {
@@ -919,6 +926,7 @@ pub(crate) mod tests {
                                 ResponseEnvelope::chat_capabilities(
                                     [
                                         (workspace, "fs.read"),
+                                        (listing, dekopon_broker_protocol::gateway_control::MODELS_CAPABILITY),
                                         (messaging, MESSAGE_CAPABILITY),
                                         (logs, LOGS_CAPABILITY),
                                     ]
@@ -987,6 +995,7 @@ pub(crate) mod tests {
                 comments,
                 relaxed,
                 workspace,
+                listing,
                 messaging,
                 logs,
                 requests,
@@ -1035,8 +1044,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn routes() -> Arc<RoutingTable> {
+        routes_with(|_| {}).await
+    }
+
+    pub(crate) async fn routes_with(
+        configure: impl FnOnce(&mut serde_json::Value),
+    ) -> Arc<RoutingTable> {
         let directory = crate::tests::temporary();
         let mut document = crate::tests::document(directory.path());
+        document["models"]["hidden"] = document["models"]["local-qwen"].clone();
+        document["models"]["hidden"]["mount"] = json!(false);
         document["models"]["vendor/model"] = document["models"]["local-qwen"].clone();
         document["models"]["second-model"] = document["models"]["local-qwen"].clone();
         document["models"]["second-model"]["description"] = json!("quick lookups");
@@ -1045,6 +1062,7 @@ pub(crate) mod tests {
          "/fauxlack/dev/dm":{"agent":"writer","model":"second-model"},
          "/fauxlack/dev/dm/third":{"agent":"helper","model":"second-model","id":"uthird"}
         });
+        configure(&mut document);
         let config = crate::tests::load(directory.path(), &document)
             .await
             .unwrap();
@@ -1207,8 +1225,7 @@ pub(crate) mod tests {
             .unwrap();
             Arc::get_mut(&mut fixture.routes)
                 .unwrap()
-                .models
-                .insert("local-qwen".into(), Arc::new(model));
+                .mount_for_test("local-qwen".into(), Arc::new(model));
             fixture
         }
 
@@ -2027,7 +2044,7 @@ pub(crate) mod tests {
             &tree,
         );
         let parent = fixture.call(&parent);
-        let config = Arc::clone(&parent.origin.routes.models["local-qwen"]);
+        let config = parent.origin.route.mounted["local-qwen"].clone();
         let ticket = fixture.owner.reserve(&fixture.threads).ok().unwrap();
         let running = Subagent::start(
             "local-qwen",
@@ -2094,7 +2111,7 @@ pub(crate) mod tests {
             &tree,
         );
         let parent = fixture.call(&parent);
-        let config = Arc::clone(&parent.origin.routes.models["local-qwen"]);
+        let config = parent.origin.route.mounted["local-qwen"].clone();
         let ticket = fixture.owner.reserve(&fixture.threads).ok().unwrap();
         // So little time is left that the call after the command is the closing one.
         let running = Subagent::start(

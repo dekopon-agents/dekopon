@@ -86,9 +86,9 @@ async fn summaries_refuse_unknown_models_and_parts_past_a_rung() {
     assert!(reports(&error, |problem| matches!(
         problem,
         ConfigProblem::MemoryPolicy {
-            problem: crate::config::memory::PolicyProblem::UnknownModel,
+            problem: crate::config::memory::PolicyProblem::UnknownModel(name),
             ..
-        }
+        } if name == "missing"
     )));
     input["models"]["direct-claude"] = json!({
         "kind": "anthropic", "model": "claude-sonnet-4-5",
@@ -535,7 +535,7 @@ async fn unused_memory_still_reports_every_bad_summary_and_decider_field() {
             problems.as_slice(),
             [
                 PolicyProblem::Parts,
-                PolicyProblem::UnknownModel,
+                PolicyProblem::UnknownModel(_),
                 PolicyProblem::Decider("capability"),
                 PolicyProblem::Decider("backend"),
                 PolicyProblem::Decider("model")

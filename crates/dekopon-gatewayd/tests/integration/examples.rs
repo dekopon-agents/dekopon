@@ -756,10 +756,11 @@ fn check_shows_inherited_values_and_their_sources_in_both_formats() {
     let cleared = "/slack/workspace-slack/dm/cleared";
     config["models"]["fast"] = config["models"]["local-reasoning"].clone();
     config["models"]["fast"]["classes"] = json!([]);
+    config["models"]["fast"]["mount"] = json!(false);
     config["routes"] = json!({
         "/": {"agent":agent,"limits":{"maxSteps":42},"githubEvents":["pull_request"]},
-        (connection): {"id":"ignored","menu":["local-reasoning","fast","local-reasoning","local-reasoning"]},
-        (folder): {"limits":{"maxDurationMs":9000}},
+        (connection): {"id":"ignored","models":["fast"],"menu":["local-reasoning","fast","local-reasoning","local-reasoning"]},
+        (folder): {"models":["fast","fast"],"limits":{"maxDurationMs":9000}},
         (cleared): {"id":"uclear","menu":[]}
     });
     write_gateway_fixture(&path, &config.to_string());
@@ -773,7 +774,8 @@ fn check_shows_inherited_values_and_their_sources_in_both_formats() {
         .map(|w| w.as_str().unwrap())
         .filter(|w| w.starts_with('/'))
         .collect::<Vec<_>>();
-    assert_eq!(warnings.len(), 2, "{report}");
+    assert_eq!(warnings.len(), 3, "{report}");
+    assert!(warnings.contains(&r#"/slack/workspace-slack/dm: model "fast" is already mounted"#));
     assert!(
         warnings
             .iter()
@@ -802,11 +804,18 @@ fn check_shows_inherited_values_and_their_sources_in_both_formats() {
             connection,
         ),
         (cleared, "menu", json!([]), cleared),
+        (folder, "models", json!("local-reasoning"), "/"),
+        (cleared, "models", json!("fast"), connection),
+        (folder, "models", json!("fast"), connection),
     ] {
         assert!(report["settings"].as_array().unwrap().contains(&json!({
             "folder":folder,"key":key,"value":value,"setBy":source
         })));
         let expected = format!("setting\t{folder}\t{key}\t{value}\t{source}");
-        assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+        assert_eq!(
+            stdout.lines().filter(|line| *line == expected).count(),
+            1,
+            "{stdout}"
+        );
     }
 }

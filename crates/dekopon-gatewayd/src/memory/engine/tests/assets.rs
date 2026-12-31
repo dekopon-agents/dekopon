@@ -849,7 +849,7 @@ async fn an_image_model_removed_by_reload_stops_only_nonfinal_asset_parts() {
     world.write(&header, 0, 3, Slot::Generated("kept".into()));
     let (mut resources, script) = world.resources([]);
     let mut routes = RoutingTable::default();
-    routes.models.insert("summary".into(), Arc::new(serde_json::from_value(serde_json::json!({"kind":"openaiCompatible","name":"summary","endpoint":"http://127.0.0.1:9","model":"fixture","timeoutMs":1000})).unwrap()));
+    routes.mount_for_test("summary".into(), Arc::new(serde_json::from_value(serde_json::json!({"kind":"openaiCompatible","name":"summary","endpoint":"http://127.0.0.1:9","model":"fixture","timeoutMs":1000})).unwrap()));
     resources.current = CurrentGeneration::boot(Arc::new(routes), Arc::default());
     let _next = run(
         Arc::new(resources),
@@ -978,7 +978,7 @@ async fn bedrock_summarizes_text_but_never_receives_binary_documents() {
         "kind":"bedrock","name":"summary","region":"us-west-2","model":"fixture","timeoutMs":1000
     }))
     .unwrap();
-    routes.models.insert("summary".into(), Arc::new(model));
+    routes.mount_for_test("summary".into(), Arc::new(model));
     resources.current = CurrentGeneration::boot(Arc::new(routes), Arc::default());
     let resources = Arc::new(resources);
     for header in [&pdf, &csv] {

@@ -231,6 +231,7 @@ anyone allowed to run that agent's VM commands can spend it. Use a runner that r
 The files under [`gateway-control`](../examples/providers/gateway-control/) let an agent message its
 running subagents and leave mail for others.
 
+- Injected text can [start a subagent](../examples/catalog/skills/other-agents/SKILL.md#change-a-running-subagents-task) with any granted model mounted here. Models mount at `/` by default. To limit `reviewer` to a folder and its descendants, set `mount: false` on the model and `models: [reviewer]` on that folder. Only the gateway checks mounts, so keep Bedrock grants narrow.
 - Injected text can steer the sender's running subagents, start turns as the sender from a
   background job, and redirect readers of mail.
 - Without the `forbid` in `mail.cedar`, a sender can list and reach every mailbox.

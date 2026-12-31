@@ -541,7 +541,7 @@ impl ModelCache {
     }
     pub(crate) fn client_bound(
         &self,
-        model: &Arc<ModelConfig>,
+        model: &crate::routes::MountedModel,
         runtime: tokio::runtime::Handle,
         cancel: tokio::sync::watch::Receiver<bool>,
         claim: Option<&dekopon_broker_protocol::Attestation>,
@@ -5261,7 +5261,7 @@ async fn session_turn(
     let start = chain.as_ref().map_or(0, |chain| {
         chain.start(&memory_stem, window.map(|window| window.idle_timeout))
     });
-    let model_config = Arc::clone(candidates.get(start).unwrap_or(&route.model));
+    let model_config = candidates.get(start).unwrap_or(&route.model).clone();
     let models = Arc::clone(&runner.models);
     let limits = route.limits;
     let assets_note = match &message.reply {
@@ -6279,7 +6279,7 @@ async fn session_turn(
         let _probe_run = probe_run;
         tracing::dispatcher::with_default(&subscriber, || {
             let _entered = blocking_span.enter();
-            let bind = |config: &Arc<ModelConfig>| {
+            let bind = |config: &crate::routes::MountedModel| {
                 models
                     .client_bound(
                         config,
@@ -6901,7 +6901,7 @@ async fn session_turn(
                     original: vec![dekopon_agent::memory::Item::User(
                         dekopon_agent::memory::Kept::new(&request?, cap),
                     )],
-                    model: route_model_key(thread_model.as_deref().unwrap_or(&route.model)),
+                    model: route_model_key(thread_model.as_ref().unwrap_or(&route.model)),
                 })
             })
             .map(|captured| stopped_record(captured, stop_reply.as_deref(), cap))
@@ -8004,7 +8004,7 @@ async fn personal_settings(
     message: &InboundMessage,
     principal: Option<&PrincipalId>,
     key: &ConversationKey,
-) -> Result<(Overrides, Option<Arc<ModelConfig>>), crate::store::StoreFailed> {
+) -> Result<(Overrides, Option<crate::routes::MountedModel>), crate::store::StoreFailed> {
     if !matches!(
         message.transport_kind,
         ChatTransportKind::Slack | ChatTransportKind::Discord
@@ -8034,7 +8034,7 @@ async fn personal_settings(
         .map(|root| PrivateThread {
             stem: key.journal_stem(),
             turn: match native {
-                Some(id) if id == root => ThreadTurn::Opening(Arc::clone(&route.model)),
+                Some(id) if id == root => ThreadTurn::Opening(route.model.clone()),
                 Some(_) => ThreadTurn::Reply,
                 None => ThreadTurn::Background,
             },

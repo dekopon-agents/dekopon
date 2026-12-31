@@ -435,8 +435,7 @@ async fn only_the_comment_writer_can_message_the_running_helper_and_share_a_pict
     let mut routes = routes().await;
     Arc::get_mut(&mut routes)
         .unwrap()
-        .models
-        .insert("local-qwen".into(), Arc::new(image_model()));
+        .mount_for_test("local-qwen".into(), Arc::new(image_model()));
     let mut bound = route(&routes, "writer");
     bound.memory = MemoryPolicy::Persistent(window());
     bound.memory_knobs = Some(knobs(window()));

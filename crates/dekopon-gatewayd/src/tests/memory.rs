@@ -364,7 +364,7 @@ fn summarizing(
         concurrency.try_into().unwrap(),
     );
     let mut routes = RoutingTable::default();
-    routes.models.insert(
+    routes.mount_for_test(
         "summary".to_owned(),
         Arc::new(
             serde_json::from_value(json!({"kind":"openaiCompatible","name":"summary","endpoint":endpoint,"model":"fixture","timeoutMs":timeout_ms}))
@@ -3155,7 +3155,7 @@ async fn asset_summaries_go_only_to_the_summaries_model() {
     );
     let mut routes = RoutingTable::default();
     for (name, vendor) in [("reply", &reply), ("summary", &summary), ("decoy", &decoy)] {
-        routes.models.insert(name.into(), Arc::new(serde_json::from_value(json!({"kind":"openaiCompatible","name":name,"endpoint":vendor.endpoint,"model":"fixture","modalities":["image"],"timeoutMs":60000})).unwrap()));
+        routes.mount_for_test(name.into(), Arc::new(serde_json::from_value(json!({"kind":"openaiCompatible","name":name,"endpoint":vendor.endpoint,"model":"fixture","modalities":["image"],"timeoutMs":60000})).unwrap()));
     }
     let mut owned = tokio::task::JoinSet::new();
     dispatcher.start(

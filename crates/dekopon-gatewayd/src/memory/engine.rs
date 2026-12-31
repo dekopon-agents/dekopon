@@ -648,8 +648,17 @@ fn summarize(
         }
     }
     let current = resources.current.load();
-    let Some(model) = current.routes.models.get(&plan.model) else {
-        return unconfigured(journal, task, "summary model is no longer configured");
+    let Some(model) = current
+        .routes
+        .summary_models(plan.claim.as_ref())
+        .get(&plan.model)
+    else {
+        let reason = if current.routes.models.contains_key(&plan.model) {
+            "summary model is not mounted for this chat"
+        } else {
+            "summary model is no longer configured"
+        };
+        return unconfigured(journal, task, reason);
     };
     match &asset_input {
         Some(SummaryInput::Image { .. }) if !model.accepts_images() => {

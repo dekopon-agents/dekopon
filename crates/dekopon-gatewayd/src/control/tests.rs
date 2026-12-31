@@ -854,9 +854,28 @@ impl Drop for Subagents {
     }
 }
 
+async fn job_routes(mounts: &[&str]) -> Arc<crate::routes::RoutingTable> {
+    crate::children::tests::routes_with(|doc| {
+        doc["transports"][0] = json!({
+            "name":"dev", "kind":"slackSocketMode", "appTokenEnv":"APP", "botTokenEnv":"BOT"
+        });
+        doc["models"]["local-qwen"]["mount"] = json!(false);
+        doc["routes"] = json!({
+            "/slack/dev":{"agent":"writer","model":"second-model"},
+            "/slack/dev/dm/owner":{"id":"u9xyz","models":mounts},
+            "/slack/dev/dm/other":{"id":"uother","models":["local-qwen"]}
+        });
+    })
+    .await
+}
+
 impl Subagents {
     pub(crate) async fn serve(fixture: &crate::children::tests::Fixture) -> Self {
-        Self::serve_generation(fixture, routes().await).await
+        Self::serve_generation(
+            fixture,
+            CurrentGeneration::boot(job_routes(&["local-qwen"]).await, Arc::default()),
+        )
+        .await
     }
 
     async fn serve_generation(
@@ -997,6 +1016,31 @@ impl Subagents {
             .await
             .unwrap();
         (response.status().as_u16(), response.text().await.unwrap())
+    }
+
+    async fn models(&self, mut scope: Scope) -> Vec<String> {
+        scope.provider = Some("gateway-control".parse().unwrap());
+        let now = unix_seconds();
+        let token = self
+            .signer
+            .sign_http(&self.origin, MODELS_OPERATION, &scope, now..now + 15, None)
+            .unwrap();
+        let response = self
+            .client
+            .get(format!("{}{SUBAGENTS_PATH}", self.origin))
+            .bearer_auth(token.expose())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let listing: serde_json::Value =
+            serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        listing["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_owned())
+            .collect()
     }
 
     async fn spawn(&self, scope: Scope, model: &str, task: &str) -> (u16, String) {
@@ -2830,10 +2874,11 @@ async fn paranoid_checks_shared_access_before_reporting_a_helpers_model_or_state
         .message(&later.scope, id, json!({"text":"Finish.", "steer":true}))
         .await;
     drop(later);
-    Arc::get_mut(&mut fixture.routes)
-        .unwrap()
-        .models
-        .remove("local-qwen");
+    fixture.routes = crate::children::tests::routes_with(|doc| {
+        doc["models"]["local-qwen"]["mount"] = json!(false);
+        doc["routes"]["/fauxlack/dev/channel"]["models"] = json!(["local-qwen"]);
+    })
+    .await;
     let later = fixture.register(&other, &tree);
     let resume = listener
         .message(&later.scope, id, json!({"text":"Finish."}))
@@ -3391,16 +3436,19 @@ async fn relaxed_continues_across_grants_and_refreshed_tools_but_names_a_changed
         assert_eq!(prompts[2].matches("Finish.").count(), 2);
         assert_eq!(prompts[2].matches("child answer").count(), 1);
     }
-    let models = &mut Arc::get_mut(&mut fixture.routes).unwrap().models;
-    let other = Arc::clone(&models["second-model"]);
-    models.insert("local-qwen".into(), other);
     for missing in [false, true] {
-        if missing {
-            Arc::get_mut(&mut fixture.routes)
-                .unwrap()
-                .models
-                .remove("local-qwen");
-        }
+        fixture.routes = crate::children::tests::routes_with(|doc| {
+            if missing {
+                doc["routes"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("/fauxlack/dev/channel");
+                doc["models"].as_object_mut().unwrap().remove("local-qwen");
+            } else {
+                doc["models"]["local-qwen"]["model"] = json!("changed");
+            }
+        })
+        .await;
         let later = fixture.register(
             &local_claim("writer"),
             &fixture.tree(Duration::from_secs(60)),
@@ -3496,5 +3544,195 @@ async fn a_background_resumption_keeps_the_opening_and_steer_on_budget_refusal()
             start = position;
         }
     }
+    job.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turns_and_jobs_only_list_and_start_mounted_models() {
+    let (job, job_scope) = crate::jobs::tests::Job::with_call().await;
+    let fixture = &job.fixture;
+    let listener = Subagents::serve(fixture).await;
+    let parent = fixture.register(
+        &local_claim("writer"),
+        &fixture.tree(Duration::from_secs(60)),
+    );
+    for (granted, scope) in [(true, parent.scope.clone()), (false, job_scope)] {
+        fixture.broker.listing.store(granted, Ordering::Release);
+        assert_eq!(
+            listener.models(scope.clone()).await,
+            ["local-qwen", "second-model"]
+        );
+        let before = fixture.script.calls();
+        let advice = if granted {
+            "run `dekopon agent models` to see what you can use"
+        } else {
+            NO_LIST
+        };
+        for (model, status, reason) in [
+            ("hidden", 409, "model hidden is unavailable in this chat"),
+            ("absent", 404, "unknown model absent"),
+        ] {
+            assert_eq!(
+                listener.spawn(scope.clone(), model, "say hi").await,
+                (status, format!("{reason}. {advice}"))
+            );
+        }
+        assert_eq!(fixture.script.calls(), before);
+        assert_eq!(
+            listener.spawn(scope, "local-qwen", "say hi").await,
+            (200, "child answer".into())
+        );
+        assert_eq!(fixture.script.calls(), before + 1);
+    }
+    drop(parent);
+    job.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pickup_checks_the_receiving_mount_for_live_and_finished_helpers() {
+    use crate::children::tests::{Fixture, routes_with};
+    let mut fixture = Fixture::new(false, Vec::new(), 2).await;
+    fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let register = |fixture: &Fixture| fixture.register(&local_claim("writer"), &tree);
+    let original = register(&fixture);
+    let (_, line) = listener
+        .spawn(original.scope.clone(), "local-qwen", "[fail]")
+        .await;
+    let id = helper_failure(&line).0;
+    let restrict = |doc: &mut serde_json::Value| {
+        doc["models"]["local-qwen"]["mount"] = json!(false);
+        doc["routes"]["/fauxlack/dev/channel"]["models"] = json!(["local-qwen"]);
+    };
+    fixture.routes = routes_with(restrict).await;
+    let restricted = register(&fixture);
+    let refused = (
+        409,
+        format!("model local-qwen changed or is missing. {NO_LIST}"),
+    );
+    let (answer, steer) = tokio::join!(
+        listener.message(&original.scope, id, json!({"text":"[wait on pickup]"})),
+        async {
+            fixture.script.entered().await;
+            assert_eq!(
+                listener
+                    .message(
+                        &restricted.scope,
+                        id,
+                        json!({"text":"blocked","steer":true})
+                    )
+                    .await,
+                refused
+            );
+            listener
+                .message(
+                    &original.scope,
+                    id,
+                    json!({"text":"correction","steer":true}),
+                )
+                .await
+        }
+    );
+    assert_eq!((answer.0, steer.0), (200, 200));
+    assert_eq!(
+        listener
+            .message(&restricted.scope, id, json!({"text":"blocked"}))
+            .await,
+        refused
+    );
+    fixture.routes = routes_with(|doc| {
+        restrict(doc);
+        doc["routes"]["/fauxlack/dev/dm"]["models"] = json!(["local-qwen"]);
+    })
+    .await;
+    let restored = register(&fixture);
+    assert_eq!(
+        listener
+            .message(&restored.scope, id, json!({"text":"Finish."}))
+            .await,
+        (200, "child answer".into())
+    );
+    assert!(
+        fixture
+            .script
+            .prompts
+            .lock()
+            .iter()
+            .all(|prompt| !prompt.contains("blocked"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_and_its_nested_calls_recheck_chat_mounts_after_reload() {
+    let (job, scope) = crate::jobs::tests::Job::with_call().await;
+    let fixture = &job.fixture;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let generation = CurrentGeneration::boot(job_routes(&["local-qwen"]).await, Arc::default());
+    let listener = Subagents::serve_generation(fixture, generation.clone()).await;
+    let child = fixture.subagent_of(&scope);
+    let nested = fixture.subagent_of(&child.scope);
+    assert_eq!(
+        listener.models(scope.clone()).await,
+        ["local-qwen", "second-model"]
+    );
+    let removed = job_routes(&["hidden"]).await;
+    let (reply, (id, live)) = tokio::join!(
+        listener.spawn(scope.clone(), "local-qwen", "[pause]"),
+        async {
+            fixture.script.entered().await;
+            let id = fixture.call_id(&scope);
+            generation.replace_routes_for_test(removed);
+            let live = listener
+                .message(&scope, &id, json!({"text":"blocked"}))
+                .await;
+            fixture.script.release.notify_one();
+            (id, live)
+        }
+    );
+    let refused = (
+        409,
+        format!("model local-qwen changed or is missing. {NO_LIST}"),
+    );
+    assert_eq!(live, refused);
+    assert_eq!(reply, (200, "first".into()));
+    assert_eq!(
+        listener
+            .message(&scope, &id, json!({"text":"blocked"}))
+            .await,
+        refused
+    );
+    for caller in [&scope, &child.scope, &nested.scope] {
+        assert_eq!(
+            listener.models(caller.clone()).await,
+            ["hidden", "second-model"]
+        );
+        assert_eq!(
+            listener
+                .spawn(caller.clone(), "local-qwen", "blocked")
+                .await,
+            (
+                409,
+                format!("model local-qwen is unavailable in this chat. {NO_LIST}")
+            )
+        );
+    }
+    assert_eq!(fixture.script.calls(), 1);
+    let (_, failure) = listener.spawn(scope.clone(), "hidden", "[fail]").await;
+    let id = helper_failure(&failure).0;
+    assert_eq!(
+        listener.message(&scope, id, json!({"text":"finish"})).await,
+        (200, "child answer".into())
+    );
+    assert_eq!(fixture.script.calls(), 3);
+    generation.replace_routes_for_test(Arc::default());
+    assert!(listener.models(scope.clone()).await.is_empty());
+    assert_eq!(
+        listener.spawn(scope, "second-model", "blocked").await.0,
+        404
+    );
+    assert_eq!(fixture.script.calls(), 3);
+    drop((nested, child));
     job.stop().await;
 }

@@ -139,7 +139,7 @@ async fn model_edits_keep_the_resident_history_wakes_jobs_assets_and_other_route
     drop(asset_seed);
     let old_generation = gateway.generation_for_test();
     let other = old_generation.routes_for_test();
-    let old_model = Arc::clone(&first.model);
+    let old_model = first.model.clone();
     runner
         .models
         .client_bound(

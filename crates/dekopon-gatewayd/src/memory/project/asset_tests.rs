@@ -72,7 +72,7 @@ async fn request(world: &World, projected: Projected) -> serde_json::Value {
         crate::tests::memory::vendor(vec![crate::tests::memory::router_answer("ok")]).await;
     let resources = live_resources(Arc::clone(&world.journal), &vendor.endpoint, 60_000);
     let current = resources.current.load();
-    let model = &current.routes.models["summary"];
+    let model = &current.routes.summary_models(None)["summary"];
     let (_cancel, cancelled) = tokio::sync::watch::channel(false);
     let client = resources
         .models

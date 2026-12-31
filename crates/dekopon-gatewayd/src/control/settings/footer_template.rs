@@ -579,7 +579,7 @@ async fn model_time_includes_the_model_that_listens_to_audio() {
     }))
     .unwrap();
     let route = crate::routes::BoundRoute {
-        listen_model: Some(Arc::new(listener)),
+        listen_model: Some(listener.into()),
         ..route(model_config())
     };
     run_session(runner, route, inbound, Arc::clone(&chat.driver)).await;

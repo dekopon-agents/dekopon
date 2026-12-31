@@ -56,6 +56,10 @@ async fn active_reload_ignores_unset_transport_token_but_still_checks_model_cred
         "endpoint": "http://127.0.0.1:1"
     }]);
     config["routes"] = json!({"/telegram/dev/dm":{"agent":"reviewer"}});
+    config["models"]["helper"] = config["models"]["local-qwen"].clone();
+    config["models"]["helper"]["classes"] = json!([]);
+    config["models"]["helper"]["mount"] = json!(false);
+    config["models"]["helper"]["apiKeyEnv"] = json!(MODEL_KEY);
     let path = write_config(root.path(), &config);
     let active = config::load(&path, crate::current_uid()).await.unwrap();
     let active_routes = active_routes(&active);
@@ -80,7 +84,7 @@ async fn active_reload_ignores_unset_transport_token_but_still_checks_model_cred
             .any(|problem| matches!(problem, crate::GatewaydError::Startup { .. }))
     );
 
-    config["models"]["local-qwen"]["apiKeyEnv"] = json!(MODEL_KEY);
+    config["routes"]["/telegram/dev/dm"]["models"] = json!(["helper"]);
     write_config(root.path(), &config);
     let (candidate, report) = crate::load_candidate_against(
         &path,
@@ -93,7 +97,7 @@ async fn active_reload_ignores_unset_transport_token_but_still_checks_model_cred
     assert!(candidate.is_none());
     assert!(report.problems.iter().any(|problem| matches!(problem,
         crate::GatewaydError::Startup { problems } if problems.iter().any(|problem| matches!(problem,
-            crate::StartupProblem::ModelCredential(error) if error.variable == MODEL_KEY
+            crate::StartupProblem::ModelCredential(error) if error.variable == MODEL_KEY && error.model == "helper"
         ))
     )), "model credential must still be checked: {report:?}");
 }

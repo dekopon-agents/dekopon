@@ -97,6 +97,7 @@ async fn only_slack_dm_routes_bind_private_thread_models() {
     )
     .unwrap();
     assert!(other.first_route().thread_models.is_empty());
+    assert!(other.first_route().binds("alternate"));
     let table = |kind| {
         let mut config = config.clone();
         let root = root.path();
@@ -105,8 +106,13 @@ async fn only_slack_dm_routes_bind_private_thread_models() {
                 "name":"dev", "kind":"slackSocketMode", "appTokenEnv":"APP",
                 "botTokenEnv":"BOT"
             });
-            config["routes"] =
-                json!({(format!("/slack/dev/{kind}")): config["routes"]["/fauxlack/dev/dm"]});
+            let folder = format!("/slack/dev/{kind}");
+            config["models"]["alternate"]["mount"] = json!(false);
+            config["routes"] = json!({(&folder): {"agent":"reviewer", "model":"local-qwen"}});
+            if kind != "channel" {
+                config["routes"][&folder]["models"] = json!(["alternate"]);
+                config["routes"][&folder]["menu"] = json!(["alternate"]);
+            }
             RoutingTable::bind(
                 &resolved(root, &config).await,
                 &catalog(true, Some("reasoning")),
@@ -119,6 +125,7 @@ async fn only_slack_dm_routes_bind_private_thread_models() {
     let private = table("dm").await;
     assert_eq!(private.first_route().model.name(), "local-qwen");
     assert_eq!(private.bound_models().len(), 2);
+    assert_eq!(private.first_route().thread_models.len(), 1);
     assert!(private.new_binding("alternate", &shared));
     assert_eq!(private.serving("alternate"), ["dev:reviewer"]);
     assert!(shared.serving("alternate").is_empty());
@@ -220,7 +227,7 @@ async fn every_unsatisfiable_route_is_reported_in_one_refusal() {
         "{rendered}"
     );
     assert!(
-        rendered.contains("which no configured model offers"),
+        rendered.contains("which no mounted model offers"),
         "{rendered}"
     );
     assert!(
@@ -415,5 +422,87 @@ async fn each_service_lands_on_the_nearest_written_folder_down_to_the_connection
             assert!(table.find("dev", &other.conversation, &stranger).is_none());
             assert!(table.find("dev", &chat.conversation, &person).is_some());
         }
+    }
+}
+
+#[tokio::test]
+async fn mounts_add_to_the_first_source_and_limit_class_selection_in_each_chat() {
+    let root = temporary();
+    let mut doc = document(root.path());
+    for name in ["connection", "private", "nowhere"] {
+        doc["models"][name] = doc["models"]["local-qwen"].clone();
+        doc["models"][name]["mount"] = json!(false);
+    }
+    doc["models"]["local-qwen"]["classes"] = json!([]);
+    doc["models"]["private"]["classes"] = json!([]);
+    doc["routes"] = json!({
+        "/fauxlack/dev":{"agent":"reviewer","models":["connection"]},
+        "/fauxlack/dev/dm/chosen":{"id":"42","models":["private","connection","private"]},
+        "/fauxlack/dev/dm/sibling":{"id":"43"}
+    });
+    let catalog = catalog(true, Some("reasoning"));
+    let table = RoutingTable::bind(&resolved(root.path(), &doc).await, &catalog).unwrap();
+    let mut dm = crate::children::tests::direct("dm");
+    dm.thread = Some("thread".into());
+    for id in ["42", "43", "44"] {
+        let subject = dekopon_core::Subject::slack_user("team", id).unwrap();
+        let route = table.find("dev", &dm, &subject).unwrap();
+        assert_eq!(route.model.name(), "connection");
+        assert!(route.binds("local-qwen"));
+        assert_eq!(route.binds("private"), id == "42");
+        assert_eq!(route.mounted.len(), if id == "42" { 3 } else { 2 });
+        assert!(!route.binds("nowhere"));
+        assert!(table.find("other", &dm, &subject).is_none());
+    }
+    doc["routes"]["/fauxlack/dev"]["models"] = json!([]);
+    let error = RoutingTable::bind(&resolved(root.path(), &doc).await, &catalog).unwrap_err();
+    assert!(error.problems.iter().any(|problem| matches!(problem,
+        RouteProblem::NoModelForClass {route,class,..} if route.to_string()=="/fauxlack/dev" && class=="reasoning")));
+}
+
+#[tokio::test]
+async fn required_references_never_mount_models_and_unknown_mounts_are_reported_together() {
+    let root = temporary();
+    let mut doc = document(root.path());
+    let path = "/fauxlack/dev/dm";
+    let required = ["primary", "backup", "menu", "ears", "summary"];
+    for name in required {
+        doc["models"][name] = doc["models"]["local-qwen"].clone();
+        doc["models"][name]["mount"] = json!(false);
+    }
+    doc["models"]["ears"]["modalities"] = json!([{"audio":["ogg"]}]);
+    doc["listenModels"] = json!({"reviewer":"ears"});
+    doc["routes"][path] = json!({"agent":"reviewer","model":"primary",
+        "failover":[{"model":"backup"}],"menu":["menu"],"models":["unknown","missing"],
+        "memory":{"summaries":{"model":"summary"}}});
+    let Err(ConfigError::Invalid { problems, .. }) = load(root.path(), &doc).await else {
+        panic!("expected invalid mounts")
+    };
+    for name in required {
+        assert!(problems.iter().any(|problem| matches!(problem,
+            ConfigProblem::Folder(crate::FolderProblem::UnmountedModel {folder,model}) if folder.to_string()==path && model==name)), "{problems:?}");
+    }
+    for name in ["unknown", "missing"] {
+        assert!(problems.iter().any(|problem| matches!(problem,
+            ConfigProblem::Folder(crate::FolderProblem::UnknownModel {folder,model}) if folder.to_string()==path && model==name)), "{problems:?}");
+    }
+}
+
+#[tokio::test]
+async fn bedrock_login_checks_include_agents_with_only_a_helper_mount() {
+    let root = catalog_root();
+    let mut doc = document(root.path());
+    doc["models"]["helper"] = json!({"kind":"bedrock","region":"us-west-2","model":"small",
+        "login":"drn:secret:example/inference","timeoutMs":30000,"mount":false});
+    for (models, expected) in [(json!([]), None), (json!(["helper"]), Some("reviewer"))] {
+        doc["routes"]["/fauxlack/dev/dm"]["models"] = models;
+        let path = write_config(root.path(), &doc);
+        let checked = crate::CheckedRoutes::load(&path, None).await.unwrap();
+        let logins = checked.aws_logins();
+        let [(name, agent, _)] = logins.as_slice() else {
+            panic!("expected one login")
+        };
+        assert_eq!(*name, "helper");
+        assert_eq!(agent.map(AgentId::as_str), expected);
     }
 }
