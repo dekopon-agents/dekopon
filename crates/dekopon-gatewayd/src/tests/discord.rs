@@ -896,9 +896,6 @@ async fn a_discord_direct_message_is_answered_whatever_it_holds() {
     ] {
         let (prompts, replies) = discord_turns(vec![unreadable]).await;
         assert!(prompts.is_empty(), "{prompts:?}");
-        assert_eq!(
-            replies,
-            [crate::transport::InputRefusal::Unsupported.reply()]
-        );
+        assert_eq!(replies, ["Please resend as text or attach a photo."]);
     }
 }

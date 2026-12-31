@@ -10,11 +10,11 @@ use tracing::Span;
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
     transport::{
-        AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, LivenessTarget,
-        MessageId, MessageRef, OutboundReply, PostFate, RateLimitRetry, ReplyTarget, SteerAck,
-        StreamLimits, StreamedText, TextStream, TextUnit, TransportError, TransportEvent,
-        TransportIdentity, TypingLease, asset_buffer, bound_inbound, credential_client,
-        floor_boundary,
+        AssetFetcher, ChatDriver, ChatTransport, InboundMessage, InboundReaction, InputRefusal,
+        LivenessTarget, MessageId, MessageRef, OutboundReply, PostFate, RateLimitRetry,
+        ReplyTarget, SteerAck, StreamLimits, StreamedText, TextStream, TextUnit, TransportError,
+        TransportEvent, TransportIdentity, TypingLease, asset_buffer, bound_inbound,
+        credential_client, floor_boundary,
         limits::telegram::{
             ATTACHMENTS_PER_REPLY, MAX_MEDIA_CAPTION_CHARS, MAX_MESSAGE_CHARS, MAX_STREAM_CHARS,
         },
@@ -119,10 +119,6 @@ impl TelegramTransport {
         Ok(())
     }
 
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "reshaped by the unit that next rewrites this"
-    )]
     fn routable(
         &self,
         message: &Value,
@@ -135,14 +131,6 @@ impl TelegramTransport {
         ) else {
             return Ok(None);
         };
-        let text = message["text"]
-            .as_str()
-            .or_else(|| message["caption"].as_str())
-            .unwrap_or_default();
-        let assets = Self::pending_assets(message);
-        if text.trim().is_empty() && assets.is_empty() {
-            return Ok(None);
-        }
         if from.get("is_bot").and_then(Value::as_bool) == Some(true) {
             return Ok(None);
         }
@@ -167,9 +155,25 @@ impl TelegramTransport {
             (_, None) => ConversationKind::Channel,
             (_, Some(_)) => ConversationKind::Thread,
         };
+        let text = message["text"]
+            .as_str()
+            .or_else(|| message["caption"].as_str())
+            .unwrap_or_default();
+        let assets = Self::pending_assets(message);
+        let input_refusal = if !text.trim().is_empty() || !assets.is_empty() {
+            None
+        } else if kind == ConversationKind::DirectMessage
+            && (message["sticker"].is_object() || message["poll"].is_object())
+        {
+            Some(InputRefusal::TEXT_OR_PHOTO)
+        } else {
+            return Ok(None);
+        };
         let reply_to = match kind {
             ConversationKind::DirectMessage => None,
-            _ => Some(message_id),
+            ConversationKind::GroupDirectMessage
+            | ConversationKind::Channel
+            | ConversationKind::Thread => Some(message_id),
         };
         let conversation = Conversation {
             kind,
@@ -213,7 +217,7 @@ impl TelegramTransport {
             arrival: None,
             tracking: Default::default(),
             asset_overflow: false,
-            input_refusal: None,
+            input_refusal,
         }))
     }
 

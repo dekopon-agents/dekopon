@@ -260,23 +260,23 @@ pub enum MediaRefusal {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum InputRefusal {
-    Unsupported,
+    Unsupported(&'static str),
     TooMuch,
 }
 
 impl InputRefusal {
+    const TEXT_OR_PHOTO: Self = Self::Unsupported("Please resend as text or attach a photo.");
+
     pub(crate) const fn reason(self) -> &'static str {
         match self {
-            Self::Unsupported => "unsupported-message",
+            Self::Unsupported(_) => "unsupported-message",
             Self::TooMuch => "input-limit",
         }
     }
 
     pub(crate) const fn reply(self) -> &'static str {
         match self {
-            Self::Unsupported => {
-                "Please resend as text, a voice note or other audio, a video, a PNG, JPEG, WebP, HEIC or HEIF image, a sticker, a location, a contact card, or a PDF, DOC, DOCX, XLSX, PPTX, RTF, CSV or TXT file."
-            }
+            Self::Unsupported(reply) => reply,
             Self::TooMuch => {
                 "That's more than I can take in one go: too many files or messages, or too much text. Send a smaller piece."
             }

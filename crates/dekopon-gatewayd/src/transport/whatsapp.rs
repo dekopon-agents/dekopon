@@ -415,9 +415,12 @@ async fn process_webhook(
 }
 
 const UNKNOWN: &str = "unknown";
+const UNSUPPORTED: InputRefusal = InputRefusal::Unsupported(
+    "Please resend as text, a voice note or other audio, a video, a PNG, JPEG, WebP, HEIC or HEIF image, a sticker, a location, a contact card, or a PDF, DOC, DOCX, XLSX, PPTX, RTF, CSV or TXT file.",
+);
 
 enum ReceiveRefusal {
-    Message(InputRefusal),
+    UnsupportedMessage,
     UnsupportedMime,
     InvalidMediaId,
     InvalidCaption,
@@ -428,10 +431,7 @@ enum ReceiveRefusal {
 impl ReceiveRefusal {
     fn trace_reason(self) -> &'static str {
         match self {
-            Self::Message(refusal) => match refusal.reason() {
-                reason @ "unsupported-message" => reason,
-                _ => UNKNOWN,
-            },
+            Self::UnsupportedMessage => UNSUPPORTED.reason(),
             Self::UnsupportedMime => "unsupported-mime",
             Self::InvalidMediaId => "invalid-media-id",
             Self::InvalidCaption => "invalid-caption",
@@ -584,7 +584,7 @@ fn parse_message_content(message: &Value) -> Option<(&str, &str, Admission<'_>)>
         kind => (
             trace_token(kind),
             None,
-            Admission::refused(ReceiveRefusal::Message(InputRefusal::Unsupported)),
+            Admission::refused(ReceiveRefusal::UnsupportedMessage),
         ),
     };
     let declared_mime = media.map_or(UNKNOWN, |media| media::declared_mime(media, &admission));
@@ -685,11 +685,7 @@ fn parse_delivery(
                 record_conversation(&receipt, &conversation);
                 let (assets, refusal, reason) = match admission.asset {
                     Ok(asset) => (asset.into_iter().collect(), None, "admitted"),
-                    Err(reason) => (
-                        Vec::new(),
-                        Some(InputRefusal::Unsupported),
-                        reason.trace_reason(),
-                    ),
+                    Err(reason) => (Vec::new(), Some(UNSUPPORTED), reason.trace_reason()),
                 };
                 receipt.record("whatsapp.message.type", message_type);
                 receipt.record("whatsapp.message.declared_mime", declared_mime);
@@ -1404,7 +1400,7 @@ mod tests {
         let delivered = parse_delivery(&state(), &payload, &received()).expect("delivery");
         assert_eq!(delivered.len(), 2);
         assert_eq!(delivered[0].message_id.to_string(), "one");
-        assert_eq!(delivered[0].input_refusal, Some(InputRefusal::Unsupported));
+        assert_eq!(delivered[0].input_refusal, Some(UNSUPPORTED));
         let messages = &delivered[1..];
         assert_eq!(messages[0].message_id.to_string(), "two");
         assert_eq!(messages[0].input_refusal, None);
