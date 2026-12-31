@@ -178,14 +178,16 @@ fn assert_ended(capture: &CaptureLayer, id: &str, result: &InvocationResult) {
 async fn with_paused_clock(scenario: impl Future<Output = ()>) {
     tokio::time::pause();
     let bound = std::time::Instant::now() + Duration::from_secs(10);
-    tokio::pin!(scenario);
-    // Keep the runtime runnable so waiting for real sockets cannot advance Tokio's clock.
-    loop {
-        tokio::select! {
-            biased;
-            () = &mut scenario => return,
-            () = yield_now() => assert!(std::time::Instant::now() < bound, "broker stop stalled"),
+    // Keep Tokio runnable during socket waits without re-polling the scenario in the same turn.
+    let watchdog = async {
+        while std::time::Instant::now() < bound {
+            yield_now().await;
         }
+    };
+    tokio::select! {
+        biased;
+        () = scenario => {}
+        () = watchdog => panic!("broker stop stalled"),
     }
 }
 
