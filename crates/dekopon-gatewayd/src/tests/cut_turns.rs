@@ -1190,6 +1190,156 @@ async fn a_picture_the_cut_turn_made_is_still_there_to_send() {
 }
 
 #[tokio::test]
+async fn a_removed_upload_from_an_earlier_turn_stays_removed_after_a_cut() {
+    cut_after_removal(1, 2).await;
+}
+
+#[tokio::test]
+async fn a_removed_upload_from_the_cut_turn_keeps_its_number_retired() {
+    cut_after_removal(2, 1).await;
+}
+
+impl World {
+    fn draft(&self, thread: Option<&str>, contents: &str) -> Value {
+        let mut message = said(DIRECT, thread, ASKER, "check the draft");
+        let base = self.config["transports"][0]["endpoint"].as_str().unwrap();
+        message["files"] = json!([{
+            "id": format!("F{contents}"), "name": "draft.csv", "mimetype": "text/csv",
+            "size": contents.len() + 1, "url_private_download": format!("{base}/files/{contents}")
+        }]);
+        message
+    }
+
+    fn downloads(&self) -> Vec<String> {
+        self.see(|chats| {
+            chats
+                .calls
+                .iter()
+                .filter_map(|(path, _)| path.strip_prefix("/files/").map(str::to_owned))
+                .collect()
+        })
+    }
+
+    fn last_tool(&self) -> String {
+        self.see(|chats| {
+            let tool = chats.asked.last().unwrap().last().unwrap();
+            assert_eq!(tool["role"], "tool");
+            tool["content"].as_str().unwrap().to_owned()
+        })
+    }
+}
+
+async fn cut_after_removal(removed: u64, kept: u64) {
+    dekopon_test_support::supply_worker();
+    let mut world = World::granted(Grant::Assets).await;
+    let first = world.begin(End::Kill).await;
+    let root = world.draft(None, "row1");
+    world.say(&root);
+    world.answers(1).await;
+    let thread = Some(ts(&root));
+    world.see(|chats| {
+        chats.scripted.extend([
+            script_call(&format!("asset rm chat-asset:{removed}; asset ls")),
+            script_call(CUT),
+        ])
+    });
+    world.say(&world.draft(thread, "row2"));
+    world.asleep(3).await;
+    let live = world.last_tool();
+    let survivor = format!("chat-asset:{kept} — draft.csv");
+    let gone = format!("chat-asset:{removed} — draft.csv");
+    assert_eq!(
+        serde_json::from_str::<Value>(live.lines().next().unwrap()).unwrap(),
+        json!({"removed": format!("chat-asset:{removed}")})
+    );
+    assert!(live.contains(&survivor) && !live.contains(&gone), "{live}");
+    assert_eq!(world.downloads(), [format!("row{removed}")]);
+    first.end().await;
+    drop(world.broker.recorded());
+
+    for restart in 1..=2 {
+        world.see(|chats| {
+            chats.scripted.push_back(script_call(&format!(
+                "asset ls; asset cat chat-asset:{removed}; asset cat chat-asset:{kept}"
+            )))
+        });
+        let gateway = world.start().await;
+        if restart == 2 {
+            world.say(&world.draft(thread, "row3"));
+        }
+        world.answers(2 + restart).await;
+        let result = world.last_tool();
+        assert!(
+            result.contains(&survivor) && !result.contains(&gone),
+            "{result}"
+        );
+        assert!(
+            result.contains(&format!(
+                "chat-asset:{removed}: the conversation has no attachment"
+            )),
+            "{result}"
+        );
+        let contents = format!("row{kept}");
+        assert!(result.lines().any(|line| line == contents), "{result}");
+        if restart == 2 {
+            assert!(result.contains("chat-asset:3 — draft.csv"), "{result}");
+        }
+        assert_eq!(
+            world.downloads(),
+            [format!("row{removed}"), format!("row{kept}")]
+        );
+        let commands: Vec<_> = world
+            .broker
+            .recorded()
+            .into_iter()
+            .filter_map(|request| {
+                if let BrokerRequest::Run { argv, .. } = request.request {
+                    Some(argv.into_iter().next().unwrap())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            commands,
+            ["ls", "cat"].map(|word| dekopon_broker_protocol::Arg::Text(word.into()))
+        );
+        gateway.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_refused_upload_removal_leaves_the_file_readable_after_a_cut() {
+    dekopon_test_support::supply_worker();
+    let world = World::granted(Grant::Assets).await;
+    let first = world.begin(End::Kill).await;
+    let pending = world.directory.path().join("assets/index.pending");
+    world.see(|chats| {
+        chats.block_unbind = Some(pending.clone());
+        chats.scripted.extend([
+            script_call("asset rm chat-asset:1; asset ls"),
+            script_call(CUT),
+            script_call("asset cat chat-asset:1"),
+        ]);
+    });
+    world.say(&world.draft(None, "kept"));
+    world.asleep(2).await;
+    let live = world.last_tool();
+    assert!(
+        live.contains("asset removal refused") && live.contains("InvalidData"),
+        "{live}"
+    );
+    assert!(live.contains("chat-asset:1 — draft.csv"), "{live}");
+    first.end().await;
+    fs::remove_dir(pending).unwrap();
+    let second = world.start().await;
+    world.answers(2).await;
+    assert_eq!(world.last_tool(), "kept\n[exit code: 0]");
+    assert_eq!(world.downloads(), ["kept"]);
+    second.stop().await;
+}
+
+#[tokio::test]
 async fn a_record_the_cut_turn_forgot_does_not_come_back_from_its_file() {
     let mut world = World::new().await;
     world.config["routes"][SLACK_FOLDER]["memory"]["forgetting"] = json!("on");

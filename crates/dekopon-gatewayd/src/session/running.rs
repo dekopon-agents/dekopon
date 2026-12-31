@@ -297,6 +297,7 @@ pub(super) enum Line {
     Asked,
     MayFollow(MayFollow),
     File(AssetRow),
+    RemovedFile(u64),
     Jobs(Vec<dekopon_process::JobId>),
     Follow(String),
     Leave(String),
@@ -328,6 +329,7 @@ impl Line {
             | Self::Jobs(_)
             | Self::Took(_)
             | Self::Forgot
+            | Self::RemovedFile(_)
             | Self::Follow(_)
             | Self::Leave(_)
             | Self::Pin(..)
@@ -366,6 +368,7 @@ impl Line {
             | Self::PreviewsSent(_)
             | Self::Jobs(_)
             | Self::File(_)
+            | Self::RemovedFile(_)
             | Self::Follow(_)
             | Self::Leave(_)
             | Self::Pin(..)
@@ -848,6 +851,10 @@ impl TurnFile {
                 open.write(&lines);
             }
         }
+    }
+
+    pub(crate) fn removed_file(&self, id: u64) {
+        self.write(Line::RemovedFile(id));
     }
 
     pub(crate) fn helper(&self, id: crate::children::HelperId) {

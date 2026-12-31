@@ -3088,7 +3088,13 @@ impl dekopon_agent::attachment::GeneratedAssetStore for SessionAssets {
                 retention.release_all(key, [entry.assets.remove(index)]);
                 Ok(())
             })
-            .unwrap_or(Err(BlobError::Unauthorized))
+            .unwrap_or(Err(BlobError::Unauthorized))?;
+        if access.key == self.access.key
+            && let Some(turn) = &self.turn
+        {
+            turn.removed_file(id);
+        }
+        Ok(())
     }
     fn send(&self, id: u64) -> Result<Option<GeneratedImage>, BlobError> {
         let ScopedBlob { access, id, .. } = self.scoped(id);
