@@ -149,6 +149,7 @@ impl ProgressPolicy {
                 return PostReport {
                     messages: Vec::new(),
                     rate_limit_wait: Duration::ZERO,
+                    rest: receipt.rest(),
                     files,
                     outcome,
                 };
@@ -194,6 +195,7 @@ impl ProgressPolicy {
             PostReport {
                 messages,
                 rate_limit_wait,
+                rest: receipt.rest(),
                 files,
                 outcome,
             }
