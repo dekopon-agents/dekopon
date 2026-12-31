@@ -16,7 +16,7 @@ use super::{
 };
 
 use call::{Call, Failed, Pauses, Retry};
-pub(crate) use message::{PostContext, Sent};
+pub(crate) use message::{PostContext, PostTurn, Sent};
 use reactions::{Answer, Reaction};
 pub(crate) use reactions::{AnswerTurn, SlackTrigger};
 use removal::{Again, Mark, Removals, WorkingCards, request_error, timed_out};
@@ -42,7 +42,7 @@ use dekopon_model_token_governor::UnixMillis;
 use dekopon_process::CancelSignal;
 use futures_util::{SinkExt as _, StreamExt as _, future::BoxFuture};
 use serde_json::{Value, json};
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{net::TcpStream, sync::watch, time::timeout};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tracing::{Instrument as _, Span};
 
@@ -149,6 +149,7 @@ pub(crate) struct SlackTransport {
     app_token: Redacted<String>,
     http: reqwest::Client,
     replier: Arc<SlackReplier>,
+    login: watch::Sender<Option<message::Installation>>,
     socket: Option<Socket>,
     look: Option<catchup::Look<missed::Chat>>,
     look_kinds: <missed::Chat as catchup::Readback>::Cache,
@@ -177,6 +178,7 @@ impl SlackTransport {
             .build()
             .map_err(super::request_failed)?;
         let thread_ownership = Arc::new(SlackThreadOwnership::new(OWNED_THREAD_CAPACITY));
+        let (login, installation) = watch::channel(None);
         let (stop_reader, reader_stops) = Queue::refusing("slack.reader_stops", MAX_READER_STOPS);
         Ok(Self {
             name: name.clone(),
@@ -204,12 +206,14 @@ impl SlackTransport {
                     Tracked::new(OWNED_THREAD_CAPACITY),
                 )),
                 answers: Mutex::new("slack.answers", Tracked::new(DEDUP_CAPACITY)),
-                posted: Mutex::new("slack.posted", message::Live::new()),
+                installation,
+                posted: Mutex::new("slack.posted", Tracked::new(DEDUP_CAPACITY)),
                 pauses: Arc::new(Pauses::new()),
                 removals: Removals::new(),
                 working_cards: WorkingCards::default(),
                 reader_stops: stop_reader,
             }),
+            login,
             socket: None,
             look: None,
             look_kinds: Default::default(),
@@ -230,6 +234,15 @@ impl SlackTransport {
 
     pub(crate) fn with_generation(mut self, generation: crate::gateway::CurrentGeneration) -> Self {
         self.generation = Some(generation);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_login(self, team: &str, bot: &str) -> Self {
+        self.login.send_replace(Some(message::Installation {
+            team: team.into(),
+            bot: bot.into(),
+        }));
         self
     }
 
@@ -1295,7 +1308,10 @@ impl ChatTransport for SlackTransport {
     fn connect(&mut self) -> BoxFuture<'_, Result<TransportIdentity, TransportError>> {
         Box::pin(async move {
             let (user_id, team_id) = self.auth_test().await?;
-            self.replier.posted.lock().installation = Some((team_id.clone(), user_id.clone()));
+            self.login.send_replace(Some(message::Installation {
+                team: team_id.clone(),
+                bot: user_id.clone(),
+            }));
             self.identity = TransportIdentity {
                 user_id: Some(user_id),
                 handle: None,
@@ -1361,7 +1377,8 @@ pub(crate) struct SlackReplier {
     added_reactions: Arc<Mutex<Tracked<()>>>,
     working_threads: Arc<Mutex<Tracked<()>>>,
     answers: Mutex<Tracked<Answer>>,
-    posted: Mutex<message::Live>,
+    installation: watch::Receiver<Option<message::Installation>>,
+    posted: Mutex<Tracked<message::Posted>>,
     pauses: Arc<Pauses>,
     removals: Removals,
     working_cards: WorkingCards,
@@ -2413,7 +2430,10 @@ impl TextPosts<'_> {
         sending.mark(Attempt::Confirmed);
         self.driver
             .remember_answer(channel, &timestamp, text, self.reply.slack_turn.as_ref());
-        if sent.purpose == message::Purpose::Reply {
+        if let Some(context) = sent.post {
+            self.driver
+                .confirm_posts(context, std::slice::from_ref(&timestamp));
+        } else {
             self.driver.remember_posted(channel, thread_ts, &timestamp);
         }
         sent.messages.push(timestamp);
@@ -2504,15 +2524,16 @@ impl SlackReplier {
         Ok(timestamp.to_owned())
     }
 
-    pub(crate) async fn post_now(
+    pub(crate) async fn post_now<'a>(
         &self,
-        target: &ReplyTarget,
+        context: &'a PostContext,
         reply: OutboundReply,
         stop: &CancelSignal,
-        sent: &mut Sent<'_>,
+        sent: &mut Sent<'a>,
     ) -> Result<(), dekopon_agent::attachment::PostError> {
         use dekopon_agent::attachment::PostError;
-        sent.purpose = message::Purpose::Post;
+        let target = context.target();
+        sent.post = Some(context);
         *sent.receipt = receipt::Receipt::of(&reply);
         let stop = ShareStop {
             signal: stop,
@@ -4653,7 +4674,12 @@ mod driver_tests {
                 Tracked::new(DEDUP_CAPACITY),
             )),
             answers: dekopon_concurrency::Mutex::new("slack.answers", Tracked::new(DEDUP_CAPACITY)),
-            posted: dekopon_concurrency::Mutex::new("slack.posted", super::message::Live::new()),
+            installation: tokio::sync::watch::channel(Some(super::message::Installation {
+                team: TEAM.into(),
+                bot: BOT_USER.into(),
+            }))
+            .1,
+            posted: dekopon_concurrency::Mutex::new("slack.posted", Tracked::new(DEDUP_CAPACITY)),
             pauses: Arc::new(super::Pauses::new()),
             removals: super::Removals::new(),
             working_cards: super::WorkingCards::default(),
@@ -5592,7 +5618,8 @@ mod driver_tests {
             let stop = CancelSignal::never();
             let mut receipt = Receipt::default();
             let mut sent = Sent::new(&mut receipt);
-            let first = replier.post_now(&target, two_kittens(), &stop, &mut sent);
+            let context = super::PostContext::reply(target.clone());
+            let first = replier.post_now(&context, two_kittens(), &stop, &mut sent);
             let second = async {
                 while replier.pauses.until(method).is_none() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -5612,12 +5639,13 @@ mod driver_tests {
     async fn a_post_cut_off_while_its_share_waits_out_a_pause_sent_no_files() {
         let mock = spawn_files_mock(|path, _| (path == SHARE).then(|| (429, Value::Null)));
         let replier = replier(&mock.base);
-        let (target, stop) = (answer_target(), CancelSignal::never());
+        let context = super::PostContext::reply(answer_target());
+        let stop = CancelSignal::never();
         for phase in ["after the 429", "before the first share attempt"] {
             let mut receipt = Receipt::default();
             let mut sent = Sent::new(&mut receipt);
             tokio::select! {
-                posted = replier.post_now(&target, two_kittens(), &stop, &mut sent) => {
+                posted = replier.post_now(&context, two_kittens(), &stop, &mut sent) => {
                     panic!("{phase}: {posted:?}")
                 }
                 () = async {
@@ -5645,7 +5673,7 @@ mod driver_tests {
         });
         let stopped = replier(&mock.base)
             .post_now(
-                &answer_target(),
+                &super::PostContext::reply(answer_target()),
                 two_kittens(),
                 &stop,
                 &mut Sent::new(&mut Receipt::default()),
@@ -7163,7 +7191,7 @@ mod driver_tests {
             assert_eq!(shares(&mock), 1, "{case}: never shared again");
             let posted = replier
                 .post_now(
-                    &answer_target(),
+                    &super::PostContext::reply(answer_target()),
                     reply(),
                     &CancelSignal::never(),
                     &mut Sent::new(&mut Receipt::default()),
@@ -7192,8 +7220,9 @@ mod driver_tests {
             });
             let mut receipt = Receipt::default();
             let mut sent = Sent::new(&mut receipt);
+            let context = super::PostContext::reply(answer_target());
             let stopped = replier(&mock.base)
-                .post_now(&answer_target(), two_kittens(), &stop, &mut sent)
+                .post_now(&context, two_kittens(), &stop, &mut sent)
                 .await
                 .unwrap_err();
             let expected = match posts {
@@ -7236,8 +7265,9 @@ mod driver_tests {
                     OutboundReply::with_images(table(105, 20), (0..files).map(|_| png()).collect());
                 let mut receipt = Receipt::default();
                 let mut sent = Sent::new(&mut receipt);
+                let context = super::PostContext::reply(answer_target());
                 let stopped = replier(&mock.base)
-                    .post_now(&answer_target(), reply, &stop, &mut sent)
+                    .post_now(&context, reply, &stop, &mut sent)
                     .await
                     .unwrap_err();
                 let expected = match landed {
@@ -7302,7 +7332,7 @@ mod driver_tests {
             let mut receipt = Receipt::default();
             let unclear = replier(&mock.base)
                 .post_now(
-                    &answer_target(),
+                    &super::PostContext::reply(answer_target()),
                     reply,
                     &CancelSignal::never(),
                     &mut Sent::new(&mut receipt),
@@ -7401,8 +7431,9 @@ mod driver_tests {
             let mut sent = Sent::new(&mut receipt);
             let replier = replier(&mock.base);
             let (target, stop) = (answer_target(), CancelSignal::never());
+            let context = super::PostContext::reply(target);
             tokio::select! {
-                posted = replier.post_now(&target, two_kittens(), &stop, &mut sent) => {
+                posted = replier.post_now(&context, two_kittens(), &stop, &mut sent) => {
                     panic!("{held}: {posted:?}")
                 }
                 () = holding.cancelled() => {}

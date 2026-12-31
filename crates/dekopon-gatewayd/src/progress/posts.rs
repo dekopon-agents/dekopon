@@ -3,7 +3,7 @@ use crate::transport::{
     MAX_OUTBOUND_TEXT_BYTES, OutboundReply, PostFate, ReplyTarget, TransportError,
     deadline::within,
     receipt::{Attempt, Receipt},
-    slack::{PostContext, Sent},
+    slack::{PostTurn, Sent},
 };
 use dekopon_agent::attachment::{
     AttachmentReference, PostError, PostReport, PostService, ReplyAttachments,
@@ -86,7 +86,7 @@ impl ProgressPolicy {
         &self,
         service: PostService,
         attachments: ReplyAttachments,
-        context: Option<PostContext>,
+        turn: Option<PostTurn>,
         stop: dekopon_process::CancelSignal,
     ) -> ReplyAttachments {
         let chat = Arc::clone(&self.chat);
@@ -151,8 +151,11 @@ impl ProgressPolicy {
                     outcome,
                 };
             }
-            let (Some(slack), Some(context)) = (driver.slack(), &context) else {
+            let (Some(slack), Some(turn)) = (driver.slack(), &turn) else {
                 return PostError::Unavailable.into();
+            };
+            let Ok(context) = runtime.block_on(slack.post_context(turn, &stop, tree)) else {
+                return PostError::Stopped.into();
             };
             let mut receipt = Receipt::default();
             let mut sent = Sent::new(&mut receipt);
@@ -161,7 +164,7 @@ impl ProgressPolicy {
                     biased;
                     result = within(
                         tree.remaining(),
-                        slack.post_now(target, reply, &stop, &mut sent),
+                        slack.post_now(&context, reply, &stop, &mut sent),
                     ) => {
                         result.unwrap_or(Err(PostError::Unclear {
                             cause: "deadline",
@@ -183,13 +186,12 @@ impl ProgressPolicy {
                     biased;
                     _ = within(
                         tree.remaining(),
-                        slack.name_posts(target, sent, &mut messages),
+                        slack.name_posts(sent, &mut messages),
                     ) => {}
                     () = stop.cancelled() => {}
                     () = tree.cancelled() => {}
                 }
             });
-            slack.confirm_posts(context, &messages);
             PostReport {
                 messages,
                 rate_limit_wait,

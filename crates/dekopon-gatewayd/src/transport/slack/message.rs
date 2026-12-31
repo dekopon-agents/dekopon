@@ -2,6 +2,7 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use dekopon_agent::attachment::{MessageAction, MessageError, PostedMessage};
 use dekopon_core::AgentId;
+use dekopon_process::{CancelSignal, TreeContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -23,39 +24,76 @@ const SHARE_LOOKUP_DELAYS: [Duration; 4] = [
 ];
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-struct Owner {
+pub(super) struct Owner {
     transport: String,
     team: Option<String>,
-    installation: Option<(String, String)>,
     agent: AgentId,
     target: ReplyTarget,
 }
 
 #[derive(Clone)]
-pub(crate) struct PostContext {
+pub(crate) struct PostTurn {
     owner: Owner,
     store: Option<Arc<DurableStore>>,
 }
 
+impl PostTurn {
+    pub(crate) fn new(
+        message: &InboundMessage,
+        agent: &AgentId,
+        store: Option<Arc<DurableStore>>,
+    ) -> Self {
+        Self {
+            owner: Owner {
+                transport: message.transport.clone(),
+                team: message.conversation.container.clone(),
+                agent: agent.clone(),
+                target: message.reply.clone(),
+            },
+            store,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct Installation {
+    pub(super) team: String,
+    pub(super) bot: String,
+}
+
+pub(crate) struct PostContext {
+    turn: PostTurn,
+    installation: Installation,
+}
+
 impl PostContext {
+    pub(super) fn target(&self) -> &ReplyTarget {
+        &self.turn.owner.target
+    }
+
     #[cfg(test)]
     pub(crate) fn reply(target: ReplyTarget) -> Self {
         Self {
-            owner: Owner {
-                transport: "workspace-slack".into(),
-                team: None,
-                installation: None,
-                agent: "reviewer".parse().unwrap(),
-                target,
+            turn: PostTurn {
+                owner: Owner {
+                    transport: "workspace-slack".into(),
+                    team: None,
+                    agent: "reviewer".parse().unwrap(),
+                    target,
+                },
+                store: None,
             },
-            store: None,
+            installation: Installation {
+                team: crate::tests::TEAM.into(),
+                bot: crate::tests::BOT_USER.into(),
+            },
         }
     }
 }
 
 #[derive(Deserialize, Serialize)]
-enum Posted {
-    Explicit(Owner),
+pub(super) enum Posted {
+    Explicit(Owner, Installation),
     #[serde(skip)]
     Reply(String),
 }
@@ -71,28 +109,14 @@ impl Tracked<Posted> {
     }
 }
 
-pub(super) struct Live {
-    pub(super) installation: Option<(String, String)>,
-    messages: Tracked<Posted>,
-}
-
-impl Live {
-    pub(super) fn new() -> Self {
-        Self {
-            installation: None,
-            messages: Tracked::new(DEDUP_CAPACITY),
-        }
-    }
-}
-
 #[derive(PartialEq)]
-pub(super) enum Purpose {
+enum Purpose {
     Reply,
     Post,
 }
 
 pub(crate) struct Sent<'a> {
-    pub(super) purpose: Purpose,
+    pub(super) post: Option<&'a PostContext>,
     pub(crate) rate_limit_wait: Duration,
     pub(super) messages: Vec<String>,
     pub(super) share: Option<String>,
@@ -102,7 +126,7 @@ pub(crate) struct Sent<'a> {
 impl<'a> Sent<'a> {
     pub(crate) fn new(receipt: &'a mut Receipt) -> Self {
         Self {
-            purpose: Purpose::Reply,
+            post: None,
             rate_limit_wait: Duration::ZERO,
             messages: Vec::new(),
             share: None,
@@ -112,22 +136,33 @@ impl<'a> Sent<'a> {
 }
 
 impl SlackReplier {
-    pub(crate) fn post_context(
+    pub(crate) async fn post_context(
         &self,
-        message: &InboundMessage,
-        agent: &AgentId,
-        store: Option<Arc<DurableStore>>,
-    ) -> PostContext {
-        PostContext {
-            owner: Owner {
-                transport: message.transport.clone(),
-                team: message.conversation.container.clone(),
-                installation: self.posted.lock().installation.clone(),
-                agent: agent.clone(),
-                target: message.reply.clone(),
+        turn: &PostTurn,
+        stop: &CancelSignal,
+        tree: &TreeContext,
+    ) -> Result<PostContext, TransportError> {
+        let mut login = self.installation.clone();
+        let ready = dekopon_concurrency::wait("slack.login", login.wait_for(Option::is_some));
+        let error = tokio::select! {
+            biased;
+            () = stop.cancelled() => TransportError::AnswerStopped,
+            () = tree.cancelled() => TransportError::AnswerStopped,
+            result = tokio::time::timeout(tree.remaining(), ready) => match result {
+                Err(_) => TransportError::ConnectTimeout,
+                Ok(Err(_)) => TransportError::Closed,
+                Ok(Ok(_)) if tree.remaining().is_zero() => TransportError::ConnectTimeout,
+                Ok(Ok(value)) => match &*value {
+                    Some(installation) => return Ok(PostContext {
+                        turn: turn.clone(),
+                        installation: installation.clone(),
+                    }),
+                    None => TransportError::Closed,
+                },
             },
-            store,
-        }
+        };
+        tracing::debug!(name: "slack.login.stopped", cause = error.category(), %error, "slack.login.stopped");
+        Err(error)
     }
 
     fn posts_key(&self) -> String {
@@ -135,7 +170,7 @@ impl SlackReplier {
     }
 
     fn change_posts(&self, context: &PostContext, change: impl FnOnce(&mut Tracked<Posted>)) {
-        if let Some(store) = &context.store {
+        if let Some(store) = &context.turn.store {
             // A store failure stops the gateway, but Slack has already confirmed the write.
             let result = store.update_meta(&self.posts_key(), |entries: &mut Saved| {
                 let mut posts = Tracked::restored(std::mem::take(entries));
@@ -146,28 +181,26 @@ impl SlackReplier {
                 Ok(()) | Err(StoreFailed) => {}
             }
         } else {
-            change(&mut self.posted.lock().messages);
+            change(&mut self.posted.lock());
         }
     }
 
-    pub(crate) fn confirm_posts(&self, context: &PostContext, messages: &[PostedMessage]) {
-        let ReplyTarget::Slack { channel, .. } = &context.owner.target else {
+    pub(crate) fn confirm_posts(&self, context: &PostContext, timestamps: &[String]) {
+        let ReplyTarget::Slack { channel, .. } = context.target() else {
             return;
         };
-        if !messages.is_empty() {
-            self.change_posts(context, |posts| {
-                for message in messages {
-                    posts.insert(
-                        format!("{channel}:{}", message.ts),
-                        Posted::Explicit(context.owner.clone()),
-                    );
-                }
-            });
-        }
+        self.change_posts(context, |posts| {
+            for ts in timestamps {
+                posts.insert(
+                    format!("{channel}:{ts}"),
+                    Posted::Explicit(context.turn.owner.clone(), context.installation.clone()),
+                );
+            }
+        });
     }
 
     pub(super) fn remember_posted(&self, channel: &str, thread_ts: Option<&str>, ts: &str) {
-        self.posted.lock().messages.insert(
+        self.posted.lock().insert(
             format!("{channel}:{ts}"),
             Posted::Reply(thread_ts.unwrap_or(ts).to_owned()),
         );
@@ -182,12 +215,14 @@ impl SlackReplier {
     ) -> Result<Option<Purpose>, MessageError> {
         let key = format!("{channel}:{ts}");
         let matched = |posted: &Posted| match posted {
-            Posted::Explicit(owner) => (context.owner == *owner).then_some(Purpose::Post),
+            Posted::Explicit(owner, installation) => (context.turn.owner == *owner
+                && context.installation == *installation)
+                .then_some(Purpose::Post),
             Posted::Reply(root) => thread_ts
                 .is_none_or(|thread| thread == root)
                 .then_some(Purpose::Reply),
         };
-        if let Some(store) = &context.store {
+        if let Some(store) = &context.turn.store {
             let entries = store
                 .read_meta::<Saved>(&self.posts_key())
                 .map_err(|StoreFailed| MessageError::Unavailable)?
@@ -198,10 +233,9 @@ impl SlackReplier {
         }
         let live = self.posted.lock();
         Ok(live
-            .messages
             .get(&key)
             .and_then(matched)
-            .filter(|purpose| *purpose == Purpose::Reply || context.store.is_none()))
+            .filter(|purpose| *purpose == Purpose::Reply || context.turn.store.is_none()))
     }
 
     pub(super) async fn find_share(&self, target: &ReplyTarget, file: &str) -> Option<String> {
@@ -239,12 +273,11 @@ impl SlackReplier {
         }
     }
 
-    pub(crate) async fn name_posts(
-        &self,
-        target: &ReplyTarget,
-        sent: Sent<'_>,
-        posted: &mut Vec<PostedMessage>,
-    ) {
+    pub(crate) async fn name_posts(&self, sent: Sent<'_>, posted: &mut Vec<PostedMessage>) {
+        let Some(context) = sent.post else {
+            return;
+        };
+        let target = context.target();
         let ReplyTarget::Slack { channel, .. } = target else {
             return;
         };
@@ -253,8 +286,11 @@ impl SlackReplier {
             permalink: None,
         };
         posted.extend(sent.messages.into_iter().map(unlinked));
-        if let Some(file) = &sent.share {
-            posted.extend(self.find_share(target, file).await.map(unlinked));
+        if let Some(file) = &sent.share
+            && let Some(ts) = self.find_share(target, file).await
+        {
+            self.confirm_posts(context, std::slice::from_ref(&ts));
+            posted.push(unlinked(ts));
         }
         for message in posted {
             match self.permalink(channel, &message.ts).await {
@@ -282,7 +318,7 @@ impl SlackReplier {
         context: &PostContext,
         action: MessageAction<'_>,
     ) -> Result<Value, MessageError> {
-        let ReplyTarget::Slack { channel, thread_ts } = &context.owner.target else {
+        let ReplyTarget::Slack { channel, thread_ts } = context.target() else {
             return Err(MessageError::Unavailable);
         };
         let thread_ts = thread_ts.as_deref();
@@ -329,7 +365,7 @@ impl SlackReplier {
                         posts.take(&key);
                     }),
                     Purpose::Reply => {
-                        self.posted.lock().messages.take(&key);
+                        self.posted.lock().take(&key);
                     }
                 }
                 self.answers.lock().take(&key);

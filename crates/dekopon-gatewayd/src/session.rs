@@ -5735,7 +5735,9 @@ async fn session_turn(
     let slack_turn = driver
         .slack()
         .filter(|_| !is_digest && matches!(message.reply, ReplyTarget::Slack { .. }))
-        .map(|slack| slack.post_context(message, &route.agent, runner.durable.clone()));
+        .map(|_| {
+            crate::transport::slack::PostTurn::new(message, &route.agent, runner.durable.clone())
+        });
     let post = match message.reply {
         ReplyTarget::Slack { .. } if slack_turn.is_some() => Some(PostService::Slack),
         ReplyTarget::Discord { .. } => Some(PostService::Discord),
