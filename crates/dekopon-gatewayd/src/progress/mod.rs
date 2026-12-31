@@ -509,6 +509,12 @@ impl ProgressPolicy {
         self.chat.counters.answered.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn observe_seal(&self) -> impl Fn() -> bool + use<> {
+        let chat = Arc::clone(&self.chat);
+        move || !chat.running()
+    }
+
     pub(crate) fn seal(&self) {
         self.chat.seal();
     }

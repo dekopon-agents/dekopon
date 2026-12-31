@@ -483,7 +483,7 @@ pub(super) struct Moves<'a> {
     journal: Arc<Journal>,
     history: &'a dyn crate::transport::ChatHistory,
     pooled: Conversation,
-    destination: &'a ConversationKey,
+    destination: ConversationKey,
     mark: String,
     after: SystemTime,
     before: String,
@@ -495,7 +495,7 @@ pub(super) async fn scan_moves<'a>(
     route: &BoundRoute,
     message: &InboundMessage,
     driver: &'a dyn ChatDriver,
-    destination: &'a ConversationKey,
+    destination: &ConversationKey,
 ) -> Option<Moves<'a>> {
     message.slack_authored()?;
     let before = message.message_id.native_id()?;
@@ -545,7 +545,7 @@ pub(super) async fn scan_moves<'a>(
         journal,
         history,
         pooled,
-        destination,
+        destination: destination.clone(),
         mark,
         after,
         before: before.to_owned(),
@@ -574,7 +574,7 @@ pub(super) async fn carry_moves(
         ids,
         history: moves.history,
         pooled: &moves.pooled,
-        destination: moves.destination,
+        destination: &moves.destination,
         after: moves.after,
     };
     let mut carried = Some(moves.before);
