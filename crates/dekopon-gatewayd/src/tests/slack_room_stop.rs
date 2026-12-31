@@ -1081,6 +1081,98 @@ async fn whoever_speaks_next_in_a_followed_chat_hears_once_of_the_report_its_sto
 }
 
 #[tokio::test]
+async fn an_answered_follow_reports_the_refresh_outcome_after_delivery() {
+    enum DuringReply {
+        Expire,
+        Remove,
+        Replace,
+        DenyWrite,
+        Keep,
+    }
+    use DuringReply::*;
+
+    for (change, operation, reason) in [
+        (Expire, "refused", Some("inactive")),
+        (Remove, "refused", Some("inactive")),
+        (Replace, "refused", Some("inactive")),
+        (DenyWrite, "refused", Some("persistence")),
+        (Keep, "refreshed", None),
+    ] {
+        let dir = temporary();
+        let (_, routes) = room_config(dir.path(), false).await;
+        let route = routes.first_route().clone();
+        let folder = route.path.to_string();
+        let (broker, _requests) = stub_broker(dir.path(), principal_listings(&["bob"])).await;
+        let models = ModelScript::new([answer("Done.")]);
+        let mut runner = Arc::into_inner(runner(broker, models, 4)).unwrap();
+        let store = durable_store(dir.path());
+        let now = SystemTime::now();
+        let table = Arc::new(FollowTable::restored(Some(Arc::clone(&store)), vec![], now));
+        runner.follow = Some(Arc::clone(&table));
+        let msg = native_message(BOB, FIRST, FIRST, "Ready?");
+        let key = route.follow_key(&msg.conversation);
+        let home = follow_home(&msg);
+        let earlier = now - Duration::from_secs(60);
+        table.stay_and_write(&key, home.clone(), earlier).unwrap();
+        let id = invitation(&table, &key);
+        let (msg, end) = follow_dispatch::watched(followed(msg, id));
+        let driver = Arc::new(ParkedReplyDriver::default());
+        let (capture, _guard) = capture_spans();
+        let turn = run_session(
+            Arc::new(runner),
+            route,
+            msg,
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        );
+        let during_reply = async {
+            driver.delivering.notified().await;
+            assert_eq!(invitation(&table, &key), id);
+            match change {
+                Expire => table.lapse_for_test(&key),
+                Remove => table.leave(&key).unwrap(),
+                Replace => {
+                    table.leave(&key).unwrap();
+                    table.stay_and_write(&key, home, earlier).unwrap();
+                    assert_ne!(invitation(&table, &key), id);
+                }
+                DenyWrite => store.deny_writes_for_test(true),
+                Keep => {}
+            }
+            let ticket = table.ticket(&key, SystemTime::now());
+            driver.release.notify_one();
+            ticket
+        };
+        let ((), before) =
+            tokio::time::timeout(TIMEOUT, async { tokio::join!(turn, during_reply) })
+                .await
+                .unwrap();
+        assert_eq!(driver.delivered(), ["Done."]);
+        assert_eq!(
+            end.await.unwrap().outcome,
+            crate::session::MessageOutcome::Answered
+        );
+        let after = table.ticket(&key, SystemTime::now());
+        match change {
+            Expire => assert_eq!(after, FollowTicket::Lapsed),
+            Replace => assert_eq!(after, before),
+            Remove | DenyWrite => assert_eq!(after, FollowTicket::Absent),
+            Keep => {
+                let FollowTicket::Active { until_ms, .. } = before else {
+                    panic!("expected a live ticket");
+                };
+                let old_deadline = SystemTime::UNIX_EPOCH + Duration::from_millis(until_ms);
+                assert_eq!(table.ticket(&key, old_deadline).invitation(), Some(id));
+            }
+        }
+        let events = capture.events_where("dekopon_gatewayd", &[("audit.event", "gateway.follow")]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].field("folder"), Some(folder.as_str()));
+        assert_eq!(events[0].field("operation"), Some(operation));
+        assert_eq!(events[0].field("reason"), reason);
+    }
+}
+
+#[tokio::test]
 async fn an_agent_leaves_a_room_only_once_its_farewell_is_delivered() {
     struct Farewell {
         table: Arc<FollowTable>,

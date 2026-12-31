@@ -200,6 +200,14 @@ impl FollowError {
             Self::Stopped => "stopped",
         }
     }
+
+    pub(crate) const fn refresh_reason(self) -> &'static str {
+        match self {
+            Self::Absent => "inactive",
+            Self::Store => "persistence",
+            Self::Leaving | Self::Clock | Self::Full | Self::Stopped => self.label(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1062,6 +1070,10 @@ const AGENT: Inviter = Inviter::Agent {
 
 #[cfg(test)]
 impl FollowTable {
+    pub(crate) fn lapse_for_test(&self, key: &str) {
+        self.resident.lock().get_mut(key).unwrap().marker.until_ms = millis(SystemTime::now());
+    }
+
     pub(crate) fn stay_and_write(
         self: &Arc<Self>,
         key: &str,
@@ -1518,6 +1530,11 @@ mod tests {
             reloaded(dir.path(), store, table, &key, SystemTime::now()),
             FollowTicket::Active { .. }
         ));
+    }
+
+    #[test]
+    fn a_pending_leave_refuses_refresh_as_leaving() {
+        assert_eq!(FollowError::Leaving.refresh_reason(), "leaving");
     }
 
     #[tokio::test(flavor = "multi_thread")]
