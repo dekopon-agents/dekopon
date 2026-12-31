@@ -825,6 +825,12 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
             );
             Some(config)
         }
+        Err(ConfigError::MalformedFragments { problems }) => {
+            report
+                .problems
+                .extend(problems.into_iter().map(BrokerdError::from));
+            None
+        }
         Err(error) => {
             report.problems.push(error.into());
             None
