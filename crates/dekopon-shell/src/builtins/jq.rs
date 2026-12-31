@@ -355,6 +355,34 @@ fn tonumber(value: Val) -> jaq_json::ValR {
     }
 }
 
+fn from_entries(entries: Val) -> jaq_json::ValR {
+    let keys = ["key", "Key", "name"].map(Val::utf8_str);
+    let fallback = Val::utf8_str("Name");
+    let [lower, upper] = ["value", "Value"].map(Val::utf8_str);
+    let mut object = jaq_json::Map::default();
+    for entry in entries.values() {
+        let entry = entry?;
+        let Val::Obj(fields) = entry else {
+            return Err(row_error(
+                &entry,
+                "is not an entry. Use an object with a string key.",
+            ));
+        };
+        let key = keys
+            .iter()
+            .filter_map(|field| fields.get(field))
+            .find(|key| key.as_bool())
+            .or_else(|| fields.get(&fallback))
+            .unwrap_or(&Val::Null);
+        if !matches!(key, Val::TStr(_)) {
+            return Err(row_error(key, "cannot be an object key. Use a string."));
+        }
+        let value = fields.get(&lower).or_else(|| fields.get(&upper));
+        object.insert(key.clone(), value.cloned().unwrap_or(Val::Null));
+    }
+    Ok(Val::obj(object))
+}
+
 fn join(value: Val, separator: Val) -> jaq_json::ValR {
     let mut result = Val::utf8_str("");
     for (index, field) in value.values().enumerate() {
@@ -521,6 +549,7 @@ pub(crate) fn stream(
             })),
             run((CALCULATED, v(0), |(_, value)| bome(Ok(calculated(value))))),
             run(("tonumber", v(0), |(_, value)| bome(tonumber(value)))),
+            run(("from_entries", v(0), |(_, value)| bome(from_entries(value)))),
             run(("join", v(1), |cv| unary(cv, join))),
             run(("@tsv", v(0), |(_, value)| {
                 bome(RowFormat::Tsv.format(value))
@@ -642,7 +671,7 @@ fn definitions<'s>() -> impl Iterator<Item = Def<&'s str>> {
     };
     [write_json, has]
         .into_iter()
-        .chain(jaq_core::defs().filter(|def| def.name != "join"))
+        .chain(jaq_core::defs().filter(|def| !matches!(def.name, "join" | "from_entries")))
         .chain(jaq_std::defs())
         .chain(jaq_json::defs().filter(|def| def.name != "tonumber"))
         .map(move |def| match def.name {
