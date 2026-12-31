@@ -4360,6 +4360,145 @@ async fn recovered_helper_steps_keep_reports_out_of_wait_and_result_output() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_helper_can_follow_each_child_from_only_its_interrupted_wait() {
+    for tasks in [&["draft"][..], &["draft", "notes"]] {
+        let directory = temporary();
+        let copy = temporary();
+        let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+        writer.then(|_| script_call(SPAWN));
+        reviewer
+            .then(|_| script_call("dekopon agent spawn --model local-qwen earlier & wait"))
+            .then(|_| answer("Already finished."))
+            .then(move |_| {
+                let jobs = tasks
+                    .iter()
+                    .map(|task| format!("dekopon agent spawn --model local-qwen {task} & "))
+                    .collect::<String>();
+                script_call(&format!("{jobs}wait"))
+            });
+        for _ in 0..2 * tasks.len() {
+            reviewer.then(|prompt| {
+                if prompt.last().unwrap().0 == "tool" {
+                    script_call("dekopon agent models; sleep 60")
+                } else {
+                    script_call("echo prior-work")
+                }
+            });
+        }
+        let room = job_room(directory.path(), &writer, &reviewer).await;
+        let bound = route(&room.routes, "writer");
+        let store = room.runner.durable.as_ref().unwrap();
+        let mut notices = room.runner.jobs.take_notices();
+        tokio::join!(room.turn(&bound, room.inbound.clone()), async {
+            yield_until("the helper waits while each child runs its tool", || {
+                let requests = room.serving.received.lock();
+                requests
+                    .iter()
+                    .filter(|(_, path)| path == SUBAGENTS_PATH)
+                    .count()
+                    == tasks.len()
+                    && room.runner.jobs.waiting_for(dekopon_process::JobId::new(2))
+            })
+            .await;
+            let snapshot = copy.path().join("wakes/state.sqlite");
+            fs::create_dir(snapshot.parent().unwrap()).unwrap();
+            store
+                .hold_for_test()
+                .execute("VACUUM INTO ?1", [snapshot.to_str().unwrap()])
+                .unwrap();
+            assert!(room.runner.gate.stop_for_shutdown().is_empty());
+        });
+        room.runner.thread_owner.drain().await;
+        room.serving.stop().await;
+        assert!(notices.try_recv().is_err());
+
+        let (writer, reviewer) = (Arc::new(Steps::default()), Arc::new(Steps::default()));
+        let room = job_room(copy.path(), &writer, &reviewer).await;
+        let store = room.runner.durable.as_ref().unwrap();
+        let restored = store.restore(SystemTime::now()).unwrap();
+        assert!(restored.interrupted_jobs.is_empty());
+        let saved = |task: &str| -> String {
+            store.hold_for_test().query_row(
+                "SELECT id FROM helper_histories WHERE json_extract(identity, '$.spawn.task') = ?1",
+                [task], |row| row.get(0),
+            ).unwrap()
+        };
+        let parent = saved("review");
+        let children = tasks.iter().map(|task| saved(task)).collect::<Vec<_>>();
+        for id in children.iter().chain([&parent]) {
+            let command = format!("dekopon agent message {id} Continue.");
+            writer.then(move |_| script_call(&command));
+        }
+        writer.then(|_| answer("Done."));
+        reviewer.then(|prompt| {
+            let cut = &prompt[prompt.len() - 2].1;
+            let commands = cut
+                .lines()
+                .skip(1)
+                .map(|line| {
+                    let (_, advice) = line.split_once("Check its work with ").unwrap();
+                    advice.replace("\"...\".", "Finish.")
+                })
+                .collect::<Vec<_>>();
+            script_call(&commands.join("; "))
+        });
+        for _ in tasks {
+            reviewer.then(|_| answer("Checked."));
+        }
+        reviewer.then(|_| answer("Reviewed."));
+        room.turn(&route(&room.routes, "writer"), room.inbound.clone())
+            .await;
+        room.runner.thread_owner.drain().await;
+        let requests = room.serving.stop().await;
+        let resumed = reviewer.prompt(0);
+        let (role, cut) = &resumed[resumed.len() - 2];
+        assert_eq!(role, "tool");
+        assert!(cut.contains("may have taken effect"), "{cut}");
+        assert_eq!(cut.lines().count(), 1 + tasks.len(), "{cut}");
+        for (index, id) in children.iter().enumerate() {
+            let direction = format!(
+                r#"This script called {id}. Check its work with dekopon agent message {id} "..."."#
+            );
+            assert_eq!(cut.matches(&direction).count(), 1, "{cut}");
+            assert!(
+                writer
+                    .last(index + 1)
+                    .starts_with(&format!("no subagent {id} of yours in this chat"))
+            );
+        }
+        let followed = cut.lines().skip(1).map(|line| {
+            line.strip_prefix("This script called ")
+                .unwrap()
+                .split_once('.')
+                .unwrap()
+                .0
+        });
+        let expected = children
+            .iter()
+            .chain([&parent])
+            .map(String::as_str)
+            .chain(followed)
+            .map(|id| ("POST".to_owned(), format!("{MESSAGE_PATH}/{id}")))
+            .collect::<Vec<_>>();
+        assert_eq!(requests, expected);
+        assert_eq!(reviewer.asked(), tasks.len() + 2);
+        for index in 1..=tasks.len() {
+            let child = reviewer.prompt(index);
+            let tools = child.iter().filter(|(role, _)| role == "tool");
+            assert_eq!(
+                tools
+                    .filter(|(_, text)| text == "prior-work\n[exit code: 0]")
+                    .count(),
+                1
+            );
+            assert!(child.last().unwrap().1.ends_with("Finish."));
+        }
+        assert!(reviewer.last(tasks.len() + 1).starts_with("Checked."));
+        assert_eq!(room.driver.replies(), ["Done."]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_jobs_restart_notice_resumes_its_subagent_without_repeating_the_tool() {
     const RESULT: &str = "local-qwen  qwen3 [you]\n[exit code: 0]";
     let directory = temporary();

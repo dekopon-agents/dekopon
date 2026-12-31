@@ -1003,12 +1003,12 @@ impl Histories {
         let id = child.id;
         match parent.origin.caller {
             Caller::Turn => parent.origin.turn.helper(id),
-            Caller::Job(job) => {
+            Caller::Job(job) if parent.origin.parent.is_none() => {
                 if let Some(file) = jobs.file_for(job) {
                     file.helper(id, child.note.lock().clone());
                 }
             }
-            Caller::Subagent(_) => {
+            Caller::Subagent(_) | Caller::Job(_) => {
                 if let Some(parent) = parent.origin.parent
                     && let Some(store) = &self.store
                     && let Err(StoreFailed) = store.waiting_for_helper(parent, id)
