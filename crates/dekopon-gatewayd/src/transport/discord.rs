@@ -2246,10 +2246,9 @@ impl DiscordDriver {
             return Err(TransportError::RestCooldown);
         }
         match sending {
-            Some(sending) => sending.send(request).await,
-            None => request.send().await,
+            Some(sending) => sending.send(request, super::request_failed).await,
+            None => request.send().await.map_err(super::request_failed),
         }
-        .map_err(super::request_failed)
     }
 
     async fn rate_limit(

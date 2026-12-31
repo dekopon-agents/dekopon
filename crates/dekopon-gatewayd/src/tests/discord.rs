@@ -224,7 +224,7 @@ async fn discord_sends_each_answer_file_once_before_split_text() {
         vec![generated_image(), generated_video()],
     );
     let mut receipt = crate::transport::receipt::Receipt::of(&reply);
-    receipt.answer_until(dekopon_process::CancelSignal::never());
+    receipt.answer_until(crate::session::SessionCancellation::new());
     let error = transport
         .driver()
         .send(

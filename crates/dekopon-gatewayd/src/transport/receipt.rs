@@ -1,5 +1,8 @@
 pub(crate) use dekopon_agent::attachment::Attempt;
 
+use crate::session::SessionCancellation;
+use dekopon_agent::prompt::CancellationProbe as _;
+
 use super::{OutboundReply, PostFate, RateLimitRetry, TextUnit, TransportError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -13,10 +16,10 @@ pub(crate) enum Part {
     Footer,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Receipt {
     pub(crate) reply_id: Option<String>,
-    stop: Option<dekopon_process::CancelSignal>,
+    stop: Option<SessionCancellation>,
     length: usize,
     confirmed: usize,
     rest: Attempt,
@@ -46,7 +49,7 @@ impl Receipt {
         }
     }
 
-    pub(crate) fn answer_until(&mut self, stop: dekopon_process::CancelSignal) {
+    pub(crate) fn answer_until(&mut self, stop: SessionCancellation) {
         self.stop = Some(stop);
     }
 
@@ -259,6 +262,9 @@ impl Sending<'_> {
                     if end >= receipt.length {
                         Attempt::Confirmed
                     } else {
+                        if let Some(stop) = &receipt.stop {
+                            stop.start_multipart_delivery();
+                        }
                         Attempt::Held
                     }
                 }
@@ -282,9 +288,13 @@ impl Sending<'_> {
     pub(super) async fn send(
         &mut self,
         request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, reqwest::Error> {
+        request_failed: fn(reqwest::Error) -> TransportError,
+    ) -> Result<reqwest::Response, TransportError> {
+        if let Part::Words(_) = self.part {
+            self.receipt.check_stop()?;
+        }
         self.mark(Attempt::Unconfirmed);
-        let response = request.send().await?;
+        let response = request.send().await.map_err(request_failed)?;
         let status = response.status();
         if !status.is_success() {
             match super::refusal_fate(status.as_u16()) {

@@ -1029,10 +1029,8 @@ impl TelegramDriver {
     ) -> Result<Value, TransportError> {
         let mut retry = sending.retry();
         loop {
-            let response = sending
-                .send(request().map_err(super::request_failed)?)
-                .await
-                .map_err(super::request_failed)?;
+            let request = request().map_err(super::request_failed)?;
+            let response = sending.send(request, super::request_failed).await?;
             let status = response.status();
             let header = super::retry_after_header(&response);
             let read = response.bytes().await.map_err(super::request_failed);

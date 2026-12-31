@@ -228,7 +228,7 @@ impl<'a> Answer<'a> {
             if self.chat.inputs.driver.slack().is_some() {
                 self.chat.inputs.cancellation.start_delivery();
             } else if !reply.images.is_empty() {
-                self.chat.inputs.cancellation.start_attachment_delivery();
+                self.chat.inputs.cancellation.start_multipart_delivery();
             }
         }
     }
@@ -697,10 +697,8 @@ impl<'a> Answer<'a> {
             slack
                 .answer(target, reply, cancellation, &mut Sent::new(&mut receipt))
                 .await
-        } else if reply.images.is_empty() {
-            driver.send(target, reply, &mut receipt).await
         } else {
-            receipt.answer_until(cancellation.signal());
+            receipt.answer_until(cancellation.clone());
             let result = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => Err(TransportError::AnswerStopped),
