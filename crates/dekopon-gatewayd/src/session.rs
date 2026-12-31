@@ -7727,8 +7727,8 @@ async fn end_reply(
         Terminal::Silent => None,
     };
     cancellation.retired().await;
-    let delivery = progress.terminal(terminal).await;
-    crate::summary::reply(answered, &delivery);
+    let mut delivery = progress.terminal(terminal).await;
+    crate::summary::reply(delivery.retained_excerpt.take().or(answered), &delivery);
     runner
         .gate
         .reply_posted(&admission_key(message), cancellation);

@@ -322,11 +322,15 @@ impl<'a> Answer<'a> {
         line: String,
         kind: Finalizing,
     ) -> Delivery {
-        let text = match partial {
-            Some(partial) => ended(partial.as_str(), &line),
-            None => line,
+        let Some(partial) = partial else {
+            return self.finalize(OutboundReply::text(line), kind).await;
         };
-        self.finalize(OutboundReply::text(text), kind).await
+        let reply = OutboundReply::text(ended(partial.as_str(), &line));
+        let mut delivery = self.finalize(reply, kind).await;
+        if self.chat.counters.live_answer && delivery.accepted() {
+            delivery.retained_excerpt = self.sent.as_deref().map(crate::summary::excerpt);
+        }
+        delivery
     }
     async fn report_undelivered(
         &mut self,
@@ -352,15 +356,17 @@ impl<'a> Answer<'a> {
                 Preview::Stopped(message, text) => (text, Some(message)),
             };
             let reply = OutboundReply::text(ended(&partial, &line));
-            let (told, visible) = match kept {
-                Some(message) => (self.edit_stopped_stream(&message, reply, line).await, true),
-                None => {
-                    let told = self.deliver(reply).await;
-                    let visible = told.accepted();
-                    (told, visible)
-                }
+            let mut told = match &kept {
+                Some(message) => self.edit_stopped_stream(message, reply, line).await,
+                None => self.deliver(reply).await,
             };
-            if visible {
+            if kept.is_some() || told.accepted() {
+                let retained = match &kept {
+                    Some(message) if told.reply_id.as_ref() != Some(&message.id) => &partial,
+                    Some(_) | None => self.sent.as_deref().unwrap_or(&partial),
+                };
+                delivery.retained_excerpt = Some(crate::summary::excerpt(retained));
+                delivery.reply_id = kept.map(|message| message.id).or(told.reply_id.take());
                 delivery.words = Words::Stopped {
                     confirmed: partial.len(),
                 };
