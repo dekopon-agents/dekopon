@@ -138,6 +138,13 @@ pub(crate) fn options(arguments: &[String]) -> Result<(Options, Vec<String>), Co
 
 const MAX_DEPTH: usize = 128;
 
+fn scalar_boundary(next: Option<u8>) -> bool {
+    matches!(
+        next,
+        None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'[' | b'{' | b'"')
+    )
+}
+
 fn documents(
     reader: &mut PipeReader<StageObservation>,
     mut budget: Budget,
@@ -173,10 +180,7 @@ fn documents(
             let value = parse_bounded(MAX_DEPTH, next, &mut lexer)?;
             if matches!(value, Value::Number(_) | Value::Bool(_) | Value::Null)
                 && lexer.error.is_none()
-                && !matches!(
-                    lexer.peek_next(),
-                    None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'[' | b'{' | b'"')
-                )
+                && !scalar_boundary(lexer.peek_next())
             {
                 return Err(hifijson::Error::Token(hifijson::Expect::Eof));
             }
@@ -317,7 +321,15 @@ fn fromjson<'a>(value: Val) -> jaq_core::ValXs<'a, Val> {
         let mut lexer = SliceLexer::new(text);
         Box::new(std::iter::from_fn(move || {
             let next = next_token(&mut lexer)?;
-            Some(json_text(next, &mut lexer, MAX_DEPTH).map_err(|error| {
+            let parsed = json_text(next, &mut lexer, MAX_DEPTH);
+            let suffix = lexer.peek_next();
+            let result = match parsed {
+                Ok(Val::Num(_)) if suffix != Some(b'#') && !scalar_boundary(suffix) => {
+                    Err(Expect::Value.into())
+                }
+                result => result,
+            };
+            Some(result.map_err(|error| {
                 let offset = text.len() - lexer.as_slice().len();
                 jaq_json::Error::str(format_args!(
                     "cannot parse {value} as JSON: byte offset {offset}: {error}"
