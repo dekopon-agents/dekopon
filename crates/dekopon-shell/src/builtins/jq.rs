@@ -13,7 +13,9 @@ use hifijson::{
     value::{Value, parse_bounded},
 };
 use jaq_core::{
-    Compiler, Ctx, Exn, ValT, Vars, data,
+    Bind, Compiler, Ctx, Exn, Native, ValT, Vars,
+    box_iter::box_once,
+    data,
     load::{
         self, Arena, File, Loader,
         lex::StrPart,
@@ -504,14 +506,10 @@ pub(crate) fn stream(
                 }),
         )
         .chain([
+            indexed_path(),
             run((CHECK_KEY, v(1), |cv| {
                 unary(cv, |value, key| {
-                    if matches!(value, Val::Obj(_)) && !matches!(key, Val::TStr(_)) {
-                        return Err(jaq_json::Error::str(format_args!(
-                            "Cannot index object with {}",
-                            value_kind(&key)
-                        )));
-                    }
+                    check_key(&value, &key)?;
                     Ok(key)
                 })
             })),
@@ -625,7 +623,117 @@ fn filter_term(filter: &str) -> Option<Term<&str>> {
 const SHORTEN: &str = "_shorten";
 const WRITE_JSON: &str = "_tojson";
 const CHECK_KEY: &str = "!check_key";
+const UPDATE_PATH: &str = "!update_path";
 const HAS: &str = "!has";
+
+fn check_key(value: &Val, key: &Val) -> Result<(), jaq_json::Error> {
+    if matches!(value, Val::Obj(_)) && !matches!(key, Val::TStr(_)) {
+        return Err(jaq_json::Error::str(format_args!(
+            "Cannot index object with {}",
+            value_kind(key)
+        )));
+    }
+    Ok(())
+}
+
+fn indexed_path() -> jaq_core::native::Fun<data::JustLut<Val>> {
+    (
+        UPDATE_PATH,
+        [Bind::Fun(())].into(),
+        Native::<data::JustLut<Val>>::new(|(mut ctx, input)| {
+            let (path, ctx) = ctx.pop_fun();
+            path.run((ctx, input))
+        })
+        .with_paths(|(mut ctx, input)| {
+            let (path, ctx) = ctx.pop_fun();
+            path.paths((ctx, input))
+        })
+        .with_update(|(mut ctx, input), update| {
+            let (path, ctx) = ctx.pop_fun();
+            let mut paths = path.paths((ctx, (input.clone(), Default::default())));
+            box_once(paths.try_fold(input, |root, item| {
+                let (_, path) = item?;
+                let keys: Vec<_> = path.iter().take(MAX_DEPTH + 1).collect();
+                if keys.len() > MAX_DEPTH {
+                    return Err(jaq_json::Error::str(format_args!(
+                        "path exceeds {MAX_DEPTH} levels, use a shorter path"
+                    ))
+                    .into());
+                }
+                update_at(root, &keys, &update)
+            }))
+        }),
+    )
+}
+
+fn update_at<'a>(
+    root: Val,
+    keys: &[&Val],
+    update: &impl Fn(Val) -> jaq_core::ValXs<'a, Val>,
+) -> jaq_json::ValX<'a> {
+    let Some((&key, rest)) = keys.split_last() else {
+        return Ok(update(root).next().transpose()?.unwrap_or(Val::Null));
+    };
+    check_key(&root, key)?;
+    let missing = match (&root, key) {
+        (Val::Null, _) => true,
+        (Val::Obj(fields), _) => !fields.contains_key(key),
+        (Val::Arr(items), Val::Num(number)) => number
+            .as_isize()
+            .is_some_and(|i| i >= 0 && i.unsigned_abs() >= items.len()),
+        _ => false,
+    };
+    if missing {
+        let Some(mut value) = update(Val::Null).next().transpose()? else {
+            return Ok(root);
+        };
+        for key in rest {
+            value = insert_missing(Val::Null, key, value)?;
+        }
+        return Ok(insert_missing(root, key, value)?);
+    }
+    root.map_index(key, Opt::Essential, |child| {
+        if rest.is_empty() {
+            update(child).next()
+        } else {
+            Some(update_at(child, rest, update))
+        }
+        .into_iter()
+    })
+}
+
+fn insert_missing(root: Val, key: &Val, value: Val) -> jaq_json::ValR {
+    match (root, key) {
+        (Val::Null, Val::TStr(_)) => Val::from_map([(key.clone(), value)]),
+        (Val::Obj(mut fields), Val::TStr(_)) => {
+            Rc::make_mut(&mut fields).insert(key.clone(), value);
+            Ok(Val::Obj(fields))
+        }
+        (root @ (Val::Null | Val::Arr(_)), Val::Num(number)) => {
+            let index = number
+                .as_isize()
+                .and_then(|i| usize::try_from(i).ok())
+                .ok_or_else(|| jaq_json::Error::str(format_args!("index {key} out of bounds")))?;
+            let mut array = if let Val::Arr(items) = root {
+                items
+            } else {
+                Rc::default()
+            };
+            let items = Rc::make_mut(&mut array);
+            items
+                .try_reserve(index + 1 - items.len())
+                .map_err(|error| {
+                    jaq_json::Error::str(format_args!(
+                        "cannot grow array to index {index}: {error}. Use a smaller index."
+                    ))
+                })?;
+            items.resize(index, Val::Null);
+            items.push(value);
+            Ok(Val::Arr(array))
+        }
+        (root, _) => Err(jaq_json::Error::index(root, key.clone())),
+    }
+}
 
 fn definitions<'s>() -> impl Iterator<Item = Def<&'s str>> {
     let call = |name| Box::new(Term::Call(name, Vec::new()));
@@ -646,6 +754,10 @@ fn definitions<'s>() -> impl Iterator<Item = Def<&'s str>> {
         .chain(jaq_std::defs())
         .chain(jaq_json::defs().filter(|def| def.name != "tonumber"))
         .map(move |def| match def.name {
+            "getpath" => Def {
+                body: Term::Call(UPDATE_PATH, vec![def.body]),
+                ..def
+            },
             "abs" | "add" => Def {
                 body: calculation(def.body),
                 ..def
@@ -717,6 +829,12 @@ fn rewrite<'s>(term: &mut Term<&'s str>, arena: &'s Arena, format_numbers: bool)
         BinOp(left, op, right) => {
             visit(left);
             visit(right);
+            if let (Call(UPDATE_PATH, _), BinaryOp::Pipe(None), Call(UPDATE_PATH, _)) =
+                (&**left, &*op, &**right)
+            {
+                *term = Call(UPDATE_PATH, vec![std::mem::take(term)]);
+                return;
+            }
             if let BinaryOp::Pipe(Some(pattern)) = op {
                 rewrite_pattern(pattern, arena, format_numbers);
             }
@@ -791,7 +909,13 @@ fn rewrite<'s>(term: &mut Term<&'s str>, arena: &'s Arena, format_numbers: bool)
                     Part::Range(start, end) => start.iter_mut().chain(end).for_each(format_index),
                 }
             }
-            *term = checked_path(*std::mem::take(inner), std::mem::take(&mut path.0));
+            let indexed = matches!(path.0.last(), Some((Part::Index(_), _)));
+            let checked = checked_path(*std::mem::take(inner), std::mem::take(&mut path.0));
+            *term = if indexed {
+                Call(UPDATE_PATH, vec![checked])
+            } else {
+                checked
+            };
         }
     }
 }
