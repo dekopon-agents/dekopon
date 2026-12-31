@@ -6,7 +6,7 @@ use crate::{
     transport::{ChatDriver, InboundMessage, LivenessTarget, Status},
 };
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 use tokio::{
@@ -15,14 +15,14 @@ use tokio::{
 };
 
 pub(crate) struct SignInputs {
-    target: LivenessTarget,
+    target: Arc<LivenessTarget>,
     transport: String,
     settings: LivenessSettings,
 }
 impl SignInputs {
     pub(crate) fn of(route: &BoundRoute, message: &InboundMessage) -> Option<Self> {
         Some(Self {
-            target: message.liveness.clone()?,
+            target: Arc::new(message.liveness.clone()?),
             transport: message.transport.clone(),
             settings: route
                 .indicators
@@ -35,26 +35,44 @@ enum Lift {
     Take(oneshot::Sender<Light>),
     Clear(oneshot::Sender<()>),
 }
-pub(crate) struct WaitingSign(oneshot::Sender<Lift>);
+pub(crate) struct WaitingSign {
+    lift: oneshot::Sender<Lift>,
+    target: Arc<LivenessTarget>,
+    visible: Arc<AtomicBool>,
+}
 pub(crate) struct ShownSign {
     inputs: Box<SignInputs>,
     lift: oneshot::Receiver<Lift>,
+    visible: Arc<AtomicBool>,
 }
 impl WaitingSign {
     pub(crate) fn raise(inputs: Box<SignInputs>) -> (Self, ShownSign) {
         let (sender, lift) = oneshot::channel();
-        (Self(sender), ShownSign { inputs, lift })
+        let waiting = Self {
+            lift: sender,
+            target: Arc::clone(&inputs.target),
+            visible: Arc::default(),
+        };
+        let shown = ShownSign {
+            inputs,
+            lift,
+            visible: Arc::clone(&waiting.visible),
+        };
+        (waiting, shown)
+    }
+    pub(super) fn visibility_for(&self, target: &LivenessTarget) -> Option<Arc<AtomicBool>> {
+        (self.target.as_ref() == target).then(|| Arc::clone(&self.visible))
     }
     pub(crate) async fn clear(self) {
         let (tx, rx) = oneshot::channel();
-        if self.0.send(Lift::Clear(tx)).is_ok() {
+        if self.lift.send(Lift::Clear(tx)).is_ok() {
             drop(dekopon_concurrency::wait("progress.sign", rx).await);
         }
     }
 }
 impl ShownSign {
     pub(crate) async fn show(mut self, driver: Arc<dyn ChatDriver>) {
-        let calls = Calls::new(driver, self.inputs.transport);
+        let calls = Calls::new(driver, self.inputs.transport, self.visible);
         let mut light = Light::new(self.inputs.target, self.inputs.settings);
         light.open(&calls).await;
         loop {
@@ -83,7 +101,7 @@ impl ShownSign {
 }
 
 struct Light {
-    target: LivenessTarget,
+    target: Arc<LivenessTarget>,
     settings: LivenessSettings,
     status: Pace,
     typing: Pace,
@@ -94,7 +112,7 @@ struct Light {
     typing_at: Option<Instant>,
 }
 impl Light {
-    fn new(target: LivenessTarget, settings: LivenessSettings) -> Self {
+    fn new(target: Arc<LivenessTarget>, settings: LivenessSettings) -> Self {
         Self {
             target,
             settings,
@@ -109,13 +127,10 @@ impl Light {
     }
     async fn take_over(&mut self, calls: &Calls, sign: WaitingSign) {
         let (tx, rx) = oneshot::channel();
-        if sign.0.send(Lift::Take(tx)).is_ok()
+        if sign.lift.send(Lift::Take(tx)).is_ok()
             && let Ok(mut old) = dekopon_concurrency::wait("progress.sign", rx).await
         {
             if old.target == self.target && old.settings == self.settings {
-                if old.status_active {
-                    calls.visible.store(true, Ordering::Relaxed);
-                }
                 *self = old;
                 return;
             }
@@ -138,7 +153,7 @@ impl Light {
         self.status_at = calls.driver.status().map(|_| Instant::now());
         self.typing_at = calls.driver.typing().map(|_| Instant::now());
         if self.settings.working == WorkingReaction::On {
-            let target = self.target.clone();
+            let target = Arc::clone(&self.target);
             let mut reaction = Pace::new("reaction");
             tokio::join!(biased; Self::react(calls, &target, &mut reaction), self.renew(calls));
             self.reaction = reaction;
@@ -232,7 +247,7 @@ pub(super) async fn keep(
         }
         return;
     };
-    let mut light = Light::new(target.clone(), chat.inputs.settings);
+    let mut light = Light::new(Arc::new(target.clone()), chat.inputs.settings);
     match sign {
         Some(sign) => light.take_over(&chat.calls, sign).await,
         None => light.open(&chat.calls).await,

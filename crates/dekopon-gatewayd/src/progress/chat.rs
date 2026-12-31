@@ -85,8 +85,18 @@ pub(super) struct Chat {
 }
 impl Chat {
     pub fn new(inputs: ProgressInputs, counters: Arc<ProgressCounters>) -> Self {
+        let visible = inputs
+            .sign
+            .as_ref()
+            .zip(inputs.target.as_ref())
+            .and_then(|(sign, target)| sign.visibility_for(target))
+            .unwrap_or_default();
         Self {
-            calls: Calls::new(Arc::clone(&inputs.driver), inputs.transport.clone()),
+            calls: Calls::new(
+                Arc::clone(&inputs.driver),
+                inputs.transport.clone(),
+                visible,
+            ),
             inputs,
             counters,
             sealed: AtomicBool::new(false),
@@ -136,16 +146,20 @@ pub(super) struct Calls {
     pub(super) driver: Arc<dyn ChatDriver>,
     pub(super) transport: String,
     skipped: AtomicU32,
-    pub(super) visible: AtomicBool,
+    pub(super) visible: Arc<AtomicBool>,
 }
 
 impl Calls {
-    pub(super) fn new(driver: Arc<dyn ChatDriver>, transport: String) -> Self {
+    pub(super) fn new(
+        driver: Arc<dyn ChatDriver>,
+        transport: String,
+        visible: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             driver,
             transport,
             skipped: AtomicU32::new(0),
-            visible: AtomicBool::new(false),
+            visible,
         }
     }
 
