@@ -586,13 +586,15 @@ impl AssetText {
         Self(Capture::new(Arc::new(strategy)))
     }
 
-    pub fn finish(self, id: u64, readable: bool) -> (String, bool) {
+    pub fn finish(self, id: u64, readable: bool) -> Result<(String, bool), std::str::Utf8Error> {
         let capture = self.0;
-        if capture.bound.is_none() {
-            return (String::from_utf8_lossy(&capture.head).into_owned(), false);
-        }
+        let Some(bound) = capture.bound else {
+            return Ok((std::str::from_utf8(&capture.head)?.to_owned(), false));
+        };
         let path = format!("chat-asset:{id}");
-        let preview = capture.render(readable.then_some(&path));
+        let window = capture.window(bound);
+        window.check_utf8(&capture.head, &capture.tail)?;
+        let preview = window.render(readable.then_some(&path));
         let read = if readable {
             format!("read it with asset cat {path} | head or asset cat {path} | tail")
         } else {
@@ -603,7 +605,7 @@ impl AssetText {
             capture.total.bytes,
             capture.total.lines()
         );
-        (text, true)
+        Ok((text, true))
     }
 }
 
@@ -1090,6 +1092,16 @@ mod tests {
     use std::{io::Read as _, num::NonZeroUsize};
 
     const SPOOL_OVER: NonZeroUsize = NonZeroUsize::MIN.saturating_add(16 * 1024 - 1);
+
+    #[test]
+    fn asset_text_decodes_a_character_split_across_writes() {
+        use std::io::Write as _;
+
+        let mut text = super::AssetText::new(&Default::default());
+        text.write_all(b"caf\xc3").unwrap();
+        text.write_all(b"\xa9\n").unwrap();
+        assert_eq!(text.finish(1, false).unwrap(), ("café\n".into(), false));
+    }
 
     fn omitted(bytes: &[u8]) -> super::Counts {
         let mut counts = super::Counts::default();
