@@ -166,6 +166,19 @@ fn file_input_and_piping_both_streams_match_bash() {
 }
 
 #[test]
+fn later_redirects_leave_earlier_files_created_or_truncated_as_in_bash() {
+    for script in [
+        "echo stale > log; echo hello 2>log |& cat; cat log",
+        "echo stale > log; echo hello 2>log 2>&1 | cat; cat log",
+        "echo stale > a; echo new > a > b; cat a; cat b",
+        "echo hidden > created > /dev/null; cat created",
+        "echo new > a >> a; cat a",
+    ] {
+        compare_result(script, Diagnostics::Compare);
+    }
+}
+
+#[test]
 fn an_inner_pipeline_inherits_the_enclosing_redirect_as_in_bash() {
     let group = r#"{ printf 'x\ny\n' | while read l; do echo "p $l" >&2; echo "$l"; done; }"#;
     for script in [
