@@ -190,6 +190,7 @@ enum State {
         refill: u64,
         per: i128,
         scaled: i128,
+        spent_at: i128,
         at: i64,
     },
 }
@@ -207,6 +208,11 @@ pub enum Opening {
         per_ms: i128,
         short_token_ms: i128,
     },
+}
+
+pub(crate) enum OpeningAt {
+    AfterPruning(Option<i64>),
+    Reload,
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +259,7 @@ impl Meter {
                     refill: refill.0,
                     per,
                     scaled: i128::from(initial.0) * per,
+                    spent_at: 0,
                     at: since.0,
                 }
             }
@@ -312,6 +319,7 @@ impl Meter {
                     refill: refill.0,
                     per,
                     scaled: i128::from(capacity.0) * per - short,
+                    spent_at: 0,
                     at: at_ms.0,
                 };
                 Some(meter)
@@ -326,7 +334,7 @@ impl Meter {
         }
     }
 
-    pub(crate) fn opening(&self, after: Option<i64>) -> Option<Opening> {
+    pub(crate) fn opening(&self, boundary: OpeningAt) -> Option<Opening> {
         match &self.state {
             State::Fixed { .. } | State::Rolling { .. } => None,
             State::Session { length, open } => open.map(|(opened, _)| Opening::Session {
@@ -339,9 +347,19 @@ impl Meter {
                 scaled,
                 at,
                 refill,
+                spent_at,
             } => {
-                let next = after.unwrap_or(*at).max(*at);
-                let balance = credit_balance(*scaled, *at, next, *capacity, *refill, *per);
+                let (next, balance) = match boundary {
+                    OpeningAt::AfterPruning(after) => {
+                        let next = after.unwrap_or(*at).max(*at);
+                        (
+                            next,
+                            credit_balance(*scaled, *at, next, *capacity, *refill, *per),
+                        )
+                    }
+                    // Replay includes the opening millisecond, even for calls settled just before reload.
+                    OpeningAt::Reload => (*at, *scaled + *spent_at),
+                };
                 Some(Opening::Credit {
                     at_ms: UnixMillis(next),
                     per_ms: *per,
@@ -367,6 +385,7 @@ impl Meter {
                 refill,
                 per,
                 scaled,
+                spent_at,
                 at,
             },
             MeterSpec::Credit {
@@ -381,6 +400,9 @@ impl Meter {
             *scaled = balance + (i128::from(next.0) - i128::from(*capacity)) * *per;
             *capacity = next.0;
             *refill = rate.0;
+            if now != *at {
+                *spent_at = 0;
+            }
             *at = now;
             self.last_seen = now;
         }
@@ -451,6 +473,7 @@ impl Meter {
                 per,
                 scaled,
                 at,
+                ..
             } => {
                 let balance = credit_balance(*scaled, *at, now, *capacity, *refill, *per);
                 let need = i128::try_from(asked)
@@ -521,10 +544,16 @@ impl Meter {
                 refill,
                 per,
                 scaled,
+                spent_at,
                 at: since,
             } => {
-                *scaled = credit_balance(*scaled, *since, at, *capacity, *refill, *per)
-                    - i128::from(spent.0) * *per;
+                let debit = i128::from(spent.0) * *per;
+                *spent_at = if at == *since {
+                    *spent_at + debit
+                } else {
+                    debit
+                };
+                *scaled = credit_balance(*scaled, *since, at, *capacity, *refill, *per) - debit;
                 *since = at;
             }
         }
@@ -566,6 +595,7 @@ impl Meter {
                 per,
                 scaled,
                 at,
+                ..
             } => {
                 let balance = credit_balance(*scaled, *at, now, *capacity, *refill, *per);
                 i128::from(*capacity) - balance.div_euclid(*per)
