@@ -542,6 +542,32 @@ async fn only_a_preview_sent_to_the_model_marks_its_room_post_after_restart() {
     }
 }
 
+pub(super) fn quote_label<'a>(
+    prompt: &'a [(String, String)],
+    source: &str,
+    user: &str,
+    words: &str,
+) -> &'a str {
+    let prefix = format!("[gateway: {source} from ");
+    let mut labels = prompt
+        .iter()
+        .flat_map(|(_, text)| text.split(&prefix).skip(1))
+        .filter_map(|post| post.split_once(", not registered here]\n"))
+        .filter(|(_, body)| body.lines().next().unwrap().contains(words))
+        .map(|(label, _)| label);
+    let label = labels
+        .next()
+        .expect("a quoted post with this source and text");
+    assert!(labels.next().is_none());
+    assert!(!label.is_empty());
+    assert!(
+        !label
+            .to_ascii_lowercase()
+            .contains(&user.to_ascii_lowercase())
+    );
+    label
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
@@ -613,11 +639,11 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
     };
     second.message_id = MessageId::Follow(second_id.into(), invitation);
     let stranger_id = "1700000000.000004";
-    let mut stranger = room_message("u3", stranger_id, stranger_id, "Jetty");
+    let mut stranger = room_message("U0NeMi", stranger_id, stranger_id, "Jetty");
     stranger.text.push_str("\nPRIVATE-PREVIEW");
     stranger.slack_room_text = Some(crate::transport::SlackRoomText::WithPreview("Jetty".into()));
     stranger.assets = vec![pending("PRIVATE-FILE", "text/plain", 10)];
-    let quoted = "[gateway: untagged room post from u3, not registered here]\n\"Jetty\"";
+    let quoted = "[gateway: untagged room post from Visitor-d556c0ab38636dd2, not registered here]\n\"Jetty\"";
     stranger.message_id = MessageId::Follow(stranger_id.into(), invitation);
     let third = room_message(
         "u4",
@@ -778,6 +804,10 @@ async fn a_slack_room_journals_ordered_mapped_text_across_roots_and_grants() {
             }
             1 => assert_eq!(items.len(), 1, "silent turn contains only the question"),
             2 => {
+                assert_eq!(
+                    header["grant"],
+                    json!(crate::memory::record::GrantDigest::of(&[]))
+                );
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0]["user"]["text"], quoted);
                 assert!(prompt.find("silent room message") < prompt.find(quoted));
@@ -1062,6 +1092,7 @@ async fn verify_invited_private_thread_audience(mode: crate::config::memory::Jou
             mapped("alice", "cli-probe.upper"),
             super::follow_dispatch::unmapped(),
             super::follow_dispatch::denied(),
+            super::follow_dispatch::unmapped(),
             mapped("bob", "cli-probe.reverse"),
             mapped("bob", "cli-probe.reverse"),
         ],
@@ -1081,13 +1112,15 @@ async fn verify_invited_private_thread_audience(mode: crate::config::memory::Jou
     let driver = Arc::new(RoomDriver::default());
     for (sender, id, root) in [
         ("u1", "1700000000.000001", "1700000000.000001"),
-        ("u3", "1700000000.000002", "1700000000.000001"),
+        ("U0NeMi", "1700000000.000002", "1700000000.000001"),
         ("u4", "1700000000.000003", "1700000000.000001"),
-        ("u2", "1700000000.000004", "1700000000.000004"),
-        ("u2", "1700000000.000005", "1700000000.000001"),
+        ("U0NeMi", "1700000000.000004", "1700000000.000004"),
+        ("u2", "1700000000.000005", "1700000000.000004"),
+        ("u2", "1700000000.000006", "1700000000.000001"),
     ] {
         let text = match sender {
-            "u3" => "Private ferry time",
+            "U0NeMi" if root == ROOT => "Private ferry time",
+            "U0NeMi" => "Neighbor ferry time",
             "u4" => "Mapped but denied",
             _ => "question",
         };
@@ -1108,11 +1141,20 @@ async fn verify_invited_private_thread_audience(mode: crate::config::memory::Jou
     let sibling = joined(&models.prompt(2));
     assert!(!sibling.contains("Private ferry time") && !sibling.contains("Mapped but denied"));
     let same = joined(&models.prompt(3));
-    assert!(
-        same.contains(
-            "[gateway: tagged room post from u3, not registered here]\n\"Private ferry time\""
+    assert!(!same.contains("Neighbor ferry time"));
+    assert_ne!(
+        quote_label(
+            &models.prompt(2),
+            "tagged room post",
+            "U0NeMi",
+            "Neighbor ferry time"
         ),
-        "{same}"
+        quote_label(
+            &models.prompt(3),
+            "tagged room post",
+            "U0NeMi",
+            "Private ferry time"
+        )
     );
     assert!(
         same.contains("[gateway: authenticated participant: bob]\nMapped but denied"),
@@ -3722,9 +3764,14 @@ async fn an_unregistered_group_row_lands_and_dedupes_in_its_own_thread_stem() {
         let id = "1700000000.000003";
         let (first, second) = ("1700000000.000001", "1700000000.000002");
         let driver = Arc::new(RoomDriver::default());
-        let quoted = "[gateway: room post from u3, not registered here]\n\"09:20\\n\\\"west\\\"\"\n[message truncated by the gateway]";
+        let quote = |speaker: &str| {
+            format!(
+                "[gateway: room post from {speaker}, not registered here]\n\"09:20\\n\\\"west\\\"\"\n[message truncated by the gateway]"
+            )
+        };
+        let pooled = quote("Visitor-22f9a06010eef347");
         route.memory_knobs.as_mut().unwrap().capture_max_item_bytes =
-            quoted.len().try_into().unwrap();
+            pooled.len().try_into().unwrap();
         for (attempt, root) in [first, first, second].into_iter().enumerate() {
             let runner = journaled_runner(
                 broker.clone(),
@@ -3754,7 +3801,7 @@ async fn an_unregistered_group_row_lands_and_dedupes_in_its_own_thread_stem() {
         }
         assert!(driver.0.lock().is_empty());
         let msg = room_message("u3", id, first, "");
-        let rows = |root| {
+        let rows = |root, quoted: &str| {
             let path = journal
                 .path()
                 .join(room_stem(&route, &msg, root))
@@ -3771,15 +3818,47 @@ async fn an_unregistered_group_row_lands_and_dedupes_in_its_own_thread_stem() {
         };
         match level {
             MemoryLevel::Thread => {
-                assert_eq!(rows(Some(first)), 1);
-                assert_eq!(rows(Some(second)), 1);
-                assert_eq!(rows(None), 0);
+                assert_eq!(rows(Some(first), &quote("Visitor-7557d9b2f5cbcaa5")), 1);
+                assert_eq!(rows(Some(second), &quote("Visitor-4c40b1fee157420c")), 1);
+                assert_eq!(rows(None, &pooled), 0);
             }
             MemoryLevel::Channel => {
-                assert_eq!(rows(None), 1);
-                assert_eq!(rows(Some(first)), 0);
+                assert_eq!(rows(None, &pooled), 1);
+                assert_eq!(rows(Some(first), &pooled), 0);
             }
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn group_speaker_labels_cross_roots_only_in_the_same_pooled_history() {
+    for level in [MemoryLevel::Thread, MemoryLevel::Channel] {
+        let cases = [
+            ("groom", ROOT, "Pier one"),
+            ("groom", "1700000000.000002", "Pier two"),
+            ("gother", ROOT, "Pier three"),
+        ];
+        let room = SharedRoom::new(
+            level_route(level),
+            cases
+                .iter()
+                .flat_map(|_| [plain_response(super::follow_dispatch::unmapped()), alice()])
+                .collect(),
+            cases.iter().map(|_| answer("ok")).collect(),
+        )
+        .await;
+        let mut labels = Vec::new();
+        for (index, (channel, root, words)) in cases.into_iter().enumerate() {
+            let post = said("U0NeMi", root, root, words);
+            room.turn(in_group(post, channel)).await;
+            let id = format!("1700000000.00001{index}");
+            room.turn(in_group(said("u1", &id, root, "Which pier?"), channel))
+                .await;
+            let prompt = room.models.prompt(index);
+            labels.push(quote_label(&prompt, "room post", "U0NeMi", words).to_owned());
+        }
+        assert_eq!(labels[0] == labels[1], level == MemoryLevel::Channel);
+        assert_ne!(labels[0], labels[2]);
     }
 }
 

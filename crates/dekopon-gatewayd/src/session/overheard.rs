@@ -939,6 +939,7 @@ impl Listening {
             Introduction::Unregistered => {
                 let prefix = message.tracking.time_line(String::new());
                 let text = slack_history::unregistered(
+                    &self.route,
                     &message,
                     Shown::MAX_BYTES.saturating_sub(prefix.len()),
                 );
@@ -946,7 +947,7 @@ impl Listening {
                 let kept = if text.len() <= cap {
                     text.clone()
                 } else {
-                    slack_history::unregistered(&message, cap)
+                    slack_history::unregistered(&self.route, &message, cap)
                 };
                 (text, Some((kept, false)))
             }

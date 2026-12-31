@@ -43,8 +43,9 @@ pub(super) fn source(message: &InboundMessage) -> Option<RoomMessage> {
     })
 }
 
-pub(super) fn unregistered(message: &InboundMessage, cap: usize) -> String {
+pub(super) fn unregistered(route: &BoundRoute, message: &InboundMessage, cap: usize) -> String {
     use crate::transport::{INBOUND_TRUNCATION, SlackRoomText};
+    use sha2::{Digest, Sha256};
     let source = match message.message_id {
         MessageId::Follow(..) | MessageId::Untagged(_) => "untagged room post",
         MessageId::QuestionAnswer(_) => "room answer",
@@ -61,9 +62,11 @@ pub(super) fn unregistered(message: &InboundMessage, cap: usize) -> String {
         | MessageId::Resumed(_) => return String::new(),
     };
     let cap = cap.min(Shown::MAX_BYTES);
-    let speaker = message.subject.name().id();
+    let room = route.session_key(&message.conversation);
+    let digest = Sha256::digest(format!("{room}/{}", message.subject.name()));
     let mut post = format!(
-        "[gateway: {source} from {speaker}{}\n",
+        "[gateway: {source} from Visitor-{}{}\n",
+        dekopon_core::hex(&digest[..8]),
         RoomMessage::UNREGISTERED
     );
     let (text, files) = match &message.slack_room_text {
@@ -373,7 +376,7 @@ async fn record_message(
             };
             attributed_prompt(Some(participant), authored)
         }
-        None => unregistered(message, cap),
+        None => unregistered(route, message, cap),
     };
     let stem = key
         .slack_room(route.session_thread(&message.conversation))
@@ -888,14 +891,15 @@ mod tests {
     #[test]
     fn every_capture_cut_keeps_a_complete_room_quote_or_no_words() {
         let words = "09:20\n\"west\"\\\u{1}🛳 and the rest of the ship's log";
+        let route = crate::tests::journal_route();
         let mut post = crate::tests::group_turn("u3", "1");
         post.slack_room_text = Some(crate::transport::SlackRoomText::Authored(words.into()));
         post.assets.clear();
-        let header = "[gateway: room post from u3, not registered here]\n";
+        let header = "[gateway: room post from Visitor-ac3fb14df2a11fba, not registered here]\n";
         let warning = "\n[message truncated by the gateway]";
         let whole = format!("{header}{}", serde_json::json!(words));
         for cap in 0..whole.len() {
-            let shown = unregistered(&post, cap);
+            let shown = unregistered(&route, &post, cap);
             assert!(shown.len() <= cap);
             if cap < header.len() + 2 + warning.len() {
                 assert!(shown.is_empty());
@@ -915,7 +919,7 @@ mod tests {
                 assert!(shown.len() + serde_json::json!(next).to_string().len() - 2 > cap);
             }
         }
-        assert_eq!(unregistered(&post, whole.len()), whole);
+        assert_eq!(unregistered(&route, &post, whole.len()), whole);
     }
 
     #[test]
