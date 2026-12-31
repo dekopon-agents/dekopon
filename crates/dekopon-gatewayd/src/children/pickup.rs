@@ -23,7 +23,7 @@ use dekopon_shell::{CapabilityInvoker as _, JobRefusal};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AnswerBy, ChildRefusal, ParentCall, Refused, Subagent, Task, failed, prompt,
+    AnswerBy, ChildRefusal, HelperModel, ParentCall, Refused, Subagent, Task, failed, prompt,
     subagent::CancelledBy,
 };
 use crate::{
@@ -466,6 +466,7 @@ pub(crate) enum Destination {
     AccessChanged,
     Live(Arc<Spawn>, StateOwner),
     Ended(Arc<Spawn>),
+    Unmounted(String),
     Changed(String),
 }
 
@@ -785,11 +786,15 @@ impl Histories {
             return Some(Destination::AccessChanged);
         }
         let model = &record.identity.spawn.model;
-        if !parent.origin.route.mounted.get(model).is_some_and(|config| {
-            fingerprint(config).inspect_err(|error| {
-                dekopon_core::warn_event!(event: "helper_model_unavailable", class: "configuration", error: error);
-            }).is_ok_and(|key| key == record.identity.spawn.configuration)
-        }) {
+        let config = match parent.origin.helper_model(model) {
+            HelperModel::Mounted(config) => config,
+            HelperModel::Unmounted => return Some(Destination::Unmounted(model.clone())),
+            HelperModel::Unknown => return Some(Destination::Changed(model.clone())),
+        };
+        let configuration = fingerprint(config).inspect_err(|error| {
+            dekopon_core::warn_event!(event: "helper_model_unavailable", class: "configuration", error: error);
+        });
+        if !configuration.is_ok_and(|key| key == record.identity.spawn.configuration) {
             return Some(Destination::Changed(model.clone()));
         }
         let spawn = Arc::clone(&record.identity.spawn);

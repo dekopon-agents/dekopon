@@ -78,7 +78,7 @@ impl<'a> Ending<'a> {
             Err(ChildRefusal::RunningForOther(_)) => Self::Refused("running-for-other"),
             Err(ChildRefusal::Finishing) => Self::Refused("finishing"),
             Err(ChildRefusal::AccessChanged) => Self::Refused("access-changed"),
-            Err(ChildRefusal::UnmountedModel) => Self::Refused("unmounted-model"),
+            Err(ChildRefusal::UnmountedModel) => Self::Refused(super::UNMOUNTED_MODEL),
             Err(ChildRefusal::UnknownModel) => Self::Refused("unknown-model"),
             Err(ChildRefusal::UnbudgetedModel) => Self::Refused("unbudgeted-model"),
             Err(ChildRefusal::Busy) => Self::Busy,
