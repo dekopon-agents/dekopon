@@ -593,22 +593,24 @@ impl Wake {
                     until,
                     ..
                 } => {
-                    let watch = WatchRow {
+                    let watch = |until_ms| WatchRow {
                         script: probe.script.clone(),
                         prev: probe.prev.text().to_owned(),
                         every_ms: u64::try_from(every.as_millis()).unwrap_or(u64::MAX),
-                        until_ms: millis(*until),
+                        until_ms,
                         post: probe.post,
                     };
                     match probe.purpose {
                         WatchPurpose::Ordinary => {
+                            let until_ms = ceil_millis(*until);
+                            next_at_ms = ceil_millis(self.next_at);
+                            // Rounding a timeout into a final check could post a late finding.
                             if self.next_at > *until {
-                                // Rounding down must not turn a timeout into a final check.
-                                next_at_ms = next_at_ms.max(watch.until_ms.saturating_add(1));
+                                next_at_ms = next_at_ms.max(until_ms.saturating_add(1));
                             }
-                            WakeRowKind::Watch(watch)
+                            WakeRowKind::Watch(watch(until_ms))
                         }
-                        WatchPurpose::Digest => WakeRowKind::Digest(watch),
+                        WatchPurpose::Digest => WakeRowKind::Digest(watch(millis(*until))),
                     }
                 }
             },
@@ -2386,17 +2388,7 @@ impl WakeStore {
                                 }
                                 WatchPurpose::Ordinary => {
                                     *lease = WatchLease::Running { due };
-                                    // Timer jitter must not cost a watch its last whole-second slot.
-                                    let next = if now < due + Duration::from_secs(1) {
-                                        due + *every
-                                    } else {
-                                        now + *every
-                                    };
-                                    let earliest = now + self.bounds.min_interval;
-                                    if next <= *until && next < earliest {
-                                        wake.retry_at = Some(earliest);
-                                    }
-                                    next
+                                    now + *every
                                 }
                             };
                             ticks.push(Tick {
@@ -2804,6 +2796,11 @@ fn changes(before: &[Wake], after: &[Wake]) -> Vec<(ConversationKey, Change)> {
         }
     }
     changes
+}
+
+fn ceil_millis(time: SystemTime) -> u64 {
+    let ms = millis(time);
+    ms.saturating_add(u64::from(at(ms) < time))
 }
 
 fn at(millis: u64) -> SystemTime {

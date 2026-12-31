@@ -729,12 +729,14 @@ fn checks_recipe_waits_on_pending_fires_with_one_word_and_stops_on_errors() {
 #[test]
 fn a_watch_gives_up_with_the_last_output_when_no_more_checks_fit() {
     let minute = |n: u64| Duration::from_secs(n * 60);
-    let start = crate::store::CameDue::at(SystemTime::now()).time();
+    let rounding = Duration::from_micros(1);
+    let start = crate::store::CameDue::at(SystemTime::now()).time() - rounding;
     for (first, end, post, reopen, cancel) in [
         (minute(10), 15, false, false, false),
         (minute(10), 15, true, true, false),
+        (minute(10) + Duration::from_millis(4), 20, true, true, false),
         (minute(11), 20, true, true, false),
-        (minute(15) + Duration::from_micros(1), 25, true, true, false),
+        (minute(15) + rounding, 25, true, true, false),
         (minute(10), 15, false, false, true),
     ] {
         let directory = temporary();
@@ -755,7 +757,7 @@ fn a_watch_gives_up_with_the_last_output_when_no_more_checks_fit() {
         assert_eq!(store.next_at(), Some(start + minute(10)));
         let checked = start + first;
         let tick = store.take_due(checked).unwrap().ticks.remove(0);
-        let deadline = start + minute(end);
+        let mut deadline = start + minute(end);
         assert!(matches!(
             store.list(anchor().subject(), checked).as_slice(),
             [ListedWake::Ahead(summary)] if summary.due_at == deadline
@@ -770,6 +772,7 @@ fn a_watch_gives_up_with_the_last_output_when_no_more_checks_fit() {
         if reopen {
             drop(store);
             store = wake_store(directory.path());
+            deadline += rounding;
         }
         assert_eq!(store.next_at(), Some(deadline));
         assert!(matches!(
@@ -836,56 +839,63 @@ fn a_skipped_final_check_can_post_on_retry_after_the_deadline() {
 }
 
 #[test]
-fn timer_lag_keeps_the_final_check_on_a_dividing_interval() {
+fn a_check_due_exactly_at_the_deadline_can_still_post() {
     let directory = temporary();
     let store = wake_store(directory.path());
     let start = crate::store::CameDue::at(SystemTime::now()).time();
     let every = Duration::from_secs(600);
-    posting_watch(&store, start, every, every * 3);
-    for n in 1..=2 {
-        let due = start + every * n;
-        assert_eq!(store.next_at(), Some(due));
-        let checked = due + Duration::from_millis(4);
+    posting_watch(&store, start, every, every * 2);
+    let first = start + every;
+    let tick = store.take_due(first).unwrap().ticks.remove(0);
+    let waiting = Verdict::Wait {
+        output: "still compiling".into(),
+    };
+    assert!(matches!(
+        tick.resolve(&store, waiting, first + Duration::from_secs(1))
+            .unwrap(),
+        Resolved::Rearmed
+    ));
+    drop(store);
+    let store = wake_store(directory.path());
+    let deadline = start + every * 2;
+    assert_eq!(store.next_at(), Some(deadline));
+    let tick = store.take_due(deadline).unwrap().ticks.remove(0);
+    assert_eq!(tick.due(), deadline);
+    assert_final_post(&store, tick, deadline);
+}
+
+#[test]
+fn a_reopened_watch_counts_the_full_interval_from_the_last_start() {
+    let mut bounds = wake_bounds(Duration::from_secs(90 * 60));
+    bounds.min_interval = Duration::from_secs(6 * 60);
+    let start = crate::store::CameDue::at(SystemTime::now()).time();
+    let every = bounds.min_interval;
+    for (lag_us, early_ms, next_ms) in [(4000, 1, 4), (4001, 4, 5)] {
+        let directory = temporary();
+        let store = restored_wakes(directory.path(), bounds);
+        posting_watch(&store, start, every, bounds.max_horizon);
+        let checked = start + every + Duration::from_micros(lag_us);
         let tick = store.take_due(checked).unwrap().ticks.remove(0);
         let waiting = Verdict::Wait {
             output: "still compiling".into(),
         };
         assert!(matches!(
-            tick.resolve(&store, waiting, checked).unwrap(),
+            tick.resolve(&store, waiting, checked + Duration::from_secs(1))
+                .unwrap(),
             Resolved::Rearmed
         ));
+        assert_eq!(store.next_at(), Some(checked + every));
+        drop(store);
+        let store = restored_wakes(directory.path(), bounds);
+        let early = store
+            .take_due(start + every * 2 + Duration::from_millis(early_ms))
+            .unwrap();
+        assert!(early.ticks.is_empty() && early.fired.is_empty());
+        let next = start + every * 2 + Duration::from_millis(next_ms);
+        assert_eq!(store.next_at(), Some(next));
+        let tick = store.take_due(next).unwrap().ticks.remove(0);
+        assert_eq!(tick.due(), next);
     }
-    drop(store);
-    let store = wake_store(directory.path());
-    let deadline = start + every * 3;
-    assert_eq!(store.next_at(), Some(deadline));
-    let checked = deadline + Duration::from_millis(5);
-    let tick = store.take_due(checked).unwrap().ticks.remove(0);
-    assert_eq!(tick.due(), deadline);
-    assert_final_post(&store, tick, checked);
-}
-
-#[test]
-fn timer_lag_never_shortens_the_minimum_check_interval() {
-    let directory = temporary();
-    let store = wake_store(directory.path());
-    let start = SystemTime::now();
-    let every = store.bounds().min_interval;
-    posting_watch(&store, start, every, every * 2);
-    let checked = start + every + Duration::from_millis(4);
-    let tick = store.take_due(checked).unwrap().ticks.remove(0);
-    let waiting = Verdict::Wait {
-        output: "still compiling".into(),
-    };
-    assert!(matches!(
-        tick.resolve(&store, waiting, checked).unwrap(),
-        Resolved::Rearmed
-    ));
-    let early = store.take_due(start + every * 2).unwrap();
-    assert!(early.ticks.is_empty() && early.fired.is_empty());
-    let next = checked + every;
-    let tick = store.take_due(next).unwrap().ticks.remove(0);
-    assert_final_post(&store, tick, next);
 }
 
 fn assert_final_post(store: &WakeStore, tick: crate::wake::Tick, checked: SystemTime) {
