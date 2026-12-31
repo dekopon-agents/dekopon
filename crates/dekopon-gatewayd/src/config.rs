@@ -241,8 +241,6 @@ pub struct GatewaydConfig {
     #[serde(default)]
     pub private_prompt_overrides: bool,
     #[serde(default, deserialize_with = "unique_map")]
-    pub private_thread_models: BTreeMap<AgentId, Vec<String>>,
-    #[serde(default, deserialize_with = "unique_map")]
     pub listen_models: BTreeMap<AgentId, String>,
     #[serde(default)]
     pub broker: BrokerConfig,
@@ -1380,7 +1378,12 @@ const MERGE_RULES: MergeRules = MergeRules {
     concatenated: &["transports"],
 };
 
-fn require_route_map(mapping: &serde_yaml::Mapping) -> Result<(), serde_yaml::Error> {
+fn check_route_shape(mapping: &serde_yaml::Mapping) -> Result<(), serde_yaml::Error> {
+    if mapping.contains_key("privateThreadModels") {
+        return Err(serde::de::Error::custom(
+            "privateThreadModels was removed. Move each list to menu on the matching Slack folders, e.g. routes: {/slack/dev: {agent: reviewer, menu: [local-qwen]}}",
+        ));
+    }
     if mapping
         .get("routes")
         .is_some_and(|value| !value.is_mapping())
@@ -1422,7 +1425,7 @@ fn load_fragments(
                 continue;
             }
         };
-        if let Err(source) = require_route_map(&mapping) {
+        if let Err(source) = check_route_shape(&mapping) {
             refusals.push(ConfigError::DecodeFragment {
                 path: path.clone(),
                 source,
@@ -1512,7 +1515,7 @@ fn decode_from(path: Option<&Path>, document: &[u8]) -> Result<GatewaydConfig, C
     };
     let mapping = serde_yaml::from_slice::<serde_yaml::Mapping>(document);
     if let Ok(mapping) = &mapping {
-        require_route_map(mapping).map_err(decode_error)?;
+        check_route_shape(mapping).map_err(decode_error)?;
     }
     // Keep typed diagnostics first, then catch duplicate keys that BTreeMap accepts but the serving digest refuses.
     let config = serde_yaml::from_slice(document).map_err(decode_error)?;
@@ -1617,7 +1620,6 @@ impl GatewaySources {
             ("toolOutput", "routes"),
             ("systemInstructions", "routes"),
             ("privatePromptOverrides", "routes"),
-            ("privateThreadModels", "routes"),
             ("listenModels", "routes"),
             ("stopWords", "stopWords"),
             ("catalogPath", "catalog"),
@@ -1804,7 +1806,7 @@ fn private_prompt_and_thread_model_settings_reload_without_a_restart() {
     let enabled = snapshot("systemInstructions: Shared.\nprivatePromptOverrides: true");
     let disabled = snapshot("systemInstructions: Shared.\nprivatePromptOverrides: false");
     let choices =
-        snapshot("systemInstructions: Shared.\nprivateThreadModels: {reviewer: [alternate]}");
+        snapshot("systemInstructions: Shared.\nroutes: {/slack/dev: {menu: [alternate]}}");
     let listening = snapshot("systemInstructions: Shared.\nlistenModels: {reviewer: ears}");
     let reworded = snapshot("systemInstructions: Batch commands.");
     for (before, after) in [
@@ -2325,6 +2327,14 @@ fn resolve_with_service(
             Err(source) => problems.push(FolderProblem::Path { path: name, source }.into()),
         }
     }
+    let mut triggers = BTreeMap::new();
+    for (path, own) in &mut written {
+        if let Some(trigger) =
+            folders::review(path, own, &model_names, &mut problems, &mut warnings)
+        {
+            triggers.insert(path.clone(), trigger);
+        }
+    }
     let chat_ids = match ChatIds::read(written.iter().map(|(path, f)| (path, f.id.as_deref()))) {
         Ok(ids) => ids,
         Err(errors) => {
@@ -2390,28 +2400,6 @@ fn resolve_with_service(
     }
     let stored = config.sessions.memory.path.is_some();
     let memory_settings = resolve_settings(&config.sessions.memory, &agent_ids);
-    for (agent, names) in &config.private_thread_models {
-        if !agent_ids.contains(agent) {
-            problems.push(ConfigProblem::UnknownThreadModelAgent {
-                agent: agent.clone(),
-            });
-        }
-        let mut seen = BTreeSet::new();
-        for model in names {
-            if !seen.insert(model) {
-                problems.push(ConfigProblem::DuplicateThreadModel {
-                    agent: agent.clone(),
-                    model: model.clone(),
-                });
-            }
-            if !model_names.contains(model) {
-                problems.push(ConfigProblem::UnknownThreadModel {
-                    agent: agent.clone(),
-                    model: model.clone(),
-                });
-            }
-        }
-    }
     for (agent, name) in &config.listen_models {
         if !agent_ids.contains(agent) {
             problems.push(ConfigProblem::UnknownListenAgent {
@@ -2439,17 +2427,11 @@ fn resolve_with_service(
         });
     }
     let strategies = config.tool_output.resolve(&mut problems);
-    let mut triggers = BTreeMap::new();
     let mut outputs = BTreeMap::new();
     let mut routes = Vec::new();
     for (path, mut route) in effective {
         let own = &written[&path];
         let sources = &origins[&path];
-        if let Some(trigger) =
-            folders::review(&path, own, &model_names, &mut problems, &mut warnings)
-        {
-            triggers.insert(path.clone(), trigger);
-        }
         let github_route = path.service() == Some(ChatTransportKind::Github);
         let mut memory = route.memory;
         let one_shot = github_route || memory.mode == Some(MemoryMode::OneShot);
@@ -2571,11 +2553,9 @@ fn resolve_with_service(
                     .map_or(DEFAULT_FORGET_AFTER, Duration::from_millis),
             })
         };
-        let thread_models = config
-            .private_thread_models
-            .get(&agent)
+        let thread_models = route
+            .menu
             .filter(|_| slack && path.holds(ConversationKind::DirectMessage))
-            .cloned()
             .unwrap_or_default();
         routes.push(ResolvedRoute {
             tool_output,
@@ -3179,12 +3159,6 @@ pub enum ConfigProblem {
     InvalidWhatsappCallback { name: String },
     #[error("WhatsApp transport {name:?} must pin a Graph API version such as v23.0")]
     InvalidWhatsappGraphVersion { name: String },
-    #[error("privateThreadModels names unrouted agent {agent}")]
-    UnknownThreadModelAgent { agent: AgentId },
-    #[error("privateThreadModels.{agent} repeats model {model:?}")]
-    DuplicateThreadModel { agent: AgentId, model: String },
-    #[error("privateThreadModels.{agent} names unknown model {model:?}")]
-    UnknownThreadModel { agent: AgentId, model: String },
     #[error("listenModels names unrouted agent {agent}")]
     UnknownListenAgent { agent: AgentId },
     #[error("listenModels.{agent} names unknown model {model:?}")]
@@ -4760,32 +4734,25 @@ routes:
     }
 
     #[test]
-    fn private_thread_models_refuse_duplicate_agent_keys() {
+    fn unknown_menu_models_are_reported_together_at_their_sources() {
+        use super::{ConfigProblem::Folder, FolderProblem::UnknownModel};
         let document = format!(
-            "{PREAMBLE}{}privateThreadModels: {{reviewer: [m], reviewer: [sol]}}",
-            failover_document(&["model: m"])
-        );
-        assert!(matches!(
-            super::decode(document.as_bytes()),
-            Err(ConfigError::Decode { .. })
-        ));
-    }
-
-    #[test]
-    fn private_thread_models_report_all_invalid_agents_and_choices() {
-        use super::ConfigProblem;
-        let mut document = failover_document(&["model: m"]);
-        document.push_str(
-            "privateThreadModels: {reviewer: [sol, sol, unknown, direct], writer: [m]}\n",
+            "{FAILOVER_MODELS}  /: {{menu: [missing, absent]}}\n  /fauxlack/dev: {{agent: reviewer, model: m}}\n  /fauxlack/dev/dm: {{menu: [sol, other]}}"
         );
         let Err(ConfigError::Invalid { problems, .. }) = resolved(&document) else {
-            panic!("expected invalid thread models");
+            panic!("expected invalid menu models");
         };
-        assert!(matches!(problems.as_slice(), [
-            ConfigProblem::DuplicateThreadModel {model: duplicate, ..},
-            ConfigProblem::UnknownThreadModel {model: missing, ..},
-            ConfigProblem::UnknownThreadModelAgent {agent},
-        ] if duplicate == "sol" && missing == "unknown" && agent.as_str() == "writer"));
+        let expected = [
+            ("/", "missing"),
+            ("/", "absent"),
+            ("/fauxlack/dev/dm", "other"),
+        ];
+        assert_eq!(problems.len(), expected.len(), "{problems:?}");
+        for (path, name) in expected {
+            assert!(problems.iter().any(|problem| matches!(problem,
+                Folder(UnknownModel {folder, model}) if folder.to_string() == path && model == name
+            )));
+        }
     }
 
     #[test]

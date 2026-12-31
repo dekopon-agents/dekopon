@@ -752,10 +752,15 @@ fn check_shows_inherited_values_and_their_sources_in_both_formats() {
     let mut config: serde_json::Value = serde_yaml::from_str(&read("gatewayd.yaml")).unwrap();
     let agent = config["routes"]["/slack/workspace-slack/dm"]["agent"].take();
     let folder = "/slack/workspace-slack/dm";
+    let connection = "/slack/workspace-slack";
+    let cleared = "/slack/workspace-slack/dm/cleared";
+    config["models"]["fast"] = config["models"]["local-reasoning"].clone();
+    config["models"]["fast"]["classes"] = json!([]);
     config["routes"] = json!({
         "/": {"agent":agent,"limits":{"maxSteps":42},"githubEvents":["pull_request"]},
-        "/slack/workspace-slack": {"id":"ignored"},
-        (folder): {"limits":{"maxDurationMs":9000}}
+        (connection): {"id":"ignored","menu":["local-reasoning","fast","local-reasoning","local-reasoning"]},
+        (folder): {"limits":{"maxDurationMs":9000}},
+        (cleared): {"id":"uclear","menu":[]}
     });
     write_gateway_fixture(&path, &config.to_string());
     let json = gateway_check(&path, None);
@@ -768,8 +773,17 @@ fn check_shows_inherited_values_and_their_sources_in_both_formats() {
         .map(|w| w.as_str().unwrap())
         .filter(|w| w.starts_with('/'))
         .collect::<Vec<_>>();
-    assert_eq!(warnings.len(), 1, "{report}");
-    assert!(warnings[0].starts_with("/slack/workspace-slack sets id"));
+    assert_eq!(warnings.len(), 2, "{report}");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with("/slack/workspace-slack sets id"))
+    );
+    assert!(
+        warnings.iter().any(
+            |w| w.starts_with("/slack/workspace-slack: menu repeats model \"local-reasoning\"")
+        )
+    );
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_dekopon-gatewayd"))
         .arg("check")
         .arg(&path)
@@ -778,9 +792,16 @@ fn check_shows_inherited_values_and_their_sources_in_both_formats() {
         .unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    for (key, value, source) in [
-        ("limits.maxSteps", 42, "/"),
-        ("limits.maxDurationMs", 9000, folder),
+    for (folder, key, value, source) in [
+        (folder, "limits.maxSteps", json!(42), "/"),
+        (folder, "limits.maxDurationMs", json!(9000), folder),
+        (
+            folder,
+            "menu",
+            json!(["fast", "local-reasoning"]),
+            connection,
+        ),
+        (cleared, "menu", json!([]), cleared),
     ] {
         assert!(report["settings"].as_array().unwrap().contains(&json!({
             "folder":folder,"key":key,"value":value,"setBy":source

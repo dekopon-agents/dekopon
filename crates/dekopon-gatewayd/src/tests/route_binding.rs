@@ -90,7 +90,13 @@ async fn only_slack_dm_routes_bind_private_thread_models() {
     let mut config = document(root.path());
     config["models"]["alternate"] = config["models"]["local-qwen"].clone();
     config["routes"]["/fauxlack/dev/dm"]["model"] = json!("local-qwen");
-    config["privateThreadModels"] = json!({"reviewer":["alternate"]});
+    config["routes"]["/fauxlack/dev/dm"]["menu"] = json!(["alternate"]);
+    let other = RoutingTable::bind(
+        &resolved(root.path(), &config).await,
+        &catalog(true, Some("reasoning")),
+    )
+    .unwrap();
+    assert!(other.first_route().thread_models.is_empty());
     let table = |kind| {
         let mut config = config.clone();
         let root = root.path();
@@ -109,6 +115,7 @@ async fn only_slack_dm_routes_bind_private_thread_models() {
         }
     };
     let shared = table("channel").await;
+    assert!(table("group").await.first_route().thread_models.is_empty());
     let private = table("dm").await;
     assert_eq!(private.first_route().model.name(), "local-qwen");
     assert_eq!(private.bound_models().len(), 2);
