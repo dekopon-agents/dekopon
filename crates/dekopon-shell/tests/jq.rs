@@ -365,6 +365,40 @@ fn empty_updates_resolve_slice_indices_before_removing_rows() {
 }
 
 #[test]
+fn removing_a_whole_slice_keeps_updates_on_the_original_rows_like_jq_1_7() {
+    for (source, expected) in [
+        ("(.[2],.[:1]) |= empty", json!([2, 4])),
+        ("(.[:1],.[2]) |= empty", json!([2, 4])),
+        ("(.[:0],.[2]) |= empty", json!([1, 2, 4])),
+        ("(.[-3:-1],.[3]) |= empty", json!([1])),
+        (
+            r#"(.[:1],.[2]) |= if type == "array" then empty else . * 10 end"#,
+            json!([2, 30, 4]),
+        ),
+        (
+            r#"(.[:1],.[2]) |= if type == "array" then empty else null end"#,
+            json!([2, null, 4]),
+        ),
+        (
+            r#"try ((.[:1],.[2],.[1]) |= if type == "array" then empty else error(tostring) end) catch ."#,
+            json!("3"),
+        ),
+    ] {
+        assert_filter(source, json!([1, 2, 3, 4]), expected);
+    }
+    assert_filter(
+        "(.[:1],(.[]|select(.==4))) |= empty",
+        json!([1, 2, 3, 4, 5]),
+        json!([2, 3, 5]),
+    );
+    assert_filter(
+        "(.rows[:1],.rows[2]) |= empty",
+        json!({"rows":[1,2,3,4]}),
+        json!({"rows":[2,4]}),
+    );
+}
+
+#[test]
 fn overlapping_slices_remove_each_underlying_slot_once() {
     assert_filter(
         "(.[0:2][], .[1:3][]) |= empty",

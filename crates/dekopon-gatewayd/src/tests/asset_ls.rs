@@ -106,6 +106,72 @@ async fn asset_ls_streams_only_this_chats_files_including_new_output_without_dow
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn unsupported_clips_keep_their_names_and_numbers_in_the_next_turn() {
+    let directory = temporary();
+    let (broker, _) = stub_broker(
+        directory.path(),
+        vec![
+            listing(&["asset.ls"]),
+            listing(&["asset.ls"]),
+            proposal("asset.ls"),
+            success(),
+            proposal("asset.ls"),
+            success(),
+        ],
+    )
+    .await;
+    let models = ModelScript::new([
+        answer("Received."),
+        script_call("asset ls"),
+        script_call("asset ls | grep '北'"),
+        answer("Found it."),
+    ]);
+    let (runner, downloads) = with_downloads(broker, &models);
+    let mut upload = message("Here are the clips.");
+    upload.assets = vec![
+        pending("北 門.mp4", "video/mp4", 1024),
+        pending("南 門.mp4", "video/mp4", 1024),
+        pending("gate.ogg", "audio/ogg", 1024),
+        pending("gate.ogg", "audio/ogg", 1024),
+        pending(asset::VOICE_NOTE_NAME, "audio/ogg", 1024),
+    ];
+    for inbound in [upload, message("Find the north gate.")] {
+        run_session(
+            Arc::clone(&runner),
+            route(model_config()),
+            inbound,
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+    }
+
+    let row = |id, name, mime| {
+        format!(
+            "chat-asset:{id} — {name} ({mime}, 1 KB) — not readable here; a command can take it as chat-asset:{id}"
+        )
+    };
+    let north = row(1, "北 門.mp4", "video/mp4");
+    let south = row(2, "南 門.mp4", "video/mp4");
+    let first = row(3, "gate.ogg", "audio/ogg");
+    let second = row(4, "gate.ogg", "audio/ogg");
+    let voice = row(5, "voice note", "audio/ogg");
+    let note = format!(
+        "[gateway: files in this conversation\n  {north}\n  {south}\n  {first}\n  {second}\n  {voice}]"
+    );
+    let prompt = models.prompt(1);
+    assert!(
+        prompt.iter().any(|(_, text)| text.contains(&note)),
+        "{prompt:?}"
+    );
+    assert_eq!(
+        tool_message(&models, 2),
+        format!("{voice}\n{second}\n{first}\n{south}\n{north}\n[exit code: 0]")
+    );
+    assert_eq!(tool_message(&models, 3), format!("{north}\n[exit code: 0]"));
+    assert_eq!(downloads.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn asset_ls_includes_every_number_omitted_from_the_turn() {
     let directory = temporary();
     let (broker, _) = stub_broker(

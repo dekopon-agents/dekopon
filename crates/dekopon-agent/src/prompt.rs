@@ -3194,6 +3194,7 @@ fn fetch_asset_into(
             Ok(Textual::Whole(text)) => (Some(text), false),
             Ok(Textual::Truncated(text)) => (Some(text), true),
             Err(error) => {
+                span.record("error.type", error.category());
                 messages.push(ModelMessage::tool(call.id.clone(), error.to_string()));
                 return Ok(AssetResult::Text(RecordedOutcome::Failed));
             }
@@ -3413,16 +3414,43 @@ enum Textual {
     Truncated(String),
 }
 
-fn textual_asset(
-    asset: &FetchedAsset,
+#[derive(Debug, Error)]
+enum TextualError<'a> {
+    #[error(transparent)]
+    Blob(#[from] dekopon_model::asset::BlobError),
+    #[error(
+        "{name:?} could not be read as UTF-8. Pass the original file to an available command or ask for a UTF-8 copy."
+    )]
+    Utf8 {
+        name: &'a str,
+        source: std::str::Utf8Error,
+    },
+}
+
+impl TextualError<'_> {
+    fn category(&self) -> &'static str {
+        match self {
+            Self::Blob(error) => error.category(),
+            Self::Utf8 { .. } => "invalid-utf8",
+        }
+    }
+}
+
+fn textual_asset<'a>(
+    asset: &'a FetchedAsset,
     id: u64,
     strategy: &dekopon_core::tool_output::Strategy,
     readable: bool,
-) -> Result<Textual, dekopon_model::asset::BlobError> {
+) -> Result<Textual, TextualError<'a>> {
     let blob = asset.data.pin()?;
     let mut capture = dekopon_shell::limits::AssetText::new(strategy);
     crate::attachment::copy_decoded(&blob, asset.encoding, &mut capture)?;
-    let (text, cut) = capture.finish(id, readable);
+    let (text, cut) = capture
+        .finish(id, readable)
+        .map_err(|source| TextualError::Utf8 {
+            name: &asset.name,
+            source,
+        })?;
     Ok(if cut {
         Textual::Truncated(text)
     } else {

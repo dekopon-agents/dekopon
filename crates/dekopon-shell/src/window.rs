@@ -271,6 +271,13 @@ impl Window {
         self.render_at(path, self.width())
     }
 
+    pub(crate) fn check_utf8(&self, first: &[u8], last: &[u8]) -> Result<(), std::str::Utf8Error> {
+        std::str::from_utf8(first.get(..self.head.len()).unwrap_or(first))?;
+        let (_, tail) = last.split_at(last.len().saturating_sub(self.tail.len()));
+        std::str::from_utf8(tail)?;
+        Ok(())
+    }
+
     fn width(&self) -> usize {
         self.head.len().max(self.tail.len())
     }

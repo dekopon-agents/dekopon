@@ -1015,20 +1015,9 @@ impl NoteLine {
             Self::Refused(Unreadable::Gif) => format!(
                 "\n  chat-asset:{id} — {name} ({mime}, {size}) — a GIF can't be looked at while it moves; a command can take it as chat-asset:{id}{arrived}"
             ),
-            Self::Refused(Unreadable::Unsupported) => {
-                use dekopon_core::asset::AssetKind;
-                let name = match AssetKind::of(mime) {
-                    AssetKind::Audio if name == VOICE_NOTE_NAME => VOICE_NOTE_NAME,
-                    kind @ (AssetKind::Audio | AssetKind::Video) => kind.label(),
-                    AssetKind::Image
-                    | AssetKind::TextDocument
-                    | AssetKind::BinaryDocument
-                    | AssetKind::Other => name,
-                };
-                format!(
-                    "\n  chat-asset:{id} — {name} ({mime}, {size}) — not readable here; a command can take it as chat-asset:{id}{arrived}"
-                )
-            }
+            Self::Refused(Unreadable::Unsupported) => format!(
+                "\n  chat-asset:{id} — {name} ({mime}, {size}) — not readable here; a command can take it as chat-asset:{id}{arrived}"
+            ),
             Self::Refused(reason @ Unreadable::Invisible) => {
                 format!("\n  {name} ({mime}, {size}) — {reason}{arrived}")
             }
