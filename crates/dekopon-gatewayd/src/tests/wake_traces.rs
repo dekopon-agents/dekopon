@@ -190,7 +190,39 @@ async fn cancellation_wins_before_dispatch_and_failed_registration_is_silent() {
         &[
             ("created", None),
             ("triggered", Some("due")),
-            ("cancelled", None),
+            ("cancelled", Some("before-turn")),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn cancellation_reports_when_the_turn_already_started() {
+    let Some((guard, logs, _)) = capture() else {
+        return;
+    };
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = Room::past();
+    let id = once(&store, anchor(), NOTE, now);
+    let delivery = due(&store, now + SECOND).pop().unwrap();
+    let message = delivery.fired.into_inbound();
+    assert!(message.message_id.starts_its_turn());
+    assert_eq!(
+        store.cancel_for(&anchor(), None, id),
+        Ok(CancelledWake::DuringAPersonsTurn)
+    );
+    delivery
+        .ticket
+        .settle(DeliveryDisposition::Handled)
+        .unwrap();
+    guard.shutdown().unwrap();
+    logs.history(
+        "once",
+        &[
+            ("created", None),
+            ("triggered", Some("due")),
+            ("started", None),
+            ("cancelled", Some("during-turn")),
         ],
     );
 }

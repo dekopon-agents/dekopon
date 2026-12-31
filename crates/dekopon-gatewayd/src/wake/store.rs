@@ -105,7 +105,14 @@ impl WakeTrace {
             TracedSchedule::Watch { due_ms } => ("watch", due_ms, false),
         };
         let reason = match operation {
-            WakeOperation::Created | WakeOperation::Cancelled | WakeOperation::Started => None,
+            WakeOperation::Created | WakeOperation::Started => None,
+            WakeOperation::Cancelled(outcome) => Some(match outcome {
+                CancelledWake::BeforeItsTurn => "before-turn",
+                CancelledWake::DuringAPersonsTurn | CancelledWake::DuringAChannelsTurn => {
+                    "during-turn"
+                }
+                CancelledWake::LinkRemoved => return,
+            }),
             WakeOperation::Waiting => Some("agent-disabled"),
             WakeOperation::Triggered(reason) | WakeOperation::Ended(reason) => Some(reason),
             WakeOperation::Fired
@@ -464,12 +471,12 @@ impl Wake {
         }
     }
 
-    fn settled_as(&self) -> WakeOperation {
-        match self.subscription().and_then(Subscription::end) {
+    fn record_settled(&self) {
+        self.record_lifecycle(match self.subscription().and_then(Subscription::end) {
             Some(Ending::Closed) => WakeOperation::Closed,
             Some(Ending::Expired) => WakeOperation::Expired,
             None => WakeOperation::Fired,
-        }
+        });
     }
 
     fn due_at(&self) -> Option<SystemTime> {
@@ -693,7 +700,7 @@ impl Wake {
                 | WakeOperation::Started
                 | WakeOperation::Triggered(_)
                 | WakeOperation::Ended(_)
-                | WakeOperation::Cancelled => None,
+                | WakeOperation::Cancelled(_) => None,
             };
             record_digest(self.id, operation, cause);
         }
@@ -1184,7 +1191,7 @@ impl Tick {
             Some(Verdict::Fire { .. }) => "ready",
             Some(Verdict::Failed { .. }) => "failed",
         };
-        let fired = store.mutate(Wake::settled_as, |wakes| {
+        let fired = store.mutate(Wake::record_settled, |wakes| {
             let index = wakes.iter().position(|wake| wake.id == self.id)?;
             let wake = &mut wakes[index];
             wake.expire_subscription(now);
@@ -1220,7 +1227,7 @@ impl Tick {
         }
         let digest = self.probe.purpose == WatchPurpose::Digest;
         let fired = store.mutate(
-            |_| WakeOperation::Expired,
+            |wake| wake.record_lifecycle(WakeOperation::Expired),
             |wakes| {
                 let index = wakes.iter().position(|wake| wake.id == self.id)?;
                 if wakes[index].pending.is_some() {
@@ -1844,7 +1851,7 @@ impl WakeStore {
     ) -> Result<Subscribed, WakeRefusal> {
         let run_as = RunAs::of(&anchor)?;
         self.mutate_with_id(
-            |_| WakeOperation::Expired,
+            |wake| wake.record_lifecycle(WakeOperation::Expired),
             |wakes, next_id| -> Result<_, WakeRefusal> {
                 let found = self.check_subscription(wakes, &anchor, &request.links, now)?;
                 let SubscriptionRequest {
@@ -1940,7 +1947,7 @@ impl WakeStore {
         comment: &crate::transport::github::VerifiedComment,
         now: SystemTime,
     ) -> Result<(), StoreFailed> {
-        self.mutate(Wake::settled_as, |wakes| {
+        self.mutate(Wake::record_settled, |wakes| {
             for wake in wakes {
                 if wake.follows_on(now).is_some()
                     && let WakeKind::Subscription(subscription) = &mut wake.kind
@@ -2005,7 +2012,7 @@ impl WakeStore {
             links: Vec<GithubLink>,
         }
         let heard: Vec<_> = self.mutate(
-            |_| WakeOperation::Expired,
+            |wake| wake.record_lifecycle(WakeOperation::Expired),
             |wakes| {
                 let mut heard = Vec::new();
                 for wake in wakes.iter_mut().filter(|wake| wake.hears(report, now)) {
@@ -2057,7 +2064,7 @@ impl WakeStore {
         selected: &[CommentKey],
     ) -> Result<Vec<CommentKey>, StoreFailed> {
         self.mutate_and_commit(
-            Wake::settled_as,
+            Wake::record_settled,
             |wakes, _| {
                 let now = SystemTime::now();
                 let mut consumed = Vec::new();
@@ -2193,7 +2200,7 @@ impl WakeStore {
             ),
         };
         self.mutate_with_id(
-            |_| WakeOperation::Expired,
+            |wake| wake.record_lifecycle(WakeOperation::Expired),
             |wakes, next_id| {
                 wakes.retain(|wake| !wake.expired_digest(now));
                 let digest = match &kind {
@@ -2287,7 +2294,7 @@ impl WakeStore {
         let mut outcome = CancelledWake::LinkRemoved;
         let mut released = None;
         let removed = self.mutate(
-            |_| WakeOperation::Cancelled,
+            |wake| wake.record_lifecycle(WakeOperation::Cancelled(CancelledWake::LinkRemoved)),
             |wakes| {
                 let index = wakes.iter().position(owned).ok_or(WakeRefusal::NotFound)?;
                 let wake = &mut wakes[index];
@@ -2345,14 +2352,16 @@ impl WakeStore {
         cancelled: impl Fn(&Wake) -> bool,
     ) -> Result<CancelledWake, WakeRefusal> {
         let removed = self.mutate(
-            |_| WakeOperation::Cancelled,
+            |_| {},
             |wakes| {
                 let index = wakes.iter().position(cancelled)?;
                 Some(wakes.remove(index))
             },
         )?;
         let wake = removed.ok_or(WakeRefusal::NotFound)?;
-        Ok(self.cancelled(&wake))
+        let outcome = self.cancelled(&wake);
+        wake.record_lifecycle(WakeOperation::Cancelled(outcome));
+        Ok(outcome)
     }
 
     fn cancelled(&self, wake: &Wake) -> CancelledWake {
@@ -2377,7 +2386,7 @@ impl WakeStore {
     }
 
     pub(super) fn wait_for_agent(&self, id: WakeId) -> Result<(), StoreFailed> {
-        self.mutate(Wake::settled_as, |wakes| {
+        self.mutate(Wake::record_settled, |wakes| {
             if let Some(wake) = wakes.iter_mut().find(|wake| wake.id == id)
                 && let WakeKind::Once(state) = &mut wake.kind
                 && let Some(pending) = &mut wake.pending
@@ -2443,7 +2452,7 @@ impl WakeStore {
         routes: &crate::routes::RoutingTable,
     ) -> Result<Due, StoreFailed> {
         let (fired, ticks) = self.mutate(
-            |_| WakeOperation::Expired,
+            |wake| wake.record_lifecycle(WakeOperation::Expired),
             |wakes| {
                 #[cfg(test)]
                 if let Some(started) = self.on_take_due.get() {
@@ -2585,7 +2594,7 @@ impl WakeStore {
 
     pub(crate) fn put_back(&self, id: WakeId, at: SystemTime) -> Result<(), StoreFailed> {
         self.mutate(
-            |_| WakeOperation::Expired,
+            |wake| wake.record_lifecycle(WakeOperation::Expired),
             |wakes| {
                 if let Some(wake) = wakes.iter_mut().find(|wake| wake.id == id) {
                     match &mut wake.kind {
@@ -2670,13 +2679,17 @@ impl WakeStore {
         };
         match delivered {
             Delivered::Wake(id) => {
-                let operation = |wake: &Wake| {
-                    if wake.is_subscription() || wake.is_digest() {
-                        return wake.settled_as();
+                let removed = |wake: &Wake| {
+                    if let Some(reason) = ending
+                        && !wake.is_subscription()
+                        && !wake.is_digest()
+                    {
+                        wake.record_lifecycle(WakeOperation::Ended(reason));
+                    } else {
+                        wake.record_settled();
                     }
-                    ending.map_or_else(|| wake.settled_as(), WakeOperation::Ended)
                 };
-                let ended = self.mutate(operation, |wakes| {
+                let ended = self.mutate(removed, |wakes| {
                     let index = wakes.iter().position(|wake| wake.id == id)?;
                     if let Some(reason) = lost
                         && let Some(what) = wakes[index].recurring()
@@ -2857,23 +2870,23 @@ impl WakeStore {
 
     fn mutate<T>(
         &self,
-        operation: impl Fn(&Wake) -> WakeOperation,
+        removed: impl Fn(&Wake),
         change: impl FnOnce(&mut Vec<Wake>) -> T,
     ) -> Result<T, StoreFailed> {
-        self.mutate_with_id(operation, |wakes, _| change(wakes))
+        self.mutate_with_id(removed, |wakes, _| change(wakes))
     }
 
     fn mutate_with_id<T>(
         &self,
-        operation: impl Fn(&Wake) -> WakeOperation,
+        removed: impl Fn(&Wake),
         change: impl FnOnce(&mut Vec<Wake>, &mut NextId) -> T,
     ) -> Result<T, StoreFailed> {
-        self.mutate_and_commit(operation, change, |store, changes, _| store.commit(changes))
+        self.mutate_and_commit(removed, change, |store, changes, _| store.commit(changes))
     }
 
     fn mutate_and_commit<T>(
         &self,
-        operation: impl Fn(&Wake) -> WakeOperation,
+        removed: impl Fn(&Wake),
         change: impl FnOnce(&mut Vec<Wake>, &mut NextId) -> T,
         commit: impl FnOnce(
             &DurableStore,
@@ -2891,7 +2904,7 @@ impl WakeStore {
         let mut added: BTreeMap<_, _> = wakes.iter().map(|wake| (wake.id, wake)).collect();
         for before in &state.wakes {
             let Some(after) = added.remove(&before.id) else {
-                before.record_lifecycle(operation(before));
+                removed(before);
                 continue;
             };
             if !before.waiting_for_agent() && after.waiting_for_agent() {
