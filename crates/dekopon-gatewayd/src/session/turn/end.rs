@@ -1235,12 +1235,18 @@ impl<'a> End<'a> {
             {
                 let table = Arc::clone(table);
                 let follow_key = route.follow_key(&message.conversation);
-                let folder = route.path.clone();
+                let folder = &route.path;
                 let expected = invitation.id;
-                #[allow(
-                    clippy::wildcard_enum_match_arm,
-                    reason = "Both task and persistence failures refuse the follow change"
-                )]
+                let refused = |reason: &'static str| {
+                    dekopon_core::warn_event!(
+                        target: SESSION_TARGET,
+                        { audit.event = "gateway.follow",
+                        operation = "refused",
+                        folder = %folder,
+                        reason },
+                        "gateway.follow"
+                    )
+                };
                 match offload(move || table.refresh(&follow_key, SystemTime::now(), Some(expected)))
                     .await
                 {
@@ -1252,16 +1258,8 @@ impl<'a> End<'a> {
                         folder = %folder },
                         "gateway.follow"
                     ),
-                    _ => {
-                        dekopon_core::warn_event!(
-                            target: SESSION_TARGET,
-                            { audit.event = "gateway.follow",
-                            operation = "refused",
-                            folder = %folder,
-                            reason = "persistence" },
-                            "gateway.follow"
-                        )
-                    }
+                    Ok(Err(error)) => refused(error.refresh_reason()),
+                    Err(_) => refused("persistence"),
                 }
             }
             Ended {
