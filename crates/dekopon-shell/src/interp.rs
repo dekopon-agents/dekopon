@@ -1426,8 +1426,8 @@ impl<'a> Evaluator<'a> {
         self.flush_shared_stderr()
     }
 
-    fn shared_stderr(&mut self) -> Option<&mut StderrCapture> {
-        let capture = self.stderr_capture.last_mut()?;
+    fn shared_stderr(&self) -> Option<&StderrCapture> {
+        let capture = self.stderr_capture.last()?;
         match capture.flush {
             Flush::OnClose | Flush::BeforeNextCommand { .. } => None,
             Flush::WithStdout { depth } => (depth == self.captures.len()).then_some(capture),
@@ -1449,6 +1449,10 @@ impl<'a> Evaluator<'a> {
             Flush::BeforeNextCommand { .. } => Some(capture),
             Flush::OnClose | Flush::WithStdout { .. } => None,
         }
+    }
+
+    fn stderr_flushes_before_close(&self) -> bool {
+        self.shared_stderr().is_some() || self.separate_stderr_log().is_some()
     }
 
     fn flush_before_command(&mut self) -> Result<(), FatalError> {
@@ -2067,7 +2071,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn defer_pipeline_stderr(&mut self) -> bool {
-        if self.shared_stderr().is_some() || self.separate_stderr_log().is_some() {
+        if self.stderr_flushes_before_close() {
             return false;
         }
         self.stderr_capture
