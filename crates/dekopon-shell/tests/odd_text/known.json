@@ -1,12 +1,5 @@
 [
   {
-    "reason": "The JSON stream parser emits the numeric prefix before rejecting the rest.",
-    "cases": [
-      {"texts": ["percent"], "places": ["jq-json"], "status": 0, "output": "100\n"},
-      {"texts": ["hex"], "places": ["jq-json"], "status": 0, "output": "0\n"}
-    ]
-  },
-  {
     "reason": "The shell writes DEL literally and jq escapes it.",
     "cases": [
       {"texts": ["delete"], "places": ["jq-pass"], "status": 0, "output": "\"a\u007fb\"\n"}

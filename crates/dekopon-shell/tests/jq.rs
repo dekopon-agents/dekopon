@@ -235,6 +235,7 @@ fn number_spellings_survive_selection_slurp_and_text_conversion() {
         ("jq -nc '[1.10,2] | .[-0], .[-0:]'", "1.10\n[1.10,2]"),
         (&format!(r#"jq -nc '"{numbers}" | fromjson'"#), numbers),
         (r#"jq -nc '"1.10 -0 1e3" | fromjson'"#, "1.10\n-0\n1e3"),
+        (r#"jq -nc '"1# note\r\n2[3]" | fromjson'"#, "1\n2\n[3]"),
         (&format!("echo '{numbers}' | jq -r tojson"), numbers),
         (&format!(r#"echo '{numbers}' | jq -r '"\(.)"'"#), numbers),
         (
@@ -343,6 +344,16 @@ fn tonumber_requires_one_number_before_yielding_anything() {
 }
 
 #[test]
+fn fromjson_skips_malformed_numbers_when_the_error_is_caught() {
+    let outcome = Interpreter::new(Limits::default(), shell_threads()).run(
+        r#"jq -nc '["100%","0x10","20"] | map(fromjson?)'"#,
+        &Invoker,
+    );
+    assert_eq!(outcome.exit_code.get(), 0, "{outcome:?}");
+    assert_eq!(outcome.output, "[20]");
+}
+
+#[test]
 fn malformed_json_reports_the_position_in_the_original_stream() {
     let invalid = Interpreter::new(Limits::default(), shell_threads())
         .run("echo '{\"a\":1,}' | jq .", &Invoker);
@@ -351,12 +362,20 @@ fn malformed_json_reports_the_position_in_the_original_stream() {
         invalid.output,
         "jq: invalid JSON input: string expected at line 1 column 8"
     );
-    let invalid = filter("fromjson", json!("1 2x"));
-    assert_eq!(invalid.exit_code.get(), 1, "{invalid:?}");
-    assert_eq!(
-        invalid.output,
-        "1\n2\njq: \"cannot parse \\\"1 2x\\\" as JSON: byte offset 3: value expected\""
-    );
+    for (text, offset, prior) in [
+        ("100%", 3, ""),
+        ("0x10", 1, ""),
+        ("1 2x", 3, "1\n"),
+        ("\"é\" 1e3字", 8, "\"é\"\n"),
+    ] {
+        let invalid = filter("fromjson", json!(text));
+        assert_eq!(invalid.exit_code.get(), 1, "{invalid:?}");
+        let error = format!(
+            "cannot parse {} as JSON: byte offset {offset}: value expected",
+            json!(text)
+        );
+        assert_eq!(invalid.output, format!("{prior}jq: {}", json!(error)));
+    }
     let deep = format!("# comment\n{}0{}", "[".repeat(150), "]".repeat(150));
     let caught = filter("try fromjson catch false", json!(deep));
     assert_eq!(caught.exit_code.get(), 0, "{caught:?}");
