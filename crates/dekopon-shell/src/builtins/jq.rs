@@ -844,7 +844,10 @@ fn insert_missing(root: Val, key: &Val, value: Val) -> jaq_json::ValR {
     }
 }
 
-const DELETIONS: &str = r"
+const BUILTIN_DEFS: &str = r"
+    def flatten($depth):
+        if $depth > 0 then map(if isarray then flatten($depth - 1)[] else . end) end;
+    def map_values(f): .[] |= first(f);
     def delpaths($paths):
         def reachable($path):
             reduce $path[] as $key (.; select(. != null) | .[$key]) | $path;
@@ -865,17 +868,19 @@ fn definitions<'s>() -> Result<impl Iterator<Item = Def<&'s str>>, CommandFailur
         args: vec!["$key"],
         body: Term::Call(HAS, vec![Term::Call(CHECK_KEY, vec![Term::Var("$key")])]),
     };
-    let deletions = load::parse(DELETIONS, |parser| parser.defs())
-        .ok_or_else(|| CommandFailure::failed("jq: invalid builtin deletion definitions"))?;
+    let builtins = load::parse(BUILTIN_DEFS, |parser| parser.defs())
+        .ok_or_else(|| CommandFailure::failed("jq: invalid builtin definitions"))?;
     Ok([write_json, has]
         .into_iter()
-        .chain(
-            jaq_core::defs()
-                .filter(|def| !matches!(def.name, "join" | "from_entries" | "del" | "delpaths")),
-        )
-        .chain(jaq_std::defs())
+        .chain(jaq_core::defs().filter(|def| {
+            !matches!(
+                def.name,
+                "join" | "from_entries" | "del" | "delpaths" | "map_values"
+            )
+        }))
+        .chain(jaq_std::defs().filter(|def| def.name != "flatten" || def.args.is_empty()))
         .chain(jaq_json::defs().filter(|def| def.name != "tonumber"))
-        .chain(deletions)
+        .chain(builtins)
         .map(move |def| match def.name {
             "abs" | "add" => Def {
                 body: calculation(def.body),
