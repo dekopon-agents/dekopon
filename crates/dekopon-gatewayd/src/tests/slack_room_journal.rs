@@ -3782,34 +3782,12 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
         "assets": {"path": directory.path().join("assets")}});
     let config = resolved(directory.path(), &doc).await;
     let routes = Arc::new(RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap());
-    let table = Arc::new(crate::follow::FollowTable::restored(
-        None,
-        Vec::new(),
-        SystemTime::now(),
-    ));
-    let generation = crate::gateway::CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
-    generation.set_follow(Some(Arc::clone(&table)));
-    let root_ts = "1700000000.000001";
-    let mut root = private_channel_message(
-        &generation,
-        root_ts,
-        None,
-        "<@u0botbot> remember PINEAPPLE and follow along",
-    )
-    .await;
-    assert!(!root.slack_private_follow);
-    let mut preview = root.clone();
-    preview.text = "[quoted Slack forward]\nPRIVATE-TITLE\n[/quoted Slack forward]".into();
-    root.absorb(preview);
-
-    let broker_directory = temporary();
-    let journal = temporary();
-    let stay = "dekopon-provider-follow.stay";
-    let (broker, _) = stub_broker(
-        broker_directory.path(),
-        vec![
+    for (fetch, stay) in [(true, true), (false, true), (true, false)] {
+        let generation =
+            crate::gateway::CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+        let mut replies = vec![
             ResponseEnvelope::chat_capabilities(
-                vec![capability(stay)],
+                vec![capability(STAY)],
                 vec!["follow".to_owned()],
                 BTreeMap::new(),
                 Some("alice".parse().unwrap()),
@@ -3819,82 +3797,304 @@ async fn a_private_thread_followed_from_its_root_recalls_the_root_in_its_first_r
                 about: "how the house runs".to_owned(),
                 access: dekopon_broker_protocol::StorageAccess::ReadOnly,
             }]),
-            invoked(stay, json!({})),
-            ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new()),
-            mapped("alice", "cli-probe.upper"),
+        ];
+        let mut turns = Vec::new();
+        if fetch {
+            turns.push(fetch_asset_call(1));
+        }
+        if stay {
+            replies.extend([
+                invoked(STAY, json!({})),
+                ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+            ]);
+            turns.push(script_call("follow stay"));
+        }
+        turns.extend([
+            answer("Noted PINEAPPLE."),
+            fetch_asset_call(1001),
+            answer("PINEAPPLE."),
+        ]);
+        let mut room = SharedRoom::new(
+            private_image_route("workspace-slack"),
+            replies
+                .into_iter()
+                .map(plain_response)
+                .chain([alice()])
+                .collect(),
+            turns,
+        )
+        .await;
+        generation.set_follow(Some(follow_nobody_yet(&mut room.runner)));
+        let uploads = Uploads::new(&[("photo.png", PHOTO)]);
+        room.serve(Arc::<Uploads>::clone(&uploads));
+        let mut root = private_channel_message(
+            &generation,
+            ROOT,
+            None,
+            "<@u0botbot> remember PINEAPPLE and follow along",
+        )
+        .await;
+        assert!(!root.slack_private_follow);
+        let mut preview = root.clone();
+        preview.text = "[quoted Slack forward]\nPRIVATE-TITLE\n[/quoted Slack forward]".into();
+        root.absorb(preview);
+        root.assets = vec![pending("photo.png", "image/png", PHOTO.len() as u64)];
+        room.turn(root).await;
+        let models = &room.models;
+        assert!(joined(&models.prompt(0)).contains("PRIVATE-TITLE"));
+        assert_eq!(uploads.fetches.load(Ordering::SeqCst), usize::from(fetch));
+        if fetch {
+            assert_picture(models, 1, 1, PHOTO);
+        }
+        let next = models.requests();
+        let reply = private_channel_message(
+            &generation,
+            "1700000000.000002",
+            Some(ROOT),
+            "<@u0botbot> which fruit did I name?",
+        )
+        .await;
+        room.turn(reply).await;
+        let prompt = models.prompt(next);
+        assert_eq!(listed(&prompt), [1001]);
+        if fetch {
+            assert!(prompt.contains(&(
+                "tool".into(),
+                dekopon_model::model::history::refetch_notice(1001)
+            )));
+            let prompts = models.prompts.lock();
+            let arguments = prompts[next]
+                .iter()
+                .find_map(|message| {
+                    if let ModelMessage::Journal {
+                        message: dekopon_model::replay::ReplayMessage::Assistant { calls, .. },
+                    } = message
+                    {
+                        calls
+                            .iter()
+                            .find(|call| call.name == "fetch_chat_asset")
+                            .map(|call| text_of(&call.arguments))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&arguments).unwrap(),
+                json!({"id":1001})
+            );
+        }
+        assert_picture(models, next + 1, 1001, PHOTO);
+        assert_eq!(
+            uploads.fetches.load(Ordering::SeqCst),
+            usize::from(fetch) + 1
+        );
+        assert!(joined(&prompt).contains("[gateway: Slack supplied a link preview]"));
+        assert!(!joined(&prompt).contains("PRIVATE-TITLE"));
+        assert!(
+            prompt
+                .iter()
+                .any(|(role, text)| role == "user" && text.contains("remember PINEAPPLE")),
+            "{prompt:?}"
+        );
+        assert!(
+            prompt.iter().any(|(role, text)| role == "user"
+                && text.starts_with(
+                    "[gateway: Shown with the message above, for the person who sent it.]"
+                )
+                && text.ends_with("\n- house (read-only): how the house runs")),
+            "{prompt:?}"
+        );
+        assert!(
+            prompt
+                .iter()
+                .any(|(role, text)| role == "assistant" && text.contains("Noted PINEAPPLE.")),
+            "{prompt:?}"
+        );
+        assert!(
+            !prompt
+                .iter()
+                .any(|(_, text)| text.contains("none are in your memory")),
+            "{prompt:?}"
+        );
+    }
+}
+
+fn private_image_route(transport: &str) -> crate::routes::BoundRoute {
+    let mut model = model_config();
+    if let ModelConfig::OpenaiCompatible { modalities, .. } = &mut model {
+        *modalities = vec![crate::config::Modality::Image];
+    }
+    let mut route = persistent_route(model, window());
+    route.transport = transport.into();
+    route.follow = true;
+    route
+}
+
+fn assert_picture(models: &ModelScript, request: usize, id: u64, bytes: &[u8]) {
+    use dekopon_model::model::ContentPart;
+    let picture = models.prompts.lock()[request]
+        .iter()
+        .filter_map(ModelMessage::parts)
+        .flatten()
+        .find_map(|part| match part {
+            ContentPart::Image { data, .. } if data.id() == id => Some(data.read().unwrap()),
+            ContentPart::Text(_)
+            | ContentPart::Image { .. }
+            | ContentPart::File { .. }
+            | ContentPart::Audio { .. } => None,
+        });
+    assert_eq!(
+        picture.as_deref(),
+        Some(bytes),
+        "{:?}",
+        models.prompt(request)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opening_files_survive_idle_and_restart_but_stay_in_the_invited_thread() {
+    let opener = || {
+        ResponseEnvelope::chat_capabilities(
+            vec![capability(STAY)],
+            vec!["follow".into()],
+            BTreeMap::new(),
+            Some("alice".parse().unwrap()),
+        )
+    };
+    let mut room = SharedRoom::new(
+        private_image_route("dev"),
+        [
+            opener(),
+            invoked(STAY, json!({})),
+            ResponseEnvelope::invocation(
+                record_result(InvocationOutcome::Denied, Some("not granted")),
+                vec![],
+                vec![],
+                vec![],
+            ),
+            opener(),
+            invoked(STAY, json!({})),
+            ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
+        ]
+        .into_iter()
+        .map(plain_response)
+        .chain([alice(), bob(), bob(), bob(), bob()])
+        .collect(),
+        vec![
+            script_call("follow stay"),
+            answer("could not follow"),
+            fetch_asset_call(3),
+            script_call("follow stay"),
+            answer("following"),
+            answer("later upload"),
+            fetch_asset_call(1002),
+            answer("after idle"),
+            fetch_asset_call(1003),
+            tool_call("later", "fetch_chat_asset", json!({"id":1005})),
+            answer("after restart"),
+            answer("another thread"),
+            edit_call(Some(1004)),
+            answer("gone"),
         ],
     )
     .await;
-    let models = ModelScript::new([
-        script_call("follow stay"),
-        answer("Noted PINEAPPLE."),
-        answer("PINEAPPLE."),
+    let table = follow_nobody_yet(&mut room.runner);
+    let uploads = Uploads::new(&[
+        ("one.png", FIRST_ROOT_FILE),
+        ("two.png", SECOND_ROOT_FILE),
+        ("later.png", LATER),
     ]);
-    let mut runner = Arc::into_inner(journaled_runner(
-        broker,
-        Arc::new(Arc::clone(&models)),
-        journal.path(),
-    ))
-    .unwrap();
-    runner.follow = Some(Arc::clone(&table));
-    let runner = Arc::new(runner);
-    let mut route = persistent_route(model_config(), window());
-    route.transport = "workspace-slack".to_owned();
-    route.follow = true;
-    let driver = Arc::new(RoomDriver::default());
-    run_session(
-        Arc::clone(&runner),
-        route.clone(),
-        root,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-
-    let reply = private_channel_message(
-        &generation,
+    room.serve(Arc::<Uploads>::clone(&uploads));
+    let post = |user, ts, root, files: &[&str]| {
+        let mut message = said(user, ts, root, "take a look");
+        message.conversation.kind = ConversationKind::Thread;
+        message.assets = files
+            .iter()
+            .map(|name| pending(name, "image/png", 9))
+            .collect();
+        message
+    };
+    let earlier = post("u1", ROOT, ROOT, &["unrelated.png"]);
+    let follow = room.route.follow_key(&earlier.conversation);
+    let key = ConversationKey::of(
+        &room.route.agent,
+        &room.route.transport,
+        &earlier.conversation,
+        None,
+    );
+    let participant = key.clone().slack_room_participant(earlier.state_owner());
+    room.turn(earlier).await;
+    assert!(table.invited(&follow).is_none());
+    let live = room.runner.conversations.begin_in(
+        &participant,
+        Some(&key.slack_room(Some(ROOT))),
+        &[],
+        dekopon_broker_protocol::ContinuityPolicy::Paranoid,
+        window(),
+        crate::conversation::Seed::Journal,
+        Instant::now(),
+    );
+    let imported = room.runner.assets.assets_for_access(
+        &live.assets,
+        vec![pending("import.png", "image/png", 9)],
+        Instant::now(),
+    );
+    assert_eq!(imported.arrived, [1001]);
+    room.turn(post(
+        "u1",
         "1700000000.000002",
-        Some(root_ts),
-        "<@u0botbot> which fruit did I name?",
-    )
+        ROOT,
+        &["one.png", "two.png", "gone.png"],
+    ))
     .await;
-    run_session(
-        Arc::clone(&runner),
-        route,
-        reply,
-        Arc::clone(&driver) as Arc<dyn ChatDriver>,
-    )
-    .await;
-    assert_eq!(models.requests(), 3);
-    assert!(joined(&models.prompt(0)).contains("PRIVATE-TITLE"));
-    let prompt = models.prompt(2);
-    assert!(joined(&prompt).contains("[gateway: Slack supplied a link preview]"));
-    assert!(!joined(&prompt).contains("PRIVATE-TITLE"));
+    assert_picture(&room.models, 3, 3, SECOND_ROOT_FILE);
+    assert!(table.invited(&follow).is_some());
+    assert_eq!(room.runner.assets.inventory(&live.assets).len(), 4);
+    drop(live);
+    room.turn(post("u1", "1700000000.000003", ROOT, &["later.png"]))
+        .await;
+    let prompt = room.models.prompt(5);
+    assert_eq!(listed(&prompt), [1001, 1002, 1003, 1004, 1005]);
+    assert!(joined(&prompt).contains("import.png"));
+    assert!(!joined(&prompt).contains("unrelated.png"));
+    assert!(!joined(&prompt).contains("could not follow"));
+    assert!(prompt.contains(&(
+        "tool".into(),
+        dekopon_model::model::history::refetch_notice(1003)
+    )));
     assert!(
-        prompt
-            .iter()
-            .any(|(role, text)| role == "user" && text.contains("remember PINEAPPLE")),
-        "{prompt:?}"
+        room.runner
+            .conversations
+            .remove(&participant, EvictionReason::Idle)
     );
+    room.turn(post("u2", "1700000000.000004", ROOT, &[])).await;
+    assert_picture(&room.models, 7, 1002, FIRST_ROOT_FILE);
+    room.restart();
+    Arc::get_mut(&mut room.runner).unwrap().follow = Some(Arc::clone(&table));
+    room.serve(uploads);
+    room.turn(post("u2", "1700000000.000005", ROOT, &[])).await;
+    assert_eq!(
+        listed(&room.models.prompt(8)),
+        [1001, 1002, 1003, 1004, 1005]
+    );
+    assert_picture(&room.models, 9, 1003, SECOND_ROOT_FILE);
+    assert_picture(&room.models, 10, 1005, LATER);
+    let mut other = post("u2", "1700000000.000006", "1700000000.000006", &[]);
+    other.slack_private_follow = true;
+    room.turn(other).await;
+    assert!(listed(&room.models.prompt(11)).is_empty());
+    room.restart();
+    Arc::get_mut(&mut room.runner).unwrap().follow = Some(table);
+    room.serve(Arc::new(Deleted));
+    room.turn(post("u2", "1700000000.000007", ROOT, &[])).await;
+    let reason = dekopon_agent::attachment::ChatAssetRefusal::Unavailable;
+    let refusal = tool_message(&room.models, 13);
     assert!(
-        prompt.iter().any(|(role, text)| role == "user"
-            && text.starts_with(
-                "[gateway: Shown with the message above, for the person who sent it.]"
-            )
-            && text.ends_with("\n- house (read-only): how the house runs")),
-        "{prompt:?}"
+        refusal.contains(&format!("chat-asset:1004: {reason}")),
+        "{refusal}"
     );
-    assert!(
-        prompt
-            .iter()
-            .any(|(role, text)| role == "assistant" && text.contains("Noted PINEAPPLE.")),
-        "{prompt:?}"
-    );
-    assert!(
-        !prompt
-            .iter()
-            .any(|(_, text)| text.contains("none are in your memory")),
-        "{prompt:?}"
-    );
+    assert!(room.inputs().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -5617,7 +5817,7 @@ impl SharedRoom {
         Arc::get_mut(&mut self.runner)
             .unwrap()
             .asset_fetchers
-            .insert("dev".to_owned(), files);
+            .insert(self.route.transport.clone(), files);
     }
 
     async fn new(

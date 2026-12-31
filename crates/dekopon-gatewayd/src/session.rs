@@ -5868,6 +5868,9 @@ async fn session_turn(
                 text,
             }
         });
+    if journaled && opens.is_some() {
+        deferred.opening_files = registered.inventory;
+    }
     let mut turn_calls = turn_calls;
     let running = if let Some(calls) = &mut turn_calls {
         let mut helpers = cancellation.helper_turn(&memory_stem, Arc::downgrade(&turn));

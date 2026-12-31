@@ -108,8 +108,7 @@ pub(super) async fn record_refusal(
         participant,
         posts: &Posts::default(),
     };
-    let said = Said::Posts { memories: None };
-    record_message(runner, route, room, &Previews::default(), said, None).await;
+    record_message(runner, route, room, &Previews::default(), None, None).await;
 }
 
 #[derive(Clone, Copy)]
@@ -287,13 +286,7 @@ pub(super) async fn keep_reply(
     reply: Option<&str>,
 ) {
     if opens_private_room(route, room.message, deferred) && room.participant.is_some() {
-        let said = match deferred.opening.take() {
-            Some(turn) => Said::Turn(turn),
-            None => Said::Posts {
-                memories: deferred.memories.as_deref(),
-            },
-        };
-        record_message(runner, route, room, previews, said, reply).await;
+        record_message(runner, route, room, previews, Some(deferred), reply).await;
         return;
     }
     if reply.is_none() && room.message.message_id.is_reoffered() {
@@ -321,10 +314,7 @@ pub(super) async fn keep_reply(
                     class: dekopon_core::TaskOutcome::from(error).category()
                 );
             }
-            let said = Said::Posts {
-                memories: deferred.memories.as_deref(),
-            };
-            record_message(runner, route, room, previews, said, reply).await;
+            record_message(runner, route, room, previews, Some(deferred), reply).await;
         }
         None => {}
     }
@@ -339,17 +329,12 @@ pub(super) fn capture_cap(route: &BoundRoute) -> usize {
         })
 }
 
-enum Said<'a> {
-    Turn(CapturedTurn),
-    Posts { memories: Option<&'a str> },
-}
-
 async fn record_message(
     runner: &SessionRunner,
     route: &BoundRoute,
     room: Room<'_>,
     previews: &Previews,
-    said: Said<'_>,
+    deferred: Option<&mut Deferred>,
     delivered_reply: Option<&str>,
 ) {
     let Room {
@@ -375,21 +360,40 @@ async fn record_message(
         }
         None => unregistered(message, cap),
     };
-    let stem = key
-        .slack_room(route.session_thread(&message.conversation))
-        .journal_stem();
-    let mut captured = match said {
-        Said::Turn(turn) => turn,
-        Said::Posts { memories } => CapturedTurn {
-            model: route_model_key(&route.model),
-            original: posts.around((&source.message_id, text), memories, previews, cap),
-        },
+    let key = key.slack_room(route.session_thread(&message.conversation));
+    let (turn, memories, files) = match deferred {
+        Some(deferred) => (
+            deferred.opening.take(),
+            deferred.memories.as_deref(),
+            std::mem::take(&mut deferred.opening_files),
+        ),
+        None => (None, None, Vec::new()),
     };
+    let mut captured = turn.unwrap_or_else(|| CapturedTurn {
+        model: route_model_key(&route.model),
+        original: posts.around((&source.message_id, text), memories, previews, cap),
+    });
     captured
         .original
         .extend(delivered_reply.map(|reply| Item::Assistant(Kept::new(reply, cap))));
+    let room = (!files.is_empty()).then(|| {
+        runner.conversations.begin_in(
+            &key,
+            Some(&key),
+            &[],
+            ContinuityPolicy::Paranoid,
+            window,
+            Seed::Journal,
+            Instant::now(),
+        )
+    });
     let record = Record {
-        stem,
+        stem: key.journal_stem(),
+        opening: room.as_ref().map(|seed| OpeningFiles {
+            access: seed.assets.clone(),
+            files,
+            cap,
+        }),
         audience: Audience::SlackRoom(GrantDigest::of(&[])),
         grant: GrantDigest::of(&[]),
         captured,
@@ -398,7 +402,67 @@ async fn record_message(
     append(runner, window, record).await;
 }
 
+pub(super) struct OpeningFiles {
+    access: AssetAccess,
+    files: Vec<asset::AssetRef>,
+    cap: usize,
+}
+
+impl OpeningFiles {
+    fn register(
+        self,
+        store: &AssetStore,
+        prior: &mut journal::Recalled,
+        captured: &mut CapturedTurn,
+    ) {
+        use dekopon_agent::memory::Tool;
+        use dekopon_model::model::history::refetch_notice;
+
+        let now = Instant::now();
+        store.restore(
+            &self.access,
+            std::mem::take(&mut prior.assets),
+            prior.next_asset_id,
+            now,
+        );
+        let (original, pending): (Vec<_>, Vec<_>) = self
+            .files
+            .into_iter()
+            .map(|file| {
+                (
+                    file.id,
+                    asset::PendingAsset {
+                        name: file.name,
+                        mime: file.mime,
+                        size: file.size,
+                        source: file.source,
+                    },
+                )
+            })
+            .unzip();
+        let registered = store.assets_for_access(&self.access, pending, now);
+        prior.assets = registered.inventory;
+        prior.next_asset_id = self.access.next_asset_id();
+        let notices: HashMap<_, _> = original
+            .into_iter()
+            .map(refetch_notice)
+            .zip(registered.arrived)
+            .collect();
+        for item in &mut captured.original {
+            if let Item::Exchange(exchange) = item
+                && exchange.call.tool == Tool::FetchChatAsset
+                && let Some(&id) = notices.get(exchange.result.text.text())
+            {
+                exchange.call.arguments =
+                    Kept::new(&serde_json::json!({"id": id}).to_string(), usize::MAX);
+                exchange.result.text = Kept::new(&refetch_notice(id), self.cap);
+            }
+        }
+    }
+}
+
 pub(super) struct Record {
+    pub(super) opening: Option<OpeningFiles>,
     pub(super) stem: String,
     pub(super) audience: Audience,
     pub(super) grant: GrantDigest,
@@ -411,6 +475,7 @@ pub(super) async fn append(runner: &SessionRunner, window: MemoryWindow, record:
         return;
     };
     let summaries = runner.summaries.clone();
+    let store = Arc::clone(&runner.assets);
     enum Failure {
         Recall(journal::RecallFailure),
         Append(journal::AppendError),
@@ -418,14 +483,15 @@ pub(super) async fn append(runner: &SessionRunner, window: MemoryWindow, record:
     }
     let result = offload(move || {
         let Record {
+            opening,
             stem,
             audience,
             grant,
-            captured,
+            mut captured,
             room_message,
         } = record;
         let at = SystemTime::now();
-        let prior = journal
+        let mut prior = journal
             .recall(&stem, &audience, window, at)
             .map_err(Failure::Recall)?;
         let first_asset_id = match &room_message {
@@ -433,6 +499,9 @@ pub(super) async fn append(runner: &SessionRunner, window: MemoryWindow, record:
             Some(_) => asset::FIRST_ROOM_ASSET_ID,
             None => 1,
         };
+        if let Some(files) = opening {
+            files.register(&store, &mut prior, &mut captured);
+        }
         journal
             .append_turn(
                 &stem,
@@ -453,7 +522,6 @@ pub(super) async fn append(runner: &SessionRunner, window: MemoryWindow, record:
             )
             .map_err(Failure::Append)?
             .ok_or(Failure::Retention)?;
-        // Nothing arrived with this record, so no pending file ends here.
         crate::memory::generation::maintain(&journal, summaries.as_ref(), &stem, None, 1);
         Ok(())
     })

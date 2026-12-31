@@ -79,6 +79,7 @@ impl Chat<'_> {
             runner,
             window,
             slack_history::Record {
+                opening: None,
                 stem: key.journal_stem(),
                 audience: match leg.continuity_policy() {
                     ContinuityPolicy::Relaxed => Audience::Relaxed,

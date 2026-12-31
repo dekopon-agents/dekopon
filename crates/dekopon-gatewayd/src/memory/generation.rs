@@ -41,6 +41,7 @@ pub(crate) struct Deferred {
     pub choice: Option<(TurnId, ChoiceLine)>,
     pub record: Option<PostReply>,
     pub opening: Option<CapturedTurn>,
+    pub opening_files: Vec<crate::asset::AssetRef>,
     pub memories: Option<String>,
 }
 
@@ -170,6 +171,7 @@ async fn drain_turn(runner: &SessionRunner, deferred: Deferred) -> bool {
         choice,
         record,
         opening: _,
+        opening_files: _,
         memories: _,
     } = deferred;
     if record.is_none() {
