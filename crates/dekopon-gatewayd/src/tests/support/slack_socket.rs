@@ -117,6 +117,10 @@ pub(crate) fn app_mention(user: &str, ts: &str, thread_ts: Option<&str>, text: &
 }
 
 pub(crate) fn slack(endpoint: &str) -> crate::transport::slack::SlackTransport {
+    slack_before_login(endpoint).with_login(TEAM, BOT_USER)
+}
+
+pub(crate) fn slack_before_login(endpoint: &str) -> crate::transport::slack::SlackTransport {
     crate::transport::slack::SlackTransport::new(
         "workspace-slack".to_owned(),
         endpoint.to_owned(),

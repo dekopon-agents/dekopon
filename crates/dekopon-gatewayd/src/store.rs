@@ -627,17 +627,18 @@ impl DurableStore {
         &self,
         name: &str,
     ) -> Result<Option<T>, StoreFailed> {
+        self.serving(|connection| read_meta(connection, name))
+    }
+
+    pub(crate) fn update_meta<T: serde::de::DeserializeOwned + serde::Serialize + Default>(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut T),
+    ) -> Result<(), StoreFailed> {
         self.serving(|connection| {
-            let value: Option<String> = connection
-                .query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
-                    row.get(0)
-                })
-                .optional()?;
-            value
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(|error| StoreError::from(io::Error::from(error)))
+            let mut value = read_meta(connection, name)?.unwrap_or_default();
+            change(&mut value);
+            write_meta(connection, name, &value)
         })
     }
 
@@ -648,12 +649,7 @@ impl DurableStore {
     ) -> Result<(), StoreFailed> {
         self.serving(|connection| {
             if let Some(value) = snapshot() {
-                let value = serde_json::to_string(&value)
-                    .map_err(|error| StoreError::from(io::Error::from(error)))?;
-                connection.execute(
-                    "INSERT OR REPLACE INTO meta (name, value) VALUES (?1, ?2)",
-                    params![name, value],
-                )?;
+                write_meta(connection, name, &value)?;
             }
             Ok(())
         })
@@ -700,6 +696,36 @@ impl DurableStore {
             None => Raised::Already,
         }
     }
+}
+
+fn read_meta<T: serde::de::DeserializeOwned>(
+    connection: &rusqlite::Connection,
+    name: &str,
+) -> Result<Option<T>, StoreError> {
+    let value: Option<String> = connection
+        .query_row("SELECT value FROM meta WHERE name = ?1", [name], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    value
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| StoreError::from(io::Error::from(error)))
+}
+
+fn write_meta(
+    connection: &rusqlite::Connection,
+    name: &str,
+    value: &impl serde::Serialize,
+) -> Result<(), StoreError> {
+    let value =
+        serde_json::to_string(value).map_err(|error| StoreError::from(io::Error::from(error)))?;
+    connection.execute(
+        "INSERT OR REPLACE INTO meta (name, value) VALUES (?1, ?2)",
+        params![name, value],
+    )?;
+    Ok(())
 }
 
 impl FatalWatch {

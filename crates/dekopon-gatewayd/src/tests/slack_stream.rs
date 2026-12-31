@@ -310,7 +310,7 @@ async fn every_edit_that_fits_a_message_keeps_its_text_within_slacks_count() {
         .slack()
         .expect("a Slack driver")
         .act_on_message(
-            &thread,
+            &crate::transport::slack::PostContext::reply(thread),
             dekopon_agent::attachment::MessageAction::Edit {
                 ts: &posted.id,
                 text: &text,
