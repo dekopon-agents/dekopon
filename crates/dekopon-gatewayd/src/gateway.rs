@@ -1493,10 +1493,12 @@ impl Gateway {
                     id: message.conversation.id.clone(),
                 };
             }
-            let scope = if room_stop {
-                transport::OwnerStop::ExplicitThrough(message.received_at.into_std())
-            } else if followable.is_some() || missed {
-                transport::OwnerStop::through_message(&message)
+            let scope = if followable.is_some() || missed {
+                transport::OwnerStop::through_message(
+                    &message,
+                    missed.then_some(stopped_at),
+                    room_stop,
+                )
             } else {
                 transport::OwnerStop::All
             };

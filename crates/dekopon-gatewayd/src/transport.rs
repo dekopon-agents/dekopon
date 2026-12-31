@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use crate::{
     asset::{AssetSourceRef, PendingAsset},
+    follow::BidTime,
     progress::ProgressText,
     wake::{Owed, WakeOrigin},
 };
@@ -723,27 +724,54 @@ impl TransportEvent {
 pub(crate) enum OwnerStop {
     All,
     Through(std::time::Instant),
-    DiscordThrough { at: std::time::Instant, id: u64 },
-    ExplicitThrough(std::time::Instant),
+    DiscordThrough {
+        at: std::time::Instant,
+        id: u64,
+    },
+    Message {
+        received: tokio::time::Instant,
+        missed: Option<SystemTime>,
+        explicit_only: bool,
+    },
 }
 
 impl OwnerStop {
-    pub(crate) fn through_message(message: &InboundMessage) -> Self {
-        let at = message.received_at.into_std();
-        if message.tracking.missed().is_some()
+    pub(crate) fn through_message(
+        message: &InboundMessage,
+        missed: Option<SystemTime>,
+        explicit_only: bool,
+    ) -> Self {
+        if missed.is_some()
             && let Some(id) = message.discord_id()
         {
-            Self::DiscordThrough { at, id }
+            Self::DiscordThrough {
+                at: message.received_at.into_std(),
+                id,
+            }
         } else {
-            Self::Through(at)
+            Self::Message {
+                received: message.received_at,
+                missed,
+                explicit_only,
+            }
         }
     }
 
     pub(crate) fn includes(self, asked: std::time::Instant, followed: bool) -> bool {
+        self.includes_turn(BidTime::Live(asked.into()), followed)
+    }
+
+    pub(crate) fn includes_turn(self, asked: BidTime, followed: bool) -> bool {
         match self {
             Self::All => true,
-            Self::Through(cutoff) | Self::DiscordThrough { at: cutoff, .. } => asked <= cutoff,
-            Self::ExplicitThrough(cutoff) => !followed && asked <= cutoff,
+            Self::Through(cutoff) | Self::DiscordThrough { at: cutoff, .. } => {
+                asked.covered_by(cutoff.into(), None)
+            }
+            Self::Message {
+                received,
+                missed,
+                explicit_only,
+            } => (!explicit_only || !followed) && asked.covered_by(received, missed),
         }
     }
 }

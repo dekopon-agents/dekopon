@@ -239,6 +239,19 @@ pub(crate) enum BidTime {
     Live(tokio::time::Instant),
 }
 
+impl BidTime {
+    pub(crate) fn covered_by(
+        self,
+        received: tokio::time::Instant,
+        stopped: Option<SystemTime>,
+    ) -> bool {
+        match (self, stopped) {
+            (Self::Recovered { at, .. }, Some(stop)) => at <= stop,
+            (Self::Recovered { restored: at, .. }, None) | (Self::Live(at), _) => at <= received,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Inviter {
     Agent {

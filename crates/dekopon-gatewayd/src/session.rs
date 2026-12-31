@@ -916,17 +916,25 @@ impl Bid {
     }
 
     fn stop(&mut self, (received, stopped): (tokio::time::Instant, SystemTime)) -> bool {
-        let covered = |asked| match asked {
-            BidTime::Recovered { at, .. } => at <= stopped,
-            BidTime::Live(at) => at <= received,
-        };
         match *self {
-            Self::Tag(asked) | Self::Request(asked) if covered(asked) => {
+            Self::Tag(asked) | Self::Request(asked)
+                if asked.covered_by(received, Some(stopped)) =>
+            {
                 *self = Self::Stopped;
                 true
             }
             Self::Tag(_) | Self::Request(_) | Self::Stopped | Self::Nothing => false,
         }
+    }
+}
+
+fn request_time(message: &InboundMessage) -> BidTime {
+    match message.message_id.resumed() {
+        Some(turn) => BidTime::Recovered {
+            at: turn.received_at,
+            restored: message.received_at,
+        },
+        None => BidTime::Live(message.asked_at()),
     }
 }
 
@@ -942,7 +950,7 @@ struct Running {
     company: Company,
     cancellation: SessionCancellation,
     aborts: u8,
-    asked_at: tokio::time::Instant,
+    asked_at: BidTime,
     admitted_at: tokio::time::Instant,
     mapping: participants::Mapping,
     joined: BTreeSet<Subject>,
@@ -1159,7 +1167,7 @@ impl Running {
             request: request_name(message),
             cancellation: SessionCancellation::new(),
             aborts: 0,
-            asked_at: message.asked_at(),
+            asked_at: request_time(message),
             admitted_at,
             mapping: participants::Mapping::for_turn(message),
             participation: TurnParticipation::of(message),
@@ -1946,12 +1954,10 @@ impl Stop<'_> {
                     // A typed stop ends the follow, and the lines that waited because of it go then.
                     OwnerStop::Through(_)
                     | OwnerStop::DiscordThrough { .. }
-                    | OwnerStop::ExplicitThrough(_) => {
+                    | OwnerStop::Message { .. } => {
                         !entry.untagged()
-                            && scope.includes(
-                                entry.message.asked_at().into_std(),
-                                entry.plan.following(),
-                            )
+                            && scope
+                                .includes_turn(request_time(&entry.message), entry.plan.following())
                     }
                 };
                 reaches
@@ -1994,10 +2000,9 @@ impl Mailbox {
         outcome: &mut StopOutcome,
     ) {
         for running in &mut self.active {
-            let own_root = scope.includes(
-                running.asked_at.into_std(),
-                running.lead.cause.invitation().is_some(),
-            ) && request.place.is(&running.native_conversation);
+            let own_root = scope
+                .includes_turn(running.asked_at, running.lead.cause.invitation().is_some())
+                && request.place.is(&running.native_conversation);
             if own_root {
                 running
                     .turn
