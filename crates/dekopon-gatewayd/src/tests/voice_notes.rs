@@ -591,7 +591,7 @@ async fn a_failed_listening_call_is_the_tools_error_and_the_turn_goes_on() {
 #[test]
 fn retrying_a_dropped_listening_answer_keeps_the_conversation_id() {
     let spans = Messages::of(traced(retry_listening()));
-    let sessions = spans.named("gateway.session");
+    let sessions = spans.named("gateway.turn");
     let [session] = sessions.as_slice() else {
         panic!("one voice note")
     };

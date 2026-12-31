@@ -1303,7 +1303,7 @@ impl<'a> CallLine<'a> {
                 })
             }
             ProgressEvent::Started { .. }
-            | ProgressEvent::ModelTurn { .. }
+            | ProgressEvent::ModelStep { .. }
             | ProgressEvent::Retrying { .. }
             | ProgressEvent::RetryAnswered
             | ProgressEvent::Steered { .. }

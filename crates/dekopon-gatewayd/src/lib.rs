@@ -1431,7 +1431,7 @@ fn observe_session(result: Result<(), tokio::task::JoinError>) {
         && !error.is_cancelled()
     {
         let failure = dekopon_core::TaskOutcome::from_join_error(error);
-        dekopon_core::error_event!(event: "gateway_session_task_failed", class: failure.category());
+        dekopon_core::error_event!(event: "gateway_turn_task_failed", class: failure.category());
     }
 }
 

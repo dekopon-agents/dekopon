@@ -55,7 +55,7 @@ async fn every_unmapped_refusal_is_logged_even_when_replies_are_limited() {
     assert_eq!(models.requests(), 0);
     let notices = capture.events_where(
         "dekopon_gatewayd",
-        &[("audit.event", "gateway.session.rejected")],
+        &[("audit.event", "gateway.turn.rejected")],
     );
     assert_eq!(notices.len(), 3, "{}", capture.events_text());
     for (index, notice) in notices.iter().enumerate() {
@@ -133,7 +133,7 @@ async fn stranger_replies(routes: Vec<crate::routes::BoundRoute>) -> (Vec<String
     let rejections = capture
         .events_where(
             "dekopon_gatewayd",
-            &[("audit.event", "gateway.session.rejected")],
+            &[("audit.event", "gateway.turn.rejected")],
         )
         .len();
     (driver.replies(), rejections)
@@ -286,14 +286,12 @@ async fn a_mapped_agent_denial_gets_the_anonymous_refusal_and_names_the_principa
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("audit.event", "gateway.session.rejected")]
+                &[("audit.event", "gateway.turn.rejected")]
             )
             .is_empty()
     );
-    let rejections = capture.events_where(
-        "dekopon_gatewayd",
-        &[("message", "gateway.session.rejected")],
-    );
+    let rejections =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.turn.rejected")]);
     assert_eq!(rejections.len(), 1, "{}", capture.events_text());
     let rejection = &rejections[0];
     for (key, expected) in [
@@ -349,14 +347,12 @@ async fn a_mapped_empty_grant_gets_the_anonymous_refusal() {
         capture
             .events_where(
                 "dekopon_gatewayd",
-                &[("audit.event", "gateway.session.rejected")]
+                &[("audit.event", "gateway.turn.rejected")]
             )
             .is_empty()
     );
-    let rejections = capture.events_where(
-        "dekopon_gatewayd",
-        &[("message", "gateway.session.rejected")],
-    );
+    let rejections =
+        capture.events_where("dekopon_gatewayd", &[("message", "gateway.turn.rejected")]);
     assert_eq!(rejections.len(), 1, "{}", capture.events_text());
     let rejection = &rejections[0];
     for (key, expected) in [

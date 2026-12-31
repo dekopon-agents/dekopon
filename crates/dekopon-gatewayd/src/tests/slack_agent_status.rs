@@ -315,9 +315,9 @@ async fn slack_auto_posts_only_the_answer_and_uses_same_session_native_refusal_f
             agent: "tester".to_owned(),
             max_steps: 8,
         });
-        for turn in 1..=4 {
+        for step in 1..=4 {
             sink.emit(ProgressEvent::Answered {
-                turn,
+                step,
                 tool_calls: 1,
                 duration: Duration::from_millis(1),
                 first_delta: None,

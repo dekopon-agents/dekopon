@@ -61,7 +61,7 @@ fn agent_config_tool_returns_the_prompt_and_effective_grants_without_spending_au
 }
 
 #[test]
-fn agent_config_can_be_inspected_repeatedly_within_a_turn() {
+fn agent_config_can_be_inspected_repeatedly_within_a_step() {
     let model = ScriptedModel::new([
         AssistantTurn::new(
             None,
@@ -99,7 +99,7 @@ fn agent_config_can_be_inspected_repeatedly_within_a_turn() {
 }
 
 #[test]
-fn agent_config_is_copied_once_per_session_across_turns() {
+fn agent_config_is_copied_once_per_turn_across_steps() {
     let model = ScriptedModel::new([
         agent_config_call(json!({})),
         agent_config_call(json!({})),
@@ -111,7 +111,7 @@ fn agent_config_is_copied_once_per_session_across_turns() {
     run_prompt_session(
         &model,
         &runtime,
-        SessionInputs::new("inspect on two turns", limits(4, 32)).with_agent_config(&config),
+        SessionInputs::new("inspect on two steps", limits(4, 32)).with_agent_config(&config),
         &[],
     )
     .0

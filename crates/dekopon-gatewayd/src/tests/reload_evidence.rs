@@ -266,7 +266,7 @@ async fn session_spans_keep_the_generation_activated_for_each_turn() {
             matches!(
                 record,
                 Record::Span {
-                    name: "gateway.session",
+                    name: "gateway.turn",
                     ..
                 }
             )

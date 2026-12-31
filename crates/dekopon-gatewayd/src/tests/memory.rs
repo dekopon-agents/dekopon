@@ -128,7 +128,7 @@ async fn a_memory_persist_span_reaches_the_installed_trace_pipeline() {
     };
     let (message, session, persist) = (
         named("gateway.message"),
-        named("gateway.session"),
+        named("gateway.turn"),
         named("memory.persist"),
     );
     assert_eq!(session.parent_span_id, message.span_context.span_id());
@@ -139,7 +139,7 @@ async fn a_memory_persist_span_reaches_the_installed_trace_pipeline() {
         .events
         .iter()
         .find(|event| event.name == "reply.delivered")
-        .expect("reply.delivered on gateway.session");
+        .expect("reply.delivered on gateway.turn");
     assert!(
         delivered
             .attributes
@@ -1820,7 +1820,7 @@ fn assert_thread_counted_once(
         .collect::<Vec<_>>();
     let wrappers = turn
         .iter()
-        .filter(|span| span.name == "prompt.model_turn")
+        .filter(|span| span.name == "prompt.step")
         .collect::<Vec<_>>();
     assert!(
         !wrappers.is_empty(),
@@ -1836,10 +1836,7 @@ fn assert_thread_counted_once(
             })
             .map(|attribute| attribute.key.as_str())
             .collect::<Vec<_>>();
-        assert!(
-            repeated.is_empty(),
-            "prompt.model_turn repeats {repeated:?}"
-        );
+        assert!(repeated.is_empty(), "prompt.step repeats {repeated:?}");
     }
     for (name, provider) in [
         ("gen_ai.usage.input_tokens", input),

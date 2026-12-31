@@ -98,8 +98,8 @@ fn wake_diagnostics(audit: &Audit) -> Vec<String> {
         .records()
         .into_iter()
         .filter(|event| {
-            event.contains("gateway.session.failed")
-                || event.contains("gateway.session.rejected")
+            event.contains("gateway.turn.failed")
+                || event.contains("gateway.turn.rejected")
                 || event.contains("gateway.wake.tick.failed")
                 || (event.contains("broker.decision") && event.contains("gateway-actions"))
         })
@@ -642,7 +642,7 @@ async fn a_digest_in_a_dm_and_a_second_digest_in_one_space_are_refused_before_pe
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn unchanged_and_empty_digest_probes_start_no_model_turn_and_post_nothing() {
+async fn unchanged_and_empty_digest_probes_start_no_model_step_and_post_nothing() {
     let audit = Audit::exclusive().await;
     for case in ["unchanged", "empty"] {
         let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
@@ -692,7 +692,7 @@ async fn unchanged_and_empty_digest_probes_start_no_model_turn_and_post_nothing(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_digest_whose_channel_got_another_agent_says_so_once_and_starts_no_model_turn() {
+async fn a_digest_whose_channel_got_another_agent_says_so_once_and_starts_no_model_step() {
     let _audit = Audit::exclusive().await;
     let chat = Fauxlack::from_manifest(include_str!("team.yaml")).unwrap();
     let call = request("digest", "probe upper --text waiting | jq -r .text");

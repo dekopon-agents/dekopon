@@ -62,7 +62,7 @@ pub const DECLINE_REPLY_TOOL_NAME: &str = "decline_chat_reply";
 
 pub const DROP_REPLY_TOOL_NAME: &str = "drop_unsent_reply";
 
-const MAX_TOOL_CALLS_PER_TURN: usize = 10;
+const MAX_TOOL_CALLS_PER_STEP: usize = 10;
 
 const MENTIONS_ANOTHER_INSTRUCTION: &str = "This message mentions somebody else, not you. ";
 
@@ -340,13 +340,13 @@ impl<'a> MailboxLease<'a> {
         messages: &mut Vec<ModelMessage>,
         record: &mut RecordBuilder,
         progress: Option<&dyn ProgressSink>,
-        model_turns: u32,
+        model_steps: u32,
     ) {
         let steers = match self.mailbox {
             Mailbox::Open(mailbox) => mailbox.take(),
             Mailbox::Absent | Mailbox::Closed(_) => Vec::new(),
         };
-        self.stage(steers, messages, record, progress, model_turns);
+        self.stage(steers, messages, record, progress, model_steps);
     }
 
     fn seal_or_take(
@@ -355,7 +355,7 @@ impl<'a> MailboxLease<'a> {
         messages: &mut Vec<ModelMessage>,
         record: &mut RecordBuilder,
         progress: Option<&dyn ProgressSink>,
-        model_turns: u32,
+        model_steps: u32,
     ) -> Option<(Seal, Ending)> {
         let mailbox = match self.mailbox {
             Mailbox::Open(mailbox) => mailbox,
@@ -385,7 +385,7 @@ impl<'a> MailboxLease<'a> {
             last.text.push_str("\n\n");
             last.text.push_str(note);
         }
-        self.stage(steers, messages, record, progress, model_turns);
+        self.stage(steers, messages, record, progress, model_steps);
         None
     }
 
@@ -398,13 +398,13 @@ impl<'a> MailboxLease<'a> {
         messages: &mut Vec<ModelMessage>,
         record: &mut RecordBuilder,
         progress: Option<&dyn ProgressSink>,
-        model_turns: u32,
+        model_steps: u32,
     ) {
         let steers = match self.mailbox {
             Mailbox::Open(mailbox) => mailbox.begin_last_call(),
             Mailbox::Absent | Mailbox::Closed(_) => Vec::new(),
         };
-        self.stage(steers, messages, record, progress, model_turns);
+        self.stage(steers, messages, record, progress, model_steps);
     }
 
     fn seal(&mut self) -> Seal {
@@ -425,10 +425,10 @@ impl<'a> MailboxLease<'a> {
         messages: &mut Vec<ModelMessage>,
         record: &mut RecordBuilder,
         progress: Option<&dyn ProgressSink>,
-        model_turns: u32,
+        model_steps: u32,
     ) {
         if !steers.is_empty() {
-            emit(progress, ProgressEvent::Steered { turn: model_turns });
+            emit(progress, ProgressEvent::Steered { step: model_steps });
         }
         for steer in steers {
             self.expects = self.expects.max(steer.expects);
@@ -491,7 +491,7 @@ pub struct PromptOutcome {
     pub answer: String,
     pub limit: Option<Limit>,
     pub disposition: ReplyDisposition,
-    pub model_turns: u32,
+    pub model_steps: u32,
     pub script_calls: u32,
     pub capability_invocations: u32,
     pub suggestions: Vec<ImprovementSuggestion>,
@@ -1346,7 +1346,7 @@ where
     let progress = extensions.progress;
     let cancellation = extensions.cancellation;
     let lease = MailboxLease::new(extensions.steering, extensions.receipt.take());
-    let result = run_turns(model, runtime, messages, limits, extensions, lease);
+    let result = run_steps(model, runtime, messages, limits, extensions, lease);
     if let Err(error) = &result {
         report_end(progress, cancellation, error);
     }
@@ -1383,7 +1383,7 @@ fn emit(progress: Option<&dyn ProgressSink>, event: ProgressEvent) {
     }
 }
 
-fn run_turns<R>(
+fn run_steps<R>(
     model: &dyn ChatModel,
     runtime: &R,
     messages: Vec<ModelMessage>,
@@ -1405,7 +1405,7 @@ where
         },
         ..extensions
     };
-    let result = turns(model, runtime, messages, limits, extensions, &mut lease);
+    let result = steps(model, runtime, messages, limits, extensions, &mut lease);
     if let Some(slot) = saved {
         lease.enter_request();
         if let Some(saved) = slot {
@@ -1428,7 +1428,7 @@ where
     clippy::too_many_lines,
     reason = "reshaped by the unit that next rewrites this"
 )]
-fn turns<R>(
+fn steps<R>(
     model: &dyn ChatModel,
     runtime: &R,
     mut messages: Vec<ModelMessage>,
@@ -1535,12 +1535,12 @@ where
         text: 0,
     };
     let mut agent_config_shown = false;
-    let mut rejected_turns = 0;
+    let mut rejected_steps = 0;
     let mut skill_reads = SkillReads::default();
     let mut suggestions = Vec::new();
 
     let mut models = Vec::new();
-    let mut completed_turns = 0;
+    let mut completed_steps = 0;
     let resumed = checkpoint
         .saved
         .as_deref()
@@ -1604,23 +1604,23 @@ where
         // What arrived at the last seal counts before a limit asks whether the turn may stay silent.
         reply_mode = lease.read_into(reply_mode, &mut reply_notice, messages, record);
         if closing.is_none() && reached.is_none() {
-            if completed_turns == limits.max_steps {
+            if completed_steps == limits.max_steps {
                 reached = Some(Closing::at(Limit::Steps {
                     maximum: limits.max_steps,
                 }));
-            } else if completed_turns > 0
+            } else if completed_steps > 0
                 && let Some(allowed) = cancellation.and_then(CancellationProbe::out_of_time)
             {
                 reached = Some(Closing::at(Limit::Time { allowed }));
             }
         }
-        let model_turns = completed_turns + 1;
+        let model_steps = completed_steps + 1;
         if let Some(now) = reached.take() {
             match at_limit {
                 AtLimit::Stop => return Err(now.unanswered),
                 AtLimit::Answer => {}
             }
-            lease.begin_last_call(messages, record, progress, model_turns);
+            lease.begin_last_call(messages, record, progress, model_steps);
             let may_decline = decline_offered && lease.permits_decline(reply_mode, to_report());
             messages.push(ModelMessage::user(now.limit.closing_note(may_decline)));
             closing = Some(now);
@@ -1628,7 +1628,7 @@ where
         check_cancelled(cancellation)?;
         // What arrives now runs as its own turn, because this one can no longer act on it.
         if closing.is_none() {
-            lease.take(messages, record, progress, model_turns);
+            lease.take(messages, record, progress, model_steps);
             reply_mode = lease.read_into(reply_mode, &mut reply_notice, messages, record);
         }
         if save_step.is_some() && matches!(messages.last(), Some(ModelMessage::User { .. })) {
@@ -1638,8 +1638,8 @@ where
         lease.enter_request();
         (checkpoint.observe)(messages);
         let model_span = tracing::info_span!(
-            "prompt.model_turn",
-            model.turn = model_turns,
+            "prompt.step",
+            step.number = model_steps,
             stream.deltas = tracing::field::Empty,
             stream.first_delta_ms = tracing::field::Empty,
         );
@@ -1647,12 +1647,12 @@ where
         let model_started = Instant::now();
         emit(
             progress,
-            ProgressEvent::ModelTurn {
-                turn: model_turns.min(limits.max_steps),
+            ProgressEvent::ModelStep {
+                step: model_steps.min(limits.max_steps),
                 of: limits.max_steps,
             },
         );
-        let mut stream = TurnStream::new(model_turns, model_started, progress, cancellation);
+        let mut stream = StepStream::new(model_steps, model_started, progress, cancellation);
         let mut request_messages = messages.clone();
         let asset_request = request_assets.map_or_else(AssetRequest::default, |source| {
             source.prepare_request(&mut request_messages, asset_bytes.text)
@@ -1697,7 +1697,7 @@ where
                 target: "dekopon_agent::audit",
                 {
                     audit.event = "agent.model.prompt",
-                    model.turn = model_turns,
+                    step.number = model_steps,
                     transcript.scope = scope,
                     transcript.segment = segment,
                     transcript.segments = segments,
@@ -1729,28 +1729,28 @@ where
                     && lease.is_open()
                     && !cancellation.is_some_and(CancellationProbe::is_cancelled);
                 tracing::info!(
-                    name: "accounting.model.turn",
+                    name: "accounting.step",
                     target: "dekopon_agent::audit",
                     {
-                        audit.event = "accounting.model.turn",
+                        audit.event = "accounting.step",
                         asset.inventory.count = inventory.count,
                         asset.inventory.bytes = inventory.bytes,
                         asset.inventory.referenced = inventory.referenced,
                         asset.inventory.omitted = inventory.omitted,
-                        model.turn = model_turns,
+                        step.number = model_steps,
                         agent = agent,
                         duration_ms = milliseconds(model_started.elapsed()),
                         message.count = messages.len(),
                         outcome = if steered { "steered" } else { "interrupted" },
                     },
-                    "accounting.model.turn"
+                    "accounting.step"
                 );
                 tracing::info!(
                     name: "agent.model.answer",
                     target: "dekopon_agent::audit",
                     {
                         audit.event = "agent.model.answer",
-                        model.turn = model_turns,
+                        step.number = model_steps,
                         answer = stream.text().as_str(),
                         tool_calls = %tool_calls_json(&[]),
                         stream.interrupted = true,
@@ -1765,23 +1765,23 @@ where
             }
             Err(InferenceError::OverBudget(refusal)) => {
                 tracing::info!(
-                    name: "accounting.model.turn",
+                    name: "accounting.step",
                     target: "dekopon_agent::audit",
                     {
-                        audit.event = "accounting.model.turn",
+                        audit.event = "accounting.step",
                         asset.inventory.count = inventory.count,
                         asset.inventory.bytes = inventory.bytes,
                         asset.inventory.referenced = inventory.referenced,
                         asset.inventory.omitted = inventory.omitted,
-                        model.turn = model_turns,
+                        step.number = model_steps,
                         agent = agent,
                         duration_ms = milliseconds(model_started.elapsed()),
                         outcome = "refused",
                         refusal = %refusal,
                     },
-                    "accounting.model.turn"
+                    "accounting.step"
                 );
-                if completed_turns == 0 {
+                if completed_steps == 0 {
                     return Err(InferenceError::OverBudget(refusal).into());
                 }
                 if let Some(closing) = closing {
@@ -1794,36 +1794,36 @@ where
                 dekopon_core::error_event!(
                     target: "dekopon_agent::audit",
                     {
-                        audit.event = "accounting.model.turn",
+                        audit.event = "accounting.step",
                         asset.inventory.count = inventory.count,
                         asset.inventory.bytes = inventory.bytes,
                         asset.inventory.referenced = inventory.referenced,
                         asset.inventory.omitted = inventory.omitted,
-                        model.turn = model_turns,
+                        step.number = model_steps,
                         agent = agent,
                         duration_ms = milliseconds(model_started.elapsed()),
                         outcome = "failed",
                         error = %error,
                     },
-                    "accounting.model.turn"
+                    "accounting.step"
                 );
                 return Err(closing.map_or_else(|| error.into(), |closing| closing.unanswered));
             }
         };
-        completed_turns = model_turns;
+        completed_steps = model_steps;
         if let Some(observer) = usage_observer {
             observer.observe(turn.usage);
         }
         tracing::info!(
-            name: "accounting.model.turn",
+            name: "accounting.step",
             target: "dekopon_agent::audit",
             {
-                audit.event = "accounting.model.turn",
+                audit.event = "accounting.step",
                         asset.inventory.count = inventory.count,
                         asset.inventory.bytes = inventory.bytes,
                         asset.inventory.referenced = inventory.referenced,
                         asset.inventory.omitted = inventory.omitted,
-                model.turn = model_turns,
+                step.number = model_steps,
                 agent = agent,
                 duration_ms = milliseconds(model_started.elapsed()),
                 message.count = messages.len(),
@@ -1840,14 +1840,14 @@ where
                     .is_some_and(|content| !content.trim().is_empty()),
                 outcome = "succeeded",
             },
-            "accounting.model.turn"
+            "accounting.step"
         );
         tracing::info!(
             name: "agent.model.answer",
             target: "dekopon_agent::audit",
             {
                 audit.event = "agent.model.answer",
-                model.turn = model_turns,
+                step.number = model_steps,
                 answer = turn.content.as_deref().unwrap_or_default(),
                 tool_calls = %tool_calls_json(&turn.tool_calls),
             },
@@ -1867,13 +1867,13 @@ where
                         Err(error) => (error.telemetry_kind(), SpanOutcome::ExitedNonzero),
                     }
                 };
-                finish_tool(outcome, tool_span(model_turns, call).record("error.type", refused));
+                finish_tool(outcome, tool_span(model_steps, call).record("error.type", refused));
                 tracing::info!(
                     name: "agent.tool.rejected",
                     target: "dekopon_agent::audit",
                     {
                         audit.event = "agent.tool.rejected",
-                        model.turn = model_turns,
+                        step.number = model_steps,
                         gen_ai.tool.call.id = dekopon_core::bounded_attribute(call.id.as_str()).as_ref(),
                         error.type = refused,
                         rejection.fed_back = false,
@@ -1888,7 +1888,7 @@ where
         emit(
             progress,
             ProgressEvent::Answered {
-                turn: model_turns,
+                step: model_steps,
                 tool_calls: requested,
                 duration: model_started.elapsed(),
                 first_delta: stream.first_delta(),
@@ -1898,33 +1898,33 @@ where
             for call in &turn.tool_calls {
                 finish_tool(
                     SpanOutcome::Cancelled,
-                    tool_span(model_turns, call).record("error.type", NOT_DISPATCHED),
+                    tool_span(model_steps, call).record("error.type", NOT_DISPATCHED),
                 );
             }
         })?;
         record.assistant(&turn);
         let mut rejections = Rejections {
-            model_turn: model_turns,
-            consecutive: &mut rejected_turns,
+            model_step: model_steps,
+            consecutive: &mut rejected_steps,
             remaining: turn.tool_calls.len(),
             pending: Vec::new(),
         };
-        if turn.tool_calls.len() > MAX_TOOL_CALLS_PER_TURN {
+        if turn.tool_calls.len() > MAX_TOOL_CALLS_PER_STEP {
             let error = PromptError::TooManyToolCalls {
                 actual: turn.tool_calls.len(),
-                maximum: MAX_TOOL_CALLS_PER_TURN,
+                maximum: MAX_TOOL_CALLS_PER_STEP,
             };
             for call in &turn.tool_calls {
                 finish_tool(
                     SpanOutcome::OverLimit,
-                    tool_span(model_turns, call).record("error.type", error.telemetry_kind()),
+                    tool_span(model_steps, call).record("error.type", error.telemetry_kind()),
                 );
             }
             dekopon_core::error_event!(
                 target: "dekopon_agent::audit",
                 {
                     audit.event = "agent.tool.rejected",
-                    model.turn = model_turns,
+                    step.number = model_steps,
                     tool_call.count = turn.tool_calls.len(),
                     error.type = error.telemetry_kind(),
                 },
@@ -1949,10 +1949,10 @@ where
                 };
                 finish_tool(
                     outcome,
-                    tool_span(model_turns, call).record("error.type", reason),
+                    tool_span(model_steps, call).record("error.type", reason),
                 );
             }
-            reject_empty_tool_call(model_turns, index + 1);
+            reject_empty_tool_call(model_steps, index + 1);
             return Err(PromptError::EmptyToolCallId);
         }
         messages.push(assistant_message(&turn));
@@ -1969,7 +1969,7 @@ where
                     && no_reply_arguments(call).is_ok()
             });
             for call in drops {
-                let span = tool_span(model_turns, call).entered();
+                let span = tool_span(model_steps, call).entered();
                 finish_tool(SpanOutcome::Succeeded, &span);
                 rejections.accept(record);
                 let result = lease.unsent.drop_all();
@@ -1993,7 +1993,7 @@ where
                     };
                     finish_tool(
                         outcome,
-                        tool_span(model_turns, call).record("error.type", reason),
+                        tool_span(model_steps, call).record("error.type", reason),
                     );
                 }
                 let mut rejection = ToolRejection::from(error);
@@ -2011,11 +2011,11 @@ where
                     if !std::ptr::eq(call, decline) {
                         finish_tool(
                             SpanOutcome::RefusedByPolicy,
-                            tool_span(model_turns, call).record("error.type", NOT_DISPATCHED),
+                            tool_span(model_steps, call).record("error.type", NOT_DISPATCHED),
                         );
                     }
                 }
-                let span = tool_span(model_turns, decline).entered();
+                let span = tool_span(model_steps, decline).entered();
                 check_cancelled(cancellation).inspect_err(|_| {
                     finish_tool(
                         SpanOutcome::Cancelled,
@@ -2046,7 +2046,7 @@ where
                         SessionOutcome::Answered,
                     ),
                     None => {
-                        record_decline(model_turns);
+                        record_decline(model_steps);
                         (
                             String::new(),
                             None,
@@ -2061,7 +2061,7 @@ where
                         models,
                         outcome,
                         elapsed: session_started.elapsed(),
-                        turns: model_turns,
+                        steps: model_steps,
                         tool_calls,
                     },
                 );
@@ -2069,14 +2069,14 @@ where
                     answer,
                     limit,
                     disposition,
-                    model_turns,
+                    model_steps,
                     script_calls,
                     capability_invocations: runtime.capability_calls_used(),
                     suggestions,
                 });
             }
 
-            if model_turns == limits.max_steps && ran() > 0 {
+            if model_steps == limits.max_steps && ran() > 0 {
                 reached = Some(Closing {
                     limit: Limit::Steps {
                         maximum: limits.max_steps,
@@ -2084,7 +2084,7 @@ where
                     unanswered: PromptError::UnreportedCapabilityWork,
                 });
             }
-            rejected_turns = 0;
+            rejected_steps = 0;
             for call in others {
                 let reason = if call.function.name == DECLINE_REPLY_TOOL_NAME {
                     "reply-required"
@@ -2093,7 +2093,7 @@ where
                 };
                 finish_tool(
                     SpanOutcome::RefusedByPolicy,
-                    tool_span(model_turns, call).record("error.type", reason),
+                    tool_span(model_steps, call).record("error.type", reason),
                 );
                 messages.push(ModelMessage::tool(
                     call.id.clone(),
@@ -2121,7 +2121,7 @@ where
             if position > 0 {
                 (checkpoint.observe)(messages);
             }
-            let span = tool_span(model_turns, call).entered();
+            let span = tool_span(model_steps, call).entered();
             let before_dispatch = |messages: &mut Vec<ModelMessage>| {
                 check_cancelled(cancellation).inspect_err(|_| {
                     finish_tool(SpanOutcome::Cancelled, span.record("error.type", NOT_DISPATCHED));
@@ -2139,7 +2139,7 @@ where
                     messages,
                     config,
                     call,
-                    model_turns,
+                    model_steps,
                     &mut agent_config_shown,
                     || {
                         !authorize_agent_config
@@ -2149,7 +2149,7 @@ where
                 )
                 .map_err(ToolRejection::from)
             } else if name == SKILL_TOOL_NAME && !skills.is_empty() {
-                skills::read_skill_into(messages, skills, &mut skill_reads, call, model_turns)
+                skills::read_skill_into(messages, skills, &mut skill_reads, call, model_steps)
             } else if name == DROP_REPLY_TOOL_NAME && drop_offered {
                 no_reply_arguments(call)
                     .map(|()| {
@@ -2160,7 +2160,7 @@ where
                     .map_err(ToolRejection::from)
             } else if name == IMPROVEMENT_TOOL_NAME {
                 refusal = SpanOutcome::OverLimit;
-                improvement::suggest_improvement_into(messages, &mut suggestions, call, model_turns)
+                improvement::suggest_improvement_into(messages, &mut suggestions, call, model_steps)
             } else if name == ASSET_TOOL_NAME
                 && let Some(source) = assets
             {
@@ -2230,7 +2230,7 @@ where
                     target: "dekopon_agent::audit",
                     {
                         audit.event = "agent.tool.script",
-                        model.turn = model_turns,
+                        step.number = model_steps,
                         gen_ai.tool.call.id = dekopon_core::bounded_attribute(call.id.as_str()).as_ref(),
                         script = script.as_str(),
                     },
@@ -2255,7 +2255,7 @@ where
                     target: "dekopon_agent::audit",
                     {
                         audit.event = "agent.tool.output",
-                        model.turn = model_turns,
+                        step.number = model_steps,
                         gen_ai.tool.call.id = dekopon_core::bounded_attribute(call.id.as_str()).as_ref(),
                         output = outcome.output.as_str(),
                     },
@@ -2378,7 +2378,7 @@ where
         for (_, call) in calls {
             finish_tool(
                 SpanOutcome::Cancelled,
-                tool_span(model_turns, call).record("error.type", NOT_DISPATCHED),
+                tool_span(model_steps, call).record("error.type", NOT_DISPATCHED),
             );
         }
         if let Some(notes) = notes
@@ -2411,15 +2411,15 @@ where
             continue;
         }
         if turn.tool_calls.is_empty() || asked.is_some() {
-            rejected_turns = 0;
+            rejected_steps = 0;
             check_cancelled(cancellation)?;
             let ending = match (asked, turn.content) {
                 (Some(question), _) => Ending::Question(question),
                 (None, Some(text)) if !text.trim().is_empty() => Ending::Reply(text),
                 (None, Some(_) | None) => Ending::Empty,
             };
-            let (seal, ending) = if closing.is_none() && model_turns < limits.max_steps {
-                let sealed = lease.seal_or_take(ending, messages, record, progress, model_turns);
+            let (seal, ending) = if closing.is_none() && model_steps < limits.max_steps {
+                let sealed = lease.seal_or_take(ending, messages, record, progress, model_steps);
                 let Some(sealed) = sealed else {
                     drop(questions.and_then(Questions::take));
                     continue;
@@ -2441,7 +2441,7 @@ where
             let (answer, disposition, outcome) = match answer {
                 Some(answer) => (answer, ReplyDisposition::Send, SessionOutcome::Answered),
                 None if closing.is_none() && reply_mode.answers_a_subagent() => {
-                    record_decline(model_turns);
+                    record_decline(model_steps);
                     (
                         String::new(),
                         ReplyDisposition::Suppress,
@@ -2461,7 +2461,7 @@ where
                     models,
                     outcome,
                     elapsed: session_started.elapsed(),
-                    turns: model_turns,
+                    steps: model_steps,
                     tool_calls,
                 },
             );
@@ -2469,7 +2469,7 @@ where
                 answer,
                 limit: closing.map(|closing| closing.limit),
                 disposition,
-                model_turns,
+                model_steps,
                 script_calls,
                 capability_invocations: runtime.capability_calls_used(),
                 suggestions,
@@ -2480,11 +2480,11 @@ where
 
 const NOT_DISPATCHED: &str = "not-dispatched";
 
-fn tool_span(turn: u32, call: &ModelToolCall) -> tracing::Span {
+fn tool_span(step: u32, call: &ModelToolCall) -> tracing::Span {
     tracing::info_span!(
         "tool.call",
         gen_ai.operation.name = "execute_tool",
-        model.turn = turn,
+        step.number = step,
         gen_ai.tool.name = dekopon_core::bounded_attribute(&call.function.name).as_ref(),
         gen_ai.tool.call.id = dekopon_core::bounded_attribute(call.id.as_str()).as_ref(),
         error.type = tracing::field::Empty,
@@ -2498,13 +2498,13 @@ fn tool_span(turn: u32, call: &ModelToolCall) -> tracing::Span {
     )
 }
 
-fn record_decline(model_turns: u32) {
+fn record_decline(model_steps: u32) {
     tracing::info!(
         name: "agent.reply.declined",
         target: "dekopon_agent::audit",
         {
             audit.event = "agent.reply.declined",
-            model.turn = model_turns,
+            step.number = model_steps,
         },
         "agent.reply.declined"
     );
@@ -2518,8 +2518,8 @@ fn check_cancelled(cancellation: Option<&dyn CancellationProbe>) -> Result<(), P
     }
 }
 
-struct TurnStream<'a> {
-    turn: u32,
+struct StepStream<'a> {
+    step: u32,
     started: Instant,
     progress: Option<&'a dyn ProgressSink>,
     cancellation: Option<&'a dyn CancellationProbe>,
@@ -2529,15 +2529,15 @@ struct TurnStream<'a> {
     first_delta: Option<Duration>,
 }
 
-impl<'a> TurnStream<'a> {
+impl<'a> StepStream<'a> {
     fn new(
-        turn: u32,
+        step: u32,
         started: Instant,
         progress: Option<&'a dyn ProgressSink>,
         cancellation: Option<&'a dyn CancellationProbe>,
     ) -> Self {
         Self {
-            turn,
+            step,
             started,
             progress,
             cancellation,
@@ -2584,14 +2584,14 @@ impl<'a> TurnStream<'a> {
         self.text.push(&delta);
         if self.text.len() > STREAMED_TEXT_BOUND_BYTES {
             if let Some(progress) = self.progress {
-                progress.text_overflow(self.turn, &delta, &self.text);
+                progress.text_overflow(self.step, &delta, &self.text);
             }
             return;
         }
         emit(
             self.progress,
             ProgressEvent::TextDelta {
-                turn: self.turn,
+                step: self.step,
                 text: delta,
                 cumulative_chars: self.chars,
             },
@@ -2634,13 +2634,13 @@ pub fn format_script_outcome(outcome: &ScriptOutcome) -> String {
     text
 }
 
-fn reject_tool_call(model_turn: u32, call_id: &str, error_type: &'static str, fed_back: bool) {
+fn reject_tool_call(model_step: u32, call_id: &str, error_type: &'static str, fed_back: bool) {
     if fed_back {
         dekopon_core::warn_event!(
             target: "dekopon_agent::audit",
             {
                 audit.event = "agent.tool.rejected",
-                model.turn = model_turn,
+                step.number = model_step,
                 gen_ai.tool.call.id = dekopon_core::bounded_attribute(call_id).as_ref(),
                 error.type = error_type,
                 rejection.fed_back = fed_back,
@@ -2652,7 +2652,7 @@ fn reject_tool_call(model_turn: u32, call_id: &str, error_type: &'static str, fe
             target: "dekopon_agent::audit",
             {
                 audit.event = "agent.tool.rejected",
-                model.turn = model_turn,
+                step.number = model_step,
                 gen_ai.tool.call.id = dekopon_core::bounded_attribute(call_id).as_ref(),
                 error.type = error_type,
                 rejection.fed_back = fed_back,
@@ -2662,10 +2662,10 @@ fn reject_tool_call(model_turn: u32, call_id: &str, error_type: &'static str, fe
     }
 }
 
-fn reject_empty_tool_call(model_turn: u32, position: usize) {
+fn reject_empty_tool_call(model_step: u32, position: usize) {
     dekopon_core::error_event!(target: "dekopon_agent::audit", {
         audit.event = "agent.tool.rejected",
-        model.turn = model_turn,
+        step.number = model_step,
         tool_call.position = position,
         error.type = PromptError::EmptyToolCallId.telemetry_kind(),
         rejection.fed_back = false,
@@ -2709,7 +2709,7 @@ impl From<PromptError> for ToolRejection {
 }
 
 struct Rejections<'a> {
-    model_turn: u32,
+    model_step: u32,
     consecutive: &'a mut u8,
     remaining: usize,
     pending: Vec<(&'a ModelToolCall, ToolRejection)>,
@@ -2720,7 +2720,7 @@ impl<'a> Rejections<'a> {
         *self.consecutive = 0;
         for (call, rejection) in self.pending.drain(..) {
             reject_tool_call(
-                self.model_turn,
+                self.model_step,
                 call.id.as_str(),
                 rejection.error.telemetry_kind(),
                 true,
@@ -2736,10 +2736,10 @@ impl<'a> Rejections<'a> {
         calls: &[&'a ModelToolCall],
         rejection: ToolRejection,
     ) -> Result<(), PromptError> {
-        const MAX_REJECTED_TURNS: u8 = 3;
+        const MAX_REJECTED_STEPS: u8 = 3;
         self.remaining -= calls.len();
         // A valid sibling can still rescue the batch until the last call is rejected.
-        if *self.consecutive + 1 == MAX_REJECTED_TURNS
+        if *self.consecutive + 1 == MAX_REJECTED_STEPS
             && self.remaining > 0
             && let [call] = calls
         {
@@ -2753,10 +2753,10 @@ impl<'a> Rejections<'a> {
         if self.remaining == 0 {
             *self.consecutive += 1;
         }
-        let answered = *self.consecutive < MAX_REJECTED_TURNS;
+        let answered = *self.consecutive < MAX_REJECTED_STEPS;
         for (call, pending) in self.pending.drain(..) {
             reject_tool_call(
-                self.model_turn,
+                self.model_step,
                 call.id.as_str(),
                 pending.error.telemetry_kind(),
                 false,
@@ -2765,7 +2765,7 @@ impl<'a> Rejections<'a> {
         let ToolRejection { error, feedback } = rejection;
         for call in calls {
             reject_tool_call(
-                self.model_turn,
+                self.model_step,
                 call.id.as_str(),
                 error.telemetry_kind(),
                 answered,
@@ -2932,7 +2932,7 @@ fn inspect_agent_config_into(
     messages: &mut Vec<ModelMessage>,
     config: &AgentConfigView,
     call: &ModelToolCall,
-    model_turn: u32,
+    model_step: u32,
     already_shown: &mut bool,
     authorize: impl FnOnce() -> bool,
 ) -> Result<RecordedOutcome, PromptError> {
@@ -2957,7 +2957,7 @@ fn inspect_agent_config_into(
         target: "dekopon_agent::audit",
         {
             audit.event = "agent.config.inspected",
-            model.turn = model_turn,
+            step.number = model_step,
             gen_ai.tool.call.id = dekopon_core::bounded_attribute(call.id.as_str()).as_ref(),
             config.bytes = result.len(),
             config.repeated = *already_shown,

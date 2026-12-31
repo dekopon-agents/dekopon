@@ -1561,10 +1561,7 @@ async fn discord_does_not_read_back_a_live_stop_that_cancelled_work() {
             .until("live stop cancels the turn", || {
                 world
                     .logs
-                    .events_where(
-                        "dekopon_gatewayd",
-                        &[("message", "gateway.session.cancelled")],
-                    )
+                    .events_where("dekopon_gatewayd", &[("message", "gateway.turn.cancelled")])
                     .len()
                     == index + 1
             })

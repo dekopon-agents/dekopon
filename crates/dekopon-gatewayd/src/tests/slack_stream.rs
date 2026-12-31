@@ -78,25 +78,25 @@ impl Turn {
         }
     }
 
-    fn write(&self, turn: u32, text: &str) {
+    fn write(&self, step: u32, text: &str) {
         let delta = dekopon_test_support::scripted_text(&[delta(text)]);
         self.sink.emit(ProgressEvent::TextDelta {
-            turn,
+            step,
             cumulative_chars: text.chars().count(),
             text: delta,
         });
     }
 
-    fn command(&self, turn: u32) {
+    fn command(&self, step: u32) {
         self.sink.emit(ProgressEvent::Answered {
-            turn,
+            step,
             tool_calls: 1,
             duration: Duration::ZERO,
             first_delta: None,
         });
         self.sink.emit(ProgressEvent::StepStarted {
             remark: None,
-            doing: Some(ProgressNote::working(&format!("Step {turn}"))),
+            doing: Some(ProgressNote::working(&format!("Step {step}"))),
             command: None,
         });
         self.sink.emit(ProgressEvent::StepFinished {
@@ -105,9 +105,9 @@ impl Turn {
     }
 
     // Writes the pieces one at a time and waits for Slack to be sent each.
-    async fn write_all(&self, slack: &ScriptedSlack, turn: u32, pieces: &[String]) {
+    async fn write_all(&self, slack: &ScriptedSlack, step: u32, pieces: &[String]) {
         for (index, piece) in pieces.iter().enumerate() {
-            self.write(turn, piece);
+            self.write(step, piece);
             match index {
                 0 => slack.reached("chat.startStream", 1).await,
                 _ => {
@@ -869,7 +869,7 @@ async fn a_reader_stop_while_removing_a_preview_ends_the_turn_before_its_replace
     });
     let turn = Turn::start(&slack);
     turn.write_all(&slack, 1, &pieces(1, 300)).await;
-    turn.sink.emit(ProgressEvent::Steered { turn: 2 });
+    turn.sink.emit(ProgressEvent::Steered { step: 2 });
     let replacement = words("next", 80);
     turn.write(2, &replacement);
     slack.reached("chat.stopStream", 1).await;
@@ -1145,7 +1145,7 @@ async fn a_streamed_message_slack_will_not_delete_becomes_the_start_of_the_reply
         turn.write_all(&slack, 1, &report[..1]).await;
         let mut text = report.concat();
         if case != Case::SameAnswer {
-            turn.sink.emit(ProgressEvent::Steered { turn: 2 });
+            turn.sink.emit(ProgressEvent::Steered { step: 2 });
             slack.reached("chat.delete", 1).await;
             settle().await;
             let aside = words("aside", 80);
@@ -1191,7 +1191,7 @@ async fn an_edit_of_a_kept_message_that_may_have_landed_is_not_followed_by_a_sec
     let report = pieces(1, 300).remove(0);
     turn.write_all(&slack, 1, std::slice::from_ref(&report))
         .await;
-    turn.sink.emit(ProgressEvent::Steered { turn: 2 });
+    turn.sink.emit(ProgressEvent::Steered { step: 2 });
     slack.reached("chat.delete", 1).await;
     settle().await;
     let reply = signed(&format!("{report}\n\nAside."));
@@ -1276,7 +1276,7 @@ async fn an_answer_held_back_for_a_new_message_is_replaced_by_the_next_one() {
     let slack = taken();
     let turn = Turn::start(&slack);
     turn.write_all(&slack, 1, &pieces(1, 300)).await;
-    turn.sink.emit(ProgressEvent::Steered { turn: 2 });
+    turn.sink.emit(ProgressEvent::Steered { step: 2 });
     slack.reached("chat.delete", 1).await;
     let answer = words("next", 80);
     turn.write(2, &answer);

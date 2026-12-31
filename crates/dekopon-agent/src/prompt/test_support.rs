@@ -259,13 +259,13 @@ pub(super) struct RecordingSink {
 impl ProgressSink for RecordingSink {
     fn text_overflow(
         &self,
-        turn: u32,
+        step: u32,
         delta: &dekopon_model::ModelText,
         cumulative: &dekopon_model::ModelText,
     ) {
         self.overflow
             .lock()
-            .push((turn, delta.len(), cumulative.len()));
+            .push((step, delta.len(), cumulative.len()));
     }
 
     fn emit(&self, event: ProgressEvent) {
@@ -307,19 +307,19 @@ fn progress_label(event: &ProgressEvent) -> String {
         ProgressEvent::Started { agent, max_steps } => {
             format!("started {agent} of {max_steps}")
         }
-        ProgressEvent::ModelTurn { turn, of } => format!("model-turn {turn}/{of}"),
+        ProgressEvent::ModelStep { step, of } => format!("model-step {step}/{of}"),
         ProgressEvent::Retrying { .. } => "retrying".to_owned(),
         ProgressEvent::RetryAnswered => "retry_answered".to_owned(),
-        ProgressEvent::Steered { turn } => format!("steered {turn}"),
+        ProgressEvent::Steered { step } => format!("steered {step}"),
         ProgressEvent::Note { text, eta } => format!("note {:?} {eta:?}", text.as_str()),
         ProgressEvent::TextDelta {
-            turn,
+            step,
             text,
             cumulative_chars,
-        } => format!("text-delta {turn} {:?} {cumulative_chars}", text.as_str()),
+        } => format!("text-delta {step} {:?} {cumulative_chars}", text.as_str()),
         ProgressEvent::Answered {
-            turn, tool_calls, ..
-        } => format!("answered {turn} calls={tool_calls}"),
+            step, tool_calls, ..
+        } => format!("answered {step} calls={tool_calls}"),
         ProgressEvent::ToolStarted { word, .. } => format!("tool-started {}", word.as_str()),
         ProgressEvent::ToolFinished { word, outcome, .. } => {
             format!("tool-finished {} {outcome:?}", word.as_str())
@@ -342,10 +342,10 @@ fn progress_label(event: &ProgressEvent) -> String {
         ProgressEvent::Failed { class } => format!("failed {class:?}"),
         ProgressEvent::Finished {
             outcome,
-            turns,
+            steps,
             tool_calls,
             ..
-        } => format!("finished {outcome:?} turns={turns} calls={tool_calls}"),
+        } => format!("finished {outcome:?} steps={steps} calls={tool_calls}"),
     }
 }
 

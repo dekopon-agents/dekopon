@@ -459,11 +459,7 @@ async fn ctrl_c_stops_the_turn_this_post_started() {
         "{}",
         err(&stopped)
     );
-    assert!(
-        audit
-            .wait_for_gateway_event("gateway.session.cancelled")
-            .await
-    );
+    assert!(audit.wait_for_gateway_event("gateway.turn.cancelled").await);
     assert_eq!(fixture.model_requests.load(Ordering::SeqCst), 1);
     fixture.shutdown().await;
 }

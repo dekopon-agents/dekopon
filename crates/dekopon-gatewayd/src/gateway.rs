@@ -1209,7 +1209,7 @@ impl Gateway {
         .is_err()
         {
             dekopon_core::warn_event!(
-                event: "gateway_sessions_abandoned",
+                event: "gateway_turns_abandoned",
                 class: "shutdown-timeout"
             );
             sessions.abort_all();
@@ -1706,16 +1706,16 @@ impl Gateway {
         let (transport, via) = (&request.transport, via_label(request.via));
         match running.ignored_reason() {
             None => tracing::info!(
-                name: "gateway.session.stop.requested",
+                name: "gateway.turn.stop.requested",
                 %transport,
                 via,
-                "gateway.session.stop.requested"
+                "gateway.turn.stop.requested"
             ),
             Some(reason) => tracing::debug!(
-                name: "gateway.session.stop.ignored",
+                name: "gateway.turn.stop.ignored",
                 %transport,
                 reason,
-                "gateway.session.stop.ignored"
+                "gateway.turn.stop.ignored"
             ),
         }
         effects.edits = edits;

@@ -6136,7 +6136,7 @@ pub(crate) mod retention_tests {
                 tracing_subscriber::EnvFilter::try_new(crate::OTEL_TRACE_FILTER).unwrap(),
             ))
             .set_default();
-        let span = tracing::info_span!("gateway.session");
+        let span = tracing::info_span!("gateway.turn");
         assert!(
             span.metadata()
                 .unwrap()
@@ -6152,11 +6152,11 @@ pub(crate) mod retention_tests {
             &[("audit.event", "gateway.asset.retention_miss")],
         );
         assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!(events[0].parent(), Some("gateway.session"));
+        assert_eq!(events[0].parent(), Some("gateway.turn"));
         assert!(capture.records().iter().any(|record| matches!(
             record,
             dekopon_test_support::Record::Span {
-                name: "gateway.session",
+                name: "gateway.turn",
                 ..
             }
         )));

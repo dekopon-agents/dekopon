@@ -93,7 +93,7 @@ fn text_transcript(fragments: &[&str]) -> String {
 }
 
 #[test]
-fn a_two_turn_tool_session_reports_every_seam_in_order() {
+fn a_two_step_tool_turn_reports_every_seam_in_order() {
     let model = ScriptedModel::new([script_call("call-1", "echo one"), answer("done")]);
     let runtime = RecordingRuntime::new(1);
     let (sink, progress) = recording_sink();
@@ -111,20 +111,20 @@ fn a_two_turn_tool_session_reports_every_seam_in_order() {
     assert_eq!(
         sink.labels(),
         vec![
-            "model-turn 1/4",
+            "model-step 1/4",
             "answered 1 calls=1",
             "step-started None Some(\"echo one\")",
             "step-finished finished",
-            "model-turn 2/4",
+            "model-step 2/4",
             "answered 2 calls=0",
-            "finished Answered turns=2 calls=1",
+            "finished Answered steps=2 calls=1",
         ],
         "the whole session, in the order a person watching it happened"
     );
 }
 
 #[test]
-fn an_interrupted_turn_stops_the_session_and_names_who_asked() {
+fn an_interrupted_step_stops_the_turn_and_names_who_asked() {
     let model = TranscriptModel::new(&text_transcript(&["draft"]), answer("never delivered"));
     let runtime = RecordingRuntime::new(0);
     let (sink, progress) = recording_sink();
@@ -142,7 +142,7 @@ fn an_interrupted_turn_stops_the_session_and_names_who_asked() {
         &[],
     )
     .0
-    .expect_err("an interrupted turn ends the session");
+    .expect_err("an interrupted step ends the turn");
 
     assert!(
         matches!(error, PromptError::Cancelled),
@@ -152,7 +152,7 @@ fn an_interrupted_turn_stops_the_session_and_names_who_asked() {
     assert_eq!(
         sink.labels(),
         vec![
-            "model-turn 1/2",
+            "model-step 1/2",
             "text-delta 1 \"draft\" 5",
             "cancelled User { via: NativeStop }",
         ],
@@ -226,13 +226,13 @@ fn every_streamed_fragment_reaches_the_surface_with_its_running_character_count(
     assert_eq!(
         sink.labels(),
         vec![
-            "model-turn 1/2",
+            "model-step 1/2",
             "text-delta 1 \"Hel\" 3",
             "text-delta 1 \"lo there\" 11",
             "answered 1 calls=0",
-            "finished Answered turns=1 calls=0",
+            "finished Answered steps=1 calls=0",
         ],
-        "each fragment as it arrived, with the turn's running count"
+        "each fragment as it arrived, with the step's running count"
     );
 }
 
@@ -272,7 +272,7 @@ fn fragments_stop_at_the_bound_but_the_live_tail_can_follow_the_turn() {
 }
 
 #[test]
-fn a_session_that_runs_out_of_turns_reports_the_budget_it_spent() {
+fn a_turn_that_runs_out_of_steps_reports_the_budget_it_spent() {
     let model = ScriptedModel::new([script_call("call-1", "echo one")]);
     let runtime = RecordingRuntime::new(1);
     let (sink, progress) = recording_sink();
@@ -284,7 +284,7 @@ fn a_session_that_runs_out_of_turns_reports_the_budget_it_spent() {
         &[],
     )
     .0
-    .expect_err("one turn that asks for a tool cannot answer");
+    .expect_err("one step that asks for a tool cannot answer");
 
     assert!(
         matches!(error, PromptError::MaxSteps { maximum: 1 }),
@@ -293,11 +293,11 @@ fn a_session_that_runs_out_of_turns_reports_the_budget_it_spent() {
     assert_eq!(
         sink.labels(),
         vec![
-            "model-turn 1/1",
+            "model-step 1/1",
             "answered 1 calls=1",
             "step-started None Some(\"echo one\")",
             "step-finished finished",
-            "model-turn 1/1",
+            "model-step 1/1",
             "failed StepBudget",
         ]
     );
@@ -343,9 +343,9 @@ fn a_declined_continuation_finishes_with_nothing_to_deliver() {
     assert_eq!(
         sink.labels(),
         vec![
-            "model-turn 1/2",
+            "model-step 1/2",
             "answered 1 calls=1",
-            "finished Declined turns=1 calls=1",
+            "finished Declined steps=1 calls=1",
         ]
     );
 }

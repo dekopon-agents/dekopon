@@ -193,7 +193,7 @@ if [ "$observed" -ne 1 ]; then
   exit 1
 fi
 
-for operation_name in transport.receive gateway.message gateway.session broker.invocation provider.compile provider.invoke; do
+for operation_name in transport.receive gateway.message gateway.turn prompt.step broker.invocation provider.compile provider.invoke; do
   jq -e --arg service "$service_name" --arg operation_name "$operation_name" \
     'any(.hits[]?; .service_name == $service and .operation_name == $operation_name)' \
     "$temporary/search.json" >/dev/null || {
@@ -203,10 +203,10 @@ for operation_name in transport.receive gateway.message gateway.session broker.i
 done
 
 jq -e --arg service "$service_name" '
-  any(.hits[]?; .service_name == $service and .operation_name == "gateway.session"
+  any(.hits[]?; .service_name == $service and .operation_name == "gateway.turn"
       and .gen_ai_agent_name == "chat-agent"
       and .gen_ai_operation_name == "invoke_agent")' "$temporary/search.json" >/dev/null || {
-  echo "gateway session missing OpenObserve GenAI agent invocation identity" >&2
+  echo "gateway turn missing OpenObserve GenAI agent invocation identity" >&2
   exit 1
 }
 
@@ -217,7 +217,7 @@ if ! grep -Fq "$sentinel" "$temporary/search.json"; then
   exit 1
 fi
 
-for operation_name in transport.receive gateway.session broker.invocation provider.invoke; do
+for operation_name in transport.receive gateway.turn prompt.step broker.invocation provider.invoke; do
   jq -e --arg service "$service_name" --arg operation "$operation_name" '
     [.hits[] | select(.service_name == $service and .operation_name == "gateway.message") | .trace_id] as $ids
     | any(.hits[]; .service_name == $service and .operation_name == $operation

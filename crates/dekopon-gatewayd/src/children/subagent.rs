@@ -855,17 +855,17 @@ mod tests {
             provider.force_flush().unwrap();
 
             let messages = Messages::of(std::mem::take(&mut *exported.0.lock()));
-            let turns = messages.named("prompt.model_turn");
+            let steps = messages.named("prompt.step");
             let expected = match comes {
                 Comes::InterruptingAReply | Comes::BeforeTheStepLimit => 2,
                 Comes::DuringTheLastReply => 1,
             };
-            assert_eq!(turns.len(), expected, "{comes:?}");
-            for turn in &turns {
-                assert_eq!(messages.parent(turn), Some("gateway.subagent"));
-                assert_eq!(turn.parent_span_id, turns[0].parent_span_id);
+            assert_eq!(steps.len(), expected, "{comes:?}");
+            for step in &steps {
+                assert_eq!(messages.parent(step), Some("gateway.subagent"));
+                assert_eq!(step.parent_span_id, steps[0].parent_span_id);
             }
-            if let [first, next] = turns.as_slice() {
+            if let [first, next] = steps.as_slice() {
                 assert!(first.end_time <= next.start_time);
             }
             let sends = messages.sends();

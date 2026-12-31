@@ -3369,9 +3369,9 @@ async fn turn_away(
         }
         receipts.settle(DeliveryDisposition::Rejected).await;
         tracing::info!(
-            name: "gateway.session.rejected",
+            name: "gateway.turn.rejected",
             reason = "busy",
-            "gateway.session.rejected"
+            "gateway.turn.rejected"
         );
         let can_reply = match &message.message_id {
             MessageId::Github(_)
@@ -3623,8 +3623,8 @@ async fn run_admitted(
     let cancellation = admission.cancellation();
     let questions = Arc::new(TurnQuestions::new(Arc::clone(&runner.jobs)));
     questions.read(&message);
-    let session_span = tracing::info_span!(
-        "gateway.session",
+    let turn_span = tracing::info_span!(
+        "gateway.turn",
         prompt.max_steps = tracing::field::Empty,
         prompt.max_capability_calls = tracing::field::Empty,
         generation.digest = serving.digest,
@@ -3672,7 +3672,7 @@ async fn run_admitted(
             turn: Arc::clone(&turn),
         },
     )
-    .instrument(session_span)
+    .instrument(turn_span)
     .await;
     if stopped_by == Some(CancelSource::Restart) {
         if !turn.began() {
@@ -4451,7 +4451,7 @@ async fn session(
             Ok(text) => text,
             Err(error) => {
                 dekopon_core::error_event!(
-                    event: "gateway_session_failed",
+                    event: "gateway_turn_failed",
                     class: "github-facts",
                     error: &error
                 );
@@ -4524,7 +4524,7 @@ async fn session_turn(
         Ok(reference) => reference,
         Err(error) => {
             dekopon_core::error_event!(
-                event: "gateway_session_failed",
+                event: "gateway_turn_failed",
                 class: "time-reference",
                 error: &error
             );
@@ -4675,8 +4675,8 @@ async fn session_turn(
             let reply = match refusal {
                 SessionRefusal::UnmappedSubject => {
                     tracing::info!(
-                        name: "gateway.session.rejected",
-                        { audit.event = "gateway.session.rejected",
+                        name: "gateway.turn.rejected",
+                        { audit.event = "gateway.turn.rejected",
                         transport = message.transport.as_str(),
                         folder = %route.path,
                         conversation.kind = message.conversation.kind.as_str(),
@@ -4694,7 +4694,7 @@ async fn session_turn(
                             .trigger_instructions
                             .as_ref()
                             .map(crate::transport::slack::SlackTrigger::label) },
-                        "gateway.session.rejected"
+                        "gateway.turn.rejected"
                     );
                     if shared_room {
                         slack_history::record_refusal(runner, route, &key, message, None).await;
@@ -4726,7 +4726,7 @@ async fn session_turn(
                         .await;
                     }
                     tracing::info!(
-                        name: "gateway.session.rejected",
+                        name: "gateway.turn.rejected",
                         transport = message.transport.as_str(),
                         folder = %route.path,
                         conversation.kind = message.conversation.kind.as_str(),
@@ -4744,15 +4744,15 @@ async fn session_turn(
                             .trigger_instructions
                             .as_ref()
                             .map(crate::transport::slack::SlackTrigger::label),
-                        "gateway.session.rejected"
+                        "gateway.turn.rejected"
                     );
                     UNAUTHORIZED_REPLY.to_owned()
                 }
                 SessionRefusal::Other => {
                     tracing::info!(
-                        name: "gateway.session.rejected",
+                        name: "gateway.turn.rejected",
                         reason = "attestation-refused",
-                        "gateway.session.rejected"
+                        "gateway.turn.rejected"
                     );
                     UNAUTHORIZED_REPLY.to_owned()
                 }
@@ -4770,9 +4770,9 @@ async fn session_turn(
             }
             revoke_thread_ownership(runner, message).await;
             tracing::info!(
-                name: "gateway.session.rejected",
+                name: "gateway.turn.rejected",
                 reason = "attestation-refused",
-                "gateway.session.rejected"
+                "gateway.turn.rejected"
             );
             if !reporting_jobs
                 && !is_follow
@@ -4785,7 +4785,7 @@ async fn session_turn(
         }
         Err(error) => {
             dekopon_core::error_event!(
-                event: "gateway_session_failed",
+                event: "gateway_turn_failed",
                 class: error.category(),
                 error: &error
             );
@@ -4865,7 +4865,7 @@ async fn session_turn(
             }
             Ok((HostActionAnswer::Unanswered { cause }, _, _)) => {
                 dekopon_core::warn_event!(
-                    event: "gateway_session_failed",
+                    event: "gateway_turn_failed",
                     class: "wake-delivery-authorization-unanswered",
                     cause
                 );
@@ -4873,9 +4873,9 @@ async fn session_turn(
             }
             Ok((HostActionAnswer::Denied, _, _)) => {
                 tracing::info!(
-                    name: "gateway.session.rejected",
+                    name: "gateway.turn.rejected",
                     reason = "wake-delivery-not-authorized",
-                    "gateway.session.rejected"
+                    "gateway.turn.rejected"
                 );
                 return Ended {
                     delivery,
@@ -4884,7 +4884,7 @@ async fn session_turn(
             }
             Err(error) => {
                 dekopon_core::error_event!(
-                    event: "gateway_session_failed",
+                    event: "gateway_turn_failed",
                     class: "wake-delivery-authorization-task",
                     error: &error
                 );
@@ -4922,7 +4922,7 @@ async fn session_turn(
                 return rejected_comment("comment-writer-attestation-refused", None);
             }
             Err(error) => {
-                dekopon_core::error_event!(event: "gateway_session_failed", class: error.category(), error: &error);
+                dekopon_core::error_event!(event: "gateway_turn_failed", class: error.category(), error: &error);
                 return Ended::failed(error.category());
             }
         }
@@ -4985,7 +4985,7 @@ async fn session_turn(
                 .remove(&key, EvictionReason::GrantChanged);
         }
         tracing::info!(
-            name: "gateway.session.rejected",
+            name: "gateway.turn.rejected",
             transport = message.transport.as_str(),
             folder = %route.path,
             conversation.kind = message.conversation.kind.as_str(),
@@ -4998,7 +4998,7 @@ async fn session_turn(
             conversation.thread = message.conversation.thread.as_deref().unwrap_or_default(),
             subject = message.subject.name().canonical(),
             reason = "unauthorized",
-            "gateway.session.rejected"
+            "gateway.turn.rejected"
         );
         if !is_follow && !is_space_wake && answer(driver, message, UNAUTHORIZED_REPLY).await {
             reply_delivered(MessageOutcome::Unauthorized);
@@ -5217,7 +5217,7 @@ async fn session_turn(
                 .await
                 {
                     dekopon_core::error_event!(
-                        event: "gateway_session_failed",
+                        event: "gateway_turn_failed",
                         class: "asset-task",
                         failure = dekopon_core::TaskOutcome::from(error).category()
                     );
@@ -5244,14 +5244,14 @@ async fn session_turn(
     span.record("conversation.turns", seeded.turns());
     span.record("conversation.bytes", seeded.bytes());
     tracing::info!(
-        name: "gateway.session.cache_key",
+        name: "gateway.turn.cache_key",
         target: "dekopon_gatewayd::audit",
         {
-            audit.event = "gateway.session.cache_key",
+            audit.event = "gateway.turn.cache_key",
             prompt.cache_key = cache_key.as_str(),
             conversation.persistent = window.is_some(),
         },
-        "gateway.session.cache_key"
+        "gateway.turn.cache_key"
     );
 
     let (candidates, chain) = match &thread_model {
@@ -5341,7 +5341,7 @@ async fn session_turn(
         Ok(registered) => registered,
         Err(error) => {
             dekopon_core::error_event!(
-                event: "gateway_session_failed",
+                event: "gateway_turn_failed",
                 class: "asset-task",
                 failure = dekopon_core::TaskOutcome::from(error).category()
             );
@@ -6802,7 +6802,7 @@ async fn session_turn(
             }
             progress.seal();
             dekopon_core::error_event!(
-                event: "gateway_session_failed",
+                event: "gateway_turn_failed",
                 class: "session-task",
                 error: &failure,
                 failure = failure.category()
@@ -7208,9 +7208,9 @@ async fn session_turn(
             | PromptError::OutOfTokens(refusal)),
         )) => {
             tracing::info!(
-                name: "gateway.session.refused",
+                name: "gateway.turn.refused",
                 category = "over-budget",
-                "gateway.session.refused"
+                "gateway.turn.refused"
             );
             if matches!(error, PromptError::OutOfTokens(_)) {
                 if !is_follow {
@@ -7244,7 +7244,7 @@ async fn session_turn(
         }
         Err(SessionError::Prompt(PromptError::UnreportedCapabilityWork)) => {
             dekopon_core::error_event!(
-                event: "gateway_session_failed",
+                event: "gateway_turn_failed",
                 class: "unreported-capability-work"
             );
             if !is_follow {
@@ -7263,7 +7263,7 @@ async fn session_turn(
         Err(error) => {
             let upstream = error.upstream();
             dekopon_core::error_event!(
-                event: "gateway_session_failed",
+                event: "gateway_turn_failed",
                 class: error.category(),
                 error: error,
                 model.upstream = upstream.provider,
@@ -7783,8 +7783,8 @@ async fn deliver_stop(
     cancellation: &SessionCancellation,
 ) -> CancelSource {
     tracing::info!(
-        name: "gateway.session.cancelled",
-        "gateway.session.cancelled"
+        name: "gateway.turn.cancelled",
+        "gateway.turn.cancelled"
     );
     let by = cancellation.source().unwrap_or(CancelSource::Operator);
     let terminal = match by {
@@ -8245,11 +8245,11 @@ fn chat_claim(route: &BoundRoute, message: &InboundMessage) -> Result<Attestatio
 
 fn rejected_comment(reason: &'static str, refusal: Option<&SessionRefusal>) -> Ended {
     tracing::info!(
-        name: "gateway.session.rejected",
-        { audit.event = "gateway.session.rejected",
+        name: "gateway.turn.rejected",
+        { audit.event = "gateway.turn.rejected",
         reason,
         ?refusal },
-        "gateway.session.rejected"
+        "gateway.turn.rejected"
     );
     Ended {
         delivery: DeliveryDisposition::Handled,

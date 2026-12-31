@@ -990,7 +990,7 @@ async fn slack_shutdown_releases_the_store_when_a_progress_post_outlasts_grace()
         })
         .await;
     first.stop().await;
-    assert_eq!(world.events("gateway.sessions.abandoned"), 1);
+    assert_eq!(world.events("gateway.turns.abandoned"), 1);
     let mut next = world.boot();
     tokio::select! {
         result = &mut next.task => panic!("gateway stopped before Slack connected: {result:?}"),
@@ -1321,7 +1321,7 @@ async fn a_dm_stop_withdrawing_a_message_names_running_work_only_when_live() {
         world.caught_up(2).await;
         assert_eq!(world.asked().len(), 1 + usize::from(working));
         assert_eq!(
-            world.events("gateway.session.stop.requested"),
+            world.events("gateway.turn.stop.requested"),
             usize::from(working)
         );
         world.see(|chats| {
@@ -2522,14 +2522,14 @@ async fn a_live_stop_is_carried_out_once_over_a_restart(channel: &str) {
     world.deliver(&stop);
     world
         .until("the stop is carried out", |world| {
-            world.events("gateway.session.stop.ignored") == 1
+            world.events("gateway.turn.stop.ignored") == 1
         })
         .await;
     world.settled().await;
     first.stop().await;
     let second = world.start().await;
     world.caught_up(2).await;
-    assert_eq!(world.events("gateway.session.stop.ignored"), 1);
+    assert_eq!(world.events("gateway.turn.stop.ignored"), 1);
     second.stop().await;
 }
 

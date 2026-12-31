@@ -88,7 +88,7 @@ async fn a_native_stop_wins_the_race_and_suppresses_the_answer_and_journals_the_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cancelling_a_gateway_session_wakes_its_running_shell_sleep() {
+async fn cancelling_a_gateway_turn_wakes_its_running_shell_sleep() {
     let directory = temporary();
     let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
     let model = ModelScript::new([script_call("sleep 300")]);

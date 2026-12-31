@@ -1017,7 +1017,7 @@ async fn inventory_accounting_matches_the_fitted_note_and_distinct_uses() {
         .unwrap();
         let records = capture.events_where(
             "dekopon_agent::audit",
-            &[("audit.event", "accounting.model.turn")],
+            &[("audit.event", "accounting.step")],
         );
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].field("asset.inventory.count"), Some("3"));
@@ -1030,7 +1030,7 @@ async fn inventory_accounting_matches_the_fitted_note_and_distinct_uses() {
         let events = numeric.0.lock();
         let event = events
             .iter()
-            .find(|event| event.name == "accounting.model.turn")
+            .find(|event| event.name == "accounting.step")
             .unwrap();
         assert_eq!(event.numbers.get("asset.inventory.count"), Some(&3));
         assert_eq!(

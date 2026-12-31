@@ -739,7 +739,7 @@ fn status_harness() -> Harness {
 }
 
 #[tokio::test]
-async fn status_text_keeps_working_and_the_latest_note_across_model_turns() {
+async fn status_text_keeps_working_and_the_latest_note_across_model_steps() {
     let first = note_event("rendering", Some(Duration::from_secs(40))).await;
     let later = note_event("uploading", None).await;
     tokio::time::pause();
@@ -759,7 +759,7 @@ async fn status_text_keeps_working_and_the_latest_note_across_model_turns() {
     );
     let text = recorded_delta();
     harness.sink.emit(ProgressEvent::TextDelta {
-        turn: 1,
+        step: 1,
         cumulative_chars: text.as_str().chars().count(),
         text,
     });
@@ -784,7 +784,7 @@ async fn status_text_keeps_working_and_the_latest_note_across_model_turns() {
     advance(Duration::from_secs(4)).await;
     harness
         .sink
-        .emit(ProgressEvent::ModelTurn { turn: 2, of: 8 });
+        .emit(ProgressEvent::ModelStep { step: 2, of: 8 });
     settle().await;
     assert_eq!(
         harness.recorder.calls().last(),
@@ -968,11 +968,11 @@ async fn exhausting_status_edits_does_not_interrupt_native_working() {
     harness.sink.emit(started());
     harness.sink.emit(note);
     settle().await;
-    for turn in 1..60 {
+    for step in 1..60 {
         advance(Duration::from_secs(4)).await;
         harness
             .sink
-            .emit(ProgressEvent::ModelTurn { turn, of: 100 });
+            .emit(ProgressEvent::ModelStep { step, of: 100 });
         settle().await;
     }
     assert_eq!(
@@ -993,7 +993,7 @@ async fn exhausting_status_edits_does_not_interrupt_native_working() {
     );
     harness
         .sink
-        .emit(ProgressEvent::ModelTurn { turn: 60, of: 100 });
+        .emit(ProgressEvent::ModelStep { step: 60, of: 100 });
     settle().await;
     advance(Duration::from_secs(4)).await;
     assert_eq!(harness.recorder.calls(), calls);
@@ -1111,9 +1111,9 @@ fn started() -> ProgressEvent {
     }
 }
 
-fn answered_with_tool(turn: u32) -> ProgressEvent {
+fn answered_with_tool(step: u32) -> ProgressEvent {
     ProgressEvent::Answered {
-        turn,
+        step,
         tool_calls: 1,
         duration: Duration::from_millis(400),
         first_delta: None,
@@ -1133,7 +1133,7 @@ fn finished() -> ProgressEvent {
         models: vec!["model-a".to_owned()],
         outcome: SessionOutcome::Answered,
         elapsed: Duration::from_millis(900),
-        turns: 1,
+        steps: 1,
         tool_calls: 1,
     }
 }
@@ -1205,15 +1205,15 @@ async fn retries_leave_disabled_progress_silent() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_one_turn_answer_posts_no_progress_message() {
+async fn a_one_step_answer_posts_no_progress_message() {
     let mut harness = start(Offers::default(), ProgressDetail::Plain, liveness(false));
     harness.sink.emit(started());
     settle().await;
     harness
         .sink
-        .emit(ProgressEvent::ModelTurn { turn: 1, of: 8 });
+        .emit(ProgressEvent::ModelStep { step: 1, of: 8 });
     harness.sink.emit(ProgressEvent::Answered {
-        turn: 1,
+        step: 1,
         tool_calls: 0,
         duration: Duration::from_millis(400),
         first_delta: None,
@@ -1226,7 +1226,7 @@ async fn a_one_turn_answer_posts_no_progress_message() {
             .calls()
             .iter()
             .any(|call| matches!(call, Call::Post(_))),
-        "a fast one-turn answer must not post a message the reply immediately obsoletes: {:?}",
+        "a fast one-step answer must not post a message the reply immediately obsoletes: {:?}",
         harness.recorder.calls()
     );
 
@@ -1329,7 +1329,7 @@ async fn answer_streaming_is_independent_of_progress_and_detail() {
         assert!(harness.recorder.writes().is_empty(), "{case}");
         let text = recorded_delta().truncated(4);
         harness.sink.emit(ProgressEvent::TextDelta {
-            turn: 1,
+            step: 1,
             cumulative_chars: text.as_str().chars().count(),
             text: text.clone(),
         });
@@ -1341,7 +1341,7 @@ async fn answer_streaming_is_independent_of_progress_and_detail() {
         );
         let whole = text.as_str().repeat(2);
         harness.sink.emit(ProgressEvent::TextDelta {
-            turn: 1,
+            step: 1,
             cumulative_chars: whole.chars().count(),
             text: text.clone(),
         });
@@ -1379,7 +1379,7 @@ async fn answer_streaming_is_independent_of_progress_and_detail() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn steering_clears_pending_text_and_restarts_the_same_numbered_turn() {
+async fn steering_clears_pending_text_and_restarts_the_same_numbered_step() {
     let mut harness = start(
         Offers(&[
             Surface::Typing,
@@ -1393,7 +1393,7 @@ async fn steering_clears_pending_text_and_restarts_the_same_numbered_turn() {
     harness.sink.emit(started());
     let text = recorded_delta();
     let delta = || ProgressEvent::TextDelta {
-        turn: 1,
+        step: 1,
         cumulative_chars: text.as_str().chars().count(),
         text: text.clone(),
     };
@@ -1401,7 +1401,7 @@ async fn steering_clears_pending_text_and_restarts_the_same_numbered_turn() {
     settle().await;
     harness.sink.emit(delta());
     settle().await;
-    harness.sink.emit(ProgressEvent::Steered { turn: 1 });
+    harness.sink.emit(ProgressEvent::Steered { step: 1 });
     settle().await;
     advance(Duration::from_secs(2)).await;
     assert_eq!(
@@ -1410,7 +1410,7 @@ async fn steering_clears_pending_text_and_restarts_the_same_numbered_turn() {
     );
     harness
         .sink
-        .emit(ProgressEvent::ModelTurn { turn: 1, of: 1 });
+        .emit(ProgressEvent::ModelStep { step: 1, of: 1 });
     harness.sink.emit(delta());
     settle().await;
     assert_eq!(
@@ -1444,12 +1444,12 @@ async fn a_silent_terminal_after_steering_never_sends_an_empty_edit() {
     harness.sink.emit(started());
     let text = recorded_delta();
     harness.sink.emit(ProgressEvent::TextDelta {
-        turn: 1,
+        step: 1,
         cumulative_chars: text.as_str().chars().count(),
         text: text.clone(),
     });
     settle().await;
-    harness.sink.emit(ProgressEvent::Steered { turn: 1 });
+    harness.sink.emit(ProgressEvent::Steered { step: 1 });
     assert!(!harness.policy.terminal(Terminal::Silent).await.accepted());
     assert_eq!(
         harness.recorder.writes(),
@@ -1473,7 +1473,7 @@ async fn a_stream_past_the_surface_ceiling_is_cut_and_marked() {
     for _ in 0..2 {
         whole.push(&delta);
         harness.sink.emit(ProgressEvent::TextDelta {
-            turn: 1,
+            step: 1,
             text: delta.clone(),
             cumulative_chars: whole.as_str().chars().count(),
         });
@@ -1531,13 +1531,13 @@ async fn a_steer_after_the_stream_began_discards_it_before_delivering_the_answer
         }
         harness.sink.emit(started());
         let delta = || ProgressEvent::TextDelta {
-            turn: 1,
+            step: 1,
             text: text.clone(),
             cumulative_chars: text.as_str().chars().count(),
         };
         harness.sink.emit(delta());
         settle().await;
-        harness.sink.emit(ProgressEvent::Steered { turn: 1 });
+        harness.sink.emit(ProgressEvent::Steered { step: 1 });
         if in_flight {
             advance(Duration::from_millis(500)).await;
         } else {
@@ -1630,7 +1630,7 @@ async fn failed_edit(
     let (mut policy, sink) = ProgressPolicy::start(input);
     sink.emit(started());
     sink.emit(ProgressEvent::TextDelta {
-        turn: 1,
+        step: 1,
         text: recorded_delta(),
         cumulative_chars: 1,
     });
@@ -1767,7 +1767,7 @@ async fn telegram_turn(edit: TelegramEdit, terminal: Terminal) -> (super::Delive
     sink.emit(started());
     let text = recorded_delta();
     sink.emit(ProgressEvent::TextDelta {
-        turn: 1,
+        step: 1,
         cumulative_chars: text.as_str().chars().count(),
         text,
     });
@@ -2088,7 +2088,7 @@ async fn a_failed_streamed_session_closes_the_stream_under_the_partial_answer() 
     harness.sink.emit(started());
     let delta = recorded_delta();
     harness.sink.emit(ProgressEvent::TextDelta {
-        turn: 1,
+        step: 1,
         text: delta.clone(),
         cumulative_chars: delta.as_str().chars().count(),
     });
@@ -2478,7 +2478,7 @@ fn cancelled_failed_and_declined_turns_have_no_footer() {
             models: vec!["model".into()],
             outcome: SessionOutcome::Declined,
             elapsed: Duration::ZERO,
-            turns: 1,
+            steps: 1,
             tool_calls: 0,
         },
     ] {
@@ -2537,7 +2537,7 @@ async fn a_follow_activity_surface_stays_quiet_until_a_tool_or_three_seconds() {
         sink.emit(started());
         let delta = recorded_delta();
         sink.emit(ProgressEvent::TextDelta {
-            turn: 1,
+            step: 1,
             cumulative_chars: delta.as_str().chars().count(),
             text: delta,
         });
@@ -2710,7 +2710,7 @@ async fn accepted_follows_renew_working_past_an_hour_until_answer_or_stop() {
         settle().await;
         advance(Duration::from_secs(20)).await;
         assert!(recorder.calls().is_empty());
-        sink.emit(ProgressEvent::ModelTurn { turn: 2, of: 8 });
+        sink.emit(ProgressEvent::ModelStep { step: 2, of: 8 });
         for _ in 0..EVENT_QUEUE {
             sink.emit(answered_with_tool(2));
         }
@@ -2774,7 +2774,7 @@ async fn native_working_retires_retry_messages_and_steered_notes() {
     assert_eq!(harness.recorder.calls(), expected);
     harness.sink.emit(note);
     settle().await;
-    harness.sink.emit(ProgressEvent::Steered { turn: 1 });
+    harness.sink.emit(ProgressEvent::Steered { step: 1 });
     settle().await;
     expected.extend([
         Call::StatusText("checking dates…".into()),
@@ -2840,7 +2840,7 @@ async fn native_working_never_posts_activity_or_edits_a_note_back_to_activity() 
     harness.sink.emit(note);
     harness
         .sink
-        .emit(ProgressEvent::ModelTurn { turn: 2, of: 8 });
+        .emit(ProgressEvent::ModelStep { step: 2, of: 8 });
     settle().await;
     advance(Duration::from_secs(4)).await;
     advance(Duration::from_secs(130)).await;
@@ -2952,7 +2952,7 @@ async fn every_cumulative_copy_goes_through_one_counted_site_once_per_render_and
     for delta in 1..=8192 {
         whole.push(&byte);
         harness.sink.emit(ProgressEvent::TextDelta {
-            turn: 1,
+            step: 1,
             text: byte.clone(),
             cumulative_chars: whole.len(),
         });
@@ -3616,7 +3616,7 @@ async fn a_template_reads_exact_waits_without_retry_waits_or_double_counted_tool
     advance(Duration::from_millis(500)).await;
     adapter.emit(ended.clone());
     advance(Duration::from_secs(4)).await;
-    adapter.emit(ProgressEvent::ModelTurn { turn: 2, of: 9 });
+    adapter.emit(ProgressEvent::ModelStep { step: 2, of: 9 });
     adapter.helper_model(Duration::from_secs(10));
     attempt(Some(0), 1000, AttemptOutcome::Succeeded(None), None).await;
     adapter.emit(finished());
@@ -3645,7 +3645,7 @@ async fn unaddressed_stops_and_failures_remove_the_partial_answer() {
         sink.emit(started());
         let text = recorded_delta();
         sink.emit(ProgressEvent::TextDelta {
-            turn: 1,
+            step: 1,
             cumulative_chars: text.as_str().chars().count(),
             text: text.clone(),
         });
@@ -3820,7 +3820,7 @@ fn long_delta() -> ProgressEvent {
         text.push(&delta)
     }
     ProgressEvent::TextDelta {
-        turn: 1,
+        step: 1,
         cumulative_chars: text.as_str().chars().count(),
         text,
     }
@@ -3855,7 +3855,7 @@ async fn check_stream_discard(redraw: bool, skips: u32, refusal: Option<&'static
     );
     let text = recorded_delta();
     let delta = ProgressEvent::TextDelta {
-        turn: 1,
+        step: 1,
         cumulative_chars: text.as_str().chars().count(),
         text: text.clone(),
     };
@@ -3865,7 +3865,7 @@ async fn check_stream_discard(redraw: bool, skips: u32, refusal: Option<&'static
     *h.recorder.discard_error.lock() =
         refusal.map(|code| TransportError::Service { code: code.into() });
     h.recorder.hold_discard.store(skips, Ordering::Relaxed);
-    h.sink.emit(ProgressEvent::Steered { turn: 1 });
+    h.sink.emit(ProgressEvent::Steered { step: 1 });
     if redraw || refusal.is_none() {
         h.sink.emit(delta);
         advance(Duration::from_secs(2)).await;
@@ -4171,7 +4171,7 @@ async fn a_note_after_the_last_keep_alive_still_expires() {
         Some(&Call::StatusText("still checking (~10 s)…".into()))
     );
     advance(Duration::from_secs(21)).await;
-    h.sink.emit(ProgressEvent::ModelTurn { turn: 2, of: 3 });
+    h.sink.emit(ProgressEvent::ModelStep { step: 2, of: 3 });
     settle().await;
     assert_eq!(h.recorder.writes().last(), Some(&Call::ClearStatusText));
     h.policy.terminal(Terminal::Silent).await;

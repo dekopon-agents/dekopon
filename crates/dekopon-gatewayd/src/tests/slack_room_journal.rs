@@ -92,11 +92,11 @@ fn conversation_ids_follow_the_room_journal_across_speakers_and_threads() {
                 .await;
             }
         }));
-        let sessions = spans.named("gateway.session");
+        let turns = spans.named("gateway.turn");
         let calls = spans.named("model.complete");
-        assert_eq!(sessions.len(), messages.len());
+        assert_eq!(turns.len(), messages.len());
         assert_eq!(calls.len(), messages.len());
-        for ((session, call), message) in sessions.iter().zip(calls).zip(&messages) {
+        for ((turn, call), message) in turns.iter().zip(calls).zip(&messages) {
             let place = &message.conversation;
             let stem = room_stem(&route, message, route.session_thread(place));
             let rows = journal_records(&journal.path().join(&stem).with_extension("jsonl"));
@@ -105,11 +105,8 @@ fn conversation_ids_follow_the_room_journal_across_speakers_and_threads() {
                     .any(|(header, _)| header["roomMessage"]["messageId"]
                         == message.message_id.to_string())
             );
-            assert_eq!(
-                session.span_context.trace_id(),
-                call.span_context.trace_id()
-            );
-            for span in [*session, call] {
+            assert_eq!(turn.span_context.trace_id(), call.span_context.trace_id());
+            for span in [*turn, call] {
                 for (field, expected) in [
                     ("gen_ai.conversation.id", stem.as_str()),
                     ("conversation.id", place.id.as_str()),
@@ -124,7 +121,7 @@ fn conversation_ids_follow_the_room_journal_across_speakers_and_threads() {
                 }
             }
         }
-        let id = |index: usize| attribute(sessions[index], "gen_ai.conversation.id");
+        let id = |index: usize| attribute(turns[index], "gen_ai.conversation.id");
         assert_eq!(id(0), id(1));
         assert_eq!(id(0) == id(2), level == MemoryLevel::Channel);
     }

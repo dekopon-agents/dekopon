@@ -173,10 +173,10 @@ pub(super) async fn run(
         () = due(deadline) => {
             if chat.running() && i.cancellation.cancel(CancelSource::Budget { limit: BudgetLimit::WallClock }) {
                 tracing::info!(
-                    name: "gateway.session.stop.requested",
+                    name: "gateway.turn.stop.requested",
                     transport = %i.transport,
                     via = "wall-clock",
-                    "gateway.session.stop.requested"
+                    "gateway.turn.stop.requested"
                 );
             }
             body.await
@@ -287,7 +287,7 @@ impl Turn<'_> {
                 self.retrying(Some(self.deadline.map_or(deadline, |d| d.min(deadline))))
             }
             ProgressEvent::RetryAnswered
-            | ProgressEvent::ModelTurn { .. }
+            | ProgressEvent::ModelStep { .. }
             | ProgressEvent::Answered { .. } => self.retrying(None),
             ProgressEvent::ToolStarted { .. } => {
                 if let Activity::AfterToolOr(_) = self.activity {

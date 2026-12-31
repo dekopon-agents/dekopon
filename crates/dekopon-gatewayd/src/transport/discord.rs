@@ -3113,7 +3113,7 @@ mod unit_tests {
 
     fn delta(fragment: &str, cumulative_chars: usize) -> ProgressEvent {
         ProgressEvent::TextDelta {
-            turn: 2,
+            step: 2,
             text: model_text(fragment),
             cumulative_chars,
         }

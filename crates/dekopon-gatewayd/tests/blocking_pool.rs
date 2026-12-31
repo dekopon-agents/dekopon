@@ -22,7 +22,7 @@ fn gateway_trace_filter_keeps_the_blocking_wait_under_the_session() {
     runtime.block_on(async {
         let (release, released) = oneshot::channel();
         let first = offload(move || released.blocking_recv().unwrap());
-        let session = tracing::info_span!(target: "gateway", "gateway.session");
+        let session = tracing::info_span!(target: "gateway", "gateway.turn");
         let queued = session.in_scope(|| offload(|| ()));
         release.send(()).unwrap();
         first.await.unwrap();
@@ -41,6 +41,6 @@ fn gateway_trace_filter_keeps_the_blocking_wait_under_the_session() {
             )
         })
         .expect("the OTLP filter retains sync.wait");
-    assert_eq!(wait.parent(), Some("gateway.session"));
+    assert_eq!(wait.parent(), Some("gateway.turn"));
     assert_eq!(wait.field("sync.name"), Some("gatewayd.blocking"));
 }

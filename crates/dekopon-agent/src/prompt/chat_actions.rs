@@ -173,7 +173,7 @@ fn asking_stops_even_a_nested_script_but_sibling_calls_finish_before_the_turn_en
 }
 
 #[test]
-fn calls_spent_before_the_session_leave_a_first_turn_decline_available() {
+fn calls_spent_before_the_turn_leave_a_first_step_decline_available() {
     let runtime = runtime();
     runtime.calls.charge().unwrap();
     let model = ScriptedModel::new([decline(json!({}))]);

@@ -543,8 +543,7 @@ impl Audit {
             .spans()
             .iter()
             .filter(|(name, fields)| {
-                *name == "gateway.session"
-                    && fields.contains("gen_ai.operation.name=\"invoke_agent\"")
+                *name == "gateway.turn" && fields.contains("gen_ai.operation.name=\"invoke_agent\"")
             })
             .count()
     }
@@ -1408,7 +1407,7 @@ async fn a_chat_message_reaches_a_provider_under_the_senders_own_principal() {
         .prompt(1)
         .into_iter()
         .find_map(|(role, content)| (role == "tool").then_some(content))
-        .expect("second model turn carries the command output");
+        .expect("second model step carries the command output");
     assert!(
         tool_output.lines().any(|line| line == "HI"),
         "the provider ran and upper-cased its text: {tool_output}"
@@ -1609,7 +1608,7 @@ async fn a_stop_word_cancels_the_session_running_in_that_conversation() {
     let stopping =
         tokio::task::spawn_blocking(move || post(&socket, "alice", "dalice", None, "stop"));
     let cancelled = audit
-        .wait_for_gateway_event("gateway.session.stop.requested")
+        .wait_for_gateway_event("gateway.turn.stop.requested")
         .await;
     assert!(
         cancelled,
@@ -1619,7 +1618,7 @@ async fn a_stop_word_cancels_the_session_running_in_that_conversation() {
     let requested = audit
         .records()
         .into_iter()
-        .find(|record| has(record, "message", "gateway.session.stop.requested"))
+        .find(|record| has(record, "message", "gateway.turn.stop.requested"))
         .unwrap_or_else(|| panic!("the recorded stop is readable: {:?}", audit.records()));
     assert!(
         has(&requested, "via", "\"stop-reply\""),

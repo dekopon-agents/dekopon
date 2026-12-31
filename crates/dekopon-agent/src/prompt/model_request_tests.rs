@@ -39,11 +39,11 @@ fn a_finished_turn_lists_distinct_configured_models_in_first_use_order() {
     .0
     .unwrap();
     let events = sink.events.lock();
-    let Some(ProgressEvent::Finished { models, turns, .. }) = events.last() else {
+    let Some(ProgressEvent::Finished { models, steps, .. }) = events.last() else {
         panic!("the session finished");
     };
     assert_eq!(models, &["model-b", "model-a"]);
-    assert_eq!(*turns, 3);
+    assert_eq!(*steps, 3);
 }
 
 #[test]
@@ -215,7 +215,7 @@ impl ChatModel for OptionsObserver {
 }
 
 #[test]
-fn every_turn_of_a_session_carries_the_same_routing_metadata() {
+fn every_step_of_a_turn_carries_the_same_routing_metadata() {
     let model = OptionsObserver {
         turns: Mutex::new(
             [
@@ -241,7 +241,7 @@ fn every_turn_of_a_session_carries_the_same_routing_metadata() {
     .0
     .expect("prompt session succeeds");
 
-    assert_eq!(outcome.model_turns, 3);
+    assert_eq!(outcome.model_steps, 3);
     assert_eq!(
         *model.observed.lock(),
         vec![
@@ -275,7 +275,7 @@ fn a_session_without_options_asks_exactly_what_it_always_asked() {
 }
 
 #[test]
-fn accounting_model_turn_carries_the_calling_agent_when_the_embedder_supplied_one() {
+fn accounting_step_carries_the_calling_agent_when_the_embedder_supplied_one() {
     use dekopon_test_support::CaptureLayer;
     use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -297,7 +297,7 @@ fn accounting_model_turn_carries_the_calling_agent_when_the_embedder_supplied_on
     with_agent.expect("prompt session succeeds");
     let events = capture.events_where(
         "dekopon_agent::audit",
-        &[("audit.event", "accounting.model.turn")],
+        &[("audit.event", "accounting.step")],
     );
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].field("agent"), Some("reviewer"));
@@ -319,7 +319,7 @@ fn accounting_model_turn_carries_the_calling_agent_when_the_embedder_supplied_on
     without_agent.expect("prompt session succeeds");
     let events = capture.events_where(
         "dekopon_agent::audit",
-        &[("audit.event", "accounting.model.turn")],
+        &[("audit.event", "accounting.step")],
     );
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].field("agent"), None);
@@ -408,7 +408,7 @@ fn pickup_starts_with_a_fresh_step_limit() {
             SessionInputs::new("finish", limits(maximum, 1)).with_checkpoint(&mut checkpoint),
             &[],
         );
-        assert_eq!(resumed.unwrap().model_turns, 1);
+        assert_eq!(resumed.unwrap().model_steps, 1);
         let seen = model.observed_messages.lock();
         let mut expected = seen[0].clone();
         expected.push(ModelMessage::user("finish"));

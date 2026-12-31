@@ -317,7 +317,7 @@ impl Steps {
                 false
             }
             ProgressEvent::Started { .. }
-            | ProgressEvent::ModelTurn { .. }
+            | ProgressEvent::ModelStep { .. }
             | ProgressEvent::ToolFinished { .. }
             | ProgressEvent::Attachment { .. }
             | ProgressEvent::KeepAlive { .. } => false,

@@ -238,7 +238,7 @@ pub(super) async fn prepare(
                 continue;
             }
             Err(error) => {
-                dekopon_core::error_event!(event: "gateway_session_failed", class: error.category(), error: &error);
+                dekopon_core::error_event!(event: "gateway_turn_failed", class: error.category(), error: &error);
                 return Err(Box::new(Ended::failed(error.category())));
             }
         };
@@ -284,13 +284,13 @@ pub(super) async fn prepare(
         {
             Ok(Ok(offer)) => offer,
             Ok(Err(cause)) => {
-                dekopon_core::warn_event!(event: "gateway_session_failed", class: "wake-delivery-authorization-unanswered", cause);
+                dekopon_core::warn_event!(event: "gateway_turn_failed", class: "wake-delivery-authorization-unanswered", cause);
                 return Err(Box::new(Ended::failed(
                     "wake-delivery-authorization-unanswered",
                 )));
             }
             Err(error) => {
-                dekopon_core::error_event!(event: "gateway_session_failed", class: "wake-delivery-authorization-task", error: &error);
+                dekopon_core::error_event!(event: "gateway_turn_failed", class: "wake-delivery-authorization-task", error: &error);
                 return Err(Box::new(Ended::failed("wake-delivery-authorization-task")));
             }
         };

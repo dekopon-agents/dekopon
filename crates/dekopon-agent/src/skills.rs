@@ -74,7 +74,7 @@ pub(crate) fn read_skill_into(
     skills: &[Skill],
     reads: &mut SkillReads,
     call: &ModelToolCall,
-    model_turn: u32,
+    model_step: u32,
 ) -> Result<crate::memory::Outcome, ToolRejection> {
     let (name, resource) = skill_arguments(&call.function.name, &call.function.arguments)?;
     // Never copy the model-chosen skill name into telemetry, since it is untrusted text an operator
@@ -121,7 +121,7 @@ pub(crate) fn read_skill_into(
         target: "dekopon_agent::audit",
         {
             audit.event = "agent.skill.read",
-            model.turn = model_turn,
+            step.number = model_step,
             gen_ai.tool.call.id = dekopon_core::bounded_attribute(call.id.as_str()).as_ref(),
             skill.name = skill.name().as_str(),
             skill.resource = resource_path.unwrap_or_default(),

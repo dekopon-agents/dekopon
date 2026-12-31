@@ -142,7 +142,7 @@ async fn a_window_that_omits_older_records_tells_the_model_the_first_record_show
     assert!(notice.contains("Omitted window-fit: 13 records"));
     let events = notices.0.lock();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["span"], "gateway.session");
+    assert_eq!(events[0]["span"], "gateway.turn");
     assert_eq!(
         events[0]["memory.notice.kinds"],
         json!(["omitted", "window-omission", "fidelity"])

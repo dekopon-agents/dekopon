@@ -212,7 +212,7 @@ async fn a_session_parked_on_its_capability_listing_is_stoppable_before_its_gran
         assert_eq!(
             models.requests(),
             0,
-            "a cancel before the grant must not buy a model turn: {via:?}"
+            "a cancel before the grant must not buy a model step: {via:?}"
         );
         assert!(
             driver
@@ -225,7 +225,7 @@ async fn a_session_parked_on_its_capability_listing_is_stoppable_before_its_gran
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn every_origin_stops_a_session_before_its_first_model_turn() {
+async fn every_origin_stops_a_turn_before_its_first_model_step() {
     for origin in CancelOrigin::EVERY {
         let directory = temporary();
         let (broker, _observed) =
@@ -264,7 +264,7 @@ async fn every_origin_stops_a_session_before_its_first_model_turn() {
         assert_eq!(
             models.requests(),
             0,
-            "a stop before turn 1 must not buy a model turn: {origin:?}"
+            "a stop before step 1 must not buy a model step: {origin:?}"
         );
     }
 }
@@ -486,7 +486,7 @@ async fn a_steer_keeps_the_original_wall_clock_deadline() {
     assert!(
         capture.events().into_iter().any(|(fields, _)| {
             fields.contains(" audit.event=\"agent.model.prompt\"")
-                && fields.contains(" model.turn=2")
+                && fields.contains(" step.number=2")
                 && fields.contains("and one more thing")
         }),
         "the steer is taken into the running session before its deadline: {}",

@@ -11,19 +11,19 @@ use super::{
 };
 use serde_json::json;
 
-pub(super) fn traced<T>(turns: usize, run: impl FnOnce() -> T) -> (T, ExportedSpans) {
+pub(super) fn traced<T>(steps: usize, run: impl FnOnce() -> T) -> (T, ExportedSpans) {
     let (spans, _guard) = ExportedSpans::install();
     let result = tracing::info_span!("test.session").in_scope(run);
-    let session = spans.find("test.session", &[]).unwrap();
-    assert_eq!(spans.statuses("prompt.model_turn").len(), turns);
-    let mut previous = session.start_time;
-    for number in 1..=turns {
-        let turn = spans
-            .find("prompt.model_turn", &[("model.turn", &number.to_string())])
+    let turn = spans.find("test.session", &[]).unwrap();
+    assert_eq!(spans.statuses("prompt.step").len(), steps);
+    let mut previous = turn.start_time;
+    for number in 1..=steps {
+        let step = spans
+            .find("prompt.step", &[("step.number", &number.to_string())])
             .unwrap();
-        assert_eq!(turn.parent_span_id, session.span_context.span_id());
-        assert!(previous <= turn.start_time);
-        previous = turn.end_time;
+        assert_eq!(step.parent_span_id, turn.span_context.span_id());
+        assert!(previous <= step.start_time);
+        previous = step.end_time;
     }
     for old in [
         "prompt.session",
@@ -42,12 +42,12 @@ fn batch(turns: impl IntoIterator<Item = AssistantTurn>) -> AssistantTurn {
 }
 
 type ExpectedCall<'a> = (Option<&'a str>, &'a str);
-fn assert_calls(spans: &ExportedSpans, turns: &[(&AssistantTurn, &[ExpectedCall<'_>])]) {
+fn assert_calls(spans: &ExportedSpans, steps: &[(&AssistantTurn, &[ExpectedCall<'_>])]) {
     let mut count = 0;
-    for (index, (answer, errors)) in turns.iter().enumerate() {
+    for (index, (answer, errors)) in steps.iter().enumerate() {
         let number = (index + 1).to_string();
         let parent = spans
-            .find("prompt.model_turn", &[("model.turn", &number)])
+            .find("prompt.step", &[("step.number", &number)])
             .unwrap();
         assert_eq!(answer.tool_calls.len(), errors.len());
         for (call, expected) in answer.tool_calls.iter().zip(*errors) {
@@ -55,7 +55,7 @@ fn assert_calls(spans: &ExportedSpans, turns: &[(&AssistantTurn, &[ExpectedCall<
                 .find(
                     "tool.call",
                     &[
-                        ("model.turn", &number),
+                        ("step.number", &number),
                         ("gen_ai.operation.name", "execute_tool"),
                         (
                             "gen_ai.tool.name",
@@ -93,7 +93,7 @@ fn field(span: &SpanData, name: &str) -> Option<String> {
 }
 
 #[test]
-fn every_tool_in_a_mixed_answer_is_a_child_of_the_requesting_turn() {
+fn every_tool_in_a_mixed_answer_is_a_child_of_the_requesting_step() {
     let (_root, skill) = mounted_skill();
     let assets = FixedAssets(vec![text_asset("text")]);
     let calls = batch([
@@ -267,7 +267,7 @@ fn a_refused_batch_exports_every_call_before_the_turn_ends() {
 }
 
 #[test]
-fn a_closing_turn_allows_a_decline_and_labels_each_other_call() {
+fn a_closing_step_allows_a_decline_and_labels_each_other_call() {
     let first = script_call("first", "true");
     let last = batch([
         script_call("last", "true"),

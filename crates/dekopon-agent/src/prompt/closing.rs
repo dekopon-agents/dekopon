@@ -256,7 +256,7 @@ fn any_limit_reached_mid_job_makes_one_more_call_that_answers_with_the_findings(
 }
 
 #[test]
-fn an_interrupted_failed_or_over_budget_request_still_exports_its_turn() {
+fn an_interrupted_failed_or_over_budget_request_still_exports_its_step() {
     for (response, reason) in [
         (Err(InferenceError::Cancelled), "cancelled"),
         (failed(), "protocol"),

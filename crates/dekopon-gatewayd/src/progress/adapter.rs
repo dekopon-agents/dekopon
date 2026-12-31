@@ -17,7 +17,7 @@ use crate::transport::{
 
 pub(crate) const EVENT_QUEUE: usize = 64;
 
-const NO_TURN: u32 = 0;
+const NO_STEP: u32 = 0;
 const MAX_NOTES_PER_SESSION: u32 = 24;
 
 #[derive(Debug, Default)]
@@ -73,7 +73,7 @@ pub(crate) struct ProgressAdapter {
     calls: CallLines,
     events: Sender<QueuedEvent, Refuse>,
     text: watch::Sender<StreamedText>,
-    turn: AtomicU32,
+    step: AtomicU32,
     notes: AtomicU32,
     counters: Arc<ProgressCounters>,
     footer: Mutex<Option<Footer>>,
@@ -93,7 +93,7 @@ impl ProgressAdapter {
             calls,
             events,
             text,
-            turn: AtomicU32::new(NO_TURN),
+            step: AtomicU32::new(NO_STEP),
             notes: AtomicU32::new(0),
             counters,
             footer: Mutex::new("progress.footer", None),
@@ -237,7 +237,7 @@ impl ProgressSink for ProgressAdapter {
         feedback
     }
 
-    fn text_overflow(&self, turn: u32, delta: &ModelText, text: &ModelText) {
+    fn text_overflow(&self, step: u32, delta: &ModelText, text: &ModelText) {
         if let Notes::Card(steps) = &self.counters.notes {
             steps.send_if_modified(Steps::model_activity);
         }
@@ -246,7 +246,7 @@ impl ProgressSink for ProgressAdapter {
             if stream.card.is_none() && !live_answer {
                 return false;
             }
-            if self.turn.swap(turn, Ordering::Relaxed) != turn {
+            if self.step.swap(step, Ordering::Relaxed) != step {
                 stream.restart();
             }
             if live_answer {
@@ -300,8 +300,8 @@ impl ProgressSink for ProgressAdapter {
     }
 
     fn emit(&self, mut event: ProgressEvent) {
-        if let ProgressEvent::ModelTurn { turn, .. } = &event {
-            self.tally.update(|activity| activity.steps = *turn);
+        if let ProgressEvent::ModelStep { step, .. } = &event {
+            self.tally.update(|activity| activity.steps = *step);
         }
         if let Some(call) = CallLine::of(&event) {
             let CallLines {
@@ -341,7 +341,7 @@ impl ProgressSink for ProgressAdapter {
             models,
             outcome,
             elapsed,
-            turns,
+            steps: model_steps,
             ..
         } = &mut event
         {
@@ -369,7 +369,7 @@ impl ProgressSink for ProgressAdapter {
                 }
             }
             self.tally.update(|activity| {
-                activity.steps = *turns;
+                activity.steps = *model_steps;
                 for model in models.iter() {
                     activity.model(model);
                 }
@@ -386,9 +386,9 @@ impl ProgressSink for ProgressAdapter {
             };
         }
         self.update_card(&event, count);
-        if let ProgressEvent::TextDelta { turn, text, .. } = &event {
+        if let ProgressEvent::TextDelta { step, text, .. } = &event {
             self.counters.deltas.fetch_add(1, Ordering::Relaxed);
-            let restart = self.turn.swap(*turn, Ordering::Relaxed) != *turn;
+            let restart = self.step.swap(*step, Ordering::Relaxed) != *step;
             self.text.send_modify(|cumulative| {
                 if restart {
                     cumulative.restart();
@@ -399,7 +399,7 @@ impl ProgressSink for ProgressAdapter {
         }
         let note_generation = if matches!(event, ProgressEvent::Steered { .. })
             || (self.counters.session_renewal.is_none()
-                && matches!(event, ProgressEvent::ModelTurn { .. }))
+                && matches!(event, ProgressEvent::ModelStep { .. }))
         {
             self.counters
                 .note_generation
@@ -412,12 +412,12 @@ impl ProgressSink for ProgressAdapter {
             self.counters.steers.fetch_add(1, Ordering::Relaxed);
             self.text.send_modify(StreamedText::restart);
         }
-        // The next words start the text again: a retry and a switch keep the turn's number.
+        // The next words start the text again: a retry and a switch keep the step's number.
         if matches!(
             event,
             ProgressEvent::Steered { .. } | ProgressEvent::RetryAnswered
         ) {
-            self.turn.store(NO_TURN, Ordering::Relaxed);
+            self.step.store(NO_STEP, Ordering::Relaxed);
         }
         // Text that led to a command was not the answer, so the message it was written in goes.
         if self.counters.live_answer
