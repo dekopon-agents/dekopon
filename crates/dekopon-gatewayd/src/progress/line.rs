@@ -200,6 +200,14 @@ impl Reading<'_> {
 }
 
 impl Stats {
+    pub(super) fn was_hot(&self) -> Option<bool> {
+        match self.first? {
+            Cache::Hit => Some(true),
+            Cache::Miss => Some(false),
+            Cache::Unknown => None,
+        }
+    }
+
     pub(super) fn cache(&self) -> String {
         let first = self.first.unwrap_or(Cache::Unknown).symbol();
         match self.retry {

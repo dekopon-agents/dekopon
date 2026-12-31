@@ -3263,6 +3263,46 @@ fn the_first_call_stays_cold_and_long_model_names_cannot_overrun_the_trailer() {
 }
 
 #[test]
+fn was_hot_uses_only_the_first_answer_attempt_and_cache_keeps_the_retry() {
+    use dekopon_model::inference::AttemptOutcome::{Failed, Succeeded};
+    use dekopon_model_token_governor::ModelUsage;
+
+    let usage = |cached_input_tokens| {
+        Some(ModelUsage {
+            cached_input_tokens,
+            ..ModelUsage::default()
+        })
+    };
+    let hit = usage(Some(1));
+    let miss = usage(Some(0));
+    for (attempts, expected) in [
+        (Some((miss, hit)), "cold start False ☃️ (retry 🔥)"),
+        (Some((hit, miss)), "hit True 🔥 (retry ☃️)"),
+        (Some((usage(None), hit)), "unknown ? ? (retry 🔥)"),
+        (Some((None, hit)), "unknown ? ? (retry 🔥)"),
+        (None, "unknown ? ?"),
+    ] {
+        let (adapter, _events, _) = note_adapter();
+        adapter.custom_footer(templated(
+            "{% if was_hot is undefined %}unknown{% elif was_hot %}hit{% else %}cold start{% endif %} \
+             {{ was_hot|default('?') }} {{ cache }}",
+        ));
+        if let Some((first, retry)) = attempts {
+            adapter.listened(Succeeded(hit), untimed());
+            adapter.attempt(Failed(first), untimed(), None, None);
+            adapter.attempt(
+                Succeeded(retry),
+                untimed(),
+                Some(Duration::from_secs(1)),
+                None,
+            );
+        }
+        adapter.emit(finished());
+        assert_eq!(adapter.take_footer().unwrap().line(), expected);
+    }
+}
+
+#[test]
 fn footer_counts_usage_once_and_keeps_first_attempt_cache_separate_from_retries() {
     use dekopon_core::Effort;
     use dekopon_model::inference::AttemptOutcome;
