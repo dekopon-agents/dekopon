@@ -759,6 +759,12 @@ const SIMPLE_SCRIPTS: &[(&str, &[Row])] = &[
         ends("nosuchcmd 2>/dev/null\necho done", "done", 0),
         exits("nosuchcmd 2>/dev/null", 127),
     ]),
+    ("the_next_command_sees_the_groups_error_log", &[
+        ends("{ echo warning >&2; cat log > snapshot; } 2>log; cat snapshot; echo ---; cat log", "warning\n---\nwarning", 0),
+        ends("echo old > log; { echo warning >&2; cat < log > snapshot; } 2>>log; cat snapshot", "old\nwarning", 0),
+        ends("{ echo warning >&2; echo done >> log; } 2>>log; cat log", "warning\ndone", 0),
+        ends("{ echo warning >&2; echo done > log; } 2>log; cat log", "done", 0),
+    ]),
     ("two_to_one_leaves_a_quiet_command_s_value_and_its_type_alone", &[
         prints("echo hi 2>&1", "hi"),
         prints("probe object --a 1 2>&1 | jq -r .a", "1"),
@@ -2999,6 +3005,57 @@ fn nested_parameter_expansions_have_a_ceiling_rather_than_a_stack_overflow() {
     let outcome = run(&deep);
     assert_eq!(outcome.exit_code, ExitCode::SYNTAX);
     assert!(outcome.output.contains("nested deeper"), "{outcome:?}");
+}
+
+#[test]
+fn a_function_can_copy_its_error_log_before_returning() {
+    let result = run(
+        "f() { cat missing || cat log > snapshot; cat snapshot; echo aside 2>other >&2; }; \
+         f 2>log; echo ---; cat log; cat other",
+    );
+    let diagnostic =
+        "cat: missing: no such buffer, nor a readable workspace file: this agent has no `fs.read`";
+    assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+    assert_eq!(
+        result.output,
+        format!("{diagnostic}\n---\n{diagnostic}\naside")
+    );
+}
+
+#[test]
+fn a_groups_error_log_spends_one_budget_and_reports_truncation_once() {
+    let fill = format!("printf %s {} >&2", "0".repeat(128));
+    for (write, limits, prefix) in [
+        (
+            "echo one >&2; echo two >&2",
+            Limits {
+                max_output_lines: 2,
+                ..Limits::default()
+            },
+            "one:two",
+        ),
+        (
+            &fill,
+            Limits {
+                max_output_bytes: 128,
+                ..Limits::default()
+            },
+            "zeros",
+        ),
+    ] {
+        let result = run_with(
+            &format!(
+                r"{{ {write}; echo extra >&2; cat log > snapshot; echo again >&2; }} 2>log;
+                  cat snapshot log | sed 's/^00*$/zeros/' | tr '\n' ':'"
+            ),
+            limits,
+        );
+        assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+        assert_eq!(
+            result.output,
+            format!("{prefix}:... redirected diagnostics truncated ...:").repeat(2)
+        );
+    }
 }
 
 #[test]
