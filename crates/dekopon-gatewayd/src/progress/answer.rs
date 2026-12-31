@@ -228,7 +228,7 @@ impl<'a> Answer<'a> {
             if self.chat.inputs.driver.slack().is_some() {
                 self.chat.inputs.cancellation.start_delivery();
             } else if !reply.images.is_empty() {
-                self.chat.inputs.cancellation.start_attachment_delivery();
+                self.chat.inputs.cancellation.start_multipart_delivery();
             }
         }
     }
@@ -322,11 +322,18 @@ impl<'a> Answer<'a> {
         line: String,
         kind: Finalizing,
     ) -> Delivery {
-        let text = match partial {
-            Some(partial) => ended(partial.as_str(), &line),
-            None => line,
+        let Some(partial) = partial else {
+            return self.finalize(OutboundReply::text(line), kind).await;
         };
-        self.finalize(OutboundReply::text(text), kind).await
+        let reply = OutboundReply::text(ended(partial.as_str(), &line));
+        let mut delivery = self.finalize(reply, kind).await;
+        if self.chat.counters.live_answer
+            && delivery.accepted()
+            && delivery.retained_excerpt.is_none()
+        {
+            delivery.retained_excerpt = self.sent.as_deref().map(crate::summary::excerpt);
+        }
+        delivery
     }
     async fn report_undelivered(
         &mut self,
@@ -352,15 +359,13 @@ impl<'a> Answer<'a> {
                 Preview::Stopped(message, text) => (text, Some(message)),
             };
             let reply = OutboundReply::text(ended(&partial, &line));
-            let (told, visible) = match kept {
-                Some(message) => (self.edit_stopped_stream(&message, reply, line).await, true),
-                None => {
-                    let told = self.deliver(reply).await;
-                    let visible = told.accepted();
-                    (told, visible)
-                }
+            let mut told = match &kept {
+                Some(message) => self.edit_stopped_stream(message, reply, line).await,
+                None => self.deliver(reply).await,
             };
-            if visible {
+            if kept.is_some() || told.accepted() {
+                delivery.reply_id = told.reply_id.take();
+                self.retain_preview(&mut delivery, kept, &partial);
                 delivery.words = Words::Stopped {
                     confirmed: partial.len(),
                 };
@@ -378,6 +383,17 @@ impl<'a> Answer<'a> {
             self.remember_restart(line).await;
         }
         delivery
+    }
+
+    fn retain_preview(&self, delivery: &mut Delivery, kept: Option<MessageRef>, shown: &str) {
+        let retained = match kept {
+            Some(message) if delivery.reply_id.as_ref() != Some(&message.id) => {
+                delivery.reply_id = Some(message.id);
+                shown
+            }
+            Some(_) | None => self.sent.as_deref().unwrap_or(shown),
+        };
+        delivery.retained_excerpt = Some(crate::summary::excerpt(retained));
     }
 
     pub async fn remember_restart(&mut self, line: PickUp) {
@@ -482,7 +498,13 @@ impl<'a> Answer<'a> {
             }
             Finalizing::Line => {
                 let line = crate::session::STOPPED_REPLY.to_owned();
-                self.edit_stopped_stream(&stop.message, reply, line).await
+                let mut delivery = self.edit_stopped_stream(&stop.message, reply, line).await;
+                if delivery.accepted()
+                    && let Some(shown) = showed
+                {
+                    self.retain_preview(&mut delivery, Some(stop.message), &shown);
+                }
+                delivery
             }
         }
     }
@@ -697,10 +719,8 @@ impl<'a> Answer<'a> {
             slack
                 .answer(target, reply, cancellation, &mut Sent::new(&mut receipt))
                 .await
-        } else if reply.images.is_empty() {
-            driver.send(target, reply, &mut receipt).await
         } else {
-            receipt.answer_until(cancellation.signal());
+            receipt.answer_until(cancellation.clone());
             let result = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => Err(TransportError::AnswerStopped),

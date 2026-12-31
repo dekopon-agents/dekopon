@@ -465,7 +465,10 @@ fn empty_budget(room: &mut Room) -> impl FnOnce() + use<> {
 fn due_watch(room: &Room) -> Offered {
     let mut due = room.store.take_due(SystemTime::now() + DAY / 2).unwrap();
     assert_eq!(due.fired.len(), 1);
-    let watch = due.fired.remove(0);
+    offer_watch(due.fired.remove(0))
+}
+
+fn offer_watch(watch: Delivery) -> Offered {
     (watch.fired.into_inbound(), Some(watch.ticket))
 }
 
@@ -595,7 +598,8 @@ async fn an_unsaved_watch_admission_never_sends_or_charges_the_request() {
             durable.deny_writes_for_test(true);
             Ok(RowId(1))
         }),
-        settled: Box::new(move |_, _, tokens| recorded.lock().push(tokens)),
+        reload: Box::new(|_| panic!("unexpected reload")),
+        settled: Box::new(move |settlement| recorded.lock().push(settlement.finish().2)),
     });
     Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(metering);
     run_together(&room, vec![watch]).await;
@@ -723,16 +727,21 @@ async fn end_jobs(room: &Room, scripts: &[&str]) -> Vec<Offered> {
 }
 
 fn due_jobs(store: &WakeStore) -> Vec<Offered> {
-    let due = store.take_due(SystemTime::now()).unwrap().jobs;
-    due.into_iter()
-        .map(|notice| {
-            let crate::wake::JobReport::Finished(job) = notice.report else {
-                panic!("the job ended in this process");
-            };
-            let late = crate::wake::late_note(Some(notice.due), SystemTime::now());
-            (job.message(&late), Some(notice.ticket))
-        })
+    store
+        .take_due(SystemTime::now())
+        .unwrap()
+        .jobs
+        .into_iter()
+        .map(offer_job)
         .collect()
+}
+
+fn offer_job(notice: crate::wake::JobNotice) -> Offered {
+    let crate::wake::JobReport::Finished(job) = notice.report else {
+        panic!("the job ended in this process");
+    };
+    let late = crate::wake::late_note(Some(notice.due), SystemTime::now());
+    (job.message(&late), Some(notice.ticket))
 }
 
 #[tokio::test]
@@ -890,6 +899,88 @@ async fn a_wait_shorter_than_the_delay_after_a_failed_offer_ends_when_the_budget
         assert!(next >= before + wait && next <= SystemTime::now() + wait);
         let due = store.take_due(SystemTime::now() + wait).unwrap();
         assert_eq!(due.fired.len() + due.jobs.len(), count);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_the_last_news_releases_the_paired_job_to_the_subscriber() {
+    use dekopon_core::github::GithubLink;
+
+    for (remove, queued) in [
+        (None, false),
+        (Some(18), false),
+        (Some(17), false),
+        (Some(17), true),
+    ] {
+        let (mut room, models) = room_with([Ok(answer("Built.")), Ok(answer("Checked."))]);
+        let refill = empty_budget(&mut room);
+        let pull = |number| subscriptions::subscription_target("acme/widget", number);
+        let mut watch = subscriptions::request(pull(17), "watch".into());
+        watch.links.push(GithubLink::Pull(pull(18)));
+        let now = SystemTime::now();
+        room.store.subscribe(anchor(), watch, now, DAY).unwrap();
+        room.store
+            .hear(&subscriptions::finished(1, 1), now)
+            .unwrap();
+        let later = now + Duration::from_secs(2 * 3_600);
+        let waiting = room.store.take_due(now).unwrap().fired.remove(0);
+        let id = waiting.fired.id();
+        let (subscriber, ticket) = end_jobs(&room, &["subscriber-build"]).await.remove(0);
+        room.store.pair_cut_wake(id, ticket).unwrap();
+        run_together(&room, vec![offer_watch(waiting)]).await;
+        assert_eq!(models.requests(), 0);
+        assert_eq!(room.store.paired_jobs().len(), 1);
+
+        let queued = queued.then(|| room.store.take_due(later).unwrap().fired.remove(0));
+        let link = remove.map(|number| GithubLink::Pull(pull(number)));
+        room.store
+            .cancel_subscription(&anchor(), None, id, link.as_ref())
+            .unwrap();
+        refill();
+        if let Some(waiting) = queued {
+            run_together(&room, vec![offer_watch(waiting)]).await;
+            assert_eq!(models.requests(), 0);
+        }
+        assert!(room.store.next_at().unwrap() <= later);
+        let mut due = room.store.take_due(later).unwrap();
+        let paired = remove == Some(18);
+        assert_eq!(room.store.paired_jobs().len(), usize::from(paired));
+        assert_eq!(due.fired.len(), usize::from(paired));
+        assert_eq!(due.jobs.len(), usize::from(!paired));
+        let offered = if paired {
+            offer_watch(due.fired.remove(0))
+        } else {
+            offer_job(due.jobs.remove(0))
+        };
+        assert_eq!(offered.0.subject, subscriber.subject);
+        assert_eq!(offered.0.conversation, subscriber.conversation);
+        assert_eq!(offered.0.reply, subscriber.reply);
+        run_together(&room, vec![offered]).await;
+        assert_eq!(models.requests(), 1);
+        let prompt = request(&models, 0);
+        assert_eq!(prompt.matches("subscriber-build").count(), 1, "{prompt}");
+        assert_eq!(prompt.contains("#1 finished"), paired, "{prompt}");
+        assert_eq!(
+            room.chat.posted().iter().filter(|s| *s == "Built.").count(),
+            1
+        );
+        assert_eq!(room.owed_jobs(), 0);
+        let again = room.store.take_due(later).unwrap();
+        assert!(again.jobs.is_empty() && again.fired.is_empty());
+
+        if remove == Some(17) {
+            let mut fresh = subscriptions::finished(2, 1);
+            fresh.numbers = vec![pull(18).number];
+            room.store.hear(&fresh, later).unwrap();
+            run_together(&room, vec![due_watch(&room)]).await;
+            assert_eq!(models.requests(), 2);
+            let prompt = request(&models, 1);
+            assert!(prompt.contains("#2 finished"), "{prompt}");
+            assert!(
+                !prompt.contains("#1 finished") && !prompt.contains("subscriber-build"),
+                "{prompt}"
+            );
+        }
     }
 }
 
@@ -1068,7 +1159,10 @@ fn quote_budget(room: &mut Room, limit: u64, admitted: impl Fn(Tokens) + Send + 
             admitted(call.estimate);
             Ok(RowId(1))
         }),
-        settled: Box::new(|_, _, _| {}),
+        reload: Box::new(|_| panic!("unexpected reload")),
+        settled: Box::new(|settlement| {
+            let _settled = settlement.finish();
+        }),
     });
     Arc::get_mut(&mut room.runner).unwrap().metering = Arc::new(metering);
 }

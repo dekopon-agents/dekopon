@@ -25,6 +25,23 @@ use crate::{
 };
 
 pub(crate) const MODEL_NAME_BYTES: usize = 64;
+pub(crate) const UNMOUNTED_MODEL: &str = "unmounted-model";
+
+enum HelperModel<'a> {
+    Mounted(&'a crate::routes::MountedModel),
+    Unmounted,
+    Unknown,
+}
+
+impl Origin {
+    fn helper_model(&self, name: &str) -> HelperModel<'_> {
+        match self.route.mounted.get(name) {
+            Some(model) => HelperModel::Mounted(model),
+            None if self.routes.models.contains_key(name) => HelperModel::Unmounted,
+            None => HelperModel::Unknown,
+        }
+    }
+}
 
 pub(crate) fn named(segment: &str) -> bool {
     let mut bytes = segment.bytes();
@@ -168,19 +185,11 @@ impl Children {
         model: &str,
         task: Assignment,
     ) -> Result<PromptOutcome, ChildRefusal> {
-        let config = parent
-            .origin
-            .route
-            .mounted
-            .get(model)
-            .cloned()
-            .ok_or_else(|| {
-                if parent.origin.routes.models.contains_key(model) {
-                    ChildRefusal::UnmountedModel
-                } else {
-                    ChildRefusal::UnknownModel
-                }
-            })?;
+        let config = match parent.origin.helper_model(model) {
+            HelperModel::Mounted(config) => config.clone(),
+            HelperModel::Unmounted => return Err(ChildRefusal::UnmountedModel),
+            HelperModel::Unknown => return Err(ChildRefusal::UnknownModel),
+        };
         if !self
             .metering
             .covers(&parent.origin.route.agent, config.name())

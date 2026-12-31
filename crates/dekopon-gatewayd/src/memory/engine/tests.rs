@@ -1359,6 +1359,105 @@ async fn a_restart_mid_summary_requeues_and_resumes_from_the_original() {
     owned.shutdown().await;
 }
 
+fn summary_turn() -> super::super::record::TurnRecord {
+    use dekopon_agent::memory::{Call, Exchange, Item, Kept, Outcome, Reasoning, Tool, ToolResult};
+
+    let kept = |text| Kept::new(text, 1024);
+    let mut turn = record(1, "What is 4+2", 2);
+    turn.original.extend([
+        Item::Assistant(kept("6")),
+        Item::Exchange(Exchange {
+            call: Call {
+                id: "call".into(),
+                tool: Tool::Bash,
+                arguments: kept(r#"{"command":"echo 6"}"#),
+            },
+            result: ToolResult {
+                outcome: Outcome::Exit(0),
+                text: kept("6"),
+                receipt: None,
+            },
+        }),
+        Item::Steer(kept("check")),
+        Item::Reasoning(Reasoning::Plain(kept("café\nagain"))),
+    ]);
+    turn
+}
+
+fn assert_summary_request(script: &Script, source: &str, earlier: &str) {
+    let inputs = script.inputs.lock();
+    assert_eq!(inputs.len(), 1);
+    let (_, request) = inputs[0].split_once("Source:\n").unwrap();
+    assert_eq!(request, format!("{source}\nEarlier parts:\n{earlier}"));
+}
+
+#[tokio::test]
+async fn summary_requests_keep_turn_items_in_order_across_restart() {
+    let (dir, journal) = journal();
+    journal
+        .append_record(STEM, &summary_turn(), Vec::new())
+        .unwrap();
+    let source = concat!(
+        "User: What is 4+2\nAssistant: 6\n",
+        "Tool arguments: {\"command\":\"echo 6\"}\nTool result: 6\n",
+        "User steering: check\nAssistant reasoning: café\nagain",
+    );
+    let (first, script) = resources(journal, [Action::Text("one")], true);
+    assert!(matches!(
+        run_part(&Arc::new(first), 1, 1).await,
+        Next::Continue(_)
+    ));
+    assert_summary_request(&script, source, "");
+
+    let (reopened, mut boot) = Journal::open_records(
+        dir.path(),
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+        64.try_into().unwrap(),
+    )
+    .unwrap();
+    let (second, script) = resources(Arc::new(reopened), [Action::Text("two")], true);
+    assert_eq!(boot.tasks.len(), 1);
+    let task = boot.tasks.pop().unwrap();
+    assert_eq!(task.part.get(), 2);
+    run(
+        Arc::new(second),
+        Queued {
+            task,
+            since: Instant::now(),
+        },
+        watch::channel(false).1,
+    )
+    .await;
+    assert_summary_request(&script, source, "one");
+}
+
+#[tokio::test]
+async fn summary_source_spends_its_byte_limit_on_labeled_prose_before_tools() {
+    let prose = "User: What is 4+2\nAssistant: 6\nUser steering: check\nAssistant reasoning: café";
+    for (cap, expected) in [
+        (6, ""),
+        (prose.len() - 1, prose.strip_suffix('é').unwrap()),
+        (prose.len() + 1, prose),
+        (
+            112,
+            concat!(
+                "User: What is 4+2\nAssistant: 6\nTool arguments: {\"cut\":20}\n",
+                "User steering: check\nAssistant reasoning: café\nagain",
+            ),
+        ),
+    ] {
+        let (_dir, journal) = journal();
+        let mut turn = summary_turn();
+        turn.plan.as_mut().unwrap().max_input_bytes =
+            u32::try_from(cap).unwrap().try_into().unwrap();
+        journal.append_record(STEM, &turn, Vec::new()).unwrap();
+        let (first, script) = resources(journal, [Action::Text("one")], true);
+        run_part(&Arc::new(first), 1, 1).await;
+        assert_summary_request(&script, expected, "");
+    }
+}
+
 #[test]
 fn summary_input_keeps_originals_as_bounded_held_file_slices() {
     use dekopon_agent::memory::{Item, Kept};
@@ -1371,10 +1470,11 @@ fn summary_input_keeps_originals_as_bounded_held_file_slices() {
     journal.append_record(STEM, &record, Vec::new()).unwrap();
     let snapshot = journal.record_snapshot(STEM, false).unwrap().unwrap();
     let input = super::input(&snapshot, &snapshot.records[0], 128 * 1024).unwrap();
-    assert_eq!(input.len(), 1);
-    let Text::File { file, len, .. } = &input[0] else {
+    assert!(input.iter().map(text_bytes).sum::<usize>() <= 128 * 1024);
+    let [Text::Owned(label), Text::File { file, len, .. }] = input.as_slice() else {
         panic!("original stays in journal");
     };
+    assert_eq!(label, "User: ");
     assert!(Arc::ptr_eq(file, &snapshot.file));
     assert!(*len > 0 && *len <= 128 * 1024);
 }
@@ -1433,14 +1533,14 @@ async fn recovery_skips_a_finalized_middle_part_and_resumes_later_queued_work() 
     let mut record = fixture();
     record.summaries = vec![
         Slot::Running,
-        Slot::Generated("kept".to_owned()),
+        Slot::Generated("6 kept".to_owned()),
         Slot::Queued,
     ];
     journal.append_record(STEM, &record, Vec::new()).unwrap();
     let boot = journal.load_summary_tasks(64.try_into().unwrap()).unwrap();
     let (resources, script) = resources(
         Arc::clone(&journal),
-        [Action::Text("first"), Action::Text("third")],
+        [Action::Text("first 2"), Action::Text("third")],
         true,
     );
     let mut owned = JoinSet::new();
@@ -1458,13 +1558,13 @@ async fn recovery_skips_a_finalized_middle_part_and_resumes_later_queued_work() 
     assert_eq!(
         slots(&journal),
         vec![
-            Slot::Generated("first".to_owned()),
-            Slot::Generated("kept".to_owned()),
+            Slot::Generated("first 2".to_owned()),
+            Slot::Generated("6 kept".to_owned()),
             Slot::Generated("third".to_owned())
         ]
     );
     assert_eq!(script.calls.load(Ordering::Relaxed), 2);
-    assert!(script.inputs.lock()[1].contains("Earlier parts:\nfirstkept"));
+    assert!(script.inputs.lock()[1].ends_with("Earlier parts:\nfirst 2\n6 kept"));
     owned.shutdown().await;
 }
 

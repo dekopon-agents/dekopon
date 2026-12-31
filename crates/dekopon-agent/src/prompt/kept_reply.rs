@@ -14,8 +14,7 @@ use super::{
     exchanges, limits, run_prompt_session, script_call, tool_call,
 };
 use crate::prompt::{
-    DROP_REPLY_TOOL_NAME, KEPT_REPLY, Limit, NOTHING_TO_DROP_RESULT, REPLY_DROPPED_RESULT,
-    WITHHELD_QUESTION,
+    DROP_REPLY_TOOL_NAME, KEPT_REPLY, Limit, REPLY_DROPPED_RESULT, WITHHELD_QUESTION,
 };
 
 #[derive(Default)]
@@ -279,7 +278,7 @@ fn a_drop_with_nothing_kept_changes_nothing_and_a_malformed_one_keeps_the_reply(
     let [nothing, malformed] = told.as_slice() else {
         panic!("two drops were answered: {told:?}")
     };
-    assert_eq!(nothing, NOTHING_TO_DROP_RESULT);
+    assert_eq!(nothing, "Nothing is waiting to be sent.");
     assert!(malformed.contains("empty object"), "{malformed}");
 }
 

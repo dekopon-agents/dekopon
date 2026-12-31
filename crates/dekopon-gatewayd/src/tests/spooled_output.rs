@@ -360,7 +360,7 @@ async fn with_output(
     let models = ModelScript::new([script_call(script), answer("done")]);
     let mut route = route(model_config());
     route.tool_output = strategy;
-    run_session(
+    run_settled(
         super::jobs_e2e::runner_with_jobs(broker, Arc::clone(&models), 4, 6),
         route,
         message("run it"),
@@ -375,6 +375,66 @@ async fn with_output(
         assert!(!directory.path().join("storage/workspace/pools").exists());
     }
     (tool_message(&models, 1), spools)
+}
+
+#[test]
+fn a_job_summary_keeps_the_answer_outside_a_head_only_preview() {
+    use super::message_traces::{field, summary};
+
+    for spool in [true, false] {
+        let spans = traced(async {
+            let mut strategy = dekopon_core::tool_output::builtins()
+                .remove("claude")
+                .unwrap();
+            strategy.spool = spool;
+            let script = r#"{ awk 'BEGIN { for (i=0; i<31; i++) printf "%01000d", 0; print "\nfinished" }' & wait; } > preview; jobs --result 1"#;
+            let (tool, copies) = with_output(Workspace::Writes, script, Arc::new(strategy)).await;
+            let result = job_json(tool.strip_prefix("[1]\n").unwrap());
+            assert_eq!(result["bytes"], 31_010);
+            assert_eq!(result["lines"], 2);
+            assert_eq!(result["truncated"], true);
+            let preview = result["output"].as_str().unwrap();
+            assert!(preview.contains(&format!("\n{}\n", "0".repeat(2000))));
+            assert!(!preview.contains("finished"));
+            assert_eq!(copies.len(), usize::from(spool));
+            if spool {
+                assert_eq!(
+                    copies[0].bytes,
+                    format!("{}\nfinished\n", "0".repeat(31_000)).as_bytes()
+                );
+                assert_eq!(
+                    result["kept"],
+                    json!({"spool":format!("spool/{}", copies[0].name),"whole":true})
+                );
+            } else {
+                assert_eq!(
+                    result["kept"],
+                    json!({"nowhere":"this route's strategy keeps no copy"})
+                );
+            }
+        });
+        let mut jobs = spans.iter().filter(|s| s.name == "gateway.job");
+        let row = summary(jobs.next().unwrap());
+        assert!(jobs.next().is_none());
+        assert_eq!(field(row, "summary.answered"), Some(&"finished".into()));
+    }
+}
+
+#[test]
+fn a_job_summary_excerpts_the_start_of_a_line_longer_than_the_tail() {
+    use super::message_traces::{field, summary};
+
+    let spans = traced(async {
+        let script = r#"awk 'BEGIN { print "before"; printf "start🙂"; for (i=0; i<41; i++) printf "%01000d", 0; printf "end" }' & wait"#;
+        let (tool, _) = one_turn(Workspace::NoRead, script).await;
+        assert!(tool.contains("tokens truncated"));
+        assert!(tool.contains("end\n[incomplete:"));
+    });
+    let job = spans.iter().find(|s| s.name == "gateway.job").unwrap();
+    assert_eq!(
+        field(summary(job), "summary.answered"),
+        Some(&format!("start🙂{}…", "0".repeat(193)).into())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

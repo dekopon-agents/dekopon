@@ -338,19 +338,112 @@ async fn a_service_recovers_after_five_hours_while_a_peer_answers_and_a_revoked_
 }
 
 #[tokio::test]
+async fn a_refused_login_stops_the_only_service_even_if_the_body_stalls() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    for transport in [
+        Box::new(discord(&base)) as Box<dyn ChatTransport>,
+        Box::new(telegram(&base)),
+    ] {
+        let (sender, _events) = dekopon_concurrency::Queue::backpressure("gateway.inbound", 1);
+        let mut readers = tokio::task::JoinSet::new();
+        readers.spawn(crate::read_transport(
+            Box::new(crate::transport::recovery::RecoveringTransport::new(
+                transport,
+            )),
+            sender,
+            crate::StartRefusal::for_services(1),
+        ));
+        let error = timeout(Duration::from_secs(35), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_http_request_parts(&mut stream).await.unwrap();
+            step_clock(Duration::from_millis(29_500)).await;
+            stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 100\r\n\r\n{")
+                .await
+                .unwrap();
+            crate::supervise_transports(&mut readers, std::future::pending()).await
+        })
+        .await
+        .expect("a stalled body cannot hide a known refusal")
+        .expect_err("the only service failed");
+        let crate::GatewaydError::TransportConnect { problems } = &error else {
+            panic!("expected a startup refusal: {error:?}");
+        };
+        assert_eq!(problems.len(), 1);
+        assert!(matches!(
+            problems[0].source,
+            TransportError::LoginRefused {
+                status: 401,
+                service_code: None
+            }
+        ));
+        assert!(error.to_string().contains("HTTP 401"));
+    }
+}
+
+#[tokio::test]
+async fn a_temporary_login_failure_retries_and_connects() {
+    let socket = spawn_discord_socket_mock(vec![], None);
+    let gateway = discord_handler(socket.url);
+    let bot = telegram_handler(vec![]);
+    let first = Mutex::new(BTreeSet::new());
+    let http = spawn_raw_http_mock(move |path| {
+        if first.lock().insert(path.to_owned()) {
+            return (503, "text/plain", b"temporarily unavailable".to_vec());
+        }
+        let body = if path.ends_with("/getMe") {
+            bot(path, "")
+        } else {
+            gateway(path, "")
+        };
+        (200, "application/json", body.to_string().into_bytes())
+    });
+    for transport in [
+        Box::new(discord(&http.base)) as Box<dyn ChatTransport>,
+        Box::new(telegram(&http.base)),
+    ] {
+        let mut reader = crate::transport::recovery::RecoveringTransport::new(transport);
+        timeout(Duration::from_secs(5), reader.connect())
+            .await
+            .unwrap()
+            .expect("second login succeeds");
+    }
+    let calls = http.calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].0, calls[1].0);
+    assert_eq!(calls[2].0, calls[3].0);
+}
+
+#[tokio::test]
 async fn a_service_refused_at_start_stays_down_while_a_healthy_one_answers() {
     let (capture, _guard) = capture_spans();
     let http = spawn_http_mock(|_, _| json!({"ok": false, "error": "invalid_auth"}));
+    let discovery = spawn_raw_http_mock(|_| {
+        (
+            403,
+            "application/json",
+            br#"{"code":12345,"message":"private detail"}"#.to_vec(),
+        )
+    });
+    let bot = spawn_raw_http_mock(|_| (404, "text/plain", b"private detail".to_vec()));
     let (others, peer) = FakeTransport::new("peer");
     let healthy = Arc::clone(&peer.driver);
     let down =
         || capture.events_where("dekopon_gatewayd", &[("message", "gateway.transport.down")]);
     serve_while(
-        vec![Box::new(slack(&http.base)), Box::new(peer)],
+        vec![
+            Box::new(slack(&http.base)),
+            Box::new(discord(&discovery.base)),
+            Box::new(telegram(&bot.base)),
+            Box::new(peer),
+        ],
         &["still here"],
         async {
             timeout(Duration::from_secs(10), async {
-                while down().is_empty() {
+                while down().len() < 3 {
                     sleep(Duration::from_millis(10)).await;
                 }
             })
@@ -363,13 +456,29 @@ async fn a_service_refused_at_start_stays_down_while_a_healthy_one_answers() {
     .await;
     assert_eq!(healthy.replies(), ["still here"]);
     let down = down();
-    assert_eq!(down.len(), 1);
-    assert_eq!(down[0].field("transport"), Some("workspace-slack"));
-    assert_eq!(
-        down[0].field("error"),
-        Some("chat service returned an error: invalid_auth")
-    );
-    assert_eq!(http.calls().len(), 1, "a refused login is not retried");
+    assert_eq!(down.len(), 3);
+    for (name, reason) in [
+        (
+            "workspace-slack",
+            "chat service returned an error: invalid_auth",
+        ),
+        (
+            "community-discord",
+            "chat service refused login (HTTP 403, service code 12345)",
+        ),
+        ("tg", "chat service refused login (HTTP 404)"),
+    ] {
+        assert!(
+            down.iter()
+                .any(|event| event.field("transport") == Some(name)
+                    && event.field("error") == Some(reason)),
+            "{name}"
+        );
+    }
+    assert!(!capture.text().contains("private detail"));
+    assert_eq!(http.calls().len(), 1);
+    assert_eq!(discovery.calls().len(), 1);
+    assert_eq!(bot.calls().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

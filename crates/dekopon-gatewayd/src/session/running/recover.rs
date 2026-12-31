@@ -274,6 +274,23 @@ impl Cut {
         UNIX_EPOCH + Duration::from_millis(self.opening.began_ms)
     }
 
+    fn received_at(&self) -> SystemTime {
+        self.opening.received_at.unwrap_or_else(|| self.began())
+    }
+
+    fn bid(&self) -> Bid {
+        let time = BidTime::Recovered {
+            at: self.received_at(),
+            restored: tokio::time::Instant::now(),
+        };
+        match self.opening.may_follow {
+            MayFollow::Unasked => Bid::Nothing,
+            MayFollow::WhenAsked => Bid::Request(time),
+            MayFollow::AfterAnswer => Bid::Tag(time),
+            MayFollow::Stopped => Bid::Stopped,
+        }
+    }
+
     fn note(&self, now: SystemTime) -> String {
         let how = match &self.shown {
             Shown::Nothing => "before you answered.",
@@ -296,36 +313,39 @@ impl Cut {
         history: &History,
         now: SystemTime,
         histories: &crate::children::Histories,
-    ) -> CapturedTurn {
+    ) -> (CapturedTurn, Option<Kept>) {
         let cap = history.cap;
         let mut original = std::mem::take(&mut self.items);
-        if let Some(Call {
-            id,
-            tool,
-            arguments,
-        }) = self.script.take()
-        {
+        let mut script_note = None;
+        if let Some(call) = self.script.take() {
             self.script_cut = true;
+            let shortened = call.arguments.text().len() > cap;
+            let explanation = if shortened {
+                " The script's arguments were shortened, so the call is omitted."
+            } else {
+                ""
+            };
             let mut text = format!(
-                "[gateway: dekopon restarted at {} and cut this script. Any of its commands may have taken effect. Subagents it waited for in the foreground stopped with it.]",
+                "[gateway: dekopon restarted at {} and cut this script.{explanation} Any of its commands may have taken effect. Subagents it waited for in the foreground stopped with it.]",
                 humantime::format_rfc3339_seconds(now)
             );
             for id in self.helpers.drain(..) {
                 text.push('\n');
                 text.push_str(&histories.restart_note(id));
             }
-            original.push(Item::Exchange(Exchange {
-                call: Call {
-                    id,
-                    tool,
-                    arguments: Kept::new(arguments.text(), cap),
-                },
-                result: ToolResult {
-                    outcome: ScriptOutcome::Failed,
-                    text: Kept::new(&text, cap),
-                    receipt: None,
-                },
-            }));
+            let text = Kept::new(&text, cap);
+            if shortened {
+                script_note = Some(text);
+            } else {
+                original.push(Item::Exchange(Exchange {
+                    call,
+                    result: ToolResult {
+                        outcome: ScriptOutcome::Failed,
+                        text,
+                        receipt: None,
+                    },
+                }));
+            }
         }
         let read = original
             .iter()
@@ -346,7 +366,7 @@ impl Cut {
         if self.forgot {
             captured.withhold_reads(cap, &self.reads);
         }
-        captured
+        (captured, script_note)
     }
 
     fn steers(&self) -> Vec<TakenSteer> {
@@ -363,7 +383,7 @@ impl Cut {
 
     fn ended(
         &self,
-        mut captured: CapturedTurn,
+        (mut captured, script_note): (CapturedTurn, Option<Kept>),
         room: Option<Vec<Option<(String, String)>>>,
         history: &History,
         start: &Start<'_>,
@@ -390,6 +410,7 @@ impl Cut {
                 }
                 .filter(|shown| !shown.is_empty());
                 let mut captured = stopped_record(captured, shown, cap);
+                captured.original.extend(script_note.map(Item::Steer));
                 if self.script_cut {
                     for id in &self.helpers {
                         captured.original.push(Item::Steer(Kept::new(
@@ -464,8 +485,7 @@ impl Start<'_> {
                         &anchor.agent,
                         &anchor.conversation,
                     );
-                    let asked = cut.opening.received_at.unwrap_or_else(|| cut.began());
-                    if stops.covering(&key, asked).is_some() {
+                    if stops.covering(&key, cut.received_at()).is_some() {
                         cut.take(Line::MayFollow(MayFollow::Stopped));
                     }
                 }
@@ -573,7 +593,7 @@ impl Start<'_> {
                         agent: anchor.agent().clone(),
                         at: self.now,
                         asked: cut.opening.asked,
-                        may_follow: cut.opening.may_follow,
+                        bid: cut.bid(),
                         file: Arc::new(turns.defer(file)),
                         jobs: None,
                         owes_line: cut.opening.asked && cut.told.is_none(),
@@ -857,7 +877,7 @@ impl Start<'_> {
             };
             let by = Inviter::Agent {
                 expected: None,
-                asked_at: None,
+                asked_at: cut.bid().asked_at(),
             };
             if let Ok(follow) = table.invite(key, home, route.path.clone(), by) {
                 follow.write();

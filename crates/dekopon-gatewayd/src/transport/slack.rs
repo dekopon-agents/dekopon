@@ -3683,6 +3683,7 @@ impl PermanentReactionError {
             | TransportError::DisallowedIntents
             | TransportError::Response
             | TransportError::MalformedResponse(_)
+            | TransportError::LoginRefused { .. }
             | TransportError::ReplyRefused { .. }
             | TransportError::SessionStartLimit { .. }
             | TransportError::RestCooldown

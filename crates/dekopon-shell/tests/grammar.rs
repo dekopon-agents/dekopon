@@ -3045,6 +3045,41 @@ fn a_provider_only_receives_stdin_after_the_redirect_succeeds() {
 }
 
 #[test]
+fn an_empty_redirect_name_prevents_provider_dispatch() {
+    let shell = Interpreter::new(Limits::default(), shell_threads());
+    for command in [
+        "out=\"\"\nprobe upper --text plum > \"$out\"",
+        r#"probe upper --text plum > "$unset""#,
+        r#"probe upper --text plum > """#,
+        r#"probe upper --text plum >> """#,
+        r#"probe upper --text plum 2> """#,
+        r#"probe upper --text plum 2>> """#,
+        r#"probe upper --text plum < """#,
+        r#"{ probe upper --text plum; } > """#,
+    ] {
+        let fixture = Fixture::default();
+        let outcome = shell.run(&format!("{command} && echo sent"), &fixture);
+        assert!(fixture.calls.lock().is_empty(), "{command}: {outcome:?}");
+        assert_eq!(outcome.exit_code, ExitCode::FAILURE, "{command}");
+        assert!(
+            outcome.output.contains("empty redirection name"),
+            "{command}: {outcome:?}"
+        );
+        assert!(
+            !outcome.output.lines().any(|line| line == "sent"),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_redirect_name_can_be_retried_with_a_quoted_space() {
+    let outcome = run(r#"echo lost > "" || echo first > " "; echo second >> " "; cat < " ""#);
+    assert_eq!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+    assert!(outcome.output.ends_with("first\nsecond"), "{outcome:?}");
+}
+
+#[test]
 fn a_file_redirect_requires_one_name_after_expansion() {
     for name in ["", "one two"] {
         let outcome = run(&format!("name='{name}'; cat < $name"));
@@ -4501,6 +4536,7 @@ fn wait_prints_once_in_requested_order_and_leaves_results_readable() {
 fn wait_writes_to_the_destination_at_job_start() {
     let shell = Interpreter::new(Limits::default(), shell_threads());
     for (script, expected) in [
+        (r#"out=log; echo a > "$out" & wait; cat log"#, "[1]\na"),
         ("printf a & echo b & wait", "[1]\n[2]\nab"),
         (r#"x=$(echo a & wait); echo "got $x""#, "[1]\ngot a"),
         (
@@ -5172,7 +5208,7 @@ fn job_help_explains_collection_and_cost() {
     assert!(jobs.contains("the script tries for a slot again at the next `&`"));
     assert!(jobs.contains("`wait` prints what it wrote"));
     assert!(jobs.contains("jobs share this turn's capability calls"));
-    assert!(jobs.contains("--result N"));
+    assert!(jobs.contains("--result N  one job as JSON: id,"));
     assert!(jobs.contains("ends with the script and sends no notice"));
     assert!(jobs.contains("sleep 5 & jobs --result \"$!\"; wait"));
     assert!(jobs.contains("While a job is running"));

@@ -157,6 +157,19 @@ pub(crate) struct LocalRun {
     pub(crate) workflow: Option<WorkflowFile>,
 }
 
+impl LocalRun {
+    fn is_default(&self) -> bool {
+        self.default_branch.as_ref() == Some(&self.branch)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct WorkflowBranch {
+    name: GitRefName,
+    is_default: bool,
+}
+
 pub(crate) struct PullRequestReport {
     pub(crate) local: Option<LocalRun>,
     pub(crate) repository: RepoFullName,
@@ -175,6 +188,8 @@ pub(crate) struct Words {
 struct Waiting {
     #[serde(flatten)]
     news: News,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<WorkflowBranch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     links: Vec<GithubLink>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -224,10 +239,12 @@ impl RunCheck {
         })
     }
 
-    fn retain_links(&mut self, keep: impl Fn(&GithubLink, &News) -> bool) {
+    fn retain_links(&mut self, keep: impl Fn(&GithubLink, &News, Option<&WorkflowBranch>) -> bool) {
         for events in [&mut self.current, &mut self.queued] {
             events.retain_mut(|event| {
-                event.links.retain(|link| keep(link, &event.news));
+                event
+                    .links
+                    .retain(|link| keep(link, &event.news, event.branch.as_ref()));
                 !event.links.is_empty()
             });
         }
@@ -505,6 +522,13 @@ const fn zero(count: &usize) -> bool {
     *count == 0
 }
 
+fn same_selection(left: &[GitRefName], right: &[GitRefName]) -> bool {
+    fn names(branches: &[GitRefName]) -> std::collections::BTreeSet<&str> {
+        branches.iter().map(GitRefName::as_str).collect()
+    }
+    left == right || names(left) == names(right)
+}
+
 impl Subscription {
     pub(crate) fn new(
         links: Vec<GithubLink>,
@@ -545,7 +569,7 @@ impl Subscription {
             self.quotes.clear();
         }
         self.conclusions = conclusions;
-        self.branches = branches;
+        let previous = std::mem::replace(&mut self.branches, branches);
         let Some(mut check) = self.check.take() else {
             self.check = script.map(RunCheck::new);
             return;
@@ -553,10 +577,15 @@ impl Subscription {
         if let Lease::Running = self.lease {
             self.lease = Lease::Superseded;
         }
-        check.retain_links(|link, news| match link {
-            GithubLink::Pull(_) | GithubLink::Workflow { .. } | GithubLink::Branch { .. } => {
+        check.retain_links(|link, news, branch| match link {
+            GithubLink::Workflow { .. } => {
                 self.accepts_run(news)
+                    && match branch {
+                        Some(branch) => self.accepts_branch(&branch.name, branch.is_default),
+                        None => same_selection(&previous, &self.branches),
+                    }
             }
+            GithubLink::Pull(_) | GithubLink::Branch { .. } => self.accepts_run(news),
             GithubLink::Run { .. } => true,
             GithubLink::Issue(_) | GithubLink::Discussion(_) => false,
         });
@@ -689,6 +718,14 @@ impl Subscription {
         })
     }
 
+    fn accepts_branch(&self, name: &GitRefName, is_default: bool) -> bool {
+        if self.branches.is_empty() {
+            is_default
+        } else {
+            self.branches.contains(name)
+        }
+    }
+
     fn accepts_run(&self, news: &News) -> bool {
         match news {
             News::RunFinished(run) => {
@@ -792,11 +829,7 @@ impl Subscription {
                     && repository == &report.repository
                     && report.local.as_ref().is_some_and(|local| {
                         local.workflow.as_ref() == Some(file)
-                            && if self.branches.is_empty() {
-                                local.default_branch.as_ref() == Some(&local.branch)
-                            } else {
-                                self.branches.contains(&local.branch)
-                            }
+                            && self.accepts_branch(&local.branch, local.is_default())
                     })
             }
             GithubLink::Branch { repository, branch } => {
@@ -855,18 +888,30 @@ impl Subscription {
         } else {
             self.targets.links = remain;
         }
-        let event = Waiting {
+        let mut event = Waiting {
             news: report.news.clone(),
+            branch: None,
             checked: false,
             links: links.clone(),
         };
         match (&mut self.check, &report.news) {
-            (Some(check), News::RunFinished(_)) => check.queued.push(event),
+            (Some(check), News::RunFinished(_)) => {
+                if links
+                    .iter()
+                    .any(|link| matches!(link, GithubLink::Workflow { .. }))
+                {
+                    event.branch = report.local.as_ref().map(|local| WorkflowBranch {
+                        name: local.branch.clone(),
+                        is_default: local.is_default(),
+                    });
+                }
+                check.queued.push(event);
+            }
             (
                 Some(check),
                 News::Closed { .. } | News::IssueClosed | News::DiscussionClosed | News::Expired,
             ) => {
-                check.retain_links(|link, _| !links.contains(link));
+                check.retain_links(|link, _, _| !links.contains(link));
                 self.targets.news.push(event);
             }
             (Some(_), News::Comment(_) | News::DiscussionAnswered) | (None, _) => {
@@ -883,6 +928,7 @@ impl Subscription {
         self.ended = Some(Ending::Expired);
         self.targets.news.push(Waiting {
             news: News::Expired,
+            branch: None,
             checked: false,
             links: self.targets.links.clone(),
         });
@@ -913,7 +959,7 @@ impl Subscription {
     pub(crate) fn remove(&mut self, link: &GithubLink) {
         let ended_post = self.end().is_some() && self.has_admitted_links();
         if let Some(check) = &mut self.check {
-            check.retain_links(|other, _| other != link);
+            check.retain_links(|other, _, _| other != link);
         }
         self.quotes.retain(|quote| &quote.link != link);
         self.targets.links.retain(|other| other != link);

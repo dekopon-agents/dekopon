@@ -1369,13 +1369,15 @@ impl BrokerLeg {
             } => render_command(streams, &stdout, stderr, status),
             RunOutcome::Refused { error } => {
                 use dekopon_broker_protocol::{
-                    ERROR_BROKER_STOPPING, ERROR_COMMAND_FAILED, ERROR_HOST_MEMORY,
+                    ERROR_AGENT_DENIED, ERROR_BROKER_STOPPING, ERROR_COMMAND_FAILED,
+                    ERROR_HOST_MEMORY,
                 };
                 let status = match error.code.as_str() {
                     ERROR_HOST_MEMORY | ERROR_BROKER_STOPPING => {
                         failure_status(ExitCode::TEMPORARY)
                     }
                     ERROR_COMMAND_FAILED => failure_status(ExitCode::DENIED),
+                    ERROR_AGENT_DENIED => failure_status(ExitCode::NOT_FOUND),
                     _ => Code::USAGE.status(),
                 };
                 let refused = CapabilityCallResult::Exited {
@@ -2198,6 +2200,7 @@ mod tests {
                 (refused("host-memory-budget"), stopped("said why", 75)),
                 (refused("broker-stopping"), stopped("said why", 75)),
                 (refused("command-failed"), stopped("said why", 126)),
+                (refused("agent-denied"), stopped("said why", 127)),
                 (
                     RunOutcome::NotFound,
                     stopped("dekopon-shell: fs: command not found", 127),

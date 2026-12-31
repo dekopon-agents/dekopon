@@ -313,6 +313,43 @@ fn assert_standard_footer(line: &str) {
 const BRANCHES: &str = "{% if first_token > 0.25 %}slow{% else %}fast{% endif %} · {{ steps }}";
 
 #[tokio::test(flavor = "multi_thread")]
+async fn was_hot_previews_a_hit_and_renders_unknown_without_usage() {
+    let template =
+        "{% if was_hot is undefined %}unknown{% elif was_hot %}hit{% else %}cold start{% endif %}";
+    for chat in [Chat::slack(), Chat::discord()] {
+        let fixture = Fixture::new().await;
+        let scope = in_chat(chat.kind);
+        assert_eq!(
+            fixture.show(&scope).await["footerTemplate"]["variables"]["was_hot"],
+            "true if the first answer attempt hit the cache, false on a miss, undefined if unmeasured"
+        );
+        let (status, reply) = fixture
+            .patch(
+                &scope,
+                json!({"preview":true,"set":{"footerTemplate":template}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap(),
+            json!({"footerTemplate":{"template":template,"sample":"hit"}})
+        );
+        fixture.set(&scope, template).await;
+        assert_eq!(
+            fixture.show(&scope).await["footerTemplate"]["template"],
+            template
+        );
+
+        let models = Paced::new([step(0, answer("done"))]);
+        let runner = fixture.runner(&models, 1).await;
+        assert_eq!(
+            chat.ask(&runner, "first").await,
+            ("done".into(), "unknown".into())
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_agent_reads_sets_and_clears_the_line_and_the_next_answer_shows_the_branch_it_took() {
     for chat in [Chat::slack(), Chat::discord()] {
         let fixture = Fixture::new().await;

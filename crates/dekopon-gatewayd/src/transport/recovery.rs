@@ -9,13 +9,66 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval, sleep};
 
 use super::{
     AssetFetcher, ChatDriver, ChatTransport, RECONNECT_JITTER_MS, ThreadOwnership, TransportError,
-    TransportEvent, TransportIdentity, deadline::within, jitter_below, reconnect_backoff,
+    TransportEvent, TransportIdentity, deadline::by, jitter_below, reconnect_backoff,
 };
 
 const DOWN_AFTER: u32 = 10;
 const DOWN_REPORT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTHY_RESET: Duration = Duration::from_secs(5 * 60);
+
+tokio::task_local! {
+    static CONNECT_BY: Instant;
+}
+
+pub(super) async fn login_refused(mut response: reqwest::Response, field: &str) -> TransportError {
+    let status = response.status().as_u16();
+    let limit = Instant::now() + Duration::from_secs(1);
+    let deadline = CONNECT_BY.try_with(|end| limit.min(*end)).unwrap_or(limit);
+    let service_code = match tokio::time::timeout_at(deadline, login_code(&mut response, field))
+        .await
+    {
+        Ok(code) => code,
+        Err(_) => {
+            tracing::debug!(name: "gateway.login.error_body_timeout", "gateway.login.error_body_timeout");
+            None
+        }
+    };
+    TransportError::LoginRefused {
+        status,
+        service_code,
+    }
+}
+
+async fn login_code(response: &mut reqwest::Response, field: &str) -> Option<i64> {
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= 8192 - bytes.len() => bytes.extend_from_slice(&chunk),
+            Ok(Some(_)) => {
+                tracing::debug!(name: "gateway.login.oversized_error_body", "gateway.login.oversized_error_body");
+                return None;
+            }
+            Ok(None) => break,
+            Err(error) => {
+                tracing::debug!(
+                    name: "gateway.login.unread_error_body",
+                    timeout = error.is_timeout(),
+                    decode = error.is_decode(),
+                    "gateway.login.unread_error_body"
+                );
+                return None;
+            }
+        }
+    }
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(body) => body[field].as_i64().filter(|code| *code != 0),
+        Err(error) => {
+            tracing::debug!(name: "gateway.login.invalid_error_body", cause = ?error.classify(), "gateway.login.invalid_error_body");
+            None
+        }
+    }
+}
 
 pub(crate) struct Down {
     name: String,
@@ -99,7 +152,8 @@ impl RecoveringTransport {
         } else {
             self.inner.connect()
         };
-        match within(CONNECT_TIMEOUT, attempt).await {
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        match by(deadline, CONNECT_BY.scope(deadline, attempt)).await {
             Ok(result) => result,
             Err(_) => Err(TransportError::ConnectTimeout),
         }

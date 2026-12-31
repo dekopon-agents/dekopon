@@ -170,7 +170,6 @@ impl Destination {
         let active = evaluator.active_buffer_name();
         let discarded = evaluator.output_discarded();
         let diagnostics = evaluator.diagnostics_redirected();
-        let captured = !evaluator.captures.is_empty();
         match sink {
             Sink::Discard => Destination::Discard,
             Sink::Diagnostics => Destination::Diagnostics,
@@ -189,13 +188,10 @@ impl Destination {
                     Destination::Buffer(name.to_owned(), Stream::Stdout)
                 } else if diagnostics {
                     Destination::Diagnostics
-                } else if evaluator.stdout.is_some()
-                    && !evaluator.stdout_redirected
-                    && (!captured || mode == OutputMode::Named)
-                {
-                    Destination::Pipe
-                } else if captured {
+                } else if !evaluator.captures.is_empty() {
                     Destination::Capture
+                } else if evaluator.stdout.is_some() && !evaluator.stdout_redirected {
+                    Destination::Pipe
                 } else {
                     Destination::Terminal
                 }
@@ -212,6 +208,7 @@ impl StageOut {
             Sink::Discard | Sink::Value => false,
         };
         let deferred = match mode {
+            OutputMode::Lines if *sink == Sink::Diagnostics => evaluator.shared_stderr().is_none(),
             OutputMode::Lines => {
                 if let Sink::Buffer { name, .. } = sink
                     && let Some(capture) = evaluator.shared_stderr()

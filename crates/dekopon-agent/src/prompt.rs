@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     ops::ControlFlow,
     sync::Arc,
@@ -15,7 +15,7 @@ use dekopon_model::model::{
 };
 use dekopon_model::{ModelText, TurnEvent, transcript::TranscriptSegments};
 use dekopon_model_token_governor::ModelUsage;
-use dekopon_process::SubagentLimit;
+use dekopon_process::{JobId, SubagentHandle, SubagentLimit};
 use dekopon_shell::{Kept, ScriptOutcome, WholeOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -86,8 +86,6 @@ Run them first, then call decline_chat_reply on its own.";
 
 const REPLY_DROPPED_RESULT: &str =
     "Dropped. It won't be sent. Now write the reply the person should get, in full.";
-
-const NOTHING_TO_DROP_RESULT: &str = "Nothing is waiting to be sent.";
 
 const REQUIRED_REPLY_RESULT: &str = "This turn requires a reply. No tool calls from this step ran.";
 
@@ -281,12 +279,14 @@ impl Unsent {
         self.read_since = Expects::Nothing;
     }
 
-    fn drop_all(&mut self) -> &'static str {
-        if self.is_waiting() {
-            self.replies.clear();
-            REPLY_DROPPED_RESULT
-        } else {
-            NOTHING_TO_DROP_RESULT
+    fn drop_all(&mut self, has_queued_files: bool) -> &'static str {
+        let dropped = self.is_waiting();
+        self.replies.clear();
+        match (dropped, has_queued_files) {
+            (false, false) => "Nothing is waiting to be sent.",
+            (true, false) => REPLY_DROPPED_RESULT,
+            (false, true) => "No held text to drop. Queued files will still be sent.",
+            (true, true) => "Dropped the held text. Queued files will still be sent.",
         }
     }
 
@@ -311,7 +311,7 @@ enum Ending {
     Empty,
 }
 
-const KEPT_REPLY: &str = "[gateway: The reply you just finished will be sent, with what you write next below it. Don't repeat it; answer only the new input. If the new input cancels that reply, call drop_unsent_reply and it won't be sent.]";
+const KEPT_REPLY: &str = "[gateway: The text you just finished will be sent, with what you write next below it. Don't repeat it. Answer only the new input. If the new input cancels that text, call drop_unsent_reply and it won't be sent.]";
 
 const WITHHELD_QUESTION: &str = "[gateway: The reply or question you just wrote has not been sent, because new input arrived first. Only the one you finish with will be. If what you wrote is still wanted, give it again in full. If the new input cancels it, leave it out.]";
 
@@ -594,6 +594,16 @@ pub enum DeclineOffer {
 const CUT_COMMAND: &str =
     "[gateway: a command was cut before its result and may have taken effect]";
 
+fn recovery_directions(children: impl IntoIterator<Item = SubagentHandle>) -> String {
+    let mut note = String::new();
+    for id in children {
+        note.push_str(&format!(
+            "\nThis script called {id}. Check its work with dekopon agent message {id} \"...\"."
+        ));
+    }
+    note
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HelperRequest {
@@ -628,7 +638,8 @@ impl HelperRequest {
         }
     }
 
-    pub fn interrupted(&mut self, waiting: &str) {
+    pub fn interrupted(&mut self, waiting: Vec<SubagentHandle>) {
+        let waiting = recovery_directions(waiting);
         let answered = self
             .messages
             .iter()
@@ -644,7 +655,7 @@ impl HelperRequest {
                 .map(|(index, call)| {
                     let mut text = CUT_COMMAND.to_owned();
                     if index == 0 {
-                        text.push_str(waiting);
+                        text.push_str(&waiting);
                     }
                     ModelMessage::tool(call.id.clone(), text)
                 })
@@ -683,12 +694,63 @@ pub struct ScriptNotes {
     pub failures: dekopon_shell::CommandCounts,
     pub turn: dekopon_process::SubagentTurn,
     pub runs: dekopon_process::SubagentNotes,
+    jobs: BTreeSet<JobId>,
+    job_children: BTreeMap<JobId, BTreeSet<SubagentHandle>>,
     warned_about_calls: bool,
     history: String,
     history_limit: usize,
 }
 
 impl ScriptNotes {
+    fn interrupted_jobs(
+        &self,
+        runs: &[dekopon_process::SubagentSummary],
+        limit: Option<SubagentLimit>,
+    ) -> Option<String> {
+        let children = self
+            .jobs
+            .iter()
+            .filter_map(|job| self.job_children.get(job))
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if children.is_empty() {
+            return None;
+        }
+        let offered = runs
+            .iter()
+            .filter(|run| run.offers_pickup(Some(self.turn), limit))
+            .map(|run| run.details.id.as_str())
+            .collect::<BTreeSet<_>>();
+        Some(recovery_directions(
+            children
+                .into_iter()
+                .filter(|id| !offered.contains(id.to_string().as_str())),
+        ))
+    }
+
+    pub fn started_job(&mut self, job: JobId, starter: Option<JobId>) {
+        if starter.is_none_or(|id| self.jobs.contains(&id)) {
+            self.jobs.insert(job);
+        }
+    }
+
+    pub fn job_child(&mut self, job: JobId, id: SubagentHandle) -> bool {
+        self.job_children.entry(job).or_default().insert(id) && self.jobs.contains(&job)
+    }
+
+    pub fn wait_for_jobs(&mut self, jobs: &[JobId]) -> Vec<SubagentHandle> {
+        let mut children = Vec::new();
+        for &job in jobs {
+            if self.jobs.insert(job)
+                && let Some(ids) = self.job_children.get(&job)
+            {
+                children.extend(ids);
+            }
+        }
+        children
+    }
+
     pub fn remember(&mut self, limits: HistoryLimits) {
         self.history_limit = limits.max_bytes;
     }
@@ -1970,7 +2032,7 @@ where
                 let span = tool_span(model_steps, call).entered();
                 finish_tool(SpanOutcome::Succeeded, &span);
                 rejections.accept(record);
-                let result = lease.unsent.drop_all();
+                let result = lease.unsent.drop_all(has_queued_files());
                 messages.push(ModelMessage::tool(call.id.clone(), result.to_owned()));
                 record.exchange(call, result, RecordedOutcome::Exit(0));
             }
@@ -2151,7 +2213,7 @@ where
             } else if name == DROP_REPLY_TOOL_NAME && drop_offered {
                 no_reply_arguments(call)
                     .map(|()| {
-                        let result = lease.unsent.drop_all().to_owned();
+                        let result = lease.unsent.drop_all(has_queued_files()).to_owned();
                         messages.push(ModelMessage::tool(call.id.clone(), result));
                         RecordedOutcome::Exit(0)
                     })
@@ -2275,11 +2337,16 @@ where
                 let exit = RecordedOutcome::Exit(outcome.exit_code.get());
                 let mut pending = None;
                 let mut suffix = String::new();
+                let mut recovery = None;
                 if let Some(notes) = notes {
                     let limit = limits.subagent_limit(cancellation, runtime.capability_calls_used());
                     let mut notes = notes.lock();
-                    notes.failures.collect(&mut outcome.failed_commands);
                     let runs = std::mem::take(&mut notes.runs).snapshot();
+                    if stopped.is_err() {
+                        recovery = notes.interrupted_jobs(&runs, limit);
+                    }
+                    notes.jobs.clear();
+                    notes.failures.collect(&mut outcome.failed_commands);
                     if turn.tool_calls.len() > 1 && !runs.is_empty() {
                         // The restart log needs this script now, but later tools can spend the last call.
                         suffix = notes.for_job().helper_lines(&runs, limit);
@@ -2288,7 +2355,7 @@ where
                         suffix = notes.finish_script(&runs, limit);
                     }
                 }
-                let uncertain = notes.is_some() && runtime.take_uncertain_call();
+                let uncertain = notes.is_some() && runtime.take_uncertain_call() || recovery.is_some();
                 if uncertain {
                     suffix.push('\n');
                     suffix.push_str(CUT_COMMAND);
@@ -2311,6 +2378,9 @@ where
                 let start = text.len();
                 text.push_str(&suffix);
                 let end = text.len();
+                if let Some(recovery) = recovery {
+                    text.push_str(&recovery);
+                }
                 if receipt.is_some() {
                     append_failures(&mut text, &outcome);
                 }
@@ -2874,9 +2944,9 @@ fn offer_step_words(script: &mut ModelTool) {
 fn decline_reply_tool() -> ModelTool {
     ModelTool {
         name: DECLINE_REPLY_TOOL_NAME.to_owned(),
-        description:
-            "Post nothing to chat and end this turn. Refused on a turn that requires a reply."
-                .to_owned(),
+        description: "End this turn without adding text. Held text and queued files still go out. \
+                      Refused when a reply is required."
+            .to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {},
@@ -2889,9 +2959,8 @@ fn decline_reply_tool() -> ModelTool {
 fn drop_reply_tool() -> ModelTool {
     ModelTool {
         name: DROP_REPLY_TOOL_NAME.to_owned(),
-        description: "Throw away every reply you finished in this turn that is still waiting to \
-                      be sent because new input arrived. Call it only when the new input cancels \
-                      them. Declining to reply doesn't: what is waiting is still sent."
+        description: "Discard only the text held because new input arrived. Use this when the new \
+                      input cancels that text. Queued files still go out even if you decline."
             .to_owned(),
         parameters: json!({
             "type": "object",

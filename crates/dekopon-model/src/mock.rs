@@ -30,7 +30,7 @@ impl ModelCall {
         .unwrap();
         let trace = self.trace.clone();
         let (result, ()) = tokio::join!(self.run(client, &control, &[2]), async {
-            while trace.field("timing.first_event_ms").is_none() {
+            while trace.field("timing.first_content_ms").is_none() {
                 tokio::task::yield_now().await;
             }
             tokio::time::advance(Duration::from_secs(81)).await;
@@ -67,7 +67,10 @@ impl ModelCall {
                             TurnEvent::TextDelta(delta) => {
                                 self.text.push(delta.as_str().to_owned())
                             }
-                            TurnEvent::RetryAnswered => self.answered_retries += 1,
+                            TurnEvent::RetryAnswered => {
+                                assert!(self.trace.field("timing.first_content_ms").is_some());
+                                self.answered_retries += 1;
+                            }
                             TurnEvent::Retrying { deadline } => self.retries.push(deadline),
                         }
                         std::ops::ControlFlow::Continue(())

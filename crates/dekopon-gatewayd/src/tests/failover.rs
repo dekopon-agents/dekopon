@@ -304,6 +304,66 @@ async fn a_login_renewal_the_service_received_is_sent_once() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_empty_account_switches_immediately_but_a_plain_429_retries_in_place() {
+    for (body, models, delays) in [
+        (
+            json!({"error":{"type":"credit_balance_exhausted"}}),
+            &["first", "second"][..],
+            &[][..],
+        ),
+        (
+            json!({}),
+            &["first", "first", "first"][..],
+            &["2000", "5000"][..],
+        ),
+    ] {
+        let (capture, _guard) = capture_spans();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&requests);
+        let base = serve_http(move |_, _, request| {
+            let model = serde_json::from_str::<Value>(request).unwrap()["model"].clone();
+            let mut requests = observed.lock();
+            let refuse = model == "first" && requests.len() < 2;
+            requests.push(model);
+            if refuse {
+                response(429, body.clone())
+            } else {
+                done()
+            }
+        });
+        let directory = temporary();
+        let (broker, _) = stub_broker(directory.path(), vec![probe_listing()]).await;
+        let runner = runner_with(broker, Arc::new(ConfiguredModels::default()), 4);
+        let route = chain(settings(&base));
+        let driver = Arc::new(RecordingDriver::default());
+        let mut session = std::pin::pin!(turn(
+            &runner,
+            &route,
+            message("question"),
+            Arc::clone(&driver) as Arc<dyn ChatDriver>,
+        ));
+        while futures_util::poll!(&mut session).is_pending() {
+            advance(Duration::from_millis(1)).await;
+        }
+        assert_eq!(*requests.lock(), models);
+        assert_eq!(driver.replies(), ["done"]);
+        let waits = capture.events_where("dekopon_model", &[("message", "model.retry.wait")]);
+        assert_eq!(
+            waits
+                .iter()
+                .map(|wait| wait.field("delay_ms").unwrap())
+                .collect::<Vec<_>>(),
+            delays
+        );
+        let notices = capture.events_where(
+            "dekopon_gatewayd",
+            &[("message", "gateway.progress"), ("kind", "retrying")],
+        );
+        assert_eq!(notices.len(), delays.len());
+    }
+}
+
 #[tokio::test]
 async fn failover_after_rate_limiting_sticks_only_in_the_same_conversation_and_route() {
     let requests = Arc::new(Mutex::new(Vec::new()));

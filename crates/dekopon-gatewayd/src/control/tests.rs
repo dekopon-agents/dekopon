@@ -1312,6 +1312,7 @@ async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_a
 }
 
 const NO_LIST: &str = "Do the work yourself or ask for another model.";
+const LIST: &str = "run `dekopon agent models` to see what you can use";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn listing_needs_its_own_empty_signed_get_and_a_live_call() {
@@ -3563,11 +3564,7 @@ async fn turns_and_jobs_only_list_and_start_mounted_models() {
             ["local-qwen", "second-model"]
         );
         let before = fixture.script.calls();
-        let advice = if granted {
-            "run `dekopon agent models` to see what you can use"
-        } else {
-            NO_LIST
-        };
+        let advice = if granted { LIST } else { NO_LIST };
         for (model, status, reason) in [
             ("hidden", 409, "model hidden is unavailable in this chat"),
             ("absent", 404, "unknown model absent"),
@@ -3594,6 +3591,7 @@ async fn pickup_checks_the_receiving_mount_for_live_and_finished_helpers() {
     let mut fixture = Fixture::new(false, Vec::new(), 2).await;
     fixture.memory = crate::config::MemoryPolicy::Persistent(crate::tests::window());
     fixture.broker.messaging.store(true, Ordering::Release);
+    fixture.broker.listing.store(true, Ordering::Release);
     let listener = Subagents::serve(&fixture).await;
     let tree = fixture.tree(Duration::from_secs(60));
     let register = |fixture: &Fixture| fixture.register(&local_claim("writer"), &tree);
@@ -3608,40 +3606,49 @@ async fn pickup_checks_the_receiving_mount_for_live_and_finished_helpers() {
     };
     fixture.routes = routes_with(restrict).await;
     let restricted = register(&fixture);
+    let sibling = fixture.subagent_of(&restricted.scope);
+    assert_eq!(
+        listener
+            .message(&sibling.scope, id, json!({"text":"blocked"}))
+            .await,
+        (
+            404,
+            format!(
+                "no subagent {id} of yours in this chat. Find the ID under the answer or in jobs"
+            )
+        )
+    );
     let refused = (
         409,
-        format!("model local-qwen changed or is missing. {NO_LIST}"),
+        format!("model local-qwen is unavailable in this chat. {LIST}"),
     );
-    let (answer, steer) = tokio::join!(
+    let (answer, (live, steer)) = tokio::join!(
         listener.message(&original.scope, id, json!({"text":"[wait on pickup]"})),
         async {
             fixture.script.entered().await;
-            assert_eq!(
-                listener
-                    .message(
-                        &restricted.scope,
-                        id,
-                        json!({"text":"blocked","steer":true})
-                    )
-                    .await,
-                refused
-            );
-            listener
+            let live = listener
+                .message(
+                    &restricted.scope,
+                    id,
+                    json!({"text":"blocked","steer":true}),
+                )
+                .await;
+            let steer = listener
                 .message(
                     &original.scope,
                     id,
                     json!({"text":"correction","steer":true}),
                 )
-                .await
+                .await;
+            (live, steer)
         }
     );
     assert_eq!((answer.0, steer.0), (200, 200));
-    assert_eq!(
-        listener
-            .message(&restricted.scope, id, json!({"text":"blocked"}))
-            .await,
-        refused
-    );
+    let finished = listener
+        .message(&restricted.scope, id, json!({"text":"blocked"}))
+        .await;
+    assert_eq!([&live, &finished], [&refused, &refused]);
+    assert_eq!(fixture.script.calls(), 3);
     fixture.routes = routes_with(|doc| {
         restrict(doc);
         doc["routes"]["/fauxlack/dev/dm"]["models"] = json!(["local-qwen"]);
@@ -3654,18 +3661,42 @@ async fn pickup_checks_the_receiving_mount_for_live_and_finished_helpers() {
             .await,
         (200, "child answer".into())
     );
-    assert!(
-        fixture
-            .script
-            .prompts
-            .lock()
-            .iter()
-            .all(|prompt| !prompt.contains("blocked"))
-    );
+    assert_eq!(fixture.script.calls(), 4);
+    let prompts = fixture.script.prompts.lock();
+    assert!(prompts.iter().all(|prompt| !prompt.contains("blocked")));
+    assert!(prompts[3].contains("correction"));
+    assert!(prompts[3].contains("Finish."));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_job_and_its_nested_calls_recheck_chat_mounts_after_reload() {
+#[test]
+fn a_job_and_its_nested_calls_recheck_chat_mounts_after_reload() {
+    use crate::tests::{Messages, attribute, traced};
+
+    let messages = Messages::of(traced(assert_job_mounts_after_reload()));
+    let sends = messages.sends();
+    assert_eq!(sends.len(), 5);
+    for (send, outcome) in sends.into_iter().zip([
+        "unmounted-model",
+        "unmounted-model",
+        "accepted",
+        "model-changed",
+        "accepted",
+    ]) {
+        assert_eq!(
+            attribute(send, "agent.message.outcome").as_deref(),
+            Some(outcome)
+        );
+        if outcome != "accepted" {
+            assert_eq!(
+                attribute(send, "agent.message.receivers").as_deref(),
+                Some("0")
+            );
+            assert!(messages.reads(send).is_empty());
+        }
+    }
+}
+
+async fn assert_job_mounts_after_reload() {
     let (job, scope) = crate::jobs::tests::Job::with_call().await;
     let fixture = &job.fixture;
     fixture.broker.messaging.store(true, Ordering::Release);
@@ -3693,16 +3724,13 @@ async fn a_job_and_its_nested_calls_recheck_chat_mounts_after_reload() {
     );
     let refused = (
         409,
-        format!("model local-qwen changed or is missing. {NO_LIST}"),
+        format!("model local-qwen is unavailable in this chat. {NO_LIST}"),
     );
-    assert_eq!(live, refused);
     assert_eq!(reply, (200, "first".into()));
-    assert_eq!(
-        listener
-            .message(&scope, &id, json!({"text":"blocked"}))
-            .await,
-        refused
-    );
+    let finished = listener
+        .message(&scope, &id, json!({"text":"blocked"}))
+        .await;
+    assert_eq!([&live, &finished], [&refused, &refused]);
     for caller in [&scope, &child.scope, &nested.scope] {
         assert_eq!(
             listener.models(caller.clone()).await,
@@ -3712,27 +3740,51 @@ async fn a_job_and_its_nested_calls_recheck_chat_mounts_after_reload() {
             listener
                 .spawn(caller.clone(), "local-qwen", "blocked")
                 .await,
-            (
-                409,
-                format!("model local-qwen is unavailable in this chat. {NO_LIST}")
-            )
+            refused
         );
     }
     assert_eq!(fixture.script.calls(), 1);
     let (_, failure) = listener.spawn(scope.clone(), "hidden", "[fail]").await;
-    let id = helper_failure(&failure).0;
+    let hidden = helper_failure(&failure).0;
     assert_eq!(
-        listener.message(&scope, id, json!({"text":"finish"})).await,
+        listener
+            .message(&scope, hidden, json!({"text":"finish"}))
+            .await,
         (200, "child answer".into())
     );
     assert_eq!(fixture.script.calls(), 3);
     generation.replace_routes_for_test(Arc::default());
     assert!(listener.models(scope.clone()).await.is_empty());
     assert_eq!(
-        listener.spawn(scope, "second-model", "blocked").await.0,
+        listener
+            .message(&scope, &id, json!({"text":"blocked"}))
+            .await,
+        (
+            409,
+            format!("model local-qwen changed or is missing. {NO_LIST}")
+        )
+    );
+    assert_eq!(
+        listener
+            .spawn(scope.clone(), "second-model", "blocked")
+            .await
+            .0,
         404
     );
     assert_eq!(fixture.script.calls(), 3);
+    generation.replace_routes_for_test(job_routes(&["local-qwen"]).await);
+    assert_eq!(
+        listener
+            .message(&scope, &id, json!({"text":"continue"}))
+            .await,
+        (200, "child answer".into())
+    );
+    assert_eq!(fixture.script.calls(), 4);
+    {
+        let prompts = fixture.script.prompts.lock();
+        assert!(prompts.iter().all(|prompt| !prompt.contains("blocked")));
+        assert!(prompts[3].contains("[pause]"));
+    }
     drop((nested, child));
     job.stop().await;
 }

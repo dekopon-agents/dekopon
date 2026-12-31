@@ -375,6 +375,8 @@ pub enum PostError {
     TooLong,
     #[error("posting stopped before delivery")]
     Stopped,
+    #[error("Deadline expired before delivery. Nothing was sent.")]
+    DeadlineBeforeDelivery,
     #[error("Post refused ({cause}). Report the refusal.")]
     Rejected { cause: String },
     #[error("Delivery unclear ({cause}). Do not retry this post.")]
