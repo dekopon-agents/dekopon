@@ -139,6 +139,40 @@ fn compare_result_pair(script: &str, reference: &str, diagnostics: Diagnostics) 
 }
 
 #[test]
+fn short_option_values_keep_the_leading_equals_as_in_bash() {
+    for script in [
+        r#"printf 'token=abc\nmode=fast\nfast\n' > f
+v=$(head -n 1 f | cut -d= -f2); echo "token: [$v]"
+grep -c -e=fast f
+printf 'x\ny\n' | nl -s="#,
+        "echo a=b | cut -d= -f1",
+        r#"echo a=b | cut -d"=" -f1"#,
+        "echo a=b | cut -f2 -d=",
+        r"printf 'a=1\n1\n' | grep -oe=.",
+        r"printf 'a=1\n1\n' | grep -ce=1",
+        "echo b | xargs -I= echo a=c",
+        "echo a=b | cut -d '=' -f2",
+        "echo a,b | cut -d, -f2",
+        r"printf 'a=1\n1\n' | grep -e '=1'",
+        r"printf 'a\nb\n' | grep -ea",
+        "echo a=b | awk -F= '{print $2}'",
+        r"printf 'a\nb\nc\n' | head -n2",
+        r"printf 'a==é\r\na=é\nb=2' | grep -c -e==é -e=2",
+        "echo ae=b | grep -eae=b",
+        "echo x-e=1 | grep -e -e=1",
+        "echo x-e=1 | grep -- -e=1",
+        "echo b | xargs -I= echo -I=",
+    ] {
+        compare_result(script, Diagnostics::Compare);
+    }
+    assert_eq!(output("echo a=b | cut --delimiter== -f2"), "b");
+    assert_eq!(output(r"printf 'a\nb\n' | grep --regexp=a"), "a");
+    assert_eq!(output("echo x-e=1 | grep --regexp -e=1"), "x-e=1");
+    assert_eq!(output(r"printf 'a\nb\nc\n' | head --lines=2"), "a\nb");
+    assert_eq!(code("cut -d"), 2);
+}
+
+#[test]
 fn file_input_and_piping_both_streams_match_bash() {
     for script in [
         "sort < f",
