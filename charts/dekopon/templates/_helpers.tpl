@@ -534,7 +534,7 @@ grammar. */}}
 {{- $problems = append $problems "broker.chatgpt.inline and broker.chatgpt.existingSecret are mutually exclusive" -}}
 {{- end -}}
 {{- if and (not .Values.broker.chatgpt.inline) (not .Values.broker.chatgpt.existingSecret) -}}
-{{- $problems = append $problems "broker.chatgpt.enabled is true, so a credential is required: set broker.chatgpt.inline or broker.chatgpt.existingSecret. Produce one with `dekopon-gatewayd auth chatgpt login --auth-file <path>` and then `dekopon-gatewayd auth chatgpt export --expose-credential --auth-file <path>`." -}}
+{{- $problems = append $problems "broker.chatgpt.enabled is true, so a credential is required. Set broker.chatgpt.inline or use a Secret. For a Secret, run `dekopon-gatewayd auth chatgpt login --auth-file <path>` with a separate file for the broker, then `dekopon-gatewayd auth chatgpt export --expose-credential --auth-file <path> --secret-name broker-chatgpt`. Apply the Secret and set broker.chatgpt.existingSecret to broker-chatgpt." -}}
 {{- end -}}
 {{- if not (regexMatch "^[A-Za-z0-9._-]+$" .Values.broker.chatgpt.subdir) -}}
 {{- $problems = append $problems (printf "broker.chatgpt.subdir must be one path segment joined onto paths.stateDir, got %q; the credential has to live on the claim" .Values.broker.chatgpt.subdir) -}}
