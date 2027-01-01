@@ -703,6 +703,7 @@ pub struct ScriptNotes {
     pub failures: dekopon_shell::CommandCounts,
     pub turn: dekopon_process::SubagentTurn,
     pub runs: dekopon_process::SubagentNotes,
+    pub job_files: BTreeMap<JobId, String>,
     jobs: BTreeSet<JobId>,
     job_children: BTreeMap<JobId, BTreeSet<SubagentHandle>>,
     warned_about_calls: bool,
@@ -2363,6 +2364,7 @@ where
                 let mut pending = None;
                 let mut suffix = String::new();
                 let mut recovery = None;
+                let mut job_files = BTreeMap::new();
                 if let Some(notes) = notes {
                     let limit = limits.subagent_limit(cancellation, runtime.capability_calls_used());
                     let mut notes = notes.lock();
@@ -2370,6 +2372,7 @@ where
                     if stopped.is_err() {
                         recovery = notes.interrupted_jobs(&runs, limit);
                     }
+                    job_files = std::mem::take(&mut notes.job_files);
                     notes.jobs.clear();
                     notes.failures.collect(&mut outcome.failed_commands);
                     if turn.tool_calls.len() > 1 && !runs.is_empty() {
@@ -2403,6 +2406,9 @@ where
                 let start = text.len();
                 text.push_str(&suffix);
                 let end = text.len();
+                for (id, files) in job_files {
+                    text.push_str(&format!("\n[gateway: job {id}]{files}"));
+                }
                 if let Some(recovery) = recovery {
                     text.push_str(&recovery);
                 }

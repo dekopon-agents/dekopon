@@ -1079,7 +1079,7 @@ impl Jobs {
         ids: &[JobId],
         keep_waiting: &dyn Fn() -> bool,
     ) -> Vec<Result<JobWait, JobRefusal>> {
-        self.wait_in(owner, ids, keep_waiting, &Recording::None)
+        self.wait_in(owner, ids, keep_waiting, None)
     }
 
     fn wait_in(
@@ -1087,8 +1087,9 @@ impl Jobs {
         owner: &JobOwner,
         ids: &[JobId],
         keep_waiting: &dyn Fn() -> bool,
-        recording: &Recording,
+        context: Option<&JobContext>,
     ) -> Vec<Result<JobWait, JobRefusal>> {
+        let recording = context.map_or(&Recording::None, |ctx| &ctx.recording);
         let mut answers = Vec::with_capacity(ids.len());
         let mut held = Vec::with_capacity(ids.len());
         let mut table = self.table.lock();
@@ -1125,7 +1126,7 @@ impl Jobs {
                 }
                 match waiters.table.owned(owner, id) {
                     Ok(row) => match &row.state {
-                        RowState::Finished { result, .. } => {
+                        RowState::Finished { result, scope, .. } => {
                             if row.report != Report::WithTurn
                                 && let Some(file) = row.file.take()
                             {
@@ -1137,7 +1138,7 @@ impl Jobs {
                                     row.report = Report::NotOwed;
                                 }
                             }
-                            *answer = Some(Ok(JobWait::Exited(Arc::clone(result))));
+                            *answer = Some(Ok((Arc::clone(result), scope.clone())));
                         }
                         RowState::Running { .. } => pending = true,
                     },
@@ -1166,7 +1167,17 @@ impl Jobs {
         self.collected(&collected);
         answers
             .into_iter()
-            .map(|answer| answer.unwrap_or(Ok(JobWait::Interrupted)))
+            .zip(ids)
+            .map(|(answer, &id)| match answer {
+                None => Ok(JobWait::Interrupted),
+                Some(Err(error)) => Err(error),
+                Some(Ok((result, scope))) => {
+                    if let Some(context) = context {
+                        context.waited(id, &result, scope.as_deref());
+                    }
+                    Ok(JobWait::Exited(result))
+                }
+            })
             .collect()
     }
 
@@ -2436,6 +2447,20 @@ impl JobContext {
         }
     }
 
+    fn waited(&self, id: JobId, result: &JobResult, scope: Option<&AssetAccess>) {
+        if let Some((calls, _)) = &self.calls {
+            calls.notes.lock().runs.collect(&result.subagents);
+            if !result.subagents.is_empty()
+                && let Origin::Turn(_) = self.origin
+                && self.helper.is_none()
+                && let (Some(reader), Some(source)) = (&self.assets, scope)
+            {
+                let note = crate::children::file_notes(reader, source, &result.assets);
+                calls.notes.lock().job_files.insert(id, note);
+            }
+        }
+    }
+
     fn asset_scope(&self, ids: &[u64]) -> Option<Arc<AssetAccess>> {
         self.assets
             .as_ref()
@@ -2763,17 +2788,8 @@ impl JobControl for JobContext {
         {
             calls.live.histories.wait_for_jobs(parent, ids);
         }
-        let results = self
-            .jobs
-            .wait_in(&self.owner, ids, keep_waiting, &self.recording);
-        if let Some((calls, _)) = &self.calls {
-            for result in &results {
-                if let Ok(JobWait::Exited(result)) = result {
-                    calls.notes.lock().runs.collect(&result.subagents);
-                }
-            }
-        }
-        results
+        self.jobs
+            .wait_in(&self.owner, ids, keep_waiting, Some(self))
     }
 
     fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {

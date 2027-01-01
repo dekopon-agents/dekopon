@@ -21,6 +21,7 @@ use dekopon_model_token_governor::{Cost, ModelUsage, Tokens};
 use dekopon_test_support::{CaptureLayer, shutdown_on};
 use tracing_subscriber::prelude::*;
 
+mod files;
 mod logs;
 mod repeats;
 
@@ -1165,7 +1166,7 @@ fn wait_for(what: &str, reached: impl Fn() -> bool) {
 
 const OFFER: &str = "The agent that started you can answer a question: `dekopon agent message parent \"...\"`. The answer comes at one of your next steps or not at all, and your time keeps running, so carry on with what you can]";
 
-const NO_FILES: &str = "You can't see this chat's files, and a picture or file a command makes for the chat is lost, so leave those to the agent that started you";
+const NO_FILES: &str = "You can't see this chat's files, and a picture or file a command makes for the chat goes back with your answer";
 
 const QUEUED_FOR_NEXT_STEP: &str = "question queued for your parent agent's next step (after any running script ends). If you finish before your parent reads it, the question is withdrawn. Put anything unresolved in your final answer.\n[exit code: 0]";
 

@@ -67,6 +67,7 @@ pub(crate) struct Subagent {
 }
 
 pub(super) struct Running {
+    pub(super) files: dekopon_process::JobArtifacts,
     pub(super) child: Arc<Subagent>,
     pub(super) signal: CancelSignal,
 }
@@ -95,6 +96,7 @@ impl Subagent {
         let (stop, signal) = CancelSignal::pair();
         let (end, ended) = CancelSignal::pair();
         Running {
+            files: Default::default(),
             child: Arc::new(Self {
                 id,
                 started: Default::default(),
