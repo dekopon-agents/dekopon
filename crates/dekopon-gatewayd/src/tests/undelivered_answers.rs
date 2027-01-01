@@ -289,6 +289,23 @@ fn on_second_part(
     (endpoint, posts)
 }
 
+const STOPPED_BY_REPLY: (&str, Option<&str>) = ("terminal_cancelled", Some("user:stop-reply"));
+const ANSWERED: (&str, Option<&str>) = ("terminal_answered", None);
+
+fn assert_terminal(
+    capture: &dekopon_test_support::CaptureLayer,
+    service: Service,
+    expected: (&str, Option<&str>),
+) {
+    let progress = capture.events_where("dekopon_gatewayd", &[("message", "gateway.progress")]);
+    let terminals: Vec<_> = progress
+        .iter()
+        .filter_map(|event| Some((event.field("kind")?, event.field("by"))))
+        .filter(|(kind, _)| kind.starts_with("terminal_"))
+        .collect();
+    assert_eq!(terminals, [expected], "{service:?}");
+}
+
 #[tokio::test]
 async fn stop_during_a_retry_keeps_only_the_first_part_for_the_next_turn() {
     let text = format!("```\n{}```", LONG_LINE.repeat(400));
@@ -316,6 +333,7 @@ async fn stop_during_a_retry_keeps_only_the_first_part_for_the_next_turn() {
             step_clock(Duration::from_secs(3)).await;
             outcome
         });
+        assert_terminal(&capture, service, STOPPED_BY_REPLY);
         let (opening, kept) = next_turn(runner, route, &models).await;
         let posts = posts.lock();
         assert_eq!(outcome, CancelOutcome::Cancelled, "{service:?}");
@@ -569,17 +587,20 @@ async fn stop_holds_a_refused_part_but_leaves_an_in_flight_part_uncertain() {
             assert!(text.starts_with(&posts[0]));
             match stop {
                 Stop::Never => {
+                    assert_terminal(&capture, service, ANSWERED);
                     assert_eq!(delivery.words, Words::Arrived);
                     let refused = posts.remove(1);
                     assert_eq!(refused, posts[1]);
                     assert_eq!(posts.concat(), text);
                 }
                 Stop::Waiting => {
+                    assert_terminal(&capture, service, STOPPED_BY_REPLY);
                     assert_eq!(delivery.words, Words::Stopped { confirmed });
                     assert_eq!(posts.len(), 3);
                     assert_eq!(posts[2], crate::session::STOPPED_REPLY);
                 }
                 Stop::InFlight => {
+                    assert_terminal(&capture, service, ANSWERED);
                     let Words::Lost {
                         confirmed: kept,
                         answer,
