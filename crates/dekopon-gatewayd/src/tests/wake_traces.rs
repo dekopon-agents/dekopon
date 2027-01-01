@@ -331,13 +331,22 @@ async fn a_disabled_agent_has_one_late_start_at_the_original_due_time() {
     }
 }
 
-fn check(store: &WakeStore, verdict: Verdict) -> Option<Delivery> {
+fn check(store: &WakeStore, verdict: Verdict, delay: Duration) -> Option<Delivery> {
     let now = store.next_at().unwrap();
     let tick = store.take_due(now).unwrap().ticks.pop().unwrap();
-    match tick.resolve(store, verdict, now).unwrap() {
+    match tick.resolve(store, verdict, now + delay).unwrap() {
         Resolved::Rearmed => None,
         Resolved::Fired(delivery) => Some(*delivery),
         Resolved::Gone => panic!("check lost"),
+    }
+}
+
+fn assert_due(records: &[SdkLogRecord], due: SystemTime) {
+    for record in records {
+        assert_eq!(
+            field(record, "wake.due_unix_ms"),
+            Some(&AnyValue::Int(millis(due) as i64))
+        );
     }
 }
 
@@ -360,12 +369,14 @@ fn failed() -> Verdict {
     }
 }
 
-fn start(delivery: Delivery) {
-    assert!(delivery.fired.into_inbound().message_id.starts_its_turn());
+fn start(delivery: Delivery) -> InboundMessage {
+    let message = delivery.fired.into_inbound();
+    assert!(message.message_id.starts_its_turn());
     delivery
         .ticket
         .settle(DeliveryDisposition::Handled)
         .unwrap();
+    message
 }
 
 #[tokio::test]
@@ -374,7 +385,7 @@ async fn repeat_checks_only_report_new_findings_and_first_failures() {
         return;
     };
     let directory = temporary();
-    let now = SystemTime::now();
+    let now = SystemTime::UNIX_EPOCH + 1_700_000_000 * SECOND;
     let acquired = acquire(&directory.path().join("state.sqlite"));
     let (store, _) = restored(&acquired, now);
     store
@@ -389,8 +400,10 @@ async fn repeat_checks_only_report_new_findings_and_first_failures() {
             },
         )
         .unwrap();
-    assert!(check(&store, quiet()).is_none());
-    check(&store, found()).unwrap().ticket.park();
+    assert!(check(&store, quiet(), Duration::ZERO).is_none());
+    let finding = store.next_at().unwrap();
+    let completed = finding + 7 * SECOND;
+    check(&store, found(), 7 * SECOND).unwrap().ticket.park();
     drop(store);
     let (store, mut replay) = restored(&acquired, now);
     let delivery = replay.wakes.pop().unwrap();
@@ -398,10 +411,41 @@ async fn repeat_checks_only_report_new_findings_and_first_failures() {
         .ticket
         .settle(DeliveryDisposition::Rejected)
         .unwrap();
-    start(due(&store, store.next_at().unwrap()).pop().unwrap());
-    assert!(check(&store, found()).is_none());
-    start(check(&store, failed()).unwrap());
-    assert!(check(&store, failed()).is_none());
+    let retry = store.next_at().unwrap();
+    due(&store, retry)
+        .pop()
+        .unwrap()
+        .ticket
+        .settle(DeliveryDisposition::OverBudget {
+            until: retry + SECOND,
+            line: crate::wake::WaitLine::Said,
+        })
+        .unwrap();
+    let delivery = due(&store, retry + SECOND).pop().unwrap();
+    let elapsed = || {
+        SystemTime::now()
+            .duration_since(completed)
+            .unwrap()
+            .as_secs()
+    };
+    let before = elapsed();
+    let message = start(delivery);
+    let after = elapsed();
+    assert_eq!(
+        message.message_id.room_id().as_deref(),
+        Some("1700000038.000000-wake-1")
+    );
+    let due_at = humantime::format_rfc3339_seconds(completed);
+    assert!((before..=after).any(|seconds| {
+        let late = humantime::format_duration(Duration::from_secs(seconds));
+        message.text.starts_with(&format!(
+            "[gateway: this was due at {due_at} and starts {late} late."
+        ))
+    }));
+    assert!(check(&store, found(), SECOND).is_none());
+    let failure = store.next_at().unwrap();
+    start(check(&store, failed(), 5 * SECOND).unwrap());
+    assert!(check(&store, failed(), SECOND).is_none());
     guard.shutdown().unwrap();
     let records = logs.history(
         "repeat",
@@ -413,20 +457,9 @@ async fn repeat_checks_only_report_new_findings_and_first_failures() {
             ("started", None),
         ],
     );
-    assert_eq!(
-        field(&records[0], "wake.due_unix_ms"),
-        Some(&AnyValue::Int(millis(now + SECOND) as i64))
-    );
-    assert_ne!(
-        field(&records[1], "wake.due_unix_ms"),
-        field(&records[3], "wake.due_unix_ms")
-    );
-    for [triggered, started] in records[1..].as_chunks::<2>().0 {
-        assert_eq!(
-            field(triggered, "wake.due_unix_ms"),
-            field(started, "wake.due_unix_ms")
-        );
-    }
+    assert_due(&records[..1], now + SECOND);
+    assert_due(&records[1..3], finding);
+    assert_due(&records[3..], failure);
 }
 
 #[tokio::test]
@@ -434,31 +467,32 @@ async fn watches_distinguish_matches_failures_and_both_deadline_paths() {
     let Some((guard, logs, _)) = capture() else {
         return;
     };
-    for (until, verdict, reason) in [
-        (6, Some(found()), "match"),
-        (6, Some(failed()), "check-failed"),
-        (4, Some(quiet()), "deadline"),
-        (3, None, "deadline"),
+    let now = SystemTime::UNIX_EPOCH + 1_700_000_000 * SECOND;
+    for (every, until, verdict, delay, reason, expected) in [
+        (2, 4, Some(quiet()), 120, "deadline", 4),
+        (3, 4, None, 0, "deadline", 4),
+        (1, 4, Some(quiet()), 3, "deadline", 4),
+        (2, 6, Some(found()), 5, "match", 4),
+        (3, 8, Some(failed()), 5, "check-failed", 6),
     ] {
         let directory = temporary();
         let store = wakes::wake_store(directory.path());
-        let now = SystemTime::now();
         store
             .register(
                 anchor(),
                 NOTE.into(),
                 now,
                 Schedule::Watch {
-                    every: 2 * SECOND,
+                    every: every * SECOND,
                     until: until * SECOND,
-                    probe: Probe::scripted_for_test(SCRIPT),
+                    probe: Probe::scripted_for_test(SCRIPT).posting(true),
                 },
             )
             .unwrap();
-        assert!(check(&store, quiet()).is_none());
+        assert!(check(&store, quiet(), Duration::ZERO).is_none());
         let delivery = match verdict {
-            Some(verdict) => check(&store, verdict).unwrap(),
-            None => due(&store, now + 3 * SECOND).pop().unwrap(),
+            Some(verdict) => check(&store, verdict, delay * SECOND).unwrap(),
+            None => due(&store, now + until * SECOND).pop().unwrap(),
         };
         start(delivery);
         let records = logs.history(
@@ -469,10 +503,8 @@ async fn watches_distinguish_matches_failures_and_both_deadline_paths() {
                 ("started", None),
             ],
         );
-        assert_eq!(
-            field(&records[0], "wake.due_unix_ms"),
-            Some(&AnyValue::Int(millis(now + 2 * SECOND) as i64))
-        );
+        assert_due(&records[..1], now + every * SECOND);
+        assert_due(&records[1..], now + expected * SECOND);
     }
     guard.shutdown().unwrap();
 }
