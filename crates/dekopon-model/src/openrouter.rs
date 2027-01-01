@@ -16,8 +16,8 @@ use crate::{
     inference::{Attempt, GenerateRequest, Provider, StreamEvent},
     model::{AssistantTurn, ModelKey, ModelMessage, OpaqueReasoning},
     openai::{
-        CacheControl, FinishReason, OpenAiTool, WireMessage, WireToolCall, complete_turn,
-        stream_failure,
+        CacheControl, FinishReason, OpenAiTool, StreamFinish, WireMessage, WireToolCall,
+        complete_turn, stream_failure,
     },
     replay::ReplayMessage,
     sse::SseEvent,
@@ -311,13 +311,13 @@ impl OpenRouterClient {
         let result = response
             .sse(control, progress, &mut |event, progress| match event {
                 SseEvent::Done => {
-                    state.terminal = true;
+                    state.finish.done();
                     Ok(ControlFlow::Break(()))
                 }
                 SseEvent::Data(data) => {
                     let chunk: RouterChunk = serde_json::from_str(data)
                         .map_err(|error| crate::diagnostic::decode_failure(secrets, error))?;
-                    let first_model = !verified && chunk.model.is_some();
+                    let first_model = !verified && chunk.model.is_some() && !state.finish.failed();
                     if first_model {
                         let reported = chunk.model.as_deref().map(|model| secrets.sanitize(model));
                         if identity.clone().with_reported(reported) != *identity {
@@ -338,14 +338,12 @@ impl OpenRouterClient {
             })
             .await;
         progress.usage = state.usage;
-        result?;
+        let context = result?;
         control
             .check()
             .inspect_err(|_| record_phase(FailurePhase::ReadingBody))?;
 
-        let turn = state
-            .finish(identity, secrets, prefix)
-            .inspect_err(|_| record_phase(FailurePhase::ReadingBody))?;
+        let turn = context.finish(state.finish(identity, secrets, prefix))?;
         if let Some(key) = turn.model_key() {
             *self.identity.write() = Some(key.clone());
         }
@@ -598,8 +596,7 @@ struct RouterStream {
     reasoning_positions: HashMap<u64, usize>,
     call_positions: HashMap<u64, usize>,
     usage: Option<ModelUsage>,
-    reason: Option<FinishReason>,
-    terminal: bool,
+    finish: StreamFinish,
     choices_seen: bool,
     unrecognized: BTreeSet<String>,
 }
@@ -696,8 +693,7 @@ impl RouterStream {
             reasoning_positions: HashMap::new(),
             call_positions: HashMap::new(),
             usage: None,
-            reason: None,
-            terminal: false,
+            finish: StreamFinish::Pending,
             choices_seen: false,
             unrecognized: BTreeSet::new(),
         }
@@ -714,7 +710,11 @@ impl RouterStream {
             self.usage = Some(usage.into_usage());
         }
         if let Some(error) = chunk.error {
-            let upstream = upstream(&error.metadata, chunk.provider.as_deref(), secrets);
+            let provider = chunk
+                .provider
+                .as_deref()
+                .or_else(|| self.provider.as_deref().filter(|_| self.finish.failed()));
+            let upstream = upstream(&error.metadata, provider, secrets);
             return Err(stream_failure(error.error, secrets)
                 .with_upstream(upstream)
                 .into());
@@ -738,12 +738,8 @@ impl RouterStream {
         }
         for choice in chunk.choices {
             self.choices_seen = true;
-            if let Some(reason) = choice.finish_reason {
-                reason.record(secrets).map_err(|failure| {
-                    failure.with_upstream(upstream(&Value::Null, self.provider.as_deref(), secrets))
-                })?;
-                self.reason = Some(reason);
-                self.terminal = true;
+            if !self.finish.accepts_delta(choice.finish_reason, secrets) {
+                break;
             }
             let delta = choice.delta.unwrap_or_default();
             for key in delta.other.into_keys() {
@@ -800,9 +796,14 @@ impl RouterStream {
                 secrets.sanitize(&self.unrecognized.into_iter().collect::<Vec<_>>().join(",")),
             );
         }
-        if !self.terminal {
-            return Err(ProtocolFailure::MissingTerminal.into());
-        }
+        let reason = match self.finish {
+            StreamFinish::Pending => return Err(ProtocolFailure::MissingTerminal.into()),
+            StreamFinish::Failed(failure) => {
+                let upstream = upstream(&Value::Null, self.provider.as_deref(), secrets);
+                return Err(failure.with_upstream(upstream).into());
+            }
+            StreamFinish::Complete(reason) => reason,
+        };
         if !self.choices_seen {
             return Err(ProtocolFailure::NoChoices.into());
         }
@@ -827,7 +828,7 @@ impl RouterStream {
             (!self.content.is_empty()).then_some(self.content),
             calls,
             self.usage,
-            self.reason.as_ref(),
+            reason.as_ref(),
         )
         .with_openrouter_continuation(
             identity.clone().with_reported(

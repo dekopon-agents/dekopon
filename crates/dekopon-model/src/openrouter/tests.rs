@@ -1143,11 +1143,11 @@ async fn a_bare_error_finish_allows_failover_without_retrying_the_model() {
         "provider":"Example AI",
         "choices":[{"delta":{},"finish_reason":"error"}]
     });
-    let (error, call) = refused(MockResponse::sse(&format!(
-        "data: {chunk}\n\ndata: [DONE]\n\n"
-    )))
-    .await;
-    assert!(matches!(error, InferenceError::Provider(_)));
+    let response = MockResponse::sse(&format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+        .header("x-request-id", "req-finish");
+    let (error, call) = refused(response).await;
+    assert!(matches!(&error, InferenceError::Provider(context)
+        if context.request_id.as_deref() == Some("req-finish")));
     assert_eq!(error.upstream().provider, Some("Example AI"));
     assert!(error.allows_failover());
     let [span] = call.attempts.as_slice() else {
@@ -1159,18 +1159,27 @@ async fn a_bare_error_finish_allows_failover_without_retrying_the_model() {
 
 #[tokio::test]
 async fn an_error_finish_after_text_keeps_the_upstream_and_reported_usage() {
-    for usage_on_finish in [true, false] {
-        let mut first =
-            json!({"provider":"Example AI","choices":[{"delta":{"content":"partial"}}]});
-        let mut last = json!({"choices":[{"delta":{},"finish_reason":"error"}]});
-        let priced = if usage_on_finish {
-            &mut last
-        } else {
-            &mut first
-        };
-        priced["usage"] = json!({"prompt_tokens":12,"completion_tokens":4,"cost":0.012});
-        let body = format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n");
-        let attempt = attempt(&body).await;
+    use crate::trace_capture::{exported, exported_model_span};
+
+    let first = json!({"provider":"Example AI","choices":[{"delta":{"content":"partial"}}]});
+    let finish = json!({"choices":[{"delta":{},"finish_reason":"error"}]});
+    let done = "\n\ndata: [DONE]\n\n";
+    for (priced, tail, ending) in [
+        (0, None, done),
+        (1, None, done),
+        (2, Some(json!({"choices":[]})), done),
+        (2, Some(finish.clone()), ""),
+    ] {
+        let mut chunks = vec![first.clone(), finish.clone()];
+        chunks.extend(tail);
+        chunks[priced]["usage"] = json!({"prompt_tokens":12,"completion_tokens":4,"cost":0.012});
+        let body = chunks
+            .iter()
+            .map(|chunk| format!("data: {chunk}"))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            + ending;
+        let (attempt, span) = exported_model_span(attempt(&body)).await;
         let error = attempt.result.unwrap_err();
         assert!(matches!(error, InferenceError::Provider(_)));
         assert_eq!(error.upstream().provider, Some("Example AI"));
@@ -1178,7 +1187,25 @@ async fn an_error_finish_after_text_keeps_the_upstream_and_reported_usage() {
         assert_eq!(reported.input_tokens, Some(12));
         assert_eq!(reported.output_tokens, Some(4));
         assert_eq!(reported.cost, Cost::from_dollars(0.012));
+        assert_eq!(exported(&span, "finish.reason"), ["error"]);
+        assert_eq!(exported(&span, "gen_ai.usage.input_tokens"), ["12"]);
+        assert_eq!(exported(&span, "gen_ai.usage.output_tokens"), ["4"]);
+        assert_eq!(exported(&span, "usage.cost"), ["0.012"]);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_finish_suppresses_output_but_keeps_a_later_diagnosis() {
+    let finish = json!({"provider":"Example AI","choices":[{"delta":{"content":"x"},"finish_reason":"error"}]});
+    let later = json!({"choices":[{"delta":{"content":"y"},"finish_reason":"stop"}]});
+    let detail = json!({"error":{"code":403,"metadata":{"error_type":"refusal"}}});
+    let body = format!("data: {finish}\n\ndata: {later}\n\ndata: {detail}\n\ndata: [DONE]\n\n");
+    let (error, call) = refused(MockResponse::sse(&body)).await;
+    assert_eq!(error.upstream().provider, Some("Example AI"));
+    assert_eq!(error.upstream().error_type, Some("refusal"));
+    assert_eq!(error.upstream().router_code.as_deref(), Some("403"));
+    assert!(!error.allows_failover());
+    assert!(call.text.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
