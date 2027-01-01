@@ -498,6 +498,7 @@ impl Run {
                 });
             }
             let mut text = text;
+            let mut team = String::new();
             if let Some(Notes {
                 who,
                 shell: notes,
@@ -509,11 +510,22 @@ impl Run {
                     learned::append_personal(&mut text, &skills, &notes, &who);
                 }
                 if team_notes {
-                    learned::append_team(&mut text, &notes, &who);
+                    learned::append_team(&mut team, &notes, &who);
                 }
             }
-            if let Some(memories) = memories {
-                text.push_str(&memories);
+            let mut indexes = [team.as_str(), memories.as_deref().unwrap_or("")];
+            if (!team.is_empty() || memories.is_some())
+                && let Some(Commit::Journal { prior }) = &commit
+                && let Some(snapshot) = &recalled_journal
+                && model_claim
+                    .as_ref()
+                    .and_then(|claim| claim.scope.as_ref())
+                    .is_some_and(|scope| scope.conversation.kind == ConversationKind::DirectMessage)
+            {
+                learned::omit_repeats(&mut indexes, snapshot, prior);
+            }
+            for index in indexes {
+                text.push_str(index);
             }
             if has_quotes {
                 quote_reminder.get_or_init(|| quotes::Reminder::History);
