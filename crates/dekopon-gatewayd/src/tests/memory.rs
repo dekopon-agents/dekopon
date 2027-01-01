@@ -2661,6 +2661,37 @@ const STATUS_BUDGETS: [(&str, usize); 2] =
     [("\n[failed, script continued: gh exit 3]", 164), ("", 114)];
 
 #[test]
+fn replay_treats_a_quoted_exit_code_in_a_fetched_file_as_text() {
+    use dekopon_agent::memory::Tool;
+
+    let rows = "result row\n".repeat(220);
+    let file = format!("{rows}[exit code: 9]\n{rows}");
+    let (_dir, journal) = crate::memory::journal::records::tests::journal();
+    let mut turn = captured("First", Some("Done"));
+    turn.original.insert(
+        1,
+        exchange("fetch", Tool::FetchChatAsset, r#"{"id":1}"#, &file),
+    );
+    append_captured(&journal, &dev_stem(), &[], &turn);
+
+    for strategy in dekopon_core::tool_output::builtins().into_keys() {
+        for projection in PROJECTIONS {
+            let project = |budget| project_reviews(&journal, projection, &[], 8, budget, strategy);
+            for (budget, room) in [(122, 72), (124, 74)] {
+                let messages = shown(&project(budget));
+                assert_eq!(messages[2].0, "tool");
+                let cut = &messages[2].1;
+                assert!(cut.len() <= room);
+                assert!(cut.contains(CUT_WARNING) || cut.contains(" tokens truncated…"));
+                assert!(!cut.contains("[exit code:"), "{strategy} {budget}: {cut}");
+                assert!(cut.contains("result row"), "{strategy} {budget}: {cut}");
+            }
+            assert_eq!(shown(&project(8192))[2].1, file);
+        }
+    }
+}
+
+#[test]
 fn replay_keeps_the_cut_warning_even_when_the_failed_command_and_exit_do_not_fit() {
     let ending = "[failed, script continued: gh exit 3]\n[exit code: 0]";
     let first = format!("{}\n{ending}", "result row\n".repeat(220));
