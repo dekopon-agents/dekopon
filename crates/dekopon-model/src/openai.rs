@@ -269,6 +269,7 @@ pub(crate) enum FinishReason {
     ToolCalls,
     Length,
     ContentFilter,
+    Error,
     Extension(String),
 }
 
@@ -280,27 +281,31 @@ impl<'de> Deserialize<'de> for FinishReason {
             "tool_calls" => Self::ToolCalls,
             "length" => Self::Length,
             "content_filter" => Self::ContentFilter,
+            "error" => Self::Error,
             _ => Self::Extension(value),
         })
     }
 }
 
 impl FinishReason {
-    pub(crate) fn record(&self, secrets: DiagnosticSecrets<'_>) -> Result<(), InferenceError> {
+    pub(crate) fn record(&self, secrets: DiagnosticSecrets<'_>) -> Result<(), ProviderFailure> {
         let value = match self {
             Self::Stop => "stop",
             Self::ToolCalls => "tool_calls",
             Self::Length => "length",
             Self::ContentFilter => "content_filter",
+            Self::Error => "error",
             Self::Extension(value) => value,
         };
         tracing::Span::current().record("finish.reason", secrets.sanitize(value));
-        if matches!(self, Self::ContentFilter) {
-            let mut failure = ProviderFailure::new(200, value);
-            failure.code = Some(value.to_owned());
-            return Err(failure.into());
+        match self {
+            Self::ContentFilter | Self::Error => {
+                let mut failure = ProviderFailure::new(200, value);
+                failure.code = Some(value.to_owned());
+                Err(failure)
+            }
+            Self::Stop | Self::ToolCalls | Self::Length | Self::Extension(_) => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -1513,8 +1518,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn successful_text_finish_reasons_and_complete_calls_agree_across_modes() {
-        for reason in ["stop", "length", "provider_extension", "content_filter"] {
+    async fn text_finish_reasons_agree_across_modes() {
+        for reason in [
+            "stop",
+            "length",
+            "provider_extension",
+            "content_filter",
+            "error",
+        ] {
             let buffered =
                 json!({"choices":[{"message":{"content":"answer"}, "finish_reason":reason}]});
             let streamed = format!(
@@ -1531,7 +1542,7 @@ mod tests {
                 &streamed,
                 &mut ignored,
             );
-            if reason == "content_filter" {
+            if matches!(reason, "content_filter" | "error") {
                 for refused in [expected, actual] {
                     assert!(
                         matches!(refused, Err(InferenceError::Provider(context)) if context.status == Some(200))

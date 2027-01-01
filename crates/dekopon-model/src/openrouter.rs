@@ -739,7 +739,9 @@ impl RouterStream {
         for choice in chunk.choices {
             self.choices_seen = true;
             if let Some(reason) = choice.finish_reason {
-                reason.record(secrets)?;
+                reason.record(secrets).map_err(|failure| {
+                    failure.with_upstream(upstream(&Value::Null, self.provider.as_deref(), secrets))
+                })?;
                 self.reason = Some(reason);
                 self.terminal = true;
             }
