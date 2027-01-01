@@ -1190,18 +1190,22 @@ fn a_discarded_function_prints_nothing() {
 
 #[test]
 fn an_endless_slurp_ends_on_the_step_budget() {
-    let outcome = run_with(
-        "while true; do printf '12345678901234567890123456789012\\n'; done | jq -s .",
-        Limits {
-            max_steps: 10_000,
-            ..Limits::default()
-        },
-    );
-    assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
-    assert!(
-        outcome.output.contains("step budget exhausted"),
-        "{outcome:?}"
-    );
+    for flags in ["-s", "-Rs"] {
+        let outcome = run_with(
+            &format!(
+                "while true; do printf '12345678901234567890123456789012\\n'; done | jq {flags} ."
+            ),
+            Limits {
+                max_steps: 10_000,
+                ..Limits::default()
+            },
+        );
+        assert_ne!(outcome.exit_code, ExitCode::SUCCESS, "{outcome:?}");
+        assert!(
+            outcome.output.contains("step budget exhausted"),
+            "{outcome:?}"
+        );
+    }
 }
 
 #[test]

@@ -1014,14 +1014,18 @@ impl GithubEvent {
         };
         number.map_or(GithubThread::Repository, GithubThread::Number)
     }
-    pub fn label(&self) -> String {
-        let name = serde_json::to_value(self.event)
+    fn name(&self) -> String {
+        serde_json::to_value(self.event)
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default();
-        self.action
-            .as_ref()
-            .map_or_else(|| name.clone(), |action| format!("{name}.{action}"))
+            .unwrap_or_default()
+    }
+    pub fn label(&self) -> String {
+        let name = self.name();
+        match &self.action {
+            Some(action) => format!("{name}.{action}"),
+            None => name,
+        }
     }
 }
 
@@ -1056,6 +1060,33 @@ impl GithubBatch {
         }
         self.0.extend_from_slice(&other.0);
         true
+    }
+    pub fn summary(&self) -> String {
+        let first = self.lead();
+        let mut line = format!("{} {}", first.repository.full_name, first.name());
+        let id = if let Target::Run { run } = &first.target {
+            run.id
+        } else if let Target::Check { check } = &first.target {
+            check.id.or(check.suite_id)
+        } else {
+            None
+        };
+        if let Some(id) = id {
+            line.push(' ');
+            line.push_str(&id.to_string());
+        } else if let Some(number) = first.number {
+            line.push_str(" #");
+            line.push_str(&number.to_string());
+        }
+        if let Some(conclusion) = &first.author_set.conclusion {
+            line.push(' ');
+            line.push_str(conclusion.as_str());
+        }
+        let count = self.events().len();
+        if count > 1 {
+            return format!("{count} events: {line}");
+        }
+        line
     }
     pub fn note(&self) -> Result<String, serde_json::Error> {
         let mut text =

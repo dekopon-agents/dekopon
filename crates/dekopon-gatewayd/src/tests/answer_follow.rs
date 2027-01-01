@@ -53,11 +53,11 @@ impl Place {
         self.post(user, ts, Some(ASKED), text)
     }
 
-    fn thumbs_down(self, user: &str, ts: &str) -> Value {
+    fn reaction(self, user: &str, ts: &str, name: &str) -> Value {
         events_envelope(
             ts,
             json!({"type": "reaction_added", "user": user, "item_user": BOT_USER,
-                "reaction": "-1", "event_ts": ts,
+                "reaction": name, "event_ts": ts,
                 "item": {"type": "message", "channel": self.channel().0, "ts": BOT_POST}}),
         )
     }
@@ -1229,6 +1229,42 @@ async fn a_later_tag_renews_the_gateways_follow_which_is_logged_apart_from_the_a
     assert_eq!(follows("refreshed"), [Some("answer".to_owned())]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_persons_toned_thumbs_down_ends_the_follow_before_the_next_reply() {
+    for (place, name) in [(Place::Private, "-1"), (Place::Group, "thumbsdown")] {
+        let tones = (2..=6).map(|tone| format!("{name}::skin-tone-{tone}"));
+        for reaction in tones.chain([name.to_owned()]) {
+            let directory = temporary();
+            let models = ModelScript::new([answer("409."), answer("A precondition failed.")]);
+            let mut room = Room::open(
+                directory.path(),
+                vec![
+                    place.tag(ALICE, ASKED),
+                    place.reaction(BOB, SECOND, &reaction),
+                    place.reply(BOB, THIRD, "and 412?"),
+                ],
+                stays(2),
+                Arc::clone(&models),
+            )
+            .await;
+            let tag = room.turn().await;
+            assert!(room.follows(&tag));
+            let (capture, _guard) = capture_spans();
+            room.hear_a_stop().await;
+            room.settle().await;
+            assert_eq!(room.ticket(&tag), FollowTicket::Absent, "{reaction}");
+            let leaves = capture.events_where(
+                "dekopon_gatewayd",
+                &[("audit.event", "gateway.follow"), ("cause", "reaction")],
+            );
+            assert_eq!(leaves.len(), 1, "{reaction}");
+            room.turn().await;
+            room.after_the_quiet_time().await;
+            assert_eq!(models.requests(), 1, "{reaction}");
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Said {
     Stop,
@@ -1241,7 +1277,7 @@ impl Said {
         match self {
             Self::Stop => place.reply(user, ts, "stop"),
             Self::Mute => place.reply(user, ts, "mute"),
-            Self::ThumbsDown => place.thumbs_down(user, ts),
+            Self::ThumbsDown => place.reaction(user, ts, "-1"),
         }
     }
 }

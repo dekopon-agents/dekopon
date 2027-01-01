@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 
 use super::{
     BAD_SCRIPT_ARGUMENTS_FEEDBACK, RecordingRuntime, SCRIPT_TOOL_DESCRIPTION, SCRIPT_TOOL_NAME,
-    ScriptRuntime, ScriptedModel, SessionInputs, answer, format_script_outcome, limits, run_prompt,
-    run_prompt_session, script_argument, script_call, script_tool, tool_call,
+    ScriptRuntime, ScriptedModel, SessionInputs, answer, format_script_outcome, limits,
+    recording_sink, run_prompt, run_prompt_session, script_argument, script_call, script_tool,
+    tool_call,
 };
 
 #[test]
@@ -188,6 +189,13 @@ fn run_steps_bakes_in_whatever_command_word_help_the_runtime_reports() {
     );
 }
 
+fn assert_reply_guidance(description: &str) {
+    assert!(description.contains("Text alongside a call may appear as temporary progress."));
+    assert!(description.contains(
+        "Even after saving a note, include the complete answer and relevant sources in your final reply."
+    ));
+}
+
 #[test]
 fn the_progress_description_is_offered_only_by_the_session_opt_in() {
     for enabled in [false, true] {
@@ -195,7 +203,9 @@ fn the_progress_description_is_offered_only_by_the_session_opt_in() {
         let runtime = RecordingRuntime::new(0);
         let mut inputs = SessionInputs::new("work", limits(1, 1));
         if enabled {
-            inputs = inputs.with_progress_notes();
+            inputs = inputs
+                .with_progress(recording_sink().1)
+                .with_progress_notes();
         }
         run_prompt_session(&model, &runtime, inputs, &[]).0.unwrap();
         let tools = model.observed_tools.lock();
@@ -213,6 +223,7 @@ fn the_progress_description_is_offered_only_by_the_session_opt_in() {
                 .description
                 .contains("Background jobs report later unless you wait.")
         );
+        assert_reply_guidance(&script.description);
         assert_eq!(script.description, expected);
     }
 }
@@ -869,6 +880,42 @@ fn returns_script_output_and_exit_code_to_the_model() {
     let messages = model.tool_messages();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0], "ran 7 bytes\n[exit code: 0]");
+}
+
+#[test]
+fn the_model_sees_the_correction_beside_a_call_but_only_the_final_reply_is_sent() {
+    let correction = "The ferry leaves at noon, per the revised pier timetable.";
+    let script = format!("echo '{correction}' | fs put note.txt");
+    let mut save = script_call("save", &script);
+    save.content = Some(correction.to_owned());
+    let model = ScriptedModel::new([save, answer("Note saved.")]);
+    let runtime = RecordingRuntime::new(1);
+
+    let outcome = run_prompt(
+        &model,
+        &runtime,
+        "Correct the time and save it.",
+        None,
+        limits(3, 4),
+    )
+    .expect("prompt succeeds");
+
+    assert_eq!(*runtime.scripts.lock(), [script]);
+    assert_eq!(outcome.disposition, super::ReplyDisposition::Send);
+    assert_eq!(outcome.answer, "Note saved.");
+    let requests = model.observed_messages.lock();
+    assert_eq!(requests.len(), 2);
+    let assistant = requests[1]
+        .iter()
+        .find(|message| message.role() == "assistant")
+        .expect("assistant message with the script call");
+    assert_eq!(assistant.content(), Some(correction));
+    let tools = model.observed_tools.lock();
+    let bash = tools[1]
+        .iter()
+        .find(|tool| tool.name == SCRIPT_TOOL_NAME)
+        .expect("bash tool offered after the save");
+    assert_reply_guidance(&bash.description);
 }
 
 #[test]

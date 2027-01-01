@@ -6,7 +6,13 @@ use dekopon_broker_protocol::{
 use dekopon_capability::InvocationResult;
 use dekopon_test_support::CaptureLayer;
 use serde_json::json;
-use tokio::{io::AsyncReadExt as _, net::TcpListener, sync::oneshot, time::Instant};
+use tokio::{
+    io::AsyncReadExt as _,
+    net::TcpListener,
+    sync::oneshot,
+    task::yield_now,
+    time::{Instant, advance},
+};
 use tracing_subscriber::prelude::*;
 
 use crate::{
@@ -169,6 +175,37 @@ fn assert_ended(capture: &CaptureLayer, id: &str, result: &InvocationResult) {
     assert_eq!(outcomes(capture, id), [Some("broker-stopping".to_owned())]);
 }
 
+async fn with_paused_clock(scenario: impl Future<Output = ()>) {
+    tokio::time::pause();
+    let bound = std::time::Instant::now() + Duration::from_secs(10);
+    // Keep Tokio runnable during socket waits without re-polling the scenario in the same turn.
+    let watchdog = async {
+        while std::time::Instant::now() < bound {
+            yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = scenario => {}
+        () = watchdog => panic!("broker stop stalled"),
+    }
+}
+
+fn assert_pending(capture: &CaptureLayer, id: &str, call: &Call) {
+    assert!(!call.is_finished(), "{id} still has allowance left");
+    assert_eq!(outcomes(capture, id).len(), 0, "{id} ended early");
+}
+
+async fn end_at_allowance(capture: &CaptureLayer, id: &str, call: Call, since: Instant) {
+    let tick = Duration::from_millis(2);
+    advance(ALLOWANCE - since.elapsed() - tick).await;
+    yield_now().await;
+    assert_pending(capture, id, &call);
+    advance(tick * 2).await;
+    assert_ended(capture, id, &call.await.unwrap());
+    assert_eq!(since.elapsed(), ALLOWANCE + tick);
+}
+
 #[tokio::test]
 async fn a_stop_signal_ends_a_call_far_longer_than_the_grace_and_tells_its_caller() {
     let capture = CaptureLayer::new();
@@ -180,13 +217,19 @@ async fn a_stop_signal_ends_a_call_far_longer_than_the_grace_and_tells_its_calle
     broker.ready(&task).await;
     let (call, _held) = fetch(&broker, &server, "never-answered").await;
 
-    let stopping = Instant::now();
-    stop.send(()).unwrap();
-    assert_ended(&capture, "never-answered", &call.await.unwrap());
-    stopped_within(task)
-        .await
-        .expect("the drain finishes inside the grace");
-    assert!(stopping.elapsed() < GRACE, "{:?}", stopping.elapsed());
+    with_paused_clock(async {
+        let stopping = Instant::now();
+        stop.send(()).unwrap();
+        while broker.socket().try_exists().unwrap() {
+            assert!(!task.is_finished(), "broker exited before unlink");
+            yield_now().await;
+        }
+        assert_pending(&capture, "never-answered", &call);
+        end_at_allowance(&capture, "never-answered", call, stopping).await;
+        task.await.unwrap().expect("clean drain");
+        assert!(stopping.elapsed() < GRACE, "{:?}", stopping.elapsed());
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -265,23 +308,32 @@ async fn a_changed_lock_ends_a_long_call_while_new_calls_get_an_answer_and_a_who
     broker.ready(&task).await;
     let (open, _held) = fetch(&broker, &server, "open").await;
 
-    broker.publish_lock('2');
-    logged(&capture, "broker.provider.lock.changed").await;
-    answered(connect(&broker).await).await;
-    assert!(!open.is_finished(), "the open call has allowance left");
-    tokio::time::sleep(ALLOWANCE / 4).await;
-    let begun = Instant::now();
-    let (late, _also_held) = fetch(&broker, &server, "late").await;
+    with_paused_clock(async {
+        broker.publish_lock('2');
+        while capture
+            .events_where(
+                "dekopon_brokerd",
+                &[("message", "broker.provider.lock.changed")],
+            )
+            .is_empty()
+        {
+            advance(Duration::from_millis(1)).await;
+        }
+        let changed = Instant::now();
+        answered(connect(&broker).await).await;
+        assert_pending(&capture, "open", &open);
+        advance(ALLOWANCE / 4).await;
+        let begun = Instant::now();
+        let (late, _also_held) = fetch(&broker, &server, "late").await;
 
-    assert_ended(&capture, "open", &open.await.unwrap());
-    assert_ended(&capture, "late", &late.await.unwrap());
-    assert!(
-        begun.elapsed() >= ALLOWANCE,
-        "a later call counts from its own start"
-    );
-    stopped_within(task).await.expect("an idle broker stops");
-    let stop = logged(&capture, "broker.provider.lock.stop").await;
-    assert_eq!(stop.field("idle"), Some("true"));
+        end_at_allowance(&capture, "open", open, changed).await;
+        assert_pending(&capture, "late", &late);
+        end_at_allowance(&capture, "late", late, begun).await;
+        task.await.unwrap().expect("an idle broker stops");
+        let stop = logged(&capture, "broker.provider.lock.stop").await;
+        assert_eq!(stop.field("idle"), Some("true"));
+    })
+    .await;
 }
 
 #[tokio::test]

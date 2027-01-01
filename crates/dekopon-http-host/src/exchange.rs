@@ -12,7 +12,7 @@ use dekopon_core::{AgentId, PrincipalId, ProviderFailureDetail, Redacted, Secret
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use thiserror::Error;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use tracing::Instrument as _;
 
 use super::{
@@ -100,6 +100,8 @@ enum Failure {
     Transport(ErrorCode, Option<String>),
     #[error("the token endpoint returned HTTP {0}")]
     Status(StatusCode),
+    #[error("STS temporarily refused the exchange (HTTP 400)")]
+    TemporarySts,
     #[error("the token endpoint refused the exchange ({0})")]
     Refused(&'static str, StatusCode),
     #[error("the token endpoint response was too large")]
@@ -130,6 +132,7 @@ impl Failure {
     fn retryable(&self) -> bool {
         match self {
             Failure::Timeout
+            | Failure::TemporarySts
             | Failure::Transport(
                 ErrorCode::Connect | ErrorCode::Timeout | ErrorCode::Dns | ErrorCode::Protocol,
                 _,
@@ -172,6 +175,7 @@ impl Failure {
             Self::Timeout
             | Self::Transport(ErrorCode::Timeout, _)
             | Self::Status(StatusCode::REQUEST_TIMEOUT) => AwsRefusal::Timeout,
+            Self::TemporarySts => AwsRefusal::Unavailable,
             ref failure if failure.retryable() => AwsRefusal::Unavailable,
             Self::Status(_) | Self::Refused(..) => AwsRefusal::Refused,
             Self::Transport(..)
@@ -305,6 +309,7 @@ impl TokenExchange {
         ceilings: &HttpHostCeilings,
         subject: &Redacted<String>,
         previous: Option<&Token>,
+        deadline: Instant,
     ) -> Result<Token, Failure> {
         let client = self
             .client
@@ -337,36 +342,78 @@ impl TokenExchange {
         };
         form.push((parameter, subject.expose()));
         let start = Instant::now();
-        let mut response = client
-            .post(self.endpoint.clone())
-            .form(&form)
-            .send()
-            .await?;
+        let request = client.post(self.endpoint.clone()).form(&form);
+        let response = timeout_at(deadline, request.send())
+            .await
+            .map_err(|_elapsed| Failure::Timeout)??;
         let status = response.status();
         tracing::Span::current().record("http.response.status_code", status.as_u16());
         let refused = match self.protocol {
             Protocol::Bearer => status.is_redirection(),
-            Protocol::WebIdentity => !status.is_success(),
+            Protocol::WebIdentity => !status.is_success() && status != StatusCode::BAD_REQUEST,
         };
         if refused {
             return Err(Failure::Status(status));
         }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > 64 * 1024 {
-                return Err(Failure::Oversized);
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = timeout_at(deadline, response_body(response))
+            .await
+            .unwrap_or(Err(Failure::Timeout));
         match self.protocol {
             Protocol::Bearer => {
-                let answer: Answer = serde_json::from_slice(&body)
+                let answer: Answer = serde_json::from_slice(&body?)
                     .map_err(|error| Failure::Malformed(error, status))?;
                 answer.token(status, subject, previous, start)
             }
-            Protocol::WebIdentity => Token::role(&body, subject, start),
+            Protocol::WebIdentity if status == StatusCode::BAD_REQUEST => {
+                let temporary = body
+                    .and_then(|body| temporary_sts_error(&body))
+                    .unwrap_or_else(|error| {
+                        tracing::Span::current()
+                            .record("error.cause", tracing::field::display(error));
+                        false
+                    });
+                Err(if temporary {
+                    Failure::TemporarySts
+                } else {
+                    Failure::Status(status)
+                })
+            }
+            Protocol::WebIdentity => Token::role(&body?, subject, start),
         }
     }
+}
+
+async fn response_body(mut response: reqwest::Response) -> Result<Vec<u8>, Failure> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > 64 * 1024 {
+            return Err(Failure::Oversized);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn sts_document(body: &[u8]) -> Result<roxmltree::Document<'_>, Failure> {
+    roxmltree::Document::parse(std::str::from_utf8(body)?)
+        .map_err(|error| Failure::Xml(error.pos()))
+}
+
+fn temporary_sts_error(body: &[u8]) -> Result<bool, Failure> {
+    let doc = sts_document(body)?;
+    let mut node = doc.root();
+    for name in ["ErrorResponse", "Error", "Code"] {
+        let mut fields = node.children().filter(|child| child.has_tag_name(name));
+        node = fields.next().ok_or(Failure::Absent(name))?;
+        if fields.next().is_some() {
+            return Err(Failure::InvalidField(name));
+        }
+    }
+    Ok(node.children().count() == 1
+        && matches!(
+            node.text(),
+            Some("Throttling" | "ThrottlingException" | "IDPCommunicationError")
+        ))
 }
 
 impl Answer {
@@ -410,8 +457,7 @@ impl Answer {
 
 impl Token {
     fn role(body: &[u8], subject: &Redacted<String>, start: Instant) -> Result<Self, Failure> {
-        let doc = roxmltree::Document::parse(std::str::from_utf8(body)?)
-            .map_err(|error| Failure::Xml(error.pos()))?;
+        let doc = sts_document(body)?;
         let mut node = doc.root();
         for name in [
             "AssumeRoleWithWebIdentityResponse",
@@ -517,16 +563,14 @@ impl ExchangeLogin {
                 server.address = self.source.endpoint.host_str(), http.response.status_code = tracing::field::Empty,
                 otel.status_code = tracing::field::Empty, error.cause = tracing::field::Empty,
                 json.line = tracing::field::Empty, json.column = tracing::field::Empty);
-                let result = tokio::time::timeout(
-                    (remaining / 2).min(Duration::from_secs(30)),
-                    dekopon_concurrency::wait(
-                        "http.exchange",
-                        self.source.post(ceilings, subject, previous.as_deref()),
-                    ),
+                let deadline = Instant::now() + (remaining / 2).min(Duration::from_secs(30));
+                let result = dekopon_concurrency::wait(
+                    "http.exchange",
+                    self.source
+                        .post(ceilings, subject, previous.as_deref(), deadline),
                 )
                 .instrument(span.clone())
-                .await
-                .unwrap_or(Err(Failure::Timeout));
+                .await;
                 let fresh = Arc::new(result.inspect_err(|failure| Self::record(failure, &span))?);
                 let now = Instant::now();
                 let mut cache = self.source.cache.lock();
@@ -590,6 +634,58 @@ impl ExchangeLogin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dekopon_test_support::LoopbackServer;
+
+    #[tokio::test]
+    async fn only_a_complete_bounded_sts_error_code_can_make_a_bad_request_temporary() {
+        let xml = "<ErrorResponse>\r\n<Error><Message>café</Message><Code>Throttling</Code></Error></ErrorResponse>";
+        let at_limit = format!("{xml}{}", " ".repeat(64 * 1024 - xml.len()));
+        for (body, expected) in [
+            (xml.to_owned(), AwsRefusal::Unavailable),
+            (format!("{at_limit} "), AwsRefusal::Refused),
+            (at_limit, AwsRefusal::Unavailable),
+            (xml.replace("ErrorResponse", "Other"), AwsRefusal::Refused),
+            (xml.replace("Error>", "Detail>"), AwsRefusal::Refused),
+            (xml.replace("Code", "Message"), AwsRefusal::Refused),
+            (
+                xml.replace("Throttling", "Throttling<X/>"),
+                AwsRefusal::Refused,
+            ),
+            (
+                xml.replace("</Code>", "</Code><Code>Other</Code>"),
+                AwsRefusal::Refused,
+            ),
+            (
+                xml.replace("Throttling", "server_error"),
+                AwsRefusal::Refused,
+            ),
+            (xml.replace("Throttling", ""), AwsRefusal::Refused),
+        ] {
+            let mut wire =
+                b"HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for chunk in body.as_bytes().chunks(if body == xml { 1 } else { 4096 }) {
+                wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                wire.extend_from_slice(chunk);
+                wire.extend_from_slice(b"\r\n");
+            }
+            wire.extend_from_slice(b"0\r\n\r\n");
+            let server = LoopbackServer::once(&wire);
+            let exchange =
+                TokenExchange::assume_role(server.url().parse().unwrap(), "example".into());
+            let failure = exchange
+                .post(
+                    &HttpHostCeilings::default(),
+                    &Redacted::new("fixture".to_owned()),
+                    None,
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .await
+                .err()
+                .unwrap();
+            server.join();
+            assert_eq!(failure.gateway(), expected);
+        }
+    }
 
     #[test]
     fn the_signed_login_cannot_be_returned_as_the_service_token() {

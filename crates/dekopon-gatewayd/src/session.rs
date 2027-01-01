@@ -3047,7 +3047,11 @@ fn message_span(
     for receipt in &receipts.spans {
         dekopon_telemetry::link_span(&span, receipt);
     }
-    crate::summary::Message::new(span, &message.text)
+    if let MessageId::Github(batch) = &message.message_id {
+        crate::summary::Message::new(span, &batch.summary())
+    } else {
+        crate::summary::Message::new(span, &message.text)
+    }
 }
 
 #[cfg(test)]

@@ -261,7 +261,7 @@ pub(super) async fn admit<'a>(
                 runner,
                 route,
                 message,
-                key: &key,
+                key: if shared_room { &room_key } else { &key },
                 granted,
                 leg: &leg,
             };

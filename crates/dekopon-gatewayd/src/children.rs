@@ -2665,17 +2665,10 @@ pub(crate) mod tests {
             );
             assert_eq!(fixture.broker.runs().len(), 1);
         }
-        assert_eq!(
+        assert!(
             capture
-                .events_where(
-                    "dekopon_agent",
-                    &[
-                        ("tool_call.ignored_arguments", "as"),
-                        ("reason", "unmapped-route"),
-                    ],
-                )
-                .len(),
-            2
+                .events_where("dekopon_agent", &[("tool_call.ignored_arguments", "as")])
+                .is_empty()
         );
     }
 
