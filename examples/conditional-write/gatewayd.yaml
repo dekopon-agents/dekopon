@@ -48,8 +48,8 @@ sessions:
 
 shutdownGraceMs: 120000
 
-# Optional. A model call over the budget is refused before it is sent. Without `sessions.durable`
-# every restart starts the window empty.
+# A job can exceed its token budget with a final call to answer.
+# Without `sessions.durable` every restart starts the window empty.
 metering:
   budgets:
     conditional-writer:
