@@ -183,6 +183,18 @@ async fn post(
     response.status()
 }
 
+fn assert_asked(capture: &CaptureLayer, expected: &[&str]) {
+    let answered = capture.events_where(
+        "dekopon_gatewayd::summary",
+        &[("summary.outcome", "answered")],
+    );
+    let asked = answered
+        .iter()
+        .map(|record| record.field("summary.asked").expect("message summary"))
+        .collect::<Vec<_>>();
+    assert_eq!(asked, expected);
+}
+
 fn opening_events(prompt: Vec<(String, String)>) -> Vec<Value> {
     let (_, text) = prompt
         .into_iter()
@@ -201,6 +213,7 @@ fn opening_events(prompt: Vec<(String, String)>) -> Vec<Value> {
 
 #[tokio::test(start_paused = true)]
 async fn a_signed_pull_request_opens_with_all_facts_on_the_first_model_call() {
+    let (capture, _guard) = capture_spans();
     let models = ModelScript::new([answer("report")]);
     let mut fixture = fixture(Arc::new(Arc::clone(&models)), 1).await;
     let mut sessions = tokio::task::JoinSet::new();
@@ -242,6 +255,7 @@ async fn a_signed_pull_request_opens_with_all_facts_on_the_first_model_call() {
             "fetch_chat_asset"
         ]
     );
+    assert_asked(&capture, &["owner/repo pull_request #7"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -495,6 +509,7 @@ async fn a_repositoryless_event_is_acknowledged_and_ignored() {
 
 #[tokio::test(start_paused = true)]
 async fn three_releases_share_the_repository_and_coalesce() {
+    let (capture, _guard) = capture_spans();
     let models = InterruptibleModel::new([answer("first"), answer("follow-up")]);
     let mut fixture = fixture(Arc::new(Arc::clone(&models)), 8).await;
     let mut sessions = tokio::task::JoinSet::new();
@@ -526,6 +541,10 @@ async fn three_releases_share_the_repository_and_coalesce() {
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["delivery"], "release-2");
     assert_eq!(events[1]["delivery"], "release-3");
+    assert_asked(
+        &capture,
+        &["owner/repo release", "2 events: owner/repo release"],
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -801,6 +820,7 @@ async fn an_ignored_event_every_ten_seconds_does_not_put_a_stop_off() {
 
 #[tokio::test(start_paused = true)]
 async fn the_opening_events_match_the_broker_claim_in_delivery_order() {
+    let (capture, _guard) = capture_spans();
     let models = InterruptibleModel::new([answer("lead"), answer("reported")]);
     let mut fixture = fixture(Arc::new(Arc::clone(&models)), 1).await;
     let mut sessions = tokio::task::JoinSet::new();
@@ -864,6 +884,13 @@ async fn the_opening_events_match_the_broker_claim_in_delivery_order() {
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["delivery"], "first");
     assert_eq!(events[1]["delivery"], "second");
+    assert_asked(
+        &capture,
+        &[
+            "owner/repo issue_comment #7",
+            "2 events: owner/repo issue_comment #7",
+        ],
+    );
 }
 
 #[tokio::test]
@@ -985,6 +1012,7 @@ async fn a_followed_run_is_saved_and_answered_while_every_place_is_taken() {
 
 #[tokio::test]
 async fn a_followed_run_the_routes_agent_also_hears_starts_that_agents_turn_too() {
+    let (capture, _guard) = capture_spans();
     let models = ModelScript::new([answer("report")]);
     let mut fixture = fixture(Arc::new(Arc::clone(&models)), 1).await;
     let store = follow(&fixture);
@@ -1004,6 +1032,7 @@ async fn a_followed_run_the_routes_agent_also_hears_starts_that_agents_turn_too(
     assert_eq!(models.requests(), 1);
     assert_eq!(opening_events(models.prompt(0))[0]["delivery"], "failed");
     assert_eq!(store.take_due(SystemTime::now()).unwrap().fired.len(), 1);
+    assert_asked(&capture, &["owner/repo workflow_run 3 failure"]);
 }
 
 #[tokio::test]

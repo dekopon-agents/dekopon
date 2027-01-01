@@ -895,13 +895,18 @@ async fn unmapped_route_call_with_as_runs_as_the_asker_and_exits_zero() {
     let directory = temporary();
     let (broker, mut observed) = stub_broker(
         directory.path(),
-        vec![listing("asker", false), rendered("asker output", "", 0)],
+        vec![
+            listing("asker", false),
+            rendered("named", "", 0),
+            rendered("empty", "", 0),
+        ],
     )
     .await;
-    let mut selected = script_call("probe asker");
-    selected.tool_calls[0].function.arguments =
-        json!({"command": "probe asker", "as": "p9"}).to_string();
-    let models = ModelScript::new([selected, answer("done")]);
+    let models = ModelScript::new([
+        command_as("p9", "probe named"),
+        command_as("", "probe empty"),
+        answer("done"),
+    ]);
     run_session(
         runner(broker, Arc::clone(&models), 1),
         shared_route(),
@@ -909,42 +914,31 @@ async fn unmapped_route_call_with_as_runs_as_the_asker_and_exits_zero() {
         Arc::new(RecordingDriver::default()) as Arc<dyn ChatDriver>,
     )
     .await;
-    assert_eq!(models.requests(), 2);
-    assert!(
-        models
-            .prompt(1)
-            .iter()
-            .any(|(role, text)| role == "tool" && text == "asker output\n[exit code: 0]")
-    );
+    assert_eq!(models.requests(), 3);
+    assert_eq!(tool_message(&models, 1), "named\n[exit code: 0]");
+    assert_eq!(tool_message(&models, 2), "empty\n[exit code: 0]");
     assert!(!models.prompt(1).iter().any(|(_, text)| text.starts_with("[gateway: authenticated participant: asker, handle")));
     assert!(matches!(
         observed.try_recv().expect("asker lookup").request,
         BrokerRequest::Capabilities { .. }
     ));
-    let request = observed.try_recv().expect("asker command");
-    let BrokerRequest::Run {
-        attestation: Some(claim),
-        ..
-    } = request.request
-    else {
-        panic!("command expected")
-    };
-    assert_eq!(claim.subjects, speaker(9, "").subject);
-    assert_eq!(claim.scope.unwrap().participant, None);
+    for _ in 0..2 {
+        let request = observed.try_recv().expect("asker command");
+        let BrokerRequest::Run {
+            attestation: Some(claim),
+            ..
+        } = request.request
+        else {
+            panic!("command expected")
+        };
+        assert_eq!(claim.subjects, speaker(9, "").subject);
+        assert_eq!(claim.scope.unwrap().participant, None);
+    }
     assert!(observed.try_recv().is_err());
     assert!(
         capture
-            .records()
-            .iter()
-            .any(
-                |record| record.field("tool_call.ignored_arguments") == Some("as")
-                    && matches!(
-                        record,
-                        dekopon_test_support::Record::Event { level: "INFO", .. }
-                    )
-                    && record.field("reason") == Some("unmapped-route")
-                    && record.field("error").is_none()
-            )
+            .events_where("dekopon_gatewayd", &[("tool_call.ignored_arguments", "as")])
+            .is_empty()
     );
 }
 
