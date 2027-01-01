@@ -1,19 +1,21 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use dekopon_agent::{
     BrokerLeg, ShellRuntime,
     arrival::AnswerBy,
-    prompt::{PromptError, PromptLimits, PromptOutcome, SessionInputs, run_prompt_session},
+    prompt::{
+        PromptError, PromptLimits, PromptOutcome, ScriptRuntime, SessionInputs, run_prompt_session,
+    },
 };
 use dekopon_broker_protocol::{BrokerClient, ClientError, gateway_control::MESSAGE_CAPABILITY};
-use dekopon_core::{Effort, RemoteText};
+use dekopon_core::{Effort, RemoteText, tool_output::Strategy};
 use dekopon_model::{
     error::{FailurePhase, InferenceError, ProviderFailure},
     model::{CompletionOptions, LiveText},
 };
 use dekopon_model_token_governor::{Metering, Refusal};
 use dekopon_process::{Limits as ShellLimits, ShellThreads};
-use dekopon_shell::CapabilityInvoker as _;
+use dekopon_shell::{CapabilityInvoker as _, Kept, ScriptOutcome, WholeOutput};
 
 use crate::{
     calls::{Caller, LiveCalls, Origin, Parent, ParentCall, TurnCalls},
@@ -134,6 +136,69 @@ pub(crate) struct Children {
     metering: Arc<Metering>,
     owner: Arc<Owner>,
     threads: ShellThreads,
+}
+
+struct HelperRuntime {
+    shell: ShellRuntime<BrokerLeg>,
+    tool_output: Arc<Strategy>,
+}
+
+impl ScriptRuntime for HelperRuntime {
+    fn tool_output(&self) -> Arc<Strategy> {
+        Arc::clone(&self.tool_output)
+    }
+
+    fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome {
+        self.run_script_with_records(script, participant, None)
+    }
+
+    fn run_script_with_records(
+        &self,
+        script: &str,
+        _participant: Option<&str>,
+        records: Option<dekopon_process::RecordCommand>,
+    ) -> ScriptOutcome {
+        self.shell
+            .run_for_model_with_records(script, self.tool_output(), records)
+    }
+
+    fn keep_output(&self, whole: &WholeOutput, _participant: Option<&str>) -> Kept {
+        let leg = &self.shell.invoker;
+        leg.job_control()
+            .map_or(Kept::Nowhere, |jobs| jobs.keep_output(leg, whole))
+    }
+
+    fn take_uncertain_call(&self) -> bool {
+        self.shell.take_uncertain_call()
+    }
+
+    fn questions(&self) -> Option<&dekopon_shell::Questions> {
+        self.shell.questions()
+    }
+
+    fn fs_put_available(&self) -> bool {
+        self.shell.fs_put_available()
+    }
+
+    fn authorize_host_action(&self, capability: &str, input: serde_json::Value) -> bool {
+        self.shell.authorize_host_action(capability, input)
+    }
+
+    fn capability_calls_used(&self) -> u32 {
+        self.shell.capability_calls_used()
+    }
+
+    fn calls_to_report(&self) -> u32 {
+        self.shell.calls_to_report()
+    }
+
+    fn command_words(&self) -> Vec<String> {
+        self.shell.command_words()
+    }
+
+    fn command_word_help(&self) -> BTreeMap<String, String> {
+        self.shell.command_word_help()
+    }
 }
 
 impl Children {
@@ -258,7 +323,7 @@ impl Children {
         config: Arc<ModelConfig>,
         running: &subagent::Running,
         run: &crate::jobs::ScopedRun,
-    ) -> Result<ShellRuntime<BrokerLeg>, ChildRefusal> {
+    ) -> Result<HelperRuntime, ChildRefusal> {
         let client = self.client().map_err(failed)?;
         let mut invoker = BrokerLeg::connect(client, parent.claim.clone())
             .await
@@ -288,15 +353,19 @@ impl Children {
         .ok_or(ChildRefusal::Unavailable)?
         .bind(invoker);
         let calls = parent.tree.calls().clone();
-        Ok(ShellRuntime {
-            invoker,
-            limits: ShellLimits {
-                max_capability_calls: calls.maximum(),
-                timeout: parent.origin.route.script_timeout,
-                ..ShellLimits::default()
+        let route = &parent.origin.route;
+        Ok(HelperRuntime {
+            shell: ShellRuntime {
+                invoker,
+                limits: ShellLimits {
+                    max_capability_calls: calls.maximum(),
+                    timeout: route.script_timeout,
+                    ..ShellLimits::default()
+                },
+                calls,
+                threads: self.threads.clone(),
             },
-            calls,
-            threads: self.threads.clone(),
+            tool_output: Arc::clone(&route.tool_output),
         })
     }
 
@@ -327,15 +396,14 @@ impl Children {
         let runtime = self
             .runtime(parent, origin, Arc::clone(&config), running, &run)
             .await?;
-        let may_ask = may_ask(caller, &runtime);
+        let may_ask = may_ask(caller, &runtime.shell);
         let route = &parent.origin.route;
         let limits = PromptLimits {
             max_steps: route.limits.max_steps,
-            max_capability_calls: runtime.calls.maximum(),
+            max_capability_calls: runtime.shell.calls.maximum(),
         };
-        let instructions = runtime
-            .invoker
-            .system_instructions(route.instructions.clone());
+        let invoker = &runtime.shell.invoker;
+        let instructions = invoker.system_instructions(route.instructions.clone());
         let skills = Arc::clone(&route.skills);
         let agent = route.agent.clone();
         let mut options = CompletionOptions::default().with_live_text(LiveText::Hidden);
@@ -382,7 +450,7 @@ impl Children {
                         let mut attempt = live.histories.open(
                             task,
                             &owner,
-                            &runtime.invoker,
+                            &runtime.shell.invoker,
                             &child,
                             pickup::Launch {
                                 assets: assets.as_ref(),
@@ -2501,6 +2569,27 @@ pub(crate) mod tests {
         assert!(matches!(outcome, Err(ChildRefusal::Deadline(after)) if after.is_zero()));
         assert_eq!(fixture.script.calls(), 0);
         assert!(fixture.broker.requests.lock().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probe_helper_output_reports_why_it_kept_no_copy() {
+        use crate::tests::{ModelScript, answer, script_call, spooled_output::BIG, tool_message};
+
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        let model = ModelScript::new([script_call(BIG), answer("done")]);
+        Arc::get_mut(&mut fixture.children).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+        let mut parent = claim("writer", ChatTransportKind::Local, direct("second"), None);
+        parent.scope.as_mut().unwrap().trigger = Trigger::Probe;
+        let registered = fixture.register(&parent, &fixture.tree(Duration::from_secs(60)));
+        fixture
+            .children
+            .run(fixture.call(&registered), "local-qwen", task("check"))
+            .await
+            .unwrap();
+        assert!(
+            tool_message(&model, 1).contains("not kept: checks and digests don't keep full output")
+        );
     }
 
     const PAIR: &str = "{ probe meet && echo met; } & { probe meet && echo met; } & wait";

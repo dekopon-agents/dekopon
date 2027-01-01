@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    DEDUP_CAPACITY, SlackReplier, Tables, Tracked, answer_blocks, canonical_timestamp, fits_update,
-    footer_uuid, may_pass, notification_text, refusal, warn_table_refused,
+    DEDUP_CAPACITY, SlackReplier, Tables, Tracked, answer_blocks, answer_notification,
+    canonical_timestamp, fits_update, footer_uuid, may_pass, refusal, warn_table_refused,
 };
 use crate::{
     store::{DurableStore, StoreFailed},
@@ -334,7 +334,7 @@ impl SlackReplier {
                 }
                 let edit = |tables| {
                     answer_blocks(text, None, tables, footer_uuid).map(
-                        |blocks| json!({"channel": channel, "ts": ts, "text": notification_text(text), "blocks": blocks}),
+                        |blocks| json!({"channel": channel, "ts": ts, "text": answer_notification(text), "blocks": blocks}),
                     )
                 };
                 let tables = Tables::of(text);

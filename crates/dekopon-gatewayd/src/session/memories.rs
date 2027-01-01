@@ -29,8 +29,8 @@ pub(super) fn recorded(listing: &str) -> String {
 
 pub(super) async fn listing(
     runner: &SessionRunner,
-    runtime: ShellRuntime<Arc<BrokerLeg>>,
-    who: RunsAs,
+    runtime: &ShellRuntime<Arc<BrokerLeg>>,
+    who: &RunsAs,
 ) -> Option<String> {
     let open = runtime.invoker.memories();
     let source = runtime.invoker.attestation().filter(|_| !open.is_empty())?;
@@ -63,7 +63,7 @@ pub(super) async fn listing(
                 .iter()
                 .take(pairs.min(remaining as usize / 2))
             {
-                reads.push_back(newest_keys(runner, &runtime, &memory.name, deadline));
+                reads.push_back(newest_keys(runner, runtime, &memory.name, deadline));
             }
         }
         let rows = match reads.next().await {
@@ -100,7 +100,7 @@ pub(super) async fn listing(
         cause: &who.cause,
         text,
     }
-    .append(&mut prompt, &who);
+    .append(&mut prompt, who);
     (!prompt.is_empty()).then_some(prompt)
 }
 

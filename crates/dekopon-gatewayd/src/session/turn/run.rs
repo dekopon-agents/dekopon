@@ -9,7 +9,8 @@ pub(super) struct Run {
     pub(super) runtime: participants::Runtime,
     pub(super) past: PastRun,
     pub(super) prompt: Prompt,
-    pub(super) notes: Option<Notes>,
+    pub(super) personal: String,
+    pub(super) team: String,
     pub(super) memories: Option<String>,
     pub(super) rules: Rules,
     pub(super) assets: Arc<SessionAssets>,
@@ -57,13 +58,6 @@ pub(super) struct PastRun {
     pub(super) quote_reminder: Arc<std::sync::OnceLock<quotes::Reminder>>,
     pub(super) shared_room: bool,
     pub(super) slack_group_dm: bool,
-}
-
-pub(super) struct Notes {
-    pub(super) who: RunsAs,
-    pub(super) shell: ShellRuntime<Arc<BrokerLeg>>,
-    pub(super) personal: bool,
-    pub(super) team: bool,
 }
 
 pub(super) struct Rules {
@@ -328,7 +322,8 @@ impl Run {
             runtime: participants_runtime,
             mut past,
             prompt,
-            notes,
+            personal,
+            team,
             memories,
             rules,
             assets,
@@ -498,21 +493,7 @@ impl Run {
                 });
             }
             let mut text = text;
-            let mut team = String::new();
-            if let Some(Notes {
-                who,
-                shell: notes,
-                personal: personal_notes,
-                team: team_notes,
-            }) = notes
-            {
-                if personal_notes {
-                    learned::append_personal(&mut text, &skills, &notes, &who);
-                }
-                if team_notes {
-                    learned::append_team(&mut team, &notes, &who);
-                }
-            }
+            text.push_str(&personal);
             let mut indexes = [team.as_str(), memories.as_deref().unwrap_or("")];
             if (!team.is_empty() || memories.is_some())
                 && let Some(Commit::Journal { prior }) = &commit

@@ -1,4 +1,4 @@
-use super::run::{Listen, ModelRun, Notes, PastRun, Rules};
+use super::run::{Listen, ModelRun, PastRun, Rules};
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -275,9 +275,16 @@ pub(super) async fn equip(
         max_output_bytes: crate::transport::MAX_INBOUND_TEXT_BYTES,
         ..shell
     };
+    let personal_notes = message.conversation.kind == ConversationKind::DirectMessage
+        && message.message_id.native_id().is_some()
+        && leg.participant().is_some()
+        && leg.has_command_word("turso");
+    let team_notes = leg.is_granted("turso.team-exec");
+    let mut personal = String::new();
+    let mut team = String::new();
     let mut memories = None;
     // Progress joins the leg after these commands, or a followed thread would show work for a message the agent declines.
-    let leg = if leg.memories().is_empty() {
+    let leg = if leg.memories().is_empty() && !personal_notes && !team_notes {
         leg
     } else {
         let leg = Arc::new(leg);
@@ -288,7 +295,37 @@ pub(super) async fn equip(
             threads: runner.shell_threads.clone(),
         };
         let who = arrivals::runs_as(route, message);
-        memories = memories::listing(runner, runtime, who).await;
+        memories = memories::listing(runner, &runtime, &who).await;
+        if personal_notes || team_notes {
+            let skills = Arc::clone(&skills);
+            let span = blocking_span.clone();
+            let read = move || {
+                let _entered = span.enter();
+                let mut personal = String::new();
+                let mut team = String::new();
+                if personal_notes {
+                    learned::append_personal(&mut personal, &skills, &runtime, &who);
+                }
+                if team_notes {
+                    learned::append_team(&mut team, &runtime, &who);
+                }
+                (personal, team)
+            };
+            match runner
+                .thread_owner
+                .run(&runner.shell_threads, crate::threads::Work::Turn, read)
+                .await
+            {
+                Ok(notes) => (personal, team) = notes,
+                Err(error) => dekopon_core::warn_event!(
+                    event: "gateway_learned_lookup_task_failed",
+                    class: error.category(),
+                    error: &error
+                ),
+            }
+        } else {
+            drop(runtime);
+        }
         deferred.memories = memories.as_deref().map(memories::recorded);
         let Some(leg) = Arc::into_inner(leg) else {
             return Err(Box::new(Ended::failed("opening-task")));
@@ -307,22 +344,6 @@ pub(super) async fn equip(
     let spool_leg = Arc::clone(&leg);
     let live = Arc::clone(&deferred.spools);
     let tool_output = Arc::clone(&route.tool_output);
-    let personal_notes = message.conversation.kind == ConversationKind::DirectMessage
-        && message.message_id.native_id().is_some()
-        && leg.participant().is_some()
-        && leg.has_command_word("turso");
-    let team_notes = leg.is_granted("turso.team-exec");
-    let notes = (personal_notes || team_notes).then(|| Notes {
-        who: arrivals::runs_as(route, message),
-        shell: ShellRuntime {
-            invoker: Arc::clone(&leg),
-            limits: opening_limits,
-            calls: calls.clone(),
-            threads: runner.shell_threads.clone(),
-        },
-        personal: personal_notes,
-        team: team_notes,
-    });
     let participant_table = mapped_participants.then(|| {
         Arc::new(Mutex::new(
             "session.participants",
@@ -491,7 +512,8 @@ pub(super) async fn equip(
         runtime,
         past,
         prompt,
-        notes,
+        personal,
+        team,
         memories,
         rules,
         assets,
