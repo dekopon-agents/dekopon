@@ -19,9 +19,10 @@ alerts yourself:
 
 - **The process is down.** Watch systemd, launchd or the Deployment's available replicas. A broker
   that fails early may never log.
-- **Reload failed.** Alert on `broker.reload.monitor.failed` or `broker.reload.refused` until the
-  broker logs `broker.reload.recovered` at INFO. Watch the gateway log from `gateway.reload.refused`
-  until `gateway.reload.recovered` because its recovery never reaches telemetry.
+- **Reload failed.** Alert on `broker.reload.monitor.failed` or `broker.reload.refused`.
+  Clear the alert on a later INFO event for that broker, either `broker.reload.recovered` from the
+  running process or `broker.started` from its replacement. Watch the gateway log from
+  `gateway.reload.refused` until `gateway.reload.recovered` because its recovery never reaches telemetry.
 
 One edit that needs a restart makes the broker refuse the whole reload, and every later edit waits
 with it. `dekopon-brokerd check NEW --diff OLD` says whether an edit needs one.
