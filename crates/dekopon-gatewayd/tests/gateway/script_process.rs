@@ -13,6 +13,18 @@ struct Meeting {
     over: AtomicBool,
 }
 
+impl Meeting {
+    fn wait_for_meet(&self, script: &thread::ScopedJoinHandle<'_, ScriptOutcome>) -> bool {
+        while !self.running.load(Ordering::Acquire) {
+            if script.is_finished() {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+}
+
 impl CapabilityInvoker for Meeting {
     fn granted(&self) -> Vec<String> {
         Vec::new()
@@ -45,32 +57,41 @@ fn check(script: &str, invoker: &dyn CapabilityInvoker) -> ScriptOutcome {
     shell().run_probe(script, ProbeRun::Tick(""), invoker)
 }
 
+fn exited_before_meet(name: &str, outcome: ScriptOutcome) -> ! {
+    panic!(
+        "{name} exited before meet (exit code {}): {}",
+        outcome.exit_code, outcome.output
+    );
+}
+
 #[test]
 fn a_check_past_its_memory_ends_alone_and_says_why() {
     let spans = dekopon_test_support::ExportedSpans::default();
     let subscriber = tracing_subscriber::registry().with(spans.layer());
     let beside = Meeting::default();
+    let here = Meeting::default();
     let script = "echo before; meet; echo after";
+    let runner = shell();
+    let tree = TreeContext::new(Limits::default(), CallBudget::new(1), shell_threads());
     let (grown, checked, ran) = thread::scope(|scope| {
         let checked = scope.spawn(|| check(script, &beside));
-        let here = Meeting::default();
-        let tree = TreeContext::new(Limits::default(), CallBudget::new(1), shell_threads());
-        while !beside.running.load(Ordering::Acquire) {
-            thread::sleep(Duration::from_millis(5));
+        if !beside.wait_for_meet(&checked) {
+            exited_before_meet("probe", checked.join().unwrap());
         }
-        let ran = thread::scope(|scope| {
-            let ran = scope.spawn(|| shell().run_with_tree(script, &here, &tree));
-            while !here.running.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(5));
-            }
-            let grown = tracing::subscriber::with_default(subscriber, || {
+        let ran = scope.spawn(|| runner.run_with_tree(script, &here, &tree));
+        let grown = here.wait_for_meet(&ran).then(|| {
+            tracing::subscriber::with_default(subscriber, || {
                 check(GREEDY_SCRIPTS[0], &Meeting::default())
-            });
-            here.over.store(true, Ordering::Release);
-            (grown, ran.join().unwrap())
+            })
         });
+        here.over.store(true, Ordering::Release);
         beside.over.store(true, Ordering::Release);
-        (ran.0, checked.join().unwrap(), ran.1)
+        let checked = checked.join().unwrap();
+        let ran = ran.join().unwrap();
+        let Some(grown) = grown else {
+            exited_before_meet("script with its own tree", ran);
+        };
+        (grown, checked, ran)
     });
     assert_eq!(grown.span_outcome(), dekopon_core::SpanOutcome::OverLimit);
     assert_eq!(grown.output, GREEDY_OUTPUT);
