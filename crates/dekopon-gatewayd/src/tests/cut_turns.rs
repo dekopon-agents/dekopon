@@ -1191,17 +1191,19 @@ async fn a_picture_the_cut_turn_made_is_still_there_to_send() {
 
 #[tokio::test]
 async fn a_removed_upload_from_an_earlier_turn_stays_removed_after_a_cut() {
-    cut_after_removal(1, 2, false).await;
+    cut_after_removal(1, 2, false, End::Kill).await;
 }
 
 #[tokio::test]
 async fn a_removed_upload_from_the_cut_turn_keeps_its_number_retired() {
-    cut_after_removal(2, 1, false).await;
+    cut_after_removal(2, 1, false, End::Kill).await;
 }
 
 #[tokio::test]
 async fn forgetting_the_old_record_does_not_restore_a_removed_upload_from_the_cut_turn() {
-    cut_after_removal(1, 2, true).await;
+    for how in [End::Kill, End::Stop] {
+        cut_after_removal(1, 2, true, how).await;
+    }
 }
 
 impl World {
@@ -1284,20 +1286,24 @@ impl World {
 
 fn after_removal(forget: bool) -> AssistantTurn {
     if forget {
-        script_call(&format!(
-            "record find draft; record forget --topic draft 1; {CUT}"
-        ))
+        let script = format!(
+            "record find draft moonquartz copperfinch; record forget --topic draft 1; {CUT}"
+        );
+        tool_call("remove-draft", "bash", json!({"command": script}))
     } else {
         script_call(CUT)
     }
 }
 
-async fn cut_after_removal(removed: u64, kept: u64, forget: bool) {
+async fn cut_after_removal(removed: u64, kept: u64, forget: bool, how: End) {
     dekopon_test_support::supply_worker();
     let mut world = World::granted(Grant::Assets).await;
     world.config["routes"][SLACK_FOLDER]["memory"]["forgetting"] = json!("on");
-    let first = world.begin(End::Kill).await;
-    let root = world.draft(None, "row1");
+    let first = world.begin(how).await;
+    let mut root = world.draft(None, "row1");
+    if forget {
+        root["text"] = json!("check the moonquartz copperfinch draft");
+    }
     world.say(&root);
     world.answers(1).await;
     let thread = Some(ts(&root));
@@ -1445,6 +1451,19 @@ async fn check_removal_restarts(
         );
         world.assert_commands(&["ls", "cat"]);
         gateway.stop().await;
+        if forget {
+            let journal = world.directory.path().join("journal");
+            let stored = fs::read_to_string(journal.join(format!("{stem}.jsonl"))).unwrap();
+            let request =
+                world.see(|chats| serde_json::to_string(chats.asked.last().unwrap()).unwrap());
+            for text in [stored, request] {
+                for term in ["moonquartz", "copperfinch"] {
+                    assert!(!text.contains(term), "recovered {term}");
+                }
+                assert!(text.contains("taken effect."));
+                assert!(text.contains("remove-draft"));
+            }
+        }
         let history = world
             .journal()
             .record_snapshot(stem, true)
@@ -1513,9 +1532,11 @@ async fn forget_during_script(world: &World) {
     dekopon_test_support::supply_worker();
     world.see(|chats| {
         chats.scripted.extend([
-            script_call("record find deploy"),
+            script_call("record find deploy; echo filed"),
             script_call("record read 1 native"),
-            script_call(&format!("record forget --topic 'that decision' 1; {CUT}")),
+            script_call(&format!(
+                "record forget --topic 'that decision' 1; {CUT}; record find unstarted"
+            )),
         ]);
     });
     world.say(&said(
@@ -1535,7 +1556,10 @@ async fn check_forgotten(world: &World) {
     let second = world.start().await;
     world.answers(3).await;
     let shown = world.shown();
-    in_order(&shown, &["forget that decision", "sleep 60", NOTE, GO_ON]);
+    let warning = "Other commands may already have taken effect. Check before repeating them.";
+    in_order(&shown, &["forget that decision", warning, CUT, NOTE, GO_ON]);
+    assert!(shown.contains("record find unstarted"));
+    assert!(!shown.contains("filed"), "{shown}");
     assert!(!shown.contains(DECISION), "{shown}");
     second.stop().await;
 }
