@@ -3581,21 +3581,24 @@ fn script_argument(tool: &str, arguments: &str) -> Result<BashArguments, PromptE
 }
 
 const SCRIPT_TOOL_DESCRIPTION: &str = "\
-Run one script in Dekopon's sandboxed shell. Pass JSON, for example \
-`{\"command\":\"gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200\"}`; provider command words are not \
-tools. Optional `as`: participant handle, ignored on unmapped routes; default: asker. Returns combined output, \
+Run one sandboxed script. Pass JSON, for example \
+`{\"command\":\"gh pr view 12 -R o/r; gh pr diff 12 -R o/r | head -n 200\"}`. Provider commands belong inside scripts. \
+`as`: participant handle (default asker), ignored on unmapped routes. Returns combined output, \
 then `[exit code: N]`. `[failed, script continued: gh exit 3]` names provider commands that failed without the script testing them.
+
+Text alongside a call may appear as temporary progress. \
+Even after saving a note, include the complete answer and relevant sources in your final reply.
 
 - `a & b & wait` runs slow, independent commands concurrently and prints what each wrote. \
 Files appear then. Background jobs report later unless you wait. Costs: `jobs --help`. Free slots: `jobs`.
 - Provider `--help` pages: below, or run `<word> --help`. \
 `cap --list` prints granted capability IDs. Report refusals. Grants cannot escalate.
-- Files: an unquoted `chat-asset:N` word hands a command that file: \
-`asset cat chat-asset:3 | head`; quoted or inside a word it is plain text. \
+- Files: bare `chat-asset:N` passes the file: \
+`asset cat chat-asset:3 | head`; quoted or embedded, it's text. \
 Name and type come from the list, contents only from a read that succeeded. \
-Text commands read workspace paths: `head -n 40 PATH`. \
-`wc -l < NAME` and `x=$(< NAME)` read a script buffer or spend one `fs.read` call and hold the file in memory. \
-`cat NAME |& grep error` pipes both output streams.
+Workspace files: `head PATH`. \
+`wc -l < NAME` and `x=$(< NAME)` read a script buffer or load the file into memory (one `fs.read`). \
+`|&` pipes stdout and stderr.
 - Sandbox: no processes, host files, environment variables, network or `cd`; \
 variables hold text, lists or tables.
 - Quote literal glob parts (`*`, `?`, brackets) in `case`, `[[ == ]]`, `[[ != ]]`, `${x#y}`, `${x%y}`, `${x/y/z}`. Everything unsupported fails \
