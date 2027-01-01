@@ -316,11 +316,15 @@ fn a_stderr_only_pipe_keeps_file_errors_in_operand_order_as_in_bash() {
             ("missing ok", format!("missing\n{result}")),
         ] {
             let command = format!("{name} {args} {operands} >&2");
+            let producer = format!("{{ {command}; echo done; }} | sort");
             let report = format!("echo hidden; {command}; s=$?; echo status=$s >&2");
             let reported = format!("{stream}\nstatus={status}");
+            let last = stream.lines().last().unwrap();
             for (body, reader, expected) in [
                 (&command, "cat", stream.as_str()),
-                (&command, "tail -n 1", stream.lines().last().unwrap()),
+                (&command, "tail -n 1", last),
+                (&producer, "cat", stream.as_str()),
+                (&producer, "tail -n 1", last),
                 (&report, "cat", reported.as_str()),
             ] {
                 let script = format!(
