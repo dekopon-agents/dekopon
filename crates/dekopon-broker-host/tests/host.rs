@@ -9,6 +9,7 @@
 mod fixture;
 
 use std::{
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -1387,14 +1388,22 @@ async fn conflicting_providers_are_all_reported_in_one_failure() {
     assert!(rendered.contains("command word `probe`"), "{rendered}");
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace() {
-    let directory = tempfile::tempdir().expect("storage directory");
-    let directory = directory
+fn storage_root() -> (tempfile::TempDir, PathBuf) {
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("storage directory");
+    let root = directory
         .path()
         .canonicalize()
-        .expect("canonical directory");
-    let root = directory.join("root");
+        .expect("canonical storage directory")
+        .join("root");
+    (directory, root)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_waiting_namespace_lease_never_stalls_timers_or_a_distinct_namespace() {
+    let (_directory, root) = storage_root();
     let bounds = StorageBounds {
         lock_timeout: std::time::Duration::from_secs(120),
         ..StorageBounds::default()
@@ -1465,12 +1474,7 @@ fn probe_storage_grant(invocation: &str, conversation: &str) -> StorageGrantRequ
 
 #[tokio::test(flavor = "multi_thread")]
 async fn durable_storage_probe_runs_under_one_exact_consumed_grant() {
-    let directory = tempfile::tempdir().expect("storage directory");
-    let root = directory
-        .path()
-        .canonicalize()
-        .expect("canonical storage directory")
-        .join("root");
+    let (_directory, root) = storage_root();
     let storage = StorageHost::open(&root, StorageLimits::default()).expect("storage host");
     let registry = BrokerProviderRegistry::load_with_storage(
         [provider_fixture("storage-probe-provider.wasm")],
@@ -1526,12 +1530,7 @@ async fn durable_storage_probe_runs_under_one_exact_consumed_grant() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_grant_outside_the_configured_shared_namespace_never_runs() {
-    let directory = tempfile::tempdir().expect("storage directory");
-    let root = directory
-        .path()
-        .canonicalize()
-        .expect("canonical storage directory")
-        .join("root");
+    let (_directory, root) = storage_root();
     let storage = StorageHost::open(&root, StorageLimits::default()).expect("storage host");
     let registry = BrokerProviderRegistry::load_with_storage(
         [provider_fixture("storage-probe-provider.wasm")],
@@ -1631,12 +1630,7 @@ async fn generated_wasm_storage_denials_are_sticky_and_commit_nothing() {
             StorageRejection::Class(StorageFailureClass::Quota),
         ),
     ] {
-        let directory = tempfile::tempdir().expect("storage directory");
-        let directory = directory
-            .path()
-            .canonicalize()
-            .expect("canonical storage directory");
-        let root = directory.join("root");
+        let (_directory, root) = storage_root();
         let storage = StorageHost::open(&root, StorageLimits::default()).expect("storage host");
         let registry = BrokerProviderRegistry::load_with_storage(
             [provider_fixture("storage-probe-provider.wasm")],
