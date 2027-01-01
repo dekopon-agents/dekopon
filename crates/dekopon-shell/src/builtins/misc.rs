@@ -398,11 +398,7 @@ pub(crate) fn evaluate_test(
         }
     };
 
-    Ok(CommandResult::status(if truth != negated {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }))
+    Ok(CommandResult::test(truth != negated))
 }
 
 #[allow(

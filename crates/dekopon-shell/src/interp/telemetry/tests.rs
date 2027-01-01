@@ -275,7 +275,8 @@ impl Telemetry {
             }
             commands += 1;
             providers += usize::from(kind == "provider-command");
-            failed += usize::from(span.field("shell.command.exit_code").expect("exit code") != "0");
+            let status = span.field("shell.command.exit_code").expect("exit code");
+            failed += usize::from(status != "0" && span.field("error.type").is_some());
         }
         assert_eq!([commands, providers, failed], expected);
 
@@ -774,6 +775,65 @@ fn one_script_span_carries_the_totals_for_the_whole_run() {
 }
 
 #[test]
+fn false_builtin_tests_take_the_false_branch_without_reporting_failures() {
+    let telemetry = capture(
+        "choose() { if test 4 -lt 2; then echo small; else echo large; fi; }
+         [ red = blue ] || choose",
+    );
+    assert_eq!(telemetry.outcome.output, "large");
+    assert_eq!(telemetry.outcome.exit_code.get(), 0);
+    for name in ["[", "test"] {
+        let spans = telemetry.command_spans(name);
+        assert_eq!(spans.len(), 1);
+        let span = spans[0];
+        assert_eq!(span.field("shell.command.kind"), Some("builtin"));
+        assert_eq!(span.field("shell.command.exit_code"), Some("1"));
+        assert_eq!(span.field("outcome"), Some("exited_nonzero"));
+        assert_eq!(span.field("otel.status_code"), None);
+        assert_eq!(span.field("shell.command.error"), None);
+        assert_eq!(span.field("error.type"), None);
+    }
+    telemetry.assert_script_totals([4, 0, 0]);
+}
+
+#[test]
+fn a_false_pipeline_test_leaves_only_the_provider_failure() {
+    let telemetry = capture("test 2 -gt 3 | cat; probe broken; true");
+    assert_eq!(telemetry.outcome.exit_code.get(), 0);
+    let test = telemetry.command_spans("test")[0];
+    assert_eq!(test.field("shell.command.exit_code"), Some("1"));
+    let probe = telemetry.command_spans("probe")[0];
+    assert_eq!(probe.field("shell.command.exit_code"), Some("1"));
+    assert_eq!(probe.field("error.type"), Some("failed"));
+    telemetry.assert_script_totals([4, 1, 1]);
+}
+
+#[test]
+fn false_variable_tests_leave_usage_and_evaluation_errors_visible() {
+    let telemetry = capture("items=(one); [ missing; test -v 'items[1/0]'; [ -v absent ]");
+    assert_eq!(telemetry.outcome.exit_code.get(), 1);
+    let brackets = telemetry.command_spans("[");
+    assert_eq!(brackets[0].field("shell.command.exit_code"), Some("2"));
+    assert_eq!(brackets[0].field("error.type"), Some("usage-error"));
+    assert_eq!(
+        telemetry.command_spans("test")[0].field("error.type"),
+        Some("failed")
+    );
+    assert_eq!(brackets[1].field("error.type"), None);
+    telemetry.assert_script_totals([3, 0, 2]);
+}
+
+#[test]
+fn a_function_named_test_still_reports_its_own_nonzero_exit() {
+    let telemetry = capture("test() { [ 1 -eq 2 ]; }; test");
+    assert_eq!(telemetry.outcome.exit_code.get(), 1);
+    let function = telemetry.command_spans("test")[0];
+    assert_eq!(function.field("shell.command.kind"), Some("function"));
+    assert_eq!(function.field("error.type"), Some("failed"));
+    telemetry.assert_script_totals([2, 0, 1]);
+}
+
+#[test]
 fn a_loop_heavy_script_still_spans_every_command_it_ran() {
     let commands = 300;
     let telemetry = capture(&format!(
@@ -801,7 +861,7 @@ fn a_loop_heavy_script_still_spans_every_command_it_ran() {
         .count();
     assert_eq!(spans, total, "one span per command word, all the way down");
 
-    assert_eq!(script.field("shell.script.failed_commands"), Some("1"));
+    assert_eq!(script.field("shell.script.failed_commands"), Some("0"));
 }
 
 #[test]
