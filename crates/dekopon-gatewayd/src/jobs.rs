@@ -2626,6 +2626,7 @@ impl JobControl for JobContext {
         if let Some((calls, _)) = &mut context.calls {
             calls.freeze_for_job(id, Arc::clone(&run.tally));
         }
+        let work = crate::threads::Work::Job(run.span.clone());
         let started = Started {
             context,
             run,
@@ -2634,7 +2635,7 @@ impl JobControl for JobContext {
             signal,
         };
         let _runtime = self.runtime.enter();
-        match thread.spawn(crate::threads::Work::Job, move || started.run()) {
+        match thread.spawn(work, move || started.run()) {
             Ok(result) => drop(result),
             Err(error) => dekopon_core::error_event!(
                 event: "gateway_job_thread_failed",
