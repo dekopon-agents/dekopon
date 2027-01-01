@@ -2262,88 +2262,124 @@ async fn only_a_turn_somebody_addressed_streams() {
     }
 }
 
-fn serve_models(
-    slack: &ScriptedSlack,
-    line: String,
+enum Interruption {
+    ShortBody,
+    CleanEof,
+    CleanEofAfterStart,
+}
+
+async fn stream_turn(
+    interruption: Interruption,
+    line: &str,
     drops: usize,
-    answer: String,
-) -> (String, Arc<Mutex<Vec<Value>>>) {
+    answer: &str,
+    calls: &[&str],
+) -> ScriptedSlack {
     use tokio::io::AsyncWriteExt as _;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
+    let slack = taken();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let (calls, shown) = (Arc::clone(&asked), Arc::clone(&slack.calls));
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
+    let mut settings = streaming_settings(&base);
+    settings["models"]["second"]["stream"] = json!(true);
+    let mut route = chain(settings);
+    route.indicators = streaming_route().indicators;
+    let directory = temporary();
+    let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
+    let runner = runner_with(
+        broker,
+        Arc::new(crate::session::ConfiguredModels::default()),
+        4,
+    );
+    let driver = crate::tests::slack(&slack.base).driver();
+    let mut asked = Vec::new();
+    let serve = async {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
             let (_, _, body) = read_http_request_parts(&mut stream).await.unwrap();
             let request: Value = serde_json::from_str(&body).unwrap();
-            let call = {
-                let mut calls = calls.lock();
-                calls.push(request["model"].clone());
-                calls.len()
-            };
-            if call <= drops {
-                let broken = dropped_after(&answer_events(&line));
-                stream.write_all(&broken).await.unwrap();
+            asked.push(request["model"].clone());
+            let interrupted = asked.len() <= drops;
+            let events = answer_events(if interrupted { line } else { answer });
+            if interrupted && let Interruption::ShortBody = interruption {
+                stream.write_all(&dropped_after(&events)).await.unwrap();
                 continue;
             }
             let head =
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
-            let text = format!("{head}{}", answer_events(&answer));
-            stream.write_all(text.as_bytes()).await.unwrap();
-            let opened = || {
-                let calls = shown.lock();
-                calls.iter().any(|(method, _)| method == "chat.startStream")
-            };
-            while !opened() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(events.as_bytes()).await.unwrap();
+            if interrupted && let Interruption::CleanEof = interruption {
+                continue;
             }
-            let end = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
-            let end = format!("data: {end}\n\ndata: [DONE]\n\n");
-            stream.write_all(end.as_bytes()).await.unwrap();
+            slack.reached("chat.startStream", 1).await;
+            if !interrupted {
+                let end = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
+                let end = format!("data: {end}\n\ndata: [DONE]\n\n");
+                stream.write_all(end.as_bytes()).await.unwrap();
+            }
         }
-    });
-    (base, asked)
+    };
+    tokio::select! {
+        () = serve => unreachable!(),
+        () = turn(&runner, &route, asked_in_a_thread(), driver) => {}
+    }
+    assert_eq!(asked, calls);
+    assert_eq!(slack.thread().len(), 1, "{:?}", slack.thread());
+    slack
+}
+
+const SHORT_LINE: &str = "I will check all the tests now";
+const LOST_CONNECTION: &str = "Stopped: I lost the connection to the model mid-answer. Not your fault. Try again. Anything I already did was not undone.";
+
+#[tokio::test]
+async fn missing_terminal_keeps_the_visible_answer_and_explains_the_stop() {
+    let line = format!("{}.", words("w", 50));
+    assert_eq!(line.chars().count(), 250);
+    let slack = stream_turn(Interruption::CleanEofAfterStart, &line, 1, "", &["first"]).await;
+    assert_eq!(slack.of("chat.startStream").len(), 1);
+    assert_stopped_once(&slack, &format!("{line}\n\n{LOST_CONNECTION}"));
+}
+
+#[tokio::test]
+async fn missing_terminal_before_visibility_only_reports_the_final_outcome() {
+    assert_eq!(SHORT_LINE.chars().count(), 30);
+    let answer = words("w", 60);
+    for (drops, calls, expected) in [
+        (
+            3,
+            &["first", "first", "first", "second"][..],
+            answer.as_str(),
+        ),
+        (
+            6,
+            &["first", "first", "first", "second", "second", "second"],
+            LOST_CONNECTION,
+        ),
+    ] {
+        let slack = stream_turn(Interruption::CleanEof, SHORT_LINE, drops, &answer, calls).await;
+        assert_eq!(
+            slack.of("chat.startStream").len(),
+            usize::from(drops < calls.len())
+        );
+        let thread = slack.thread();
+        assert_eq!(thread[0]["text"], expected);
+        assert_eq!(thread[0]["blocks"][0]["text"], expected);
+    }
 }
 
 #[tokio::test]
 async fn a_call_that_breaks_off_is_asked_again_only_below_the_length_slack_shows() {
     let answer = words("w", 60);
-    let line = "I will check all the tests now";
-    assert_eq!(line.chars().count(), 30);
     let longest_unseen = "\u{e9}".repeat(199);
     for (line, drops, calls) in [
-        (line, 1, &["first", "first"][..]),
-        (line, 3, &["first", "first", "first", "second"]),
+        (SHORT_LINE, 1, &["first", "first"][..]),
+        (SHORT_LINE, 3, &["first", "first", "first", "second"]),
         (&longest_unseen, 3, &["first", "first", "first", "second"]),
         (&"\u{e9}".repeat(200), 1, &["first"]),
         (&words("w", 50), 1, &["first"]),
     ] {
-        let slack = taken();
-        let (base, asked) = serve_models(&slack, line.to_owned(), drops, answer.clone());
-        let mut settings = streaming_settings(&base);
-        settings["models"]["second"]["stream"] = json!(true);
-        let mut route = chain(settings);
-        route.indicators = streaming_route().indicators;
-        let directory = temporary();
-        let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
-        let driver = crate::tests::slack(&slack.base).driver();
-        turn(
-            &runner_with(
-                broker,
-                Arc::new(crate::session::ConfiguredModels::default()),
-                4,
-            ),
-            &route,
-            asked_in_a_thread(),
-            driver,
-        )
-        .await;
-        assert_eq!(*asked.lock(), calls);
+        let slack = stream_turn(Interruption::ShortBody, line, drops, &answer, calls).await;
         let thread = slack.thread();
-        assert_eq!(thread.len(), 1, "{thread:?}");
         if calls.len() > drops {
             let starts = slack.of("chat.startStream");
             assert_eq!(starts.len(), 1, "{thread:?}");

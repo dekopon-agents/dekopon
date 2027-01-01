@@ -3014,6 +3014,12 @@ fn stopped_turns_keep_specific_model_failures_and_the_default_reply() {
             std::io::ErrorKind::UnexpectedEof.into(),
         )),
         InferenceError::Protocol(ProtocolFailure::NoChoices),
+        InferenceError::Protocol(ProtocolFailure::RetryAfter {
+            delay: Duration::ZERO,
+            source: Box::new(ProtocolFailure::Decode(
+                serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
+            )),
+        }),
         InferenceError::Attachment(dekopon_model::asset::BlobError::Unknown),
         InferenceError::Cancelled,
         InferenceError::OverBudget(Refusal {

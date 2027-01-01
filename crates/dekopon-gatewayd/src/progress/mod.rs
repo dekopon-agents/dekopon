@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use dekopon_agent::{BudgetLimit, CancelSource, CancelVia};
 use dekopon_model::error::{
-    AuthError, AwsAuthError, FailureClass, InferenceError, InferenceErrorKind, TransportFailure,
+    AuthError, AwsAuthError, FailureClass, InferenceError, InferenceErrorKind, ProtocolFailure,
+    TransportFailure,
 };
 use dekopon_model_auth::chatgpt::ChatGptError;
 
@@ -184,6 +185,29 @@ pub(crate) enum ModelReply {
     Fixed(&'static str),
 }
 
+fn protocol_reply(failure: &ProtocolFailure) -> &'static str {
+    match failure {
+        ProtocolFailure::RetryAfter { source, .. } => protocol_reply(source),
+        ProtocolFailure::MissingTerminal => {
+            "Stopped: I lost the connection to the model mid-answer. Not your fault. Try again. Anything I already did was not undone."
+        }
+        ProtocolFailure::Anthropic(_)
+        | ProtocolFailure::Bedrock(_)
+        | ProtocolFailure::EventStream(_)
+        | ProtocolFailure::OpenRouter(_)
+        | ProtocolFailure::Decode(_)
+        | ProtocolFailure::BufferedTooLarge
+        | ProtocolFailure::NoChoices
+        | ProtocolFailure::UnexpectedContentType(_)
+        | ProtocolFailure::IncompleteToolCall
+        | ProtocolFailure::InvalidToolArguments { .. }
+        | ProtocolFailure::StreamTooLarge
+        | ProtocolFailure::InvalidEvent(_)
+        | ProtocolFailure::ContinuationMismatch
+        | ProtocolFailure::Utf8(_) => FAILURE_REPLY,
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum StopCause {
     Cancelled(CancelSource),
@@ -234,6 +258,7 @@ impl StopCause {
                 TransportFailure::Http { .. }
                 | TransportFailure::Credential(ChatGptError::Request(_)),
             ) => ModelReply::Fixed(MODEL_PROVIDER_REPLY),
+            InferenceError::Protocol(failure) => ModelReply::Fixed(protocol_reply(failure)),
             InferenceError::InvalidRequest(_)
             | InferenceError::Transport(
                 TransportFailure::Body(_)
@@ -241,7 +266,6 @@ impl StopCause {
                 | TransportFailure::Encoding(_)
                 | TransportFailure::Credential(_),
             )
-            | InferenceError::Protocol(_)
             | InferenceError::Attachment(_)
             | InferenceError::Cancelled
             | InferenceError::OverBudget(_)
