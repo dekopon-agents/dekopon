@@ -285,6 +285,7 @@ impl<'a> Answer<'a> {
         let replying = replying || matches!(delivered.words, Words::Stopped { .. });
         let notice = replying.then(|| self.notice(&delivered)).flatten();
         let ending = match &notice {
+            Some(notice @ Terminal::Stopped(_)) => super::trace::Ending::of(notice),
             Some(notice) if self.chat.inputs.driver.slack().is_some() => {
                 super::trace::Ending::of(notice)
             }
