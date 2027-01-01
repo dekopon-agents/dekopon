@@ -1471,12 +1471,14 @@ fn load_fragments(
     {
         Ok(config) => config,
         Err(source) => {
-            refusals.push(
-                locate_route_refusal(sources).unwrap_or(ConfigError::Decode {
+            let before_routes = refusals.len();
+            refusals.extend(locate_route_refusals(sources));
+            if refusals.len() == before_routes {
+                refusals.push(ConfigError::Decode {
                     path: Some(directory.to_path_buf()),
                     source,
-                }),
-            );
+                });
+            }
             return (None, refusals);
         }
     };
@@ -1500,13 +1502,13 @@ fn load_fragments(
 }
 
 // A merged mapping decodes without positions, so a route refusal is re-read from its own fragment.
-fn locate_route_refusal(sources: &SourceSnapshot) -> Option<ConfigError> {
+fn locate_route_refusals(sources: &SourceSnapshot) -> impl Iterator<Item = ConfigError> {
     #[derive(Deserialize)]
     struct FragmentRoutes {
         #[serde(default, rename = "routes", deserialize_with = "folders::read")]
         _routes: BTreeMap<String, FolderSettings>,
     }
-    sources.0.iter().find_map(|(path, bytes)| {
+    sources.0.iter().filter_map(|(path, bytes)| {
         serde_yaml::from_slice::<FragmentRoutes>(bytes)
             .err()
             .map(|source| ConfigError::Decode {
