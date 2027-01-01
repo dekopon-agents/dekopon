@@ -53,7 +53,7 @@ class ReplayTests(unittest.TestCase):
         digest.start()
         self.addCleanup(digest.stop)
         self.groups = {}
-        for key in (*timing.GROUPS, *timing.SHARDS, *timing.AUX):
+        for key in (*timing.GROUPS, "docs", *timing.SHARDS, *timing.AUX):
             self.record(key, {"steady": .25})
         self.durations = {"changes": 7, "builder": 244, "shard-2": 157, "test": 20, "quality": 6}
 
@@ -97,6 +97,56 @@ class ReplayTests(unittest.TestCase):
             clock.now.return_value = datetime.fromtimestamp(now, timezone.utc)
             timing.report()
         return self.summary.read_text()
+
+    def test_selected_physical_jobs_include_each_join_once(self):
+        rust = timing.graph("pull_request", dict(MARKDOWN, run_rust="true"))
+        full = timing.graph("pull_request", FULL)
+        self.assertEqual(full, timing.graph("pull_request", {}))
+        self.assertEqual((len(rust) + 1, len(full) + 1), (18, 20))
+        self.assertEqual(full.keys() - rust.keys(), {"deny", "otel"})
+        for job in ("package", "cli", "gateway", "host-and-broker", "otel"):
+            self.assertEqual(full[job], ("changes",))
+        self.assertIn("gateway", full["test"])
+        self.assertTrue({"package", "cli", "host-and-broker", "dekopon-brokerd"} <= set(full["quality"]))
+
+    def test_finish_table_uses_the_last_shard_even_without_measurements(self):
+        self.groups.clear()
+        self.durations.update({"package": 24, "cli": 30, "gateway": 62, "host-and-broker": 99})
+        rows = jobs(self.run_data, self.durations)
+        for row in rows:
+            if row["name"] == "Rust test shard (0)":
+                row.update(started_at=stamp(200), completed_at=stamp(210))
+        result = self.report(rows)
+        for name, duration, finish in (("package crates", 24, "00:28"), ("CLI smoke tests", 30, "00:34"),
+                                       ("Rust tests (gateway)", 62, "01:06"), ("host-and-broker)", 99, "01:43"),
+                                       ("Rust test shard (0)", 10, "03:30")):
+            self.assertIn(f"{name} | {duration}s | 1970-01-01 00:{finish}", result)
+        self.assertNotIn("Rust test shard (2)", result)
+        self.assertIn("Test timings unavailable", result)
+
+    def test_joined_attempts_and_comparison_with_separate_main_examples(self):
+        self.history()
+        main = self.root / "main"
+        run = timing.read(main / "run.json")
+        rows = jobs(run, {})
+        write_jobs(main, 1, [*rows, dict(rows[0], name="provider examples")])
+        run["run_attempt"] = 2
+        (main / "run.json").write_text(json.dumps(run))
+        write_jobs(main, 2, [row for row in jobs(run, {}) if row["name"] == "package crates"])
+        self.durations["package"] = 500
+        self.record("examples", {"steady": 8.25})
+        first = jobs(self.run_data, self.durations)
+        write_jobs(self.root, 1, first)
+        self.run_data.update(run_attempt=2, run_started_at=stamp(510))
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        rerun = {timing.NAMES[key] for key in ("package", "gateway", "host-and-broker")}
+        second = [row for row in jobs(self.run_data, self.durations, dispatch=511) if row["name"] in rerun]
+        for key in ("gateway", "docs", "examples", "dekopon-broker", "dekopon-broker-host"):
+            self.groups[key]["identity"]["run_attempt"] = "2"
+        self.assertIn("Estimated wall change +2.00s", self.report(second))
+        for key in ("docs", "examples", "dekopon-broker", "dekopon-broker-host"):
+            with self.subTest(key=key), patch.dict(self.groups[key]["identity"], run_attempt="1"):
+                self.assertIn(f"attempt for {key}", self.report(second))
 
     def test_slowdown_new_slow_case_deletion_and_rename_change_the_longest_path(self):
         self.history({"old": 3, "deleted": 2, "steady": 1})
