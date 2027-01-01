@@ -40,7 +40,7 @@ use base64::{
 pub(crate) const ISSUER: &str = "https://broker.example/identity";
 pub(crate) const RSA_FIXTURE: &[u8] =
     include_bytes!("../../../dekopon-brokerd/tests/fixture/github-app-test-only.pem");
-pub(super) const AUDIENCE: &str = "https://gateway.example";
+pub(crate) const AUDIENCE: &str = "https://gateway.example";
 
 fn rsa() -> RsaKeyPair {
     let pem = std::str::from_utf8(RSA_FIXTURE).unwrap();
@@ -69,7 +69,7 @@ pub(crate) fn verifier(path: &Path, audience: &str) -> Verifier {
     )
 }
 
-pub(super) async fn signing_fixture(root: &Path, audience: &str) -> (ConfirmedKey, Verifier) {
+pub(crate) async fn signing_fixture(root: &Path, audience: &str) -> (ConfirmedKey, Verifier) {
     let path = key_list(root);
     let keys = PublishedKeys::new(Location::File(path.clone()), reqwest::Client::new());
     let signer = Arc::new(ControlKey::new(rsa(), ISSUER.to_owned()))
