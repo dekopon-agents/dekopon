@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{fs, os::unix::fs::PermissionsExt as _, sync::Arc, time::Duration};
 
 use dekopon_broker_host::CallAllowance;
 use dekopon_core::TaskOutcome;
@@ -80,8 +80,6 @@ async fn the_broker_reload_drain_gets_no_fresh_grace() {
 }
 
 async fn fragment_broker() -> (crate::tests::ManagedBroker, crate::Coordination) {
-    use std::{fs, os::unix::fs::PermissionsExt as _};
-
     use crate::tests::{ManagedBroker, candidate_or_refusal, write_config};
 
     let broker = ManagedBroker::new();
@@ -107,7 +105,7 @@ async fn fragment_broker() -> (crate::tests::ManagedBroker, crate::Coordination)
 }
 
 #[tokio::test]
-async fn malformed_fragments_are_reported_once_per_edit_and_repaired_together() {
+async fn fragment_permissions_and_yaml_are_reported_once_per_edit_and_repaired_together() {
     use tracing_subscriber::prelude::*;
 
     use crate::tests::{Reload, reloaded, write_owner_only};
@@ -119,19 +117,43 @@ async fn malformed_fragments_are_reported_once_per_edit_and_repaired_together() 
         tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
     let refused =
         || capture.events_where("dekopon_brokerd", &[("message", "broker.reload.refused")]);
-    let a = owner.config_path.join("a.yaml");
-    let b = owner.config_path.join("b.yaml");
-    write_owner_only(&b, b"value: sentinel-bravo\nitems: [\n");
+    let [a, b, c] = ["a.yaml", "b.yaml", "c.yaml"].map(|name| owner.config_path.join(name));
+    write_owner_only(&c, b"value: sentinel-charlie\nitems: [\n");
+    write_owner_only(&b, b"{}");
+    fs::set_permissions(&b, fs::Permissions::from_mode(0o664)).unwrap();
     write_owner_only(&a, b"value: sentinel-alpha\nitems: [\n");
     for _ in 0..2 {
         assert_eq!(reloaded(&owner).await, (active.clone(), Reload::Refused));
     }
     let events = refused();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].field("problems"), Some("2"));
+    assert_eq!(events[0].field("problems"), Some("3"));
+    assert_eq!(events[0].field("applied"), Some("false"));
+    assert_eq!(
+        events[0].field("active_generation.digest"),
+        Some(active.as_str())
+    );
     let error = events[0].field("error").unwrap();
-    assert!(error.contains("a.yaml, line 3, column 1"), "{error}");
-    assert!(error.contains("b.yaml, line 3, column 1"), "{error}");
+    let entries: Vec<_> = error.split("; ").collect();
+    assert_eq!(entries.len(), 3);
+    assert!(entries[0].contains("a.yaml, line 3, column 1"), "{error}");
+    assert!(entries[1].contains("b.yaml"), "{error}");
+    assert!(entries[2].contains("c.yaml, line 3, column 1"), "{error}");
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.len() <= dekopon_core::MAX_PROBLEM_BYTES)
+    );
+
+    fs::set_permissions(&b, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(reloaded(&owner).await, (active.clone(), Reload::Refused));
+    let after_chmod = refused();
+    assert_eq!(after_chmod.len(), 2);
+    assert_eq!(after_chmod[1].field("problems"), Some("2"));
+    assert_eq!(
+        after_chmod[1].field("error").unwrap(),
+        [entries[0], entries[2]].join("; ")
+    );
 
     write_owner_only(
         &a,
@@ -139,16 +161,12 @@ async fn malformed_fragments_are_reported_once_per_edit_and_repaired_together() 
     );
     assert_eq!(reloaded(&owner).await, (active.clone(), Reload::Refused));
     let events = refused();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[1].field("problems"), Some("1"));
-    let error = events[1].field("error").unwrap();
-    assert!(
-        error.contains("b.yaml") && !error.contains("a.yaml"),
-        "{error}"
-    );
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2].field("problems"), Some("1"));
+    assert_eq!(events[2].field("error"), Some(entries[2]));
 
     write_owner_only(
-        &b,
+        &c,
         b"principals: {bob: {subjects: ['drn:slack:user:t0123abc:u0bob']}}",
     );
     let (next, outcome) = reloaded(&owner).await;
@@ -162,8 +180,35 @@ async fn malformed_fragments_are_reported_once_per_edit_and_repaired_together() 
         capture.events_where("dekopon_brokerd", &[("message", "broker.reload.recovered")]);
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].field("generation.digest"), Some(next.as_str()));
-    for sentinel in ["sentinel-alpha", "sentinel-bravo"] {
-        assert!(!capture.events_text().contains(sentinel));
+    assert!(!capture.events_text().contains("sentinel-"));
+}
+
+#[tokio::test]
+async fn a_fragment_read_failure_among_yaml_errors_selects_monitor_failed() {
+    use tracing_subscriber::prelude::*;
+
+    use crate::tests::{Reload, reloaded, write_owner_only};
+
+    let (_broker, owner) = fragment_broker().await;
+    let active = owner.active().digest.clone();
+    let unreadable = owner.config_path.join("b.yaml");
+    write_owner_only(&owner.config_path.join("a.yaml"), b"items: [");
+    write_owner_only(&unreadable, b"{}");
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    write_owner_only(&owner.config_path.join("c.yaml"), b"items: [");
+
+    let capture = dekopon_test_support::CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    assert_eq!(reloaded(&owner).await, (active, Reload::Refused));
+    let events = capture.events_where(
+        "dekopon_brokerd",
+        &[("message", "broker.reload.monitor.failed")],
+    );
+    assert_eq!(events.len(), 1);
+    let error = events[0].field("error").unwrap();
+    for name in ["a.yaml", "b.yaml", "c.yaml"] {
+        assert!(error.contains(name), "{error}");
     }
 }
 
