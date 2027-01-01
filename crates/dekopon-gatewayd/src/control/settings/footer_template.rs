@@ -828,7 +828,7 @@ async fn a_real_turn_measures_each_wait_and_counts_side_by_side_tools_once() {
             )
             .await;
         let models = Paced::new([
-            step(300, script_call("sleep 2 & sleep 2 & wait")),
+            step(300, script_call("{ sleep 2 & sleep 2; wait; } & wait")),
             step(0, answer("done")),
         ]);
         let mut runner = fixture.runner(&models, 1).await;
@@ -862,12 +862,17 @@ async fn a_real_turn_measures_each_wait_and_counts_side_by_side_tools_once() {
         let jobs = capture.events_where("job", &[]);
         let order = jobs
             .iter()
-            .filter_map(|event| event.field("message"))
-            .filter(|name| matches!(*name, "job.started" | "job.finished"))
+            .filter_map(|event| Some((event.field("message")?, event.field("job.outcome"))))
+            .filter(|(name, _)| matches!(*name, "job.started" | "job.finished"))
             .collect::<Vec<_>>();
         assert_eq!(
             order,
-            ["job.started", "job.started", "job.finished", "job.finished"]
+            [
+                ("job.started", None),
+                ("job.started", None),
+                ("job.finished", Some("succeeded")),
+                ("job.finished", Some("succeeded")),
+            ]
         );
         let (text, line) = chat.last();
         assert_eq!(text, "done");
