@@ -1453,6 +1453,7 @@ impl SessionAssets {
         };
         Self {
             scope: InventoryScope::Selected,
+            turn: self.turn.clone(),
             ..Self::new(
                 Arc::clone(&self.store),
                 self.access.clone(),

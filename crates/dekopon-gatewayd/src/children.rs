@@ -241,7 +241,7 @@ impl Children {
         let outcome = self.execute(parent, model, task).await;
         let ending = report::Ending::of(&outcome);
         ending.record(&tracing::Span::current());
-        outcome.map(|result| bounded(result.answer, ANSWER_LIMIT))
+        outcome.map(|result| result.answer)
     }
 
     async fn execute(
@@ -305,7 +305,23 @@ impl Children {
         if let Some(run) = running.child.started.get() {
             run.report(&running.child, &outcome, start.elapsed());
         }
-        outcome
+        outcome.map(|mut result| {
+            let files = running.files.take();
+            let note = match (&parent.tree.job_artifacts, &parent.origin.assets) {
+                _ if files.is_empty() => String::new(),
+                (Some(job), _) => {
+                    for id in files {
+                        job.record(id);
+                    }
+                    "\n[gateway: `jobs --result` lists the subagent's files]".to_owned()
+                }
+                (None, Some(assets)) => file_notes(assets, assets.access(), &files),
+                (None, None) => String::new(),
+            };
+            result.answer = bounded(result.answer, ANSWER_LIMIT - note.len());
+            result.answer.push_str(&note);
+            result
+        })
     }
 
     pub(crate) fn client(&self) -> Result<BrokerClient, ClientError> {
@@ -325,18 +341,12 @@ impl Children {
         run: &crate::jobs::ScopedRun,
     ) -> Result<HelperRuntime, ChildRefusal> {
         let client = self.client().map_err(failed)?;
-        let mut invoker = BrokerLeg::connect(client, parent.claim.clone())
+        let invoker = BrokerLeg::connect(client, parent.claim.clone())
             .await
             .map_err(failed)?
             .with_identifiers(origin.identifiers.clone())
             .with_role(dekopon_agent::AgentRole::Subagent)
             .with_cancel_signal(running.signal.clone());
-        if let Some(assets) = &origin.assets {
-            invoker =
-                invoker.with_chat_asset_inputs(dekopon_agent::attachment::ChatAssetInputs::new(
-                    Arc::<crate::asset::SessionAssets>::clone(assets),
-                ));
-        }
         let calls = TurnCalls::for_child(Arc::clone(&self.calls), &origin, config);
         let invoker = invoker.with_call_watch(calls.bound(
             &origin.identifiers,
@@ -349,9 +359,10 @@ impl Children {
             self.broker.clone(),
             calls,
             running.signal.clone(),
+            running.files.clone(),
         )
         .ok_or(ChildRefusal::Unavailable)?
-        .bind(invoker);
+        .bind_worker(invoker);
         let calls = parent.tree.calls().clone();
         let route = &parent.origin.route;
         Ok(HelperRuntime {
@@ -610,9 +621,28 @@ fn prompt(Task { task, input, .. }: Task, answers: AnswerBy, files: &str) -> Str
     format!(
         "{task}{input}\n\n[gateway: your final answer goes back to the agent that started you; \
          an answer over {ANSWER_LIMIT} bytes is cut. {access} \
-         picture or file a command makes for the chat is lost, so leave those to the agent that \
-         started you{asking}]"
+         picture or file a command makes for the chat goes back with your answer{asking}]"
     )
+}
+
+pub(super) fn file_notes(
+    reader: &crate::asset::SessionAssets,
+    source: &crate::asset::AssetAccess,
+    files: &[u64],
+) -> String {
+    let mut note = String::new();
+    for &id in files {
+        let line = match reader.job_asset(source, id) {
+            Ok(number) => format!("\n[gateway: chat-asset:{number}]"),
+            Err(error) => format!("\n[gateway: asset {id}: {error}]"),
+        };
+        if note.len() + line.len() + 2 * ANSWER_CUT.len() > ANSWER_LIMIT {
+            note.push_str(ANSWER_CUT);
+            break;
+        }
+        note.push_str(&line);
+    }
+    note
 }
 
 fn bounded(mut answer: String, limit: usize) -> String {
