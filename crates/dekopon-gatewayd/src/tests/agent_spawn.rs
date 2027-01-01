@@ -1538,6 +1538,96 @@ impl AskingRoom {
     }
 }
 
+fn helper_trace(
+    script: String,
+    reviewer: Arc<ModelScript>,
+    helpers: usize,
+) -> Vec<opentelemetry_sdk::trace::SpanData> {
+    traced(async {
+        let directory = temporary();
+        let writer = Arc::new(Steps::default());
+        writer
+            .then(move |_| charged(script_call(&script), 10, 1))
+            .then(|_| charged(answer("Done."), 20, 2));
+        let room = AskingRoom::metered(directory.path(), &writer, Arc::new(reviewer)).await;
+        let mut bound = route(&room.routes, "writer");
+        bound.limits.max_capability_calls = 8;
+        room.turn(&bound, room.inbound.clone()).await;
+        room.runner.thread_owner.drain().await;
+        room.serving
+            .finish(&vec![("POST", "/v1/subagents/local-qwen"); helpers])
+            .await;
+        assert_eq!(room.driver.replies(), ["Done."]);
+    })
+}
+
+fn assert_activity(
+    spans: &[opentelemetry_sdk::trace::SpanData],
+    name: &str,
+    steps: i64,
+    tools: i64,
+    tokens: i64,
+) {
+    use super::message_traces::{field, summary};
+
+    let root = spans.iter().find(|span| span.name == name).unwrap();
+    let row = summary(root);
+    let count = |kind: &str| {
+        spans
+            .iter()
+            .filter(|span| {
+                span.span_context.trace_id() == root.span_context.trace_id() && span.name == kind
+            })
+            .count() as i64
+    };
+    assert_eq!((count("prompt.step"), count("tool.call")), (steps, tools));
+    assert_eq!(field(row, "summary.tokens"), Some(&tokens.into()));
+    assert_eq!(field(row, "summary.failed_tool_calls"), Some(&0_i64.into()));
+    assert_eq!(field(row, "summary.failed_commands"), Some(&0_i64.into()));
+    assert_eq!(
+        (
+            field(row, "summary.steps"),
+            field(row, "summary.tool_calls")
+        ),
+        (Some(&steps.into()), Some(&tools.into())),
+        "{name}"
+    );
+}
+
+#[test]
+fn message_summary_counts_finished_helpers_without_renumbering_progress() {
+    use super::message_traces::field;
+
+    let reviewer = ModelScript::new([
+        charged(script_call("false"), 40, 4),
+        charged(answer("Check failed."), 50, 5),
+    ]);
+    let spans = helper_trace(SPAWN.to_owned(), reviewer, 1);
+    let finished: Vec<_> = spans
+        .iter()
+        .flat_map(|span| span.events.iter())
+        .filter(|event| {
+            event.name == "gateway.progress" && field(event, "kind") == Some(&"finished".into())
+        })
+        .map(|event| field(event, "turns").unwrap())
+        .collect();
+    assert_eq!(finished, [&"2".into()]);
+    assert_activity(&spans, "gateway.message", 4, 2, 132);
+}
+
+#[test]
+fn job_summary_counts_finished_helpers_including_nested_work_only_in_the_job() {
+    let reviewer = ModelScript::new([
+        charged(script_call(SPAWN), 30, 3),
+        charged(script_call("false"), 40, 4),
+        charged(answer("Check failed."), 50, 5),
+        charged(answer("Reviewed."), 60, 6),
+    ]);
+    let spans = helper_trace(format!("{SPAWN} & wait 1"), reviewer, 2);
+    assert_activity(&spans, "gateway.message", 2, 1, 231);
+    assert_activity(&spans, "gateway.job", 4, 2, 198);
+}
+
 #[test]
 fn a_one_shot_conversation_id_reaches_the_helper_and_every_completion() {
     let spans = Messages::of(traced(async {

@@ -3,7 +3,9 @@ use std::{sync::Arc, time::Duration};
 use dekopon_agent::{
     BrokerLeg, ShellRuntime,
     arrival::AnswerBy,
-    prompt::{PromptError, PromptLimits, PromptOutcome, SessionInputs, run_prompt_session},
+    prompt::{
+        HelperStep, PromptError, PromptLimits, PromptOutcome, SessionInputs, run_prompt_session,
+    },
 };
 use dekopon_broker_protocol::{BrokerClient, ClientError, gateway_control::MESSAGE_CAPABILITY};
 use dekopon_core::{Effort, RemoteText};
@@ -397,14 +399,14 @@ impl Children {
                         let options = options
                             .with_effort(attempt.spawn.effort)
                             .with_prompt_cache_key(&attempt.spawn.cache_key);
-                        let save =
-                            |step: dekopon_agent::prompt::HelperStep<'_>| child.checkpoint(step);
+                        let save = |step: HelperStep<'_>| child.checkpoint(step);
                         let observe = |messages: &[_]| child.log.lock().update(messages);
                         let inputs = SessionInputs::new(&attempt.prompt, limits)
                             .observing_checkpoint(&observe)
                             .with_system(instructions.as_deref())
                             .with_skills(&skills)
                             .with_steering(child.as_ref())
+                            .with_progress(Arc::<crate::progress::Tally>::clone(&active.tally))
                             .with_observer(jobs.steps(caller))
                             .with_cancellation(child.as_ref())
                             .with_options(&options)

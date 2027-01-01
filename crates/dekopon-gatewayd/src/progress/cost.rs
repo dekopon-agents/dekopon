@@ -122,19 +122,25 @@ struct Sums {
 
 pub(crate) struct Tally {
     sums: Mutex<Sums>,
-    job: Option<Job>,
+    scope: Scope,
 }
 
-struct Job {
-    parent: Weak<Tally>,
-    footer: Weak<Tally>,
+enum Scope {
+    Message,
+    Job {
+        parent: Weak<Tally>,
+        footer: Weak<Tally>,
+    },
+    Helper {
+        trace: Arc<Tally>,
+    },
 }
 
 impl Default for Tally {
     fn default() -> Self {
         Self {
             sums: Mutex::new("progress.cost", Sums::default()),
-            job: None,
+            scope: Scope::Message,
         }
     }
 }
@@ -146,13 +152,13 @@ impl Tally {
 
     pub(crate) fn job(self: &Arc<Self>) -> Arc<Self> {
         Arc::new(Self {
-            job: Some(Job {
+            scope: Scope::Job {
                 parent: Arc::downgrade(self),
-                footer: self
-                    .job
-                    .as_ref()
-                    .map_or_else(|| Arc::downgrade(self), |job| Weak::clone(&job.footer)),
-            }),
+                footer: match &self.scope {
+                    Scope::Job { footer, .. } => Weak::clone(footer),
+                    Scope::Message | Scope::Helper { .. } => Arc::downgrade(self),
+                },
+            },
             ..Self::default()
         })
     }
@@ -168,7 +174,17 @@ impl Tally {
         activity.cost = spent.dollars();
         activity.incomplete |= spent.unpriced || sums.pending || sums.pending_helpers > 0;
         drop(sums);
-        let starter = self.job.as_ref().and_then(|job| job.parent.upgrade());
+        let starter = match &self.scope {
+            Scope::Job { parent, .. } => parent.upgrade(),
+            Scope::Message => None,
+            Scope::Helper { trace } => {
+                trace.update(|total| {
+                    total.steps = total.steps.saturating_add(activity.steps);
+                    total.tools = total.tools.saturating_add(activity.tools);
+                });
+                None
+            }
+        };
         if let Some(parent) = helper_of.or(starter.as_deref()) {
             let mut parent = parent.sums.lock();
             parent.children = parent.children.and(spent);
@@ -220,11 +236,13 @@ impl Tally {
             let mut sums = self.sums.lock();
             sums.pending_helpers = sums.pending_helpers.saturating_add(1);
         }
-        let footer = self
-            .job
-            .as_ref()
-            .and_then(|job| job.footer.upgrade())
-            .unwrap_or_else(|| Arc::clone(self));
+        let (footer, trace) = match &self.scope {
+            Scope::Message => (Arc::clone(self), self),
+            Scope::Job { footer, .. } => {
+                (footer.upgrade().unwrap_or_else(|| Arc::clone(self)), self)
+            }
+            Scope::Helper { trace } => (Arc::clone(self), trace),
+        };
         {
             let mut sums = footer.sums.lock();
             sums.working = sums.working.saturating_add(1);
@@ -232,7 +250,12 @@ impl Tally {
         Helper {
             footer,
             parent: Arc::clone(self),
-            tally: Arc::default(),
+            tally: Arc::new(Self {
+                scope: Scope::Helper {
+                    trace: Arc::clone(trace),
+                },
+                ..Self::default()
+            }),
         }
     }
 
