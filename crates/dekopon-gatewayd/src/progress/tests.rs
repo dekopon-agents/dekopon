@@ -3542,6 +3542,24 @@ fn a_helper_that_ends_before_its_own_helper_makes_a_floor() {
 }
 
 #[test]
+fn a_nested_helper_finishing_after_its_parent_still_counts_in_the_open_trace() {
+    let message = Arc::new(super::Tally::default());
+    let job = message.job();
+    let outer = job.helper();
+    let nested = outer.tally.helper();
+    nested.tally.update(|activity| {
+        activity.steps = 2;
+        activity.tools = 1;
+    });
+    drop(outer);
+    drop(nested);
+    let activity = job.summary();
+    assert_eq!((activity.steps, activity.tools), (2, 1));
+    let starter = message.summary();
+    assert_eq!((starter.steps, starter.tools), (0, 0));
+}
+
+#[test]
 fn jobs_contribute_usage_only_when_finished() {
     use dekopon_model::inference::AttemptOutcome::Succeeded;
 

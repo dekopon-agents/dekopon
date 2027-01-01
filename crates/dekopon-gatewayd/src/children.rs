@@ -484,6 +484,7 @@ impl Children {
                             .with_system(instructions.as_deref())
                             .with_skills(&skills)
                             .with_steering(child.as_ref())
+                            .with_progress(Arc::<crate::progress::Tally>::clone(&active.tally))
                             .with_observer(jobs.steps(caller))
                             .with_cancellation(child.as_ref())
                             .with_options(&options)
