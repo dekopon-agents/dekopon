@@ -28,7 +28,7 @@ enum Stage {
 }
 
 impl Plan {
-    pub(crate) fn start(note: &ProgressNote) -> Option<Self> {
+    fn start(note: &ProgressNote) -> Option<Self> {
         let steps: Vec<_> = note
             .checklist_titles()?
             .map(|title| Item { title, took: None })
@@ -61,7 +61,7 @@ impl Plan {
         }
     }
 
-    fn note(shown: &mut Option<Self>, note: &ProgressNote) -> bool {
+    pub(super) fn note(shown: &mut Option<Self>, note: &ProgressNote) -> bool {
         if let Some(plan) = shown {
             return plan.advance(note);
         }
@@ -103,7 +103,7 @@ impl Plan {
         ))
     }
 
-    pub(crate) fn advance(&mut self, note: &ProgressNote) -> bool {
+    fn advance(&mut self, note: &ProgressNote) -> bool {
         let Some(next) = note.checklist() else {
             return false;
         };
@@ -159,13 +159,6 @@ impl Plan {
         };
     }
 
-    pub(super) fn current(&self) -> usize {
-        match self.stage {
-            Stage::Running(index) | Stage::DoneEarly(index) | Stage::Stopped(index) => index,
-            Stage::Complete => self.steps.len() - 1,
-        }
-    }
-
     pub(crate) fn is_complete(&self) -> bool {
         match self.stage {
             Stage::Complete => true,
@@ -211,19 +204,23 @@ impl Plan {
     }
 
     pub(super) fn block(&self, block_id: &str) -> Value {
-        let tasks: Vec<_> = self
-            .tasks()
-            .enumerate()
-            .map(|(index, (step, status))| {
-                json!({
-                    "task_id": (index + 1).to_string(),
-                    "title": step,
-                    "status": status,
-                })
-            })
-            .collect();
-        json!({"type": "plan", "block_id": block_id, "title": self.title(), "tasks": tasks})
+        block(self.title(), block_id, &self.tasks().collect::<Vec<_>>())
     }
+}
+
+pub(super) fn block(title: &str, block_id: &str, tasks: &[(String, &str)]) -> Value {
+    let tasks: Vec<_> = tasks
+        .iter()
+        .enumerate()
+        .map(|(index, (step, status))| {
+            json!({
+                "task_id": (index + 1).to_string(),
+                "title": step,
+                "status": status,
+            })
+        })
+        .collect();
+    json!({"type": "plan", "block_id": block_id, "title": title, "tasks": tasks})
 }
 
 #[cfg(test)]
@@ -262,7 +259,7 @@ mod tests {
         ]);
         assert_eq!(plan.block("id")["tasks"], tasks);
         assert_eq!(
-            steps.card(0, Phase::Finished).block("title", "id")["tasks"],
+            steps.card(Phase::Finished).blocks("title", "id")[0]["tasks"],
             tasks
         );
         assert_eq!(
@@ -336,7 +333,7 @@ mod tests {
                         "{heading}\ncomplete: Read · 7s\n{status}: Compare · 13s\n{status}: Write"
                     )
                 );
-                assert_eq!(steps.card(0, phase).block("title", "id")["tasks"], tasks);
+                assert_eq!(steps.card(phase).blocks("title", "id")[0]["tasks"], tasks);
                 tokio::time::advance(Duration::from_secs(60)).await;
             }
         }

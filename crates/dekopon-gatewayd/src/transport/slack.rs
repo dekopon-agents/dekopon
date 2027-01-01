@@ -2996,7 +2996,7 @@ impl SlackReplier {
             .map(|_| ())
     }
 
-    // Slack recommends a new block_id on edits, but that collapses the plan and open step details on desktop.
+    // Slack recommends a new block_id on edits, but that collapses the plan on desktop.
     pub(crate) fn next_plan_block_id(&self) -> PlanBlockId {
         PlanBlockId(self.cards_drawn.fetch_add(1, Ordering::Relaxed))
     }
@@ -3061,17 +3061,17 @@ impl SlackReplier {
         else {
             return Err(TransportError::Misaddressed);
         };
-        let blocks = vec![match text {
-            ProgressText::Line(line) => markdown_block(line),
+        let blocks = match text {
+            ProgressText::Line(line) => vec![markdown_block(line)],
             ProgressText::Plan { plan, block_id, .. } => {
-                plan.block(&block_id.for_message(message_ts))
+                vec![plan.block(&block_id.for_message(message_ts))]
             }
             ProgressText::Card {
                 card,
                 title,
                 block_id,
-            } => card.block(title, &block_id.for_message(message_ts)),
-        }];
+            } => card.blocks(title, &block_id.for_message(message_ts)),
+        };
         let shown = notification_text(text.as_str());
         Ok(json!({
             "channel": channel_id,

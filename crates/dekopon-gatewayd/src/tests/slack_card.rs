@@ -114,12 +114,16 @@ impl Job {
         self.sink.emit(ProgressEvent::StepFinished { outcome });
     }
 
-    fn quick_step(&self, number: usize) {
+    fn numbered(&self, number: usize) {
         self.sink.emit(ProgressEvent::StepStarted {
             remark: None,
             doing: Some(ProgressNote::working(&format!("Step {number}"))),
             command: None,
         });
+    }
+
+    fn quick_step(&self, number: usize) {
+        self.numbered(number);
         self.end(StepOutcome::Finished);
     }
 
@@ -154,7 +158,6 @@ fn plan(body: &Value) -> &Value {
 }
 
 fn block_id(body: &Value) -> &str {
-    assert_eq!(body["blocks"].as_array().map(Vec::len), Some(1));
     let block = &body["blocks"][0];
     assert_eq!(block["type"], "plan");
     let id = block["block_id"].as_str().expect("a plan has a block id");
@@ -172,6 +175,7 @@ fn rows(body: &Value) -> Vec<(String, String)> {
         .expect("a card has rows")
         .iter()
         .map(|task| {
+            assert!(task.get("details").is_none(), "{task}");
             let text = |key: &str| task[key].as_str().expect("a row has text").to_owned();
             (text("title"), text("status"))
         })
@@ -182,17 +186,24 @@ fn row(title: &str, status: &str) -> (String, String) {
     (title.to_owned(), status.to_owned())
 }
 
-fn listed(body: &Value, item: usize) -> String {
-    plan(body)["tasks"][item]["details"]["elements"][0]["elements"][0]["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned()
+fn failures(body: &Value, expected: &str) {
+    let blocks = body["blocks"].as_array().unwrap();
+    if expected.is_empty() {
+        assert_eq!(blocks.len(), 1, "{body}");
+    } else {
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[1],
+            json!({
+                "type": "section", "expand": true,
+                "text": {"type": "plain_text", "text": expected},
+            })
+        );
+    }
 }
 
-fn quick_rows(numbers: std::ops::RangeInclusive<usize>) -> Vec<(String, String)> {
-    numbers
-        .map(|number| row(&format!("Step {number} is working on it"), "complete"))
-        .collect()
+fn quick_row(number: usize) -> [(String, String); 1] {
+    [row(&format!("Step {number} is working on it"), "complete")]
 }
 
 fn last(slack: &ScriptedSlack, method: &str) -> Value {
@@ -200,37 +211,105 @@ fn last(slack: &ScriptedSlack, method: &str) -> Value {
 }
 
 #[tokio::test]
-async fn a_job_leaves_one_card_of_ticked_steps_above_a_separate_answer() {
+async fn two_hundred_live_steps_edit_one_card_and_keep_every_step_in_the_trace() {
+    live_steps(200, &[]).await;
+}
+
+#[tokio::test]
+async fn timeouts_and_refusals_stay_in_every_later_edit_and_the_summary() {
+    live_steps(
+        9,
+        &[
+            (3, StepOutcome::TimedOut, "timed out"),
+            (7, StepOutcome::Refused, "refused"),
+        ],
+    )
+    .await;
+}
+
+async fn live_steps(total: usize, failed: &[(usize, StepOutcome, &str)]) {
+    let (capture, _guard) = capture_spans();
     let slack = taken();
     let job = Job::start(&slack);
-    let words = ["Reading the pull request", "Listing the files", "Searching"];
-    for (step, words) in words.into_iter().enumerate() {
-        job.begin(words).await;
-        settle().await;
+    let rendered = [
+        ("message", "gateway.progress.rendered"),
+        ("primitive", "card"),
+        ("outcome", "ok"),
+    ];
+    for number in 1..=total {
+        job.numbered(number);
         pass(Duration::from_secs(4)).await;
-        slack.reached("chat.update", step).await;
-        settle().await;
-        job.end(StepOutcome::Finished);
+        wait_for_events(&capture, &rendered, number).await;
+        job.end(
+            failed
+                .iter()
+                .find(|(step, ..)| *step == number)
+                .map_or(StepOutcome::Finished, |(_, outcome, _)| *outcome),
+        );
     }
     job.answer().await;
-
+    for kind in ["step_started", "step_finished"] {
+        assert_eq!(
+            capture
+                .events_where("dekopon_gatewayd", &[("kind", kind)])
+                .len(),
+            total
+        );
+    }
     let posts = slack.of("chat.postMessage");
     assert_eq!(posts.len(), 2, "{posts:?}");
-    assert_eq!(rows(&posts[0]), [row(words[0], "in_progress")]);
-    assert!(title(&posts[0]).starts_with("Reading the pull request · step 1 · "));
-    assert_eq!(posts[0]["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(posts[1]["text"], ANSWER);
     assert_eq!(posts[1]["thread_ts"], posts[0]["thread_ts"]);
-    let edits = slack.of("chat.update");
-    let end = edits.last().expect("the card was edited");
-    assert_eq!(rows(end), words.map(|words| row(words, "complete")));
-    assert!(title(end).starts_with("3 steps · "), "{end}");
-    assert_eq!(end["blocks"].as_array().map(Vec::len), Some(1));
     assert!(slack.of("chat.delete").is_empty());
-    assert!(edits.len() >= 3);
+    let edits = slack.of("chat.update");
+    assert_eq!(edits.len(), total);
+    let expected = |through| {
+        failed
+            .iter()
+            .filter(|(step, ..)| *step <= through)
+            .map(|(step, _, why)| format!("✗ Step {step} is working on it · step {step} · {why}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let (end, live) = edits.split_last().unwrap();
+    for (index, body) in std::iter::once(&posts[0]).chain(live).enumerate() {
+        let step = index + 1;
+        let words = format!("Step {step} is working on it");
+        assert!(
+            title(body).starts_with(&format!("{words} · step {step} · ")),
+            "{body}"
+        );
+        assert_eq!(rows(body), [row(&words, "in_progress")]);
+        failures(body, &expected(index));
+    }
+    assert_eq!(rows(end), quick_row(total));
+    assert!(
+        title(end).starts_with(&format!("{total} steps · ")),
+        "{end}"
+    );
+    failures(end, &expected(total));
     for edit in &edits {
         assert_eq!(block_id(edit), block_id(&posts[0]));
+        assert_eq!(edit["ts"], "1700000000.000100");
     }
+}
+
+#[tokio::test]
+async fn only_the_ten_newest_failures_stay_on_the_card() {
+    let slack = taken();
+    let job = Job::start(&slack);
+    for step in 1..=12 {
+        job.numbered(step);
+        job.end(StepOutcome::Refused);
+    }
+    job.answer().await;
+    let mut expected = "2 earlier failed steps".to_owned();
+    for step in 3..=12 {
+        expected.push_str(&format!(
+            "\n✗ Step {step} is working on it · step {step} · refused"
+        ));
+    }
+    failures(&slack.thread()[0], &expected);
 }
 
 #[tokio::test]
@@ -301,64 +380,6 @@ async fn the_agent_status_stays_on_beside_the_card_until_the_answer() {
         rows(&last(&slack, "chat.update")),
         [row("Reading", "complete")]
     );
-}
-
-#[tokio::test]
-async fn a_card_holds_fifty_steps_and_the_next_opens_a_second() {
-    for (steps, cards) in [(1, 1), (40, 1), (50, 1), (51, 2), (200, 4)] {
-        let slack = taken();
-        let job = Job::start(&slack);
-        for number in 1..=steps {
-            job.quick_step(number);
-        }
-        job.answer().await;
-        let posts = slack.of("chat.postMessage");
-        assert_eq!(posts.len(), cards + 1, "{steps} steps");
-        let shown: Vec<_> = posts[..cards].iter().flat_map(rows).collect();
-        let edits = slack.of("chat.update");
-        assert!(edits.is_empty(), "every step was over at the first post");
-        assert_eq!(shown, quick_rows(1..=steps));
-        for (index, card) in posts[..cards - 1].iter().enumerate() {
-            let expected = format!("Steps {} to {}", index * 50 + 1, index * 50 + 50);
-            assert_eq!(title(card), expected);
-        }
-        let count = if steps == 1 { "1 step" } else { "steps" };
-        assert!(title(&posts[cards - 1]).contains(count));
-    }
-}
-
-#[tokio::test]
-async fn the_first_card_is_closed_when_a_running_job_opens_its_second() {
-    let slack = taken();
-    let job = Job::start(&slack);
-    for number in 1..=50 {
-        job.quick_step(number);
-    }
-    slack.reached("chat.postMessage", 1).await;
-    settle().await;
-    job.quick_step(51);
-    settle().await;
-    pass(Duration::from_secs(4)).await;
-    slack.reached("chat.update", 1).await;
-    slack.reached("chat.postMessage", 2).await;
-    settle().await;
-    let first = slack.of("chat.update").remove(0);
-    assert_eq!(first["ts"], "1700000000.000100");
-    assert_eq!(title(&first), "Steps 1 to 50");
-    assert_eq!(rows(&first), quick_rows(1..=50));
-    assert_eq!(first["blocks"].as_array().map(Vec::len), Some(1));
-    job.answer().await;
-    let edits = slack.of("chat.update");
-    assert_eq!(edits.len(), 2);
-    let end = &edits[1];
-    let posts = slack.of("chat.postMessage");
-    assert_eq!(posts.len(), 3);
-    assert_ne!(block_id(&posts[0]), block_id(&posts[1]));
-    assert_eq!(block_id(&first), block_id(&posts[0]));
-    assert_eq!(block_id(end), block_id(&posts[1]));
-    assert_eq!(end["ts"], "1700000000.000101");
-    assert_eq!(rows(end), quick_rows(51..=51));
-    assert!(title(end).starts_with("51 steps · "));
 }
 
 #[tokio::test]
@@ -437,7 +458,7 @@ async fn eight_busy_jobs_share_one_minutes_edits_and_two_keep_the_shortest_wait(
 }
 
 #[tokio::test]
-async fn a_throttled_card_waits_and_then_shows_every_step_it_missed() {
+async fn a_throttled_card_catches_up_to_the_current_step_and_every_failure() {
     let slack = ScriptedSlack::start(|method, nth| match (method, nth) {
         ("chat.update", 1) => Reply::Throttled,
         _ => Reply::Taken,
@@ -450,15 +471,31 @@ async fn a_throttled_card_waits_and_then_shows_every_step_it_missed() {
     pass(Duration::from_secs(4)).await;
     slack.reached("chat.update", 1).await;
     settle().await;
-    for number in 3..=6 {
-        job.quick_step(number);
+    for (number, outcome) in [
+        (3, StepOutcome::TimedOut),
+        (4, StepOutcome::Finished),
+        (5, StepOutcome::Refused),
+    ] {
+        job.numbered(number);
+        job.end(outcome);
         pass(Duration::from_secs(5)).await;
         settle().await;
     }
+    job.numbered(6);
     assert_eq!(slack.of("chat.update").len(), 1, "the card waits it out");
     pass(PAUSE).await;
     slack.reached("chat.update", 2).await;
-    assert_eq!(rows(&last(&slack, "chat.update")), quick_rows(1..=6));
+    let caught_up = last(&slack, "chat.update");
+    assert!(title(&caught_up).starts_with("Step 6 is working on it · step 6 · "));
+    assert_eq!(
+        rows(&caught_up),
+        [row("Step 6 is working on it", "in_progress")]
+    );
+    failures(
+        &caught_up,
+        "✗ Step 3 is working on it · step 3 · timed out\n✗ Step 5 is working on it · step 5 · refused",
+    );
+    job.end(StepOutcome::Finished);
     let posts = slack.of("chat.postMessage");
     for edit in slack.of("chat.update") {
         assert_eq!(block_id(&edit), block_id(&posts[0]));
@@ -504,7 +541,8 @@ async fn a_throttled_post_is_tried_again_but_one_that_may_have_landed_is_not() {
         assert_eq!(sent.len(), posts, "{sent:?}");
         assert_eq!(sent[posts - 1]["text"], ANSWER);
         if posts == 3 {
-            assert_eq!(rows(&sent[1]), quick_rows(1..=2));
+            assert_eq!(block_id(&sent[0]), block_id(&sent[1]));
+            assert_eq!(rows(&sent[1]), quick_row(2));
         }
     }
 }
@@ -517,11 +555,9 @@ async fn wait_out(slack: &ScriptedSlack, method: &str, calls: usize) {
 
 #[tokio::test]
 async fn a_card_slack_is_throttling_when_the_job_ends_still_lands_above_the_answer() {
-    for (steps, throttled, noticed_first) in
-        [(2, 1, true), (2, 1, false), (51, 1, false), (51, 2, false)]
-    {
-        let slack = ScriptedSlack::start(move |method, nth| match method {
-            "chat.postMessage" if nth == throttled => Reply::Throttled,
+    for (steps, noticed_first) in [(2, true), (2, false), (51, false)] {
+        let slack = ScriptedSlack::start(|method, nth| match (method, nth) {
+            ("chat.postMessage", 1) => Reply::Throttled,
             _ => Reply::Taken,
         });
         let job = Job::start(&slack);
@@ -534,17 +570,18 @@ async fn a_card_slack_is_throttling_when_the_job_ends_still_lands_above_the_answ
             pass(Duration::from_secs(5)).await;
         }
         let answering = tokio::spawn(job.answer());
-        slack.reached("chat.postMessage", throttled).await;
+        slack.reached("chat.postMessage", 1).await;
         settle().await;
         assert_eq!(
             slack.of("chat.postMessage").len(),
-            throttled,
+            1,
             "nothing is sent into the pause"
         );
-        wait_out(&slack, "chat.postMessage", throttled).await;
+        wait_out(&slack, "chat.postMessage", 1).await;
         answering.await.expect("the job is answered");
         let mut posts = slack.of("chat.postMessage");
-        posts.remove(throttled - 1);
+        assert_eq!(block_id(&posts[0]), block_id(&posts[1]));
+        posts.remove(0);
         let clock = title(&posts[posts.len() - 2]).rsplit(" · ").next();
         let seconds = clock.and_then(|clock| clock.strip_suffix('s')?.parse::<u64>().ok());
         assert!(
@@ -552,41 +589,10 @@ async fn a_card_slack_is_throttling_when_the_job_ends_still_lands_above_the_answ
             "Slack's wait is no part of the job's time: {clock:?}"
         );
         assert_eq!(posts.pop().expect("an answer")["text"], ANSWER);
-        let shown: Vec<_> = posts.iter().flat_map(rows).collect();
-        assert_eq!(
-            shown,
-            quick_rows(1..=steps),
-            "{steps} steps, post {throttled} throttled"
-        );
+        assert_eq!(posts.len(), 1);
+        assert_eq!(rows(&posts[0]), quick_row(steps));
         assert!(slack.of("chat.update").is_empty());
     }
-}
-
-#[tokio::test]
-async fn a_running_jobs_throttled_second_card_still_lands_above_the_answer() {
-    let slack = ScriptedSlack::start(|method, nth| match (method, nth) {
-        ("chat.postMessage", 2) => Reply::Throttled,
-        _ => Reply::Taken,
-    });
-    let job = Job::start(&slack);
-    for number in 1..=50 {
-        job.quick_step(number);
-    }
-    slack.reached("chat.postMessage", 1).await;
-    settle().await;
-    job.quick_step(51);
-    settle().await;
-    pass(Duration::from_secs(4)).await;
-    slack.reached("chat.postMessage", 2).await;
-    settle().await;
-    let answering = tokio::spawn(job.answer());
-    wait_out(&slack, "chat.postMessage", 2).await;
-    answering.await.expect("the job is answered");
-    let posts = slack.of("chat.postMessage");
-    assert_eq!(posts.len(), 4, "{posts:?}");
-    assert_eq!(rows(&posts[2]), quick_rows(51..=51));
-    assert!(title(&posts[2]).starts_with("51 steps · "));
-    assert_eq!(posts[3]["text"], ANSWER);
 }
 
 #[tokio::test]
@@ -639,7 +645,7 @@ async fn a_stop_while_slack_holds_the_card_back_still_ends_the_answer() {
     wait_out(&slack, "chat.postMessage", 1).await;
     answering.await.expect("the turn ends");
     let posts = slack.of("chat.postMessage");
-    assert_eq!(rows(&posts[1]), quick_rows(1..=1), "the card still lands");
+    assert_eq!(rows(&posts[1]), quick_row(1), "the card still lands");
     assert!(posts.iter().all(|post| post["text"] != ANSWER), "{posts:?}");
 }
 
@@ -657,7 +663,7 @@ async fn a_card_goes_where_its_answer_goes_when_the_answer_has_no_thread() {
     job.quick_step(1);
     job.answer().await;
     let posts = slack.of("chat.postMessage");
-    assert_eq!(rows(&posts[0]), quick_rows(1..=1));
+    assert_eq!(rows(&posts[0]), quick_row(1));
     assert_eq!(posts[1]["text"], ANSWER);
     for post in posts {
         assert!(post.get("thread_ts").is_none(), "{post}");
@@ -670,29 +676,39 @@ async fn a_steps_words_never_pass_eighty_characters_whoever_gave_them() {
     let job = Job::start(&slack);
     let long = "x".repeat(81);
     job.begin(&"y".repeat(80)).await;
+    slack.reached("chat.postMessage", 1).await;
+    settle().await;
+    assert_eq!(
+        rows(&last(&slack, "chat.postMessage")),
+        [row(&"y".repeat(80), "in_progress")]
+    );
     job.end(StepOutcome::Finished);
     job.begin(&long).await;
+    pass(Duration::from_secs(4)).await;
+    slack.reached("chat.update", 1).await;
+    let cut = format!("{}…", "x".repeat(79));
+    assert_eq!(
+        rows(&last(&slack, "chat.update")),
+        [row(&cut, "in_progress")]
+    );
     job.end(StepOutcome::Finished);
     job.begin("Reading").await;
     job.note(&long).await;
     job.end(StepOutcome::Finished);
     job.answer().await;
-    let posts = slack.of("chat.postMessage");
-    let card = slack.of("chat.update").pop().unwrap_or(posts[0].clone());
-    let cut = format!("{}…", "x".repeat(79));
-    assert_eq!(
-        rows(&card),
-        [
-            row(&"y".repeat(80), "complete"),
-            row(&cut, "complete"),
-            row(&cut, "complete"),
-        ]
-    );
+    assert_eq!(rows(&last(&slack, "chat.update")), [row(&cut, "complete")]);
 }
 
 #[tokio::test]
-async fn stopping_a_job_ticks_what_finished_and_marks_the_step_it_cut_short() {
-    for noticed_before_the_turn_ends in [true, false] {
+async fn stop_and_restart_list_the_step_they_cut_short_once() {
+    let stop = CancelSource::User {
+        via: CancelVia::NativeStop,
+    };
+    for (source, reason, noticed_before_the_turn_ends) in [
+        (stop, "Stopped", true),
+        (stop, "Stopped", false),
+        (CancelSource::Restart, "Interrupted by restart", false),
+    ] {
         let slack = taken();
         let mut job = Job::start(&slack);
         job.begin("Reading").await;
@@ -700,21 +716,16 @@ async fn stopping_a_job_ticks_what_finished_and_marks_the_step_it_cut_short() {
         job.begin("Searching").await;
         slack.reached("chat.postMessage", 1).await;
         settle().await;
-        assert!(job.cancellation.cancel(CancelSource::User {
-            via: CancelVia::NativeStop
-        }));
+        assert!(job.cancellation.cancel(source));
         if noticed_before_the_turn_ends {
             slack.reached("chat.postMessage", 2).await;
         }
         job.policy.terminal(Terminal::Silent).await;
         let end = last(&slack, "chat.update");
-        assert_eq!(
-            rows(&end),
-            [row("Reading", "complete"), row("Searching", "error")]
-        );
+        assert_eq!(rows(&end), [row("Searching", "error")]);
+        failures(&end, "✗ Searching · step 2 · stopped");
         assert_eq!(block_id(&end), block_id(&slack.of("chat.postMessage")[0]));
-        assert!(title(&end).starts_with("Stopped at step 2 · "));
-        assert!(!title(&end).contains("restart"));
+        assert!(title(&end).starts_with(&format!("{reason} at step 2 · ")));
         assert_eq!(slack.of("chat.update").len(), 1);
         assert!(slack.of("chat.delete").is_empty());
     }
@@ -722,11 +733,23 @@ async fn stopping_a_job_ticks_what_finished_and_marks_the_step_it_cut_short() {
 
 #[tokio::test]
 async fn a_failed_command_is_ticked_and_only_a_step_cut_short_is_red() {
-    for (outcome, status) in [
-        (StepOutcome::Finished, "complete"),
-        (StepOutcome::Stopped, "error"),
-        (StepOutcome::TimedOut, "error"),
-        (StepOutcome::Refused, "error"),
+    for (outcome, status, failure) in [
+        (StepOutcome::Finished, "complete", ""),
+        (
+            StepOutcome::Stopped,
+            "error",
+            "✗ Reading · step 1 · stopped",
+        ),
+        (
+            StepOutcome::TimedOut,
+            "error",
+            "✗ Reading · step 1 · timed out",
+        ),
+        (
+            StepOutcome::Refused,
+            "error",
+            "✗ Reading · step 1 · refused",
+        ),
     ] {
         let slack = taken();
         let mut job = Job::start(&slack);
@@ -737,6 +760,7 @@ async fn a_failed_command_is_ticked_and_only_a_step_cut_short_is_red() {
         let posts = slack.of("chat.postMessage");
         let card = slack.of("chat.update").pop().unwrap_or(posts[0].clone());
         assert_eq!(rows(&card), [row("Reading", status)]);
+        failures(&card, failure);
         assert!(title(&card).starts_with("Stopped at step 1 · "));
     }
 }
@@ -751,6 +775,12 @@ async fn a_step_without_words_is_named_by_its_first_command_and_a_note_renames_i
         command: StepCommand::of("rg total"),
     });
     job.end(StepOutcome::Finished);
+    slack.reached("chat.postMessage", 1).await;
+    settle().await;
+    assert_eq!(
+        rows(&last(&slack, "chat.postMessage")),
+        [row("Running a script", "complete")]
+    );
     job.sink.emit(ProgressEvent::StepStarted {
         remark: None,
         doing: None,
@@ -764,20 +794,20 @@ async fn a_step_without_words_is_named_by_its_first_command_and_a_note_renames_i
         }
     }
     job.end(StepOutcome::Finished);
+    pass(Duration::from_secs(4)).await;
+    slack.reached("chat.update", 1).await;
+    assert_eq!(
+        rows(&last(&slack, "chat.update")),
+        [row("Running rg", "complete")]
+    );
     job.begin("Reading").await;
     job.note("Reading the second file").await;
     job.end(StepOutcome::Finished);
     job.note("No step is running").await;
     job.answer().await;
-    let posts = slack.of("chat.postMessage");
-    let card = slack.of("chat.update").pop().unwrap_or(posts[0].clone());
     assert_eq!(
-        rows(&card),
-        [
-            row("Running a script", "complete"),
-            row("Running rg", "complete"),
-            row("Reading the second file", "complete"),
-        ]
+        rows(&last(&slack, "chat.update")),
+        [row("Reading the second file", "complete")]
     );
 }
 
@@ -801,19 +831,20 @@ async fn a_card_set_to_commands_shows_each_one_with_its_time_and_a_note_renames_
     job.note("Reading the second file").await;
     pass(Duration::from_secs(4)).await;
     job.end(StepOutcome::Finished);
-    job.run("rg total app\nrg sum app");
     slack.reached("chat.update", 1).await;
+    settle().await;
+    assert_eq!(
+        rows(&last(&slack, "chat.update")),
+        [row("gh pr view 12 · 4s", "complete")]
+    );
+    job.run("rg total app\nrg sum app");
+    pass(Duration::from_secs(4)).await;
+    slack.reached("chat.update", 2).await;
     settle().await;
     let live = last(&slack, "chat.update");
     let running = "rg total app +1 line";
     assert!(title(&live).starts_with(&format!("{running} · step 2 · ")));
-    assert_eq!(
-        rows(&live),
-        [
-            row("gh pr view 12 · 4s", "complete"),
-            row(running, "in_progress")
-        ]
-    );
+    assert_eq!(rows(&live), [row(running, "in_progress")]);
     job.note("plan: Read | Compare").await;
     job.end(StepOutcome::Finished);
     job.policy.seal();
@@ -821,10 +852,6 @@ async fn a_card_set_to_commands_shows_each_one_with_its_time_and_a_note_renames_
     job.answer().await;
     let end = last(&slack, "chat.update");
     assert_eq!(rows(&end)[0].0, "Read · 0s");
-    assert_eq!(
-        listed(&end, 0),
-        format!("✓ gh pr view 12 · 4s\n✓ {running} · 0s")
-    );
 }
 
 #[tokio::test]
@@ -846,11 +873,16 @@ async fn a_command_that_holds_a_mention_notifies_nobody_and_a_long_one_is_cut() 
         let text = body["text"].as_str().unwrap();
         assert!(text.starts_with("echo '&lt;@U123&gt; &lt;!channel&gt;' &amp;&amp; true"));
     }
-    job.end(StepOutcome::Finished);
+    job.end(StepOutcome::Refused);
     job.run(&"x".repeat(400));
+    job.end(StepOutcome::Finished);
     job.answer().await;
     let end = last(&slack, "chat.update");
-    assert_eq!(rows(&end)[1].0, format!("{}…", "x".repeat(149)));
+    assert_eq!(
+        rows(&end),
+        [row(&format!("{}… · 0s", "x".repeat(149)), "complete")]
+    );
+    failures(&end, &format!("✗ {command} · step 1 · refused"));
 }
 
 #[tokio::test]
@@ -862,7 +894,10 @@ async fn a_checklist_and_its_steps_share_one_card() {
     job.note("plan: Read | Compare").await;
     job.end(StepOutcome::Finished);
     job.begin("Opening it").await;
-    job.end(StepOutcome::Finished);
+    job.end(StepOutcome::Refused);
+    for number in 3..60 {
+        job.quick_step(number);
+    }
     job.begin("Comparing both").await;
     job.note("plan: 2").await;
     settle().await;
@@ -873,9 +908,8 @@ async fn a_checklist_and_its_steps_share_one_card() {
         rows(&live),
         [row("Read · 0s", "complete"), row("Compare", "in_progress")]
     );
-    assert!(title(&live).starts_with("Comparing both · step 3 · "));
-    assert_eq!(listed(&live, 0), "✓ Finding the file\n✓ Opening it");
-    assert_eq!(listed(&live, 1), "◌ Comparing both");
+    assert!(title(&live).starts_with("Comparing both · step 60 · "));
+    failures(&live, "✗ Opening it · step 2 · refused");
     job.note("plan: done").await;
     job.end(StepOutcome::Finished);
     job.answer().await;
@@ -887,32 +921,13 @@ async fn a_checklist_and_its_steps_share_one_card() {
             row("Compare · 4s", "complete")
         ]
     );
-    assert!(title(&end).starts_with("Plan complete · 3 steps · "));
-    assert_eq!(listed(&end, 1), "✓ Comparing both");
+    assert!(title(&end).starts_with("Plan complete · 60 steps · "));
+    failures(&end, "✗ Opening it · step 2 · refused");
     assert_eq!(
         slack.of("chat.postMessage").len(),
         2,
         "one card, one answer"
     );
-}
-
-#[tokio::test]
-async fn a_long_list_under_one_item_leaves_out_its_oldest_steps_and_says_so() {
-    let slack = taken();
-    let job = Job::start(&slack);
-    job.note("plan: Read | Compare").await;
-    for number in 1..=600 {
-        job.quick_step(number);
-    }
-    job.answer().await;
-    let posts = slack.of("chat.postMessage");
-    let card = slack.of("chat.update").pop().unwrap_or(posts[0].clone());
-    let list = listed(&card, 0);
-    assert!(list.chars().count() < 12_000);
-    let kept = list.lines().count() - 1;
-    assert!(list.starts_with(&format!("{} earlier steps not shown\n", 600 - kept)));
-    assert!(list.ends_with("✓ Step 600 is working on it"));
-    assert_eq!(posts.len(), 2, "a checklist never opens a second card");
 }
 
 #[tokio::test]
@@ -1074,7 +1089,7 @@ async fn a_shared_card_always_asks_for_words_and_draws_the_chosen_detail() {
         );
         let (broker, _requests) = stub_broker(directory.path(), vec![listing]).await;
         let steps = [
-            ("Searching the code", "printf found"),
+            ("Searching the code", "false"),
             ("Thinking it over", "# no command"),
         ];
         let calls = steps.map(|(doing, command)| {
@@ -1122,17 +1137,14 @@ async fn a_shared_card_always_asks_for_words_and_draws_the_chosen_detail() {
         );
         if shown {
             let shown = slack.of("chat.update").pop().unwrap_or(posts[0].clone());
-            let shown = rows(&shown);
-            let shown: Vec<_> = shown
-                .iter()
-                .map(|(title, state)| (title.split(" · ").next().unwrap(), state.as_str()))
-                .collect();
-            let titles = if detail == ProgressDetail::Plain {
-                ["Searching the code", "Thinking it over"]
+            assert!(model.prompt(1).last().unwrap().1.contains("[exit code: 1]"));
+            failures(&shown, "");
+            let latest = if detail == ProgressDetail::Plain {
+                "Thinking it over"
             } else {
-                ["printf found", "Running a script"]
+                "Running a script"
             };
-            assert_eq!(shown, titles.map(|title| (title, "complete")));
+            assert_eq!(rows(&shown), [row(latest, "complete")]);
         }
     }
 }
@@ -1174,7 +1186,7 @@ async fn a_direct_message_gets_its_card_beside_its_answer() {
     assert_eq!(model.requests(), 2);
     let edits = slack.of("chat.update");
     let card = edits.last().unwrap_or(&posts[0]);
-    assert_eq!(rows(card).len(), 3);
+    assert_eq!(rows(card).len(), 1);
     assert!(title(card).starts_with("3 steps · "), "{card}");
     let footer = posts[1]["blocks"][1]["elements"][0]["text"]
         .as_str()
@@ -1537,13 +1549,13 @@ async fn followed_card_activity(working: WorkingReaction) {
     assert_eq!(slack.of("reactions.remove"), expected);
     let posts = slack.of("chat.postMessage");
     assert_eq!(posts.len(), 2);
-    assert_eq!(rows(&posts[0])[0], row("Reading", "complete"));
-    assert_eq!(rows(&posts[0])[1].0, "Comparing");
+    assert_eq!(rows(&posts[0]).len(), 1);
+    assert_eq!(rows(&posts[0])[0].0, "Comparing");
     assert_eq!(posts[1]["text"], ANSWER);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_followed_note_shows_prior_steps_and_the_card_disappears_on_decline() {
+async fn a_followed_note_shows_the_latest_step_and_the_card_disappears_on_decline() {
     for (kind, detail, notes, reply) in [
         (
             ConversationKind::Thread,
@@ -1634,13 +1646,11 @@ async fn a_followed_note_shows_prior_steps_and_the_card_disappears_on_decline() 
         assert_eq!(shown[1]["text"], reply);
         if notes.len() == 2 {
             assert_eq!(rows(&live), [row("A", "in_progress"), row("B", "pending")]);
-            assert!(listed(&live, 0).contains("✓ Reading"));
             assert_eq!(rows(&shown[0])[0].1, "complete");
-            assert!(listed(&shown[0], 1).contains("chat-progress"));
         } else {
-            assert_eq!(rows(&live)[0], row("Reading", "complete"));
-            assert_eq!(rows(&live)[1].0, "Comparing");
-            assert_eq!(rows(&shown[0])[1], row("Comparing", "complete"));
+            assert_eq!(rows(&live).len(), 1);
+            assert_eq!(rows(&live)[0].0, "Comparing");
+            assert_eq!(rows(&shown[0]), [row("Comparing", "complete")]);
         }
     }
 }
@@ -1948,10 +1958,7 @@ async fn the_waiting_card_shows_the_completed_remark_only_beside_its_step_and_on
             assert!(edits.iter().all(|edit| edit["ts"] == "1700000000.000100"));
             let end = edits.last().unwrap();
             assert!(title(end).starts_with("2 steps · "));
-            assert_eq!(
-                rows(end),
-                [row(REBUILD, "complete"), row("Checking again", "complete")]
-            );
+            assert_eq!(rows(end), [row("Checking again", "complete")]);
         }
     }
 }
