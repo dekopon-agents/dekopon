@@ -115,7 +115,8 @@ async fn a_forgotten_record_never_replays_again_even_after_a_restart() {
                 assert!(!text.contains(detail), "retained {detail}");
             }
             assert!(text.contains(KEPT));
-            assert!(text.contains("record find results are not kept"));
+            assert!(text.contains("This script used record find"));
+            assert!(!text.contains("records mention a term."));
         }
         let messages: Vec<Value> = serde_json::from_str(&next).unwrap();
         let mut arguments = Vec::new();
@@ -354,7 +355,7 @@ async fn record_numbers_must_be_found_again_in_each_turn_and_after_a_removal() {
     let kept = request(&model, 7);
     assert!(!kept.contains("FRIDAY deploy"));
     assert!(!kept.contains("record read 1 native"));
-    assert_eq!(kept.matches("record find results are not kept").count(), 2);
+    assert_eq!(kept.matches("This script used record find").count(), 2);
     assert!(kept.contains(KEPT) && !kept.contains(DECISION), "{kept}");
     let tools = model.tools.lock();
     let mut guidance = tools.iter().map(|request| {

@@ -2337,7 +2337,7 @@ where
                     },
                 );
                 record.script_starts(call);
-                let records = memory_tools.as_ref().map(|memory| record.script_records(memory));
+                let records = memory_tools.as_ref().map(|memory| record.script_records(memory, &call.id));
                 let command = records.as_ref().map(crate::memory_tools::ScriptRecords::command);
                 let mut outcome = runtime.run_script_with_records(&script, arguments.participant.as_deref(), command);
                 let output_kind = records.map_or(crate::memory_tools::Output::Ordinary, |records| records.output());

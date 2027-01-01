@@ -119,6 +119,8 @@ pub enum Tool {
 }
 
 // Search terms and results can both copy facts into a turn that outlives the forgotten record.
+pub(crate) const SEARCH_ARGUMENTS: &str = "{}";
+const SEARCH_SCRIPT_NOT_KEPT: &str = "[This script used record find. Its text and results are not kept in memory. Other commands may already have taken effect. Check before repeating them.]";
 const FIND_RESULT_NOT_KEPT: &str = "[record find results are not kept in memory]";
 const READ_RESULT_NOT_KEPT: &str =
     "[record read results are not kept in memory when the same turn forgets a record]";
@@ -255,11 +257,14 @@ impl RecordBuilder {
     pub(crate) fn script_records(
         &self,
         memory: &Arc<dyn crate::memory_tools::MemoryTools>,
+        id: &ToolCallId,
     ) -> Arc<crate::memory_tools::ScriptRecords> {
         crate::memory_tools::ScriptRecords::new(
             Arc::clone(memory),
             Arc::clone(&self.forgot),
-            self.observer.clone(),
+            self.observer
+                .as_ref()
+                .map(|observer| (Arc::clone(observer), id.clone())),
         )
     }
 
@@ -362,14 +367,16 @@ impl RecordBuilder {
             None => (None, Output::Ordinary),
         };
         self.reads.push(output == Output::Read);
-        let arguments = call.function.arguments.as_str();
-        let (arguments, placeholder) = match output {
-            Output::Search => ("{}", Some(FIND_RESULT_NOT_KEPT)),
-            Output::Quoted => (
-                arguments,
-                Some("[gateway: read the original record for the quoted post]"),
-            ),
-            Output::Ordinary | Output::Read => (arguments, None),
+        let arguments = if output == Output::Search {
+            SEARCH_ARGUMENTS
+        } else {
+            &call.function.arguments
+        };
+        let placeholder = match output {
+            Output::Search if tool == Tool::Bash => Some(SEARCH_SCRIPT_NOT_KEPT),
+            Output::Search => Some(FIND_RESULT_NOT_KEPT),
+            Output::Quoted => Some("[gateway: read the original record for the quoted post]"),
+            Output::Ordinary | Output::Read => None,
         };
         let (text, receipt, script_output) = match placeholder {
             Some(placeholder) => (placeholder, None, None),
