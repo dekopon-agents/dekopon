@@ -3384,7 +3384,7 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
             let failure = &prompt.last().unwrap().1;
             let helper = failed_helper(failure);
             assert!(
-                failure.contains("model turn deadline exceeded"),
+                failure.contains("model call deadline exceeded"),
                 "{failure}"
             );
             assert!(!failure.contains("hidden-result"));
@@ -3408,7 +3408,7 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
     let failure = writer.last(1);
     let id = failed_helper(&failure);
     assert!(
-        failure.contains(&format!("[{id} failed: model turn deadline exceeded")),
+        failure.contains(&format!("[{id} failed: model call deadline exceeded")),
         "{failure}"
     );
     assert!(failure.contains("tokens unknown"), "{failure}");
@@ -3475,7 +3475,7 @@ async fn forgetting_a_record_drops_pickup_before_the_parent_turn_ends() {
             let id = prompt
                 .iter()
                 .rev()
-                .find(|(_, text)| text.contains("model turn deadline exceeded"))
+                .find(|(_, text)| text.contains("model call deadline exceeded"))
                 .map(|(_, text)| failed_helper(text))
                 .unwrap();
             script_call(&format!("dekopon agent message {id} 'Finish.'"))
@@ -3557,6 +3557,45 @@ fn subagent_field(capture: &CaptureLayer, field: &str) -> String {
     let value = values.next().unwrap_or_else(|| panic!("missing {field}"));
     assert_eq!(values.next(), None, "{field}");
     value.to_owned()
+}
+
+#[tokio::test]
+async fn the_parent_can_distinguish_a_helpers_step_limit_from_cancellation() {
+    for (closing, reason) in [
+        (
+            Ok(answer("")),
+            "model did not produce a final answer within 2 steps",
+        ),
+        (Err(InferenceError::Cancelled), "cancelled"),
+    ] {
+        let (capture, _guard) = capture_spans();
+        let directory = temporary();
+        let writer = Arc::new(Steps::default());
+        writer
+            .then(|_| script_call(SPAWN))
+            .then(|_| answer("Done."));
+        let reviewer =
+            ModelScript::results([Ok(script_call("true")), Ok(script_call("true")), closing]);
+        let room =
+            AskingRoom::metered(directory.path(), &writer, Arc::new(Arc::clone(&reviewer))).await;
+        let mut bound = route(&room.routes, "writer");
+        bound.limits.max_steps = 2;
+        bound.limits.max_capability_calls = 8;
+        room.turn(&bound, room.inbound.clone()).await;
+        room.runner.thread_owner.drain().await;
+        room.serving
+            .finish(&[("POST", "/v1/subagents/local-qwen")])
+            .await;
+
+        assert_eq!(reviewer.requests(), 3);
+        let requests = capture.events_where(
+            "dekopon_http_host::audit",
+            &[("audit.event", "accounting.http.request")],
+        );
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].field("http.response.status_code"), Some("502"));
+        assert_eq!(writer.last(1).lines().next(), Some(reason));
+    }
 }
 
 #[tokio::test]
