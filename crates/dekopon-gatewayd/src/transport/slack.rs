@@ -422,7 +422,12 @@ impl SlackTransport {
             return None;
         };
         if let Some(first) = self.receipts.get(&key) {
-            if let Some(parent) = first.trace
+            let ignored_edit = event["subtype"] == "message_changed"
+                && event["message"]["attachments"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty);
+            if !ignored_edit
+                && let Some(parent) = first.trace
                 && let Err(error) = dekopon_telemetry::parent_remote(received, parent)
             {
                 tracing::debug!(name: "gateway.slack.receipt.trace.join.failed", %error, detail = "failed to join Slack receipt trace", "gateway.slack.receipt.trace.join.failed");
