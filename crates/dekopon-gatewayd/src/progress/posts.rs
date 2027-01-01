@@ -226,7 +226,13 @@ impl ProgressPolicy {
     }
 
     pub(crate) fn posted_text(&self) -> Option<String> {
-        let posts = self.chat.posts.lock();
+        self.chat.posted_text()
+    }
+}
+
+impl Chat {
+    pub(super) fn posted_text(&self) -> Option<String> {
+        let posts = self.posts.lock();
         let confirmed = posts
             .receipts
             .iter()

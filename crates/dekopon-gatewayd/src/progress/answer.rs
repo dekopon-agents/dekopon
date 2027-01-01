@@ -342,6 +342,11 @@ impl<'a> Answer<'a> {
         notice: Option<Terminal>,
     ) -> Delivery {
         self.chat.inputs.cancellation.retired().await;
+        if let Some(terminal) = &notice
+            && !terminal.save_stop(self.chat).await
+        {
+            return delivery;
+        }
         if let Some(line) = delivery.owed.take() {
             self.deliver(OutboundReply::text(line)).await;
         }

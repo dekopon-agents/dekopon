@@ -299,6 +299,17 @@ pub(crate) enum Terminal {
 }
 
 impl Terminal {
+    async fn save_stop(&self, chat: &Chat) -> bool {
+        // A native Stop leaves no message for catch-up to read after a restart.
+        if let Self::Stopped(StopCause::Cancelled(CancelSource::User {
+            via: CancelVia::NativeStop,
+        })) = self
+        {
+            return chat.inputs.turn.prevent_pickup(chat.accepted_text()).await;
+        }
+        true
+    }
+
     fn failure(&self) -> Option<String> {
         match self {
             Self::Failed(line) => Some(line.clone()),
@@ -552,7 +563,13 @@ impl ProgressPolicy {
     }
 
     pub(crate) fn accepted_text(&self) -> Option<String> {
-        let answer = self.shown_answer();
+        self.chat.accepted_text()
+    }
+}
+
+impl Chat {
+    fn accepted_text(&self) -> Option<String> {
+        let answer = self.accepted.lock().clone();
         match (self.posted_text(), answer) {
             (Some(posts), Some(answer)) => Some(format!("{posts}\n\n{answer}")),
             (posts, answer) => posts.or(answer),
