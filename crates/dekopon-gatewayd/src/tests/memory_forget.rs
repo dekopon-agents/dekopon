@@ -35,6 +35,15 @@ fn sent(prompt: &[(String, String)]) -> String {
         .join("\n")
 }
 
+fn request(model: &ModelScript, index: usize) -> String {
+    let mut text = String::new();
+    ModelMessage::transcript_segments(&model.prompts.lock()[index])
+        .unwrap()
+        .emit(|_, segment| text.push_str(segment))
+        .unwrap();
+    text
+}
+
 async fn say(
     runner: &Arc<SessionRunner>,
     route: &crate::routes::BoundRoute,
@@ -53,6 +62,8 @@ async fn say(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forgotten_record_never_replays_again_even_after_a_restart() {
+    let details = ["moonquartz", "copperfinch"];
+    let decision = format!("the Friday deploy uses {} and {}", details[0], details[1]);
     let directory = temporary();
     let journal = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(6, &["cli-probe.upper"])).await;
@@ -60,14 +71,14 @@ async fn a_forgotten_record_never_replays_again_even_after_a_restart() {
         answer("noted"),
         answer("noted"),
         answer("noted"),
-        find(&["deploy"]),
+        find(&details),
         forget(&[1]),
         answer("I forgot the Friday deploy decision."),
         answer("hello"),
     ]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&model)), journal.path());
     let route = forgetting_route(Forgetting::On);
-    for text in [DECISION, "lunch is at noon", KEPT] {
+    for text in [&decision, "lunch is at noon", KEPT] {
         say(&runner, &route, text).await;
     }
     let driver = say(&runner, &route, "forget the Friday deploy decision").await;
@@ -86,28 +97,58 @@ async fn a_forgotten_record_never_replays_again_even_after_a_restart() {
     }
     let found = model.prompt(4);
     let (_, listing) = found.last().unwrap();
-    assert!(
-        listing.contains("[memory #1 ") && listing.contains("[memory #3 "),
-        "{listing}"
-    );
-    assert!(!listing.contains("[memory #2 "), "{listing}");
+    assert!(listing.contains("[memory #1 "), "{listing}");
+    for other in ["[memory #2 ", "[memory #3 "] {
+        assert!(!listing.contains(other), "{listing}");
+    }
     let removed = model.prompt(5);
     let (_, removal) = removed.last().unwrap();
     assert!(removal.contains("Removed 1 records"), "{removal}");
     say(&runner, &route, "what is new?").await;
-    let next = sent(&model.prompt(6));
-    assert!(!next.contains(DECISION), "{next}");
-    assert!(next.contains(KEPT), "{next}");
-    assert!(next.contains("record find results are not kept"), "{next}");
+    let stem =
+        private_conversation_key("dev", &message("").conversation.key(), SUBJECT).journal_stem();
+    let path = journal.path().join(format!("{stem}.jsonl"));
+    let check = |next: String| {
+        let stored = std::fs::read_to_string(&path).unwrap();
+        for text in [&next, &stored] {
+            for detail in details {
+                assert!(!text.contains(detail), "retained {detail}");
+            }
+            assert!(text.contains(KEPT));
+            assert!(text.contains("record find results are not kept"));
+        }
+        let messages: Vec<Value> = serde_json::from_str(&next).unwrap();
+        let mut arguments = Vec::new();
+        for pair in messages.windows(2) {
+            if let Some(calls) = pair[0]["tool_calls"].as_array() {
+                assert_eq!(calls.len(), 1);
+                let call = &calls[0];
+                assert_eq!(call["function"]["name"], "bash");
+                assert_eq!(pair[1]["role"], "tool");
+                assert_eq!(call["id"], pair[1]["tool_call_id"]);
+                arguments.push(
+                    serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap())
+                        .unwrap(),
+                );
+            }
+        }
+        assert_eq!(
+            arguments,
+            [
+                json!({}),
+                json!({"command": "record forget --topic 'the Friday deploy decision' 1"}),
+            ]
+        );
+    };
+    check(request(&model, 6));
+    drop(runner);
 
     let directory = temporary();
     let (broker, _) = stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
     let restarted = ModelScript::new([answer("hello again")]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&restarted)), journal.path());
     say(&runner, &route, "and now?").await;
-    let after = sent(&restarted.prompt(0));
-    assert!(!after.contains(DECISION), "{after}");
-    assert!(after.contains(KEPT), "{after}");
+    check(request(&restarted, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -310,7 +351,10 @@ async fn record_numbers_must_be_found_again_in_each_turn_and_after_a_removal() {
             && result.contains("record find did not list record 1"),
         "{result}"
     );
-    let kept = sent(&model.prompt(7));
+    let kept = request(&model, 7);
+    assert!(!kept.contains("FRIDAY deploy"));
+    assert!(!kept.contains("record read 1 native"));
+    assert_eq!(kept.matches("record find results are not kept").count(), 2);
     assert!(kept.contains(KEPT) && !kept.contains(DECISION), "{kept}");
     let tools = model.tools.lock();
     let mut guidance = tools.iter().map(|request| {

@@ -118,7 +118,7 @@ pub enum Tool {
     Rejected(Kept),
 }
 
-// A search result copies record text into this turn's record, where it would outlive a forget.
+// Search terms and results can both copy facts into a turn that outlives the forgotten record.
 const FIND_RESULT_NOT_KEPT: &str = "[record find results are not kept in memory]";
 const READ_RESULT_NOT_KEPT: &str =
     "[record read results are not kept in memory when the same turn forgets a record]";
@@ -138,23 +138,6 @@ impl Tool {
             IMPROVEMENT_TOOL_NAME => Self::SuggestImprovement,
             "wake" => Self::Wake,
             _ => Self::Rejected(Kept::new(name, cap)),
-        }
-    }
-
-    fn kept_result<'a>(&self, text: &'a str) -> &'a str {
-        match self {
-            Self::FindMemoryRecords => FIND_RESULT_NOT_KEPT,
-            Self::Bash
-            | Self::ReadSkill
-            | Self::FetchChatAsset
-            | Self::ReadMemoryRecord
-            | Self::SetMemoryPin
-            | Self::ClearMemoryPin
-            | Self::ForgetMemoryRecords
-            | Self::InspectAgentConfig
-            | Self::SuggestImprovement
-            | Self::Wake
-            | Self::Rejected(_) => text,
         }
     }
 }
@@ -372,28 +355,33 @@ impl RecordBuilder {
         receipt: Option<dekopon_core::spool::Receipt>,
         script: Option<(&str, Output)>,
     ) -> Option<ExchangeIndex> {
+        let tool = Tool::named(&call.function.name, self.cap);
         let (script_output, output) = match script {
             Some((text, kind)) => (Some(text), kind),
+            None if tool == Tool::FindMemoryRecords => (None, Output::Search),
             None => (None, Output::Ordinary),
         };
         self.reads.push(output == Output::Read);
-        let placeholder = match output {
-            Output::Search => Some(FIND_RESULT_NOT_KEPT),
-            Output::Quoted => Some("[gateway: read the original record for the quoted post]"),
-            Output::Ordinary | Output::Read => None,
+        let arguments = call.function.arguments.as_str();
+        let (arguments, placeholder) = match output {
+            Output::Search => ("{}", Some(FIND_RESULT_NOT_KEPT)),
+            Output::Quoted => (
+                arguments,
+                Some("[gateway: read the original record for the quoted post]"),
+            ),
+            Output::Ordinary | Output::Read => (arguments, None),
         };
         let (text, receipt, script_output) = match placeholder {
             Some(placeholder) => (placeholder, None, None),
             None => (text, receipt, script_output),
         };
-        let tool = Tool::named(&call.function.name, self.cap);
-        let result = self.capture_result(tool.kept_result(text), outcome, receipt);
+        let result = self.capture_result(text, outcome, receipt);
         let index = ExchangeIndex(self.original.len());
         let item = Item::Exchange(Exchange {
             call: Call {
                 id: call.id.clone(),
                 tool,
-                arguments: Kept::new(&call.function.arguments, usize::MAX),
+                arguments: Kept::new(arguments, usize::MAX),
             },
             result,
         });
@@ -565,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn a_memory_search_result_is_not_captured() {
+    fn a_memory_search_keeps_neither_arguments_nor_results() {
         let mut builder =
             RecordBuilder::new(None, "user", ModelKey::new(Backend::Codex, "model"), 1024);
         let call = ModelToolCall {
@@ -586,7 +574,10 @@ mod tests {
             panic!("expected exchange");
         };
         assert_eq!(exchange.call.tool, Tool::FindMemoryRecords);
-        assert_eq!(exchange.call.arguments.text(), r#"{"terms":["deploy"]}"#);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(exchange.call.arguments.text()).unwrap(),
+            serde_json::json!({})
+        );
         assert_eq!(exchange.result.text.text(), FIND_RESULT_NOT_KEPT);
     }
 
