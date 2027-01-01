@@ -3,10 +3,10 @@ use dekopon_broker_protocol::{BrokerResponse, SpoolOperation};
 use dekopon_core::spool::SpoolInfo;
 use std::os::unix::fs::FileExt as _;
 
-const NEEDLE: &str = "NEEDLE-ONLY-IN-THE-MIDDLE";
-pub(super) const BIG: &str = r#"awk 'BEGIN { for (i = 0; i < 3000; i++) if (i == 1500) print "NEEDLE-ONLY-IN-THE-MIDDLE"; else printf "%033d\n", i }'"#;
+pub(super) const NEEDLE: &str = "NEEDLE-ONLY-IN-THE-MIDDLE";
+pub(crate) const BIG: &str = r#"awk 'BEGIN { for (i = 0; i < 3000; i++) if (i == 1500) print "NEEDLE-ONLY-IN-THE-MIDDLE"; else printf "%033d\n", i }'"#;
 
-fn big_output() -> String {
+pub(super) fn big_output() -> String {
     (0..3000)
         .map(|index| {
             if index == 1500 {
@@ -164,7 +164,7 @@ fn spool_identity(claim: &Attestation) -> dekopon_storage_host::PoolIdentity {
     )
 }
 
-fn pool(
+pub(super) fn pool(
     host: &dekopon_storage_host::StorageHost,
     claim: &Attestation,
 ) -> Arc<dekopon_storage_host::Pool> {
