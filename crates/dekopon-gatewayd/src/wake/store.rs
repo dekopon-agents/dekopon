@@ -164,6 +164,7 @@ struct Pending {
     trigger: Option<&'static str>,
 }
 
+#[derive(Clone, Copy)]
 enum Firing<'a> {
     Due,
     Match(&'a str),
@@ -192,6 +193,7 @@ impl Pending {
                 digest_check: CheckState::Ready,
                 owed: Owed::Turn,
                 due: Some(CameDue::at(due)),
+                trace_due_ms: None,
             },
             trigger: Some(trigger),
             offer: Offer::InFlight,
@@ -346,6 +348,7 @@ impl Wake {
                         digest_check: CheckState::Ready,
                         owed: Owed::Turn,
                         due: Some(CameDue::at(now)),
+                        trace_due_ms: None,
                     },
                     trigger: None,
                     offer: Offer::At(now),
@@ -583,9 +586,18 @@ impl Wake {
         self.id
     }
 
-    fn found(&mut self, now: SystemTime, post: bool, output: &str) -> WakeId {
-        let mut pending = Pending::new(now, self.id, &self.note, Firing::Match(output));
-        if post {
+    fn checked(&mut self, tick: &Tick, now: SystemTime, firing: Firing<'_>) -> WakeId {
+        let mut pending = Pending::new(now, self.id, &self.note, firing);
+        let scheduled =
+            if let (Firing::Deadline(_), WakeKind::Watch { until, .. }) = (firing, &self.kind) {
+                *until
+            } else {
+                tick.due
+            };
+        pending.delivery.trace_due_ms = Some(millis(scheduled));
+        if tick.probe.post
+            && let Firing::Match(output) = firing
+        {
             pending.delivery.text = posted_text(self.id);
             pending.delivery.owed =
                 Owed::Finding(finding_text(self.anchor.kind, &self.note, output));
@@ -636,7 +648,10 @@ impl Wake {
 
     fn trace(&self) -> Option<WakeTrace> {
         let due_ms = match &self.pending {
-            Some(pending) => pending.delivery.due?.at_ms,
+            Some(pending) => pending
+                .delivery
+                .trace_due_ms
+                .or_else(|| pending.delivery.due.map(|due| due.at_ms))?,
             None => millis(self.appointment().unwrap_or(self.next_at)),
         };
         let schedule = match &self.kind {
@@ -940,6 +955,7 @@ impl WakeRow {
             digest_check: CheckState::Ready,
             owed: Owed::Post(post),
             due: None,
+            trace_due_ms: None,
         });
         Some(self)
     }
@@ -1244,7 +1260,8 @@ impl Tick {
                                 return Some(None);
                             }
                             check.state = CheckState::Failed;
-                            return Some(Some(wake.fire(
+                            return Some(Some(wake.checked(
+                                &self,
                                 now,
                                 Firing::Failed {
                                     reason: &format!(
@@ -1259,12 +1276,13 @@ impl Tick {
                     check.state = CheckState::Ready;
                     let changed = next != check.prev;
                     check.prev = next;
-                    let post = check.post;
                     let found = match &check.prev {
                         CheckOutput::Finding(output) if changed => Some(output.clone()),
                         CheckOutput::Finding(_) | CheckOutput::Waiting(_) => None,
                     };
-                    return Some(found.map(|output| wake.found(now, post, &output)));
+                    return Some(
+                        found.map(|output| wake.checked(&self, now, Firing::Match(&output))),
+                    );
                 }
                 if wakes[index].is_digest() {
                     if wakes[index].expired_digest(now) {
@@ -1329,12 +1347,10 @@ impl Tick {
                         probe.prev = CheckOutput::Waiting(output);
                         return Some(None);
                     }
-                    Verdict::Wait { output } => wake.fire(now, Firing::Deadline(&output)),
-                    Verdict::Fire { output } => {
-                        let post = probe.post;
-                        wake.found(now, post, &output)
-                    }
-                    Verdict::Failed { exit, output } => wake.fire(
+                    Verdict::Wait { output } => wake.checked(&self, now, Firing::Deadline(&output)),
+                    Verdict::Fire { output } => wake.checked(&self, now, Firing::Match(&output)),
+                    Verdict::Failed { exit, output } => wake.checked(
+                        &self,
                         now,
                         Firing::Failed {
                             reason: &format!("stopped because its probe exited {}", exit.get()),
