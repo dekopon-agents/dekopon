@@ -210,7 +210,7 @@ impl StageOut {
         let deferred = match mode {
             OutputMode::Lines if *sink == Sink::Diagnostics => {
                 if let Some(capture) = evaluator.stderr_capture.last()
-                    && let Destination::Buffer(..) = capture.destination
+                    && let Destination::Buffer(..) | Destination::Pipe = capture.destination
                 {
                     false
                 } else {
