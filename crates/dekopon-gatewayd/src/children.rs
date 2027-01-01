@@ -276,24 +276,12 @@ impl Children {
         run: &crate::jobs::ScopedRun,
     ) -> Result<ShellRuntime<BrokerLeg>, ChildRefusal> {
         let client = self.client().map_err(failed)?;
-        let mut invoker = BrokerLeg::connect(client, parent.claim.clone())
+        let invoker = BrokerLeg::connect(client, parent.claim.clone())
             .await
             .map_err(failed)?
             .with_identifiers(origin.identifiers.clone())
             .with_role(dekopon_agent::AgentRole::Subagent)
             .with_cancel_signal(running.signal.clone());
-        if let Some(assets) = &origin.assets {
-            use crate::asset::SessionAssets;
-            use dekopon_agent::attachment::{ChatAssetInputs, ReplyAttachments};
-            let slot = ReplyAttachments::for_helper(
-                Arc::<SessionAssets>::clone(assets),
-                origin.route.transport.clone(),
-                running.files.clone(),
-            );
-            invoker = invoker
-                .with_provider_attachments(Arc::new(slot))
-                .with_chat_asset_inputs(ChatAssetInputs::new(Arc::<SessionAssets>::clone(assets)));
-        }
         let calls = TurnCalls::for_child(Arc::clone(&self.calls), &origin, config);
         let invoker = invoker.with_call_watch(calls.bound(
             &origin.identifiers,
@@ -306,9 +294,10 @@ impl Children {
             self.broker.clone(),
             calls,
             running.signal.clone(),
+            running.files.clone(),
         )
         .ok_or(ChildRefusal::Unavailable)?
-        .bind(invoker);
+        .bind_worker(invoker);
         let calls = parent.tree.calls().clone();
         Ok(ShellRuntime {
             invoker,

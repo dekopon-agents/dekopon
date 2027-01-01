@@ -83,13 +83,20 @@ async fn a_turn_can_inspect_and_send_its_subagents_picture() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_picture_from_a_subagents_own_job_returns_with_its_answer() {
+    for spawn in [DRAW, &format!("{DRAW} & wait")] {
+        picture(spawn, Read::AfterHelperWait).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn waiting_for_a_job_returns_its_subagents_picture() {
     picture(&format!("{DRAW} & wait"), Read::Now).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_turn_can_inspect_and_send_a_job_subagents_picture() {
-    picture(&format!("{DRAW} & wait"), Read::Later).await;
+    picture(&format!("{DRAW} &"), Read::Later).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -97,30 +104,40 @@ async fn a_job_reports_why_its_subagents_picture_is_unavailable() {
     picture(&format!("{DRAW} & wait"), Read::Reclaimed).await;
 }
 
+#[derive(PartialEq)]
 enum Read {
     Now,
+    AfterHelperWait,
     Later,
     Reclaimed,
 }
 
+fn drawing(background: bool) -> (Arc<ModelScript>, Vec<dekopon_test_support::Reply>) {
+    let mut replies = vec![plain_response(probe_listing())];
+    let command = if background {
+        replies.push(plain_response(probe_listing()));
+        "probe upper --text moon & wait"
+    } else {
+        "probe upper --text moon"
+    };
+    replies.extend([
+        plain_response(upper_proposal("moon")),
+        asset_response(PICTURE, "image/png"),
+    ]);
+    let helper = ModelScript::new([script_call(command), answer("Drawn.")]);
+    (helper, replies)
+}
+
 async fn picture(spawn: &str, read: Read) {
     let (later, reclaimed) = match read {
-        Read::Now => (false, false),
+        Read::Now | Read::AfterHelperWait => (false, false),
         Read::Later => (true, false),
         Read::Reclaimed => (true, true),
     };
     let directory = temporary();
     let child_dir = temporary();
-    let (endpoint, mut observed) = stub_broker_assets(
-        child_dir.path(),
-        vec![
-            plain_response(probe_listing()),
-            plain_response(upper_proposal("moon")),
-            asset_response(PICTURE, "image/png"),
-        ],
-    )
-    .await;
-    let helper = ModelScript::new([script_call("probe upper --text moon"), answer("Drawn.")]);
+    let (helper, replies) = drawing(read == Read::AfterHelperWait);
+    let (endpoint, mut observed) = stub_broker_assets(child_dir.path(), replies).await;
     let mut turns = vec![script_call(spawn)];
     if later {
         turns.extend([answer("Ready."), script_call("jobs --result 1")]);
@@ -170,6 +187,12 @@ async fn picture(spawn: &str, read: Read) {
             |_, _| None,
         )
         .await;
+        if read == Read::Later && text == "Draw" {
+            yield_until("detached job finished", || {
+                runner.jobs.activity().running == 0
+            })
+            .await;
+        }
     }
     runner.thread_owner.drain().await;
     let receipt = tool_message(&helper, 1);
@@ -221,6 +244,104 @@ async fn picture(spawn: &str, read: Read) {
             .count(),
         3
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_after_spawn_in_the_same_script_keeps_the_subagents_picture() {
+    let directory = temporary();
+    let root = directory.path();
+    let child_dir = temporary();
+    let (helper, replies) = drawing(false);
+    let (endpoint, _) = stub_broker_assets(child_dir.path(), replies).await;
+    let writer = ModelScript::new([script_call(&format!(
+        "{DRAW}; asset stat chat-asset:1; sleep 60"
+    ))]);
+    let models = Arc::new(Models {
+        writer: Arc::new(writer),
+        reviewer: Arc::new(helper),
+    });
+    let mut runner = journaled_runner(endpoint, models, &root.join("journal"));
+    let open = || {
+        AssetStore::new(1, Duration::from_secs(60))
+            .with_storage(&root.join("assets"))
+            .unwrap()
+    };
+    let calls = Arc::new(LiveCalls::default());
+    let children = Children::new(Arc::clone(&calls), &runner);
+    let mut broker = parent_broker(root, Arc::clone(&calls), children);
+    let session = Arc::get_mut(&mut runner).unwrap();
+    session.broker.socket_path = broker.socket().to_owned();
+    session.assets = Arc::new(open());
+    session.running = crate::session::Folder::new(Some(durable_store(root)));
+    let routes = routes().await;
+    let generation = CurrentGeneration::boot(Arc::clone(&routes), Arc::default());
+    let mut bound = route(&routes, "writer");
+    bound.memory = MemoryPolicy::Persistent(window());
+    bound.memory_knobs = Some(knobs(window()));
+    bound.limits.max_capability_calls = 10;
+    let mut inbound = message_from(SUBJECT, "Draw");
+    inbound.conversation = direct("second");
+    let turn = run_session_serving(
+        Arc::clone(&runner),
+        bound.clone(),
+        (inbound, Default::default()),
+        Arc::new(RecordingDriver::default()),
+        generation.load().serving(Some(&calls)),
+        |_, _| None,
+    );
+    let (_, cut) = tokio::join!(turn, async {
+        loop {
+            if let BrokerRequest::Run { word, .. } = broker.request().await.request
+                && word == "asset"
+            {
+                break;
+            }
+        }
+        let cut = running_rows(&root.join("state"));
+        runner.running.leave_files();
+        assert!(runner.gate.stop_for_shutdown().is_empty());
+        cut
+    });
+    runner.thread_owner.drain().await;
+    let endpoint = runner.broker.clone();
+    drop(runner);
+    let restart = temporary();
+    let store = durable_store(restart.path());
+    assert_eq!(cut.len(), 1);
+    for (name, lines) in cut {
+        put_running(&store, &name, &lines);
+    }
+    let send = ModelScript::new([script_call("asset send chat-asset:1"), answer("Sent.")]);
+    let mut restarted = journaled_runner(endpoint, Arc::new(send), &restart.path().join("journal"));
+    let session = Arc::get_mut(&mut restarted).unwrap();
+    session.assets = Arc::new(open());
+    session.running = crate::session::Folder::new(Some(store));
+    let journal = session.journal.as_deref().unwrap();
+    crate::session::Start {
+        assets: &session.assets,
+        histories: &crate::children::Histories::default(),
+        folder: &session.running,
+        journal: Some(journal),
+        follow: None,
+        routes: &RoutingTable::default(),
+        now: SystemTime::now(),
+    }
+    .recover(&BTreeMap::new())
+    .unwrap();
+    session.assets.attach_journal(journal).unwrap();
+    assert_eq!(session.assets.retained_bytes(), PICTURE.len());
+    let driver = Arc::new(RecordingDriver::default().capturing_images());
+    let mut inbound = message_from(SUBJECT, "Send it");
+    inbound.conversation = direct("second");
+    run_session(
+        Arc::clone(&restarted),
+        bound,
+        inbound,
+        Arc::clone(&driver) as Arc<dyn ChatDriver>,
+    )
+    .await;
+    restarted.thread_owner.drain().await;
+    assert_eq!(*driver.delivered.as_ref().unwrap().lock(), [PICTURE]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

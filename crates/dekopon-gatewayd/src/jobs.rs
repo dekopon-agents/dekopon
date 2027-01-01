@@ -2163,6 +2163,7 @@ enum Recording {
 }
 
 struct Helper {
+    files: dekopon_process::JobArtifacts,
     claim: dekopon_broker_protocol::Attestation,
     stop: CancelSignal,
     notes: Arc<Mutex<dekopon_agent::prompt::ScriptNotes>>,
@@ -2342,6 +2343,7 @@ impl JobContext {
         broker: ResolvedBroker,
         calls: TurnCalls,
         stop: CancelSignal,
+        files: dekopon_process::JobArtifacts,
     ) -> Option<Self> {
         let route = &parent.origin.route;
         let mut claim = parent.claim.clone()?;
@@ -2361,6 +2363,7 @@ impl JobContext {
         };
         context.origin = Origin::Turn(scope.trigger);
         context.helper = Some(Arc::new(Helper {
+            files,
             claim,
             stop,
             notes: Arc::clone(&calls.notes),
@@ -2374,6 +2377,23 @@ impl JobContext {
         match self.origin {
             Origin::Turn(trigger) | Origin::Tree(trigger) => trigger,
         }
+    }
+
+    pub(crate) fn bind_worker(self, mut leg: BrokerLeg) -> BrokerLeg {
+        if let Some(assets) = &self.assets {
+            let registrar = Arc::<SessionAssets>::clone(assets);
+            let transport = self.owner.transport.clone();
+            let slot = match &self.helper {
+                Some(helper) => {
+                    ReplyAttachments::for_helper(registrar, transport, helper.files.clone())
+                }
+                None => ReplyAttachments::new(AttachmentLimit::NONE, registrar, transport),
+            };
+            leg = leg
+                .with_provider_attachments(Arc::new(slot))
+                .with_chat_asset_inputs(ChatAssetInputs::new(Arc::<SessionAssets>::clone(assets)));
+        }
+        self.bind(leg)
     }
 
     fn connect(&self, signal: CancelSignal, identifiers: IdSequence) -> Option<BrokerLeg> {
@@ -2421,7 +2441,7 @@ impl JobContext {
             ..self.clone()
         };
         Some(
-            nested.bind(
+            nested.bind_worker(
                 leg.with_identifiers(identifiers)
                     .with_role(dekopon_agent::AgentRole::Job)
                     .with_cancel_signal(signal)
@@ -2490,19 +2510,9 @@ impl JobContext {
         if tree.is_cancelled() {
             return Ended::abandoned("[gateway: the job was cancelled before it started]");
         }
-        let Some(mut leg) = self.connect(signal, identifiers) else {
+        let Some(leg) = self.connect(signal, identifiers) else {
             return Ended::abandoned("[gateway: the broker could not be reached to run the job]");
         };
-        if let Some(assets) = &self.assets {
-            let slot = Arc::new(ReplyAttachments::new(
-                AttachmentLimit::NONE,
-                Arc::<SessionAssets>::clone(assets),
-                self.owner.transport.clone(),
-            ));
-            leg = leg
-                .with_provider_attachments(slot)
-                .with_chat_asset_inputs(ChatAssetInputs::new(Arc::<SessionAssets>::clone(assets)));
-        }
         let mut outcome = seed.run(&leg, &tree);
         if let Some(helper) = &self.helper {
             helper
