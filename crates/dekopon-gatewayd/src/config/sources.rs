@@ -40,14 +40,21 @@ impl InProcess {
 
 impl CheckedReader {
     pub(crate) fn settings(&mut self, path: &Path) -> Result<SourceSnapshot, ConfigError> {
-        let files = if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
-            self.yaml_files(path)
+        let (directory, owner) =
+            fragments::gateway_source(path, self.expected_uid).map_err(|source| {
+                ConfigError::Read {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            })?;
+        let files = if directory {
+            self.yaml_files_as(path, owner)
                 .map_err(|error| ConfigError::source(path, error))?
         } else {
             vec![path.to_path_buf()]
         };
         let read = files.iter().try_for_each(|file| {
-            self.read(file, file)
+            self.read_as(file, file, owner)
                 .map(drop)
                 .map_err(|error| ConfigError::source(file, error))
         });
@@ -108,34 +115,31 @@ impl CheckedReader {
         Ok(file.to_path_buf())
     }
 
-    fn load(&self, at: &Path) -> Result<Vec<u8>, SourceError> {
+    fn load(&self, at: &Path, expected_uid: u32) -> Result<Vec<u8>, SourceError> {
         let metadata = fs::symlink_metadata(at).map_err(SourceError::Read)?;
         let observed = metadata.uid();
         #[cfg(test)]
         let observed = self.disk.owner(at).unwrap_or(observed);
         let read_only = observed == 0
-            && self.expected_uid != 0
+            && expected_uid != 0
             && self.mounted_read_only(at.parent().unwrap_or(at))?;
-        let bytes = read_gateway_regular_file_at(
-            at,
-            self.expected_uid,
-            observed,
-            read_only,
-            read_trusted_file,
-        );
+        let bytes =
+            read_gateway_regular_file_at(at, expected_uid, observed, read_only, read_trusted_file);
         #[cfg(test)]
         self.disk.was_read(at);
         Ok(bytes?)
     }
-}
 
-impl SourceReader for CheckedReader {
-    fn yaml_files(&mut self, folder: &Path) -> Result<Vec<PathBuf>, SourceError> {
+    fn yaml_files_as(
+        &mut self,
+        folder: &Path,
+        expected_uid: u32,
+    ) -> Result<Vec<PathBuf>, SourceError> {
         if !Projection::is_root(folder) {
             self.pin(folder)?;
             return Ok(fragments::scan_directory(
                 folder,
-                self.expected_uid,
+                expected_uid,
                 SOURCE_EXTENSION,
             )?);
         }
@@ -153,7 +157,12 @@ impl SourceReader for CheckedReader {
             .collect())
     }
 
-    fn read(&mut self, file: &Path, at: &Path) -> Result<Vec<u8>, SourceError> {
+    fn read_as(
+        &mut self,
+        file: &Path,
+        at: &Path,
+        expected_uid: u32,
+    ) -> Result<Vec<u8>, SourceError> {
         if let Some(bytes) = self.files.get(file) {
             return Ok(bytes.clone());
         }
@@ -161,12 +170,22 @@ impl SourceReader for CheckedReader {
         self.disk.will_read(file);
         let bytes = if at == file {
             let at = self.locate(file)?;
-            self.load(&at)?
+            self.load(&at, expected_uid)?
         } else {
-            self.load(at)?
+            self.load(at, expected_uid)?
         };
         self.files.insert(file.to_path_buf(), bytes.clone());
         Ok(bytes)
+    }
+}
+
+impl SourceReader for CheckedReader {
+    fn yaml_files(&mut self, folder: &Path) -> Result<Vec<PathBuf>, SourceError> {
+        self.yaml_files_as(folder, self.expected_uid)
+    }
+
+    fn read(&mut self, file: &Path, at: &Path) -> Result<Vec<u8>, SourceError> {
+        self.read_as(file, at, self.expected_uid)
     }
 
     fn skill_folder(&mut self, folder: &Path, metadata: &fs::Metadata) -> Result<(), SourceError> {

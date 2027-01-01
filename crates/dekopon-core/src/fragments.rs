@@ -8,6 +8,42 @@ use std::{
 use serde_yaml::{Mapping, Value};
 use thiserror::Error;
 
+pub const GATEWAY: MergeRules = MergeRules {
+    merged_by_name: &["models", "routes"],
+    concatenated: &["transports"],
+};
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, Eq, PartialEq)]
+pub enum GatewayApiVersion {
+    #[serde(rename = "dekopon.dev/gatewayd/v1alpha1")]
+    V1Alpha1,
+}
+
+#[derive(Debug, Error)]
+#[error("mount must be true or false")]
+pub struct InvalidModelMount;
+
+pub fn model_mount(settings: &mut Value) -> Result<bool, InvalidModelMount> {
+    match settings
+        .as_mapping_mut()
+        .and_then(|fields| fields.remove("mount"))
+    {
+        None => Ok(true),
+        Some(Value::Bool(mount)) => Ok(mount),
+        Some(_) => Err(InvalidModelMount),
+    }
+}
+
+pub fn gateway_source(path: &Path, daemon_uid: u32) -> io::Result<(bool, u32)> {
+    let source = std::fs::symlink_metadata(path)?;
+    let owner = if source.uid() == 0 && !source.is_symlink() {
+        0
+    } else {
+        daemon_uid
+    };
+    Ok((source.is_dir(), owner))
+}
+
 pub struct MergeRules {
     pub merged_by_name: &'static [&'static str],
     pub concatenated: &'static [&'static str],
@@ -33,9 +69,7 @@ impl fmt::Display for FragmentConflict {
 
 #[derive(Debug, Error)]
 pub enum FragmentError {
-    #[error(
-        "configuration directory {path} must be owned by the daemon and not group or world writable"
-    )]
+    #[error("configuration directory {path} has the wrong owner or is group or world writable")]
     InsecureDirectory { path: PathBuf },
     #[error("could not read configuration directory {path}")]
     Read {

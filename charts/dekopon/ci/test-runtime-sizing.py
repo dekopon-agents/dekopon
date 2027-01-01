@@ -50,7 +50,7 @@ def runtime_flags(arguments):
 def test_each_optional_value_and_unset_defaults():
     base = containers(render())
     assert base["gateway"]["args"] == ["--config", "/etc/dekopon-gateway", "--shutdown-wait=600s"]
-    assert base["broker"]["args"] == ["--config", "/etc/dekopon/broker.d"]
+    assert base["broker"]["args"] == ["--config", "/etc/dekopon/broker.d", "--gateway-config", "/etc/dekopon-gateway"]
     for daemon, extra in (("gateway", "shell"), ("broker", "cpu")):
         fields = FLAGS | {extra + "Threads": (extra + "-threads", "3")}
         for key, (flag, value) in fields.items():

@@ -613,7 +613,11 @@ async fn start_signer(
     let sts = tokio::spawn(listener.serve(app, 4, shutdown_on(stopped)));
     let (document, socket) = bedrock_broker(root, &authority, &cert);
     let (stop_broker, stopped) = tokio::sync::oneshot::channel();
-    let (client, broker) = serve_chat_broker(document, socket, stopped).await;
+    let paths = dekopon_brokerd::ConfigPaths {
+        broker: document,
+        gateway: Some(root.join("gateway.yaml")),
+    };
+    let (client, broker) = serve_chat_broker(paths, socket, stopped).await;
     (client, authority, async move {
         stop_broker.send(()).unwrap();
         broker.await.unwrap();
@@ -639,7 +643,6 @@ async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
     };
     let (send, mut trades) = mpsc::channel(8);
     let app = throttling_sts(send, StatusCode::TOO_MANY_REQUESTS, "slow down".into());
-    let (_, authority, shutdown) = start_signer(&root, app).await;
     write(
         "catalog.yaml",
         include_bytes!("../../../../examples/native-readonly/catalog.yaml"),
@@ -656,6 +659,7 @@ async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
             &format!("serverUid: {}", crate::current_uid()),
         );
     let path = write("gateway.yaml", yaml.as_bytes());
+    let (_, authority, shutdown) = start_signer(&root, app).await;
     let server = LoopbackServer::sequence([
         tool_stream(
             "call",
@@ -763,6 +767,7 @@ async fn bedrock_retries_only_temporary_sts_bad_requests_before_sending_the_prom
         let (send, trades) = mpsc::channel(8);
         let app = throttling_sts(send, StatusCode::BAD_REQUEST, error);
         let root = directory.path().canonicalize().unwrap();
+        write_source(root.join("gateway.yaml"), EXAMPLE.as_bytes());
         let (broker, _, shutdown) = start_signer(&root, app).await;
         let server = LoopbackServer::until_stopped(&answer_stream());
         let models = crate::session::BEDROCK_LOOPBACK
