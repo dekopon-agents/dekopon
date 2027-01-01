@@ -1072,22 +1072,33 @@ async fn a_wait_shorter_than_the_delay_after_a_failed_offer_ends_when_the_budget
 }
 
 #[tokio::test]
-async fn cancelling_the_last_news_releases_the_paired_job_to_the_subscriber() {
-    use dekopon_core::github::GithubLink;
+async fn withdrawing_the_last_news_releases_the_paired_job_to_the_subscriber() {
+    use dekopon_core::github::{GithubLink, GithubWord};
 
-    for (remove, queued) in [
-        (None, false),
-        (Some(18), false),
-        (Some(17), false),
-        (Some(17), true),
+    enum Change {
+        Cancel(Option<u64>),
+        Renew,
+    }
+    use Change::{Cancel, Renew};
+
+    for (change, queued) in [
+        (Cancel(None), false),
+        (Cancel(Some(18)), false),
+        (Cancel(Some(17)), false),
+        (Cancel(Some(17)), true),
+        (Renew, false),
+        (Renew, true),
     ] {
         let (mut room, models) = room_with([Ok(answer("Built.")), Ok(answer("Checked."))]);
         let refill = empty_budget(&mut room);
         let pull = |number| subscriptions::subscription_target("acme/widget", number);
-        let mut watch = subscriptions::request(pull(17), "watch".into());
-        watch.links.push(GithubLink::Pull(pull(18)));
+        let watch = || {
+            let mut watch = subscriptions::request(pull(17), "watch".into());
+            watch.links.push(GithubLink::Pull(pull(18)));
+            watch
+        };
         let now = SystemTime::now();
-        room.store.subscribe(anchor(), watch, now, DAY).unwrap();
+        room.store.subscribe(anchor(), watch(), now, DAY).unwrap();
         room.store
             .hear(&subscriptions::finished(1, 1), now)
             .unwrap();
@@ -1101,10 +1112,21 @@ async fn cancelling_the_last_news_releases_the_paired_job_to_the_subscriber() {
         assert_eq!(room.store.paired_jobs().len(), 1);
 
         let queued = queued.then(|| room.store.take_due(later).unwrap().fired.remove(0));
-        let link = remove.map(|number| GithubLink::Pull(pull(number)));
-        room.store
-            .cancel_subscription(&anchor(), None, id, link.as_ref())
-            .unwrap();
+        match change {
+            Cancel(remove) => {
+                let link = remove.map(|number| GithubLink::Pull(pull(number)));
+                room.store
+                    .cancel_subscription(&anchor(), None, id, link.as_ref())
+                    .unwrap();
+            }
+            Renew => {
+                let mut renewed = watch();
+                renewed
+                    .conclusions
+                    .push(GithubWord::new("success").unwrap());
+                room.store.subscribe(anchor(), renewed, now, DAY).unwrap();
+            }
+        }
         refill();
         if let Some(waiting) = queued {
             run_together(&room, vec![offer_watch(waiting)]).await;
@@ -1112,7 +1134,7 @@ async fn cancelling_the_last_news_releases_the_paired_job_to_the_subscriber() {
         }
         assert!(room.store.next_at().unwrap() <= later);
         let mut due = room.store.take_due(later).unwrap();
-        let paired = remove == Some(18);
+        let paired = matches!(change, Cancel(Some(18)));
         assert_eq!(room.store.paired_jobs().len(), usize::from(paired));
         assert_eq!(due.fired.len(), usize::from(paired));
         assert_eq!(due.jobs.len(), usize::from(!paired));
@@ -1137,7 +1159,7 @@ async fn cancelling_the_last_news_releases_the_paired_job_to_the_subscriber() {
         let again = room.store.take_due(later).unwrap();
         assert!(again.jobs.is_empty() && again.fired.is_empty());
 
-        if remove == Some(17) {
+        if matches!(change, Cancel(Some(17))) {
             let mut fresh = subscriptions::finished(2, 1);
             fresh.numbers = vec![pull(18).number];
             room.store.hear(&fresh, later).unwrap();
