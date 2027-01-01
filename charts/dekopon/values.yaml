@@ -117,7 +117,8 @@ broker:
   # Never give it gateway.chatgpt's login: each renewal retires the last refresh token, so two holders
   # revoke it for both. Sign in again, into its own file:
   #   dekopon-gatewayd auth chatgpt login --auth-file <path>
-  #   dekopon-gatewayd auth chatgpt export --expose-credential --auth-file <path>
+  #   dekopon-gatewayd auth chatgpt export --expose-credential --auth-file <path> --secret-name broker-chatgpt
+  # Apply the Secret and set broker.chatgpt.existingSecret to broker-chatgpt.
   # The pod's copy is then the only live one. Never put the exported one back over it.
   chatgpt:
     enabled: false
