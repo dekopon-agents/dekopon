@@ -302,15 +302,20 @@ fn telegram_mentions_end_at_the_username_boundary() {
     assert_eq!(telegram.strip_mentions(mixed), "@orchard_bot2, ( )!  ?");
 }
 
-#[tokio::test]
-async fn a_silent_chat_does_not_fall_back_to_the_connection_agent() {
-    let root = temporary();
-    let catalog = root.path().join("catalog");
+fn catalog_with_other_agent(root: &Path) -> PathBuf {
+    let catalog = root.join("catalog");
     create_source_dir(&catalog);
     write_source(
         catalog.join("other.yaml"),
         catalog_text(true, Some("reasoning")).replace("name: reviewer", "name: other"),
     );
+    catalog
+}
+
+#[tokio::test]
+async fn a_silent_chat_does_not_fall_back_to_the_connection_agent() {
+    let root = temporary();
+    let catalog = catalog_with_other_agent(root.path());
     let mut doc = document(root.path());
     doc["catalogPath"] = json!(catalog);
     doc["routes"] = json!({"/fauxlack/dev":{"agent":"other"},"/fauxlack/dev/channel/team":{"id":"cteam","agent":"reviewer"}});
@@ -328,6 +333,34 @@ async fn a_silent_chat_does_not_fall_back_to_the_connection_agent() {
             .unwrap();
         assert_eq!(route.path.to_string(), "/fauxlack/dev");
         assert_eq!(route.agent.as_str(), "other");
+    }
+}
+
+#[tokio::test]
+async fn a_new_chat_compares_bindings_with_the_nearest_destination() {
+    let root = temporary();
+    let catalog = catalog_with_other_agent(root.path());
+    let mut doc = document(root.path());
+    doc["catalogPath"] = json!(catalog);
+    doc["sessions"] = json!({"memory":{"path":"journal"}, "assets":{"path":"assets"}});
+    doc["routes"] = json!({"/fauxlack/dev":{"agent":"other"}});
+    let connection = active_routes(&resolved(root.path(), &doc).await);
+    doc["routes"]["/fauxlack/dev/group/team"] = json!({"id":"gteam"});
+    let inherited = active_routes(&resolved(root.path(), &doc).await);
+    assert!(!inherited.new_binding("local-qwen", &connection));
+    assert!(connection.new_binding("local-qwen", &RoutingTable::default()));
+
+    doc["routes"]["/fauxlack/dev/channel"] = json!({"agent":"reviewer"});
+    let before = resolved(root.path(), &doc).await;
+    doc["routes"]["/fauxlack/dev/channel/team"] = json!({"id":"cteam", "agent":"other"});
+    let after = resolved(root.path(), &doc).await;
+    for (enabled, class) in [
+        (true, Some("reasoning")),
+        (true, None),
+        (false, Some("reasoning")),
+    ] {
+        write_source(catalog.join("reviewer.yaml"), catalog_text(enabled, class));
+        assert!(active_routes(&after).new_binding("local-qwen", &active_routes(&before)));
     }
 }
 
