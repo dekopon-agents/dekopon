@@ -337,17 +337,38 @@ async fn slack_follow_human_thumbs_down_leaves_once_ignoring_bots_and_other_auth
             SystemTime::now(),
         )
         .unwrap();
-    let reaction = |user: &str, author: &str, name: &str| {
-        json!({
-            "type": "reaction_added", "user": user, "item_user": author, "reaction": name,
-            "item": {"type": "message", "channel": "c0123abc", "ts": "1700000000.000100"}
-        })
+    let reaction = |id: &str, user: &str, author: &str, name: &str| {
+        events_envelope(
+            id,
+            json!({
+                "type": "reaction_added", "user": user, "item_user": author, "reaction": name,
+                "item": {"type": "message", "channel": "c0123abc", "ts": "1700000000.000100"}
+            }),
+        )
     };
     let socket = spawn_socket_mock(vec![
-        events_envelope("other-author", reaction("u8other", "u9xyz", "-1")),
-        events_envelope("bot", reaction("uotherbot", BOT_USER, "-1")),
-        events_envelope("human", reaction("u8other", BOT_USER, "thumbsdown")),
-        events_envelope("duplicate", reaction("u8other", BOT_USER, "-1")),
+        reaction("low", "u8other", BOT_USER, "-1::skin-tone-1"),
+        reaction("high", "u8other", BOT_USER, "thumbsdown::skin-tone-7"),
+        reaction("empty", "u8other", BOT_USER, "-1::skin-tone-"),
+        reaction(
+            "repeated",
+            "u8other",
+            BOT_USER,
+            "-1::skin-tone-4::skin-tone-2",
+        ),
+        reaction("other-author", "u8other", "u9xyz", "-1::skin-tone-4"),
+        reaction("bot", "uotherbot", BOT_USER, "thumbsdown::skin-tone-4"),
+        events_envelope(
+            "still-following",
+            channel_message(
+                "u8other",
+                "1700000000.000003",
+                Some("1700000000.000001"),
+                "and 412?",
+            ),
+        ),
+        reaction("human", "u8other", BOT_USER, "thumbsdown"),
+        reaction("duplicate", "u8other", BOT_USER, "-1"),
         events_envelope(
             "mention",
             app_mention(
@@ -369,6 +390,15 @@ async fn slack_follow_human_thumbs_down_leaves_once_ignoring_bots_and_other_auth
     });
     let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
     transport.connect().await.unwrap();
+    let reply = next_message(&mut transport).await;
+    assert_eq!(reply.text, "and 412?");
+    assert!(
+        fixture
+            .table
+            .ticket(&fixture.key, SystemTime::now())
+            .invitation()
+            .is_some()
+    );
     let first = transport.next().await.unwrap();
     let second = transport.next().await.unwrap();
     for event in [&first, &second] {
