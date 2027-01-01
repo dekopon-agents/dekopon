@@ -456,12 +456,22 @@ mod tests {
             3,
             1,
         );
-        assert_eq!(reference.read().unwrap(), b"abc");
         let part = crate::model::ContentPart::Image {
             mime: "image/png".into(),
             data: reference.clone(),
         };
+        let message = crate::model::ModelMessage::user_with_parts(vec![part.clone()]);
+        let before = message.prepared_for_trace().into_owned();
+        assert_eq!(reference.read().unwrap(), b"abc");
         let expected = "[image/png, 3 bytes] sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(
+            serde_json::to_value(before).unwrap()["content"][0],
+            "[image/png, 3 bytes]"
+        );
+        assert_eq!(
+            serde_json::to_value(message.prepared_for_trace()).unwrap()["content"][0],
+            expected
+        );
         assert_eq!(serde_json::to_value(&part).unwrap(), expected);
         assert_eq!(serde_json::to_value(&part).unwrap(), expected);
         assert_eq!(reads.load(Ordering::Relaxed), 1);
