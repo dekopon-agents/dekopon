@@ -215,17 +215,39 @@ impl StepCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProgressNote(String);
+pub struct ProgressNote {
+    text: String,
+    checklist: Option<String>,
+}
 
 impl ProgressNote {
+    const PLAN: &str = "plan:";
+
     pub(crate) fn new(raw: &str) -> Option<Self> {
         let note = Self::cleaned(raw);
-        (!note.0.is_empty()).then_some(note)
+        (!note.text.is_empty()).then_some(note)
     }
 
     #[must_use]
     pub fn checklist(&self) -> Option<&str> {
-        self.0.strip_prefix("plan:").map(str::trim_start)
+        self.checklist.as_deref()
+    }
+
+    #[must_use]
+    pub fn checklist_titles(&self) -> Option<impl Iterator<Item = String> + '_> {
+        Some(
+            self.checklist()?
+                .split('|')
+                .map(|title| Self::clip(title.trim().to_owned())),
+        )
+    }
+
+    fn clip(mut text: String) -> String {
+        if let Some((cut, _)) = text.char_indices().nth(MAX_NOTE_CHARS) {
+            text.truncate(text[..cut].trim_end().len());
+            text.push('…');
+        }
+        text
     }
 
     #[must_use]
@@ -247,25 +269,29 @@ impl ProgressNote {
                 separator = !text.is_empty();
                 continue;
             }
-            if separator && count < MAX_NOTE_CHARS {
+            if separator {
                 text.push(' ');
                 count += 1;
             }
-            if count == MAX_NOTE_CHARS {
-                text.truncate(text.trim_end().len());
-                text.push('…');
-                return Self(text);
-            }
             text.push(character);
             count += 1;
+            if count > MAX_NOTE_CHARS && !text.starts_with(Self::PLAN) {
+                break;
+            }
             separator = false;
         }
-        Self(text)
+        let checklist = text
+            .strip_prefix(Self::PLAN)
+            .map(|plan| plan.trim_start().to_owned());
+        Self {
+            text: Self::clip(text),
+            checklist,
+        }
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.text
     }
 }
 
@@ -495,6 +521,20 @@ mod tests {
         let note = ProgressNote::new(&"あ".repeat(150)).unwrap();
         assert_eq!(note.as_str().chars().count(), 101);
         assert!(note.as_str().ends_with('…'));
+    }
+
+    #[test]
+    fn checklist_titles_are_cleaned_and_clipped_independently_of_the_plain_note() {
+        let exact = "é".repeat(100);
+        let note = ProgressNote::new(&format!(
+            "  [plan]: {exact} | {exact}x |\r\n<@> | `done` | 2"
+        ))
+        .unwrap();
+        assert_eq!(note.as_str(), format!("plan: {}…", "é".repeat(94)));
+        assert_eq!(
+            note.checklist_titles().unwrap().collect::<Vec<_>>(),
+            [exact.as_str(), &format!("{exact}…"), "", "done", "2"]
+        );
     }
 
     #[test]
