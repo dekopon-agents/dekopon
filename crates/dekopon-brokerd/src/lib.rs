@@ -38,6 +38,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     num::NonZeroUsize,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -1597,10 +1598,13 @@ fn scratch_host(
 fn scratch_storage(
     storage: &StorageConfig,
 ) -> Result<(tempfile::TempDir, dekopon_storage_host::StorageHost), BrokerdError> {
-    let scratch = tempfile::tempdir().map_err(|source| BrokerdError::CheckDirectory {
-        path: std::env::temp_dir(),
-        source,
-    })?;
+    let scratch = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|source| BrokerdError::CheckDirectory {
+            path: std::env::temp_dir(),
+            source,
+        })?;
     let root = std::fs::canonicalize(scratch.path())
         .map_err(|source| BrokerdError::CheckDirectory {
             path: scratch.path().to_path_buf(),
