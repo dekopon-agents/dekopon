@@ -280,7 +280,9 @@ pub(super) async fn equip(
         && leg.participant().is_some()
         && leg.has_command_word("turso");
     let team_notes = leg.is_granted("turso.team-exec");
-    let mut opening = String::new();
+    let mut personal = String::new();
+    let mut team = String::new();
+    let mut memories = None;
     // Progress joins the leg after these commands, or a followed thread would show work for a message the agent declines.
     let leg = if leg.memories().is_empty() && !personal_notes && !team_notes {
         leg
@@ -293,27 +295,28 @@ pub(super) async fn equip(
             threads: runner.shell_threads.clone(),
         };
         let who = arrivals::runs_as(route, message);
-        let memories = memories::listing(runner, &runtime, &who).await;
+        memories = memories::listing(runner, &runtime, &who).await;
         if personal_notes || team_notes {
             let skills = Arc::clone(&skills);
             let span = blocking_span.clone();
             let read = move || {
                 let _entered = span.enter();
-                let mut text = String::new();
+                let mut personal = String::new();
+                let mut team = String::new();
                 if personal_notes {
-                    learned::append_personal(&mut text, &skills, &runtime, &who);
+                    learned::append_personal(&mut personal, &skills, &runtime, &who);
                 }
                 if team_notes {
-                    learned::append_team(&mut text, &runtime, &who);
+                    learned::append_team(&mut team, &runtime, &who);
                 }
-                text
+                (personal, team)
             };
             match runner
                 .thread_owner
                 .run(&runner.shell_threads, crate::threads::Work::Turn, read)
                 .await
             {
-                Ok(notes) => opening = notes,
+                Ok(notes) => (personal, team) = notes,
                 Err(error) => dekopon_core::warn_event!(
                     event: "gateway_learned_lookup_task_failed",
                     class: error.category(),
@@ -323,10 +326,7 @@ pub(super) async fn equip(
         } else {
             drop(runtime);
         }
-        if let Some(memories) = memories {
-            deferred.memories = Some(memories::recorded(&memories));
-            opening.push_str(&memories);
-        }
+        deferred.memories = memories.as_deref().map(memories::recorded);
         let Some(leg) = Arc::into_inner(leg) else {
             return Err(Box::new(Ended::failed("opening-task")));
         };
@@ -512,7 +512,9 @@ pub(super) async fn equip(
         runtime,
         past,
         prompt,
-        opening,
+        personal,
+        team,
+        memories,
         rules,
         assets,
         attachments: session_attachments,

@@ -9,7 +9,9 @@ pub(super) struct Run {
     pub(super) runtime: participants::Runtime,
     pub(super) past: PastRun,
     pub(super) prompt: Prompt,
-    pub(super) opening: String,
+    pub(super) personal: String,
+    pub(super) team: String,
+    pub(super) memories: Option<String>,
     pub(super) rules: Rules,
     pub(super) assets: Arc<SessionAssets>,
     pub(super) attachments: Arc<ReplyAttachments>,
@@ -324,7 +326,9 @@ impl Run {
             runtime: participants_runtime,
             mut past,
             prompt,
-            opening,
+            personal,
+            team,
+            memories,
             rules,
             assets,
             attachments: session_attachments,
@@ -493,7 +497,21 @@ impl Run {
                 });
             }
             let mut text = text;
-            text.push_str(&opening);
+            text.push_str(&personal);
+            let mut indexes = [team.as_str(), memories.as_deref().unwrap_or("")];
+            if (!team.is_empty() || memories.is_some())
+                && let Some(Commit::Journal { prior }) = &commit
+                && let Some(snapshot) = &recalled_journal
+                && model_claim
+                    .as_ref()
+                    .and_then(|claim| claim.scope.as_ref())
+                    .is_some_and(|scope| scope.conversation.kind == ConversationKind::DirectMessage)
+            {
+                learned::omit_repeats(&mut indexes, snapshot, prior);
+            }
+            for index in indexes {
+                text.push_str(index);
+            }
             if has_quotes {
                 quote_reminder.get_or_init(|| quotes::Reminder::History);
                 prior.push(dekopon_model::model::ModelMessage::user(quotes::REMINDER));
