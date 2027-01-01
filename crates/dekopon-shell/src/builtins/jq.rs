@@ -564,7 +564,7 @@ pub(crate) fn stream(
 
     let arena = Arena::default();
     let main = filter_term(&filter).map(|mut body| {
-        rewrite(&mut body, &arena, true);
+        rewrite(&mut body, &arena, true, false);
         // Only the loader may call the entry point, or an undefined `_main` would recurse.
         [
             Def {
@@ -581,7 +581,7 @@ pub(crate) fn stream(
     });
     let code = if main.is_some() { "_main" } else { &filter };
     let library = definitions()?.map(|mut def| {
-        rewrite(&mut def.body, &arena, false);
+        rewrite(&mut def.body, &arena, false, false);
         def
     });
     let modules = Loader::new(library.chain(main.into_iter().flatten()))
@@ -932,9 +932,14 @@ fn rewrite_target(target: &mut Term<&str>) {
     *target = Term::Call(UPDATE_PATH, vec![std::mem::take(target)]);
 }
 
-fn rewrite<'s>(term: &mut Term<&'s str>, arena: &'s Arena, format_numbers: bool) {
+fn rewrite<'s>(
+    term: &mut Term<&'s str>,
+    arena: &'s Arena,
+    format_numbers: bool,
+    assignment_target: bool,
+) {
     use Term::*;
-    let visit = |term: &mut Term<&'s str>| rewrite(term, arena, format_numbers);
+    let visit = |term: &mut Term<&'s str>| rewrite(term, arena, format_numbers, false);
     match term {
         Id | Recurse | Break(_) | Var(_) | Arr(None) => {}
         Num(n) => *n = unpadded(n),
@@ -964,12 +969,13 @@ fn rewrite<'s>(term: &mut Term<&'s str>, arena: &'s Arena, format_numbers: bool)
             }
         }
         BinOp(left, op, right) => {
-            visit(left);
-            visit(right);
-            if matches!(
+            let assignment = matches!(
                 op,
                 BinaryOp::Assign | BinaryOp::Update | BinaryOp::UpdateAlt | BinaryOp::UpdateMath(_)
-            ) {
+            );
+            rewrite(left, arena, format_numbers, assignment);
+            visit(right);
+            if assignment {
                 rewrite_target(left);
             }
             if let BinaryOp::Pipe(Some(pattern)) = op {
@@ -1046,7 +1052,11 @@ fn rewrite<'s>(term: &mut Term<&'s str>, arena: &'s Arena, format_numbers: bool)
                     Part::Range(start, end) => start.iter_mut().chain(end).for_each(format_index),
                 }
             }
-            *term = checked_path(*std::mem::take(inner), std::mem::take(&mut path.0));
+            *term = checked_path(
+                *std::mem::take(inner),
+                std::mem::take(&mut path.0),
+                assignment_target,
+            );
         }
     }
 }
@@ -1054,11 +1064,22 @@ fn rewrite<'s>(term: &mut Term<&'s str>, arena: &'s Arena, format_numbers: bool)
 fn checked_path<'s>(
     mut prefix: Term<&'s str>,
     parts: Vec<(Part<Term<&'s str>>, Opt)>,
+    assignment_target: bool,
 ) -> Term<&'s str> {
     use Term::{BinOp, Call, Id, Var};
     for (part, opt) in parts {
-        let key = match part {
-            Part::Index(Term::Str(None, _)) | Part::Range(..) => {
+        let (key, check) = match part {
+            Part::Index(key) if !matches!(key, Term::Str(None, _)) => (key, CHECK_INDEX),
+            Part::Range(start, end) if !assignment_target && (start.is_some() || end.is_some()) => {
+                // jaq's slice index preserves the path through null, but its range operation fails there.
+                let bound = |name, value: Option<_>| {
+                    let key = Term::Str(None, vec![StrPart::Str(name)]);
+                    (key, Some(value.unwrap_or_else(|| Call("null", vec![]))))
+                };
+                let slice = Term::Obj(vec![bound("start", start), bound("end", end)]);
+                (slice, CHECK_KEY)
+            }
+            Part::Index(_) | Part::Range(..) => {
                 if let Term::Path(_, path) = &mut prefix {
                     path.0.push((part, opt));
                 } else {
@@ -1066,7 +1087,6 @@ fn checked_path<'s>(
                 }
                 continue;
             }
-            Part::Index(key) => key,
         };
         // jq evaluates a computed key on the original input but checks it against the value at the prefix.
         let name = "$!key";
@@ -1075,7 +1095,7 @@ fn checked_path<'s>(
         } else {
             (Var(name), Some(key))
         };
-        let check = Call(CHECK_INDEX, vec![index]);
+        let check = Call(check, vec![index]);
         let checked = match opt {
             Opt::Essential => check,
             Opt::Optional => Term::TryCatch(Box::new(check), None),
@@ -1109,7 +1129,7 @@ fn rewrite_pattern<'s>(pattern: &mut Pattern<&'s str>, arena: &'s Arena, format_
     }
     if let Pattern::Obj(entries) = pattern {
         for (key, nested) in entries {
-            rewrite(key, arena, format_numbers);
+            rewrite(key, arena, format_numbers, false);
             if !matches!(key, Term::Str(None, _)) {
                 *key = Term::Call(CHECK_KEY, vec![std::mem::take(key)]);
             }

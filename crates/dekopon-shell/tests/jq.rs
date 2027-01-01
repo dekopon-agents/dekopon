@@ -545,6 +545,50 @@ fn deletions_resolve_disjoint_slices_and_indices_together() {
 }
 
 #[test]
+fn missing_and_null_slices_read_as_null_and_delete_nothing_like_jq_1_7() {
+    for input in [json!({"rows":[1,2]}), json!({"rows":[1,2],"missing":null})] {
+        assert_filter(".missing[:1]", input.clone(), Value::Null);
+        assert_filter("del(.missing[:1])", input.clone(), input);
+    }
+    assert_filter(
+        "[.rows[:.n],.missing[.n:],.missing[0:1]?,path(.missing[:.n]),.missing[]?]",
+        json!({"rows":[1,2],"n":1}),
+        json!([[1],null,null,["missing",{"start":null,"end":1}]]),
+    );
+    assert_filter(
+        "[.[] | .a[:1]?]",
+        json!([{},{"a":null},{"a":[1,2]},{"a":"éé"},{"a":42}]),
+        json!([null, null, [1], "é"]),
+    );
+}
+
+#[test]
+fn deleting_an_optional_slice_preserves_other_selections_like_jq_1_7() {
+    for source in [
+        "del(.rows[0],.missing[:1])",
+        "del(.missing[:1],.rows[0])",
+        r#"delpaths([["rows",0],["missing",{"start":null,"end":1}]])"#,
+        r#"delpaths([["missing",{"start":null,"end":1}],["rows",0]])"#,
+    ] {
+        assert_filter(source, json!({"rows":[1,2]}), json!({"rows":[2]}));
+        assert_filter(
+            source,
+            json!({"rows":[1,2],"missing":null}),
+            json!({"rows":[2],"missing":null}),
+        );
+        assert_filter(
+            source,
+            json!({"rows":[1,2],"missing":[3,4]}),
+            json!({"rows":[2],"missing":[4]}),
+        );
+        let failed = filter(source, json!({"rows":[1,2],"missing":5}));
+        assert_ne!(failed.exit_code.get(), 0, "{source}: {failed:?}");
+        assert!(failed.output.starts_with("jq: "), "{source}: {failed:?}");
+        assert_eq!(failed.output.lines().count(), 1, "{source}: {failed:?}");
+    }
+}
+
+#[test]
 fn deletions_skip_optional_lookups_through_null() {
     assert_filter(
         "del(.[][0]?)",
