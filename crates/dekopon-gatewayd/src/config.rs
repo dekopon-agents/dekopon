@@ -18,7 +18,7 @@ use dekopon_broker_protocol::{
 use dekopon_concurrency::offload;
 use dekopon_core::{
     AgentId, AttestedSubject, FileHygieneError, Subject,
-    fragments::{self, FragmentError, MergeRules},
+    fragments::{self, FragmentError},
 };
 use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
@@ -62,11 +62,7 @@ pub const DISCORD_ENDPOINT: &str = "https://discord.com";
 pub const TELEGRAM_ENDPOINT: &str = "https://api.telegram.org";
 pub const WHATSAPP_GRAPH_ENDPOINT: &str = "https://graph.facebook.com";
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-pub enum ConfigApiVersion {
-    #[serde(rename = "dekopon.dev/gatewayd/v1alpha1")]
-    V1Alpha1,
-}
+pub use fragments::GatewayApiVersion as ConfigApiVersion;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -229,17 +225,12 @@ fn registered_models<'de, D: serde::Deserializer<'de>>(
                         "model {name:?}: remove the name field, the map key already names the model"
                     ));
                 }
-                match settings
-                    .as_mapping_mut()
-                    .and_then(|fields| fields.remove("mount"))
-                {
-                    None | Some(Value::Bool(true)) => {
+                match fragments::model_mount(&mut settings) {
+                    Ok(true) => {
                         implicit.insert(name.clone());
                     }
-                    Some(Value::Bool(false)) => {}
-                    Some(_) => {
-                        problems.push(format!("model {name:?}: mount must be true or false"))
-                    }
+                    Ok(false) => {}
+                    Err(error) => problems.push(format!("model {name:?}: {error}")),
                 }
                 match serde_yaml::from_value(settings) {
                     Ok(model) => models.push(model),
@@ -1400,11 +1391,6 @@ pub(crate) fn load_settings(
     }
 }
 
-const MERGE_RULES: MergeRules = MergeRules {
-    merged_by_name: &["models", "routes"],
-    concatenated: &["transports"],
-};
-
 fn check_route_shape(mapping: &serde_yaml::Mapping) -> Result<(), serde_yaml::Error> {
     if mapping.contains_key("privateThreadModels") {
         return Err(serde::de::Error::custom(
@@ -1474,7 +1460,7 @@ fn load_fragments(
         parsed.push((path.clone(), mapping));
     }
     let incomplete = !refusals.is_empty();
-    let (merged, refusal) = fragments::merge_reporting(parsed, &MERGE_RULES);
+    let (merged, refusal) = fragments::merge_reporting(parsed, &fragments::GATEWAY);
     if let Some(refusal) = refusal {
         refusals.push(refusal.into());
     }
@@ -1944,7 +1930,7 @@ pub(crate) fn merged_mapping(
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let (merged, refusal) = fragments::merge_reporting(parsed, &MERGE_RULES);
+    let (merged, refusal) = fragments::merge_reporting(parsed, &fragments::GATEWAY);
     match refusal {
         Some(refusal) => Err(refusal.into()),
         None => Ok(merged),

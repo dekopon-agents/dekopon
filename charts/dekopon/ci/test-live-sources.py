@@ -97,6 +97,12 @@ def mounts(container):
     return {m["name"]: m for m in container["volumeMounts"]}
 
 
+def assert_shared_settings(gateway, broker, init):
+    assert mounts(broker)["gateway-config"] == mounts(gateway)["gateway-config"]
+    assert broker["args"][broker["args"].index("--gateway-config") + 1] == gateway["args"][1]
+    assert "gateway-config" not in mounts(init)
+
+
 def test_live_gateway_directory_and_nested_skills():
     _, deployment, pod, volumes, gateway, broker, init = render("-f", str(DIRECTORY))
     assert gateway["args"] == ["--config", "/etc/dekopon-gateway", "--shutdown-wait=600s"]
@@ -111,12 +117,12 @@ def test_live_gateway_directory_and_nested_skills():
     console = next(c for c in pod["spec"]["containers"] if c["name"] == "console")
     assert_skill_volumes(volumes, console, live)
     assert [v["name"] for v in pod["spec"]["volumes"] if v["name"].startswith("skills")] == ["skills-0", "skills-1"]
-    for name in ("gateway-config", "skills-0", "skills-1", "catalog"):
+    for name in ("skills-0", "skills-1", "catalog"):
         assert "subPath" not in mounts(gateway)[name]
         assert mounts(gateway)[name]["readOnly"] is True
         assert name not in mounts(broker) and name not in mounts(init)
     assert "config" not in mounts(gateway) and "config-source" not in mounts(gateway)
-    assert "gateway-config" not in mounts(broker)
+    assert_shared_settings(gateway, broker, init)
     assert "skills-source" not in volumes
     assert "/dekopon-skills-source" not in init["args"][0]
     for name in ("gateway-config", "skills-0", "skills-1"):
@@ -143,7 +149,7 @@ def test_inline_gateway_source_changes_without_broker_roll():
         assert volumes["gateway-config"]["secret"]["defaultMode"] & 0o004 == 0o004
         assert mounts(gateway)["gateway-config"]["readOnly"] is True
         assert "subPath" not in mounts(gateway)["gateway-config"]
-        assert "gateway-config" not in mounts(broker) and "gateway-config" not in mounts(init)
+        assert_shared_settings(gateway, broker, init)
         assert "gatewayd.yaml" not in init["args"][0]
         assert "gatewayd.yaml" not in str(volumes.get("config-source", {}))
         assert not any("gatewayd.yaml" in d.get("stringData", {}) and "broker.yaml" in d.get("stringData", {}) for d in docs)
@@ -204,7 +210,7 @@ def test_broker_projections_and_init_copies():
     assert volumes["gateway-config"]["secret"]["items"] == [
         {"key": "host.yaml", "path": "gatewayd.yaml"},
     ]
-    assert "gateway-config" not in mounts(broker) and "gateway-config" not in mounts(init)
+    assert_shared_settings(gateway, broker, init)
     assert "config-source" not in mounts(gateway)
     args = (
         "--set", "gateway.enabled=true", "--set", "gateway.config.existingSecret=gateway-authored",
@@ -286,10 +292,17 @@ def test_only_brokers_mount_the_live_directory_and_chart_peers():
             assert next(v for v in spec["volumes"] if v["name"] == volume) == {
                 "name": volume, "projected": {"defaultMode": 0o444, "sources": sources},
             }
-    _, _, pod, _, _, _, init = render(*BROKER_ONLY)
+    docs, _, pod, _, _, _, init = render(
+        *BROKER_ONLY, "--set", "configCheck.enabled=true", "--set", "configCheck.broker.configMap=candidate",
+    )
+    job = next(d for d in docs if d["kind"] == "Job" and d["metadata"]["name"].endswith("-config-check"))
+    check = next(c for c in job["spec"]["template"]["spec"]["containers"] if c["name"] == "check-broker")
     broker = next(c for c in pod["spec"]["containers"] if c["name"] == "broker")
     assert mounts(broker)["broker-config-directory"]["mountPath"] == "/etc/dekopon/broker.d"
     assert "broker-config-directory" not in mounts(init)
+    for container in (broker, check):
+        assert not any(arg.startswith("--gateway-config") for arg in container["args"])
+        assert not ({"gateway-source", "gateway-config"} & mounts(container).keys())
 
 
 def test_broker_check_projects_only_the_selected_configmap_ca():
@@ -390,6 +403,7 @@ def test_config_check_mounts_gateway_candidates_as_the_deployment_does():
     docs, _, _, deployment_volumes, _, _, _ = render(
         "-f", str(DIRECTORY),
         "--set", "configCheck.enabled=true",
+        "--set", "configCheck.broker.configMap=candidate-broker",
         "--set", "configCheck.gateway.configMap=dekopon-check-gatewayd-d",
         "--set", "configCheck.gateway.catalogConfigMap=dekopon-check-agents-d",
         "--set-json", "configCheck.gateway.skills=" + json.dumps({
@@ -403,6 +417,11 @@ def test_config_check_mounts_gateway_candidates_as_the_deployment_does():
     volumes = {v["name"]: v for v in spec["volumes"]}
     check = next(c for c in spec["containers"] if c["name"] == "check-gateway")
     init = next(c for c in spec["initContainers"] if c["name"] == "prepare-candidate")
+    broker = next(c for c in spec["containers"] if c["name"] == "check-broker")
+    assert "--gateway-config=/check/gatewayd.d" in broker["args"]
+    assert mounts(broker)["gateway-source"] == mounts(check)["gateway-source"]
+    assert volumes["gateway-source"]["configMap"]["name"] == "dekopon-check-gatewayd-d"
+    assert not ({"catalog-source", "against-source", "control-tls", "proxy-tls"} & mounts(broker).keys())
     assert check["args"][:4] == ["check", "/check/gatewayd.d", "--catalog=/check/agents.d", "--probe"]
     expected = {
         "gateway-source": "/check/gatewayd.d",

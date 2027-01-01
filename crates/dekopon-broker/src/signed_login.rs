@@ -6,7 +6,7 @@ use std::{
 
 use dekopon_broker_host::{AssertionScope, BoundCredential, TokenExchange};
 use dekopon_broker_protocol::{
-    Attestation, ChatScopeClaim, TraceParent,
+    Attestation, ChatIds, ChatScopeClaim, Connection, FolderPath, TraceParent,
     aws::{AwsHeaders, AwsRefusal, AwsTarget},
     gateway_control::{ConfirmedKey, Scope},
 };
@@ -170,7 +170,77 @@ impl GatewayLogins {
     }
 }
 
+#[derive(Debug)]
+pub struct ModelMounts {
+    chats: ChatIds,
+    registrations: BTreeMap<AwsTarget, String>,
+    policy: dekopon_policy::ModelPolicy,
+}
+
+impl ModelMounts {
+    pub fn new(
+        chats: ChatIds,
+        models: BTreeMap<String, (AwsTarget, BTreeSet<FolderPath>)>,
+    ) -> Result<Self, crate::PolicyBuildError> {
+        let mut targets = BTreeMap::new();
+        for (name, (target, paths)) in models {
+            let (_, mounts) = targets
+                .entry(target)
+                .or_insert_with(|| (name, BTreeSet::new()));
+            mounts.extend(paths);
+        }
+        let policy =
+            dekopon_policy::ModelPolicy::new(targets.values().flat_map(|(name, paths)| {
+                paths
+                    .iter()
+                    .map(move |path| (name.as_str(), path.to_string()))
+            }))?;
+        let registrations = targets
+            .into_iter()
+            .map(|(target, (name, _))| (target, name))
+            .collect();
+        Ok(Self {
+            chats,
+            registrations,
+            policy,
+        })
+    }
+
+    fn check(
+        &self,
+        scope: &Scope,
+        claim: &Attestation,
+        target: &AwsTarget,
+    ) -> Result<(), AwsRefusal> {
+        let model = self.registrations.get(target).ok_or(AwsRefusal::Mount)?;
+        let destination = claim
+            .comment
+            .as_ref()
+            .map_or(&scope.subject, |comment| comment.destination.name());
+        let connection = Connection::new(scope.transport_kind, scope.transport.clone());
+        let place = self
+            .chats
+            .deepest(&connection, &scope.conversation, Some(destination))
+            .ok_or(AwsRefusal::Mount)?;
+        let allowed = self.policy.permits(
+            &scope.principal,
+            model,
+            place.upward().map(|path| path.to_string()),
+        ).map_err(|error| {
+            dekopon_core::warn_event!(event: "broker_model_policy_failed", class: "policy", error: &error);
+            AwsRefusal::Mount
+        })?;
+        allowed.then_some(()).ok_or(AwsRefusal::Mount)
+    }
+}
+
 impl Broker {
+    #[must_use]
+    pub fn with_model_mounts(mut self, mounts: ModelMounts) -> Self {
+        self.model_mounts = Some(mounts);
+        self
+    }
+
     pub async fn sign_aws_post(
         &self,
         (peer, grant): (&AuthenticatedContext, Option<&crate::AttestorGrant>),
@@ -194,6 +264,10 @@ impl Broker {
         {
             return Err(reason);
         }
+        self.model_mounts
+            .as_ref()
+            .ok_or(AwsRefusal::Mount)?
+            .check(&scope, claim, target)?;
         let material = self
             .secrets
             .resolver

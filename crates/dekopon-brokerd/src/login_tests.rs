@@ -136,6 +136,7 @@ fn bearer(token: &str) -> Option<String> {
 }
 
 struct Deployment {
+    gateway: Option<PathBuf>,
     root: tempfile::TempDir,
     document: Value,
     secrets: Vec<Value>,
@@ -188,6 +189,7 @@ impl Deployment {
             }
         });
         Self {
+            gateway: None,
             root,
             document,
             secrets: Vec::new(),
@@ -301,7 +303,11 @@ impl Deployment {
 
     async fn serving(&self) -> Coordination {
         self.write();
-        let (candidate, report) = candidate_or_refusal(&self.config(), Mode::Boot).await;
+        let paths = crate::ConfigPaths {
+            broker: self.config(),
+            gateway: self.gateway.clone(),
+        };
+        let (candidate, report) = candidate_or_refusal(paths, Mode::Boot).await;
         assert!(report.problems.is_empty(), "{report:?}");
         Coordination::new(self.config(), candidate.expect("the broker boots"))
     }
@@ -314,7 +320,8 @@ impl Deployment {
 
     async fn checked(&self) -> Checked {
         self.write();
-        let report = crate::check(self.config(), None, None).await;
+        let report =
+            crate::check_with_gateway(self.config(), None, None, self.gateway.as_deref()).await;
         Checked {
             problems: report
                 .problems

@@ -8,6 +8,32 @@ use std::{
 use serde_yaml::{Mapping, Value};
 use thiserror::Error;
 
+pub const GATEWAY: MergeRules = MergeRules {
+    merged_by_name: &["models", "routes"],
+    concatenated: &["transports"],
+};
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, Eq, PartialEq)]
+pub enum GatewayApiVersion {
+    #[serde(rename = "dekopon.dev/gatewayd/v1alpha1")]
+    V1Alpha1,
+}
+
+#[derive(Debug, Error)]
+#[error("mount must be true or false")]
+pub struct InvalidModelMount;
+
+pub fn model_mount(settings: &mut Value) -> Result<bool, InvalidModelMount> {
+    match settings
+        .as_mapping_mut()
+        .and_then(|fields| fields.remove("mount"))
+    {
+        None => Ok(true),
+        Some(Value::Bool(mount)) => Ok(mount),
+        Some(_) => Err(InvalidModelMount),
+    }
+}
+
 pub struct MergeRules {
     pub merged_by_name: &'static [&'static str],
     pub concatenated: &'static [&'static str],

@@ -88,7 +88,7 @@ for m in broker_state:
 gateway_claim_views={"chatgpt":"/var/lib/dekopon/chatgpt", "gateway-journal":"/var/lib/dekopon-gatewayd/journal", "gateway-assets":"/var/lib/dekopon-gatewayd/assets", "gateway-wakes":"/var/lib/dekopon-gatewayd/wakes"}
 for m in gateway_state:
     assert gateway_claim_views.get(m.get("subPath"))==m["mountPath"], m
-assert "config" not in gm and "gateway-config" not in bm
+assert "config" not in gm and bm["gateway-config"] == gm["gateway-config"]
 assert "tmp" not in gm and "gateway-tmp" not in bm
 volumes={v["name"]:v for v in pod["volumes"]}
 assert volumes["gateway-tmp"]["emptyDir"]=={"sizeLimit":"1152Mi"}

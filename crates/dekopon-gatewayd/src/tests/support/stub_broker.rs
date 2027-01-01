@@ -413,12 +413,13 @@ pub(crate) async fn start_chat_broker(
 }
 
 pub(crate) async fn serve_chat_broker(
-    config_path: PathBuf,
+    config_path: impl Into<dekopon_brokerd::ConfigPaths>,
     socket: PathBuf,
     stopped: tokio::sync::oneshot::Receiver<()>,
 ) -> (ResolvedBroker, tokio::task::JoinHandle<()>) {
     use tracing::instrument::WithSubscriber as _;
 
+    let config_path = config_path.into();
     dekopon_brokerd::enable_test_component_memoization();
     let broker_task = tokio::spawn(
         async move {

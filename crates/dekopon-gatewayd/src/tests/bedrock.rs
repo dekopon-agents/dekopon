@@ -614,8 +614,6 @@ async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
     let (stop_sts, stopped) = tokio::sync::oneshot::channel();
     let sts = tokio::spawn(listener.serve(app, 4, shutdown_on(stopped)));
     let (document, socket) = bedrock_broker(&root, &authority, &cert);
-    let (stop_broker, stopped) = tokio::sync::oneshot::channel();
-    let (_, broker) = serve_chat_broker(document, socket, stopped).await;
     write(
         "catalog.yaml",
         include_bytes!("../../../../examples/native-readonly/catalog.yaml"),
@@ -632,6 +630,12 @@ async fn bedrock_example_signs_tool_turns_and_renews_only_after_expiry() {
             &format!("serverUid: {}", crate::current_uid()),
         );
     let path = write("gateway.yaml", yaml.as_bytes());
+    let paths = dekopon_brokerd::ConfigPaths {
+        broker: document,
+        gateway: Some(path.clone()),
+    };
+    let (stop_broker, stopped) = tokio::sync::oneshot::channel();
+    let (_, broker) = serve_chat_broker(paths, socket, stopped).await;
     let server = LoopbackServer::sequence([
         tool_stream(
             "call",

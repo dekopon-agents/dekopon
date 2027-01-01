@@ -183,6 +183,9 @@ spec:
 {{- end }}
             - check
             - /check/broker.d
+{{- if $check.gateway.configMap }}
+            - --gateway-config=/check/gatewayd.d
+{{- end }}
 {{- if $store }}
             - --provider-set=/check/provider-set/providers.yaml
             - --store={{ $storeDir }}
@@ -199,6 +202,11 @@ spec:
             - name: check
               mountPath: /check
               readOnly: true
+{{- if $check.gateway.configMap }}
+            - name: gateway-source
+              mountPath: /check/gatewayd.d
+              readOnly: true
+{{- end }}
             - name: broker-source
               mountPath: /check/broker.d
               readOnly: true
