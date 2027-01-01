@@ -2546,7 +2546,7 @@ fn resolve_with_service(
         let slack = connection.service() == ChatTransportKind::Slack;
         let trigger = sources
             .get("trigger")
-            .filter(|_| folders::covers_slack_channel(&path))
+            .filter(|_| folders::covers_slack(&path, ConversationKind::Channel))
             .and_then(|owner| triggers.get(owner))
             .cloned();
         let resolved = Arc::new(resolve_liveness(connection.service(), route.indicators));
@@ -2601,7 +2601,7 @@ fn resolve_with_service(
         };
         let thread_models = route
             .menu
-            .filter(|_| slack && path.holds(ConversationKind::DirectMessage))
+            .filter(|_| folders::covers_slack(&path, ConversationKind::DirectMessage))
             .unwrap_or_default();
         routes.push(ResolvedRoute {
             tool_output,
