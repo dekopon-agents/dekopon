@@ -364,6 +364,133 @@ fn the_offered_tool_set_is_fixed_for_the_whole_session_while_assets_change() {
 }
 
 #[test]
+fn prompt_deltas_continue_until_the_recorded_image_changes() {
+    use dekopon_model::asset::BlobReference;
+    use dekopon_model::model::{ContentPart, MessageContent};
+    use dekopon_test_support::CaptureLayer;
+    use std::sync::Arc;
+    use tracing_subscriber::prelude::*;
+
+    struct ImageModel(ScriptedModel);
+    impl ImageModel {
+        fn image(bytes: &[u8]) -> BlobReference {
+            BlobReference::new(
+                Arc::new(DiskBlob::from_bytes(bytes).unwrap()),
+                bytes.len(),
+                1,
+            )
+        }
+    }
+    impl AssetSource for ImageModel {
+        fn fetch(&self, id: u64) -> Result<FetchedAsset, String> {
+            assert_eq!(id, 1);
+            Ok(FetchedAsset {
+                encoding: AssetEncoding::Identity,
+                name: "photo.png".into(),
+                mime: "image/png".into(),
+                data: Self::image(b"abc"),
+            })
+        }
+        fn offers_fetch(&self) -> bool {
+            true
+        }
+        fn prepare_request(&self, messages: &mut [ModelMessage], _: usize) -> super::AssetRequest {
+            let step = self.0.observed_messages.lock().len() + 1;
+            for message in messages {
+                if let ModelMessage::User {
+                    content: MessageContent::Parts(parts),
+                } = message
+                    && let [ContentPart::Text(_), part] = parts.as_mut_slice()
+                    && let ContentPart::Image { data, .. } = part
+                {
+                    match step {
+                        2..=4 => *data = Self::image(b"abc"),
+                        5 => *data = Self::image(b"xyz"),
+                        6 => *part = ContentPart::Text(data.release_notice()),
+                        _ => panic!("unexpected image at step {step}"),
+                    }
+                }
+            }
+            super::AssetRequest::default()
+        }
+    }
+    impl ChatModel for ImageModel {
+        fn complete(
+            &self,
+            messages: &[ModelMessage],
+            tools: &[ModelTool],
+            options: &CompletionOptions,
+            on_event: &mut (dyn FnMut(TurnEvent) -> ControlFlow<()> + Send),
+        ) -> Result<AssistantTurn, InferenceError> {
+            for part in messages.iter().filter_map(ModelMessage::parts).flatten() {
+                if let ContentPart::Image { data, .. } = part {
+                    data.read().unwrap();
+                    assert!(data.sha256().is_some());
+                }
+            }
+            self.0.complete(messages, tools, options, on_event)
+        }
+    }
+
+    let capture = CaptureLayer::workspace();
+    let _guard = tracing_subscriber::registry()
+        .with(capture.clone())
+        .set_default();
+    let model = ImageModel(ScriptedModel::new([
+        asset_call(1),
+        script_call("first", "true"),
+        script_call("second", "true"),
+        script_call("third", "true"),
+        script_call("fourth", "true"),
+        answer("done"),
+    ]));
+    run_prompt_session(
+        &model,
+        &RecordingRuntime::new(0),
+        SessionInputs::new("fetch", limits(6, 8)).with_assets(&model),
+        &[],
+    )
+    .0
+    .unwrap();
+
+    let prompts = capture.events_where(
+        "dekopon_agent::audit",
+        &[("audit.event", "agent.model.prompt")],
+    );
+    let requests = model.0.observed_messages.lock();
+    let tools = model.0.observed_tools.lock();
+    let scopes = ["full", "delta", "delta", "delta", "full", "full"];
+    assert_eq!(prompts.len(), scopes.len());
+    assert_eq!(requests.len(), scopes.len());
+    let mut rebuilt = Vec::new();
+    for (index, scope) in scopes.into_iter().enumerate() {
+        let prompt = &prompts[index];
+        assert_eq!(
+            prompt.field("transcript.scope"),
+            Some(scope),
+            "step {}",
+            index + 1
+        );
+        let definitions = prompt.field("gen_ai.tool.definitions");
+        if scope == "full" {
+            rebuilt.clear();
+            assert_eq!(
+                serde_json::from_str::<Value>(definitions.unwrap()).unwrap(),
+                json!(tools[index])
+            );
+        } else {
+            assert!(definitions.is_none());
+        }
+        let emitted: Vec<Value> = serde_json::from_str(prompt.field("messages").unwrap()).unwrap();
+        let expected = json!(requests[index]);
+        let expected = expected.as_array().unwrap();
+        assert_eq!(emitted, expected[rebuilt.len()..]);
+        rebuilt.extend(emitted);
+        assert_eq!(&rebuilt, expected);
+    }
+}
+
+#[test]
 fn request_preparation_receives_the_retained_text_attachment_charge() {
     struct MeasuredText {
         source: FixedAssets,

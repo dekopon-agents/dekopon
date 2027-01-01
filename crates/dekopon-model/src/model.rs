@@ -137,15 +137,18 @@ impl fmt::Debug for ContentPart {
     }
 }
 
+fn image_description(mime: &str, data: &crate::asset::BlobReference) -> String {
+    match data.sha256() {
+        Some(digest) => format!("[{mime}, {} bytes] sha256:{digest}", data.len()),
+        None => format!("[{mime}, {} bytes]", data.len()),
+    }
+}
+
 impl Serialize for ContentPart {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Text(text) => serializer.serialize_str(text),
-            Self::Image { mime, data } => match data.sha256() {
-                Some(digest) => serializer
-                    .serialize_str(&format!("[{mime}, {} bytes] sha256:{digest}", data.len())),
-                None => serializer.serialize_str(&format!("[{mime}, {} bytes]", data.len())),
-            },
+            Self::Image { mime, data } => serializer.serialize_str(&image_description(mime, data)),
             Self::File { name, mime, data } => {
                 serializer.serialize_str(&format!("[{name} ({mime}), {} bytes]", data.len()))
             }
@@ -312,15 +315,19 @@ impl ModelMessage {
             } => {
                 let mut prepared = None;
                 for (index, part) in parts.iter().enumerate() {
-                    let notice = match part {
-                        ContentPart::Image { data, .. }
-                        | ContentPart::File { data, .. }
-                        | ContentPart::Audio { data, .. } => data.prepared_notice(),
+                    let text = match part {
+                        ContentPart::Image { mime, data } => Some(
+                            data.prepared_notice()
+                                .unwrap_or_else(|| image_description(mime, data)),
+                        ),
+                        ContentPart::File { data, .. } | ContentPart::Audio { data, .. } => {
+                            data.prepared_notice()
+                        }
                         ContentPart::Text(_) => None,
                     };
-                    if let Some(notice) = notice {
+                    if let Some(text) = text {
                         prepared.get_or_insert_with(|| parts.clone())[index] =
-                            ContentPart::Text(notice);
+                            ContentPart::Text(text);
                     }
                 }
                 match prepared {
