@@ -2067,7 +2067,11 @@ async fn the_card_and_the_streamed_answer_below_it_both_show() {
     turn.answer(&answer).await;
     let thread = slack.thread();
     assert_eq!(thread.len(), 2, "{thread:?}");
-    assert_eq!(plan_rows(&thread[0]), 3);
+    assert_eq!(plan_rows(&thread[0]), 1);
+    assert_eq!(
+        thread[0]["blocks"][0]["tasks"][0]["title"],
+        "Step 3 is working on it"
+    );
     for task in thread[0]["blocks"][0]["tasks"].as_array().unwrap() {
         assert_eq!(task["status"], "complete");
     }
