@@ -621,19 +621,23 @@ async fn stop_holds_a_refused_part_but_leaves_an_in_flight_part_uncertain() {
 
 #[tokio::test]
 async fn telegram_file_only_answers_keep_one_footer() {
-    check_file_only_answer(Service::Telegram, None).await;
+    check_file_answers(Service::Telegram, None).await;
 }
 
 #[tokio::test]
 async fn discord_file_only_answers_keep_one_footer_and_step_summary() {
-    check_file_only_answer(Service::Discord, Some("probe succeeded")).await;
+    check_file_answers(Service::Discord, Some("probe succeeded")).await;
 }
 
-async fn check_file_only_answer(service: Service, steps: Option<&str>) {
+async fn check_file_answers(service: Service, steps: Option<&str>) {
     use crate::progress::Footer;
 
     let names = ["asset-1.png", "asset-2.png"];
-    for refused in [None, Some(1), Some(0)] {
+    let mut cases = vec![("", None), ("", Some(1)), ("", Some(0))];
+    if steps.is_some() {
+        cases.push(("Here it is.", None));
+    }
+    for (caption, refused) in cases {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&calls);
         let endpoint = serve_http(move |path, _, body| {
@@ -646,7 +650,7 @@ async fn check_file_only_answer(service: Service, steps: Option<&str>) {
             calls.push(body.to_owned());
             reply.bytes(service, path)
         });
-        let mut answer = OutboundReply::with_images("", generated_images(2))
+        let mut answer = OutboundReply::with_images(caption, generated_images(2))
             .with_footer(Some(Footer::Custom("42 tokens".into())));
         answer.steps = steps.map(str::to_owned);
         let delivery = final_answer(
@@ -660,12 +664,15 @@ async fn check_file_only_answer(service: Service, steps: Option<&str>) {
         let calls = calls.lock();
         assert_eq!(calls.len(), 2 + usize::from(refused.is_some()));
         for (body, name) in calls.iter().zip(names) {
+            assert_eq!(body.matches("filename=\"").count(), 1);
             assert!(body.contains(&format!("filename=\"{name}\"")));
         }
-        let accepted: String = calls
+        let accepted_posts = calls
             .iter()
             .enumerate()
-            .filter(|(index, _)| Some(*index) != refused)
+            .filter(|(index, _)| Some(*index) != refused);
+        let accepted: String = accepted_posts
+            .clone()
             .map(|(_, body)| body.as_str())
             .collect();
         assert_eq!(
@@ -674,6 +681,7 @@ async fn check_file_only_answer(service: Service, steps: Option<&str>) {
         );
         if let Some(index) = refused {
             let notice = service.posted("", &calls[2]);
+            assert!(!notice.contains(names[1 - index]));
             assert_eq!(
                 notice.lines().next().unwrap(),
                 format!("Not attached: {}", names[index])
@@ -681,7 +689,31 @@ async fn check_file_only_answer(service: Service, steps: Option<&str>) {
         }
         assert_eq!(accepted.matches("42 tokens").count(), 1, "{refused:?}");
         if let Some(steps) = steps {
+            let mut embeds = Vec::new();
+            for (index, body) in accepted_posts {
+                let post: Value = if index < names.len() {
+                    let (_, payload) = body.split_once("name=\"payload_json\"\r\n\r\n").unwrap();
+                    let upload: Value =
+                        serde_json::from_str(payload.lines().next().unwrap()).unwrap();
+                    assert_eq!(upload["content"], "");
+                    let expected = (index == 0 && !caption.is_empty()).then(|| json!(caption));
+                    assert_eq!(upload.pointer("/embeds/0/description"), expected.as_ref());
+                    upload
+                } else {
+                    serde_json::from_str(body).unwrap()
+                };
+                if let Some(items) = post["embeds"].as_array() {
+                    embeds.extend_from_slice(items);
+                }
+            }
+            assert!(!accepted.contains("[empty response]"));
             assert_eq!(accepted.matches(steps).count(), 1, "{refused:?}");
+            assert_eq!(embeds.len(), 1);
+            assert_eq!(
+                embeds[0]["fields"],
+                json!([{"name": "Steps", "value": steps}])
+            );
+            assert_eq!(embeds[0]["footer"]["text"], "42 tokens");
         }
     }
 }
