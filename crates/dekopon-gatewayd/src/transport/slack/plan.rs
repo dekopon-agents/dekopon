@@ -29,13 +29,9 @@ enum Stage {
 
 impl Plan {
     pub(crate) fn start(note: &ProgressNote) -> Option<Self> {
-        let titles = note.checklist()?;
-        let steps: Vec<_> = titles
-            .split('|')
-            .map(|s| Item {
-                title: s.trim().to_owned(),
-                took: None,
-            })
+        let steps: Vec<_> = note
+            .checklist_titles()?
+            .map(|title| Item { title, took: None })
             .collect();
         if steps.len() < 2 || steps.iter().any(|item| item.title.is_empty()) {
             return None;

@@ -1,7 +1,10 @@
 use std::{cell::Cell, collections::BTreeSet};
 
 use crate::interp::telemetry::StageObservation;
-use dekopon_process::pipe::{PipeReader, ReadOutcome};
+use dekopon_process::{
+    LimitExceeded,
+    pipe::{PipeReader, ReadOutcome},
+};
 
 use clap::{Arg, ArgAction, Command as ClapCommand};
 use hifijson::{
@@ -36,7 +39,7 @@ const HOST_REACHING_FILTERS: &[&str] = &["env", "now"];
 
 macro_rules! flags {
     () => {
-        "-r -c -n -s --arg NAME VALUE"
+        "-r -R -c -n -s --arg NAME VALUE"
     };
 }
 
@@ -44,8 +47,10 @@ const FLAGS: &str = flags!();
 
 pub(crate) const HELP: &str = concat!(
     flags!(),
-    " (long forms: --raw-output --compact-output --null-input --slurp)\n",
+    " (long forms: --raw-output --raw-input --compact-output --null-input --slurp)\n",
     "Input comes from the pipe, or from the FILE operands after the filter, read as one stream.\n",
+    "Use -R for one string per line without the line feed. ",
+    "`jq -Rs . draft.txt` buffers the whole file as one string, including final newlines.\n",
     "`echo '[{\"value\":1e3},{\"value\":5}]' | jq 'max_by(.value)'` ",
     "picks the record with the largest number, `{\"value\":1e3}` (1000).\n",
     "`echo '[1,\"a\"]' | jq -r '@tsv'` prints an array of scalars as one tab-separated row. ",
@@ -55,7 +60,7 @@ pub(crate) const HELP: &str = concat!(
     "and even negation can round large IDs; ",
     "regex classes and case-insensitive matching are ASCII-only; ",
     "debug and stderr print nothing extra; a failing filter exits 1, not 5.\n",
-    "Refused: every other flag (--argjson -e -j -R -S ...); ",
+    "Refused: every other flag (--argjson -e -j -S ...); ",
     "input inputs now env $ENV IN INDEX tostream; regex look-around."
 );
 
@@ -68,27 +73,27 @@ pub(crate) fn valid_name(name: &str) -> bool {
 pub(crate) struct Options {
     filter: String,
     bindings: Vec<(String, String)>,
-    raw: bool,
-    null_input: bool,
-    slurp: bool,
+    raw_output: bool,
+    pub(crate) input: Input,
 }
 
-impl Options {
-    pub(crate) fn reads_input(&self) -> bool {
-        !self.null_input
-    }
+pub(crate) enum Input {
+    Null,
+    Json { slurp: bool },
+    Raw { slurp: bool },
 }
 
 pub(crate) fn options(arguments: &[String]) -> Result<(Options, Vec<String>), CommandFailure> {
     let mut grammar = ClapCommand::new("jq");
-    for (id, short, long) in [
-        ("raw", 'r', "raw-output"),
-        ("compact", 'c', "compact-output"),
-        ("null", 'n', "null-input"),
-        ("slurp", 's', "slurp"),
+    for (short, long) in [
+        ('r', "raw-output"),
+        ('R', "raw-input"),
+        ('c', "compact-output"),
+        ('n', "null-input"),
+        ('s', "slurp"),
     ] {
         grammar = grammar.arg(
-            Arg::new(id)
+            Arg::new(long)
                 .short(short)
                 .long(long)
                 .action(ArgAction::SetTrue),
@@ -121,6 +126,14 @@ pub(crate) fn options(arguments: &[String]) -> Result<(Options, Vec<String>), Co
             bindings.push((name.clone(), value.clone()));
         }
     }
+    let slurp = matches.get_flag("slurp");
+    let input = if matches.get_flag("null-input") {
+        Input::Null
+    } else if matches.get_flag("raw-input") {
+        Input::Raw { slurp }
+    } else {
+        Input::Json { slurp }
+    };
     Ok((
         Options {
             filter: matches
@@ -128,9 +141,8 @@ pub(crate) fn options(arguments: &[String]) -> Result<(Options, Vec<String>), Co
                 .cloned()
                 .unwrap_or_default(),
             bindings,
-            raw: matches.get_flag("raw"),
-            null_input: matches.get_flag("null"),
-            slurp: matches.get_flag("slurp"),
+            raw_output: matches.get_flag("raw-output"),
+            input,
         },
         named_files(&matches),
     ))
@@ -145,21 +157,14 @@ fn scalar_boundary(next: Option<u8>) -> bool {
     )
 }
 
-fn documents(
+fn input_bytes(
     reader: &mut PipeReader<StageObservation>,
     mut budget: Budget,
-    position: &Cell<(usize, usize)>,
-) -> impl Iterator<Item = Result<Val, CommandFailure>> {
+) -> impl Iterator<Item = Result<u8, LimitExceeded>> {
     let mut chunk = Vec::new().into_iter();
-    let bytes = std::iter::from_fn(move || {
+    std::iter::from_fn(move || {
         loop {
             if let Some(byte) = chunk.next() {
-                let (line, column) = position.get();
-                position.set(if byte == b'\n' {
-                    (line + 1, 0)
-                } else {
-                    (line, column + 1)
-                });
                 return Some(Ok(byte));
             }
             match reader.read(budget.tree()) {
@@ -172,6 +177,31 @@ fn documents(
                 Ok(ReadOutcome::End) => return None,
                 Err(limit) => return Some(Err(limit)),
             }
+        }
+    })
+}
+
+fn raw_string(
+    bytes: impl Iterator<Item = Result<u8, LimitExceeded>>,
+) -> Result<Val, CommandFailure> {
+    let bytes = bytes.collect::<Result<Vec<_>, _>>()?;
+    String::from_utf8(bytes)
+        .map(Val::from)
+        .map_err(|error| CommandFailure::failed(format!("jq: {error}. Use UTF-8 text with -R.")))
+}
+
+fn documents(
+    bytes: impl Iterator<Item = Result<u8, LimitExceeded>>,
+    position: &Cell<(usize, usize)>,
+) -> impl Iterator<Item = Result<Val, CommandFailure>> {
+    let bytes = bytes.inspect(|byte| {
+        if let Ok(byte) = byte {
+            let (line, column) = position.get();
+            position.set(if *byte == b'\n' {
+                (line + 1, 0)
+            } else {
+                (line, column + 1)
+            });
         }
     });
     let mut lexer = IterLexer::new(bytes.fuse());
@@ -506,18 +536,30 @@ pub(crate) fn stream(
     let Options {
         filter,
         bindings,
-        raw,
-        null_input,
-        slurp,
+        raw_output,
+        input,
     } = opts;
     let position = Cell::new((1, 0));
-    let documents = documents(reader, budget.fork(), &position);
-    let inputs: Box<dyn Iterator<Item = Result<Val, CommandFailure>>> = if null_input {
-        Box::new(std::iter::once(Ok(Val::Null)))
-    } else if slurp {
-        Box::new(std::iter::once_with(|| documents.collect()))
-    } else {
-        Box::new(documents)
+    let bytes = input_bytes(reader, budget.fork());
+    let inputs: Box<dyn Iterator<Item = Result<Val, CommandFailure>>> = match input {
+        Input::Null => Box::new(std::iter::once(Ok(Val::Null))),
+        Input::Raw { slurp: true } => Box::new(std::iter::once_with(|| raw_string(bytes))),
+        Input::Raw { slurp: false } => {
+            let mut bytes = bytes.peekable();
+            Box::new(std::iter::from_fn(move || {
+                bytes.peek()?;
+                let line = bytes.by_ref().take_while(|byte| !matches!(byte, Ok(b'\n')));
+                Some(raw_string(line))
+            }))
+        }
+        Input::Json { slurp } => {
+            let documents = documents(bytes, &position);
+            if slurp {
+                Box::new(std::iter::once_with(|| documents.collect()))
+            } else {
+                Box::new(documents)
+            }
+        }
     };
 
     let functions = jaq_core::funs()
@@ -533,6 +575,7 @@ pub(crate) fn stream(
         )
         .chain([
             update_path(),
+            run((OPEN_BOUND, v(0), |_| bome(Ok(Val::Null)))),
             run((CHECK_INDEX, v(1), |cv| unary(cv, checked_index))),
             run((CHECK_KEY, v(1), |cv| {
                 unary(cv, |value, key| {
@@ -617,7 +660,7 @@ pub(crate) fn stream(
             let produced = result
                 .map_err(describe_exception)
                 .map_err(CommandFailure::failed)?;
-            let printed = match (raw, &produced) {
+            let printed = match (raw_output, &produced) {
                 (true, Val::TStr(text)) => String::from_utf8_lossy(text).into_owned().into_bytes(),
                 (_, value) => serde_json::to_vec(&Output(value, 0))
                     .map_err(|error| CommandFailure::failed(format!("jq: {error}")))?,
@@ -653,8 +696,10 @@ fn filter_term(filter: &str) -> Option<Term<&str>> {
 const SHORTEN: &str = "_shorten";
 const WRITE_JSON: &str = "_tojson";
 const CHECK_KEY: &str = "!check_key";
+const OPEN_BOUND: &str = "!open_bound";
 const CHECK_INDEX: &str = "!check_index";
 const UPDATE_PATH: &str = "!update_path";
+const FIRST: &str = "!first";
 const HAS: &str = "!has";
 
 fn checked_index(value: Val, key: Val) -> jaq_json::ValR {
@@ -847,7 +892,6 @@ fn insert_missing(root: Val, key: &Val, value: Val) -> jaq_json::ValR {
 const BUILTIN_DEFS: &str = r"
     def flatten($depth):
         if $depth > 0 then map(if isarray then flatten($depth - 1)[] else . end) end;
-    def map_values(f): .[] |= first(f);
     def delpaths($paths):
         def reachable($path):
             reduce $path[] as $key (.; select(. != null) | .[$key]) | $path;
@@ -868,16 +912,19 @@ fn definitions<'s>() -> Result<impl Iterator<Item = Def<&'s str>>, CommandFailur
         args: vec!["$key"],
         body: Term::Call(HAS, vec![Term::Call(CHECK_KEY, vec![Term::Var("$key")])]),
     };
+    let first = Def {
+        name: FIRST,
+        args: vec!["f"],
+        body: Term::Call("first", vec![*call("f")]),
+    };
     let builtins = load::parse(BUILTIN_DEFS, |parser| parser.defs())
         .ok_or_else(|| CommandFailure::failed("jq: invalid builtin definitions"))?;
-    Ok([write_json, has]
+    Ok([write_json, has, first]
         .into_iter()
-        .chain(jaq_core::defs().filter(|def| {
-            !matches!(
-                def.name,
-                "join" | "from_entries" | "del" | "delpaths" | "map_values"
-            )
-        }))
+        .chain(
+            jaq_core::defs()
+                .filter(|def| !matches!(def.name, "join" | "from_entries" | "del" | "delpaths")),
+        )
         .chain(jaq_std::defs().filter(|def| def.name != "flatten" || def.args.is_empty()))
         .chain(jaq_json::defs().filter(|def| def.name != "tonumber"))
         .chain(builtins)
@@ -919,14 +966,17 @@ fn calculation(term: Term<&str>) -> Term<&str> {
     )
 }
 
-fn rewrite_target(target: &mut Term<&str>) {
+fn rewrite_assignment(target: &mut Term<&str>, op: &BinaryOp<&str>, rhs: &mut Term<&str>) {
     if matches!(target, Term::Recurse) {
         return;
     }
     if let Term::Path(inner, path) = target
-        && let Some((Part::Range(..), opt)) = path.0.last()
+        && let Some((Part::Range(start, end), opt)) = path.0.last()
         && (matches!(opt, Opt::Essential) || path.0.len() == 1 && matches!(**inner, Term::Id))
     {
+        if matches!(op, BinaryOp::Update) && start.is_none() && end.is_none() {
+            *rhs = Term::Call(FIRST, vec![std::mem::take(rhs)]);
+        }
         return;
     }
     *target = Term::Call(UPDATE_PATH, vec![std::mem::take(target)]);
@@ -976,7 +1026,7 @@ fn rewrite<'s>(
             rewrite(left, arena, format_numbers, assignment);
             visit(right);
             if assignment {
-                rewrite_target(left);
+                rewrite_assignment(left, op, right);
             }
             if let BinaryOp::Pipe(Some(pattern)) = op {
                 rewrite_pattern(pattern, arena, format_numbers);
@@ -1074,7 +1124,7 @@ fn checked_path<'s>(
                 // jaq's slice index preserves the path through null, but its range operation fails there.
                 let bound = |name, value: Option<_>| {
                     let key = Term::Str(None, vec![StrPart::Str(name)]);
-                    (key, Some(value.unwrap_or_else(|| Call("null", vec![]))))
+                    (key, Some(value.unwrap_or_else(|| Call(OPEN_BOUND, vec![]))))
                 };
                 let slice = Term::Obj(vec![bound("start", start), bound("end", end)]);
                 (slice, CHECK_KEY)

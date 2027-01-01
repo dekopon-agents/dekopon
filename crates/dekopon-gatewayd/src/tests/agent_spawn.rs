@@ -2939,6 +2939,157 @@ fn failed_helper(failure: &str) -> &str {
         .unwrap_or_else(|| panic!("no helper ID in {failure}"))
 }
 
+async fn tail_routes(spool: bool) -> Arc<RoutingTable> {
+    crate::children::tests::routes_with(|config| {
+        config["routes"]["/fauxlack/dev/dm"]["limits"] = json!({"toolOutput":{
+            "strategy":"pi", "budget":{"lines":2}, "keep":{"tail":{"lines":2}}, "spool":spool
+        }});
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn helper_output_uses_the_chat_preview_and_saves_only_the_requested_copy() {
+    use super::spooled_output::{BIG, NEEDLE, big_output, pool};
+    use dekopon_core::spool::{CopyStatus, Receipt};
+
+    let whole = big_output();
+    for (routes, spool, tail) in [
+        (routes().await, true, false),
+        (tail_routes(true).await, true, true),
+        (tail_routes(false).await, false, true),
+    ] {
+        let directory = temporary();
+        let root = directory.path().canonicalize().unwrap();
+        let storage = root.join("storage");
+        let mounted = Mounted::with_workspace(&root, &storage).await;
+        let reviewer = ModelScript::new([script_call(BIG), answer("Checked.")]);
+        let models = Arc::new(Models {
+            writer: Arc::new(ModelScript::new([script_call(SPAWN), answer("Done.")])),
+            reviewer: Arc::new(Arc::clone(&reviewer)),
+        });
+        let runner = journaled_runner(mounted.broker.clone(), models, &root.join("journal"));
+        let mut inbound = message_from(SUBJECT, "Review");
+        inbound.conversation = direct("second");
+        let room = AskingRoom::serve(mounted, runner, routes, Arc::default(), inbound);
+        let bound = route(&room.routes, "writer");
+        room.turn(&bound, room.inbound.clone()).await;
+        room.runner.thread_owner.drain().await;
+        room.serving
+            .finish(&[("POST", "/v1/subagents/local-qwen")])
+            .await;
+
+        assert_eq!(reviewer.requests(), 2);
+        let tool = tool_message(&reviewer, 1);
+        assert!(!tool.contains(NEEDLE));
+        let host = dekopon_storage_host::StorageHost::open(storage, Default::default()).unwrap();
+        let files = host
+            .list_spools(SystemTime::now() + Duration::from_secs(1), None)
+            .unwrap();
+        assert_eq!(files.len(), usize::from(spool));
+        let (copy, footer) = if let [file] = files.as_slice() {
+            let claim = crate::children::tests::claim(
+                "writer",
+                room.inbound.transport_kind,
+                room.inbound.conversation,
+                None,
+            );
+            let workspace = pool(&host, &claim);
+            let path = format!("spool/{}", file.id);
+            let saved = workspace.open(&path).unwrap();
+            assert!(saved.read_at(0, 1 << 20).unwrap() == whole.as_bytes());
+            (
+                CopyStatus::Whole {
+                    id: file.id.clone(),
+                },
+                format!(". Full output: {path}"),
+            )
+        } else {
+            (
+                CopyStatus::NotKept {
+                    reason: "this route's strategy keeps no copy".into(),
+                },
+                String::new(),
+            )
+        };
+        let receipt = Receipt {
+            bytes: whole.len() as u64,
+            lines: 3000,
+            copy,
+        };
+        let preview = tool
+            .strip_suffix(&format!("\n{receipt}\n[exit code: 0]"))
+            .unwrap();
+        if tail {
+            assert_eq!(
+                preview,
+                format!(
+                    "{:033}\n{:033}\n[Showing lines 2999-3000 of 3000{footer}]",
+                    2998, 2999
+                )
+            );
+        } else {
+            let (head, tail) = preview.split_once("\n…15498 tokens truncated…\n").unwrap();
+            assert_eq!(
+                head.strip_prefix("Warning: truncated output (original token count: 25498)\nTotal output lines: 3000\n").unwrap(),
+                &whole[..20_000]
+            );
+            assert_eq!(tail, &whole[whole.len() - 20_000..whole.len() - 1]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_helper_output_keeps_the_configured_tail_and_small_results_arrive_whole() {
+    use super::spooled_output::BIG;
+
+    let directory = temporary();
+    let writer = Arc::new(Steps::default());
+    writer
+        .then(|_| script_call(SPAWN))
+        .then(|prompt| {
+            let id = failed_helper(&prompt.last().unwrap().1);
+            script_call(&format!("dekopon agent message {id} 'Finish.'"))
+        })
+        .then(|_| answer("Done."));
+    let reviewer = ModelScript::results([
+        Ok(script_call(BIG)),
+        Err(InferenceError::DeadlineExceeded),
+        Ok(script_call(&format!("{BIG}; echo resumed"))),
+        Ok(script_call("printf small; exit 7")),
+        Ok(answer("Checked.")),
+    ]);
+    let room =
+        AskingRoom::metered(directory.path(), &writer, Arc::new(Arc::clone(&reviewer))).await;
+    let routes = tail_routes(true).await;
+    let mut bound = route(&routes, "writer");
+    bound.limits.max_steps = 8;
+    room.turn(&bound, room.inbound.clone()).await;
+    room.runner.thread_owner.drain().await;
+    let failure = writer.last(1);
+    let id = failed_helper(&failure);
+    room.serving
+        .finish(&[
+            ("POST", "/v1/subagents/local-qwen"),
+            ("POST", &format!("{MESSAGE_PATH}/{id}")),
+        ])
+        .await;
+    assert_eq!(reviewer.requests(), 5);
+    assert_eq!(reviewer.cache_key(1), reviewer.cache_key(2));
+    let tool = tool_message(&reviewer, 3);
+    let (preview, receipt) = tool.split_once("\n[incomplete: ").unwrap();
+    assert_eq!(
+        preview,
+        format!("{:033}\nresumed\n[Showing lines 3000-3001 of 3001]", 2999)
+    );
+    assert!(
+        receipt.starts_with(
+            "102,000 bytes, 3,001 lines; not kept: this agent can't read the workspace;"
+        )
+    );
+    assert_eq!(tool_message(&reviewer, 4), "small\n[exit code: 7]");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_captured_helper_replays_once_and_preserves_later_reasoning() {
     use super::memory::{
@@ -3384,7 +3535,7 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
             let failure = &prompt.last().unwrap().1;
             let helper = failed_helper(failure);
             assert!(
-                failure.contains("model turn deadline exceeded"),
+                failure.contains("model call deadline exceeded"),
                 "{failure}"
             );
             assert!(!failure.contains("hidden-result"));
@@ -3408,7 +3559,7 @@ async fn pickup_crosses_signed_scripts_and_pipes_only_the_answer() {
     let failure = writer.last(1);
     let id = failed_helper(&failure);
     assert!(
-        failure.contains(&format!("[{id} failed: model turn deadline exceeded")),
+        failure.contains(&format!("[{id} failed: model call deadline exceeded")),
         "{failure}"
     );
     assert!(failure.contains("tokens unknown"), "{failure}");
@@ -3475,7 +3626,7 @@ async fn forgetting_a_record_drops_pickup_before_the_parent_turn_ends() {
             let id = prompt
                 .iter()
                 .rev()
-                .find(|(_, text)| text.contains("model turn deadline exceeded"))
+                .find(|(_, text)| text.contains("model call deadline exceeded"))
                 .map(|(_, text)| failed_helper(text))
                 .unwrap();
             script_call(&format!("dekopon agent message {id} 'Finish.'"))
@@ -3557,6 +3708,45 @@ fn subagent_field(capture: &CaptureLayer, field: &str) -> String {
     let value = values.next().unwrap_or_else(|| panic!("missing {field}"));
     assert_eq!(values.next(), None, "{field}");
     value.to_owned()
+}
+
+#[tokio::test]
+async fn the_parent_can_distinguish_a_helpers_step_limit_from_cancellation() {
+    for (closing, reason) in [
+        (
+            Ok(answer("")),
+            "model did not produce a final answer within 2 steps",
+        ),
+        (Err(InferenceError::Cancelled), "cancelled"),
+    ] {
+        let (capture, _guard) = capture_spans();
+        let directory = temporary();
+        let writer = Arc::new(Steps::default());
+        writer
+            .then(|_| script_call(SPAWN))
+            .then(|_| answer("Done."));
+        let reviewer =
+            ModelScript::results([Ok(script_call("true")), Ok(script_call("true")), closing]);
+        let room =
+            AskingRoom::metered(directory.path(), &writer, Arc::new(Arc::clone(&reviewer))).await;
+        let mut bound = route(&room.routes, "writer");
+        bound.limits.max_steps = 2;
+        bound.limits.max_capability_calls = 8;
+        room.turn(&bound, room.inbound.clone()).await;
+        room.runner.thread_owner.drain().await;
+        room.serving
+            .finish(&[("POST", "/v1/subagents/local-qwen")])
+            .await;
+
+        assert_eq!(reviewer.requests(), 3);
+        let requests = capture.events_where(
+            "dekopon_http_host::audit",
+            &[("audit.event", "accounting.http.request")],
+        );
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].field("http.response.status_code"), Some("502"));
+        assert_eq!(writer.last(1).lines().next(), Some(reason));
+    }
 }
 
 #[tokio::test]

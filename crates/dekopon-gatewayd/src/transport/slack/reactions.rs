@@ -128,11 +128,14 @@ pub(super) struct Reaction<'a> {
 impl<'a> Reaction<'a> {
     pub(super) fn parse(payload: &'a Value, bot: Option<&str>) -> Option<Self> {
         let event = &payload["event"];
-        let mut name = event["reaction"].as_str()?.splitn(2, "::skin-tone-");
-        let gesture = match (name.next()?, name.next()) {
-            ("-1" | "thumbsdown", None) => Gesture::Leave,
-            ("+1" | "thumbsup", None | Some("2" | "3" | "4" | "5" | "6")) => Gesture::Wake,
-            (rating @ ("heart" | "fire"), None) => Gesture::Rate(rating),
+        let mut parts = event["reaction"].as_str()?.splitn(2, "::skin-tone-");
+        let name = parts.next()?;
+        let tone = parts.next();
+        let valid_tone = matches!(tone, None | Some("2" | "3" | "4" | "5" | "6"));
+        let gesture = match name {
+            "-1" | "thumbsdown" if valid_tone => Gesture::Leave,
+            "+1" | "thumbsup" if valid_tone => Gesture::Wake,
+            "heart" | "fire" if tone.is_none() => Gesture::Rate(name),
             _ => return None,
         };
         let channel = event["item"]["channel"].as_str()?;

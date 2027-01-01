@@ -3,10 +3,10 @@ use dekopon_broker_protocol::{BrokerResponse, SpoolOperation};
 use dekopon_core::spool::SpoolInfo;
 use std::os::unix::fs::FileExt as _;
 
-const NEEDLE: &str = "NEEDLE-ONLY-IN-THE-MIDDLE";
-pub(super) const BIG: &str = r#"awk 'BEGIN { for (i = 0; i < 3000; i++) if (i == 1500) print "NEEDLE-ONLY-IN-THE-MIDDLE"; else printf "%033d\n", i }'"#;
+pub(super) const NEEDLE: &str = "NEEDLE-ONLY-IN-THE-MIDDLE";
+pub(crate) const BIG: &str = r#"awk 'BEGIN { for (i = 0; i < 3000; i++) if (i == 1500) print "NEEDLE-ONLY-IN-THE-MIDDLE"; else printf "%033d\n", i }'"#;
 
-fn big_output() -> String {
+pub(super) fn big_output() -> String {
     (0..3000)
         .map(|index| {
             if index == 1500 {
@@ -164,7 +164,7 @@ fn spool_identity(claim: &Attestation) -> dekopon_storage_host::PoolIdentity {
     )
 }
 
-fn pool(
+pub(super) fn pool(
     host: &dekopon_storage_host::StorageHost,
     claim: &Attestation,
 ) -> Arc<dekopon_storage_host::Pool> {
@@ -885,9 +885,14 @@ fn transcript(style: &str, printed: Printed, receipt: Receipt<'_>) -> String {
         Receipt::Saved(id) => (
             format!(". Full output: spool/{id}"),
             format!(" Full output saved to: spool/{id}"),
-            format!(
-                "the whole output is in spool/{id}; read it with fs cat spool/{id} --lines A:B or rg -n PATTERN spool/{id}"
-            ),
+            match printed {
+                Printed::Lines => format!(
+                    "the whole output is in spool/{id}; read it with fs cat spool/{id} --lines A:B or rg -n PATTERN spool/{id}"
+                ),
+                Printed::Long | Printed::Short => format!(
+                    "the whole output is in spool/{id}; read it with cut -c 1-200 spool/{id} or, for JSON, jq '.status' spool/{id}"
+                ),
+            },
         ),
         Receipt::NotKept(reason) => (
             String::new(),
@@ -982,6 +987,51 @@ async fn a_first_large_result_can_be_listed_and_read_in_full_at_its_receipt_path
     );
     assert!(files.lock().reads == [Printed::Lines.output().as_bytes()]);
     assert!(received.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_receipt_commands_read_a_slice_and_a_small_json_field_without_spooling_again() {
+    let dir = temporary();
+    let (broker, mut received) = spool_broker(dir.path(), Workspace::Pools).await;
+    let script = r#"awk 'BEGIN {
+        printf "{\"before\":\""
+        for (i=0; i<64; i++) printf "%01024d", i
+        printf "\",\"status\":\"ready\",\"after\":\""
+        for (i=0; i<64; i++) printf "%01024d", i
+        print "\"}"
+    }'"#;
+    let models = ModelScript::new([script_call(script), answer("saved")]);
+    let runner = runner(broker, Arc::clone(&models), 4);
+    let run = || {
+        run_session(
+            Arc::clone(&runner),
+            route(model_config()),
+            message("run"),
+            Arc::new(RecordingDriver::default()),
+        )
+    };
+    run().await;
+    let spool = received.try_recv().expect("saved JSON");
+    let tool = tool_message(&models, 1);
+    assert!(!tool.contains("ready"));
+    let advice = tool
+        .strip_suffix("]\n[exit code: 0]")
+        .unwrap()
+        .split_once("; read it with ")
+        .unwrap()
+        .1;
+    let (cut, jq) = advice.split_once(" or, for JSON, ").expect("both commands");
+    models
+        .turns
+        .lock()
+        .extend([Ok(script_call(&format!("{jq}; {cut}"))), Ok(answer("read"))]);
+    run().await;
+    let slice = std::str::from_utf8(&spool.bytes[..200]).unwrap();
+    assert_eq!(
+        tool_message(&models, 3),
+        format!("\"ready\"\n{slice}\n[exit code: 0]")
+    );
+    assert!(received.try_recv().is_err(), "no second spool");
 }
 
 #[tokio::test(flavor = "multi_thread")]

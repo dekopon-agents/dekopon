@@ -31,7 +31,7 @@ could not run.
 - Slack group DMs and invited private threads share an ordered history across grants, on purpose:
   one per thread, or one per group DM under `memory.level: channel`. Registered speakers share
   authored messages, delivered replies and captured tool calls and results. Quote unregistered
-  speakers' posts with their Slack identity, source and registration status. Their words can steer
+  speakers with a stable label per history, source and registration status. Their words can steer
   how a member's grants and credentials are used. Only the current registered speaker initiates
   work under their own Cedar authority.
 - When Slack changes a DM ID, use the history Slack exposes at the destination. On a group DM move,

@@ -26,6 +26,7 @@ pub(crate) use stream::StreamFailure;
 
 use dekopon_concurrency::{Mutex, Queue, Refuse, Sender};
 use std::{
+    borrow::Cow,
     collections::{HashSet, VecDeque},
     sync::{
         Arc,
@@ -1631,6 +1632,17 @@ fn fits_update(text: &str) -> bool {
 
 fn notification_text(text: &str) -> &str {
     notification_prefix(text, NOTIFICATION_MAX_LENGTH)
+}
+
+fn answer_notification(text: &str) -> Cow<'_, str> {
+    const NOTICE: &str = "\n\nPreview shortened. See the message blocks for the full text.";
+    let shown = notification_text(text);
+    if shown.len() == text.len() {
+        return Cow::Borrowed(text);
+    }
+    let room = NOTIFICATION_MAX_LENGTH - notification_length(NOTICE);
+    let prefix = notification_prefix(shown, room);
+    Cow::Owned(format!("{prefix}{NOTICE}"))
 }
 
 fn notification_prefix(text: &str, limit: usize) -> &str {

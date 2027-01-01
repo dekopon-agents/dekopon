@@ -332,6 +332,19 @@ pub(crate) struct InferenceResponse {
     context: ProviderFailure,
 }
 
+pub(crate) struct ResponseContext(ProviderFailure);
+
+impl ResponseContext {
+    pub(crate) fn finish(
+        self,
+        result: Result<AssistantTurn, InferenceError>,
+    ) -> Result<AssistantTurn, InferenceError> {
+        result
+            .inspect_err(|_| record_phase(FailurePhase::ReadingBody))
+            .map_err(|error| response_context(error, self.0))
+    }
+}
+
 impl InferenceResponse {
     pub(crate) async fn chunk(
         &mut self,
@@ -406,9 +419,7 @@ impl InferenceResponse {
         control
             .check()
             .inspect_err(|_| record_phase(FailurePhase::ReadingBody))?;
-        decode(&bytes)
-            .inspect_err(|_| record_phase(FailurePhase::ReadingBody))
-            .map_err(|error| response_context(error, self.context))
+        ResponseContext(self.context).finish(decode(&bytes))
     }
 
     pub(crate) async fn check(
@@ -495,7 +506,7 @@ impl InferenceResponse {
                  impl FnMut(SseEvent<'_>, &mut Progress) -> Result<ControlFlow<()>, InferenceError>
                  + Send
              ),
-    ) -> Result<(), InferenceError> {
+    ) -> Result<ResponseContext, InferenceError> {
         let mut framer = SseFramer::default();
         let result = read_async_stream(
             self.response.bytes_stream(),
@@ -512,9 +523,13 @@ impl InferenceResponse {
         } else {
             StreamEnd::Read(self.context.retry_after)
         };
-        result
-            .inspect_err(|_| record_phase(FailurePhase::ReadingBody))
-            .map_err(|error| response_context(error, self.context))
+        match result {
+            Ok(()) => Ok(ResponseContext(self.context)),
+            Err(error) => {
+                record_phase(FailurePhase::ReadingBody);
+                Err(response_context(error, self.context))
+            }
+        }
     }
 }
 

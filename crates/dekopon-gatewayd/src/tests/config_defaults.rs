@@ -152,16 +152,35 @@ async fn journal_less_persistent_memory_warns_once_and_has_no_durable_policy() {
     let catalog_path = directory.path().join("dekopon.yaml");
     fs::write(&catalog_path, catalog_text(true, Some("reasoning"))).expect("catalog fixture");
     fs::set_permissions(&catalog_path, fs::Permissions::from_mode(0o600)).expect("private catalog");
-    let report = crate::check(write_config(directory.path(), &input), None, None).await;
-    assert!(report.problems.is_empty(), "{:?}", report.problems);
-    assert_eq!(
+    let warnings = async |input: &Value| {
+        let report = crate::check(write_config(directory.path(), input), None, None).await;
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
         report
             .warnings
             .iter()
-            .filter(|warning| matches!(warning, crate::CheckWarning::MemoryWithoutJournal))
-            .count(),
-        1
+            .map(|warning| dekopon_core::error_chain(warning))
+            .collect::<Vec<_>>()
+    };
+    let base = "sessions.memory.path is unset. Chat history expires on idle or restart and memory tools are unavailable.";
+    assert_eq!(warnings(&input).await, [base]);
+
+    input["sessions"]["durable"] = json!({"path": directory.path().join("state.sqlite")});
+    assert_eq!(
+        warnings(&input).await,
+        [format!(
+            "{base} On persistent routes, sessions.durable.path can still hold unencrypted subagent conversations and tool results across restarts."
+        )]
     );
+
+    let mut journaled = input.clone();
+    journaled["sessions"]["memory"] = json!({"path": "journal"});
+    journaled["sessions"]["assets"] = json!({"path": "assets"});
+    assert!(warnings(&journaled).await.is_empty());
+
+    for path in ["/fauxlack/dev/dm", "/fauxlack/dev/channel"] {
+        input["routes"][path]["memory"] = json!({"mode": "oneShot"});
+    }
+    assert!(warnings(&input).await.is_empty());
 }
 
 #[tokio::test]

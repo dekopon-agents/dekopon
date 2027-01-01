@@ -129,9 +129,9 @@ pub enum InferenceError {
     Authentication(#[from] AuthError),
     #[error("model rate limited: {0}")]
     RateLimited(#[from] RateLimitError),
-    #[error("model turn deadline exceeded")]
+    #[error("model call deadline exceeded")]
     DeadlineExceeded,
-    #[error("model turn interrupted by its caller")]
+    #[error("model call interrupted by its caller")]
     Cancelled,
     #[error("{0}")]
     OverBudget(dekopon_model_token_governor::Refusal),
@@ -728,6 +728,25 @@ pub struct RateLimitError(#[source] pub ProviderFailure);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_model_calls_name_the_call_and_keep_the_cause() {
+        for (error, message, kind) in [
+            (
+                InferenceError::DeadlineExceeded,
+                "model call deadline exceeded",
+                "deadline-exceeded",
+            ),
+            (
+                InferenceError::Cancelled,
+                "model call interrupted by its caller",
+                "cancelled",
+            ),
+        ] {
+            assert_eq!(error.to_string(), message);
+            assert_eq!(error.kind().as_str(), kind);
+        }
+    }
 
     #[test]
     fn provider_failure_display_omits_option_debug_wrappers() {

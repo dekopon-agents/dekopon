@@ -12,6 +12,7 @@ use crate::{
         note_event,
     },
     session::SessionCancellation,
+    transport::slack::notification_length,
 };
 use dekopon_agent::{
     CancelSource, CancelVia, ProgressEvent, ProgressNote, ProgressSink as _, StepOutcome,
@@ -255,10 +256,23 @@ async fn an_answer_appears_as_it_is_written_and_ends_as_the_same_answer_sent_who
         assert!(!piece.starts_with(' '), "{piece:?}");
     }
     assert_whole_and_once(&slack, &answer).await;
+    assert_eq!(slack.of("chat.update")[0]["text"], answer);
 }
 
 fn repeated(text: &str, chars: usize) -> String {
     text.chars().cycle().take(chars).collect()
+}
+
+fn assert_shortened_preview(update: &Value, answer: &str) {
+    let shown = update["text"].as_str().unwrap();
+    let prefix = shown
+        .strip_suffix("\n\nPreview shortened. See the message blocks for the full text.")
+        .expect("a shortened preview points to the full text");
+    assert!(
+        !prefix.is_empty() && answer.starts_with(prefix),
+        "{prefix:?}"
+    );
+    assert!(notification_length(shown) <= 3_000);
 }
 
 #[tokio::test]
@@ -278,8 +292,8 @@ async fn an_answer_past_an_edits_text_limit_as_slack_counts_it_still_ends_in_pla
         assert!(slack.of("chat.delete").is_empty());
         assert!(slack.of("chat.postMessage").is_empty());
         let end = slack.of("chat.update").remove(0);
-        let shown = end["text"].as_str().unwrap();
-        assert!(!shown.is_empty() && answer.starts_with(shown), "{shown:?}");
+        assert_eq!(end["blocks"][0]["text"], answer);
+        assert_shortened_preview(&end, &answer);
     }
 }
 
@@ -306,22 +320,36 @@ async fn every_edit_that_fits_a_message_keeps_its_text_within_slacks_count() {
         .edit(&posted, &line)
         .await
         .expect("the live line is taken");
-    driver
-        .slack()
-        .expect("a Slack driver")
-        .act_on_message(
-            &crate::transport::slack::PostContext::reply(thread),
-            dekopon_agent::attachment::MessageAction::Edit {
-                ts: &posted.id,
-                text: &text,
-            },
-        )
-        .await
-        .expect("the agent's own edit is taken");
+    let context = crate::transport::slack::PostContext::reply(thread);
+    let at_limit = "✅".repeat(50);
+    assert_eq!(notification_length(&at_limit), 3_000);
+    let over_limit = format!("{at_limit}x");
+    let answers = [&text, &at_limit, &over_limit];
+    for answer in answers {
+        driver
+            .slack()
+            .expect("a Slack driver")
+            .act_on_message(
+                &context,
+                dekopon_agent::attachment::MessageAction::Edit {
+                    ts: &posted.id,
+                    text: answer,
+                },
+            )
+            .await
+            .expect("the agent's own edit is taken");
+    }
     let edits = slack.of("chat.update");
-    assert_eq!(edits.len(), 2);
-    for edit in edits {
-        assert_eq!(edit["blocks"][0]["text"], text);
+    assert_eq!(edits.len(), 1 + answers.len());
+    assert_eq!(edits[0]["blocks"][0]["text"], text);
+    assert!(text.starts_with(edits[0]["text"].as_str().unwrap()));
+    for (edit, answer) in edits[1..].iter().zip(answers) {
+        assert_eq!(edit["blocks"][0]["text"], *answer);
+        if notification_length(answer) <= 3_000 {
+            assert_eq!(edit["text"], *answer);
+        } else {
+            assert_shortened_preview(edit, answer);
+        }
     }
 }
 
@@ -1177,6 +1205,9 @@ async fn a_streamed_message_slack_will_not_delete_becomes_the_start_of_the_reply
             .answer(&text)
             .await;
         let mut shown = slack.thread();
+        if case == Case::SeveralMessages {
+            assert_shortened_preview(&slack.of("chat.update")[0], &text);
+        }
         if case == Case::EditRefused {
             let left = shown.remove(0);
             assert!(text.starts_with(left["text"].as_str().unwrap()));

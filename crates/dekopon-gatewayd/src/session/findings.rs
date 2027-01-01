@@ -39,6 +39,8 @@ impl Chat<'_> {
             granted,
             leg,
         } = self;
+        let stem = key.journal_stem();
+        tracing::Span::current().record("gen_ai.conversation.id", stem.as_str());
         let participant = leg.participant();
         if slack_history::enabled(route, message) {
             let room = slack_history::Room {
@@ -79,7 +81,7 @@ impl Chat<'_> {
             runner,
             window,
             slack_history::Record {
-                stem: key.journal_stem(),
+                stem,
                 audience: match leg.continuity_policy() {
                     ContinuityPolicy::Relaxed => Audience::Relaxed,
                     ContinuityPolicy::Paranoid => Audience::Grant(grant.clone()),

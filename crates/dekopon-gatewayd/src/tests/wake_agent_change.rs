@@ -947,3 +947,213 @@ async fn cancelling_before_or_after_the_disabled_wait_stays_final_on_reload() {
         assert!(wakes::stored_wakes(&store).is_empty());
     }
 }
+
+mod control {
+    use super::*;
+    use axum::{
+        Router,
+        body::Body,
+        http::{Method, Request, StatusCode},
+        response::Response,
+    };
+    use dekopon_agent::{CallStart, IdSequence};
+    use dekopon_broker_protocol::gateway_control::{
+        ConfirmedKey, INSPECT_OPERATION, INSPECT_PATH, SETTINGS_PATCH_OPERATION, SETTINGS_PATH,
+        SETTINGS_READ_OPERATION, Scope,
+    };
+    use sha2::{Digest as _, Sha256};
+
+    use crate::{
+        calls::TurnCalls,
+        children::tests::{idle, scope_of},
+        control::{
+            router,
+            tests::{AUDIENCE, signing_fixture, stores},
+        },
+        gateway::CurrentGeneration,
+    };
+
+    const PATCH: &[u8] = br#"{"set":{"progressDetail":"off"}}"#;
+
+    struct Client {
+        app: Router,
+        signer: ConfirmedKey,
+    }
+
+    impl Client {
+        async fn request(&self, scope: &Scope, operation: &str) -> Response {
+            let (method, path, body) = match operation {
+                INSPECT_OPERATION => (Method::GET, INSPECT_PATH, None),
+                SETTINGS_READ_OPERATION => (Method::GET, SETTINGS_PATH, None),
+                SETTINGS_PATCH_OPERATION => (Method::PATCH, SETTINGS_PATH, Some(PATCH)),
+                _ => panic!("unexpected operation"),
+            };
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let digest = body.map(|bytes| Sha256::digest(bytes).into());
+            let token = self
+                .signer
+                .sign_http(AUDIENCE, operation, scope, now..now + 15, digest)
+                .unwrap();
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {}", token.expose()))
+                .header("content-type", "application/json")
+                .body(Body::from(body.unwrap_or_default()))
+                .unwrap();
+            tower_service::Service::call(&mut self.app.clone(), request)
+                .await
+                .unwrap()
+        }
+
+        async fn view(&self, scope: &Scope, operation: &str) -> Value {
+            let response = self.request(scope, operation).await;
+            assert_eq!(response.status(), StatusCode::OK, "{operation}");
+            let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        async fn refused(&self, scope: &Scope) {
+            for operation in [
+                INSPECT_OPERATION,
+                SETTINGS_READ_OPERATION,
+                SETTINGS_PATCH_OPERATION,
+            ] {
+                assert_eq!(
+                    self.request(scope, operation).await.status(),
+                    StatusCode::NOT_FOUND,
+                    "{operation}"
+                );
+            }
+        }
+    }
+
+    async fn routes(root: &Path, document: &Value) -> Arc<RoutingTable> {
+        Arc::new(
+            RoutingTable::bind(&resolved(root, document).await, &reviewer_and_planner()).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn comment_and_restored_reminder_use_the_watching_dm_and_the_writers_settings() {
+        let directory = temporary();
+        let root = directory.path();
+        let mut document = reader_dm(root);
+        document["models"]["dm-model"] = document["models"]["local-qwen"].clone();
+        let dm = &mut document["routes"]["/slack/dev/dm/reader"];
+        dm["model"] = json!("dm-model");
+        dm["limits"] = json!({"maxSteps":7, "maxCapabilityCalls":19});
+        dm["progressDetail"] = json!("detailed");
+        let only_dm = routes(root, &document).await;
+        let mut with_parent = document.clone();
+        with_parent["routes"]["/slack/dev"] = json!({
+            "agent":"reviewer", "model":"local-qwen", "progressDetail":"plain",
+            "limits":{"maxSteps":3, "maxCapabilityCalls":8}
+        });
+        let both = routes(root, &with_parent).await;
+        with_parent["routes"]["/slack/dev/dm/reader"]["agent"] = json!("planner");
+        let reassigned = routes(root, &with_parent).await;
+        let message = comment_in_dm();
+        let route = both.route(&message).unwrap();
+        let anchor = Anchor::from_inbound(&message, route).unwrap();
+        let comment = anchor.claim(Trigger::Wake);
+        save(root, |store| later(store, anchor));
+        let acquired = acquire(&root.join("state/state.sqlite"));
+        let now = SystemTime::now();
+        let (store, _) = restored(&acquired, now);
+        let reminder = due(&store, now + AFTER)
+            .pop()
+            .unwrap()
+            .fired
+            .anchor()
+            .claim(Trigger::Wake);
+        let generation = CurrentGeneration::boot(Arc::clone(&both), Arc::default());
+        let (live, children) = idle();
+        let calls = TurnCalls::new(Arc::clone(&live), Arc::clone(&both)).bound(
+            &IdSequence::for_session(),
+            route,
+            None,
+        );
+        let (signer, verifier) = signing_fixture(root, AUDIENCE).await;
+        let client = Client {
+            app: router(
+                generation.clone(),
+                verifier,
+                stores(Some(Arc::clone(&acquired.store))),
+                crate::session::MailRoom::idle(),
+                (live, children),
+            ),
+            signer,
+        };
+        let tree = wakes::probe_tree();
+        for (name, claim) in [("comment", comment), ("reminder", reminder)] {
+            let writer = scope_of(&claim, "writer", &name.parse().unwrap());
+            let registered = calls.begin(CallStart {
+                invocation: &writer.invocation,
+                tree: &tree,
+                claim: Some(&claim),
+                principal: Some(&writer.principal),
+            });
+            for table in [&both, &only_dm] {
+                generation.replace_routes_for_test(Arc::clone(table));
+                let inspection = client.view(&writer, INSPECT_OPERATION).await;
+                let settings = client.view(&writer, SETTINGS_READ_OPERATION).await;
+                assert_eq!(
+                    json!([
+                        inspection["configuredModel"],
+                        inspection["maxSteps"],
+                        inspection["maxCapabilityCalls"],
+                        settings["defaults"]["progressDetail"]
+                    ]),
+                    json!(["dm-model", 7, 19, "detailed"]),
+                    "{name}"
+                );
+            }
+            let mut other = writer.clone();
+            other.subject = dekopon_core::AttestedSubject::github_user("u9xyz", 43)
+                .unwrap()
+                .name()
+                .clone();
+            client.refused(&other).await;
+            let mut other = writer.clone();
+            other.invocation = "other".parse().unwrap();
+            client.refused(&other).await;
+            let mut other = writer.clone();
+            other.conversation.id = "dother".into();
+            client.refused(&other).await;
+            generation.replace_routes_for_test(Arc::clone(&reassigned));
+            client.refused(&writer).await;
+            generation.replace_routes_for_test(Arc::clone(&only_dm));
+            assert_eq!(
+                client.view(&writer, SETTINGS_READ_OPERATION).await["effective"]["progressDetail"],
+                "detailed"
+            );
+            let patched = client.view(&writer, SETTINGS_PATCH_OPERATION).await;
+            assert_eq!(patched["defaults"]["progressDetail"], "detailed");
+            assert_eq!(patched["effective"]["progressDetail"], "off");
+            assert_eq!(
+                client.view(&writer, SETTINGS_READ_OPERATION).await["effective"]["progressDetail"],
+                "off"
+            );
+            let mut reader = writer.clone();
+            reader.principal = "reader".parse().unwrap();
+            reader.subject = message.comment.as_ref().unwrap().destination.name().clone();
+            assert_eq!(
+                client.view(&reader, SETTINGS_READ_OPERATION).await["effective"]["progressDetail"],
+                "detailed"
+            );
+            drop(registered);
+            client.refused(&writer).await;
+            let patch = serde_json::from_value(json!({"reset":["progressDetail"]})).unwrap();
+            acquired
+                .store
+                .patch_settings(&writer.principal, &writer.agent, patch)
+                .unwrap();
+        }
+    }
+}
