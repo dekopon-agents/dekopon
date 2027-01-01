@@ -1063,7 +1063,13 @@ async fn load_directory(
     let mut retired = Vec::new();
     let mut refusals = Vec::new();
     for path in fragments {
-        let bytes = read_owner_only(&path, owner, HARD_MAX_CONFIG_BYTES).await?;
+        let bytes = match read_owner_only(&path, owner, HARD_MAX_CONFIG_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                refusals.push(error);
+                continue;
+            }
+        };
         let mapping = match yaml::from_slice::<serde_yaml::Mapping>(&bytes) {
             Ok(mapping) => mapping,
             Err(error) => {

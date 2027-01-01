@@ -170,7 +170,7 @@ async fn a_start_refused_for_undecodable_settings_never_shows_their_bytes() {
 }
 
 #[test]
-fn check_and_start_name_each_malformed_fragment_in_order_without_its_contents() {
+fn check_and_start_report_fragment_permissions_and_yaml_in_order_without_contents() {
     let root = private_directory();
     let directory = private_directory();
     let path = directory.path();
@@ -185,28 +185,53 @@ fn check_and_start_name_each_malformed_fragment_in_order_without_its_contents() 
         &path.join("host.yaml"),
         &serde_json::to_vec(&document).unwrap(),
     );
-    write_owner_only(&path.join("b.yaml"), b"strict: \"sentinel-bravo\n");
-    write_owner_only(&path.join("a.yaml"), b"value: sentinel-alpha\nitems: [\n");
+    let [a, b, c] = ["a.yaml", "b.yaml", "c.yaml"].map(|name| path.join(name));
+    write_owner_only(&c, b"value: sentinel-charlie\nitems: [\n");
+    write_owner_only(&b, b"{}");
+    fs::set_permissions(&b, fs::Permissions::from_mode(0o664)).unwrap();
+    write_owner_only(&a, b"value: sentinel-alpha\nitems: [\n");
 
-    let check = finished(broker().arg("check").arg(path).args(["--output", "json"]));
-    let start = finished(broker().arg("--config").arg(path));
-    for output in [&check, &start] {
+    let check = || finished(broker().arg("check").arg(path).args(["--output", "json"]));
+    let problems = || {
+        let output = check();
+        let start = finished(broker().arg("--config").arg(path));
         assert_eq!(output.status.code(), Some(1));
-        for sentinel in ["sentinel-alpha", "sentinel-bravo"] {
-            assert!(!output_text(output).contains(sentinel));
+        for result in [&output, &start] {
+            assert!(!output_text(result).contains("sentinel-"));
         }
+        let mut report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["ok"], false);
+        let problems: Vec<String> = serde_json::from_value(report["problems"].take()).unwrap();
+        let cause = refused(&start);
+        assert!(cause.ends_with(&problems.join("; ")), "{cause}");
+        for problem in &problems {
+            assert_eq!(cause.matches(problem).count(), 1);
+        }
+        problems
+    };
+    let mixed = problems();
+    assert_eq!(mixed.len(), 3, "{mixed:?}");
+    assert!(mixed[0].contains("a.yaml, line 3, column 1"));
+    assert!(mixed[1].contains("b.yaml has mode 0664"));
+    assert!(mixed[2].contains("c.yaml, line 3, column 1"));
+
+    fs::set_permissions(&b, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(problems(), [mixed[0].as_str(), mixed[2].as_str()]);
+
+    for file in [&a, &b, &c] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o664)).unwrap();
     }
-    let mut report: Value = serde_json::from_slice(&check.stdout).unwrap();
-    assert_eq!(report["ok"], false);
-    let problems: [String; 2] = serde_json::from_value(report["problems"].take()).unwrap();
-    assert!(problems[0].contains("a.yaml, line 3, column 1"));
-    assert!(problems[1].contains("b.yaml, line 2, column 1"));
-    let cause = refused(&start);
-    assert!(cause.ends_with(&problems.join("; ")), "{cause}");
-    for name in ["a.yaml", "b.yaml"] {
-        assert_eq!(output_text(&check).matches(name).count(), 1);
-        assert_eq!(cause.matches(name).count(), 1);
+    let permissions = problems();
+    assert_eq!(permissions.len(), 3);
+    for (problem, name) in permissions.iter().zip(["a.yaml", "b.yaml", "c.yaml"]) {
+        assert!(problem.contains(&format!("{name} has mode 0664")));
+        assert!(!problem.contains("line "));
     }
+    for file in [&a, &b, &c] {
+        write_owner_only(file, b"{}");
+    }
+    let repaired = check();
+    assert!(repaired.status.success(), "{}", output_text(&repaired));
 }
 
 #[test]
