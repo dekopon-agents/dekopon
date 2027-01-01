@@ -14,9 +14,9 @@ use tracing::field::{Field, Visit};
 use tracing_subscriber::{Layer, layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
 use crate::{
-    Budget, Call, Estimate, HistoryRow, InputHint, Ledger, Meter, MeterKind, MeterSpec, Metering,
-    ModelUsage, NotAdmitted, Openings, Outcome, Refusal, Retry, RowId, Sizes, Tokens, UnixMillis,
-    Unsaved, Verdict, Via,
+    Budget, BudgetOwner, Call, Estimate, HistoryRow, InputHint, Ledger, Meter, MeterKind,
+    MeterSpec, Metering, ModelUsage, NotAdmitted, Openings, Outcome, Refusal, Retry, RowId, Sizes,
+    Tokens, UnixMillis, Unsaved, Verdict, Via,
 };
 
 const MINUTE: i64 = 60_000;
@@ -705,6 +705,69 @@ fn a_refused_call_emits_a_zero_refused_record() {
 }
 
 #[test]
+fn only_a_refused_charge_names_the_budget_that_stopped_the_call() {
+    let fixed = |limit, period| MeterSpec::Fixed {
+        limit: Tokens(limit),
+        period: hours(period),
+    };
+    for (personal, shared, expected, wait) in [
+        (fixed(100, 1), fixed(200, 2), "agent", 1),
+        (fixed(200, 1), fixed(100, 2), "model", 2),
+        (fixed(100, 1), fixed(100, 2), "model", 2),
+        (fixed(100, 2), fixed(100, 1), "agent", 2),
+    ] {
+        let (records, _guard) = capture();
+        let metering = Arc::new(Metering::new(
+            vec![
+                Budget::new(agent(), None, &[personal], at(0)),
+                Budget::for_model("alpha".into(), &[shared], at(0)),
+            ],
+            Arc::new(|| at(0)),
+        ));
+        let admission = metering.admit(call("alpha"), estimate(90)).unwrap();
+        admission.observe_usage(ModelUsage {
+            input_tokens: Some(90),
+            output_tokens: Some(10),
+            ..ModelUsage::default()
+        });
+        admission.settle(Outcome::Succeeded);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records.field(0, "outcome"), "succeeded");
+        assert!(
+            !records.0.lock()[0]
+                .iter()
+                .any(|(key, _)| key == "meter.refused_by")
+        );
+
+        let refusal = match metering.admit(call("alpha"), estimate(1)) {
+            Err(NotAdmitted::OverBudget(refusal)) => refusal,
+            Err(NotAdmitted::Unsaved(error)) => panic!("{error}"),
+            Ok(_) => panic!("unexpected admission"),
+        };
+        assert_eq!(refusal.retry, Retry::After(hours(wait)));
+        assert_eq!(records.len(), 2);
+        assert_eq!(records.field(1, "message"), "model.call.charged");
+        assert_eq!(records.field(1, "outcome"), "refused");
+        assert_eq!(records.field(1, "agent"), agent().as_str());
+        assert_eq!(records.field(1, "model.name"), "alpha");
+        assert_eq!(records.field(1, "usage.input_tokens"), "i64:0");
+        assert_eq!(records.field(1, "usage.output_tokens"), "i64:0");
+        let owner = match refusal.owner {
+            BudgetOwner::Agent(id) => {
+                assert_eq!(records.field(1, "agent"), id.as_str());
+                "agent"
+            }
+            BudgetOwner::Model(name) => {
+                assert_eq!(records.field(1, "model.name"), name);
+                "model"
+            }
+        };
+        assert_eq!(owner, expected);
+        assert_eq!(records.field(1, "meter.refused_by"), owner);
+    }
+}
+
+#[test]
 fn a_model_outside_the_budget_filter_is_recorded_but_never_refused() {
     let (records, _guard) = capture();
     let (metering, _) = metering(100);
@@ -812,14 +875,60 @@ fn restore_applies_only_matching_rows_beneath_the_live_calls() {
 }
 
 #[test]
+fn each_boot_reports_restored_rows_and_usage_per_agent_and_model() {
+    let other: AgentId = "other".parse().unwrap();
+    let rows = [
+        (agent(), "alpha", 30),
+        (other.clone(), "alpha", 70),
+        (agent(), "beta", 40),
+    ]
+    .map(|(agent, model, tokens)| HistoryRow {
+        agent,
+        model: model.into(),
+        at: at(0),
+        tokens: Tokens(tokens),
+    });
+    for _ in 0..2 {
+        let (records, _guard) = capture();
+        let meters = [rolling(1_000)];
+        let metering = Metering::new(
+            vec![
+                Budget::new(agent(), Some(["alpha".into()].into()), &meters, at(HOUR)),
+                Budget::new(other.clone(), None, &meters, at(HOUR)),
+                Budget::for_model("alpha".into(), &meters, at(HOUR)),
+                Budget::for_model("beta".into(), &meters, at(HOUR)),
+            ],
+            Arc::new(|| at(HOUR)),
+        );
+        metering.restore(&Openings::new(), &rows);
+        assert_eq!(records.len(), 4);
+        for (field, name, count, used) in [
+            ("agent", agent().as_str(), "1", "i64:30"),
+            ("agent", other.as_str(), "1", "i64:70"),
+            ("model.name", "alpha", "2", "i64:100"),
+            ("model.name", "beta", "1", "i64:40"),
+        ] {
+            let index = (0..records.len())
+                .find(|&i| records.field(i, field) == name)
+                .unwrap();
+            assert_eq!(records.field(index, "message"), "meter.restore");
+            assert_eq!(records.field(index, "rows"), count);
+            assert_eq!(records.field(index, "used_tokens"), used);
+        }
+    }
+}
+
+#[test]
 fn the_restore_record_gives_the_used_amount_of_the_meter_nearest_its_limit() {
     let (records, _guard) = capture();
     let rolling = |limit, period| MeterSpec::Rolling {
         limit: Tokens(limit),
         period: hours(period),
     };
-    let budget = Budget::new(agent(), None, &[rolling(1_000, 48), rolling(100, 1)], at(0));
-    let metering = Metering::new(vec![budget], Arc::new(|| at(24 * HOUR)));
+    let windows = [rolling(1_000, 48), rolling(100, 1)];
+    let agent_budget = Budget::new(agent(), None, &windows, at(0));
+    let model_budget = Budget::for_model("astra".into(), &windows, at(0));
+    let metering = Metering::new(vec![agent_budget, model_budget], Arc::new(|| at(24 * HOUR)));
     let row = |time, tokens| HistoryRow {
         agent: agent(),
         model: "astra".to_owned(),
@@ -827,7 +936,11 @@ fn the_restore_record_gives_the_used_amount_of_the_meter_nearest_its_limit() {
         tokens: Tokens(tokens),
     };
     metering.restore(&Openings::new(), &[row(HOUR, 500), row(24 * HOUR, 60)]);
-    assert_eq!(records.field(0, "used_tokens"), "i64:60");
+    assert_eq!(records.len(), 2);
+    for i in 0..records.len() {
+        assert_eq!(records.field(i, "rows"), "2");
+        assert_eq!(records.field(i, "used_tokens"), "i64:60");
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
