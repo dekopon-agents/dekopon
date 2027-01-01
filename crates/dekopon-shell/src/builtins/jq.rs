@@ -807,7 +807,9 @@ fn update_at<'a>(
     let Some((&key, rest)) = keys.split_last() else {
         return Ok(apply(root).transpose()?.unwrap_or(Val::Null));
     };
-    check_key(&root, key)?;
+    if !matches!((&root, key), (Val::Null, Val::Obj(_))) {
+        check_key(&root, key)?;
+    }
     let missing = match (&root, key) {
         (Val::Null, _) => true,
         (Val::Obj(fields), _) => !fields.contains_key(key),
