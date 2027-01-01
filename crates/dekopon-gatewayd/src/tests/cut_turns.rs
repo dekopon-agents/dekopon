@@ -3015,6 +3015,116 @@ async fn a_main_box_stop_after_a_choice_names_the_original_request() {
 }
 
 #[tokio::test]
+async fn native_stop_during_opening_survives_a_kill_before_the_first_step() {
+    stop_while_opening(false).await;
+}
+
+#[tokio::test]
+async fn native_stop_during_opening_retires_the_previous_pickup() {
+    stop_while_opening(true).await;
+}
+
+async fn stop_while_opening(resuming: bool) {
+    let world = World::granted(Grant::Memory).await;
+    let request = said(DIRECT, None, ASKER, "review the draft");
+    if resuming {
+        world.cut_in(End::Kill, &request).await;
+    }
+    world.see(|chats| chats.parked.insert(("memory", "")));
+    let child = world.begin(End::Kill).await;
+    if !resuming {
+        world.say(&request);
+    }
+    world
+        .until("the opening lookup is held", |world| {
+            world.see(|chats| chats.memory_stdout.is_some())
+        })
+        .await;
+    assert_eq!(world.running().len(), usize::from(resuming));
+    let calls = if resuming { 2 } else { 0 };
+    assert_eq!(world.asked().len(), calls);
+    let mut expected = Vec::new();
+    if resuming {
+        expected.push(GOES_ON);
+    }
+    expected.push(crate::session::STOPPED_REPLY);
+    world.see(|chats| {
+        chats.parked.insert((
+            "chat.postMessage.response",
+            if resuming { "2" } else { "1" },
+        ))
+    });
+    world.native_stop(ts(&request));
+    world.wait_for_posts(expected.len()).await;
+    assert_eq!(world.posted(), expected);
+    child.end().await;
+    world.see(|chats| {
+        chats.parked.clear();
+        drop(chats.memory_stdout.take().unwrap());
+    });
+
+    let next = world.start().await;
+    world.caught_up(1).await;
+    world.turn_closed().await;
+    next.stop().await;
+    assert_eq!(world.posted(), expected);
+    assert_eq!(world.asked().len(), calls);
+}
+
+#[tokio::test]
+async fn native_stop_between_posts_keeps_only_the_confirmed_prefix_after_a_kill() {
+    let world = World::new().await;
+    let child = world.begin(End::Kill).await;
+    let request = said(DIRECT, None, ASKER, "write the review");
+    let long = format!("{}unposted ending.", "word ".repeat(2_600));
+    world.see(|chats| {
+        chats.scripted.push_back(answer(&long));
+        chats.parked.insert(("chat.postMessage.response", "1"));
+        chats.parked.insert(("chat.postMessage.response", "2"));
+    });
+    world.say(&request);
+    world.wait_for_posts(1).await;
+    let prefix = world.posted().remove(0);
+    assert!(!prefix.is_empty() && prefix.len() < long.len() && long.starts_with(&prefix));
+    world.native_stop(ts(&request));
+    world.wait_for_delivery(|_| true).await;
+    world.see(|chats| chats.parked.remove(&("chat.postMessage.response", "1")));
+    world.wait_for_posts(2).await;
+    assert_eq!(world.posted()[1], crate::session::STOPPED_REPLY);
+    child.end().await;
+    world.see(|chats| chats.parked.clear());
+
+    let next = world.start().await;
+    world.caught_up(1).await;
+    world.turn_closed().await;
+    world.assert_answers(2);
+    assert_eq!(world.asked().len(), 1);
+    world.say(&said(
+        DIRECT,
+        Some(ts(&request)),
+        ASKER,
+        "what did you send?",
+    ));
+    world.answers(3).await;
+    world.see(|chats| {
+        let messages = chats.asked.last().unwrap();
+        let replies: Vec<_> = messages
+            .iter()
+            .filter(|message| message["role"] == "assistant")
+            .map(|message| message["content"].as_str().unwrap().trim_end())
+            .collect();
+        assert_eq!(replies, [prefix.trim_end()]);
+        let history = shown(messages);
+        assert!(!history.contains("unposted ending."));
+        in_order(
+            &history,
+            &["write the review", prefix.trim_end(), "what did you send?"],
+        );
+    });
+    next.stop().await;
+}
+
+#[tokio::test]
 async fn a_failed_native_stop_write_never_claims_the_request_stopped() {
     let world = World::new().await;
     durable_store(world.directory.path())
@@ -3086,7 +3196,7 @@ async fn kill_during_script(how: Interruption) {
     assert_eq!(world.rows().contains_key("job-1.jsonl"), job);
     let stopped = how != Interruption::KillOnly;
     if stopped {
-        world.see(|chats| chats.parked.insert(("chat.postMessage.response", "")));
+        world.see(|chats| chats.parked.insert(("chat.postMessage.response", "2")));
         world.native_stop(&root);
         world.wait_for_posts(2).await;
         assert_eq!(world.posted(), ["answer 1", STOPPED_REPLY]);

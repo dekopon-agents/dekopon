@@ -608,15 +608,19 @@ impl Resumed {
     }
 }
 
-pub(super) async fn in_file(work: impl FnOnce() + Send + 'static) -> bool {
-    if let Err(error) = offload(work).await {
-        dekopon_core::warn_event!(
-            event: "gateway_turn_file_failed",
-            class: dekopon_core::TaskOutcome::from(error).category()
-        );
-        return false;
+pub(super) async fn in_file<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    match offload(work).await {
+        Ok(value) => Some(value),
+        Err(error) => {
+            dekopon_core::warn_event!(
+                event: "gateway_turn_file_failed",
+                class: dekopon_core::TaskOutcome::from(error).category()
+            );
+            None
+        }
     }
-    true
 }
 
 enum State {
@@ -755,19 +759,38 @@ impl TurnFile {
         self.endings.lock().repeats_failure()
     }
 
-    pub(crate) async fn prevent_pickup(self: &Arc<Self>) -> bool {
+    pub(crate) async fn prevent_pickup(self: &Arc<Self>, said: Option<String>) -> bool {
         if self.folder.store.is_none() {
             return true;
         }
         let turn = Arc::clone(self);
-        in_file(move || {
-            turn.write(Line::Over {
-                delivered: false,
-                said: None,
-            });
+        let Some(waiting) = in_file(move || {
+            if let State::Waiting(_, early) = &mut *turn.state.lock() {
+                // A concurrent Began must commit the stop with the opening.
+                early.push(Line::Over {
+                    delivered: false,
+                    said: None,
+                });
+                if let Some(cut) = &turn.resumes {
+                    cut.remove();
+                }
+                true
+            } else {
+                turn.over(false, said, None);
+                false
+            }
         })
         .await
-            && !self.store_failed()
+        else {
+            return false;
+        };
+        if waiting {
+            self.tracking.taken();
+            if self.tracking.checkpoint().await.is_err() {
+                return false;
+            }
+        }
+        !self.store_failed()
     }
 
     pub(crate) async fn timeout_posted(self: &Arc<Self>, said: Option<String>) {

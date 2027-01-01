@@ -342,7 +342,7 @@ impl<'a> Answer<'a> {
     ) -> Delivery {
         self.chat.inputs.cancellation.retired().await;
         if let Some(terminal) = &notice
-            && !terminal.save_stop(&self.chat.inputs.turn).await
+            && !terminal.save_stop(self.chat).await
         {
             return delivery;
         }

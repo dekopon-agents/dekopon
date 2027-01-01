@@ -419,7 +419,7 @@ impl Turn<'_> {
     }
     async fn deliver(&mut self, terminal: Terminal) -> Delivery {
         let i = &self.chat.inputs;
-        if !terminal.save_stop(&i.turn).await {
+        if !terminal.save_stop(self.chat).await {
             return Delivery::words(Words::Unsaid);
         }
         let timed_out = matches!(

@@ -101,6 +101,7 @@ struct Chats {
     asked: Vec<Vec<Value>>,
     scripted: VecDeque<AssistantTurn>,
     build_stdout: Option<std::os::fd::OwnedFd>,
+    memory_stdout: Option<std::os::fd::OwnedFd>,
     block_unbind: Option<PathBuf>,
 }
 
@@ -338,12 +339,15 @@ async fn fake_http(State(slack): State<Arc<FakeSlack>>, request: Request) -> Res
             response
         }
         None => {
-            let reply = slack
-                .chats
-                .lock()
-                .api(&method, &query, &body, &slack.socket);
+            let (reply, posts) = {
+                let mut chats = slack.chats.lock();
+                let reply = chats.api(&method, &query, &body, &slack.socket);
+                (reply, chats.posts.len())
+            };
             if method == "chat.postMessage" {
-                slack.unparked("chat.postMessage.response", "").await;
+                slack
+                    .unparked("chat.postMessage.response", &posts.to_string())
+                    .await;
             }
             answered(200, &reply)
         }
@@ -496,11 +500,39 @@ impl FakeSlack {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Grant {
     Nothing,
+    Memory,
     Assets,
     Follow,
     Repeat,
     PicturesWithPost,
     PicturesOnly,
+}
+
+impl Grant {
+    fn words(self) -> Vec<String> {
+        match self {
+            Self::Nothing | Self::Repeat => Vec::new(),
+            Self::Memory => vec!["memory".to_owned()],
+            Self::Assets => vec!["asset".to_owned(), "chat".to_owned()],
+            Self::Follow => vec!["follow".to_owned()],
+            Self::PicturesOnly => vec!["gpt-image".to_owned()],
+            Self::PicturesWithPost => {
+                vec!["gpt-image".to_owned(), "chat".to_owned()]
+            }
+        }
+    }
+
+    fn memories(self) -> Vec<dekopon_broker_protocol::OpenMemory> {
+        if self == Self::Memory {
+            vec![dekopon_broker_protocol::OpenMemory {
+                name: "house".parse().unwrap(),
+                about: "house notes".to_owned(),
+                access: dekopon_broker_protocol::StorageAccess::ReadOnly,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 fn import_proposal(argv: &[dekopon_broker_protocol::Arg]) -> ResponseEnvelope {
@@ -532,6 +564,7 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
                     who => ResponseEnvelope::chat_capabilities(
                         match grant {
                             Grant::Nothing => vec![capability("cli-probe.upper")],
+                            Grant::Memory => vec![capability("memory.read")],
                             Grant::Assets => vec![
                                 capability("asset.ls"),
                                 capability("asset.rm"),
@@ -553,15 +586,7 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
                                 capability("chat.slack.message.post"),
                             ],
                         },
-                        match grant {
-                            Grant::Nothing | Grant::Repeat => Vec::new(),
-                            Grant::Assets => vec!["asset".to_owned(), "chat".to_owned()],
-                            Grant::Follow => vec!["follow".to_owned()],
-                            Grant::PicturesOnly => vec!["gpt-image".to_owned()],
-                            Grant::PicturesWithPost => {
-                                vec!["gpt-image".to_owned(), "chat".to_owned()]
-                            }
-                        },
+                        grant.words(),
                         BTreeMap::new(),
                         who.map(|who| {
                             let name = if who.contains(&ASKER.to_ascii_lowercase()) {
@@ -573,7 +598,8 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
                             };
                             name.parse().unwrap()
                         }),
-                    ),
+                    )
+                    .with_memories(grant.memories()),
                 }
             }
             BrokerRequest::ManageSpools { .. } => ResponseEnvelope::error(
@@ -591,11 +617,16 @@ fn brokered(directory: &Path, grant: Grant, slack: Arc<FakeSlack>) -> BrokerFixt
             {
                 ResponseEnvelope::invocation(record_success(), Vec::new(), Vec::new(), Vec::new())
             }
-            BrokerRequest::Run { word, streams, .. } if word == "build" => {
+            BrokerRequest::Run { word, streams, .. } if word == "build" || word == "memory" => {
                 let streams =
                     dekopon_broker_protocol::Streams::split_from(&mut descriptors, *streams)
                         .unwrap();
-                slack.chats.lock().build_stdout = Some(streams.stdout);
+                let mut chats = slack.chats.lock();
+                if word == "build" {
+                    chats.build_stdout = Some(streams.stdout);
+                } else if chats.parked.contains(&("memory", "")) {
+                    chats.memory_stdout = Some(streams.stdout);
+                }
                 rendered("", "", 0)
             }
             BrokerRequest::Run {
