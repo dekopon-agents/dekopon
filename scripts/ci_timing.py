@@ -218,6 +218,9 @@ def comparison(jobs, times, cases, previous, groups):
     for k in sorted(removed):
         value, job = previous[k]
         target = k.split("::", 1)[0]
+        if job in SHARDS and target not in targets:
+            wall = "unavailable because a removed target has no PR job"
+            break
         candidates = targets.get(target, {"gateway" if job == "builder" else job})
         if len(candidates) > 1:
             wall = "unavailable because a removed test's target is split across jobs"

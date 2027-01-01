@@ -128,6 +128,28 @@ class ReplayTests(unittest.TestCase):
                 if replacement:
                     self.assertIn("+12.00s added gateway_lib::renamed", summary)
 
+    def test_removed_integration_target_keeps_deltas_without_reusing_mains_shard(self):
+        old = "sample:test:old:crates/sample/tests/old.rs"
+        new = "sample:test:new:crates/sample/tests/new.rs"
+        self.history(shard_targets={old: {"case": 12}})
+        self.durations.update({"integration-0": 20, "integration-1": 15})
+        for replacement in ({}, {new: {"case": 12}}):
+            with self.subTest(replacement=replacement):
+                self.record("integration-0", {"steady": 1.25}, **replacement)
+                summary = self.report()
+                added = "1 (+12.00s)" if replacement else "0 (+0.00s)"
+                for text in ("434s · changes → builder → shard-2 → test → quality",
+                             f"{14 + len(replacement)} active tests measured",
+                             f"Added {added}, removed 1 (-12.00s)", "9 shared tests (+1.00s)",
+                             f"-12.00s removed {old}::case", "+1.00s shared integration-0::steady",
+                             "Estimated wall change unavailable", "removed target has no PR job"):
+                    self.assertIn(text, summary)
+                self.assertNotRegex(summary, r"Estimated wall change [+-]")
+                if replacement:
+                    self.assertIn(f"+12.00s added {new}::case", summary)
+                else:
+                    self.assertNotIn(new, summary)
+
     def test_deletion_uses_the_targets_only_pr_job(self):
         self.history(shard_targets={"library": {"steady": 1, "old": 12}})
         self.record("shard-1", {"steady": .25}, library={"steady": 1})
