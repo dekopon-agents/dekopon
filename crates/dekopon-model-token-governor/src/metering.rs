@@ -188,6 +188,7 @@ impl Drop for Unadmitted {
             self.estimate,
             &Charge::of(outcome, self.estimate, &self.observed),
             kind,
+            None,
         );
     }
 }
@@ -400,7 +401,7 @@ impl Metering {
                     .max_by_key(|refusal| (refusal.retry, std::cmp::Reverse(refusal.remaining)))
             {
                 drop(budgets);
-                record(call, asked, &Charge::refused(), None);
+                record(call, asked, &Charge::refused(), None, Some(&refusal.owner));
                 return Err(NotAdmitted::OverBudget(refusal));
             }
             (
@@ -515,18 +516,22 @@ impl Metering {
                 .filter(|row| row.model == *model)
                 .map(|row| (row.at, row.tokens))
                 .collect::<Vec<_>>();
-            budget.lock().restore(now, &[], &history);
+            let used = restore_budget(budget.lock(), now, &[], &history);
+            tracing::info!(
+                name: "meter.restore",
+                target: "meter",
+                {
+                model.name = model.as_str(),
+                rows = history.len(),
+                used_tokens = int(used),
+                },
+                "meter.restore"
+            );
         }
         for (agent, budget) in &self.budgets {
-            let mut budget = budget.lock();
+            let budget = budget.lock();
             let history = covered(agent, &budget, rows.iter()).collect::<Vec<_>>();
-            budget.restore(now, of(openings, agent), &history);
-            let used = budget
-                .statuses(now)
-                .into_iter()
-                .min_by_key(|(_, status)| status.remaining)
-                .map_or(0, |(_, status)| status.used.0);
-            drop(budget);
+            let used = restore_budget(budget, now, of(openings, agent), &history);
             tracing::info!(
                 name: "meter.restore",
                 target: "meter",
@@ -581,6 +586,20 @@ impl Metering {
 }
 
 pub type Openings = BTreeMap<AgentId, Vec<Opening>>;
+
+fn restore_budget(
+    mut budget: MutexGuard<'_, Budget>,
+    now: UnixMillis,
+    openings: &[Opening],
+    history: &[(UnixMillis, Tokens)],
+) -> u64 {
+    budget.restore(now, openings, history);
+    budget
+        .statuses(now)
+        .into_iter()
+        .min_by_key(|(_, status)| status.remaining)
+        .map_or(0, |(_, status)| status.used.0)
+}
 
 fn of<'a>(openings: &'a Openings, agent: &AgentId) -> &'a [Opening] {
     openings.get(agent).map_or(&[], Vec::as_slice)
@@ -643,7 +662,7 @@ impl Admission {
                 Tokens(charge.input.saturating_add(charge.output)),
             );
         }
-        record(&self.call, self.estimate, &charge, error_kind);
+        record(&self.call, self.estimate, &charge, error_kind, None);
     }
 }
 
@@ -710,7 +729,13 @@ fn int(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-fn record(call: &Call, estimate: Estimate, charge: &Charge, error_kind: Option<&str>) {
+fn record(
+    call: &Call,
+    estimate: Estimate,
+    charge: &Charge,
+    error_kind: Option<&str>,
+    refused_by: Option<&BudgetOwner>,
+) {
     tracing::info!(
         name: "model.call.charged",
         target: "meter",
@@ -721,6 +746,10 @@ fn record(call: &Call, estimate: Estimate, charge: &Charge, error_kind: Option<&
         model.backend = call.backend,
         model.effort = call.effort.map(dekopon_core::Effort::label),
         meter.via = call.via.as_str(),
+        meter.refused_by = refused_by.map(|owner| match owner {
+            BudgetOwner::Agent(_) => "agent",
+            BudgetOwner::Model(_) => "model",
+        }),
         vm.session = call.via.session().map(VmSession::as_str),
         usage.input_tokens = int(charge.input),
         usage.output_tokens = int(charge.output),
