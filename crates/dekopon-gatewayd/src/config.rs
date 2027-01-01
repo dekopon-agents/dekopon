@@ -2958,7 +2958,7 @@ pub enum ConfigError {
     #[error("gateway projection is not a trusted read-only source: {path}")]
     InsecureProjection { path: PathBuf },
     #[error(
-        "gateway configuration must be single-link, owned by the daemon UID, and not group/world writable: {path}"
+        "gateway configuration must be single-link, owned by a trusted UID, and not group/world writable: {path}"
     )]
     InsecureFile {
         path: PathBuf,

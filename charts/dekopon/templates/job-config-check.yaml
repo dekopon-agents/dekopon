@@ -135,6 +135,9 @@ spec:
               chmod 1777 /tmp
 {{- if $check.broker.configMap }}
               mkdir /check/broker.d
+{{- if $check.gateway.configMap }}
+              mkdir /check/gatewayd.d
+{{- end }}
 {{- end }}
 {{- if $workflows }}
               copy {{ $uid }} {{ $check.broker.workflowsConfigMap }} /check/workflows.d /source/workflows.d/*.yaml

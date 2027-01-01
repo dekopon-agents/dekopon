@@ -441,7 +441,9 @@ def test_config_check_mounts_gateway_candidates_as_the_deployment_does():
             **deployment_volumes[volume]["configMap"], "name": candidates[name],
         }
     assert volumes["gateway-source"]["configMap"]["defaultMode"] == deployment_volumes["gateway-config"]["configMap"]["defaultMode"]
-    assert "/check/gatewayd.d" not in init["args"][0] and "/source/skills" not in init["args"][0]
+    for source in ("broker-source", "gateway-source"):
+        assert "mkdir " + mounts(broker)[source]["mountPath"] in init["args"][0].splitlines()
+    assert "/source/skills" not in init["args"][0]
 
 
 CHECK = (

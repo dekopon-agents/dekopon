@@ -61,13 +61,17 @@ impl Inputs {
 
 async fn read(path: &Path, uid: u32) -> Result<Mapping, ConfigError> {
     let path = absolute(path)?;
-    let directory = std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir());
+    let (directory, owner) =
+        fragments::gateway_source(&path, uid).map_err(|source| ConfigError::Read {
+            path: path.clone(),
+            source,
+        })?;
     let projection = (directory && Projection::is_root(&path))
         .then(|| resolve_directory_projection(&path, uid))
         .transpose()?;
     let (source, owner) = match &projection {
         Some(mount) => (mount.target(), mount.owner()),
-        None => (path.as_path(), uid),
+        None => (path.as_path(), owner),
     };
     let files = if directory {
         fragments::scan_directory(source, owner, FRAGMENT_EXTENSION)?

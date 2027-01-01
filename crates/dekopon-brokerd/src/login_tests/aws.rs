@@ -1,5 +1,5 @@
 use dekopon_broker_protocol::{
-    TraceParent,
+    BrokerRequest, BrokerResponse, ProtocolVersion, RequestEnvelope, TraceParent,
     aws::{AwsRefusal, AwsTarget},
 };
 use std::{collections::BTreeMap, time::Duration};
@@ -658,9 +658,26 @@ async fn bedrock_mounts_follow_the_destination_and_revoke_the_next_signature_aft
     }));
     sign(&broker, &comment, &demo).await.unwrap();
     assert_eq!(sts.requests.try_iter().count(), 1);
+    let pinned = broker.active();
+    let sockets = tokio::net::UnixStream::pair().unwrap();
     mounted("u0123abc", json!([]));
     deployment.reload(&broker).await;
     assert_eq!(sign(&broker, &claim, &demo).await, Err(AwsRefusal::Mount));
+    assert!(sts.requests.try_recv().is_err());
+
+    let request = RequestEnvelope {
+        api_version: ProtocolVersion::V1Alpha2,
+        request: BrokerRequest::SignAwsPost {
+            attestation: claim.clone(),
+            trace_parent: TraceParent::new([1; 16], [1; 8], 1).unwrap(),
+            target: demo.clone(),
+            sha256: [1; 32],
+        },
+    };
+    assert_eq!(
+        crate::server::generation_tests::held_exchange(&broker, &pinned, sockets, request).await,
+        BrokerResponse::AwsPost(Err(AwsRefusal::Mount))
+    );
     assert!(sts.requests.try_recv().is_err());
 
     mounted("u0123abc", json!(["missing", "also-missing"]));

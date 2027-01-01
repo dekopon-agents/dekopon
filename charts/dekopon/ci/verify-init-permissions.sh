@@ -892,7 +892,7 @@ echo "PASS the provider-set mount cannot shadow another of the broker's mounts"
 
 echo
 echo "==> (q) the config-check hook hands dekopon-brokerd check a provider set it accepts, as UID 65532"
-for suffix in check check-broker-src check-set-src; do
+for suffix in check check-broker-src check-gateway-src check-set-src; do
   v="${resource}-${suffix}"
   if docker volume inspect "$v" >/dev/null 2>&1; then
     echo "refusing preexisting test volume: $v" >&2
@@ -902,9 +902,13 @@ for suffix in check check-broker-src check-set-src; do
   docker volume create "$v" >/dev/null
 done
 docker run --rm --platform "$platform" -v "${resource}-check-broker-src:/b" -v "${resource}-check-set-src:/p" \
+  -v "${resource}-check-gateway-src:/g" \
   "$busybox" sh -c '
   set -eu
-  for d in /b /p; do mkdir "$d/..fixture"; ln -s ..fixture "$d/..data"; done
+  for d in /b /p /g; do mkdir "$d/..fixture"; ln -s ..fixture "$d/..data"; done
+  printf "apiVersion: dekopon.dev/gatewayd/v1alpha1\nmodels: {}\n" > /g/..fixture/gateway.yaml
+  chmod 0444 /g/..fixture/gateway.yaml
+  ln -s ..data/gateway.yaml /g/gateway.yaml
   cat > /b/..fixture/broker.yaml <<YAML
 apiVersion: dekopon.dev/brokerd/v1alpha1
 socketPath: /run/dekopon/broker.sock
@@ -926,6 +930,8 @@ YAML
 render "$work/config-check-render.yaml" \
   --set configCheck.enabled=true \
   --set configCheck.broker.configMap=dekopon-check-broker-d \
+  --set configCheck.gateway.configMap=dekopon-check-gateway-d \
+  --set configCheck.gateway.catalogConfigMap=dekopon-check-agents-d \
   --set configCheck.broker.providerSetConfigMap=dekopon-check-config \
   --set state.existingClaim=dekopon-state
 cat > "$work/config-check-extract.py" <<'CHECKEXTRACT'
@@ -949,6 +955,8 @@ assert "chmod 1777 /tmp" in init["args"][0]
 assert next(v for v in pod["volumes"] if v["name"] == "tmp")["emptyDir"] == {}
 broker = next(c for c in pod["containers"] if c["name"] == "check-broker")
 assert {"name": "broker-source", "mountPath": "/check/broker.d", "readOnly": True} in broker["volumeMounts"]
+assert {"name": "gateway-source", "mountPath": "/check/gatewayd.d", "readOnly": True} in broker["volumeMounts"]
+assert "--gateway-config=/check/gatewayd.d" in broker["args"]
 assert any(m["name"] == "tmp" and m["mountPath"] == "/tmp" for m in broker["volumeMounts"])
 assert broker["command"] == ["dekopon-brokerd"] and broker["args"][0:2] == ["check", "/check/broker.d"]
 assert broker["securityContext"]["runAsUser"] == broker["securityContext"]["runAsGroup"] == 65532
@@ -980,10 +988,12 @@ docker run --rm --platform "$platform" \
   --security-opt=no-new-privileges --read-only \
   -v "${resource}-check":/check:ro \
   -v "${resource}-check-broker-src":/check/broker.d:ro \
+  -v "${resource}-check-gateway-src":/check/gatewayd.d:ro \
   --mount "type=volume,source=${resource}-state,target=/var/lib/dekopon/config-check,volume-subpath=config-check" \
   --mount "type=bind,source=/dev/shm/$resource,target=/tmp" \
   --mount "type=bind,source=$broker_binary,target=/usr/local/bin/dekopon-brokerd,readonly" \
   --entrypoint dekopon-brokerd "$runtime_base" check /check/broker.d \
+    --gateway-config=/check/gatewayd.d \
     --provider-set=/check/provider-set/providers.yaml --store=/var/lib/dekopon/config-check --output=json
 cat > "$work/config-check-set.py" <<'CHECKSET'
 import os, stat, sys

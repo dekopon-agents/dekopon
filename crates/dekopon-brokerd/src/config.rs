@@ -2057,7 +2057,7 @@ pub enum ConfigError {
     #[error("broker configuration path is not a regular non-symlink file: {path}")]
     NotRegular { path: PathBuf },
     #[error(
-        "broker configuration must be single-link, owned by the server UID, and not group/world writable: {path}"
+        "broker configuration must be single-link, owned by a trusted UID, and not group/world writable: {path}"
     )]
     InsecureFile {
         path: PathBuf,

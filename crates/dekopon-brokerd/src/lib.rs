@@ -2459,7 +2459,9 @@ fn reload_entries(problem: &BrokerdError) -> Vec<String> {
             .collect()
     } else if let BrokerdError::Credentials { problems } = problem {
         problems.iter().map(ToString::to_string).collect()
-    } else if let BrokerdError::Policy { source, .. } = problem {
+    } else if let BrokerdError::Policy { source, .. }
+    | BrokerdError::Config(config::ConfigError::ModelPolicy(source)) = problem
+    {
         vec![policy_cause(source)]
     } else if let BrokerdError::Broker(_) = problem {
         vec![error_chain(problem)]
