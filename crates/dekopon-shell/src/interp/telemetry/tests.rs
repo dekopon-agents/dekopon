@@ -260,6 +260,44 @@ impl Telemetry {
             })
             .collect()
     }
+
+    fn assert_script_totals(&self, expected: [usize; 3]) {
+        let mut commands = 0;
+        let mut providers = 0;
+        let mut failed = 0;
+        for span in &self.spans {
+            if span.span.as_deref() != Some(super::COMMAND_SPAN) {
+                continue;
+            }
+            let kind = span.field("shell.command.kind").expect("command kind");
+            if kind == "compound" {
+                continue;
+            }
+            commands += 1;
+            providers += usize::from(kind == "provider-command");
+            failed += usize::from(span.field("shell.command.exit_code").expect("exit code") != "0");
+        }
+        assert_eq!([commands, providers, failed], expected);
+
+        let script = self
+            .spans
+            .iter()
+            .find(|span| span.span.as_deref() == Some(SCRIPT_SPAN))
+            .expect("the script span");
+        let totals = [
+            "shell.script.commands",
+            "shell.script.capability_commands",
+            "shell.script.failed_commands",
+        ]
+        .map(|field| {
+            script
+                .field(field)
+                .expect(field)
+                .parse::<usize>()
+                .expect(field)
+        });
+        assert_eq!(totals, expected);
+    }
 }
 
 fn capture(script: &str) -> Telemetry {
@@ -313,6 +351,31 @@ fn pipeline_stage_spans_share_an_id_count_bytes_and_inherit_the_script_span() {
         assert_eq!(span.field("shell.command.close_reason"), Some("end"));
         assert!(span.parents.iter().any(|parent| parent == SCRIPT_SPAN));
     }
+}
+
+#[test]
+fn script_totals_include_every_pipeline_stage() {
+    let telemetry = capture("probe upper --text blue | cat | cat");
+    assert_eq!(telemetry.outcome.exit_code.get(), 0);
+    telemetry.assert_script_totals([3, 1, 0]);
+}
+
+#[test]
+fn script_totals_include_a_failed_producer_in_a_successful_pipeline() {
+    let telemetry = capture("probe broken | cat");
+    assert_eq!(telemetry.outcome.exit_code.get(), 0);
+    let probe = telemetry.command_spans("probe")[0];
+    assert_eq!(probe.field("shell.command.exit_code"), Some("1"));
+    telemetry.assert_script_totals([2, 1, 1]);
+}
+
+#[test]
+fn script_totals_count_nested_commands_once_and_skip_the_compound_boundary() {
+    let telemetry = capture("{ probe upper --text blue | cat; } | cat");
+    assert_eq!(telemetry.outcome.exit_code.get(), 0);
+    let compound = telemetry.command_spans("{ ...; }")[0];
+    assert_eq!(compound.field("shell.command.kind"), Some("compound"));
+    telemetry.assert_script_totals([3, 1, 0]);
 }
 
 #[test]
@@ -825,12 +888,9 @@ fn a_fatal_producer_leaves_the_last_command_its_own_exit_code() {
     assert_eq!(save.field("shell.command.exit_code"), Some("1"));
     assert_eq!(save.field("outcome"), Some("exited_nonzero"));
     assert_eq!(save.field("error.type"), Some("failed"));
-    let script = telemetry
-        .spans
-        .iter()
-        .find(|span| span.span.as_deref() == Some("shell.script"))
-        .unwrap();
-    assert_eq!(script.field("shell.script.failed_commands"), Some("1"));
+    let calls = telemetry.command_spans("recurse").len();
+    assert!(calls > 0);
+    telemetry.assert_script_totals([calls + 1, 1, calls + 1]);
 }
 
 #[test]
