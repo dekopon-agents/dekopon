@@ -44,5 +44,5 @@ agents. Two things concern your commits:
 Fill in the template with the checks you ran on the exact head you pushed. A pull request needs
 green CI and a review by somebody who didn't write the change. The review is a human's, except under
 a plan the owner approved, where a fresh adversarial reviewer stands in
-([AGENTS.md](AGENTS.md#boundaries-that-must-survive)). Automated agents never approve their own
+([AGENTS.md](AGENTS.md#change-and-verify)). Automated agents never approve their own
 changes.
