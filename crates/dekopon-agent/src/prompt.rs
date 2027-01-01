@@ -3622,7 +3622,7 @@ pub enum PromptError {
     Model(#[from] InferenceError),
     #[error("model requested unknown or unavailable tool {0:?}")]
     UnknownTool(String),
-    #[error("model returned {actual} tool calls in one turn; the maximum is {maximum}")]
+    #[error("model returned {actual} tool calls in one step; the maximum is {maximum}")]
     TooManyToolCalls { actual: usize, maximum: usize },
     #[error("model returned an empty tool-call ID")]
     EmptyToolCallId,
@@ -3669,7 +3669,10 @@ pub enum PromptError {
     EmptyAnswer,
     #[error("{0}")]
     OutOfTokens(dekopon_model_token_governor::Refusal),
-    #[error("model did not produce a final answer within {maximum} turns")]
+    #[error(
+        "model did not produce a final answer within {maximum} step{}",
+        if *maximum == 1 { "" } else { "s" }
+    )]
     MaxSteps { maximum: u32 },
     #[error("model did not produce a final answer within {} seconds", allowed.as_secs())]
     OutOfTime { allowed: Duration },

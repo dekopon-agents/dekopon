@@ -418,10 +418,21 @@ async fn a_failed_turn_names_its_failure_class_on_the_message_span() {
 
 #[tokio::test]
 async fn an_empty_answer_and_max_steps_name_their_cause_in_chat() {
-    for (turn, expected) in [
-        (answer(""), crate::session::EMPTY_ANSWER_REPLY),
-        (script_call("true"), crate::session::MAX_STEPS_REPLY),
+    for (turn, expected, kind, error) in [
+        (
+            answer(""),
+            crate::session::EMPTY_ANSWER_REPLY,
+            "empty-answer",
+            "model returned neither tool calls nor a final answer",
+        ),
+        (
+            script_call("true"),
+            crate::session::MAX_STEPS_REPLY,
+            "max-steps",
+            "model did not produce a final answer within 1 step",
+        ),
     ] {
+        let (capture, _guard) = capture_spans();
         let directory = temporary();
         let (broker, _observed) = stub_broker(directory.path(), vec![probe_listing()]).await;
         let driver = Arc::new(RecordingDriver::default());
@@ -435,6 +446,11 @@ async fn an_empty_answer_and_max_steps_name_their_cause_in_chat() {
         )
         .await;
         assert_eq!(driver.replies(), [expected]);
+        let failed =
+            capture.events_where("dekopon_gatewayd", &[("message", "gateway.turn.failed")]);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].field("error.type"), Some(kind));
+        assert_eq!(failed[0].field("error"), Some(error));
     }
 }
 
