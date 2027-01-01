@@ -595,24 +595,30 @@ fn stage_compound_span(command: &Command, participant: Option<&str>) -> Option<t
 }
 
 fn record_command_outcome(
-    span: Option<&tracing::Span>,
+    span: &tracing::Span,
     executed: &Result<Executed, FatalError>,
-) -> ExitCode {
+    counters: Option<&mut telemetry::ScriptCounters>,
+) {
     let status = match executed {
         Ok(Executed::Result(result)) => result.status,
         Ok(Executed::Flow(Flow::Exit(status) | Flow::Return(status))) => *status,
         Ok(Executed::Flow(Flow::Normal | Flow::Break(_) | Flow::Continue(_))) => ExitCode::SUCCESS,
         Err(error) => telemetry::fatal_exit_code(error),
     };
-    let Some(span) = span else { return status };
     span.record("shell.command.exit_code", status.get());
     match executed {
-        Ok(_) => telemetry::record_exit(span, status),
+        Ok(Executed::Result(result)) if result.meaning == builtins::ExitMeaning::FalseTest => {
+            status.span_outcome().record(span);
+            return;
+        }
+        Ok(Executed::Result(_) | Executed::Flow(_)) => telemetry::record_exit(span, status),
         Err(error) => {
             telemetry::record_fatal(span, error);
         }
     }
-    status
+    if let Some(counters) = counters {
+        counters.record_status(status);
+    }
 }
 
 struct StageOutcome {
@@ -2146,7 +2152,9 @@ impl<'a> Evaluator<'a> {
             let executed = self.tested(pipeline.negated, |evaluator| {
                 evaluator.execute_command(last, input)
             });
-            record_command_outcome(compound_span.as_ref(), &executed);
+            if let Some(span) = &compound_span {
+                record_command_outcome(span, &executed, None);
+            }
             drop(_entered_compound);
             let diagnostics = defer_stderr
                 .then(|| self.stderr_capture.pop())
@@ -2308,7 +2316,9 @@ impl<'a> Evaluator<'a> {
                 let status = (|| {
                     let executed =
                         stage.tested(negated, |stage| stage.execute_command(command, input));
-                    record_command_outcome(compound_span.as_ref(), &executed);
+                    if let Some(span) = &compound_span {
+                        record_command_outcome(span, &executed, None);
+                    }
                     let executed = executed?;
                     match executed {
                         Executed::Result(result) => {
@@ -3365,8 +3375,7 @@ impl<'a> Evaluator<'a> {
             literal_help,
             stdout_sink,
         );
-        let status = record_command_outcome(Some(&span), &executed);
-        self.counters.record_status(status);
+        record_command_outcome(&span, &executed, Some(&mut self.counters));
         if traced && let Ok(Executed::Result(result)) = &executed {
             telemetry::record_output(&span, &result.value);
         }
@@ -5240,8 +5249,8 @@ impl<'a> Evaluator<'a> {
             Some(WordPart::Literal(text)) if text.contains('[') => SubscriptText::Expanded,
             Some(_) | None => SubscriptText::Quoted,
         };
-        if let Some(status) = self.test_variable(&operands, subscript)? {
-            return Ok(status);
+        if let Some(result) = self.test_variable(&operands, subscript)? {
+            return Ok(result.status);
         }
         Ok(builtins::misc::evaluate_test(
             builtins::misc::TestCommand::DoubleBracket,
@@ -5253,7 +5262,7 @@ impl<'a> Evaluator<'a> {
 
     fn run_variable_test(&mut self, operands: &[String]) -> Result<Option<Executed>, FatalError> {
         match self.test_variable(operands, SubscriptText::Quoted) {
-            Ok(status) => Ok(status.map(|status| Executed::Result(CommandResult::status(status)))),
+            Ok(result) => Ok(result.map(Executed::Result)),
             Err(failure) => self.failed(failure).map(Some),
         }
     }
@@ -5262,7 +5271,7 @@ impl<'a> Evaluator<'a> {
         &mut self,
         operands: &[String],
         subscript: SubscriptText,
-    ) -> Result<Option<ExitCode>, CommandFailure> {
+    ) -> Result<Option<CommandResult>, CommandFailure> {
         let negations = operands.iter().take_while(|word| *word == "!").count();
         let [flag, name] = &operands[negations..] else {
             return Ok(None);
@@ -5271,11 +5280,7 @@ impl<'a> Evaluator<'a> {
             return Ok(None);
         }
         let set = self.is_set(name, subscript)? != (negations % 2 == 1);
-        Ok(Some(if set {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        }))
+        Ok(Some(CommandResult::test(set)))
     }
 
     fn run_substitution(&mut self, program: &Program) -> Result<String, CommandFailure> {

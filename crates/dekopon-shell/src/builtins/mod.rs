@@ -20,12 +20,19 @@ pub(crate) enum Lookup {
     Missing,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum ExitMeaning {
+    Status,
+    FalseTest,
+}
+
 #[derive(Debug)]
 pub(crate) struct CommandResult {
     pub lookup: Lookup,
     pub job: Option<jobs::Display>,
     pub value: Value,
     pub status: ExitCode,
+    pub meaning: ExitMeaning,
     pub suppress_newline: bool,
     pub merged: crate::interp::CapturedBytes,
 }
@@ -42,10 +49,22 @@ impl CommandResult {
         Self {
             value: Value::Null,
             status,
+            meaning: ExitMeaning::Status,
             suppress_newline: false,
             lookup: Lookup::Found,
             job: None,
             merged: Default::default(),
+        }
+    }
+
+    pub(crate) fn test(truth: bool) -> Self {
+        if truth {
+            Self::status(ExitCode::SUCCESS)
+        } else {
+            Self {
+                meaning: ExitMeaning::FalseTest,
+                ..Self::status(ExitCode::FAILURE)
+            }
         }
     }
 
