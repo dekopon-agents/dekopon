@@ -196,7 +196,7 @@ impl OpenAiClient {
         let result = response
             .sse(control, progress, &mut |event, progress| match event {
                 SseEvent::Done => {
-                    state.finished = true;
+                    state.finish.done();
                     Ok(ControlFlow::Break(()))
                 }
                 SseEvent::Data(data) => {
@@ -221,19 +221,14 @@ impl OpenAiClient {
             })
             .await;
         progress.usage = state.usage;
-        result?;
+        let context = result?;
         control
             .check()
             .inspect_err(|_| record_phase(crate::error::FailurePhase::ReadingBody))?;
-        if !state.finished {
-            record_phase(crate::error::FailurePhase::ReadingBody);
-            return Err(ProtocolFailure::MissingTerminal.into());
-        }
         let reported = state.model.as_deref().map(|model| secrets.sanitize(model));
-        state
-            .into_turn(secrets)
+        context
+            .finish(state.into_turn(secrets))
             .map(|turn| turn.with_model_key(self.model_key().with_reported(reported)))
-            .inspect_err(|_| record_phase(crate::error::FailurePhase::ReadingBody))
     }
 }
 
@@ -269,6 +264,7 @@ pub(crate) enum FinishReason {
     ToolCalls,
     Length,
     ContentFilter,
+    Error,
     Extension(String),
 }
 
@@ -280,27 +276,71 @@ impl<'de> Deserialize<'de> for FinishReason {
             "tool_calls" => Self::ToolCalls,
             "length" => Self::Length,
             "content_filter" => Self::ContentFilter,
+            "error" => Self::Error,
             _ => Self::Extension(value),
         })
     }
 }
 
 impl FinishReason {
-    pub(crate) fn record(&self, secrets: DiagnosticSecrets<'_>) -> Result<(), InferenceError> {
+    fn record(&self, secrets: DiagnosticSecrets<'_>) -> Result<(), ProviderFailure> {
         let value = match self {
             Self::Stop => "stop",
             Self::ToolCalls => "tool_calls",
             Self::Length => "length",
             Self::ContentFilter => "content_filter",
+            Self::Error => "error",
             Self::Extension(value) => value,
         };
         tracing::Span::current().record("finish.reason", secrets.sanitize(value));
-        if matches!(self, Self::ContentFilter) {
-            let mut failure = ProviderFailure::new(200, value);
-            failure.code = Some(value.to_owned());
-            return Err(failure.into());
+        match self {
+            Self::ContentFilter | Self::Error => {
+                let mut failure = ProviderFailure::new(200, value);
+                failure.code = Some(value.to_owned());
+                Err(failure)
+            }
+            Self::Stop | Self::ToolCalls | Self::Length | Self::Extension(_) => Ok(()),
         }
-        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) enum StreamFinish {
+    #[default]
+    Pending,
+    Complete(Option<FinishReason>),
+    Failed(ProviderFailure),
+}
+
+impl StreamFinish {
+    pub(crate) fn failed(&self) -> bool {
+        match self {
+            Self::Pending | Self::Complete(_) => false,
+            Self::Failed(_) => true,
+        }
+    }
+
+    pub(crate) fn done(&mut self) {
+        if let Self::Pending = self {
+            *self = Self::Complete(None);
+        }
+    }
+
+    pub(crate) fn accepts_delta(
+        &mut self,
+        reason: Option<FinishReason>,
+        secrets: DiagnosticSecrets<'_>,
+    ) -> bool {
+        if self.failed() {
+            return false;
+        }
+        if let Some(reason) = reason {
+            *self = match reason.record(secrets) {
+                Ok(()) => Self::Complete(Some(reason)),
+                Err(failure) => Self::Failed(failure),
+            };
+        }
+        !self.failed()
     }
 }
 
@@ -753,7 +793,7 @@ pub(crate) fn replay_transcript(
     let mut state = ChatStream::default();
     decode_transcript(body, &mut |event| match event {
         SseEvent::Done => {
-            state.finished = true;
+            state.finish.done();
             Ok(ControlFlow::Break(()))
         }
         SseEvent::Data(data) => {
@@ -768,9 +808,6 @@ pub(crate) fn replay_transcript(
             Ok(ControlFlow::Continue(()))
         }
     })?;
-    if !state.finished {
-        return Err(ProtocolFailure::MissingTerminal.into());
-    }
     state.into_turn(secrets)
 }
 
@@ -842,9 +879,8 @@ struct ChatStream {
     calls: Vec<StreamedCall>,
     latest: HashMap<u64, usize>,
     usage: Option<ModelUsage>,
-    finished: bool,
+    finish: StreamFinish,
     choices_seen: bool,
-    finish_reason: Option<FinishReason>,
     response_id: Option<String>,
     model: Option<String>,
 }
@@ -895,10 +931,8 @@ impl ChatStream {
         }
         for choice in chunk.choices {
             self.choices_seen = true;
-            if let Some(reason) = choice.finish_reason {
-                reason.record(secrets)?;
-                self.finished = true;
-                self.finish_reason = Some(reason);
+            if !self.finish.accepts_delta(choice.finish_reason, secrets) {
+                break;
             }
             let delta = choice.delta.unwrap_or_default();
             if let Some(text) = delta.content.filter(|text| !text.is_empty()) {
@@ -1001,6 +1035,11 @@ impl ChatStream {
         self,
         secrets: crate::diagnostic::DiagnosticSecrets<'_>,
     ) -> Result<AssistantTurn, InferenceError> {
+        let reason = match self.finish {
+            StreamFinish::Pending => return Err(ProtocolFailure::MissingTerminal.into()),
+            StreamFinish::Failed(failure) => return Err(failure.into()),
+            StreamFinish::Complete(reason) => reason,
+        };
         if !self.choices_seen {
             return Err(ProtocolFailure::NoChoices.into());
         }
@@ -1027,7 +1066,7 @@ impl ChatStream {
             (!self.content.is_empty()).then_some(self.content),
             tool_calls,
             self.usage,
-            self.finish_reason.as_ref(),
+            reason.as_ref(),
         ))
     }
 }
@@ -1513,8 +1552,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn successful_text_finish_reasons_and_complete_calls_agree_across_modes() {
-        for reason in ["stop", "length", "provider_extension", "content_filter"] {
+    async fn text_finish_reasons_agree_across_modes() {
+        for reason in [
+            "stop",
+            "length",
+            "provider_extension",
+            "content_filter",
+            "error",
+        ] {
             let buffered =
                 json!({"choices":[{"message":{"content":"answer"}, "finish_reason":reason}]});
             let streamed = format!(
@@ -1531,7 +1576,7 @@ mod tests {
                 &streamed,
                 &mut ignored,
             );
-            if reason == "content_filter" {
+            if matches!(reason, "content_filter" | "error") {
                 for refused in [expected, actual] {
                     assert!(
                         matches!(refused, Err(InferenceError::Provider(context)) if context.status == Some(200))
@@ -1543,6 +1588,41 @@ mod tests {
             assert_eq!(expected.unwrap(), actual);
             assert_eq!(actual.content.as_deref(), Some("answer"));
         }
+    }
+
+    #[tokio::test]
+    async fn an_error_finish_ignores_later_output_and_keeps_final_usage() {
+        let finish = json!({"choices":[{"delta":{},"finish_reason":"error"}]});
+        let later = json!({"choices":[{"delta":{"content":"🍊"},"finish_reason":"stop"}]});
+        let usage = json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}});
+        let body =
+            format!("data: {finish}\r\n\r\ndata: {later}\r\n\r\ndata: {usage}\r\n\r\ndata: [DONE]");
+        let server = MockServer::start(vec![
+            MockResponse::sse(&body)
+                .split(1)
+                .header("x-request-id", "req-finish"),
+        ]);
+        let client = OpenAiClient::new(
+            server.base_url(),
+            "fixture",
+            None,
+            Duration::from_secs(2),
+            &[],
+        )
+        .unwrap();
+        let (result, span) = crate::trace_capture::exported_model_span(generate(
+            &client,
+            &[],
+            &[],
+            &CompletionOptions::default(),
+            &mut |_| panic!("unexpected output"),
+        ))
+        .await;
+        assert!(matches!(result, Err(InferenceError::Provider(context))
+            if context.request_id.as_deref() == Some("req-finish")));
+        assert_eq!(exported(&span, "finish.reason"), ["error"]);
+        assert_eq!(exported(&span, "gen_ai.usage.input_tokens"), ["12"]);
+        assert_eq!(exported(&span, "gen_ai.usage.output_tokens"), ["4"]);
     }
 
     #[test]
