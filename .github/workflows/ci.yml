@@ -629,6 +629,8 @@ jobs:
         run: python3 .github/scripts/test_render_homebrew_formula.py
       - name: Test image variant staging
         run: python3 .github/scripts/test_stage_image_context.py
+      - name: Test published platforms
+        run: python3 -B .github/scripts/test_published_platforms.py
       - name: Test workspace sharding and timing reports
         run: python3 -B -m unittest discover -s scripts -p "test_*tests.py"
       - name: Check package shell scripts
