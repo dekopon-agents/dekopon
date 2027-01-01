@@ -342,6 +342,9 @@ async fn fake_http(State(slack): State<Arc<FakeSlack>>, request: Request) -> Res
                 .chats
                 .lock()
                 .api(&method, &query, &body, &slack.socket);
+            if method == "chat.postMessage" {
+                slack.unparked("chat.postMessage.response", "").await;
+            }
             answered(200, &reply)
         }
     }

@@ -608,13 +608,15 @@ impl Resumed {
     }
 }
 
-pub(super) async fn in_file(work: impl FnOnce() + Send + 'static) {
+pub(super) async fn in_file(work: impl FnOnce() + Send + 'static) -> bool {
     if let Err(error) = offload(work).await {
         dekopon_core::warn_event!(
             event: "gateway_turn_file_failed",
             class: dekopon_core::TaskOutcome::from(error).category()
         );
+        return false;
     }
+    true
 }
 
 enum State {
@@ -751,6 +753,21 @@ impl TurnFile {
 
     pub(crate) fn repeats_timeout(&self) -> bool {
         self.endings.lock().repeats_failure()
+    }
+
+    pub(crate) async fn prevent_pickup(self: &Arc<Self>) -> bool {
+        if self.folder.store.is_none() {
+            return true;
+        }
+        let turn = Arc::clone(self);
+        in_file(move || {
+            turn.write(Line::Over {
+                delivered: false,
+                said: None,
+            });
+        })
+        .await
+            && !self.store_failed()
     }
 
     pub(crate) async fn timeout_posted(self: &Arc<Self>, said: Option<String>) {

@@ -299,6 +299,17 @@ pub(crate) enum Terminal {
 }
 
 impl Terminal {
+    async fn save_stop(&self, turn: &Arc<TurnFile>) -> bool {
+        // A native Stop leaves no message for catch-up to read after a restart.
+        if let Self::Stopped(StopCause::Cancelled(CancelSource::User {
+            via: CancelVia::NativeStop,
+        })) = self
+        {
+            return turn.prevent_pickup().await;
+        }
+        true
+    }
+
     fn failure(&self) -> Option<String> {
         match self {
             Self::Failed(line) => Some(line.clone()),

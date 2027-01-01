@@ -17,6 +17,11 @@ const BEFORE_ANSWER: &str =
 const GO_ON: &str = "[gateway: go on with the request above.";
 
 impl World {
+    fn native_stop(&self, root: &str) {
+        self.deliver(&json!({"type": "agent_session_stopped", "channel": DIRECT,
+            "thread_ts": root, "user": ASKER, "ts": ago(0), "text": ""}));
+    }
+
     async fn wait_for_stop_commit(&self) {
         self.until("the silent Stop commits", |world| {
             let (_snapshot, db) = store_copy(&world.directory.path().join("state"));
@@ -3010,38 +3015,120 @@ async fn a_main_box_stop_after_a_choice_names_the_original_request() {
 }
 
 #[tokio::test]
-async fn a_kill_at_the_native_stop_reply_leaves_no_job_to_report() {
+async fn a_failed_native_stop_write_never_claims_the_request_stopped() {
+    let world = World::new().await;
+    durable_store(world.directory.path())
+        .hold_for_test()
+        .execute_batch(
+            r#"CREATE TRIGGER refuse_stop BEFORE INSERT ON running
+               WHEN json_type(CAST(NEW.line AS TEXT), '$.over') IS NOT NULL
+               BEGIN SELECT RAISE(ABORT, 'stop refused'); END;"#,
+        )
+        .unwrap();
+    let running = world.start().await;
+    let request = said(DIRECT, None, ASKER, "run both checks");
+    world.asleep_in(&request).await;
+    world.native_stop(ts(&request));
+    assert_store_failure(running).await;
+    assert!(world.posted().is_empty());
+}
+
+#[tokio::test]
+async fn a_kill_at_the_native_stop_reply_leaves_the_request_stopped() {
+    kill_during_script(Interruption::NativeStop).await;
+}
+
+#[tokio::test]
+async fn a_kill_at_the_native_stop_reply_leaves_no_job_or_request_to_resume() {
+    kill_during_script(Interruption::WithJob).await;
+}
+
+#[tokio::test]
+async fn a_kill_at_the_native_stop_reply_resumes_only_the_other_dm() {
+    kill_during_script(Interruption::WithOtherDm).await;
+}
+
+#[tokio::test]
+async fn a_kill_without_native_stop_resumes_the_request_once() {
+    kill_during_script(Interruption::KillOnly).await;
+}
+
+#[derive(PartialEq)]
+enum Interruption {
+    NativeStop,
+    WithJob,
+    WithOtherDm,
+    KillOnly,
+}
+
+async fn kill_during_script(how: Interruption) {
+    use crate::session::STOPPED_REPLY;
     let world = World::new().await;
     let first = world.begin(End::Kill).await;
     let root = world.seed_direct().await;
-    world.see(|chats| {
-        chats
-            .scripted
-            .extend([script_call("sleep 60 &"), script_call("sleep 60")])
-    });
-    world.say(&said(DIRECT, Some(&root), ASKER, "run both checks"));
-    world
-        .until("the job and the foreground turn are running", |world| {
-            world.asked().len() == 3 && world.rows().contains_key("job-1.jsonl")
-        })
-        .await;
-    world.deliver(&json!({"type": "agent_session_stopped", "channel": DIRECT,
-        "thread_ts": root, "user": ASKER, "ts": ago(0), "text": ""}));
-    world.wait_for_posts(2).await;
+    let request = "run both checks";
+    let other = "review the notes";
+    if how == Interruption::WithOtherDm {
+        world.see(|chats| chats.scripted.push_back(script_call("sleep 45")));
+        world.say(&said(DIRECT, None, ASKER, other));
+        world
+            .until("the other DM runs", |w| w.written().contains("sleep 45"))
+            .await;
+    }
+    let job = how == Interruption::WithJob;
+    if job {
+        world.see(|chats| chats.scripted.push_back(script_call("sleep 90 &")));
+    }
+    let calls = world.asked().len() + usize::from(job) + 2;
+    world.script_the_cut();
+    world.say(&said(DIRECT, Some(&root), ASKER, request));
+    world.asleep(calls).await;
+    assert_eq!(world.rows().contains_key("job-1.jsonl"), job);
+    let stopped = how != Interruption::KillOnly;
+    if stopped {
+        world.see(|chats| chats.parked.insert(("chat.postMessage.response", "")));
+        world.native_stop(&root);
+        world.wait_for_posts(2).await;
+        assert_eq!(world.posted(), ["answer 1", STOPPED_REPLY]);
+    }
     first.end().await;
-    assert_eq!(
-        world.see(|chats| chats.posts[1]["text"].clone()),
-        crate::session::STOPPED_REPLY
-    );
+    world.see(|chats| chats.parked.clear());
     assert!(!world.running().iter().any(|name| name.starts_with("job-")));
     let second = world.start().await;
     world.caught_up(1).await;
+    world.turn_closed().await;
     second.stop().await;
-    let after = world.turns_since(3);
-    assert!(
-        after.iter().all(|turn| !turn.contains("job 1, cut after")),
-        "{after:#?}"
-    );
+    let mut expected = vec!["answer 1".to_owned()];
+    if stopped {
+        expected.push(STOPPED_REPLY.to_owned());
+    }
+    let resumed = match how {
+        Interruption::NativeStop | Interruption::WithJob => None,
+        Interruption::WithOtherDm => Some(other),
+        Interruption::KillOnly => Some(request),
+    };
+    if let Some(text) = resumed {
+        expected.extend([GOES_ON.to_owned(), format!("answer {}", calls + 1)]);
+        in_order(&world.shown(), &[text, GO_ON]);
+    }
+    assert_eq!(world.posted(), expected);
+    assert_eq!(world.asked().len(), calls + usize::from(resumed.is_some()));
+    assert_eq!(world.scripts_here(), 0);
+
+    let third = world.start().await;
+    world.caught_up(2).await;
+    assert_eq!(world.posted(), expected);
+    if stopped {
+        world.say(&said(DIRECT, Some(&root), ASKER, "what did you finish?"));
+        world.answers(expected.len() + 1).await;
+        let history = world.shown();
+        in_order(
+            &history,
+            &[request, "first-step-42", "what did you finish?"],
+        );
+        assert!(!history.contains(GO_ON), "{history}");
+    }
+    third.stop().await;
 }
 
 #[tokio::test]
