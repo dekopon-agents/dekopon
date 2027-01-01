@@ -99,6 +99,28 @@ fn map_values_keeps_only_the_first_result_per_array_entry() {
 }
 
 #[test]
+fn iterator_updates_drop_empty_results_and_keep_the_first_alias_even_when_null() {
+    let rows = json!([{"aliases":["a","b"]},{"aliases":[]},{"aliases":[null,"c"]}]);
+    for source in [".[] |= .aliases[]", ".[]? |= .aliases[]"] {
+        assert_filter(source, rows.clone(), json!(["a", null]));
+    }
+    for source in [".rows[] |= .aliases[]", ".rows[]? |= .aliases[]"] {
+        assert_filter(source, json!({"rows": rows}), json!({"rows": ["a", null]}));
+    }
+}
+
+#[test]
+fn iterator_updates_stop_after_the_first_result_per_item() {
+    for source in [
+        ".[] |= (., .+10)",
+        r#".[] |= (., error("unused"))"#,
+        "def first(f): 42; .[] |= (., .+10)",
+    ] {
+        assert_filter(source, json!([1, 2, 3]), json!([1, 2, 3]));
+    }
+}
+
+#[test]
 fn flattened_batches_yield_one_value_each_in_order_like_jq_1_7() {
     assert_filter(
         "[.[] | flatten(1)] | map_values(.[]?)",
