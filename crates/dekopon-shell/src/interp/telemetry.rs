@@ -175,6 +175,14 @@ impl ScriptCounters {
         }
     }
 
+    pub(super) fn join(&mut self, stage: &Self) {
+        self.commands = self.commands.saturating_add(stage.commands);
+        self.capability_commands = self
+            .capability_commands
+            .saturating_add(stage.capability_commands);
+        self.failed_commands = self.failed_commands.saturating_add(stage.failed_commands);
+    }
+
     pub(crate) fn record_on(&self, span: &tracing::Span) {
         span.record("shell.script.commands", self.commands);
         span.record("shell.script.capability_commands", self.capability_commands);

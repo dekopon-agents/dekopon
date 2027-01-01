@@ -252,6 +252,37 @@ async fn gateway_source_snapshot_changes_for_bytes_and_directory_membership() {
     assert_eq!(second, settings_sources(&directory).unwrap());
 }
 
+#[test]
+fn shared_gateway_settings_accept_only_root_or_the_gateway_as_owner() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let file = directory.join("host.yaml");
+    let service = config::InProcess::default();
+    let owner = crate::current_uid();
+    let other = if owner == 65533 { 65532 } else { 65533 };
+    for path in [&directory, &file] {
+        let read = service.reader(other).settings(path);
+        if owner == 0 {
+            assert_eq!(read.unwrap(), settings_sources(path).unwrap());
+        } else if path == &directory {
+            assert!(matches!(
+                read,
+                Err(ConfigError::Fragments(
+                    dekopon_core::fragments::FragmentError::InsecureDirectory { .. }
+                ))
+            ));
+        } else {
+            assert!(matches!(
+                read,
+                Err(ConfigError::InsecureFile {
+                    source: dekopon_core::FileHygieneError::WrongOwner { .. },
+                    ..
+                })
+            ));
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_changed_gateway_source_permission_or_missing_file_cannot_prepare() {
     let root = temporary();

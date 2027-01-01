@@ -623,6 +623,7 @@ struct StageOutcome {
     diagnostics: CapturedBytes,
     stopped_calls: Vec<String>,
     failures: Failures,
+    counters: telemetry::ScriptCounters,
     enclosing: Option<PipeReader<StageObservation>>,
 }
 
@@ -2253,6 +2254,7 @@ impl<'a> Evaluator<'a> {
         for outcome in outcomes.iter_mut().flatten() {
             self.stopped_calls.append(&mut outcome.stopped_calls);
             self.failures.join(&mut outcome.failures);
+            self.counters.join(&outcome.counters);
         }
         outcomes
     }
@@ -2359,6 +2361,7 @@ impl<'a> Evaluator<'a> {
                     diagnostics,
                     stopped_calls: stage.stopped_calls,
                     failures: stage.failures,
+                    counters: stage.counters,
                     enclosing,
                 }
             })

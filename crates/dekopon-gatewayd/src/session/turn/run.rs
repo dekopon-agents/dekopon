@@ -9,8 +9,7 @@ pub(super) struct Run {
     pub(super) runtime: participants::Runtime,
     pub(super) past: PastRun,
     pub(super) prompt: Prompt,
-    pub(super) notes: Option<Notes>,
-    pub(super) memories: Option<String>,
+    pub(super) opening: String,
     pub(super) rules: Rules,
     pub(super) assets: Arc<SessionAssets>,
     pub(super) attachments: Arc<ReplyAttachments>,
@@ -57,13 +56,6 @@ pub(super) struct PastRun {
     pub(super) quote_reminder: Arc<std::sync::OnceLock<quotes::Reminder>>,
     pub(super) shared_room: bool,
     pub(super) slack_group_dm: bool,
-}
-
-pub(super) struct Notes {
-    pub(super) who: RunsAs,
-    pub(super) shell: ShellRuntime<Arc<BrokerLeg>>,
-    pub(super) personal: bool,
-    pub(super) team: bool,
 }
 
 pub(super) struct Rules {
@@ -328,8 +320,7 @@ impl Run {
             runtime: participants_runtime,
             mut past,
             prompt,
-            notes,
-            memories,
+            opening,
             rules,
             assets,
             attachments: session_attachments,
@@ -498,23 +489,7 @@ impl Run {
                 });
             }
             let mut text = text;
-            if let Some(Notes {
-                who,
-                shell: notes,
-                personal: personal_notes,
-                team: team_notes,
-            }) = notes
-            {
-                if personal_notes {
-                    learned::append_personal(&mut text, &skills, &notes, &who);
-                }
-                if team_notes {
-                    learned::append_team(&mut text, &notes, &who);
-                }
-            }
-            if let Some(memories) = memories {
-                text.push_str(&memories);
-            }
+            text.push_str(&opening);
             if has_quotes {
                 quote_reminder.get_or_init(|| quotes::Reminder::History);
                 prior.push(dekopon_model::model::ModelMessage::user(quotes::REMINDER));

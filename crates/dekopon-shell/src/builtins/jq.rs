@@ -697,6 +697,7 @@ const WRITE_JSON: &str = "_tojson";
 const CHECK_KEY: &str = "!check_key";
 const CHECK_INDEX: &str = "!check_index";
 const UPDATE_PATH: &str = "!update_path";
+const FIRST: &str = "!first";
 const HAS: &str = "!has";
 
 fn checked_index(value: Val, key: Val) -> jaq_json::ValR {
@@ -889,7 +890,6 @@ fn insert_missing(root: Val, key: &Val, value: Val) -> jaq_json::ValR {
 const BUILTIN_DEFS: &str = r"
     def flatten($depth):
         if $depth > 0 then map(if isarray then flatten($depth - 1)[] else . end) end;
-    def map_values(f): .[] |= first(f);
     def delpaths($paths):
         def reachable($path):
             reduce $path[] as $key (.; select(. != null) | .[$key]) | $path;
@@ -910,16 +910,19 @@ fn definitions<'s>() -> Result<impl Iterator<Item = Def<&'s str>>, CommandFailur
         args: vec!["$key"],
         body: Term::Call(HAS, vec![Term::Call(CHECK_KEY, vec![Term::Var("$key")])]),
     };
+    let first = Def {
+        name: FIRST,
+        args: vec!["f"],
+        body: Term::Call("first", vec![*call("f")]),
+    };
     let builtins = load::parse(BUILTIN_DEFS, |parser| parser.defs())
         .ok_or_else(|| CommandFailure::failed("jq: invalid builtin definitions"))?;
-    Ok([write_json, has]
+    Ok([write_json, has, first]
         .into_iter()
-        .chain(jaq_core::defs().filter(|def| {
-            !matches!(
-                def.name,
-                "join" | "from_entries" | "del" | "delpaths" | "map_values"
-            )
-        }))
+        .chain(
+            jaq_core::defs()
+                .filter(|def| !matches!(def.name, "join" | "from_entries" | "del" | "delpaths")),
+        )
         .chain(jaq_std::defs().filter(|def| def.name != "flatten" || def.args.is_empty()))
         .chain(jaq_json::defs().filter(|def| def.name != "tonumber"))
         .chain(builtins)
@@ -961,14 +964,17 @@ fn calculation(term: Term<&str>) -> Term<&str> {
     )
 }
 
-fn rewrite_target(target: &mut Term<&str>) {
+fn rewrite_assignment(target: &mut Term<&str>, op: &BinaryOp<&str>, rhs: &mut Term<&str>) {
     if matches!(target, Term::Recurse) {
         return;
     }
     if let Term::Path(inner, path) = target
-        && let Some((Part::Range(..), opt)) = path.0.last()
+        && let Some((Part::Range(start, end), opt)) = path.0.last()
         && (matches!(opt, Opt::Essential) || path.0.len() == 1 && matches!(**inner, Term::Id))
     {
+        if matches!(op, BinaryOp::Update) && start.is_none() && end.is_none() {
+            *rhs = Term::Call(FIRST, vec![std::mem::take(rhs)]);
+        }
         return;
     }
     *target = Term::Call(UPDATE_PATH, vec![std::mem::take(target)]);
@@ -1012,7 +1018,7 @@ fn rewrite<'s>(term: &mut Term<&'s str>, arena: &'s Arena, format_numbers: bool)
                 op,
                 BinaryOp::Assign | BinaryOp::Update | BinaryOp::UpdateAlt | BinaryOp::UpdateMath(_)
             ) {
-                rewrite_target(left);
+                rewrite_assignment(left, op, right);
             }
             if let BinaryOp::Pipe(Some(pattern)) = op {
                 rewrite_pattern(pattern, arena, format_numbers);

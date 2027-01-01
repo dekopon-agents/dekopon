@@ -9,6 +9,14 @@ mod learned;
 #[path = "memories.rs"]
 mod memories;
 
+pub(super) fn team_notes(
+    directory: &Path,
+    schema: &str,
+) -> (ResolvedBroker, dekopon_test_support::BrokerFixture) {
+    let broker = learned::printing(directory, "", Some(schema), learned::envelope);
+    (learned::endpoint(&broker), broker)
+}
+
 #[tokio::test]
 async fn a_partial_turn_write_loses_only_that_turn_and_logs_the_io_kind() {
     let (capture, _guard) = capture_spans();
@@ -2659,6 +2667,37 @@ fn shown(projected: &crate::memory::project::Projected) -> Vec<(String, String, 
 const CUT_WARNING: &str = "[gateway: result cut to save room; read it again if needed]";
 const STATUS_BUDGETS: [(&str, usize); 2] =
     [("\n[failed, script continued: gh exit 3]", 164), ("", 114)];
+
+#[test]
+fn replay_treats_a_quoted_exit_code_in_a_fetched_file_as_text() {
+    use dekopon_agent::memory::Tool;
+
+    let rows = "result row\n".repeat(220);
+    let file = format!("{rows}[exit code: 9]\n{rows}");
+    let (_dir, journal) = crate::memory::journal::records::tests::journal();
+    let mut turn = captured("First", Some("Done"));
+    turn.original.insert(
+        1,
+        exchange("fetch", Tool::FetchChatAsset, r#"{"id":1}"#, &file),
+    );
+    append_captured(&journal, &dev_stem(), &[], &turn);
+
+    for strategy in dekopon_core::tool_output::builtins().into_keys() {
+        for projection in PROJECTIONS {
+            let project = |budget| project_reviews(&journal, projection, &[], 8, budget, strategy);
+            for (budget, room) in [(122, 72), (124, 74)] {
+                let messages = shown(&project(budget));
+                assert_eq!(messages[2].0, "tool");
+                let cut = &messages[2].1;
+                assert!(cut.len() <= room);
+                assert!(cut.contains(CUT_WARNING) || cut.contains(" tokens truncated…"));
+                assert!(!cut.contains("[exit code:"), "{strategy} {budget}: {cut}");
+                assert!(cut.contains("result row"), "{strategy} {budget}: {cut}");
+            }
+            assert_eq!(shown(&project(8192))[2].1, file);
+        }
+    }
+}
 
 #[test]
 fn replay_keeps_the_cut_warning_even_when_the_failed_command_and_exit_do_not_fit() {

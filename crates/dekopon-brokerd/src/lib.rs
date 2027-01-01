@@ -109,8 +109,22 @@ pub async fn telemetry_settings(
     Ok(config::load(config_path, uid).await?.telemetry)
 }
 
+pub struct ConfigPaths {
+    pub broker: PathBuf,
+    pub gateway: Option<PathBuf>,
+}
+
+impl<P: AsRef<Path>> From<P> for ConfigPaths {
+    fn from(path: P) -> Self {
+        Self {
+            broker: path.as_ref().to_owned(),
+            gateway: None,
+        }
+    }
+}
+
 pub async fn run<F>(
-    config_path: impl AsRef<Path>,
+    config_path: impl Into<ConfigPaths>,
     shutdown: F,
     deadline: ShutdownDeadline,
 ) -> Result<(), BrokerdError>
@@ -121,7 +135,7 @@ where
 }
 
 async fn serve<F>(
-    config_path: impl AsRef<Path>,
+    config_path: impl Into<ConfigPaths>,
     shutdown: F,
     deadline: ShutdownDeadline,
     poll: Duration,
@@ -130,7 +144,13 @@ where
     F: Future<Output = ()> + Send,
 {
     raise_nofile_limit();
-    let (candidate, report) = load_candidate(config_path.as_ref(), Mode::Boot).await;
+    let config_path = config_path.into();
+    let (candidate, report) = load_candidate(
+        &config_path.broker,
+        config_path.gateway.as_deref(),
+        Mode::Boot,
+    )
+    .await;
     for warning in &report.warnings {
         warning.log();
     }
@@ -144,10 +164,7 @@ where
     let limits = candidate.limits;
     let socket_path = candidate.socket_path.clone();
     let storage = candidate.storage.clone();
-    let coordination = Arc::new(Coordination::new(
-        config_path.as_ref().to_path_buf(),
-        candidate,
-    ));
+    let coordination = Arc::new(Coordination::new(config_path.broker, candidate));
     let server = BrokerServer::for_generations(Arc::clone(&coordination), limits)?
         .with_shutdown_deadline(deadline.clone());
     let open_connections = server.open_connections();
@@ -373,6 +390,15 @@ pub async fn check<P: AsRef<Path>>(
     providers: Option<CheckProviders>,
     workflows: Option<&Path>,
 ) -> CheckReport {
+    check_with_gateway(config, providers, workflows, None).await
+}
+
+pub async fn check_with_gateway<P: AsRef<Path>>(
+    config: impl Into<CheckConfig<P>>,
+    providers: Option<CheckProviders>,
+    workflows: Option<&Path>,
+    gateway: Option<&Path>,
+) -> CheckReport {
     let started = Instant::now();
     let config = config.into();
     let mut mounted_files = None;
@@ -386,6 +412,7 @@ pub async fn check<P: AsRef<Path>>(
     };
     let mut report = load_candidate(
         config_path.as_ref(),
+        gateway,
         Mode::Check {
             providers,
             workflows,
@@ -419,7 +446,7 @@ pub async fn check_access(
     path: &Path,
     store: Option<&Path>,
 ) -> Result<AccessSnapshot, BrokerdError> {
-    let (loaded, report) = load_candidate(path, Mode::Access { store }).await;
+    let (loaded, report) = load_candidate(path, None, Mode::Access { store }).await;
     if !report.problems.is_empty() {
         return Err(BrokerdError::from_problems(report.problems));
     }
@@ -453,7 +480,7 @@ pub async fn check_diff(config: &Path, previous: &Path) -> Result<BrokerChanges,
 }
 
 async fn load_diff_snapshot(path: &Path) -> Result<DiffSnapshot, Vec<BrokerdError>> {
-    let (loaded, report) = load_candidate(path, Mode::Diff).await;
+    let (loaded, report) = load_candidate(path, None, Mode::Diff).await;
     if !report.problems.is_empty() {
         return Err(report.problems);
     }
@@ -532,6 +559,7 @@ struct Candidate {
     storage: Option<dekopon_storage_host::StorageHost>,
     assets: Option<dekopon_http_host::asset::AssetDirectory>,
     locked_providers: Option<Vec<dekopon_broker_host::LockedProviderSource>>,
+    gateway_path: Option<PathBuf>,
     snapshot: config::ConfigSnapshot,
 }
 
@@ -639,7 +667,12 @@ impl Coordination {
 
     async fn reload(&self) {
         let active = self.active();
-        let (loaded, report) = load_candidate(&self.config_path, Mode::Reload(&active)).await;
+        let (loaded, report) = load_candidate(
+            &self.config_path,
+            active.gateway_path.as_deref(),
+            Mode::Reload(&active),
+        )
+        .await;
         let Some(loaded) = loaded else {
             let entries = report
                 .problems
@@ -747,7 +780,11 @@ impl Coordination {
     clippy::too_many_lines,
     reason = "independent validation stages aggregate failures before preparing a candidate"
 )]
-async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, CheckReport) {
+async fn load_candidate(
+    config_path: &Path,
+    gateway: Option<&Path>,
+    mode: Mode<'_>,
+) -> (Option<Loaded>, CheckReport) {
     let mut report = CheckReport {
         materialized: match &mode {
             Mode::Check { materialized, .. } => *materialized,
@@ -847,6 +884,12 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
         }
         return (None, report);
     };
+    if let Some(path) = gateway {
+        match config.load_mounts(path, uid).await {
+            Ok(()) => {}
+            Err(error) => report.problems.push(error.into()),
+        }
+    }
     let diff = matches!(mode, Mode::Diff);
     let (providers_resolved, residents) = match mode {
         Mode::Boot => (true, Residents::Open),
@@ -1173,6 +1216,7 @@ async fn load_candidate(config_path: &Path, mode: Mode<'_>) -> (Option<Loaded>, 
                     storage,
                     assets,
                     locked_providers,
+                    gateway_path: gateway.map(Path::to_owned),
                     snapshot,
                 }))),
                 report,
@@ -1962,6 +2006,12 @@ async fn prepare(
             }]
         })?;
     let broker = broker.with_chat_memory(config.chat_memory);
+    let broker = match config.model_mounts {
+        Some(mounts) => {
+            broker.with_model_mounts(mounts.build().map_err(|error| vec![error.into()])?)
+        }
+        None => broker,
+    };
     let mut identities = BTreeMap::new();
     for identity in config.identities {
         identities.insert(
@@ -2409,7 +2459,9 @@ fn reload_entries(problem: &BrokerdError) -> Vec<String> {
             .collect()
     } else if let BrokerdError::Credentials { problems } = problem {
         problems.iter().map(ToString::to_string).collect()
-    } else if let BrokerdError::Policy { source, .. } = problem {
+    } else if let BrokerdError::Policy { source, .. }
+    | BrokerdError::Config(config::ConfigError::ModelPolicy(source)) = problem
+    {
         vec![policy_cause(source)]
     } else if let BrokerdError::Broker(_) = problem {
         vec![error_chain(problem)]

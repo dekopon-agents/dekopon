@@ -2064,37 +2064,224 @@ fn wait_for_second_look(store: &WakeStore, now: SystemTime) {
 
 #[test]
 fn workflow_renewal_never_reports_a_main_failure_as_a_release_failure() {
+    for script in [None, Some("exit 1")] {
+        let directory = temporary();
+        let store = wakes::wake_store(directory.path());
+        let now = SystemTime::now();
+        store
+            .subscribe(
+                subscription_anchor(),
+                workflow_watch(&[], script),
+                now,
+                FOLLOWED,
+            )
+            .unwrap();
+        store.hear(&workflow_run(1, "main"), now).unwrap();
+        if script.is_some() {
+            assert!(matches!(
+                run_check(one_check(&store, now), &store, now),
+                crate::wake::Resolved::Rearmed
+            ));
+        }
+
+        let mut watch = workflow_watch(&["release/1.2"], None);
+        watch.note = "Report a broken release build".into();
+        store
+            .subscribe(subscription_anchor(), watch, now, FOLLOWED)
+            .unwrap();
+        let later = now + Duration::from_secs(60);
+        for at in [now, later] {
+            assert_quiet(&store, at);
+        }
+        store.hear(&workflow_run(2, "release/1.2"), later).unwrap();
+        let (text, ticket) = begun(&store, only(store.take_due(later).unwrap()));
+        assert!(text.contains("Report a broken release build"), "{text}");
+        assert_only_run(&text, WORKFLOW, 2);
+        ticket.settle(HANDLED).unwrap();
+    }
+}
+
+#[test]
+fn renewal_filters_fired_runs_before_start_even_across_restart() {
+    use crate::wake::Resolved;
+    use dekopon_core::github::GithubWord;
+
+    for reopen in [false, true] {
+        for (checked, direct) in [(false, false), (true, false), (false, true)] {
+            let directory = temporary();
+            let mut store = wakes::wake_store(directory.path());
+            let now = SystemTime::now();
+            let watch = |script| {
+                let mut watch = workflow_watch(&[], script);
+                watch.conclusions = ["success", "failure"]
+                    .map(|name| GithubWord::new(name).unwrap())
+                    .into();
+                watch
+            };
+            let script = Some("echo ready");
+            store
+                .subscribe(subscription_anchor(), watch(script), now, FOLLOWED)
+                .unwrap();
+            let mut pass = workflow_run(1, "main");
+            let News::RunFinished(run) = &mut pass.news else {
+                panic!("run")
+            };
+            run.conclusion = GithubWord::new("success").unwrap();
+            store.hear(&pass, now).unwrap();
+            if checked {
+                store.hear(&workflow_run(2, "main"), now).unwrap();
+            }
+            let Resolved::Fired(mut delivery) = run_check(one_check(&store, now), &store, now)
+            else {
+                panic!("checked runs")
+            };
+            if direct {
+                store
+                    .subscribe(subscription_anchor(), watch(None), now, FOLLOWED)
+                    .unwrap();
+                store.hear(&workflow_run(2, "main"), now).unwrap();
+            }
+            if reopen {
+                drop(delivery);
+                drop(store);
+                store = wakes::wake_store(directory.path());
+                delivery = Box::new(only(store.take_due(store.next_at().unwrap()).unwrap()));
+            }
+            let mut renewed = watch(if direct { None } else { script });
+            renewed.conclusions.remove(0);
+            renewed.note = "Failures only".into();
+            store
+                .subscribe(subscription_anchor(), renewed, now, FOLLOWED)
+                .unwrap();
+            let saved = wakes::stored_wakes(&store);
+            assert_eq!(saved[0]["kind"].get("result").is_some(), checked);
+            let message = delivery.fired.into_inbound();
+            let (id, turn) = message.message_id.subscription_turn().unwrap();
+            let words = store.start_news(id, turn);
+            if reopen {
+                let killed = temporary();
+                copy_wakes(directory.path(), killed.path());
+                let restored = wakes::wake_store(killed.path());
+                if let Some(expected) = &words {
+                    let replay = only(restored.take_due(restored.next_at().unwrap()).unwrap());
+                    let replayed = replay.fired.into_inbound();
+                    let (_, turn) = replayed.message_id.subscription_turn().unwrap();
+                    assert_eq!(restored.start_news(id, turn).as_ref(), Some(expected));
+                    replay.ticket.settle(HANDLED).unwrap();
+                }
+                assert_quiet(&restored, now + Duration::from_secs(60));
+            }
+            if checked || direct {
+                let words = words.unwrap();
+                assert_eq!(words.notice, "Failures only");
+                assert_eq!(words.text, words.batch.text(id, &words.notice));
+                assert_only_run(&words.text, WORKFLOW, 2);
+                assert_eq!(words.text.contains("ready"), checked);
+            } else {
+                assert!(words.is_none());
+                assert!(!message.message_id.starts_its_turn());
+                assert!(saved[0].get("pending").is_none());
+            }
+            delivery.ticket.settle(HANDLED).unwrap();
+            assert_quiet(&store, now + Duration::from_secs(60));
+        }
+    }
+}
+
+#[test]
+fn workflow_renewal_keeps_only_the_original_branch_match_and_unrelated_news() {
+    let directory = temporary();
+    let store = wakes::wake_store(directory.path());
+    let now = SystemTime::now();
+    let discussion = "https://github.com/acme/widget/discussions/17";
+    let watch = |store: &WakeStore, branches: &[&str], note: &str| {
+        let mut watch = workflow_watch(branches, None);
+        watch.links.extend(
+            [MAIN, discussion]
+                .map(|link| link.parse::<dekopon_core::github::GithubLink>().unwrap()),
+        );
+        watch.note = note.into();
+        store.subscribe(subscription_anchor(), watch, now, FOLLOWED)
+    };
+    watch(&store, &[], "watch").unwrap();
+    store.hear(&workflow_run(1, "main"), now).unwrap();
+    store.hear(&report(News::DiscussionAnswered), now).unwrap();
+    let delivery = only(store.take_due(now).unwrap());
+    watch(&store, &[], "updated note").unwrap();
+    let durable = store.durable_for_test().unwrap();
+    durable.deny_writes_for_test(true);
+    assert_eq!(
+        watch(&store, &["release"], "release"),
+        Err(WakeRefusal::Store)
+    );
+    durable.deny_writes_for_test(false);
+    let message = delivery.fired.into_inbound();
+    let (id, turn) = message.message_id.subscription_turn().unwrap();
+    let original = store.start_news(id, turn).unwrap();
+    assert_eq!(original.notice, "updated note");
+    assert_eq!(original.batch.calls(), 3);
+    drop(delivery.ticket);
+    drop(store);
+
+    let store = wakes::wake_store(directory.path());
+    let delivery = only(store.take_due(store.next_at().unwrap()).unwrap());
+    watch(&store, &["release"], "release").unwrap();
+    watch(&store, &[], "updated").unwrap();
+    let message = delivery.fired.into_inbound();
+    let (id, turn) = message.message_id.subscription_turn().unwrap();
+    let words = store.start_news(id, turn).unwrap();
+    assert_eq!(words.notice, "updated");
+    assert_eq!(words.text, words.batch.text(id, &words.notice));
+    assert_only_run(&words.text, MAIN, 1);
+    assert!(words.text.contains("An answer was chosen."));
+    assert_eq!(
+        words.batch.admitted_links(),
+        [MAIN, discussion].map(|link| link.parse().unwrap())
+    );
+    delivery.ticket.settle(HANDLED).unwrap();
+    assert_quiet(&store, now);
+}
+
+#[test]
+fn workflow_renewal_preserves_the_started_prefix_and_filters_later_arrivals() {
     let directory = temporary();
     let store = wakes::wake_store(directory.path());
     let now = SystemTime::now();
     store
         .subscribe(
             subscription_anchor(),
-            workflow_watch(&[], Some("exit 1")),
+            workflow_watch(&["main", "release"], None),
             now,
             FOLLOWED,
         )
         .unwrap();
     store.hear(&workflow_run(1, "main"), now).unwrap();
-    assert!(matches!(
-        run_check(one_check(&store, now), &store, now),
-        crate::wake::Resolved::Rearmed
-    ));
-
-    let mut watch = workflow_watch(&["release/1.2"], None);
-    watch.note = "Report a broken release build".into();
+    let delivery = only(store.take_due(now).unwrap());
+    let message = delivery.fired.into_inbound();
+    let (id, turn) = message.message_id.subscription_turn().unwrap();
+    let started = store.start_news(id, turn).unwrap();
+    assert_only_run(&started.text, WORKFLOW, 1);
+    store.hear(&workflow_run(2, "main"), now).unwrap();
+    store.hear(&workflow_run(3, "release"), now).unwrap();
+    let mut watch = workflow_watch(&["release"], None);
+    watch.note = "release builds".into();
     store
         .subscribe(subscription_anchor(), watch, now, FOLLOWED)
         .unwrap();
-    let later = now + Duration::from_secs(60);
-    for at in [now, later] {
-        assert_quiet(&store, at);
-    }
-    store.hear(&workflow_run(2, "release/1.2"), later).unwrap();
-    let (text, ticket) = begun(&store, only(store.take_due(later).unwrap()));
-    assert!(text.contains("Report a broken release build"), "{text}");
-    assert_only_run(&text, WORKFLOW, 2);
+    assert_eq!(store.start_news(id, turn).unwrap(), started);
+    store.hear(&workflow_run(4, "release"), now).unwrap();
+    assert_quiet(&store, now);
+    delivery.ticket.settle(HANDLED).unwrap();
+    let (text, ticket) = begun(&store, only(store.take_due(now).unwrap()));
+    assert!(
+        text.contains("release builds")
+            && text.contains("#3 finished")
+            && text.contains("#4 finished"),
+        "{text}"
+    );
+    assert_eq!(text.matches(" finished:").count(), 2, "{text}");
     ticket.settle(HANDLED).unwrap();
+    assert_quiet(&store, now);
 }
 
 #[test]
@@ -2207,20 +2394,25 @@ fn workflow_renewal_keeps_a_separate_branch_match_once_at_the_second_look() {
 #[test]
 fn workflow_renewal_trusts_an_older_match_only_for_the_same_branch_selection() {
     use crate::pr_subscription::Subscription;
-    let watch = workflow_watch(&["main", "next"], Some("echo ready"));
-    let mut subscription = Subscription::new(watch.links, vec![], watch.branches, watch.script);
-    subscription.hear(&workflow_run(1, "main"), 0);
-    let mut saved = serde_json::to_value(subscription).unwrap();
-    saved["check"]["queued"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("branch");
-    let mut restored: Subscription = serde_json::from_value(saved).unwrap();
-    let same = workflow_watch(&["next", "main"], Some("echo ready"));
-    restored.renew(vec![], same.branches, same.script);
-    assert!(restored.check_at().is_some());
-    restored.renew(vec![], vec![GitRefName::new("main").unwrap()], None);
-    assert!(!restored.has_waiting());
+    for script in [None, Some("echo ready")] {
+        let watch = workflow_watch(&["main", "next"], script);
+        let mut subscription = Subscription::new(watch.links, vec![], watch.branches, watch.script);
+        subscription.hear(&workflow_run(1, "main"), 0);
+        let mut saved = serde_json::to_value(subscription).unwrap();
+        let events = if script.is_some() {
+            &mut saved["check"]["queued"]
+        } else {
+            &mut saved["news"]
+        };
+        events[0].as_object_mut().unwrap().remove("branch");
+        let mut restored: Subscription = serde_json::from_value(saved).unwrap();
+        let same = workflow_watch(&["next", "main"], script);
+        restored.renew(vec![], same.branches, same.script, false);
+        assert_eq!(restored.check_at().is_some(), script.is_some());
+        assert_eq!(restored.has_news(), script.is_none());
+        restored.renew(vec![], vec![GitRefName::new("main").unwrap()], None, false);
+        assert!(!restored.has_waiting());
+    }
 }
 
 #[test]

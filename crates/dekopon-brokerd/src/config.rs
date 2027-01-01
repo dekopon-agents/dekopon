@@ -48,6 +48,8 @@ use url::{Position, Url};
 pub use crate::HARD_MAX_PROVIDERS;
 use crate::provider_manager;
 
+mod model_mounts;
+
 pub const CONFIG_API_VERSION: &str = "dekopon.dev/brokerd/v1alpha1";
 pub const HARD_MAX_CONFIG_BYTES: usize = 1024 * 1024;
 pub const HARD_MAX_POLICY_BYTES: usize = 1024 * 1024;
@@ -796,6 +798,7 @@ fn canonical_value(value: &serde_yaml::Value) -> Result<serde_json::Value, serde
 #[derive(Debug)]
 pub struct ResolvedConfig {
     pub source: PathBuf,
+    pub(crate) model_mounts: Option<model_mounts::Inputs>,
     pub(crate) snapshot: ConfigSnapshot,
     pub(crate) files: Vec<ConfigFile>,
     pub socket_path: PathBuf,
@@ -1741,6 +1744,7 @@ async fn resolve(
 
     Ok(ResolvedConfig {
         source,
+        model_mounts: None,
         snapshot: ConfigSnapshot::default(),
         files: Vec::new(),
         socket_path,
@@ -2028,6 +2032,13 @@ fn managed_artifacts_absent(lock_path: &Path, store_path: &Path) -> Result<bool,
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("invalid gateway model mounts at {path}: {}", dekopon_core::bounded_problems(.problems.iter().cloned()))]
+    ModelMounts {
+        path: PathBuf,
+        problems: Vec<String>,
+    },
+    #[error("could not build gateway model permits")]
+    ModelPolicy(#[source] dekopon_broker::PolicyBuildError),
     #[error("invalid tool lists: {}", dekopon_core::bounded_problems(.problems.iter().map(ToString::to_string)))]
     Tools { problems: Vec<ToolProblem> },
     #[error(transparent)]
@@ -2046,7 +2057,7 @@ pub enum ConfigError {
     #[error("broker configuration path is not a regular non-symlink file: {path}")]
     NotRegular { path: PathBuf },
     #[error(
-        "broker configuration must be single-link, owned by the server UID, and not group/world writable: {path}"
+        "broker configuration must be single-link, owned by a trusted UID, and not group/world writable: {path}"
     )]
     InsecureFile {
         path: PathBuf,
