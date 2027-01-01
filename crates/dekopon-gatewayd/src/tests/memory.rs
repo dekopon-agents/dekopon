@@ -2488,6 +2488,139 @@ fn exchange(
     })
 }
 
+fn measurement(attributes: &[opentelemetry::KeyValue], name: &str) -> u64 {
+    let mut fields = attributes.iter().filter(|field| field.key.as_str() == name);
+    let field = fields.next().unwrap_or_else(|| panic!("missing {name}"));
+    assert!(fields.next().is_none(), "duplicate {name}");
+    field.value.as_str().parse().unwrap()
+}
+
+fn replayed_history(turn: &opentelemetry_sdk::trace::SpanData) -> (u64, u64) {
+    (
+        measurement(&turn.attributes, "conversation.turns"),
+        measurement(&turn.attributes, "conversation.bytes"),
+    )
+}
+
+#[test]
+fn turn_spans_measure_only_the_current_journal_projection() {
+    use crate::memory::record::{GrantDigest, PinLine, RecordId, Subject, TurnId};
+    use dekopon_agent::memory_tools::Rung;
+
+    let spans = Messages::of(traced(async {
+        let directory = temporary();
+        let journal_dir = temporary();
+        let grants = &["cli-probe.upper"];
+        let (broker, _) = stub_broker(directory.path(), listings(2, grants)).await;
+        let model = ModelScript::new([answer("Done"), answer("Ready")]);
+        let runner = journaled_runner(broker, Arc::new(model), journal_dir.path());
+        let journal = runner.journal.as_ref().unwrap();
+        let stem = dev_stem();
+        for user in ["First", "Second"] {
+            append_captured(journal, &stem, grants, &captured(user, Some("Hi")));
+        }
+        let mut summary = crate::memory::journal::records::tests::fixture();
+        summary.id = RecordId(3.try_into().unwrap());
+        summary.turn = TurnId(3);
+        summary.at_ms = crate::journal::millis(SystemTime::now());
+        summary.grant = GrantDigest::of(&granted(grants));
+        summary.summaries = vec![Slot::Generated("Reviewed".into()); 3];
+        journal.append_record(&stem, &summary, Vec::new()).unwrap();
+        let record = append_captured(journal, &stem, grants, &captured("Fourth", Some("Hi")));
+        journal
+            .write_pin(
+                &stem,
+                PinLine {
+                    at_ms: summary.at_ms,
+                    record,
+                    pin: Some(Rung::Metadata),
+                    subject: Subject::Record,
+                },
+            )
+            .unwrap();
+        let mut window = window();
+        window.limits.max_turns = 2;
+        let mut route = persistent_route(model_config(), window);
+        route.memory_knobs.as_mut().unwrap().hot_turns = 1;
+        for question in ["Continue", "Anything else?"] {
+            run_settled(
+                Arc::clone(&runner),
+                route.clone(),
+                message(question),
+                Arc::new(RecordingDriver::default()),
+            )
+            .await;
+        }
+    }));
+    let turns = spans.named("gateway.turn");
+    assert_eq!(turns.len(), 2);
+    let projected = turns
+        .iter()
+        .zip([(4, 0), (5, 1)])
+        .map(|(turn, (available, expected_metadata))| {
+            let event = turn
+                .events
+                .iter()
+                .find(|event| event.name == "gateway.memory.projection")
+                .expect("projection on this turn");
+            let count = |name| measurement(&event.attributes, name);
+            let native = count("memory.rung.native");
+            let summary = count("memory.rung.summary");
+            let metadata = count("memory.rung.metadata");
+            let included = native + summary + metadata;
+            assert!(native > 0 && summary > 0);
+            assert_eq!(metadata, expected_metadata);
+            assert!(count("memory.omitted") > 0);
+            assert_eq!(included + count("memory.omitted"), available);
+            let bytes = count("memory.bytes");
+            assert!(bytes > 0);
+            (included, bytes)
+        })
+        .collect::<Vec<_>>();
+    let reported = turns.into_iter().map(replayed_history).collect::<Vec<_>>();
+    assert_eq!(reported, projected);
+}
+
+#[test]
+fn turn_spans_measure_empty_journals_and_owned_history() {
+    let previous = ConversationTurn::completed("Question", "Answer");
+    let bytes = previous.bytes() as u64;
+    let spans = Messages::of(traced(async {
+        let directory = temporary();
+        let journal_dir = temporary();
+        let grants = &["cli-probe.upper"];
+        let (broker, _) = stub_broker(directory.path(), listings(2, grants)).await;
+        let model = ModelScript::new([answer("Done"), answer("Ready")]);
+        let empty = journaled_runner(
+            broker.clone(),
+            Arc::new(Arc::clone(&model)),
+            journal_dir.path(),
+        );
+        let owned = runner(broker, model, 1);
+        commit(
+            &owned.conversations,
+            &private_conversation_key("dev", "dev", SUBJECT),
+            &granted(grants),
+            window(),
+            previous,
+            Instant::now(),
+        );
+        for runner in [empty, owned] {
+            run_settled(
+                runner,
+                journal_route(),
+                message("Continue"),
+                Arc::new(RecordingDriver::default()),
+            )
+            .await;
+        }
+    }));
+    let turns = spans.named("gateway.turn");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(replayed_history(turns[0]), (0, 0));
+    assert_eq!(replayed_history(turns[1]), (1, bytes));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_follow_up_keeps_the_whole_review_as_the_window_grows() {
     for max_turns in [2, 10] {

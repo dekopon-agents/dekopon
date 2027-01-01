@@ -179,6 +179,7 @@ impl PastRun {
                                 .map(|prior| prior.record.0.to_string())
                                 .collect();
                             let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                            recall::record_history(ids.len(), projected.bytes);
                             dekopon_telemetry::with_event_string_array(
                                 "memory.record.ids",
                                 &ids,
@@ -261,7 +262,10 @@ impl PastRun {
                         }
                     }
                 }
-                (Window::Journal { .. }, _) => (Vec::new(), None, ReplaySource::Journal),
+                (Window::Journal { .. }, _) => {
+                    recall::record_history(0, 0);
+                    (Vec::new(), None, ReplaySource::Journal)
+                }
                 (Window::Owned(history), _) => {
                     remembers_root = history
                         .turns()
