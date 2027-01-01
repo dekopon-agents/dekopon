@@ -177,6 +177,14 @@ fi
         with (self.recorded / "latency.csv").open("w", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(["turn", "kind", "conversation", "phase", "wall_ms", "summary_in_flight"])
+            if self.meta["scenario"] == "baseline":
+                chats = []
+                for turn in range(1, 31):
+                    for route in ("summary", "plain", "none"):
+                        writer.writerow([turn, "reply", route, "main", wall, "no"])
+                        chats.append({"kind": "chat", "tag": {"turn": f"{route}-{turn}"}, "status": "answer"})
+                self.record_calls(chats + [self.baseline_summary()])
+                return chats
             if self.meta["scenario"] == "flood":
                 for turn in range(1, 21):
                     writer.writerow([turn, "reply", "summary", "main", wall, "no"])
@@ -193,6 +201,10 @@ fi
 
     def record_calls(self, calls):
         (self.recorded / "model-calls.jsonl").write_text("".join(json.dumps(c) + "\n" for c in calls))
+
+    @staticmethod
+    def baseline_summary(turn="summary-1", status="summary"):
+        return {"kind": "summary", "tag": {"turn": turn}, "status": status}
 
     @staticmethod
     def flood_results():
@@ -267,6 +279,50 @@ fi
         self.assertEqual(job.returncode, expected, job.stderr)
         self.assertIn(f"| {name} | {label} | {result.returncode} |", summary.read_text())
         self.assertIn(f"| {self.meta['sha']} | separate UIDs |", summary.read_text())
+
+    def test_fake_baseline_requires_a_successful_summary_on_a_planned_summary_turn(self):
+        self.meta["scenario"] = "baseline"
+        chats = self.record(1)
+        self.run_lab(0, "lab: pass: every required assertion passed")
+        for case, calls in (
+            ("chat only", []),
+            ("failed", [self.baseline_summary(status="503")]),
+            ("wrong kind", [dict(self.baseline_summary(), kind="chat")]),
+            ("wrong route", [self.baseline_summary("plain-1")]),
+            ("out of range", [self.baseline_summary("summary-31")]),
+        ):
+            with self.subTest(case=case):
+                self.record_calls(chats + calls)
+                result = self.run_lab(1, "lab: fail: at least one summary succeeded on the summary route")
+                self.assertIn("no successful summary tagged summary-1 through summary-30", result.stdout)
+        self.record_calls(chats + [self.baseline_summary("summary-30", status)
+                                   for status in ("503", "summary", "summary")])
+        self.run_lab(0, "lab: pass: every required assertion passed")
+
+    def test_fake_baseline_requires_each_planned_turn_once(self):
+        self.meta["scenario"] = "baseline"
+        self.record(1)
+        latency = self.recorded / "latency.csv"
+        rows = latency.read_text()
+        without_plain = "".join(row for row in rows.splitlines(keepends=True) if ",plain," not in row)
+        for evidence, details in (
+            (without_plain, ["missing plain-1", "missing plain-30"]),
+            (rows.replace("30,reply,none", "29,reply,none"), ["missing none-30", "repeated none-29"]),
+            (rows + "1,reply,summary,main,1,no\n", ["repeated summary-1"]),
+            (rows + "31,reply,summary,main,1,no\n", ["unexpected summary-31"]),
+        ):
+            with self.subTest(details=details):
+                latency.write_text(evidence)
+                result = self.run_lab(4, "lab: missing-evidence: report.py failed")
+                for detail in details:
+                    self.assertIn(detail, result.stderr)
+
+    def test_real_baseline_does_not_require_fake_summary_evidence(self):
+        self.meta.update(scenario="baseline", profile="real")
+        self.record(1)
+        self.record_calls([])
+        self.run_lab(0, "lab: pass: every required assertion passed", "--profile", "real",
+                     OPENROUTER_API_KEY="placeholder")
 
     def test_fake_flood_requires_a_large_tool_result_on_each_turn(self):
         self.meta["scenario"] = "flood"
@@ -346,9 +402,11 @@ fi
                 self.run_lab(4, "lab: missing-evidence: required evidence absent or unparseable")
 
     def test_the_verdict_scenario_must_match_the_requested_run(self):
-        meta = dict(self.meta, scenario="baseline")
-        (self.recorded / "meta.json").write_text(json.dumps(meta))
-        self.run_lab(4, "lab: missing-evidence: required evidence absent or unparseable")
+        self.meta["scenario"] = "baseline"
+        self.record(1)
+        self.meta["scenario"] = "summarizer-hang"
+        result = self.run_lab(4, "lab: missing-evidence: required evidence absent or unparseable")
+        self.assertIn("verdict scenario does not match the run", result.stderr)
 
     def test_lab_import_exceptions_are_infrastructure_and_not_usage(self):
         (self.lab / "lab.py").write_text('raise RuntimeError("lab import failed")\n')
