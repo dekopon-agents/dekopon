@@ -9,6 +9,14 @@ mod learned;
 #[path = "memories.rs"]
 mod memories;
 
+pub(super) fn team_notes(
+    directory: &Path,
+    schema: &str,
+) -> (ResolvedBroker, dekopon_test_support::BrokerFixture) {
+    let broker = learned::printing(directory, "", Some(schema), learned::envelope);
+    (learned::endpoint(&broker), broker)
+}
+
 #[tokio::test]
 async fn a_partial_turn_write_loses_only_that_turn_and_logs_the_io_kind() {
     let (capture, _guard) = capture_spans();

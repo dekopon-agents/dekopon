@@ -70,7 +70,7 @@ fn databases(directory: &Path, schema: &'static str) -> BrokerFixture {
     printing(directory, schema, None, envelope)
 }
 
-fn printing(
+pub(super) fn printing(
     directory: &Path,
     schema: &'static str,
     team: Option<&str>,
