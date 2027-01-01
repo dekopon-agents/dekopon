@@ -232,6 +232,17 @@ async fn check_requires_the_listed_commands_storage_interface_after_overrides() 
     }
 }
 
+#[test]
+fn scratch_storage_directory_is_owner_only() {
+    let storage = crate::StorageConfig {
+        root_path: "provider-storage".into(),
+        limits: dekopon_storage_host::StorageLimits::default(),
+    };
+    let (scratch, _host) = crate::scratch_storage(&storage).unwrap();
+    let mode = fs::metadata(scratch.path()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+}
+
 #[tokio::test]
 async fn check_accepts_read_only_storage_for_a_writer() {
     let fixture = WorkflowFixture::new();
