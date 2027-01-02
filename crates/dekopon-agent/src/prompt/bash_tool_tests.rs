@@ -445,7 +445,7 @@ fn the_shell_behaves_as_the_bash_comparison_says() {
 
     assert!(
         SCRIPT_TOOL_DESCRIPTION
-            .contains("a syntax error on any line stops the whole script before it starts")
+            .contains("a syntax error anywhere stops the script before it starts")
     );
     let syntax = shell.run("echo started\ncat <<< x", &NoCapabilities);
     assert_eq!(syntax.exit_code, ExitCode::SYNTAX);
@@ -461,7 +461,7 @@ fn the_shell_behaves_as_the_bash_comparison_says() {
 
 #[test]
 fn every_builtin_output_strategy_tells_the_agent_when_it_cuts_output() {
-    assert!(SCRIPT_TOOL_DESCRIPTION.contains("long output is cut, and a notice says so"));
+    assert!(SCRIPT_TOOL_DESCRIPTION.contains("long output is cut, with a notice"));
     let script = format!("echo '{}'", "line one\n".repeat(8000));
     for (name, strategy) in dekopon_core::tool_output::builtins() {
         let outcome = dekopon_shell::Interpreter::new(
@@ -862,10 +862,7 @@ fn offers_exactly_one_scripting_tool() {
         );
     }
     assert!(!tool.description.contains("Command words:"));
-    assert!(
-        tool.description
-            .contains("there is no separate `help` builtin")
-    );
+    assert!(tool.description.contains("`help` isn't one"));
     assert_no_doubled_spaces(&tool.description);
 }
 
