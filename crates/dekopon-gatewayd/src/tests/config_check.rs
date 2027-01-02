@@ -41,6 +41,113 @@ async fn model_fragments_keep_their_sources_and_report_every_overlap() {
     }
 }
 
+async fn check_timeouts(directory: &Path, expected_path: &Path, models: &[&str]) -> String {
+    let report = crate::check(directory, None, None).await;
+    let [problem @ crate::GatewaydError::Config(ConfigError::Invalid { path, problems })] =
+        report.problems.as_slice()
+    else {
+        panic!("{report:?}");
+    };
+    let message = dekopon_core::error_chain(problem);
+    assert_eq!(path, expected_path, "{message}");
+    assert!(
+        message.contains(&expected_path.display().to_string()),
+        "{message}"
+    );
+    assert!(!message.contains("chat.yaml"), "{message}");
+    assert_eq!(problems.len(), models.len());
+    for &model in models {
+        assert!(problems.iter().any(|problem| matches!(
+            problem, ConfigProblem::InvalidModelTimeout { name } if name == model
+        )));
+        assert_eq!(
+            message.matches(&format!("model {model:?}")).count(),
+            1,
+            "{message}"
+        );
+    }
+    assert_eq!(
+        message.matches("timeout greater than zero").count(),
+        models.len(),
+        "{message}"
+    );
+    message
+}
+
+#[tokio::test]
+async fn check_names_the_model_fragment_regardless_of_file_order() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let host = directory.join("host.yaml");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&host).unwrap()).unwrap();
+    let timeout = settings["models"]["local-qwen"]["timeoutMs"].take();
+    settings["models"]["local-qwen"]["timeoutMs"] = json!(0);
+    write_source(&host, settings.to_string());
+
+    let message = check_timeouts(&directory, &host, &["local-qwen"]).await;
+    fs::rename(directory.join("chat.yaml"), directory.join("z-chat.yaml")).unwrap();
+    assert_eq!(
+        check_timeouts(&directory, &host, &["local-qwen"]).await,
+        message
+    );
+
+    settings["models"]["local-qwen"]["timeoutMs"] = timeout;
+    settings["catalogPath"] = json!("../dekopon.yaml");
+    write_source(host, settings.to_string());
+    let config = config::load(&directory, crate::current_uid())
+        .await
+        .unwrap();
+    assert_eq!(config.catalog_path, directory.join("../dekopon.yaml"));
+}
+
+#[tokio::test]
+async fn check_reports_each_invalid_model_once_across_fragments() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let host = directory.join("host.yaml");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&host).unwrap()).unwrap();
+    settings["models"]["local-qwen"]["timeoutMs"] = json!(0);
+    write_source(host, settings.to_string());
+    write_source(
+        directory.join("spare.yaml"),
+        json!({"models": {"spare": settings["models"]["local-qwen"]}}).to_string(),
+    );
+
+    check_timeouts(&directory, &directory, &["local-qwen", "spare"]).await;
+}
+
+#[tokio::test]
+async fn check_distinguishes_model_and_transport_environment_errors() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let host = directory.join("host.yaml");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&host).unwrap()).unwrap();
+    settings["models"]["local-qwen"]["apiKeyEnv"] = json!("invalid name");
+    write_source(&host, settings.to_string());
+
+    let check = async |expected: &Path, count| {
+        let report = crate::check(&directory, None, None).await;
+        let [crate::GatewaydError::Config(ConfigError::Invalid { path, problems })] =
+            report.problems.as_slice()
+        else {
+            panic!("{report:?}");
+        };
+        assert_eq!(path, expected);
+        assert_eq!(problems.len(), count);
+        assert!(
+            problems
+                .iter()
+                .all(|p| matches!(p, ConfigProblem::InvalidEnvironmentName))
+        );
+    };
+    check(&host, 1).await;
+    let chat = directory.join("chat.yaml");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&chat).unwrap()).unwrap();
+    settings["transports"][0]["botTokenEnv"] = json!("invalid name");
+    write_source(chat, settings.to_string());
+    check(&directory, 2).await;
+}
+
 #[tokio::test]
 async fn a_duplicate_model_key_names_the_file_and_model() {
     let root = temporary();
