@@ -389,6 +389,302 @@ fn lines_sent_to_stderr_keep_operand_order_in_a_separate_log_as_in_bash() {
 }
 
 #[test]
+fn a_pipeline_producer_reads_its_inherited_error_log_as_in_bash() {
+    let twice = "bad\n---\nbad";
+    for (script, expected) in [
+        (
+            "{ echo x | while read x; do echo bad >&2; cat log; done | sort; } 2>log; echo ---; cat log",
+            twice,
+        ),
+        (
+            "{ echo x | while read x; do echo bad >&2; cat log; done; } 2>log; echo ---; cat log",
+            twice,
+        ),
+        (
+            "echo x | while read x; do echo bad >&2; cat log; done 2>log | sort; echo ---; cat log",
+            twice,
+        ),
+        (
+            "echo old >log; { echo x | while read x; do echo bad >&2; cat log; done | sort; } 2>>log; echo ---; cat log",
+            "bad\nold\n---\nold\nbad",
+        ),
+        (
+            "{ { echo bad >&2; cat log; } | sort; } 2>log; echo ---; cat log",
+            twice,
+        ),
+        (
+            "f() { echo bad >&2; cat log; }; { f | sort; } 2>log; echo ---; cat log",
+            twice,
+        ),
+        (
+            "{ { echo first >&2; cat log; echo last >&2; } | sort; echo after >&2; } 2>log; echo ---; cat log",
+            "first\n---\nfirst\nlast\nafter",
+        ),
+        (
+            "{ { echo first >&2; { echo inner >&2; true; } | { sort; echo last >&2; }; cat log; } | sort; } 2>log; echo ---; cat log",
+            "first\ninner\nlast\n---\nfirst\ninner\nlast",
+        ),
+    ] {
+        compare_result(script, Diagnostics::Compare);
+        let result = run(script);
+        assert_eq!(result.exit_code, ExitCode::SUCCESS, "{script}");
+        assert_eq!(result.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn a_piped_loop_can_report_a_failed_operand_from_its_inherited_log_as_in_bash() {
+    let script = r#"{ echo missing | while read x; do grep ok "$x" || tail -n 1 log; done | sort; } 2>log; echo ---; cat log"#;
+    let scratch = tempfile::tempdir().unwrap();
+    let reference = bash_output(script, scratch.path());
+    assert!(reference.status.success());
+    assert!(reference.stderr.is_empty());
+    let missing = "grep: missing: No such file or directory";
+    assert_eq!(
+        reference.stdout,
+        format!("{missing}\n---\n{missing}\n").as_bytes()
+    );
+    let result = run(script);
+    assert_eq!(result.exit_code, ExitCode::SUCCESS);
+    assert_eq!(
+        result.output,
+        output(&format!("{{ {script}; }} 2>/dev/null"))
+    );
+    let missing = MISSING_DIAGNOSTIC.replacen("cat:", "grep:", 1);
+    assert_eq!(result.output, format!("{missing}\n---\n{missing}"));
+}
+
+#[test]
+fn pipeline_stages_keep_flushed_and_pending_diagnostics_in_order() {
+    for tail in ["", " | sort"] {
+        let script = format!(
+            "echo old >log; {{ echo before >&2;
+                {{ echo a >&2; true; echo b >&2; }} |
+                {{ sort >/dev/null; echo c >&2; true; echo d >&2; }}{tail};
+                echo after >&2; }} 2>>log; cat log"
+        );
+        compare_result(&script, Diagnostics::Compare);
+        assert_eq!(output(&script), "old\nbefore\na\nb\nc\nd\nafter");
+    }
+}
+
+#[test]
+fn pipeline_stages_keep_the_final_commands_error_after_eof() {
+    for (extra, status) in [("", 2), ("true;", 0)] {
+        let script = format!(
+            "{{ {{ echo first >&2; cat log; }} | {{ sort; grep ok missing; {extra} }};
+                echo status=$?; }} 2>log; echo ---; sed 's/^grep: .*missing.*/missing/' log"
+        );
+        compare_result(&script, Diagnostics::Compare);
+        assert_eq!(
+            output(&script),
+            format!("first\nstatus={status}\n---\nfirst\nmissing")
+        );
+    }
+}
+
+fn compare_failure_report(finish: &str, expected: &str) {
+    let script = format!(
+        r#"{{ printf 'a\nb\n' | while read x; do
+        echo "checking $x" >>log; grep ok "$x" || tail -n 1 log
+    done | {finish}; }} 2>>log;
+    sed 's/^grep: \([ab]\): .*/missing \1/' log"#
+    );
+    compare_result(&script, Diagnostics::Compare);
+    for shell in [
+        Interpreter::new(Limits::default(), shell_threads()),
+        Interpreter::new(Limits::default(), shell_threads()).with_tool_output(Default::default()),
+    ] {
+        let result = shell.run(&script, &Fixture::default());
+        assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+        assert_eq!(result.output, expected, "{script}");
+    }
+}
+
+#[test]
+fn mixed_appends_keep_progress_and_errors_in_pipeline_order_as_in_bash() {
+    compare_failure_report(
+        "{ sort >report; echo done >>log; }",
+        "checking a\nmissing a\nchecking b\nmissing b\ndone",
+    );
+}
+
+#[test]
+fn replacing_the_log_after_sort_keeps_each_failure_once_as_in_bash() {
+    for tail in ["", " | cat"] {
+        compare_failure_report(
+            &format!("{{ sort -u >report; cat report >log; }}{tail}"),
+            "missing a\nmissing b",
+        );
+    }
+}
+
+#[test]
+fn replacing_the_log_in_a_nested_pipeline_keeps_only_the_last_report_and_later_writes() {
+    let script = "echo original >log; { {
+        { echo first >&2; echo progress >>log; } |
+        { sort; echo draft >log; echo second >&2; echo progress >>log; } |
+        { sort; echo report >log; echo third >&2; };
+        cat log;
+    } | { sort; echo done >>log; }; } 2>>log; echo ---; cat log";
+    compare_result(script, Diagnostics::Compare);
+    assert_eq!(output(script), "report\nthird\n---\nreport\nthird\ndone");
+}
+
+#[test]
+fn replacing_the_log_keeps_the_budget_spent_on_earlier_diagnostics() {
+    for limits in [
+        Limits {
+            max_output_lines: 2,
+            ..Limits::default()
+        },
+        Limits {
+            max_output_bytes: 128,
+            ..Limits::default()
+        },
+    ] {
+        for (start, end) in [
+            ("{ echo first >&2; } | { sort;", "}"),
+            ("{ echo first >&2; true; } | { sort;", "} | cat"),
+            ("{ echo first >&2;", "} | cat"),
+            (
+                "{ { echo first >&2; echo progress >>log; } | { sort;",
+                "}; } | cat",
+            ),
+        ] {
+            let script = format!(
+                r"echo original >log; {{ {start} echo progress >>log; echo report >log;
+                    echo second{} >&2; echo done >>log; {end};
+                    echo after >&2; }} 2>>log;
+                sed 's/^second0*$/second/' log | tr '\n' ':'",
+                "0".repeat(115)
+            );
+            let result = run_with(&script, limits);
+            assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+            assert_eq!(
+                result.output, "report:second:done:... redirected diagnostics truncated ...:",
+                "{script}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_appends_survive_nested_joins_as_in_bash() {
+    let script = "echo old >log; { {
+        { echo first >&2; echo progress >>log; } |
+        { sort; echo second >&2; echo done >>log; echo last >&2; };
+        cat log;
+    } | { sort; echo end >>log; }; } 2>>log; echo ---; cat log";
+    compare_result(script, Diagnostics::Compare);
+    assert_eq!(
+        output(script),
+        "done\nfirst\nlast\nold\nprogress\nsecond\n---\nold\nfirst\nprogress\nsecond\ndone\nlast\nend"
+    );
+}
+
+#[test]
+fn mixed_appends_charge_only_diagnostics_to_the_shared_budget() {
+    let second = format!("echo second{} >&2", "0".repeat(115));
+    for limits in [
+        Limits {
+            max_output_lines: 2,
+            ..Limits::default()
+        },
+        Limits {
+            max_output_bytes: 128,
+            ..Limits::default()
+        },
+    ] {
+        for (extra, log) in [
+            ("", "done:... redirected diagnostics truncated ...:"),
+            (
+                "echo third >&2;",
+                "... redirected diagnostics truncated ...:done:",
+            ),
+        ] {
+            let first = "echo first >&2; echo progress >>log";
+            let rest = format!("{second}; {extra} echo done >>log");
+            for pipeline in [
+                format!("{{ {first}; {rest}; }} | sort"),
+                format!("{{ {first}; }} | {{ sort; {rest}; }}"),
+            ] {
+                let script = format!(
+                    r"{{ {pipeline}; echo after >&2; }} 2>>log;
+                    sed 's/^second0*$/second/' log | tr '\n' ':'"
+                );
+                let result = run_with(&script, limits);
+                assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+                assert_eq!(
+                    result.output,
+                    format!("first:progress:second:{log}"),
+                    "{script}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pipeline_stages_spend_one_log_budget_even_after_eof() {
+    for limits in [
+        Limits {
+            max_output_lines: 2,
+            ..Limits::default()
+        },
+        Limits {
+            max_output_bytes: 128,
+            ..Limits::default()
+        },
+    ] {
+        let script = format!(
+            r"{{ {{ echo first >&2; cat log; }} |
+                {{ sort >/dev/null; echo second{} >&2; echo third >&2; true; }};
+                echo after >&2; }} 2>log; sed 's/^second0*$/second/' log | tr '\n' ':'",
+            "0".repeat(115)
+        );
+        let result = run_with(&script, limits);
+        assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+        assert_eq!(
+            result.output,
+            "first:second:... redirected diagnostics truncated ...:"
+        );
+    }
+}
+
+#[test]
+fn a_pipeline_producer_shares_the_inherited_log_budget_through_join() {
+    for limits in [
+        Limits {
+            max_output_lines: 2,
+            ..Limits::default()
+        },
+        Limits {
+            max_output_bytes: 128,
+            ..Limits::default()
+        },
+    ] {
+        for extra in ["", "echo é >&2;", "echo é >&2; true;"] {
+            let result = run_with(
+                &format!(
+                    r"{{ echo before >&2; {{ echo {} >&2; cat log >snapshot; {extra} }} | sort;
+                    echo é >&2 | sort; echo after >&2; }} 2>log;
+                  cat snapshot log | sed 's/^00*$/zeros/' | tr '\n' ':'",
+                    "0".repeat(119)
+                ),
+                limits,
+            );
+            assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+            assert_eq!(
+                result.output,
+                "before:zeros:before:zeros:... redirected diagnostics truncated ...:",
+                "{extra}"
+            );
+        }
+    }
+}
+
+#[test]
 fn lines_sent_to_stderr_share_the_file_errors_budget_across_flushes() {
     for (pipe, redirect) in [("", ">log 2>&1"), ("", "2>log"), (" | cat", "2>log")] {
         let result = run_with(
