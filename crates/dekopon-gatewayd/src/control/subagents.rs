@@ -34,7 +34,7 @@ use crate::{
     calls::ParentCall,
     children::{
         Assignment, ChildRefusal, Destination, HelperId, LogError, MODEL_NAME_BYTES, ModelChange,
-        ModelFailure, Task, Undelivered, named,
+        ModelFailure, Task, Unavailable, Undelivered, named,
     },
     config::ModelConfig,
 };
@@ -1048,38 +1048,10 @@ async fn run_child(
             format!("message kept; the model request was refused: {refusal}"),
         ),
         Err(ChildRefusal::OverBudget(refusal, _)) => (StatusCode::BAD_GATEWAY, refusal.to_string()),
-        Err(ChildRefusal::Model { pickup, failure }) => {
-            let prefix = match pickup {
-                Ok(id) => format!("{id}: "),
-                Err(reason) => {
-                    format!("Cannot continue: {reason}. Check its work before starting again. ")
-                }
-            };
-            let line = match failure {
-                ModelFailure::Other(reason) => format!("{prefix}{reason}"),
-                ModelFailure::AtEffort { effort, words } => {
-                    const ADVICE: &str =
-                        "; if that is about the level, try another or leave out --effort";
-                    const ROOM: usize = REFUSAL_BYTES - ADVICE.len();
-                    let mut line = format!(
-                        "{prefix}{model} failed at effort {}: HTTP 400:",
-                        effort.label()
-                    );
-                    for word in words.split_whitespace() {
-                        line.push(' ');
-                        line.push_str(word);
-                        if line.len() > ROOM {
-                            line.truncate(line.floor_char_boundary(ROOM - '…'.len_utf8()));
-                            line.push('…');
-                            break;
-                        }
-                    }
-                    line.push_str(ADVICE);
-                    line
-                }
-            };
-            (StatusCode::BAD_GATEWAY, line)
-        }
+        Err(ChildRefusal::Model { pickup, failure }) => (
+            StatusCode::BAD_GATEWAY,
+            model_refusal(model, continuing, pickup, failure),
+        ),
         Err(ChildRefusal::Failed(reason)) => (StatusCode::BAD_GATEWAY, reason),
         Err(ChildRefusal::Steps(maximum)) => (
             StatusCode::BAD_GATEWAY,
@@ -1101,6 +1073,47 @@ async fn run_child(
         ),
     };
     Err((status, refusal_line(line)))
+}
+
+fn model_refusal(
+    model: &str,
+    continuing: bool,
+    pickup: Result<HelperId, Unavailable>,
+    failure: ModelFailure,
+) -> String {
+    let prefix = match &pickup {
+        Ok(id) => format!("{id}: "),
+        Err(reason) => {
+            format!("Cannot continue: {reason}. Check its work before starting again. ")
+        }
+    };
+    match failure {
+        ModelFailure::Other(reason) => format!("{prefix}{reason}"),
+        ModelFailure::AtEffort { effort, words } => {
+            let effort = effort.label();
+            let advice = match (continuing, pickup) {
+                (true, Ok(id)) => format!(
+                    " — the same model keeps {effort}. If the level is the problem and another model is allowed, try `dekopon agent message {id} --model NAME 'Finish'`."
+                ),
+                (false, _) | (true, Err(_)) => {
+                    "; if that is about the level, try another or leave out --effort".to_owned()
+                }
+            };
+            let room = REFUSAL_BYTES - advice.len();
+            let mut line = format!("{prefix}{model} failed at effort {effort}: HTTP 400:");
+            for word in words.split_whitespace() {
+                line.push(' ');
+                line.push_str(word);
+                if line.len() > room {
+                    line.truncate(line.floor_char_boundary(room - '…'.len_utf8()));
+                    line.push('…');
+                    break;
+                }
+            }
+            line.push_str(&advice);
+            line
+        }
+    }
 }
 
 fn unmounted_model(model: &str, advice: &str) -> String {
@@ -1254,6 +1267,22 @@ async fn the_spawn_command_accepts_the_same_model_segments_as_the_listener() {
         };
         assert_eq!(proposed, named(model), "{model}");
     }
+}
+
+#[test]
+fn an_effort_refusal_without_history_offers_no_pickup() {
+    let line = model_refusal(
+        "red",
+        true,
+        Err(Unavailable::Incomplete),
+        ModelFailure::AtEffort {
+            effort: dekopon_core::Effort::Max,
+            words: "unsupported level".into(),
+        },
+    );
+    assert!(line.starts_with("Cannot continue: the subagent's history is incomplete."));
+    assert!(line.contains("red failed at effort max: HTTP 400: unsupported level"));
+    assert!(!line.contains("agent message"));
 }
 
 #[test]

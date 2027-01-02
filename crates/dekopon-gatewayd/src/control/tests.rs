@@ -1202,23 +1202,75 @@ async fn the_spawn_command_accepts_the_same_effort_levels_as_the_listener() {
     assert_eq!(fixture.script.calls(), levels.len());
 }
 
+fn bad_request(message: &str) -> Vec<u8> {
+    let body = json!({"error":{"message":message}}).to_string();
+    format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ).into_bytes()
+}
+
+fn unsupported_level() -> String {
+    format!("unsupported\nlevel {}: choose medium", "€".repeat(1500))
+}
+
+#[tokio::test]
+async fn pickup_keeps_the_saved_effort_and_suggests_switching_models_if_refused() {
+    let vendor =
+        dekopon_test_support::LoopbackServer::until_stopped(&bad_request(&unsupported_level()));
+    let fixture = crate::children::tests::Fixture::with_vendor(&vendor.url()).await;
+    fixture.broker.messaging.store(true, Ordering::Release);
+    let listener = Subagents::serve(&fixture).await;
+    let tree = fixture.tree(Duration::from_secs(60));
+    let parent = fixture.register(&local_claim("writer"), &tree);
+    let body = br#"{"task":"Review","input":"","effort":"max"}"#;
+    let (status, spawn) = listener
+        .post(parent.scope.clone(), "local-qwen", body, body)
+        .await;
+    assert_eq!(status, 502, "{spawn}");
+    let (id, _) = helper_failure(&spawn);
+    let (status, pickup) = listener
+        .message(&parent.scope, id, json!({"text":"Finish"}))
+        .await;
+    assert_eq!(status, 502, "{pickup}");
+
+    let requests = vendor.stop();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let wire = std::str::from_utf8(&request).unwrap();
+        let body = wire.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap()["reasoning_effort"],
+            "max"
+        );
+    }
+    for line in [&spawn, &pickup] {
+        assert!(line.len() <= 512);
+        assert_eq!(line.lines().count(), 1);
+        assert!(
+            line.starts_with(&format!(
+                "{id}: local-qwen failed at effort max: HTTP 400: unsupported level €"
+            )),
+            "{line}"
+        );
+    }
+    assert!(spawn.ends_with("…; if that is about the level, try another or leave out --effort"));
+    assert!(!pickup.contains("--effort"), "{pickup}");
+    assert!(pickup.ends_with(&format!(
+        "… — the same model keeps max. If the level is the problem and another model is allowed, try `dekopon agent message {id} --model NAME 'Finish'`."
+    )), "{pickup}");
+}
+
 #[tokio::test]
 async fn each_spawn_sends_and_reports_its_own_effort_and_only_an_override_gets_advice() {
     use dekopon_test_support::{CaptureLayer, LoopbackServer, Record};
     use tracing_subscriber::prelude::*;
 
-    let response = |message: &str| {
-        let body = json!({"error":{"message":message}}).to_string();
-        format!(
-            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        ).into_bytes()
-    };
-    let diagnostic = format!("unsupported\nlevel {}: choose medium", "€".repeat(1500));
+    let diagnostic = unsupported_level();
     let vendor = LoopbackServer::sequence([
-        response("task\n too\tlong"),
-        response(&diagnostic),
-        response("task too long"),
+        bad_request("task\n too\tlong"),
+        bad_request(&diagnostic),
+        bad_request("task too long"),
     ]);
     let fixture = crate::children::tests::Fixture::with_vendor(&vendor.url()).await;
     fixture
