@@ -3604,6 +3604,7 @@ pub(crate) mod retention_tests {
     #[derive(Clone, Copy, Debug)]
     enum CatProvider {
         Absent,
+        GrantedWithoutCommand,
         Denied,
         ReadsSvg,
         RefusesSvg,
@@ -3623,7 +3624,9 @@ pub(crate) mod retention_tests {
             let reads = match self.provider {
                 CatProvider::ReadsSvg => cat_reads(content_type),
                 CatProvider::RefusesSvg => cat_reads(content_type) && !svg,
-                CatProvider::Absent | CatProvider::Denied => unreachable!("never invoked"),
+                CatProvider::Absent | CatProvider::GrantedWithoutCommand | CatProvider::Denied => {
+                    unreachable!("never invoked")
+                }
             };
             if !reads {
                 return Err(format!(
@@ -3646,7 +3649,11 @@ pub(crate) mod retention_tests {
     impl dekopon_shell::CapabilityInvoker for AssetCat {
         fn granted(&self) -> Vec<String> {
             match self.provider {
-                CatProvider::ReadsSvg | CatProvider::RefusesSvg => vec!["asset.cat".to_owned()],
+                CatProvider::ReadsSvg
+                | CatProvider::RefusesSvg
+                | CatProvider::GrantedWithoutCommand => {
+                    vec!["asset.cat".to_owned()]
+                }
                 CatProvider::Denied => vec!["asset.ls".to_owned()],
                 CatProvider::Absent => vec![],
             }
@@ -3654,7 +3661,7 @@ pub(crate) mod retention_tests {
 
         fn command_words(&self) -> Vec<String> {
             match self.provider {
-                CatProvider::Absent => vec![],
+                CatProvider::Absent | CatProvider::GrantedWithoutCommand => vec![],
                 CatProvider::Denied | CatProvider::ReadsSvg | CatProvider::RefusesSvg => {
                     vec!["asset".to_owned()]
                 }
@@ -3896,6 +3903,63 @@ pub(crate) mod retention_tests {
             .unwrap()
             .parse()
             .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clipped_text_fetch_points_to_the_file_only_with_both_command_and_grant() {
+        let mut log = "line\n".repeat(10_000);
+        log.replace_range(4_999 * 5..5_000 * 5, "FAIL\n");
+        let turn = svg_turn(
+            store(1024 * 1024),
+            access("review"),
+            vec![
+                (pending("first.txt", "text/plain", 2), b"ok".to_vec()),
+                (
+                    pending("log.txt", "text/plain", log.len()),
+                    log.into_bytes(),
+                ),
+            ],
+            TextReader::AssetCat,
+        );
+        tokio::task::spawn_blocking(move || {
+            for (provider, readable) in [
+                (CatProvider::ReadsSvg, true),
+                (CatProvider::Denied, false),
+                (CatProvider::GrantedWithoutCommand, false),
+            ] {
+                let mut calls = vec![("fetch_chat_asset", json!({"id": 2}))];
+                if readable {
+                    calls.push(bash("asset cat chat-asset:2 | jq -r .text | grep FAIL"));
+                }
+                let model = ToolScript::new(calls);
+                run_turn(&turn, provider, &model, &[]);
+                let messages = model.last.lock();
+                let preview = tool_result(&messages, 0);
+                let footer = preview.lines().last().unwrap();
+                assert!(
+                    footer.starts_with("[incomplete: 50000 bytes, 10000 lines;"),
+                    "{footer}"
+                );
+                assert!(!preview.contains("FAIL"));
+                if readable {
+                    assert!(
+                        footer.contains("read it with asset cat chat-asset:2 |"),
+                        "{footer}"
+                    );
+                    assert!(!preview.contains("unavailable"));
+                    assert_eq!(tool_result(&messages, 1), "FAIL\n[exit code: 0]");
+                } else {
+                    assert!(
+                        footer.contains("asset cat is unavailable"),
+                        "{provider:?}: {footer}"
+                    );
+                    assert!(!preview.contains("read it with"));
+                    assert!(!preview.contains("asset cat chat-asset:"));
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
