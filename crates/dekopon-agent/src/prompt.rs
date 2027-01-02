@@ -3609,17 +3609,17 @@ Workspace files: `head PATH`. \
 variables hold text, lists or tables.
 - Quote literal glob parts (`*`, `?`, brackets) in `case`, `[[ == ]]`, `[[ != ]]`, `${x#y}`, `${x%y}`, `${x/y/z}`. Everything unsupported fails \
 loudly and by name: `eval`, `trap`, `exec`, `export`, backticks, subshells, `<(…)`, `{a,b}`, `[[ =~ ]]`, `for ((…))`, and `<<<` are errors.
-- As in bash, a pipe returns its last command's status; `set -o pipefail` and `PIPESTATUS` work. \
-Unlike bash: a pipeline reports stderr after streamed output; a syntax error on any line stops the whole script before it starts; \
+- As in bash, a pipe returns its last command's status; `set -o pipefail` and `PIPESTATUS` work; two pipeline stages can't reliably write one file. \
+Unlike bash: a pipeline reports stderr after streamed output; a syntax error anywhere stops the script before it starts; \
 `… | while read` keeps its variables; `xargs` makes one call for each word and none for empty input; \
-file names aren't expanded (`*.md`); `sort < f > f` keeps f's text; there is no `timeout`; long output is cut, and a notice says so.
+file names aren't expanded (`*.md`); `sort < f > f` keeps f's text; there is no `timeout`; long output is cut, with a notice.
 - Check output. Never guess commands, arguments or results. Exit codes: 0 success; 1 command or input redirection failed; 2 parse, usage, refused construct or exhausted \
 budget; 5 the outcome is uncertain, so running it again may do it twice; 75 a temporary shortage, read the message before running it again; \
 124 means a deadline, or that `xargs` stopped because a call exited 255; 126 refused or couldn't be run: the message says what. The same command gets the same answer. 127 not a command here or \
 not granted, do not guess more names.
 - Builtins: `awk`, `jq`, `cap`, `cat`, `echo`, `printf`, `test`/`[`, `true`, `false`, `sleep`, `grep`, \
 `sed`, `cut`, `nl`, `tr`, `sort`, `uniq`, `wc`, `head`/`tail`, `base64`, `xargs`, `command`, `type`, `bash`/`sh`, `source`/`.`, `jobs`, `wait`, `kill`, `wake`, `ask`. \
-Every builtin answers `--help`; there is no separate `help` builtin.
+Every builtin answers `--help`; `help` isn't one.
 - Variables and `> NAME` files last one script.";
 
 const KEEP_FILE_DESCRIPTION: &str = " To keep a file for later scripts: `CMD | fs put NAME`. \
