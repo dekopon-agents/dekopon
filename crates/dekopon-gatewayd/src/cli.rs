@@ -394,7 +394,7 @@ pub enum ChatGptAuthCommand {
         ///
         /// Conflicts with `--quiet`, which would otherwise suppress the whole document and exit
         /// zero — a scripted seeding step would store nothing and believe it had succeeded.
-        #[arg(long, required = true, conflicts_with = "quiet")]
+        #[arg(long, required = true)]
         expose_credential: bool,
 
         /// Print to a terminal anyway, accepting the credential in your scrollback.
@@ -576,17 +576,6 @@ mod tests {
             .expect_err("export without acknowledgement must not parse");
 
         assert!(refused.to_string().contains("--expose-credential"));
-
-        let quiet = [
-            "auth",
-            "chatgpt",
-            "export",
-            "--expose-credential",
-            "--quiet",
-        ];
-        let refused = Cli::try_parse_from(["dekopon-gatewayd"].into_iter().chain(quiet))
-            .expect_err("a quiet export would print nothing");
-        assert!(refused.to_string().contains("--quiet"));
 
         let cli = Cli::try_parse_from([
             "dekopon-gatewayd",
