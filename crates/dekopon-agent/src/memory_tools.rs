@@ -1,4 +1,6 @@
+use crate::memory::{Call, Kept, SEARCH_ARGUMENTS, Tool, TurnLine, TurnObserver};
 use dekopon_core::AssetNumber;
+use dekopon_model::model::ToolCallId;
 use dekopon_process::{RecordCommand, RecordFailure};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
@@ -223,14 +225,14 @@ pub(crate) struct ScriptRecords {
     memory: Arc<dyn MemoryTools>,
     output: dekopon_concurrency::Mutex<Output>,
     forgot: Arc<OnceLock<()>>,
-    observer: Option<crate::memory::TurnObserver>,
+    observer: Option<(TurnObserver, ToolCallId)>,
 }
 
 impl ScriptRecords {
     pub(crate) fn new(
         memory: Arc<dyn MemoryTools>,
         forgot: Arc<OnceLock<()>>,
-        observer: Option<crate::memory::TurnObserver>,
+        observer: Option<(TurnObserver, ToolCallId)>,
     ) -> Arc<Self> {
         Arc::new(Self {
             memory,
@@ -273,7 +275,16 @@ impl ScriptRecords {
 
     fn mark(&self, kind: Output) {
         let mut output = self.output.lock();
+        let first_search = kind == Output::Search && *output != Output::Search;
         *output = (*output).max(kind);
+        drop(output);
+        if first_search && let Some((observer, id)) = &self.observer {
+            observer(TurnLine::Script(&Call {
+                id: id.clone(),
+                tool: Tool::Bash,
+                arguments: Kept::new(SEARCH_ARGUMENTS, usize::MAX),
+            }));
+        }
     }
 
     fn run(&self, args: &[String]) -> Result<String, Error> {
@@ -339,8 +350,8 @@ impl ScriptRecords {
                 let result = memory.forget(topic, &ids)?;
                 if result.removed > 0 {
                     self.forgot.get_or_init(|| ());
-                    if let Some(observer) = &self.observer {
-                        observer(crate::memory::TurnLine::Forgot);
+                    if let Some((observer, _)) = &self.observer {
+                        observer(TurnLine::Forgot);
                     }
                 }
                 Ok(result.text)

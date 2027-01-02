@@ -496,21 +496,18 @@ async fn check_says_when_budgets_are_only_in_memory_and_names_the_store_for_the_
         let path = write_config(root.path(), &config);
         async move {
             let report = crate::check(path, None, None).await;
-            let lines = |lines: Vec<String>| {
-                lines
-                    .into_iter()
-                    .filter(|line| line.contains("sessions.durable"))
-                    .collect::<Vec<_>>()
-            };
             (
-                lines(
-                    report
-                        .problems
-                        .iter()
-                        .map(|problem| dekopon_core::error_chain(problem))
-                        .collect(),
-                ),
-                lines(report.warnings.iter().map(ToString::to_string).collect()),
+                report
+                    .problems
+                    .iter()
+                    .map(|problem| dekopon_core::error_chain(problem))
+                    .collect::<Vec<_>>(),
+                report
+                    .warnings
+                    .iter()
+                    .filter(|warning| matches!(warning, crate::CheckWarning::BudgetsWithoutStore))
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
             )
         }
     };

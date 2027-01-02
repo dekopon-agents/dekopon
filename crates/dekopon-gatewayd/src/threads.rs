@@ -7,21 +7,20 @@ use tracing::Instrument as _;
 
 use dekopon_core::TaskOutcome;
 
-#[derive(Clone, Copy)]
 pub(crate) enum Work {
     Turn,
-    Job,
+    Job(tracing::Span),
     Tick,
     Memory,
 }
 
 impl Work {
-    const fn name(self) -> &'static str {
+    fn name_and_span(self) -> (&'static str, tracing::Span) {
         match self {
-            Self::Turn => "sh-turn",
-            Self::Job => "sh-job",
-            Self::Tick => "sh-tick",
-            Self::Memory => "sh-memory",
+            Self::Turn => ("sh-turn", tracing::Span::current()),
+            Self::Job(span) => ("sh-job", span),
+            Self::Tick => ("sh-tick", tracing::Span::current()),
+            Self::Memory => ("sh-memory", tracing::Span::current()),
         }
     }
 }
@@ -172,7 +171,8 @@ impl Ticket {
             return Err(kind.into());
         }
         let subscriber = tracing::dispatcher::get_default(Clone::clone);
-        let join = permit.spawn_owned(ThreadName::new(work.name()), move || {
+        let (name, span) = work.name_and_span();
+        let join = permit.spawn_owned(ThreadName::new(name), move || {
             tracing::dispatcher::with_default(&subscriber, run)
         })?;
         let (reply, result) = oneshot::channel();
@@ -190,12 +190,12 @@ impl Ticket {
                         event: "gateway_thread_failed",
                         class: failure.category(),
                         error: &failure,
-                        thread.name = work.name()
+                        thread.name = name
                     ),
                 }
                 slot
             }
-            .instrument(tracing::Span::current()),
+            .instrument(span),
         );
         Ok(result)
     }

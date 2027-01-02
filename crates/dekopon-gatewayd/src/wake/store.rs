@@ -164,6 +164,7 @@ struct Pending {
     trigger: Option<&'static str>,
 }
 
+#[derive(Clone, Copy)]
 enum Firing<'a> {
     Due,
     Match(&'a str),
@@ -192,6 +193,7 @@ impl Pending {
                 digest_check: CheckState::Ready,
                 owed: Owed::Turn,
                 due: Some(CameDue::at(due)),
+                trace_due_ms: None,
             },
             trigger: Some(trigger),
             offer: Offer::InFlight,
@@ -203,6 +205,15 @@ impl Pending {
         match self.offer {
             Offer::Consumed => self.delivery.owed == Owed::Turn,
             Offer::InFlight | Offer::At(_) => false,
+        }
+    }
+
+    fn can_refresh_news(&self) -> bool {
+        match (&self.delivery.owed, self.offer) {
+            (Owed::Post(_) | Owed::Finding(_), _) => false,
+            (Owed::Turn, Offer::Consumed) => false,
+            (Owed::Turn, Offer::At(_)) => true,
+            (Owed::Turn, Offer::InFlight) => self.turn.state() == TurnState::Waiting,
         }
     }
 
@@ -330,7 +341,12 @@ impl Wake {
         let WakeKind::Subscription(subscription) = &mut self.kind else {
             return;
         };
-        if !subscription.has_news() || self.pending.as_ref().is_some_and(Pending::consumed) {
+        if !subscription.has_news()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| !pending.can_refresh_news())
+        {
             return;
         }
         let text = subscription.leading_batch().text(self.id, &self.note);
@@ -346,6 +362,7 @@ impl Wake {
                         digest_check: CheckState::Ready,
                         owed: Owed::Turn,
                         due: Some(CameDue::at(now)),
+                        trace_due_ms: None,
                     },
                     trigger: None,
                     offer: Offer::At(now),
@@ -353,20 +370,31 @@ impl Wake {
                 });
             }
             Some(pending) => {
-                let taken = match (&pending.delivery.owed, pending.offer) {
-                    (Owed::Post(_) | Owed::Finding(_), _) => false,
-                    (Owed::Turn, Offer::Consumed) => false,
-                    (Owed::Turn, Offer::At(_)) => true,
-                    (Owed::Turn, Offer::InFlight) => pending.turn.state() == TurnState::Waiting,
-                };
-                if !taken {
-                    return;
-                }
                 pending.delivery.text = text;
                 pending.delivery.notice.clone_from(&self.note);
             }
         }
         subscription.told_leading();
+    }
+
+    fn withdraw_news(&mut self) -> Option<(Anchor, Vec<JobId>)> {
+        let pending = self.pending.as_mut()?;
+        let released = if pending.turn.state() == TurnState::Waiting {
+            pending
+                .delivery
+                .cut
+                .take()
+                .map(|ids| (self.anchor.clone(), ids))
+        } else {
+            None
+        };
+        if pending.offer.at().is_some() {
+            self.pending = None;
+        } else {
+            pending.delivery.owed = Owed::Turn;
+            pending.offer = Offer::Consumed;
+        }
+        released
     }
 
     fn offer_due(&mut self, now: SystemTime) -> bool {
@@ -583,9 +611,18 @@ impl Wake {
         self.id
     }
 
-    fn found(&mut self, now: SystemTime, post: bool, output: &str) -> WakeId {
-        let mut pending = Pending::new(now, self.id, &self.note, Firing::Match(output));
-        if post {
+    fn checked(&mut self, tick: &Tick, now: SystemTime, firing: Firing<'_>) -> WakeId {
+        let mut pending = Pending::new(now, self.id, &self.note, firing);
+        let scheduled =
+            if let (Firing::Deadline(_), WakeKind::Watch { until, .. }) = (firing, &self.kind) {
+                *until
+            } else {
+                tick.due
+            };
+        pending.delivery.trace_due_ms = Some(millis(scheduled));
+        if tick.probe.post
+            && let Firing::Match(output) = firing
+        {
             pending.delivery.text = posted_text(self.id);
             pending.delivery.owed =
                 Owed::Finding(finding_text(self.anchor.kind, &self.note, output));
@@ -636,7 +673,10 @@ impl Wake {
 
     fn trace(&self) -> Option<WakeTrace> {
         let due_ms = match &self.pending {
-            Some(pending) => pending.delivery.due?.at_ms,
+            Some(pending) => pending
+                .delivery
+                .trace_due_ms
+                .or_else(|| pending.delivery.due.map(|due| due.at_ms))?,
             None => millis(self.appointment().unwrap_or(self.next_at)),
         };
         let schedule = match &self.kind {
@@ -940,6 +980,7 @@ impl WakeRow {
             digest_check: CheckState::Ready,
             owed: Owed::Post(post),
             due: None,
+            trace_due_ms: None,
         });
         Some(self)
     }
@@ -1244,7 +1285,8 @@ impl Tick {
                                 return Some(None);
                             }
                             check.state = CheckState::Failed;
-                            return Some(Some(wake.fire(
+                            return Some(Some(wake.checked(
+                                &self,
                                 now,
                                 Firing::Failed {
                                     reason: &format!(
@@ -1259,12 +1301,13 @@ impl Tick {
                     check.state = CheckState::Ready;
                     let changed = next != check.prev;
                     check.prev = next;
-                    let post = check.post;
                     let found = match &check.prev {
                         CheckOutput::Finding(output) if changed => Some(output.clone()),
                         CheckOutput::Finding(_) | CheckOutput::Waiting(_) => None,
                     };
-                    return Some(found.map(|output| wake.found(now, post, &output)));
+                    return Some(
+                        found.map(|output| wake.checked(&self, now, Firing::Match(&output))),
+                    );
                 }
                 if wakes[index].is_digest() {
                     if wakes[index].expired_digest(now) {
@@ -1329,12 +1372,10 @@ impl Tick {
                         probe.prev = CheckOutput::Waiting(output);
                         return Some(None);
                     }
-                    Verdict::Wait { output } => wake.fire(now, Firing::Deadline(&output)),
-                    Verdict::Fire { output } => {
-                        let post = probe.post;
-                        wake.found(now, post, &output)
-                    }
-                    Verdict::Failed { exit, output } => wake.fire(
+                    Verdict::Wait { output } => wake.checked(&self, now, Firing::Deadline(&output)),
+                    Verdict::Fire { output } => wake.checked(&self, now, Firing::Match(&output)),
+                    Verdict::Failed { exit, output } => wake.checked(
+                        &self,
                         now,
                         Firing::Failed {
                             reason: &format!("stopped because its probe exited {}", exit.get()),
@@ -1850,7 +1891,8 @@ impl WakeStore {
         expiry: Duration,
     ) -> Result<Subscribed, WakeRefusal> {
         let run_as = RunAs::of(&anchor)?;
-        self.mutate_with_id(
+        let mut released = None;
+        let subscribed = self.mutate_with_id(
             |wake| wake.record_lifecycle(WakeOperation::Expired),
             |wakes, next_id| -> Result<_, WakeRefusal> {
                 let found = self.check_subscription(wakes, &anchor, &request.links, now)?;
@@ -1866,8 +1908,15 @@ impl WakeStore {
                 if let Some(wake) = wakes.iter_mut().find(|wake| Some(wake.id) == found) {
                     if let WakeKind::Subscription(subscription) = &mut wake.kind {
                         subscription.comments = comments;
-                        subscription.renew(conclusions, branches, script);
+                        let preserve_told = wake
+                            .pending
+                            .as_ref()
+                            .is_some_and(|pending| !pending.can_refresh_news());
+                        subscription.renew(conclusions, branches, script, preserve_told);
                         wake.retry_at = None;
+                        if !preserve_told && !subscription.has_news() {
+                            released = wake.withdraw_news();
+                        }
                     }
                     let previous_note = std::mem::replace(&mut wake.note, note);
                     wake.next_at = now + expiry;
@@ -1904,7 +1953,11 @@ impl WakeStore {
                 wakes.push(wake);
                 Ok(Subscribed::New(summary))
             },
-        )?
+        )??;
+        if let Some((anchor, ids)) = released {
+            self.release_jobs(&anchor, &ids);
+        }
+        Ok(subscribed)
     }
 
     pub(crate) fn list_subscriptions(
@@ -2324,18 +2377,8 @@ impl WakeStore {
                             !pending.consumed() && matches!(pending.delivery.owed, Owed::Turn)
                         })
                 };
-                if withdraw && let Some(pending) = &mut wake.pending {
-                    if pending.turn.state() == TurnState::Waiting
-                        && let Some(ids) = pending.delivery.cut.take()
-                    {
-                        released = Some((wake.anchor.clone(), ids));
-                    }
-                    if pending.offer.at().is_some() {
-                        wake.pending = None;
-                    } else {
-                        pending.delivery.owed = Owed::Turn;
-                        pending.offer = Offer::Consumed;
-                    }
+                if withdraw {
+                    released = wake.withdraw_news();
                 }
                 wake.tell_news(SystemTime::now());
                 Ok(None)

@@ -202,7 +202,9 @@ impl Cut {
                 }
             }
             Line::Script(call) => {
-                self.helpers.clear();
+                if self.script.as_ref().map(|pending| &pending.id) != Some(&call.id) {
+                    self.helpers.clear();
+                }
                 self.script = Some(call);
             }
             Line::Helper(id) => self.helpers.push(id),

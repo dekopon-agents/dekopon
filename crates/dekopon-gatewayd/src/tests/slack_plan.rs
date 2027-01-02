@@ -36,9 +36,13 @@ fn chat_calls(http: &HttpMock) -> Vec<(String, Value)> {
 }
 
 fn assert_plan(body: &Value, states: [&str; 3], elapsed: &[u64]) {
+    assert_tasks(body, ["Read", "Compare", "Write"], states, elapsed);
+}
+
+fn assert_tasks(body: &Value, titles: [&str; 3], states: [&str; 3], elapsed: &[u64]) {
     assert_eq!(body["channel"], "c0123abc");
     assert_eq!(body["blocks"][0]["type"], "plan");
-    let mut titles = ["Read", "Compare", "Write"].map(str::to_owned);
+    let mut titles = titles.map(str::to_owned);
     for (title, seconds) in titles.iter_mut().zip(elapsed) {
         title.push_str(&format!(" · {seconds}s"));
     }
@@ -64,12 +68,17 @@ struct Fixture {
     sink: Arc<ProgressAdapter>,
     signal: Arc<Notify>,
     cancellation: SessionCancellation,
+    primitive: &'static str,
     capture: dekopon_test_support::CaptureLayer,
     _subscriber: tracing::subscriber::DefaultGuard,
 }
 
 impl Fixture {
     fn start() -> Self {
+        Self::with_progress(ProgressSurface::Off)
+    }
+
+    fn with_progress(progress: ProgressSurface) -> Self {
         let (capture, subscriber) = capture_spans();
         let signal = Arc::new(Notify::new());
         let observed = Arc::clone(&signal);
@@ -88,7 +97,10 @@ impl Fixture {
             reply: message.reply,
             transport: message.transport,
             detail: ProgressDetail::Plain,
-            settings: LivenessSettings::default(),
+            settings: LivenessSettings {
+                progress,
+                ..Default::default()
+            },
             cancellation: cancellation.clone(),
             max_duration: None,
             visibility: Visibility::Normal,
@@ -104,6 +116,10 @@ impl Fixture {
             sink,
             signal,
             cancellation,
+            primitive: match progress {
+                ProgressSurface::Card => "card",
+                ProgressSurface::Off => "progress",
+            },
             capture,
             _subscriber: subscriber,
         }
@@ -114,7 +130,7 @@ impl Fixture {
             &self.capture,
             &[
                 ("message", "gateway.progress.rendered"),
-                ("primitive", "progress"),
+                ("primitive", self.primitive),
                 ("outcome", "ok"),
             ],
             rendered,
@@ -653,6 +669,81 @@ async fn a_checklist_note_that_moves_nothing_says_what_shows_and_what_moves_it()
                     && body.to_string().contains("Compare"))),
             "{progress:?}: {calls:?}"
         );
+    }
+}
+
+fn long_plan() -> String {
+    format!("plan: Sort | {} | Pack", "箱".repeat(110))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_checklist_guides_a_skip_then_accepts_each_move_through_done() {
+    let start = long_plan();
+    let notes = [
+        start.as_str(),
+        "plan: 3",
+        "plan: 2",
+        "plan: 3",
+        "plan: done",
+    ];
+    for progress in [ProgressSurface::Card, ProgressSurface::Off] {
+        let settings = LivenessSettings {
+            progress,
+            ..Default::default()
+        };
+        let (printed, _) =
+            told_after_each_note(inbound(), settings, ProgressDetail::Plain, &notes).await;
+        assert_eq!(
+            printed.lines().collect::<Vec<_>>(),
+            [
+                "= 0",
+                "the checklist still shows step 1 of 3, \"Sort\"; send `plan: 2` when it's done",
+                "= 0",
+                "= 0",
+                "= 0",
+                "= 0",
+            ],
+            "{progress:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn both_checklists_show_every_title_and_activate_the_last_before_completion() {
+    let middle = format!("{}…", "箱".repeat(100));
+    let titles = ["Sort", middle.as_str(), "Pack"];
+    let start = note_event(&long_plan(), None).await;
+    let second = note_event("plan: 2", None).await;
+    let third = note_event("plan: 3", None).await;
+    let done = note_event("plan: done", None).await;
+    for progress in [ProgressSurface::Card, ProgressSurface::Off] {
+        let mut fixture = Fixture::with_progress(progress);
+        for (index, (event, states)) in [
+            (&start, ["in_progress", "pending", "pending"]),
+            (&second, ["complete", "in_progress", "pending"]),
+            (&third, ["complete", "complete", "in_progress"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                fixture.past_edit_floor(index).await;
+            }
+            fixture.sink.emit(event.clone());
+            shown(&fixture.signal).await;
+            let calls = chat_calls(&fixture.http);
+            assert_tasks(&calls[index].1, titles, states, &[3, 3][..index]);
+        }
+        fixture.sink.emit(done.clone());
+        assert!(
+            fixture
+                .policy
+                .terminal(Terminal::Answered(OutboundReply::text(ANSWER)))
+                .await
+                .accepted()
+        );
+        let calls = chat_calls(&fixture.http);
+        assert_tasks(&calls[3].1, titles, ["complete"; 3], &[3, 3, 0]);
     }
 }
 

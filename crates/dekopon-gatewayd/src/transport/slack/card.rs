@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     time::Duration,
 };
 
@@ -11,10 +11,8 @@ use super::plan::Plan;
 use crate::children::HelperId;
 use crate::progress::{HelperProgress, ProgressDetail, retry_line, step_count};
 
-const STEPS_PER_CARD: usize = 50;
+const MAX_FAILURES: usize = 10;
 const MAX_WORDS_CHARS: usize = 80;
-// Slack gives no ceiling for a message's task details; its streams drop details over 12,000.
-const MAX_LISTED_CHARS: usize = 11_000;
 
 #[derive(Clone, Debug)]
 enum Words {
@@ -63,13 +61,37 @@ impl State {
             Self::CutShort => "error",
         }
     }
+}
 
-    fn mark(self) -> char {
-        match self {
-            Self::Running => '◌',
-            Self::Ticked => '✓',
-            Self::CutShort => '✗',
+#[derive(Clone, Debug, Default)]
+struct Failures {
+    recent: VecDeque<String>,
+    earlier: usize,
+}
+
+impl Failures {
+    fn push(&mut self, words: String, number: usize, reason: &str) {
+        if self.recent.len() == MAX_FAILURES {
+            self.recent.pop_front();
+            self.earlier += 1;
         }
+        self.recent
+            .push_back(format!("✗ {words} · step {number} · {reason}"));
+    }
+
+    fn text(&self) -> String {
+        let mut lines = match self.earlier {
+            0 => String::new(),
+            1 => "1 earlier failed step".to_owned(),
+            count => format!("{count} earlier failed steps"),
+        };
+        for line in &self.recent {
+            if !lines.is_empty() {
+                lines.push('\n');
+            }
+            lines.push_str(line);
+        }
+        lines
     }
 }
 
@@ -77,7 +99,6 @@ impl State {
 struct Step {
     words: Words,
     state: State,
-    item: usize,
     started: Instant,
     took: Option<Duration>,
 }
@@ -92,12 +113,6 @@ impl Step {
             }
         }
     }
-}
-
-#[derive(Clone, Debug)]
-struct Checklist {
-    plan: Plan,
-    card: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -152,9 +167,10 @@ impl Helpers {
 pub(crate) struct Steps {
     start: CardStart,
     detail: ProgressDetail,
-    taken: Vec<Step>,
+    latest: Option<Step>,
+    failures: Failures,
     count: usize,
-    checklist: Option<Checklist>,
+    checklist: Option<Plan>,
     failed: bool,
     remark: Option<String>,
     inference: Inference,
@@ -269,28 +285,33 @@ impl Steps {
                     ProgressDetail::Plain => doing.as_ref().map_or(Words::Script, Words::said),
                     ProgressDetail::Off => Words::Script,
                 };
-                self.taken.push(Step {
+                self.latest = Some(Step {
                     words,
                     started: Instant::now(),
                     took: None,
                     state: State::Running,
-                    item: self
-                        .checklist
-                        .as_ref()
-                        .map_or(0, |checklist| checklist.plan.current()),
                 });
                 true
             }
-            ProgressEvent::StepFinished { outcome } => self.running().is_some_and(|step| {
-                step.took = Some(step.started.elapsed());
-                step.state = match outcome {
-                    StepOutcome::Finished => State::Ticked,
-                    StepOutcome::Stopped | StepOutcome::TimedOut | StepOutcome::Refused => {
-                        State::CutShort
-                    }
+            ProgressEvent::StepFinished { outcome } => {
+                let Some(step) = self.running() else {
+                    return false;
                 };
+                step.took = Some(step.started.elapsed());
+                let reason = match outcome {
+                    StepOutcome::Finished => {
+                        step.state = State::Ticked;
+                        return true;
+                    }
+                    StepOutcome::Stopped => "stopped",
+                    StepOutcome::TimedOut => "timed out",
+                    StepOutcome::Refused => "refused",
+                };
+                step.state = State::CutShort;
+                let words = step.words.text();
+                self.failures.push(words, self.count, reason);
                 true
-            }),
+            }
             ProgressEvent::ToolStarted { word, .. } => {
                 self.running().is_some_and(|step| match step.words {
                     Words::Script => {
@@ -309,7 +330,7 @@ impl Steps {
             | ProgressEvent::Cancelled { .. }
             | ProgressEvent::Finished { .. } => {
                 if let Some(checklist) = &mut self.checklist {
-                    checklist.plan.observe_end(event);
+                    checklist.observe_end(event);
                 }
                 self.inference = Inference::Idle;
                 self.failed |= matches!(event, ProgressEvent::Failed { .. });
@@ -333,70 +354,35 @@ impl Steps {
                 }
             });
         }
-        let Some(checklist) = &mut self.checklist else {
-            self.checklist = Plan::start(note).map(|plan| Checklist {
-                plan,
-                card: self.taken.len().div_ceil(STEPS_PER_CARD).saturating_sub(1),
-            });
-            return self.checklist.is_some();
-        };
-        let advanced = checklist.plan.advance(note);
-        let item = checklist.plan.current();
-        if let Some(step) = self.running() {
-            step.item = item;
-        }
-        advanced
+        Plan::note(&mut self.checklist, note)
     }
 
     pub(crate) fn end_item(&mut self) {
         if let Some(checklist) = &mut self.checklist {
-            checklist.plan.end_item();
+            checklist.end_item();
         }
     }
 
     pub(crate) fn unmoved(&self, note: &ProgressNote) -> Option<String> {
-        Plan::unmoved(self.checklist.as_ref().map(|shown| &shown.plan), note)
+        Plan::unmoved(self.checklist.as_ref(), note)
     }
 
     fn running(&mut self) -> Option<&mut Step> {
-        self.taken
-            .last_mut()
+        self.latest
+            .as_mut()
             .filter(|step| step.state == State::Running)
     }
 
-    pub(crate) fn cards(&self) -> usize {
-        if self.start == CardStart::Note {
-            return 0;
-        }
-        let status = matches!(self.inference, Inference::Waiting)
-            || (self.start == CardStart::Step
-                && (self.switched.is_some() || matches!(self.pickup, Pickup::Resumed)));
-        self.checklist.as_ref().map_or_else(
-            || {
-                self.taken
-                    .len()
-                    .div_ceil(STEPS_PER_CARD)
-                    .max(usize::from(status))
-            },
-            |checklist| checklist.card + 1,
-        )
+    pub(crate) fn ready(&self) -> bool {
+        self.start != CardStart::Note
+            && (self.latest.is_some()
+                || self.checklist.is_some()
+                || matches!(self.inference, Inference::Waiting)
+                || (self.start == CardStart::Step
+                    && (self.switched.is_some() || matches!(self.pickup, Pickup::Resumed))))
     }
 
-    pub(crate) fn card(&self, index: usize, phase: Phase) -> Card {
-        let first = index * STEPS_PER_CARD;
-        if index + 1 < self.cards() {
-            let last = first + STEPS_PER_CARD;
-            return Card {
-                helpers: None,
-                switched: None,
-                resumed: false,
-                heading: Heading::Span {
-                    first: first + 1,
-                    last,
-                },
-                tasks: tasks(&self.taken[first..last], Phase::Finished),
-            };
-        }
+    pub(crate) fn card(&self, phase: Phase) -> Card {
         let phase = match phase {
             Phase::Retrying(_) if matches!(self.inference, Inference::Waiting) => Phase::Working,
             Phase::Finished if self.failed => Phase::Stopped,
@@ -407,9 +393,8 @@ impl Steps {
             | Phase::Interrupted) => phase,
         };
         let steps = self.count;
-        let on_card = &self.taken[first..];
         let plan = self.checklist.as_ref().map(|checklist| {
-            let mut plan = checklist.plan.clone();
+            let mut plan = checklist.clone();
             match phase {
                 Phase::Working | Phase::Retrying(_) => {}
                 Phase::Finished => {
@@ -450,20 +435,37 @@ impl Steps {
                     reason: "Interrupted by restart",
                 },
             },
-            tasks: plan.map_or_else(
-                || tasks(on_card, phase),
-                |plan| {
-                    plan.tasks()
-                        .enumerate()
-                        .map(|(item, (title, status))| Task {
-                            title,
-                            status,
-                            listed: listed(on_card, item, phase),
-                        })
-                        .collect()
-                },
-            ),
+            tasks: plan.map_or_else(|| vec![self.task(phase)], |plan| plan.tasks().collect()),
+            failures: self.failure_text(phase),
         }
+    }
+
+    fn failure_text(&self, phase: Phase) -> String {
+        if let Some(step) = &self.latest
+            && step.state == State::Running
+            && matches!(phase, Phase::Stopped | Phase::Interrupted | Phase::Finished)
+        {
+            let mut failures = self.failures.clone();
+            failures.push(step.words.text(), self.count, "stopped");
+            return failures.text();
+        }
+        self.failures.text()
+    }
+
+    fn task(&self, phase: Phase) -> (String, &'static str) {
+        let (title, state) = match &self.latest {
+            Some(step) => (step.row(), step.state),
+            None => ("Model response".to_owned(), State::Running),
+        };
+        let shown = match (state, phase) {
+            (State::Running, Phase::Finished) if self.latest.is_none() => State::Ticked,
+            (State::Running, Phase::Finished | Phase::Stopped | Phase::Interrupted) => {
+                State::CutShort
+            }
+            (State::Running, Phase::Working | Phase::Retrying(_))
+            | (State::Ticked | State::CutShort, _) => state,
+        };
+        (title, shown.status())
     }
 
     fn working_title(&self) -> String {
@@ -471,7 +473,7 @@ impl Steps {
         if let Some(remark) = &self.remark {
             words.push(remark.clone());
         }
-        if let Some(step) = self.taken.last() {
+        if let Some(step) = &self.latest {
             words.push(step.words.text());
         }
         if matches!(self.inference, Inference::Waiting) {
@@ -484,74 +486,8 @@ impl Steps {
     }
 }
 
-// Slack draws a running step forever, so a card that has ended shows none.
-fn shown(state: State, phase: Phase) -> State {
-    match (state, phase) {
-        (State::Running, Phase::Finished | Phase::Stopped | Phase::Interrupted) => State::CutShort,
-        (State::Running, Phase::Working | Phase::Retrying(_))
-        | (State::Ticked | State::CutShort, _) => state,
-    }
-}
-
-fn tasks(steps: &[Step], phase: Phase) -> Vec<Task> {
-    if steps.is_empty() {
-        let state = match phase {
-            Phase::Working | Phase::Retrying(_) => State::Running,
-            Phase::Finished => State::Ticked,
-            Phase::Stopped | Phase::Interrupted => State::CutShort,
-        };
-        return vec![Task {
-            title: "Model response".to_owned(),
-            status: state.status(),
-            listed: None,
-        }];
-    }
-    steps
-        .iter()
-        .map(|step| Task {
-            title: step.row(),
-            status: shown(step.state, phase).status(),
-            listed: None,
-        })
-        .collect()
-}
-
-fn listed(steps: &[Step], item: usize, phase: Phase) -> Option<String> {
-    let mut lines: Vec<_> = steps
-        .iter()
-        .filter(|step| step.item == item)
-        .map(|step| format!("{} {}", shown(step.state, phase).mark(), step.row()))
-        .collect();
-    let mut chars = 0;
-    let kept = lines
-        .iter()
-        .rev()
-        .take_while(|line| {
-            chars += line.chars().count() + 1;
-            chars <= MAX_LISTED_CHARS
-        })
-        .count();
-    let left_out = lines.len() - kept;
-    lines.drain(..left_out);
-    if left_out > 0 {
-        lines.insert(0, format!("{left_out} earlier steps not shown"));
-    }
-    (!lines.is_empty()).then(|| lines.join("\n"))
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Task {
-    title: String,
-    status: &'static str,
-    listed: Option<String>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Heading {
-    Span {
-        first: usize,
-        last: usize,
-    },
     Working {
         words: String,
         step: usize,
@@ -576,14 +512,14 @@ pub(crate) struct Card {
     switched: Option<String>,
     resumed: bool,
     heading: Heading,
-    tasks: Vec<Task>,
+    tasks: Vec<(String, &'static str)>,
+    failures: String,
 }
 
 impl Card {
     pub(crate) fn title(&self, elapsed: Duration) -> String {
         let clock = clock(elapsed);
         let mut title = match &self.heading {
-            Heading::Span { first, last } => format!("Steps {first} to {last}"),
             Heading::Working { words, step: 0 } => format!("{words} · {clock}"),
             Heading::Working { words, step } => format!("{words} · step {step} · {clock}"),
             Heading::Retrying { until, step } => {
@@ -619,30 +555,16 @@ impl Card {
         title
     }
 
-    pub(super) fn block(&self, title: &str, block_id: &str) -> Value {
-        let tasks: Vec<_> = self
-            .tasks
-            .iter()
-            .enumerate()
-            .map(|(index, task)| {
-                let mut drawn = json!({
-                    "task_id": (index + 1).to_string(),
-                    "title": task.title,
-                    "status": task.status,
-                });
-                if let Some(listed) = &task.listed {
-                    drawn["details"] = json!({
-                        "type": "rich_text",
-                        "elements": [{
-                            "type": "rich_text_section",
-                            "elements": [{"type": "text", "text": listed}],
-                        }],
-                    });
-                }
-                drawn
-            })
-            .collect();
-        json!({"type": "plan", "block_id": block_id, "title": title, "tasks": tasks})
+    pub(super) fn blocks(&self, title: &str, block_id: &str) -> Vec<Value> {
+        let mut blocks = vec![super::plan::block(title, block_id, &self.tasks)];
+        if !self.failures.is_empty() {
+            blocks.push(json!({
+                "type": "section",
+                "expand": true,
+                "text": {"type": "plain_text", "text": self.failures},
+            }));
+        }
+        blocks
     }
 }
 

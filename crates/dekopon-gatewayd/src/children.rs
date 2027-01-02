@@ -1,19 +1,21 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use dekopon_agent::{
     BrokerLeg, ShellRuntime,
     arrival::AnswerBy,
-    prompt::{PromptError, PromptLimits, PromptOutcome, SessionInputs, run_prompt_session},
+    prompt::{
+        PromptError, PromptLimits, PromptOutcome, ScriptRuntime, SessionInputs, run_prompt_session,
+    },
 };
 use dekopon_broker_protocol::{BrokerClient, ClientError, gateway_control::MESSAGE_CAPABILITY};
-use dekopon_core::{Effort, RemoteText};
+use dekopon_core::{Effort, RemoteText, tool_output::Strategy};
 use dekopon_model::{
     error::{FailurePhase, InferenceError, ProviderFailure},
     model::{CompletionOptions, LiveText},
 };
 use dekopon_model_token_governor::{Metering, Refusal};
 use dekopon_process::{Limits as ShellLimits, ShellThreads};
-use dekopon_shell::CapabilityInvoker as _;
+use dekopon_shell::{CapabilityInvoker as _, Kept, ScriptOutcome, WholeOutput};
 
 use crate::{
     calls::{Caller, LiveCalls, Origin, Parent, ParentCall, TurnCalls},
@@ -136,6 +138,69 @@ pub(crate) struct Children {
     threads: ShellThreads,
 }
 
+struct HelperRuntime {
+    shell: ShellRuntime<BrokerLeg>,
+    tool_output: Arc<Strategy>,
+}
+
+impl ScriptRuntime for HelperRuntime {
+    fn tool_output(&self) -> Arc<Strategy> {
+        Arc::clone(&self.tool_output)
+    }
+
+    fn run_script(&self, script: &str, participant: Option<&str>) -> ScriptOutcome {
+        self.run_script_with_records(script, participant, None)
+    }
+
+    fn run_script_with_records(
+        &self,
+        script: &str,
+        _participant: Option<&str>,
+        records: Option<dekopon_process::RecordCommand>,
+    ) -> ScriptOutcome {
+        self.shell
+            .run_for_model_with_records(script, self.tool_output(), records)
+    }
+
+    fn keep_output(&self, whole: &WholeOutput, _participant: Option<&str>) -> Kept {
+        let leg = &self.shell.invoker;
+        leg.job_control()
+            .map_or(Kept::Nowhere, |jobs| jobs.keep_output(leg, whole))
+    }
+
+    fn take_uncertain_call(&self) -> bool {
+        self.shell.take_uncertain_call()
+    }
+
+    fn questions(&self) -> Option<&dekopon_shell::Questions> {
+        self.shell.questions()
+    }
+
+    fn fs_put_available(&self) -> bool {
+        self.shell.fs_put_available()
+    }
+
+    fn authorize_host_action(&self, capability: &str, input: serde_json::Value) -> bool {
+        self.shell.authorize_host_action(capability, input)
+    }
+
+    fn capability_calls_used(&self) -> u32 {
+        self.shell.capability_calls_used()
+    }
+
+    fn calls_to_report(&self) -> u32 {
+        self.shell.calls_to_report()
+    }
+
+    fn command_words(&self) -> Vec<String> {
+        self.shell.command_words()
+    }
+
+    fn command_word_help(&self) -> BTreeMap<String, String> {
+        self.shell.command_word_help()
+    }
+}
+
 impl Children {
     pub(crate) fn new(calls: Arc<LiveCalls>, runner: &crate::session::SessionRunner) -> Self {
         Self {
@@ -176,7 +241,7 @@ impl Children {
         let outcome = self.execute(parent, model, task).await;
         let ending = report::Ending::of(&outcome);
         ending.record(&tracing::Span::current());
-        outcome.map(|result| bounded(result.answer, ANSWER_LIMIT))
+        outcome.map(|result| result.answer)
     }
 
     async fn execute(
@@ -240,7 +305,23 @@ impl Children {
         if let Some(run) = running.child.started.get() {
             run.report(&running.child, &outcome, start.elapsed());
         }
-        outcome
+        outcome.map(|mut result| {
+            let files = running.files.take();
+            let note = match (&parent.tree.job_artifacts, &parent.origin.assets) {
+                _ if files.is_empty() => String::new(),
+                (Some(job), _) => {
+                    for id in files {
+                        job.record(id);
+                    }
+                    "\n[gateway: `jobs --result` lists the subagent's files]".to_owned()
+                }
+                (None, Some(assets)) => file_notes(assets, assets.access(), &files),
+                (None, None) => String::new(),
+            };
+            result.answer = bounded(result.answer, ANSWER_LIMIT - note.len());
+            result.answer.push_str(&note);
+            result
+        })
     }
 
     pub(crate) fn client(&self) -> Result<BrokerClient, ClientError> {
@@ -258,20 +339,14 @@ impl Children {
         config: Arc<ModelConfig>,
         running: &subagent::Running,
         run: &crate::jobs::ScopedRun,
-    ) -> Result<ShellRuntime<BrokerLeg>, ChildRefusal> {
+    ) -> Result<HelperRuntime, ChildRefusal> {
         let client = self.client().map_err(failed)?;
-        let mut invoker = BrokerLeg::connect(client, parent.claim.clone())
+        let invoker = BrokerLeg::connect(client, parent.claim.clone())
             .await
             .map_err(failed)?
             .with_identifiers(origin.identifiers.clone())
             .with_role(dekopon_agent::AgentRole::Subagent)
             .with_cancel_signal(running.signal.clone());
-        if let Some(assets) = &origin.assets {
-            invoker =
-                invoker.with_chat_asset_inputs(dekopon_agent::attachment::ChatAssetInputs::new(
-                    Arc::<crate::asset::SessionAssets>::clone(assets),
-                ));
-        }
         let calls = TurnCalls::for_child(Arc::clone(&self.calls), &origin, config);
         let invoker = invoker.with_call_watch(calls.bound(
             &origin.identifiers,
@@ -284,19 +359,24 @@ impl Children {
             self.broker.clone(),
             calls,
             running.signal.clone(),
+            running.files.clone(),
         )
         .ok_or(ChildRefusal::Unavailable)?
-        .bind(invoker);
+        .bind_worker(invoker);
         let calls = parent.tree.calls().clone();
-        Ok(ShellRuntime {
-            invoker,
-            limits: ShellLimits {
-                max_capability_calls: calls.maximum(),
-                timeout: parent.origin.route.script_timeout,
-                ..ShellLimits::default()
+        let route = &parent.origin.route;
+        Ok(HelperRuntime {
+            shell: ShellRuntime {
+                invoker,
+                limits: ShellLimits {
+                    max_capability_calls: calls.maximum(),
+                    timeout: route.script_timeout,
+                    ..ShellLimits::default()
+                },
+                calls,
+                threads: self.threads.clone(),
             },
-            calls,
-            threads: self.threads.clone(),
+            tool_output: Arc::clone(&route.tool_output),
         })
     }
 
@@ -327,15 +407,14 @@ impl Children {
         let runtime = self
             .runtime(parent, origin, Arc::clone(&config), running, &run)
             .await?;
-        let may_ask = may_ask(caller, &runtime);
+        let may_ask = may_ask(caller, &runtime.shell);
         let route = &parent.origin.route;
         let limits = PromptLimits {
             max_steps: route.limits.max_steps,
-            max_capability_calls: runtime.calls.maximum(),
+            max_capability_calls: runtime.shell.calls.maximum(),
         };
-        let instructions = runtime
-            .invoker
-            .system_instructions(route.instructions.clone());
+        let invoker = &runtime.shell.invoker;
+        let instructions = invoker.system_instructions(route.instructions.clone());
         let skills = Arc::clone(&route.skills);
         let agent = route.agent.clone();
         let mut options = CompletionOptions::default().with_live_text(LiveText::Hidden);
@@ -382,7 +461,7 @@ impl Children {
                         let mut attempt = live.histories.open(
                             task,
                             &owner,
-                            &runtime.invoker,
+                            &runtime.shell.invoker,
                             &child,
                             pickup::Launch {
                                 assets: assets.as_ref(),
@@ -405,6 +484,7 @@ impl Children {
                             .with_system(instructions.as_deref())
                             .with_skills(&skills)
                             .with_steering(child.as_ref())
+                            .with_progress(Arc::<crate::progress::Tally>::clone(&active.tally))
                             .with_observer(jobs.steps(caller))
                             .with_cancellation(child.as_ref())
                             .with_options(&options)
@@ -542,9 +622,28 @@ fn prompt(Task { task, input, .. }: Task, answers: AnswerBy, files: &str) -> Str
     format!(
         "{task}{input}\n\n[gateway: your final answer goes back to the agent that started you; \
          an answer over {ANSWER_LIMIT} bytes is cut. {access} \
-         picture or file a command makes for the chat is lost, so leave those to the agent that \
-         started you{asking}]"
+         picture or file a command makes for the chat goes back with your answer{asking}]"
     )
+}
+
+pub(super) fn file_notes(
+    reader: &crate::asset::SessionAssets,
+    source: &crate::asset::AssetAccess,
+    files: &[u64],
+) -> String {
+    let mut note = String::new();
+    for &id in files {
+        let line = match reader.job_asset(source, id) {
+            Ok(number) => format!("\n[gateway: chat-asset:{number}]"),
+            Err(error) => format!("\n[gateway: asset {id}: {error}]"),
+        };
+        if note.len() + line.len() + 2 * ANSWER_CUT.len() > ANSWER_LIMIT {
+            note.push_str(ANSWER_CUT);
+            break;
+        }
+        note.push_str(&line);
+    }
+    note
 }
 
 fn bounded(mut answer: String, limit: usize) -> String {
@@ -2503,6 +2602,27 @@ pub(crate) mod tests {
         assert!(fixture.broker.requests.lock().is_empty());
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probe_helper_output_reports_why_it_kept_no_copy() {
+        use crate::tests::{ModelScript, answer, script_call, spooled_output::BIG, tool_message};
+
+        let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+        let model = ModelScript::new([script_call(BIG), answer("done")]);
+        Arc::get_mut(&mut fixture.children).unwrap().models =
+            Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+        let mut parent = claim("writer", ChatTransportKind::Local, direct("second"), None);
+        parent.scope.as_mut().unwrap().trigger = Trigger::Probe;
+        let registered = fixture.register(&parent, &fixture.tree(Duration::from_secs(60)));
+        fixture
+            .children
+            .run(fixture.call(&registered), "local-qwen", task("check"))
+            .await
+            .unwrap();
+        assert!(
+            tool_message(&model, 1).contains("not kept: checks and digests don't keep full output")
+        );
+    }
+
     const PAIR: &str = "{ probe meet && echo met; } & { probe meet && echo met; } & wait";
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2665,17 +2785,10 @@ pub(crate) mod tests {
             );
             assert_eq!(fixture.broker.runs().len(), 1);
         }
-        assert_eq!(
+        assert!(
             capture
-                .events_where(
-                    "dekopon_agent",
-                    &[
-                        ("tool_call.ignored_arguments", "as"),
-                        ("reason", "unmapped-route"),
-                    ],
-                )
-                .len(),
-            2
+                .events_where("dekopon_agent", &[("tool_call.ignored_arguments", "as")])
+                .is_empty()
         );
     }
 

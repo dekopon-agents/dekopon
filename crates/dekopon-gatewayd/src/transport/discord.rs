@@ -2585,8 +2585,9 @@ struct Post {
 
 fn answer_posts(reply: &OutboundReply) -> Vec<Post> {
     let footer = reply.footer.as_ref();
+    let file_only = !reply.images.is_empty() && reply.text.trim().is_empty();
     if reply.steps.is_none() && reply.text.encode_utf16().count() <= MAX_MESSAGE_CHARS {
-        if footer.is_none() && !reply.images.is_empty() && reply.text.trim().is_empty() {
+        if footer.is_none() && file_only {
             return vec![Post {
                 body: text_body(""),
                 confirms: 0,
@@ -2606,17 +2607,22 @@ fn answer_posts(reply: &OutboundReply) -> Vec<Post> {
             }];
         }
     }
-    let mut posts = split_answer(&reply.text, MAX_DESCRIPTION, TextUnit::Utf16)
-        .into_iter()
-        .map(|chunk| Post {
-            body: json!({
-                "content": "",
-                "embeds": [{"color": ANSWER_COLOR, "description": chunk.text}],
-                "allowed_mentions": allowed_mentions_none(),
-            }),
-            confirms: chunk.confirms,
-        })
-        .collect::<Vec<_>>();
+    let embed_post = |description: Option<String>, confirms| {
+        let mut body = text_body("");
+        body["embeds"] = json!([{"color": ANSWER_COLOR}]);
+        if let Some(text) = description {
+            body["embeds"][0]["description"] = Value::String(text);
+        }
+        Post { body, confirms }
+    };
+    let mut posts = if file_only {
+        vec![embed_post(None, 0)]
+    } else {
+        split_answer(&reply.text, MAX_DESCRIPTION, TextUnit::Utf16)
+            .into_iter()
+            .map(|chunk| embed_post(Some(chunk.text), chunk.confirms))
+            .collect()
+    };
     if let Some(last) = posts.last_mut() {
         let embed = &mut last.body["embeds"][0];
         if let Some(steps) = &reply.steps {

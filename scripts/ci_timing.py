@@ -8,24 +8,24 @@ from pathlib import Path
 
 
 SHARDS = ("shard-0", "shard-1", "shard-2")
-GROUPS = ("gateway", "integration-0", "integration-1", "docs")
-ARM = ("dekopon-broker", "dekopon-broker-host", "dekopon-brokerd")
+GROUPS = ("gateway", "integration-0", "integration-1")
+ARM = ("host-and-broker", "dekopon-brokerd")
 OPTIMIZED = "Wasmtime optimization / Wasmtime optimization (ubuntu-24.04-arm, "
 NAMES = {
     "quality": "quality (stable)",
     "changes": "classify CI changes", "lint": "format and lint", "release_check": "check release CLIs",
-    "examples": "provider examples", "quality_checks": "quality checks (stable)",
+    "examples": "provider examples",
     "builder": "Rust test builder", "test": "test (Rust)", "arm": "broker-host components (Linux ARM64)",
     "package": "package crates", "cli": "CLI smoke tests",
-    "deny": "dependency policy", "chart_checks": "Render, package and install the chart",
-    "chart": "helm chart", "otel": "OTLP OpenObserve smoke test",
+    "deny": "dependency policy", "otel": "OTLP OpenObserve smoke test",
     **{key: f"Rust tests ({key})" for key in GROUPS},
     **{key: f"Rust test shard ({key[-1]})" for key in SHARDS},
     **{key: OPTIMIZED + key + ")" for key in ARM},
 }
-AUX = {"examples": "examples", "arm": "arm", "dekopon-broker": "dekopon-broker",
-       "dekopon-broker-host": "dekopon-broker-host",
+AUX = {"examples": "package", "arm": "arm", "dekopon-broker": "host-and-broker",
+       "dekopon-broker-host": "host-and-broker",
        **{f"dekopon-brokerd-{part}": "dekopon-brokerd" for part in ("units", "integration", "docs")}}
+PR_JOBS = {**AUX, "docs": "gateway"}
 UNMATCHED = {key for key, job in AUX.items() if job in ARM}
 
 
@@ -55,24 +55,20 @@ def graph(event, flags):
         return jobs
     rust, build, chart, otel = (flags.get("run_" + key) != "false"
                                 for key in ("rust", "build", "chart", "otel"))
+    groups, optimized = (GROUPS, ARM) if event == "pull_request" else ((), ())
     if rust:
-        jobs.update({key: ("changes",) for key in ("quality_checks", "builder", "arm", *GROUPS, *ARM)})
-        jobs["examples"] = ("changes", "release_check")
+        jobs.update({key: ("changes",) for key in ("builder", "arm", *groups, *optimized)})
         jobs.update({key: ("builder",) for key in SHARDS})
-        jobs["test"] = (*GROUPS, *SHARDS)
+        jobs["test"] = (*groups, *SHARDS)
     if rust or build or chart:
-        jobs["package"] = ("changes", "quality_checks")
+        jobs["package"] = ("changes",)
     if rust or chart:
         jobs["cli"] = ("changes",)
     if build:
         jobs["deny"] = ("changes", "arm")
-    if chart:
-        jobs["chart_checks"] = ("changes",)
-        jobs["chart"] = ("chart_checks", "cli")
     if otel:
-        jobs["otel"] = ("changes", "chart_checks")
-    jobs["quality"] = ("changes", "lint", "release_check", "examples", "quality_checks", "test",
-                       "arm", *ARM, "chart")
+        jobs["otel"] = ("changes",)
+    jobs["quality"] = ("changes", "lint", "release_check", "package", "test", "arm", *optimized, "cli")
     return jobs
 
 
@@ -92,6 +88,7 @@ def execution(jobs, records, run):
     by_name = unique((r["name"], r) for r in records if r["conclusion"] != "skipped")
     times = {}
     attempts = {}
+    finishes = {}
     for key in jobs:
         name = NAMES[key]
         row = by_name.get(name)
@@ -102,10 +99,24 @@ def execution(jobs, records, run):
                 or runner not in row["labels"] or not 1 <= row["run_attempt"] <= run["run_attempt"]):
             raise ValueError(f"wrong run, attempt or runner for {name}")
         attempts[key] = row["run_attempt"]
-        times[key] = stamp(row["completed_at"]) - stamp(row["started_at"])
+        finishes[key] = stamp(row["completed_at"])
+        times[key] = finishes[key] - stamp(row["started_at"])
         if times[key] < 0:
             raise ValueError(f"negative execution time for {name}")
-    return times, attempts
+    return times, attempts, finishes
+
+
+def joined_jobs(times, finishes):
+    keys = [key for key in ("package", "cli", "gateway", "host-and-broker") if key in times]
+    if not keys:
+        return
+    if "test" in times:
+        keys.append(max(SHARDS, key=finishes.get))
+    lines = ["Job | Duration | Finish (UTC)", "--- | ---: | ---"]
+    for key in keys:
+        end = datetime.fromtimestamp(finishes[key], timezone.utc)
+        lines.append(f"{NAMES[key]} | {times[key]:g}s | {end:%Y-%m-%d %H:%M:%S}")
+    summary("\n".join(lines))
 
 
 def service(run, records, now):
@@ -149,7 +160,7 @@ def measurements(groups, run, revision, attempts):
             raise ValueError(f"invalid timing record for {key}")
         if row.keys() != fields:
             raise ValueError(f"unknown or missing timing fields for {key}: {sorted(row.keys() ^ fields)}")
-        job = AUX.get(key, key)
+        job = PR_JOBS.get(key, key)
         if run["event"] == "push" and key == "docs":
             job = "builder"
         ident = row["identity"]
@@ -206,7 +217,8 @@ def comparison(jobs, times, cases, previous, groups):
     plus = sum(cases[k][0] for k in sorted(added))
     minus = sum(previous[k][0] for k in sorted(removed))
     changes = {k: cases[k][0] - previous[k][0] for k in sorted(shared)}
-    workers = {key: int(row["venue"]["threads"] or row["venue"]["cpus"]) for key, row in groups.items()}
+    workers = {PR_JOBS.get(key, key): int(row["venue"]["threads"] or row["venue"]["cpus"])
+               for key, row in groups.items()}
     estimate = times.copy()
     for k in sorted(cases):
         value, job = cases[k]
@@ -214,10 +226,13 @@ def comparison(jobs, times, cases, previous, groups):
     targets = {}
     for key, row in groups.items():
         for target in row["cases"]:
-            targets.setdefault(target_prefix(key) + target, set()).add(AUX.get(key, key))
+            targets.setdefault(target_prefix(key) + target, set()).add(PR_JOBS.get(key, key))
     for k in sorted(removed):
         value, job = previous[k]
         target = k.split("::", 1)[0]
+        if job in SHARDS and target not in targets:
+            wall = "unavailable because a removed target has no PR job"
+            break
         candidates = targets.get(target, {"gateway" if job == "builder" else job})
         if len(candidates) > 1:
             wall = "unavailable because a removed test's target is split across jobs"
@@ -269,7 +284,10 @@ def history(base, groups, folder):
     old = load_groups(folder / "timing-workspace", ("builder", "docs", *SHARDS))
     for key in ("arm", "examples"):
         old.update(load_groups(folder / ("timing-" + key), (key,)))
-    _, attempts = execution(("builder", *SHARDS, "arm", "examples"), jobs_for(run, folder), run)
+    records = jobs_for(run, folder)
+    examples = "examples" if any(r["name"] == NAMES["examples"] for r in records) else "package"
+    _, attempts, _ = execution(("builder", *SHARDS, "arm", examples), records, run)
+    attempts["package"] = attempts[examples]
     previous = measurements(old, run, base, attempts)
     for key, row in old.items():
         current = groups[key if key in AUX or key == "docs" else "gateway"]
@@ -316,17 +334,19 @@ def main():
         return
     summary(service(run, records, datetime.now(timezone.utc).timestamp()))
     try:
-        times, attempts = execution(jobs, records, run)
+        times, attempts, finishes = execution(jobs, records, run)
     except DATA_ERRORS as error:
         gap("Longest execution path and test timings", error)
         return
     cost, path = longest(jobs, times)
     summary(f"Longest execution path {cost:g}s · {' → '.join(path)}")
+    if event == "pull_request":
+        joined_jobs(times, finishes)
     if "test" not in jobs:
         summary("No Rust tests selected. Added, removed, changed and estimated test wall time are not applicable.")
         return
     try:
-        groups = load_groups(snapshot / "timings", (*GROUPS, *SHARDS, *AUX), UNMATCHED)
+        groups = load_groups(snapshot / "timings", (*GROUPS, *SHARDS, *PR_JOBS), UNMATCHED)
         cases = measurements(groups, run, revision, attempts)
     except DATA_ERRORS as error:
         gap("Test timings", error)

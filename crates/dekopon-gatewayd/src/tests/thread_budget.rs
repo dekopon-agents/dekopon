@@ -168,7 +168,7 @@ async fn a_panicking_job_returns_its_thread_permit_and_its_owner_observes_panick
         )
         .unwrap();
     let result = thread
-        .spawn(Work::Job, move || {
+        .spawn(Work::Job(tracing::Span::none()), move || {
             let _run = run;
             panic!("job thread panicked");
         })
@@ -201,7 +201,12 @@ async fn shutdown_joins_admitted_threads_even_after_their_callers_are_cancelled(
     let owner = Owner::new(4);
     let completed = Arc::new(AtomicUsize::new(0));
     let mut releases = Vec::new();
-    for work in [Work::Turn, Work::Job, Work::Tick, Work::Memory] {
+    for work in [
+        Work::Turn,
+        Work::Job(tracing::Span::none()),
+        Work::Tick,
+        Work::Memory,
+    ] {
         let (release, released) = std::sync::mpsc::sync_channel(1);
         let (entered, running) = tokio::sync::oneshot::channel();
         let completed = Arc::clone(&completed);

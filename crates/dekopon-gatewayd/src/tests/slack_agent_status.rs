@@ -126,18 +126,55 @@ async fn listing_memories_before_a_declined_follow_keeps_native_slack_quiet() {
 }
 
 #[tokio::test]
-async fn slack_agent_follows_open_native_stop_on_capability_work_without_a_progress_grant() {
+async fn reading_team_keys_before_a_declined_follow_keeps_native_slack_quiet() {
     for kind in [
         ConversationKind::GroupDirectMessage,
         ConversationKind::Thread,
     ] {
         let directory = temporary();
-        let (broker, reached, release) = parked_broker(
+        let (broker, _fixture) = memory::team_notes(
             directory.path(),
-            vec![probe_listing(), upper_proposal("hi")],
-            ResponseEnvelope::invocation(record_success(), vec![], vec![], vec![]),
-        )
-        .await;
+            "CREATE TABLE agent_fact(key TEXT, updated TEXT);
+             INSERT INTO agent_fact VALUES ('garden-plan','2026-03-04');",
+        );
+        let model = InterruptibleModel::new([decline_reply()]);
+        let http = spawn_http_mock(|_, _| json!({"ok":true}));
+        let session = start_native_follow(kind, broker, Arc::clone(&model), &http);
+        model.wait_until_entered().await;
+        let prompt = model.prompt(0).pop().unwrap().1;
+        assert!(prompt.contains("- garden-plan (2026-03-04)"));
+        let before_decline = http.calls();
+        model.release();
+        session.await.unwrap();
+        assert!(before_decline.is_empty(), "{kind:?}: {before_decline:?}");
+        assert!(http.calls().is_empty(), "{kind:?}: {:?}", http.calls());
+    }
+}
+
+#[tokio::test]
+async fn slack_agent_follows_open_native_stop_on_capability_work_without_a_progress_grant() {
+    for (kind, slow_lookup) in [
+        (ConversationKind::GroupDirectMessage, false),
+        (ConversationKind::Thread, false),
+        (ConversationKind::Thread, true),
+    ] {
+        let directory = temporary();
+        let hold = Arc::new(HeldRun::default());
+        let mut responses = if slow_lookup {
+            vec![
+                plain_response(ResponseEnvelope::capabilities(
+                    vec![capability("turso.team-exec"), capability("cli-probe.upper")],
+                    vec!["turso".into(), "probe".into()],
+                    BTreeMap::new(),
+                )),
+                plain_response(rendered(r#"{"results":[{"rows":[[0]]}]}"#, "", 0)),
+            ]
+        } else {
+            vec![plain_response(probe_listing())]
+        };
+        responses.push(plain_response(upper_proposal("hi")));
+        let (broker, mut observed) =
+            scripted_broker(directory.path(), responses, &[], Some(Arc::clone(&hold))).await;
         let model = InterruptibleModel::at_request(
             [script_call("probe upper --text hi"), answer("done")],
             2,
@@ -152,17 +189,38 @@ async fn slack_agent_follows_open_native_stop_on_capability_work_without_a_progr
             json!({"ok":true, "channel":"DEV", "ts":"1700000000.000002"})
         });
         let session = start_native_follow(kind, broker, Arc::clone(&model), &http);
-        tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        tokio::time::timeout(Duration::from_secs(10), hold.reached.notified())
             .await
             .expect("the first command reached the broker");
-        step_clock(FOLLOW_ACTIVITY_DELAY).await;
-        let opened = tokio::time::timeout(Duration::from_secs(4), working.notified()).await;
-        let before_reply = http.calls();
-        release.notify_one();
+        let grace = Duration::from_millis(100);
+        let deadline = Duration::from_secs(4);
+        step_clock(FOLLOW_ACTIVITY_DELAY + grace).await;
+        let wait = if slow_lookup { grace } else { deadline };
+        let opened = tokio::time::timeout(wait, working.notified()).await;
+        let during_command = http.calls();
+        let requests = model.requests();
+        hold.release.notify_one();
         model.wait_until_entered().await;
+        if slow_lookup && opened.is_err() {
+            tokio::time::timeout(deadline, working.notified())
+                .await
+                .expect("Working after the model invokes the probe");
+        }
+        let before_reply = http.calls();
         model.release();
         session.await.unwrap();
-        opened.expect("Working while the first command is still running");
+        if slow_lookup {
+            assert_eq!(requests, 0);
+            assert!(during_command.is_empty(), "{during_command:?}");
+            assert!(model.prompt(0).last().unwrap().1.contains("None yet."));
+        } else {
+            opened.expect("Working while the first command is still running");
+            assert_eq!(during_command, before_reply);
+        }
+        let last = std::iter::from_fn(|| observed.try_recv().ok())
+            .last()
+            .unwrap();
+        assert!(matches!(last.request, BrokerRequest::Run { word, .. } if word == "probe"));
         let calls = http.calls();
         assert_eq!(calls.len(), 3, "{kind:?}: {calls:?}");
         assert_eq!(before_reply, calls[..1]);

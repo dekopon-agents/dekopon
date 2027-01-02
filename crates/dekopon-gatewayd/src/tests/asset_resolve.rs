@@ -964,10 +964,8 @@ async fn inventory_accounting_matches_the_fitted_note_and_distinct_uses() {
     );
     let gate = Gate::open(b"aaa");
     let session = session(&store, &access, &gate);
-    let registered = Registered {
-        inventory: store.inventory(&access),
-        arrived: vec![second],
-    };
+    let mut registered = store.assets_for_access(&access, Vec::new(), Instant::now());
+    registered.arrived = vec![second];
     let note = reference_note(&registered, NativeInputs::ALL, TextReader::AssetCat, 16384);
     session.inventory.lock().note(&note, &registered);
     tokio::task::spawn_blocking(move || {

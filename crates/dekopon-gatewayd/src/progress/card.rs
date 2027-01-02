@@ -6,7 +6,7 @@ use super::{
 use crate::transport::{
     MessageRef, ProgressMessage as _,
     slack::{
-        SlackReplier, WorkingCard,
+        PlanBlockId, SlackReplier, WorkingCard,
         card::{Phase, Steps},
         plan::Plan,
     },
@@ -20,12 +20,13 @@ const LAST_POSTS: Duration = Duration::from_secs(90);
 enum List {
     Hidden,
     Checklist(watch::Receiver<Option<Plan>>),
-    Cards(watch::Receiver<Steps>),
+    Card(watch::Receiver<Steps>),
 }
 
 pub(super) struct Posted {
     list: List,
-    messages: Vec<(MessageRef, ProgressText)>,
+    block_id: Option<PlanBlockId>,
+    message: Option<(MessageRef, ProgressText)>,
     working: Option<WorkingCard>,
     pace: Pace,
     retry: Option<Instant>,
@@ -36,13 +37,14 @@ pub(super) struct Posted {
 impl Posted {
     pub fn new(notes: &Notes) -> Self {
         let (list, primitive) = match notes {
-            Notes::Card(steps) => (List::Cards(steps.subscribe()), "card"),
+            Notes::Card(steps) => (List::Card(steps.subscribe()), "card"),
             Notes::Plan(plan) => (List::Checklist(plan.subscribe()), "progress"),
             Notes::Hidden | Notes::Line => (List::Hidden, "progress"),
         };
         Self {
             list,
-            messages: Vec::new(),
+            block_id: None,
+            message: None,
             working: None,
             pace: Pace::new(primitive),
             retry: None,
@@ -55,27 +57,23 @@ impl Posted {
         matches!(self.list, List::Checklist(_))
     }
     pub fn visible(&self) -> bool {
-        !self.messages.is_empty()
+        self.message.is_some()
     }
     pub fn showing_card(&self) -> bool {
         self.working.is_some() && self.visible()
     }
     pub fn pending(&self) -> bool {
-        if self.pace.given_up() {
+        if self.pace.given_up() || self.visible() {
             return false;
         }
         match &self.list {
-            List::Cards(steps) => steps.borrow().cards() > self.messages.len(),
-            List::Checklist(plan) => {
-                self.messages.is_empty()
-                    && plan.borrow().is_some()
-                    && (self.dirty || self.held.is_some())
-            }
+            List::Card(steps) => steps.borrow().ready(),
+            List::Checklist(plan) => plan.borrow().is_some() && (self.dirty || self.held.is_some()),
             List::Hidden => false,
         }
     }
     pub fn retrying(&mut self, until: Option<Instant>) {
-        self.dirty |= self.retry != until && matches!(self.list, List::Cards(_));
+        self.dirty |= self.retry != until && matches!(self.list, List::Card(_));
         self.retry = until;
     }
     pub fn next(&self, chat: &Chat) -> Option<Instant> {
@@ -93,18 +91,14 @@ impl Posted {
                 }
                 chat.inputs.driver.progress()?.limits().min_edit_interval
             }
-            List::Cards(steps) => {
-                let steps = steps.borrow();
-                if steps.cards() == 0 && self.messages.is_empty() {
-                    return None;
+            List::Card(steps) => {
+                if !self.visible() {
+                    return steps.borrow().ready().then(Instant::now);
                 }
                 let every = self
                     .working
                     .as_ref()
                     .map_or(Duration::ZERO, WorkingCard::pace);
-                if self.messages.is_empty() {
-                    return Some(Instant::now());
-                }
                 if self.dirty {
                     every
                 } else {
@@ -118,7 +112,7 @@ impl Posted {
         let changed = match &mut self.list {
             List::Hidden => std::future::pending().await,
             List::Checklist(plan) => plan.changed().await,
-            List::Cards(steps) => steps.changed().await,
+            List::Card(steps) => steps.changed().await,
         };
         match changed {
             Ok(()) => self.dirty = true,
@@ -126,21 +120,19 @@ impl Posted {
         }
     }
     fn text(
-        &self,
+        &mut self,
         slack: &SlackReplier,
-        index: usize,
         phase: Phase,
         elapsed: Duration,
     ) -> Option<ProgressText> {
-        let block_id = || match self.messages.get(index).map(|(_, shown)| shown) {
-            Some(ProgressText::Plan { block_id, .. } | ProgressText::Card { block_id, .. }) => {
-                *block_id
-            }
-            Some(ProgressText::Line(_)) | None => slack.next_plan_block_id(),
+        let mut block_id = || {
+            *self
+                .block_id
+                .get_or_insert_with(|| slack.next_plan_block_id())
         };
         match &self.list {
             List::Hidden => None,
-            List::Checklist(plan) if index == 0 => {
+            List::Checklist(plan) => {
                 let mut plan = plan.borrow().clone()?;
                 match phase {
                     Phase::Finished => {
@@ -156,13 +148,12 @@ impl Posted {
                     plan,
                 })
             }
-            List::Checklist(_) => None,
-            List::Cards(steps) => {
+            List::Card(steps) => {
                 let steps = steps.borrow();
-                if index >= steps.cards().max(self.messages.len()) {
+                if self.message.is_none() && !steps.ready() {
                     return None;
                 }
-                let card = steps.card(index, phase);
+                let card = steps.card(phase);
                 Some(ProgressText::Card {
                     block_id: block_id(),
                     title: card.title(elapsed),
@@ -171,19 +162,19 @@ impl Posted {
             }
         }
     }
-    async fn write(&mut self, chat: &Chat, index: usize, text: ProgressText, phase: Phase) {
+    async fn write(&mut self, chat: &Chat, text: ProgressText, phase: Phase) {
         let i = &chat.inputs;
         let (Some(slack), Some(target)) = (i.driver.slack(), &i.target) else {
             return;
         };
-        let creating = index == self.messages.len();
-        let card = matches!(self.list, List::Cards(_));
+        let creating = !self.visible();
+        let card = matches!(self.list, List::Card(_));
         if card {
             self.working.get_or_insert_with(|| slack.working_card());
             self.draws += 1;
         }
         let call = async {
-            if let Some((message, _)) = self.messages.get(index) {
+            if let Some((message, _)) = self.message.as_ref() {
                 match phase {
                     Phase::Working | Phase::Retrying(_) => slack.edit(message, &text).await?,
                     Phase::Stopped | Phase::Interrupted | Phase::Finished => {
@@ -224,9 +215,9 @@ impl Posted {
             self.draws += 1
         }
         match result {
-            Ok(Some(message)) => self.messages.push((message, text)),
+            Ok(Some(message)) => self.message = Some((message, text)),
             Ok(None) => {
-                if let Some((_, shown)) = self.messages.get_mut(index) {
+                if let Some((_, shown)) = &mut self.message {
                     *shown = text;
                 }
             }
@@ -243,22 +234,15 @@ impl Posted {
         self.dirty = false;
         self.held = None;
         let phase = self.retry.map_or(Phase::Working, Phase::Retrying);
-        let last = self.messages.len().saturating_sub(1);
-        for index in last..=self.messages.len() {
-            let Some(text) = self.text(slack, index, phase, elapsed) else {
-                break;
-            };
+        if let Some(text) = self.text(slack, phase, elapsed) {
             if self
-                .messages
-                .get(index)
+                .message
+                .as_ref()
                 .is_some_and(|(_, shown)| shown == &text)
             {
                 self.pace.written_now();
-                continue;
-            }
-            self.write(chat, index, text, phase).await;
-            if self.held.is_some() || self.pace.given_up() {
-                break;
+            } else {
+                self.write(chat, text, phase).await;
             }
         }
         self.dirty = self.pending();
@@ -270,21 +254,17 @@ impl Posted {
         if chat.inputs.target.is_none() {
             return;
         }
-        let count = match &self.list {
+        match &self.list {
             List::Hidden => return,
             List::Checklist(_)
                 if !self.visible()
                     && self.held.is_some()
-                    && matches!(ending, Some(Phase::Finished)) =>
-            {
-                1
-            }
+                    && matches!(ending, Some(Phase::Finished)) => {}
             List::Checklist(_) => {
-                let Some((message, _)) = self.messages.first() else {
+                let Some(text) = self.text(slack, ending.unwrap_or(Phase::Stopped), elapsed) else {
                     return;
                 };
-                let Some(text) = self.text(slack, 0, ending.unwrap_or(Phase::Stopped), elapsed)
-                else {
+                let Some((message, _)) = &self.message else {
                     return;
                 };
                 if matches!(&text, ProgressText::Plan { plan, .. } if plan.is_complete()) {
@@ -303,10 +283,10 @@ impl Posted {
                 }
                 return;
             }
-            List::Cards(steps) => steps.borrow().cards().max(self.messages.len()),
+            List::Card(_) => {}
         };
         let Some(phase) = ending else {
-            for (message, _) in &self.messages {
+            if let Some((message, _)) = &self.message {
                 let result = super::chat::bounded(slack.delete(message)).await;
                 let category = result.as_ref().err().map(CallFailure::category);
                 super::trace::rendered(None, "card", None, "removed", category);
@@ -314,40 +294,35 @@ impl Posted {
             return;
         };
         let until = Instant::now() + LAST_POSTS;
-        for index in self.messages.len().saturating_sub(1)..count {
-            loop {
-                let Some(text) = self.text(slack, index, phase, elapsed) else {
-                    return;
-                };
-                if let Some((_, shown)) = self.messages.get(index) {
-                    if index + 1 == count || *shown != text {
-                        self.write(chat, index, text, phase).await
-                    }
-                    break;
-                }
-                if self.pace.given_up() || Instant::now() > until {
-                    return;
-                }
-                if let Some(at) = slack.paused_until("chat.postMessage") {
-                    if at > until {
-                        super::trace::rendered(
-                            None,
-                            self.pace.primitive,
-                            None,
-                            "ok",
-                            Some("held-too-long"),
-                        );
-                        return;
-                    }
-                    due(Some(at)).await;
-                }
-                self.write(chat, index, text, phase).await;
-                if self.messages.len() > index {
-                    break;
-                }
-                if !self.pace.failed() && slack.paused_until("chat.postMessage").is_none() {
+        loop {
+            let Some(text) = self.text(slack, phase, elapsed) else {
+                return;
+            };
+            if self.visible() {
+                self.write(chat, text, phase).await;
+                return;
+            }
+            if self.pace.given_up() || Instant::now() > until {
+                return;
+            }
+            if let Some(at) = slack.paused_until("chat.postMessage") {
+                if at > until {
+                    super::trace::rendered(
+                        None,
+                        self.pace.primitive,
+                        None,
+                        "ok",
+                        Some("held-too-long"),
+                    );
                     return;
                 }
+                due(Some(at)).await;
+            }
+            self.write(chat, text, phase).await;
+            if self.visible()
+                || (!self.pace.failed() && slack.paused_until("chat.postMessage").is_none())
+            {
+                return;
             }
         }
     }

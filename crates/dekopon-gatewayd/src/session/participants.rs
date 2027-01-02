@@ -138,21 +138,7 @@ impl ScriptRuntime for Runtime {
         participant: Option<&str>,
         records: Option<dekopon_process::RecordCommand>,
     ) -> dekopon_shell::ScriptOutcome {
-        let Some(name) = participant else {
-            return self.asker.run_for_model_with_records(
-                script,
-                Arc::clone(&self.tool_output),
-                records,
-            );
-        };
-        let Some(table) = self.table.as_ref() else {
-            tracing::info!(
-                name: "participant.selection.ignored",
-                { tool_call.ignored_arguments = "as",
-                reason = "unmapped-route",
-                detail = "Ignoring participant selection on an unmapped route" },
-                "participant.selection.ignored"
-            );
+        let Some((table, name)) = self.table.as_ref().zip(participant) else {
             return self.asker.run_for_model_with_records(
                 script,
                 Arc::clone(&self.tool_output),

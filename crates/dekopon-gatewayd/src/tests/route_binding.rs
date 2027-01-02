@@ -109,18 +109,23 @@ async fn only_slack_dm_routes_bind_private_thread_models() {
             let folder = format!("/slack/dev/{kind}");
             config["models"]["alternate"]["mount"] = json!(false);
             config["routes"] = json!({(&folder): {"agent":"reviewer", "model":"local-qwen"}});
-            if kind != "channel" {
+            if kind == "channel" {
+                config["routes"]["/slack"] = json!({"menu":["local-qwen"]});
+            } else {
                 config["routes"][&folder]["models"] = json!(["alternate"]);
                 config["routes"][&folder]["menu"] = json!(["alternate"]);
             }
-            RoutingTable::bind(
-                &resolved(root, &config).await,
-                &catalog(true, Some("reasoning")),
-            )
-            .unwrap()
+            let config = resolved(root, &config).await;
+            let table = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+            assert_eq!(
+                config.route_warnings(&table).count(),
+                usize::from(kind == "group")
+            );
+            table
         }
     };
     let shared = table("channel").await;
+    assert!(shared.first_route().thread_models.is_empty());
     assert!(table("group").await.first_route().thread_models.is_empty());
     let private = table("dm").await;
     assert_eq!(private.first_route().model.name(), "local-qwen");
@@ -129,6 +134,52 @@ async fn only_slack_dm_routes_bind_private_thread_models() {
     assert!(private.new_binding("alternate", &shared));
     assert_eq!(private.serving("alternate"), ["dev:reviewer"]);
     assert!(shared.serving("alternate").is_empty());
+}
+
+#[tokio::test]
+async fn unused_menus_warn_only_where_written_and_empty_menus_clear_inherited_choices() {
+    let root = temporary();
+    let mut doc = document(root.path());
+    doc["transports"].as_array_mut().unwrap().push(json!({
+        "name":"chat", "kind":"slackSocketMode", "appTokenEnv":"APP", "botTokenEnv":"BOT"
+    }));
+    let menu = json!({"menu":["local-qwen"]});
+    doc["routes"] = json!({
+        "/": {"agent":"reviewer", "menu":["local-qwen"]},
+        "/slack": menu,
+        "/slack/chat": menu,
+        "/slack/chat/dm": menu,
+        "/slack/chat/dm/inherited": {"id":"uone"},
+        "/slack/chat/dm/cleared": {"id":"utwo", "menu":[]},
+        "/slack/chat/channel": menu,
+        "/slack/chat/group": menu,
+        "/fauxlack/dev": menu,
+        "/fauxlack/dev/dm": {},
+        "/fauxlack/dev/channel": {},
+        "/fauxlack/dev/group": {"menu":[]}
+    });
+    let config = resolved(root.path(), &doc).await;
+    let table = RoutingTable::bind(&config, &catalog(true, Some("reasoning"))).unwrap();
+    let expected = ["/fauxlack/dev", "/slack/chat/group", "/slack/chat/channel"].map(|path| {
+        crate::FolderWarning::Unused {
+            folder: path.parse().unwrap(),
+            key: "menu",
+            because: "only threads in one-to-one Slack DMs offer the model picker",
+        }
+    });
+    assert_eq!(
+        config.route_warnings(&table).cloned().collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(table.routes().count(), 10);
+    for route in table.routes() {
+        let path = route.path.to_string();
+        if ["/slack/chat", "/slack/chat/dm", "/slack/chat/dm/inherited"].contains(&path.as_str()) {
+            assert!(route.thread_models.contains_key("local-qwen"), "{path}");
+        } else {
+            assert!(route.thread_models.is_empty(), "{path}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -302,15 +353,20 @@ fn telegram_mentions_end_at_the_username_boundary() {
     assert_eq!(telegram.strip_mentions(mixed), "@orchard_bot2, ( )!  ?");
 }
 
-#[tokio::test]
-async fn a_silent_chat_does_not_fall_back_to_the_connection_agent() {
-    let root = temporary();
-    let catalog = root.path().join("catalog");
+fn catalog_with_other_agent(root: &Path) -> PathBuf {
+    let catalog = root.join("catalog");
     create_source_dir(&catalog);
     write_source(
         catalog.join("other.yaml"),
         catalog_text(true, Some("reasoning")).replace("name: reviewer", "name: other"),
     );
+    catalog
+}
+
+#[tokio::test]
+async fn a_silent_chat_does_not_fall_back_to_the_connection_agent() {
+    let root = temporary();
+    let catalog = catalog_with_other_agent(root.path());
     let mut doc = document(root.path());
     doc["catalogPath"] = json!(catalog);
     doc["routes"] = json!({"/fauxlack/dev":{"agent":"other"},"/fauxlack/dev/channel/team":{"id":"cteam","agent":"reviewer"}});
@@ -328,6 +384,34 @@ async fn a_silent_chat_does_not_fall_back_to_the_connection_agent() {
             .unwrap();
         assert_eq!(route.path.to_string(), "/fauxlack/dev");
         assert_eq!(route.agent.as_str(), "other");
+    }
+}
+
+#[tokio::test]
+async fn a_new_chat_compares_bindings_with_the_nearest_destination() {
+    let root = temporary();
+    let catalog = catalog_with_other_agent(root.path());
+    let mut doc = document(root.path());
+    doc["catalogPath"] = json!(catalog);
+    doc["sessions"] = json!({"memory":{"path":"journal"}, "assets":{"path":"assets"}});
+    doc["routes"] = json!({"/fauxlack/dev":{"agent":"other"}});
+    let connection = active_routes(&resolved(root.path(), &doc).await);
+    doc["routes"]["/fauxlack/dev/group/team"] = json!({"id":"gteam"});
+    let inherited = active_routes(&resolved(root.path(), &doc).await);
+    assert!(!inherited.new_binding("local-qwen", &connection));
+    assert!(connection.new_binding("local-qwen", &RoutingTable::default()));
+
+    doc["routes"]["/fauxlack/dev/channel"] = json!({"agent":"reviewer"});
+    let before = resolved(root.path(), &doc).await;
+    doc["routes"]["/fauxlack/dev/channel/team"] = json!({"id":"cteam", "agent":"other"});
+    let after = resolved(root.path(), &doc).await;
+    for (enabled, class) in [
+        (true, Some("reasoning")),
+        (true, None),
+        (false, Some("reasoning")),
+    ] {
+        write_source(catalog.join("reviewer.yaml"), catalog_text(enabled, class));
+        assert!(active_routes(&after).new_binding("local-qwen", &active_routes(&before)));
     }
 }
 

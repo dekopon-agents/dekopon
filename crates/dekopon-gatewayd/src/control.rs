@@ -22,10 +22,11 @@ use axum::{
     response::{IntoResponse as _, Response},
     routing::{get, post},
 };
+use dekopon_broker_protocol::ConversationKind;
 use dekopon_broker_protocol::gateway_control::{
     AgentInspection, INSPECT_OPERATION, INSPECT_PATH, LOGS_PATH, MAIL_PATH, MAIL_READ_PATH,
     MAIL_SEND_ACROSS_PATH, MAIL_SEND_PATH, MAIL_WHO_PATH, MESSAGE_PATH, Refusal, RequestBody,
-    SETTINGS_PATH, SUBAGENTS_PATH, VerifiedAssertion, Verifier,
+    SETTINGS_PATH, SUBAGENTS_PATH, Scope, VerifiedAssertion, Verifier,
     jwks::{Location, PublishedKeys, valid_issuer},
 };
 use dekopon_model_proxy::tls::{ListenError, Listener, TlsError, server_only_config};
@@ -35,8 +36,13 @@ use thiserror::Error;
 use tokio::task::JoinSet;
 
 use crate::{
-    calls::LiveCalls, children::Children, gateway::CurrentGeneration, progress::FooterTemplates,
-    session::MailRoom, store::DurableStore,
+    calls::LiveCalls,
+    children::Children,
+    gateway::CurrentGeneration,
+    progress::FooterTemplates,
+    routes::{BoundRoute, RoutingTable},
+    session::MailRoom,
+    store::DurableStore,
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -314,6 +320,26 @@ struct Control {
     children: Arc<Children>,
 }
 
+impl Control {
+    fn route<'a>(&self, routes: &'a RoutingTable, scope: &Scope) -> Option<&'a BoundRoute> {
+        if scope.conversation.kind == ConversationKind::DirectMessage
+            && !scope
+                .conversation
+                .is_canonical_for(scope.transport_kind, &scope.subject)
+        {
+            let call = self.calls.parent(scope)?;
+            return routes.route_for_claim(call.claim.as_ref()?);
+        }
+        routes
+            .find(
+                scope.transport.as_str(),
+                &scope.conversation,
+                &scope.subject,
+            )
+            .filter(|route| route.agent == scope.agent)
+    }
+}
+
 fn text(status: StatusCode, body: String) -> Response {
     (status, [(CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
 }
@@ -408,15 +434,7 @@ async fn inspect(State(state): State<Arc<Control>>, request: Request<Body>) -> R
         Err(status) => return status.into_response(),
     };
     let generation = state.generation.load();
-    let Some(route) = generation
-        .routes
-        .find(
-            scope.transport.as_str(),
-            &scope.conversation,
-            &scope.subject,
-        )
-        .filter(|route| route.agent == scope.agent)
-    else {
+    let Some(route) = state.route(&generation.routes, &scope) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     axum::Json(AgentInspection {

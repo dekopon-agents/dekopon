@@ -24,6 +24,9 @@ SUMMARIZER_BEHAVIOURS = {
     "summarizer-fail": ("fail", {"503"}),
     "summarizer-refuse": ("refuse", {"refused"}),
 }
+ROUTE_NAMES = ("summary", "plain", "none")
+BASELINE_TURNS = range(1, 31)
+BASELINE_ASSERTION = "at least one summary succeeded on the summary route"
 FLOOD_TURNS = range(1, 21)
 FLOOD_MIN_BYTES = 32 * 1024
 FLOOD_ASSERTION = "model received a large tool result on every flood turn"
@@ -32,6 +35,8 @@ FLOOD_ASSERTION = "model received a large tool result on every flood turn"
 def assertion_requirements(meta):
     scenario = meta["scenario"]
     names = ["every turn got a reply"]
+    if scenario == "baseline" and meta["profile"] == "fake":
+        names.append(BASELINE_ASSERTION)
     if scenario == "flood" and meta["profile"] == "fake":
         names.append(FLOOD_ASSERTION)
     if scenario in SUMMARIZER_BEHAVIOURS:
@@ -42,6 +47,22 @@ def assertion_requirements(meta):
     if scenario == "unloadable-journal":
         names += ["exactly one reset record", "clean start"]
     return dict.fromkeys(names, LABELS[scenario] == "required")
+
+
+def check_baseline_turns(turns):
+    expected = {(route, str(n)) for route in ROUTE_NAMES for n in BASELINE_TURNS}
+    observed = collections.Counter((row["conversation"], row["turn"]) for row in turns)
+    problems = []
+    for route, turn in sorted(expected | observed.keys()):
+        count = observed[route, turn]
+        if (route, turn) not in expected:
+            problems.append(f"unexpected {route}-{turn}")
+        elif not count:
+            problems.append(f"missing {route}-{turn}")
+        elif count > 1:
+            problems.append(f"repeated {route}-{turn}")
+    if problems:
+        raise ValueError("invalid baseline latency evidence: " + ", ".join(problems))
 
 
 def summarizer_evidence(meta, turns, summaries):
@@ -299,6 +320,14 @@ def verdicts(meta, turns, replies, chats, summaries, slot_events, resets, ref8):
     lost = [t for t in turns if t["kind"] != "reply"]
     assertion("every turn got a reply", not lost, turns=len(turns), lost=len(lost))
     lines.append(f"- every turn got a reply: {'yes' if not lost else 'NO, ' + str(len(lost)) + ' did not'}")
+    if BASELINE_ASSERTION in requirements:
+        check_baseline_turns(turns)
+        planned = {f"summary-{n}" for n in BASELINE_TURNS}
+        succeeded = sum(1 for call in summaries if call.get("status") == "summary"
+                        and isinstance(call.get("tag"), dict) and call["tag"].get("turn") in planned)
+        assertion(BASELINE_ASSERTION, succeeded > 0, succeeded=succeeded)
+        lines.append(f"- successful summaries on the summary route: {succeeded}" if succeeded else
+                     f"- no successful summary tagged summary-{BASELINE_TURNS[0]} through summary-{BASELINE_TURNS[-1]}")
     if scenario in SUMMARIZER_BEHAVIOURS:
         exercised, numbers = summarizer_evidence(meta, turns, summaries)
         assertion("configured summarizer behavior was exercised", True if exercised == "pass" else None, **numbers)

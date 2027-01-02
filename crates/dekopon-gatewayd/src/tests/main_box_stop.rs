@@ -1139,8 +1139,8 @@ async fn a_main_box_stop_names_a_report_turn_by_job_number_and_command() {
 }
 
 #[tokio::test]
-async fn native_stop_interrupts_immediately_and_progress_waits_only_for_a_durable_job() {
-    for with_job in [true, false] {
+async fn native_stop_interrupts_immediately_and_waits_only_for_durable_work_to_reply() {
+    for (with_turn, with_job) in [(false, false), (false, true), (true, false)] {
         let directory = temporary();
         let (broker, _observed) =
             stub_broker(directory.path(), listings(1, &["cli-probe.upper"])).await;
@@ -1149,6 +1149,9 @@ async fn native_stop_interrupts_immediately_and_progress_waits_only_for_a_durabl
             Arc::into_inner(runner_with(broker, Arc::new(Arc::clone(&model)), 1)).unwrap();
         let store = durable_store(directory.path());
         let folder = crate::session::Folder::new(Some(Arc::clone(&store)));
+        if with_turn {
+            runner.running = Arc::clone(&folder);
+        }
         runner.jobs =
             Arc::new(Jobs::new(1, Arc::clone(&runner.thread_owner)).with_folder(folder, None));
         let runner = Arc::new(runner);
@@ -1158,6 +1161,7 @@ async fn native_stop_interrupts_immediately_and_progress_waits_only_for_a_durabl
         let mut desk = Desk::new(&runner, &routes);
         desk.hear(direct(ALICE, FIRST, FIRST, "build"));
         model.wait_until_entered().await;
+        assert_eq!(store.names("turn-*").len(), usize::from(with_turn));
         while_locked(&store, crate::store::DurableStore::hold_for_test, async {
             desk.dispatcher.press_stop(&CancelRequest {
                 via: CancelVia::NativeStop,
@@ -1168,8 +1172,10 @@ async fn native_stop_interrupts_immediately_and_progress_waits_only_for_a_durabl
             })
             .await;
             if let Some(job) = &job {
-                tokio::task::yield_now().await;
                 assert!(job.signal.is_cancelled());
+            }
+            if with_turn || with_job {
+                tokio::task::yield_now().await;
                 assert!(desk.driver.said().is_empty());
             } else {
                 until(TIMEOUT, || !desk.driver.said().is_empty()).await;

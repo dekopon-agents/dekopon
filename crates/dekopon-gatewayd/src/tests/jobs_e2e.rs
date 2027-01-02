@@ -265,10 +265,11 @@ pub(super) fn job_triggers(
     triggers
 }
 
-#[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn a_job_ends_its_nested_invoke_at_tree_deadline() {
-    let directory = temporary();
-    let (broker, parked, server) = parked_nested_broker(directory.path()).await;
+async fn launch_parked_job(
+    broker: ResolvedBroker,
+    parked: tokio::sync::oneshot::Receiver<()>,
+    dispatch: tracing::Dispatch,
+) -> (Arc<Jobs>, JobOwner) {
     let jobs = Arc::new(Jobs::new(2, crate::threads::Owner::new(16)));
     let inbound = message("deadline");
     let owner = JobOwner::of(&inbound);
@@ -281,14 +282,29 @@ async fn a_job_ends_its_nested_invoke_at_tree_deadline() {
     dekopon_test_support::supply_worker();
     let threads = dekopon_process::ShellThreads::new(16, tokio::runtime::Handle::current());
     tokio::task::spawn_blocking(move || {
-        dekopon_shell::Interpreter::new(limits, threads)
-            .run("probe upper &", &ProbeInvoker(context))
+        tracing::dispatcher::with_default(&dispatch, || {
+            dekopon_shell::Interpreter::new(limits, threads)
+                .run("probe upper &", &ProbeInvoker(context))
+        })
     })
     .await
     .expect("job launched");
     parked
         .await
         .expect("the job reached its nested child Invoke");
+    (jobs, owner)
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_job_ends_its_nested_invoke_at_tree_deadline() {
+    let directory = temporary();
+    let (broker, parked, server) = parked_nested_broker(directory.path()).await;
+    let (jobs, owner) = launch_parked_job(
+        broker,
+        parked,
+        tracing::dispatcher::get_default(Clone::clone),
+    )
+    .await;
     let start = tokio::time::Instant::now();
     tokio::time::advance(Duration::from_secs(30)).await;
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -308,6 +324,52 @@ async fn a_job_ends_its_nested_invoke_at_tree_deadline() {
         .expect("broker released")
         .expect("broker completed");
     jobs.thread_owner.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_script_exports_its_start_event_while_its_job_is_still_running() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::prelude::*;
+
+    let (provider, exported) = exporting_provider();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("job-trace-test"))),
+    );
+    let directory = temporary();
+    let (broker, parked, server) = parked_nested_broker(directory.path()).await;
+    let (jobs, owner) = launch_parked_job(broker, parked, dispatch).await;
+    provider.force_flush().unwrap();
+    let early = exported.0.lock().clone();
+    assert!(running(&jobs.list(&owner)));
+    assert!(!early.iter().any(|span| span.name == "gateway.job"));
+    let starter = early
+        .iter()
+        .find(|span| {
+            span.name == "shell.script"
+                && span.events.iter().any(|event| event.name == "job.started")
+        })
+        .expect("shell.script exports job.started while the nested call is parked");
+    let job_trace = event_field(starter, "job.started", "job.trace_id");
+
+    tokio::time::advance(Duration::from_secs(30)).await;
+    jobs.thread_owner.drain().await;
+    server.await.expect("broker completed");
+    provider.force_flush().unwrap();
+    provider.shutdown().unwrap();
+    let spans = exported.0.lock();
+    let mut starters = spans
+        .iter()
+        .filter(|span| span.span_context == starter.span_context);
+    assert_eq!(starters.next().unwrap().end_time, starter.end_time);
+    assert!(starters.next().is_none());
+    let job = spans
+        .iter()
+        .find(|span| {
+            span.name == "gateway.job" && span.span_context.trace_id().to_string() == job_trace
+        })
+        .expect("the announced job finished");
+    assert!(starter.end_time < job.end_time);
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]

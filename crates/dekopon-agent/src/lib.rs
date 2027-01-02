@@ -156,18 +156,9 @@ impl<I: CapabilityInvoker> ScriptRuntime for ShellRuntime<I> {
     fn run_script_with_records(
         &self,
         script: &str,
-        participant: Option<&str>,
+        _participant: Option<&str>,
         records: Option<dekopon_process::RecordCommand>,
     ) -> ScriptOutcome {
-        if participant.is_some() {
-            tracing::info!(
-                name: "participant.selection.ignored",
-                { tool_call.ignored_arguments = "as",
-                reason = "unmapped-route",
-                detail = "Ignoring participant selection on an unmapped route" },
-                "participant.selection.ignored"
-            );
-        }
         self.execute(script, None, records)
     }
 

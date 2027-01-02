@@ -1079,7 +1079,7 @@ impl Jobs {
         ids: &[JobId],
         keep_waiting: &dyn Fn() -> bool,
     ) -> Vec<Result<JobWait, JobRefusal>> {
-        self.wait_in(owner, ids, keep_waiting, &Recording::None)
+        self.wait_in(owner, ids, keep_waiting, None)
     }
 
     fn wait_in(
@@ -1087,8 +1087,9 @@ impl Jobs {
         owner: &JobOwner,
         ids: &[JobId],
         keep_waiting: &dyn Fn() -> bool,
-        recording: &Recording,
+        context: Option<&JobContext>,
     ) -> Vec<Result<JobWait, JobRefusal>> {
+        let recording = context.map_or(&Recording::None, |ctx| &ctx.recording);
         let mut answers = Vec::with_capacity(ids.len());
         let mut held = Vec::with_capacity(ids.len());
         let mut table = self.table.lock();
@@ -1125,7 +1126,7 @@ impl Jobs {
                 }
                 match waiters.table.owned(owner, id) {
                     Ok(row) => match &row.state {
-                        RowState::Finished { result, .. } => {
+                        RowState::Finished { result, scope, .. } => {
                             if row.report != Report::WithTurn
                                 && let Some(file) = row.file.take()
                             {
@@ -1137,7 +1138,7 @@ impl Jobs {
                                     row.report = Report::NotOwed;
                                 }
                             }
-                            *answer = Some(Ok(JobWait::Exited(Arc::clone(result))));
+                            *answer = Some(Ok((Arc::clone(result), scope.clone())));
                         }
                         RowState::Running { .. } => pending = true,
                     },
@@ -1166,7 +1167,17 @@ impl Jobs {
         self.collected(&collected);
         answers
             .into_iter()
-            .map(|answer| answer.unwrap_or(Ok(JobWait::Interrupted)))
+            .zip(ids)
+            .map(|(answer, &id)| match answer {
+                None => Ok(JobWait::Interrupted),
+                Some(Err(error)) => Err(error),
+                Some(Ok((result, scope))) => {
+                    if let Some(context) = context {
+                        context.waited(id, &result, scope.as_deref());
+                    }
+                    Ok(JobWait::Exited(result))
+                }
+            })
             .collect()
     }
 
@@ -2152,6 +2163,7 @@ enum Recording {
 }
 
 struct Helper {
+    files: dekopon_process::JobArtifacts,
     claim: dekopon_broker_protocol::Attestation,
     stop: CancelSignal,
     notes: Arc<Mutex<dekopon_agent::prompt::ScriptNotes>>,
@@ -2331,6 +2343,7 @@ impl JobContext {
         broker: ResolvedBroker,
         calls: TurnCalls,
         stop: CancelSignal,
+        files: dekopon_process::JobArtifacts,
     ) -> Option<Self> {
         let route = &parent.origin.route;
         let mut claim = parent.claim.clone()?;
@@ -2350,6 +2363,7 @@ impl JobContext {
         };
         context.origin = Origin::Turn(scope.trigger);
         context.helper = Some(Arc::new(Helper {
+            files,
             claim,
             stop,
             notes: Arc::clone(&calls.notes),
@@ -2363,6 +2377,23 @@ impl JobContext {
         match self.origin {
             Origin::Turn(trigger) | Origin::Tree(trigger) => trigger,
         }
+    }
+
+    pub(crate) fn bind_worker(self, mut leg: BrokerLeg) -> BrokerLeg {
+        if let Some(assets) = &self.assets {
+            let registrar = Arc::<SessionAssets>::clone(assets);
+            let transport = self.owner.transport.clone();
+            let slot = match &self.helper {
+                Some(helper) => {
+                    ReplyAttachments::for_helper(registrar, transport, helper.files.clone())
+                }
+                None => ReplyAttachments::new(AttachmentLimit::NONE, registrar, transport),
+            };
+            leg = leg
+                .with_provider_attachments(Arc::new(slot))
+                .with_chat_asset_inputs(ChatAssetInputs::new(Arc::<SessionAssets>::clone(assets)));
+        }
+        self.bind(leg)
     }
 
     fn connect(&self, signal: CancelSignal, identifiers: IdSequence) -> Option<BrokerLeg> {
@@ -2410,7 +2441,7 @@ impl JobContext {
             ..self.clone()
         };
         Some(
-            nested.bind(
+            nested.bind_worker(
                 leg.with_identifiers(identifiers)
                     .with_role(dekopon_agent::AgentRole::Job)
                     .with_cancel_signal(signal)
@@ -2433,6 +2464,20 @@ impl JobContext {
                 tree
             }
             Origin::Tree(_) => seed.tree().clone(),
+        }
+    }
+
+    fn waited(&self, id: JobId, result: &JobResult, scope: Option<&AssetAccess>) {
+        if let Some((calls, _)) = &self.calls {
+            calls.notes.lock().runs.collect(&result.subagents);
+            if !result.subagents.is_empty()
+                && let Origin::Turn(_) = self.origin
+                && self.helper.is_none()
+                && let (Some(reader), Some(source)) = (&self.assets, scope)
+            {
+                let note = crate::children::file_notes(reader, source, &result.assets);
+                calls.notes.lock().job_files.insert(id, note);
+            }
         }
     }
 
@@ -2465,19 +2510,9 @@ impl JobContext {
         if tree.is_cancelled() {
             return Ended::abandoned("[gateway: the job was cancelled before it started]");
         }
-        let Some(mut leg) = self.connect(signal, identifiers) else {
+        let Some(leg) = self.connect(signal, identifiers) else {
             return Ended::abandoned("[gateway: the broker could not be reached to run the job]");
         };
-        if let Some(assets) = &self.assets {
-            let slot = Arc::new(ReplyAttachments::new(
-                AttachmentLimit::NONE,
-                Arc::<SessionAssets>::clone(assets),
-                self.owner.transport.clone(),
-            ));
-            leg = leg
-                .with_provider_attachments(slot)
-                .with_chat_asset_inputs(ChatAssetInputs::new(Arc::<SessionAssets>::clone(assets)));
-        }
         let mut outcome = seed.run(&leg, &tree);
         if let Some(helper) = &self.helper {
             helper
@@ -2626,6 +2661,7 @@ impl JobControl for JobContext {
         if let Some((calls, _)) = &mut context.calls {
             calls.freeze_for_job(id, Arc::clone(&run.tally));
         }
+        let work = crate::threads::Work::Job(run.span.clone());
         let started = Started {
             context,
             run,
@@ -2634,7 +2670,7 @@ impl JobControl for JobContext {
             signal,
         };
         let _runtime = self.runtime.enter();
-        match thread.spawn(crate::threads::Work::Job, move || started.run()) {
+        match thread.spawn(work, move || started.run()) {
             Ok(result) => drop(result),
             Err(error) => dekopon_core::error_event!(
                 event: "gateway_job_thread_failed",
@@ -2763,17 +2799,8 @@ impl JobControl for JobContext {
         {
             calls.live.histories.wait_for_jobs(parent, ids);
         }
-        let results = self
-            .jobs
-            .wait_in(&self.owner, ids, keep_waiting, &self.recording);
-        if let Some((calls, _)) = &self.calls {
-            for result in &results {
-                if let Ok(JobWait::Exited(result)) = result {
-                    calls.notes.lock().runs.collect(&result.subagents);
-                }
-            }
-        }
-        results
+        self.jobs
+            .wait_in(&self.owner, ids, keep_waiting, Some(self))
     }
 
     fn result(&self, id: JobId) -> Result<JobRead, JobRefusal> {

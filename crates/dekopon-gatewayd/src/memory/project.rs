@@ -243,6 +243,7 @@ fn envelope_text(head: &Head, rung: Rung) -> String {
 struct Native {
     quote_words: std::collections::BTreeMap<usize, u64>,
     receipts: std::collections::BTreeMap<u64, String>,
+    script_offsets: std::collections::BTreeSet<u64>,
     messages: Vec<ModelMessage>,
     bytes: u64,
     opaque_dropped: u32,
@@ -293,11 +294,17 @@ fn script_ending<'a>(original: &'a str, suffix: &str, room: usize) -> Option<(&'
     Some((body, ending))
 }
 
-fn cut_result(strategy: &Strategy, original: &str, suffix: &str, room: usize) -> String {
+fn cut_result(
+    strategy: &Strategy,
+    original: &str,
+    script_suffix: Option<&str>,
+    room: usize,
+) -> String {
     if original.len() <= room {
         return original.to_owned();
     }
-    let ending = script_ending(original, suffix, room - RESULT_CUT.len());
+    let ending =
+        script_suffix.and_then(|suffix| script_ending(original, suffix, room - RESULT_CUT.len()));
     if ending.is_none() && marks_cuts(strategy) {
         let shown = dekopon_shell::context_slice(strategy, original, room);
         if !original.contains(&shown) {
@@ -380,7 +387,7 @@ impl Native {
             let shown = cut_result(
                 strategy,
                 &original,
-                suffix,
+                self.script_offsets.contains(&offset).then_some(suffix),
                 usize::try_from(room).unwrap_or(usize::MAX),
             );
             let saved = cost.saturating_sub(shown.len() as u64);
@@ -402,6 +409,16 @@ struct Step {
 }
 
 impl Step {
+    fn exchange(&mut self, id: String, name: String, arguments: Text, text: Text) {
+        let id: dekopon_model::model::ToolCallId = id.into();
+        self.calls.push(ReplayCall {
+            id: id.clone(),
+            name,
+            arguments,
+        });
+        self.results.push(ReplayMessage::Tool { id, text });
+    }
+
     fn flush(&mut self, out: &mut Vec<ModelMessage>, model: &ModelKey) {
         let step = std::mem::take(self);
         let message = ReplayMessage::Assistant {
@@ -529,6 +546,7 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
     let mut out = Vec::new();
     let mut step = Step::default();
     let mut receipts = std::collections::BTreeMap::new();
+    let mut script_offsets = std::collections::BTreeSet::new();
     let mut quote_words = std::collections::BTreeMap::new();
     let mut bytes = 0_u64;
     let mut opaque_dropped = 0;
@@ -602,6 +620,7 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
             | Field::Result { .. } => {
                 let mut id = None;
                 let mut name = None;
+                let mut tool = NamedTool::Rejected;
                 let mut arguments = None;
                 let mut result = None;
                 for span in group {
@@ -610,12 +629,11 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
                         Field::CallId => id = Some(whole(file, offset, span.len)?),
                         Field::RejectedTool => name = Some(whole(file, offset, span.len)?),
                         Field::Arguments {
-                            tool,
+                            tool: named,
                             original_bytes,
                         } => {
-                            if name.is_none() {
-                                name = Some(tool.name().to_owned());
-                            }
+                            tool = *named;
+                            name.get_or_insert_with(|| tool.name().to_owned());
                             arguments = Some(if is_object(file, offset, span.len)? {
                                 bytes = bytes.saturating_add(span.len);
                                 slice(file, head, span.rel_offset, span.len)?
@@ -628,6 +646,9 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
                         Field::Result {
                             receipt, outcome, ..
                         } => {
+                            if let NamedTool::Bash = tool {
+                                script_offsets.insert(offset);
+                            }
                             if let (Some(receipt), dekopon_agent::memory::Outcome::Exit(code)) =
                                 (receipt, outcome)
                             {
@@ -653,19 +674,14 @@ fn native(input: &ProjectionInput<'_>, head: &Head) -> Result<Native, JournalErr
                 else {
                     return Err(JournalError::DAMAGED);
                 };
-                let id: dekopon_model::model::ToolCallId = id.into();
-                step.calls.push(ReplayCall {
-                    id: id.clone(),
-                    name,
-                    arguments,
-                });
-                step.results.push(ReplayMessage::Tool { id, text });
+                step.exchange(id, name, arguments, text);
             }
         }
     }
     step.flush(&mut out, model);
     Ok(Native {
         receipts,
+        script_offsets,
         quote_words,
         messages: out,
         bytes,

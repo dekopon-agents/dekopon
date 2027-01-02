@@ -601,6 +601,78 @@ async fn mounting_only_for_helpers_checks_credentials_and_probes_the_new_binding
 }
 
 #[tokio::test]
+async fn a_new_chat_probes_only_new_mounts_and_promotions_on_check_and_reload() {
+    let vendor = spawn_fake_vendor();
+    let environment = crate::probe::Vendor {
+        openrouter_endpoint: Some(vendor.endpoint.clone()),
+        environment: |variable| (variable == "PATH").then(|| PROBE_KEY.into()),
+    };
+    let root = catalog_root();
+    let mut doc = document(root.path());
+    let model = |name| {
+        let mut model = openrouter_model(name, 5_000);
+        model["apiKeyEnv"] = json!("PATH");
+        model
+    };
+    doc["models"] = json!({
+        "first": model("vendor/first"),
+        "helper": model("vendor/refused"),
+        "third": model("vendor/third")
+    });
+    doc["models"]["third"]["mount"] = json!(false);
+    doc["routes"]["/fauxlack/dev/dm"]["model"] = json!("first");
+    let path = write_config(root.path(), &doc);
+    let baseline = root.path().join("baseline.json");
+    fs::copy(&path, &baseline).unwrap();
+    let scope = crate::ProbeScope::ChangedFrom(baseline);
+    let active = config::load(&path, crate::current_uid()).await.unwrap();
+    let routes = active_routes(&active);
+    let sources = gateway_sources(&active).await;
+
+    for (child, expected) in [
+        (json!({"id":"43"}), None),
+        (json!({"id":"43","models":["third"]}), Some("vendor/third")),
+        (json!({"id":"43","model":"helper"}), Some("vendor/refused")),
+    ] {
+        doc["routes"]["/fauxlack/dev/dm/sibling"] = child;
+        write_config(root.path(), &doc);
+        for (mode, probe, previous) in [
+            (config::LoadMode::Check, &scope, None),
+            (
+                config::LoadMode::Boot,
+                &crate::ProbeScope::Every,
+                Some((&active, &sources, &routes)),
+            ),
+        ] {
+            let (candidate, report) = crate::load_candidate_against(
+                &path,
+                None,
+                mode,
+                Some((probe, &environment)),
+                previous,
+            )
+            .await;
+            let asked = std::mem::take(&mut *vendor.asked.lock());
+            assert_eq!(asked, expected.as_slice(), "{mode:?}");
+            if expected == Some("vendor/refused") {
+                let [crate::GatewaydError::Probe(problem)] = report.problems.as_slice() else {
+                    panic!("{report:?}")
+                };
+                assert_eq!(problem.model, "helper");
+                assert!(
+                    matches!(&problem.source, crate::ProbeError::Vendor(InferenceError::Provider(failure))
+                    if failure.status == Some(400))
+                );
+                assert!(candidate.is_none());
+            } else {
+                assert!(report.problems.is_empty(), "{report:?}");
+                assert!(candidate.is_some());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_incomplete_canary_tool_call_preserves_the_protocol_cause() {
     canary_result("vendor/incomplete", false).await;
 }

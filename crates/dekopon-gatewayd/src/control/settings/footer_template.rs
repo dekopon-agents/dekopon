@@ -143,7 +143,10 @@ impl Chat {
         let sent = sent.duration_since(UNIX_EPOCH).unwrap();
         inbound.transport_kind = self.kind;
         inbound.arrival = Arrival::new(sent, inbound.received_at);
-        inbound.conversation.id = conversation.to_owned();
+        inbound.conversation = in_chat(self.kind).conversation;
+        if conversation == "second" {
+            inbound.conversation.id = "2".to_owned();
+        }
         (inbound.message_id, inbound.reply) = if self.slack_kind() {
             (
                 MessageId::Native(format!("{}.{:06}", sent.as_secs(), sent.subsec_micros())),
@@ -296,8 +299,13 @@ impl Fixture {
 }
 
 fn in_chat(kind: ChatTransportKind) -> Scope {
-    let mut scope = scope("reviewer", "first");
+    let mut scope = scope("reviewer", "1");
     scope.transport_kind = kind;
+    if kind == ChatTransportKind::Slack {
+        scope.conversation.container = Some("t0123abc".into());
+    } else {
+        scope.subject = dekopon_core::Subject::discord_user("123").unwrap();
+    }
     scope
 }
 
@@ -449,6 +457,10 @@ async fn a_template_belongs_to_one_conversation_and_one_gateway() {
     let slack = in_chat(ChatTransportKind::Slack);
     let mut other = scope("writer", "second");
     other.transport_kind = ChatTransportKind::Slack;
+    other
+        .conversation
+        .container
+        .clone_from(&slack.conversation.container);
     fixture.set(&slack, "first line").await;
     fixture.set(&other, "second line").await;
     for (scope, line) in [(&slack, "first line"), (&other, "second line")] {
@@ -496,7 +508,6 @@ async fn threads_of_one_group_direct_message_keep_their_own_templates() {
     let in_thread = |thread: &str| {
         let mut scope = in_chat(ChatTransportKind::Slack);
         scope.conversation.kind = ConversationKind::GroupDirectMessage;
-        scope.conversation.container = Some("t0123abc".to_owned());
         scope.conversation.thread = Some(thread.to_owned());
         scope
     };
@@ -817,7 +828,7 @@ async fn a_real_turn_measures_each_wait_and_counts_side_by_side_tools_once() {
             )
             .await;
         let models = Paced::new([
-            step(300, script_call("sleep 2 & sleep 2 & wait")),
+            step(300, script_call("{ sleep 2 & sleep 2; wait; } & wait")),
             step(0, answer("done")),
         ]);
         let mut runner = fixture.runner(&models, 1).await;
@@ -851,12 +862,17 @@ async fn a_real_turn_measures_each_wait_and_counts_side_by_side_tools_once() {
         let jobs = capture.events_where("job", &[]);
         let order = jobs
             .iter()
-            .filter_map(|event| event.field("message"))
-            .filter(|name| matches!(*name, "job.started" | "job.finished"))
+            .filter_map(|event| Some((event.field("message")?, event.field("job.outcome"))))
+            .filter(|(name, _)| matches!(*name, "job.started" | "job.finished"))
             .collect::<Vec<_>>();
         assert_eq!(
             order,
-            ["job.started", "job.started", "job.finished", "job.finished"]
+            [
+                ("job.started", None),
+                ("job.started", None),
+                ("job.finished", Some("succeeded")),
+                ("job.finished", Some("succeeded")),
+            ]
         );
         let (text, line) = chat.last();
         assert_eq!(text, "done");

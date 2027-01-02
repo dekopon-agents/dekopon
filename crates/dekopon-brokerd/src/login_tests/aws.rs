@@ -1,5 +1,5 @@
 use dekopon_broker_protocol::{
-    TraceParent,
+    BrokerRequest, BrokerResponse, ProtocolVersion, RequestEnvelope, TraceParent,
     aws::{AwsRefusal, AwsTarget},
 };
 use std::{collections::BTreeMap, time::Duration};
@@ -426,7 +426,7 @@ async fn an_sts_timeout_is_retryable_and_never_sends_the_service_request() {
         &service,
         &format!("https://{}", listener.local_addr().unwrap()),
     );
-    let target = gateway_target(&mut deployment, &service);
+    let target = gateway_target(&mut deployment, None);
     let broker = deployment.serving().await;
     let candidate = broker.active();
     let call = run_proposal(
@@ -508,17 +508,200 @@ async fn check_pairs_only_aws_signing_with_a_role_and_reports_both_invalid_field
     );
 }
 
-fn gateway_target(deployment: &mut Deployment, service: &Service) -> AwsTarget {
-    let path = "/model/profile%2Fdemo%3A0/converse-stream";
-    deployment.secrets[0]["gatewayAws"] =
-        json!({"service":"bedrock","region":"us-east-1","paths":[path],"agents":["reader"]});
-    AwsTarget {
-        login: LOGIN_A.parse().unwrap(),
-        service: "bedrock".into(),
-        region: "us-east-1".into(),
-        host: service.authority.clone(),
-        path: path.into(),
+fn target(model: &str) -> AwsTarget {
+    dekopon_model::bedrock::target(LOGIN_A.parse().unwrap(), "us-east-1", model)
+}
+
+fn sibling() -> Attestation {
+    tool_lists::claim(
+        "drn:slack:user:t0123abc:u4567def",
+        "second",
+        dekopon_broker::ConversationKind::DirectMessage,
+    )
+}
+
+fn gateway_target(deployment: &mut Deployment, mount: Option<bool>) -> AwsTarget {
+    let demo = target("profile/demo:0");
+    deployment.document["principals"]["alice"]["subjects"] =
+        json!([chat_claim().subjects.name(), sibling().subjects.name()]);
+    deployment.secrets[0]["destinations"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(demo.host));
+    deployment.secrets[0]["gatewayAws"] = json!({
+        "service":"bedrock","region":"us-east-1","agents":["reader"],
+        "paths":[demo.path, target("unused").path, target("unregistered").path]
+    });
+    let directory = deployment.root.path().join("gateway.d");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    deployment.gateway = Some(directory.clone());
+    let mut model = json!({"kind":"bedrock","region":"US-EAST-1","model":"profile/demo:0","login":LOGIN_A,"timeoutMs":10000});
+    if let Some(mount) = mount {
+        model["mount"] = json!(mount);
     }
+    write_config(
+        &directory.join("models.yaml"),
+        &json!({
+            "apiVersion":"dekopon.dev/gatewayd/v1alpha1",
+            "models":{"demo":model}
+        }),
+    );
+    write_config(
+        &directory.join("routes.yaml"),
+        &json!({
+            "routes":{"/slack/work/dm":{"agent":"reader"}},
+            "models":{"unused":{"kind":"bedrock","region":"us-east-1","model":"unused","login":LOGIN_A,"timeoutMs":10000,"mount":false}}
+        }),
+    );
+    demo
+}
+
+async fn sign(
+    broker: &Coordination,
+    claim: &Attestation,
+    target: &AwsTarget,
+) -> Result<dekopon_broker_protocol::aws::AwsHeaders, AwsRefusal> {
+    let active = broker.active();
+    let peer = &active.ready.identities[&crate::current_uid()];
+    active
+        .ready
+        .broker
+        .sign_aws_post(
+            (&peer.context, peer.attestor.as_ref()),
+            claim,
+            TraceParent::new([1; 16], [1; 8], 1).unwrap(),
+            (target, [1; 32]),
+            Duration::from_secs(10),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_broker_without_gateway_settings_cannot_sign_bedrock() {
+    let tls = TestTls::new();
+    let service = Service::ok(&tls, 0);
+    let sts = TokenApi::serving(&tls, vec![response("200 OK", &credentials(TOKEN_A))]);
+    let mut deployment = deployment(&tls, &service, &sts.endpoint);
+    let demo = gateway_target(&mut deployment, None);
+    deployment.gateway = None;
+    let broker = deployment.serving().await;
+    assert_eq!(
+        sign(&broker, &chat_claim(), &demo).await,
+        Err(AwsRefusal::Mount)
+    );
+    assert!(sts.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn bedrock_mounts_follow_the_destination_and_revoke_the_next_signature_after_reload() {
+    let tls = TestTls::new();
+    let service = Service::ok(&tls, 0);
+    let sts = TokenApi::serving(&tls, vec![response("200 OK", &credentials(TOKEN_A)); 3]);
+    let mut deployment = deployment(&tls, &service, &sts.endpoint);
+    let demo = gateway_target(&mut deployment, Some(false));
+    deployment.document["identities"][0]["attestor"]["namespaces"] = json!([
+        "drn:slack:*:t0123abc:*",
+        "drn:github:user::*",
+        "drn:github:user-id::*"
+    ]);
+    deployment.document["principals"]["alice"]["subjects"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("drn:github:user-id::42"));
+    let directory = deployment.gateway.as_deref().unwrap();
+    let dm = directory.join("direct.yaml");
+    let mounted = |id: &str, names: Value| {
+        write_config(
+            &dm,
+            &json!({
+                "routes":{"/slack/work/dm/inbox":{"id":id,"models":names}}
+            }),
+        )
+    };
+    mounted("u0123abc", json!(["demo"]));
+    deployment.write();
+    let report = crate::check_with_gateway(deployment.config(), None, None, Some(directory)).await;
+    assert!(report.problems.is_empty(), "{report:?}");
+    let broker = deployment.serving().await;
+    assert!(matches!(reloaded(&broker).await.1, Reload::Unchanged));
+    let claim = chat_claim();
+    let mut thread = claim.clone();
+    thread.scope.as_mut().unwrap().conversation.thread = Some("1700000000.000001".into());
+    let wrong_host = AwsTarget {
+        host: service.authority.clone(),
+        ..demo.clone()
+    };
+    for (caller, request) in [
+        (sibling(), demo.clone()),
+        (claim.clone(), target("unused")),
+        (claim.clone(), target("unregistered")),
+        (claim.clone(), wrong_host),
+    ] {
+        assert_eq!(
+            sign(&broker, &caller, &request).await,
+            Err(AwsRefusal::Mount)
+        );
+        assert!(sts.requests.try_recv().is_err());
+    }
+    sign(&broker, &claim, &demo).await.unwrap();
+    sign(&broker, &thread, &demo).await.unwrap();
+    let mut comment = claim.clone();
+    comment.scope.as_mut().unwrap().trigger = dekopon_broker_protocol::Trigger::Wake;
+    comment.comment = Some(Box::new(dekopon_broker_protocol::CommentOrigin {
+        destination: std::mem::replace(
+            &mut comment.subjects,
+            dekopon_core::AttestedSubject::github_user("writer", 42).unwrap(),
+        ),
+        target: "acme/widget#780".parse().unwrap(),
+        principal: "alice".parse().unwrap(),
+    }));
+    sign(&broker, &comment, &demo).await.unwrap();
+    assert_eq!(sts.requests.try_iter().count(), 1);
+    let pinned = broker.active();
+    let sockets = tokio::net::UnixStream::pair().unwrap();
+    mounted("u0123abc", json!([]));
+    deployment.reload(&broker).await;
+    assert_eq!(sign(&broker, &claim, &demo).await, Err(AwsRefusal::Mount));
+    assert!(sts.requests.try_recv().is_err());
+
+    let request = RequestEnvelope {
+        api_version: ProtocolVersion::V1Alpha2,
+        request: BrokerRequest::SignAwsPost {
+            attestation: claim.clone(),
+            trace_parent: TraceParent::new([1; 16], [1; 8], 1).unwrap(),
+            target: demo.clone(),
+            sha256: [1; 32],
+        },
+    };
+    assert_eq!(
+        crate::server::generation_tests::held_exchange(&broker, &pinned, sockets, request).await,
+        BrokerResponse::AwsPost(Err(AwsRefusal::Mount))
+    );
+    assert!(sts.requests.try_recv().is_err());
+
+    mounted("u0123abc", json!(["missing", "also-missing"]));
+    let report = crate::check_with_gateway(deployment.config(), None, None, Some(directory)).await;
+    assert!(
+        report.problems.iter().any(|error| matches!(
+            error,
+            BrokerdError::Config(crate::ConfigError::ModelMounts { problems, .. })
+                if problems.len() == 2
+        )),
+        "{report:?}"
+    );
+    assert!(matches!(reloaded(&broker).await.1, Reload::Refused));
+    assert_eq!(sign(&broker, &claim, &demo).await, Err(AwsRefusal::Mount));
+    assert!(sts.requests.try_recv().is_err());
+
+    mounted("u0123abc", json!(["demo"]));
+    deployment.reload(&broker).await;
+    sign(&broker, &claim, &demo).await.unwrap();
+
+    mounted("u4567def", json!(["demo"]));
+    deployment.reload(&broker).await;
+    assert_eq!(sign(&broker, &claim, &demo).await, Err(AwsRefusal::Mount));
+    sign(&broker, &sibling(), &demo).await.unwrap();
 }
 
 #[tokio::test]
@@ -536,32 +719,16 @@ async fn gateway_post_checks_the_entire_scope_before_sts_and_keeps_failures_dist
         ],
     );
     let mut deployment = deployment(&tls, &service, &sts.endpoint);
-    let target = gateway_target(&mut deployment, &service);
+    let target = gateway_target(&mut deployment, None);
     let path = target.path.as_str();
     deployment.document["agents"]["other"] = json!({"credentials":{}});
     deployment.policies.push_str(r#"@id("allow-prompt") permit(principal,action == Dekopon::Action::"agent.prompt",resource == Dekopon::Agent::"other");"#);
     let broker = deployment.serving().await;
-    let active = broker.active();
-    let peer = &active.ready.identities[&crate::current_uid()];
-    let trace = TraceParent::new([1; 16], [1; 8], 1).unwrap();
     let claim = chat_claim();
     let mut other = claim.clone();
     other.agent = "other".parse().unwrap();
     let mut denied = claim.clone();
     denied.agent = "denied".parse().unwrap();
-    let sign = async |claim: &Attestation, target: &AwsTarget| {
-        active
-            .ready
-            .broker
-            .sign_aws_post(
-                (&peer.context, peer.attestor.as_ref()),
-                claim,
-                trace,
-                (target, [1; 32]),
-                Duration::from_secs(10),
-            )
-            .await
-    };
     for (caller, request, why) in [
         (
             &claim,
@@ -603,10 +770,18 @@ async fn gateway_post_checks_the_entire_scope_before_sts_and_keeps_failures_dist
             },
             AwsRefusal::Path,
         ),
+        (
+            &claim,
+            AwsTarget {
+                path: "/model/unregistered/converse-stream".into(),
+                ..target.clone()
+            },
+            AwsRefusal::Mount,
+        ),
         (&other, target.clone(), AwsRefusal::Agent),
         (&denied, target.clone(), AwsRefusal::Caller),
     ] {
-        assert_eq!(sign(caller, &request).await, Err(why));
+        assert_eq!(sign(&broker, caller, &request).await, Err(why));
         assert!(sts.requests.try_recv().is_err());
     }
     for reason in [
@@ -615,9 +790,10 @@ async fn gateway_post_checks_the_entire_scope_before_sts_and_keeps_failures_dist
         AwsRefusal::Invalid,
         AwsRefusal::Invalid,
     ] {
-        assert_eq!(sign(&claim, &target).await, Err(reason));
+        assert_eq!(sign(&broker, &claim, &target).await, Err(reason));
     }
-    let signed = sign(&claim, &target).await.unwrap();
+    let signed = sign(&broker, &claim, &target).await.unwrap();
+    sign(&broker, &sibling(), &target).await.unwrap();
     let wire = serde_json::to_string(&signed).unwrap();
     assert!(!wire.contains(SECRET));
     let debug = format!("{signed:?}");

@@ -1,4 +1,5 @@
 use crate::tests::*;
+use tracing::instrument::WithSubscriber as _;
 
 pub(crate) struct InterruptibleModel {
     interruptible_request: usize,
@@ -280,7 +281,9 @@ pub(crate) async fn begin_parked_turn_with_answer(
     ));
     Arc::get_mut(runner).expect("no active session").models =
         Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
-    let session = tokio::spawn(run_session(Arc::clone(runner), route, inbound, driver));
+    let session = tokio::spawn(
+        run_session(Arc::clone(runner), route, inbound, driver).with_current_subscriber(),
+    );
     model.wait_until_asked().await;
     (model, session)
 }

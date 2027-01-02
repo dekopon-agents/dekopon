@@ -306,6 +306,58 @@ fn lines_sent_to_stderr_keep_operand_order_in_a_combined_pipeline_as_in_bash() {
 }
 
 #[test]
+fn a_stderr_only_pipe_keeps_file_errors_in_operand_order_as_in_bash() {
+    for (name, args, status, result) in [
+        ("grep", "result", 2, "ok:result"),
+        ("head", "-n 1", 1, "==> ok <==\nresult"),
+    ] {
+        for (operands, stream) in [
+            ("ok missing", format!("{result}\nmissing")),
+            ("missing ok", format!("missing\n{result}")),
+        ] {
+            let command = format!("{name} {args} {operands} >&2");
+            let producer = format!("{{ {command}; echo done; }} | sort");
+            let report = format!("echo hidden; {command}; s=$?; echo status=$s >&2");
+            let reported = format!("{stream}\nstatus={status}");
+            let last = stream.lines().last().unwrap();
+            for (body, reader, expected) in [
+                (&command, "cat", stream.as_str()),
+                (&command, "tail -n 1", last),
+                (&producer, "cat", stream.as_str()),
+                (&producer, "tail -n 1", last),
+                (&report, "cat", reported.as_str()),
+            ] {
+                let script = format!(
+                    "echo result >ok; {{ {body}; }} 2>&1 >/dev/null | {reader} >out; \
+                     p=$?; sed 's/^{name}: .*missing.*/missing/' out; exit $p"
+                );
+                compare_result(&script, Diagnostics::Compare);
+                let actual = run(&script);
+                assert_eq!(actual.exit_code, ExitCode::SUCCESS, "{script}");
+                assert_eq!(actual.output, expected, "{script}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stderr_only_pipe_limits_lines_and_file_errors_together() {
+    let result = run_with(
+        r"echo result >ok; { grep result ok missing >&2; echo extra >&2; } 2>&1 >/dev/null |
+          sed 's/^grep: .*missing.*/missing/' | tr '\n' ':'",
+        Limits {
+            max_output_lines: 2,
+            ..Limits::default()
+        },
+    );
+    assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+    assert_eq!(
+        result.output,
+        "ok:result:missing:... redirected diagnostics truncated ...:"
+    );
+}
+
+#[test]
 fn lines_sent_to_stderr_keep_operand_order_in_a_separate_log_as_in_bash() {
     for (name, args, status, result) in [
         ("grep", "result", 2, "(standard input):result"),

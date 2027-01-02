@@ -15,12 +15,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import fakemodel
-from report import FLOOD_TURNS
+from report import BASELINE_TURNS, FLOOD_TURNS, ROUTE_NAMES
 
 SERVER = "lab"
 BOT = "ubot"
 AGENT = "lab-agent"
-ROUTES = {name: f"u{name}" for name in ("summary", "plain", "none")}
+ROUTES = {name: f"u{name}" for name in ROUTE_NAMES}
 SUMMARIZER_TIMEOUT_MS = 20000
 CHAT_TIMEOUT_MS = 30000
 TURN_DEADLINE_S = 150
@@ -340,7 +340,7 @@ class Conversation:
 
 def run_baseline(lab):
     conversations = {route: lab.conversation(route) for route in ROUTES}
-    for turn in range(1, 31):
+    for turn in BASELINE_TURNS:
         for route, conversation in conversations.items():
             conversation.send(turn, act="tool-probe" if turn % 5 == 0 else "answer")
 

@@ -534,7 +534,7 @@ grammar. */}}
 {{- $problems = append $problems "broker.chatgpt.inline and broker.chatgpt.existingSecret are mutually exclusive" -}}
 {{- end -}}
 {{- if and (not .Values.broker.chatgpt.inline) (not .Values.broker.chatgpt.existingSecret) -}}
-{{- $problems = append $problems "broker.chatgpt.enabled is true, so a credential is required: set broker.chatgpt.inline or broker.chatgpt.existingSecret. Produce one with `dekopon-gatewayd auth chatgpt login --auth-file <path>` and then `dekopon-gatewayd auth chatgpt export --expose-credential --auth-file <path>`." -}}
+{{- $problems = append $problems "broker.chatgpt.enabled is true, so a credential is required. Set broker.chatgpt.inline or use a Secret. For a Secret, run `dekopon-gatewayd auth chatgpt login --auth-file <path>` with a separate file for the broker, then `dekopon-gatewayd auth chatgpt export --expose-credential --auth-file <path> --secret-name broker-chatgpt`. Apply the Secret and set broker.chatgpt.existingSecret to broker-chatgpt." -}}
 {{- end -}}
 {{- if not (regexMatch "^[A-Za-z0-9._-]+$" .Values.broker.chatgpt.subdir) -}}
 {{- $problems = append $problems (printf "broker.chatgpt.subdir must be one path segment joined onto paths.stateDir, got %q; the credential has to live on the claim" .Values.broker.chatgpt.subdir) -}}
@@ -845,6 +845,10 @@ grammar. */}}
 {{- end -}}
 {{- end -}}
 
+{{- define "dekopon.gatewaySettingsPath" -}}
+{{- .Values.paths.gatewayConfigDir }}{{ if not .Values.gateway.configDirectory.configMap }}/gatewayd.yaml{{ end }}
+{{- end -}}
+
 {{/*
 With the gateway, a native sidecar, so it starts first and stops last. Alone, the pod's only
 container.
@@ -860,7 +864,7 @@ Arguments: dict "ctx" $ "sidecar" bool
   imagePullPolicy: {{ $.Values.image.pullPolicy }}
   terminationMessagePolicy: File
   command: ["dekopon-brokerd"]
-  args: ["--config", "{{ $.Values.paths.configDir }}/{{ if $.Values.broker.configDirectory.configMap }}broker.d{{ else }}broker.yaml{{ end }}"{{- range include "dekopon.runtimeArgs" (dict "ctx" $ "daemon" "broker") | fromJsonArray }}, {{ . | quote }}{{- end }}]
+  args: ["--config", "{{ $.Values.paths.configDir }}/{{ if $.Values.broker.configDirectory.configMap }}broker.d{{ else }}broker.yaml{{ end }}"{{ if .sidecar }}, "--gateway-config", "{{ include "dekopon.gatewaySettingsPath" $ }}"{{ end }}{{- range include "dekopon.runtimeArgs" (dict "ctx" $ "daemon" "broker") | fromJsonArray }}, {{ . | quote }}{{- end }}]
   securityContext:
     {{- toYaml (mergeOverwrite (deepCopy $.Values.securityContext) (dict "runAsUser" ($.Values.podSecurityContext.runAsUser | int) "runAsGroup" ($.Values.podSecurityContext.runAsGroup | int))) | nindent 4 }}
   env:
@@ -889,6 +893,11 @@ Arguments: dict "ctx" $ "sidecar" bool
   resources:
     {{- toYaml $.Values.broker.resources | nindent 4 }}
   volumeMounts:
+{{- if .sidecar }}
+    - name: gateway-config
+      mountPath: {{ $.Values.paths.gatewayConfigDir }}
+      readOnly: true
+{{- end }}
     - name: config
       mountPath: {{ $.Values.paths.configDir }}
       readOnly: true

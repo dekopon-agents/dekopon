@@ -10,8 +10,9 @@ use tokio::{
 
 use super::{
     DEFAULT_PROGRESS_COOLDOWN, PostFailure, SlackReplier, Tables, TextPosts, answer_blocks,
+    answer_notification,
     call::{Call, Failed, Retry},
-    footer_uuid, notification_text,
+    footer_uuid,
     removal::{Mark, Removal, StreamRemoval},
 };
 use crate::transport::{
@@ -312,7 +313,7 @@ fn message_body(message: &MessageRef) -> Result<Value, TransportError> {
 
 fn update_body(message: &MessageRef, text: &str, blocks: Value) -> Result<Value, TransportError> {
     let mut body = message_body(message)?;
-    body["text"] = json!(notification_text(text));
+    body["text"] = json!(answer_notification(text));
     body["blocks"] = blocks;
     Ok(body)
 }

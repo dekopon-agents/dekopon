@@ -378,6 +378,81 @@ async fn deployed_liveness_fragment_refuses_in_check_and_boot() {
 }
 
 #[tokio::test]
+async fn check_groups_route_decode_errors_by_file_in_path_order() {
+    use crate::GatewaydError::Config;
+    use dekopon_core::fragments::FragmentError;
+
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let a = directory.join("a.yaml");
+    let b = directory.join("b.yaml");
+    write_source(&b, "routes: {/fauxlack/beta: {agnt: helper}}");
+    write_source(&a, "routes: {/fauxlack/alpha: {agnt: helper}}");
+
+    let assert_decode = |problem: &crate::GatewaydError, file: &Path, details: &[&str]| {
+        let Config(ConfigError::Decode {
+            path: Some(path),
+            source,
+        }) = problem
+        else {
+            panic!("{problem:?}");
+        };
+        assert_eq!(path, file);
+        let cause = source.to_string();
+        assert_eq!(
+            cause.matches("unknown field").count(),
+            details.len(),
+            "{cause}"
+        );
+        for detail in details {
+            assert_eq!(cause.matches(detail).count(), 1, "{cause}");
+        }
+    };
+    let alpha = "/fauxlack/alpha: unknown field `agnt`";
+    let beta = "/fauxlack/beta: unknown field `agnt`";
+    let gamma = "/fauxlack/gamma: unknown field `agnt`";
+    let report = crate::check(&directory, None, None).await;
+    let [first, second] = report.problems.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_decode(first, &a, &[alpha]);
+    assert_decode(second, &b, &[beta]);
+
+    write_source(&a, "routes: {/fauxlack/alpha: {agent: helper}}");
+    let report = crate::check(&directory, None, None).await;
+    let [only] = report.problems.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_decode(only, &b, &[beta]);
+
+    let bad_routes = "routes: {/fauxlack/beta: {agnt: helper}, /fauxlack/gamma: {agnt: helper}}";
+    let bad_root = "routes: {/fauxlack/beta: {agent: helper}, /fauxlack/gamma: {agent: helper}}\nbadTopLevel: true";
+    for (contents, path, details) in [
+        (bad_routes, &b, &[beta, gamma][..]),
+        (bad_root, &directory, &["unknown field `badTopLevel`"][..]),
+    ] {
+        write_source(&b, contents);
+        let report = crate::check(&directory, None, None).await;
+        let [only] = report.problems.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_decode(only, path, details);
+
+        write_source(&b, format!("{contents}\ncatalogPath: elsewhere.yaml"));
+        let report = crate::check(&directory, None, None).await;
+        let [
+            Config(ConfigError::Fragments(FragmentError::Conflicts { conflicts })),
+            decode,
+        ] = report.problems.as_slice()
+        else {
+            panic!("{report:?}");
+        };
+        assert_eq!(conflicts[0].key, "catalogPath");
+        assert_decode(decode, path, details);
+    }
+}
+
+#[tokio::test]
 async fn check_reports_an_unknown_route_agent_beside_a_fragment_collision() {
     let root = temporary();
     let directory = check_fixture(
