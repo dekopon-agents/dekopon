@@ -2150,10 +2150,17 @@ pub enum StartupWarning {
 
 impl StartupWarning {
     fn log_on_reload(&self) {
+        use dekopon_broker::StartupWarning as BrokerWarning;
+
         match self {
-            Self::SecretLint(_) | Self::UnresolvedPolicyName { .. } => self.log(),
+            Self::SecretLint(_)
+            | Self::UnresolvedPolicyName { .. }
+            | Self::Broker(BrokerWarning::UnconstrainedCapability { .. }) => self.log(),
             Self::UnloadedCapability(_)
-            | Self::Broker(_)
+            | Self::Broker(
+                BrokerWarning::UnroutedConstraintSet { .. }
+                | BrokerWarning::UnreachableCapability { .. },
+            )
             | Self::CredentialsUnchecked
             | Self::SecretRequired { .. }
             | Self::RefusedCommand(_)
