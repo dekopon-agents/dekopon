@@ -329,8 +329,24 @@ fn says(prompt: &[(String, String)], text: &str) -> bool {
     prompt.iter().any(|(_, said)| said.contains(text))
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_askers_reply_is_answered_at_once_with_a_second_persons_waiting_line() {
+#[test]
+fn the_askers_reply_is_answered_at_once_with_a_second_persons_waiting_line() {
+    let spans = traced(reply_with_waiting_line());
+    let lead = receipt_span(&spans, "1700000000.000003");
+    let turn = spans
+        .iter()
+        .find(|span| {
+            span.name == "gateway.turn"
+                && span.span_context.trace_id() == lead.span_context.trace_id()
+        })
+        .unwrap();
+    assert_links(
+        turn,
+        &[("input", receipt_span(&spans, "1700000000.000002"))],
+    );
+}
+
+async fn reply_with_waiting_line() {
     let place = Place::Public;
     let models = ModelScript::new(script(["412 then."]));
     let mut chat = Chat::followed(

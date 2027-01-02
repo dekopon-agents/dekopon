@@ -37,6 +37,7 @@ use dekopon_process::{
     CallBudget, CancelHandle, CancelSignal, Limits as ShellLimits, ShellThreads,
 };
 use dekopon_shell::{CapabilityInvoker as _, HostActionAnswer};
+use dekopon_telemetry::QueueLink;
 use futures_util::StreamExt as _;
 use thiserror::Error;
 use tokio::sync::watch;
@@ -3176,26 +3177,26 @@ async fn run_turns(
         let Some((done, span)) = turns.next().await else {
             break;
         };
-        let (next, held_by, mut sign) = match done {
+        let (next, link, mut sign) = match done {
             Done::Over => continue,
             Done::Waiting(waiting) => {
                 ready.extend(Work::wait(waiting).map(|work| (work, Arc::clone(&span))));
                 continue;
             }
-            Done::Ended(admission, held_by) => {
+            Done::Ended(admission, context) => {
                 let next =
                     admission.next_or_release_with(&resolve, |message| withholds(&runner, message));
-                (next, held_by, None)
+                (next, context.map(QueueLink::Predecessor), None)
             }
-            Done::Seated(waiting, sign, held_by) => {
+            Done::Seated(waiting, sign, context) => {
                 let next = crate::summary::CURRENT.sync_scope(span, || {
                     waiting.begin(&resolve, |message| withholds(&runner, message))
                 });
-                (next, held_by, sign)
+                (next, context.map(QueueLink::CapacityWait), sign)
             }
         };
         for next in next {
-            next.work(held_by, &mut sign, &mut ready);
+            next.work(link, &mut sign, &mut ready);
         }
     }
     runner.models.retire();
@@ -3204,7 +3205,7 @@ async fn run_turns(
 impl Next<Serving> {
     fn work(
         self,
-        held_by: SpanParts,
+        link: Option<QueueLink>,
         sign: &mut Option<WaitingSign>,
         ready: &mut Vec<(Work, Arc<crate::summary::Message>)>,
     ) {
@@ -3212,8 +3213,8 @@ impl Next<Serving> {
             Self::Turn(resolved) => {
                 let followup = &resolved.followup;
                 let span = message_span(&followup.route, &followup.message, &followup.receipts);
-                if let Some(parts) = held_by {
-                    dekopon_telemetry::link_remote(&span.span, parts);
+                if let Some(link) = link {
+                    link.attach(&span.span);
                 }
                 ready.push((Work::Turn(resolved, sign.take()), span));
             }
@@ -3281,8 +3282,8 @@ async fn work_on(runner: &SessionRunner, driver: &Arc<dyn ChatDriver>, work: Wor
         Work::Wait(mut waiting, sign) => {
             let seated = waiting.seated().await;
             if let Seated::Place = seated {
-                let held_by = dekopon_telemetry::span_trace_context(&span);
-                return Done::Seated(waiting, sign, held_by);
+                let context = dekopon_telemetry::span_trace_context(&span);
+                return Done::Seated(waiting, sign, context);
             }
             if let Some(sign) = sign {
                 sign.clear().await;
