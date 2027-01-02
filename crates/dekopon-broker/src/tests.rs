@@ -3189,6 +3189,21 @@ async fn agent_and_workspace_storage_open_at_their_recorded_paths() {
     }
 }
 
+async fn invoke_storage_probe(
+    broker: &Broker,
+    context: &AuthenticatedContext,
+    id: &str,
+) -> Result<super::AssetInvocationResult, super::BrokerError> {
+    let request = dekopon_broker_protocol::InvocationRequest {
+        input: serde_json::json!({"mode": "success"}),
+        ..invocation_with_capability(id, "storage-probe.run".parse().expect("capability"))
+    };
+    let (assets, stdout) = stdout_assets();
+    let result = broker.invoke(context, None, None, request, assets).await;
+    stdout.join().expect("stdout reader");
+    result
+}
+
 #[tokio::test]
 async fn storage_materialization_and_credentials_stay_under_execution() {
     use dekopon_test_support::{CaptureLayer, Record};
@@ -3198,42 +3213,25 @@ async fn storage_materialization_and_credentials_stay_under_execution() {
     let broker = SurfaceBroker::new(root.path(), &[("storage-probe.run", "storage-probe")])
         .build()
         .await;
-    let context = attested_agent_context(
-        SESSION_MEMBER,
-        chat_scope(
-            dekopon_broker_protocol::ChatTransportKind::Slack,
-            dekopon_broker_protocol::ConversationKind::Channel,
-            dekopon_broker_protocol::Trigger::Message,
-        ),
-    );
     let captured = CaptureLayer::workspace();
     let _subscriber = tracing_subscriber::registry()
         .with(captured.clone())
         .set_default();
-    let (assets, stdout) = stdout_assets();
-    let invoked = broker
-        .invoke(
-            &context,
-            None,
-            None,
-            dekopon_broker_protocol::InvocationRequest {
-                input: serde_json::json!({"mode": "success"}),
-                ..invocation_with_capability(
-                    "invoke-named-steps",
-                    "storage-probe.run".parse().expect("capability"),
-                )
-            },
-            assets,
-        )
+    let invoked = invoke_storage_probe(&broker, &member_context(), "invoke-named-steps")
         .await
         .expect("the invocation is accounted");
-    stdout.join().expect("stdout reader");
     assert_eq!(
         invoked.result.outcome,
         dekopon_capability::InvocationOutcome::Succeeded,
         "{:?}",
         invoked.result.error
     );
+    let executions = captured.events_where(
+        "dekopon_broker::audit",
+        &[("audit.event", "broker.execution")],
+    );
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0].field("outcome"), Some("Succeeded"));
     let spans = captured
         .records()
         .into_iter()
@@ -3255,6 +3253,121 @@ async fn storage_materialization_and_credentials_stay_under_execution() {
     for removed in ["broker.storage_grant", "broker.admit"] {
         assert!(!spans.iter().any(|(name, _)| *name == removed), "{spans:?}");
     }
+}
+
+#[tokio::test]
+async fn a_storage_reset_records_one_failed_execution_for_the_allow() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    use dekopon_test_support::snapshot_tree;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = SurfaceBroker::new(root.path(), &[("storage-probe.run", "storage-probe")])
+        .build()
+        .await;
+    let context = member_context();
+    let opened = invoke_storage_probe(&broker, &context, "open-storage")
+        .await
+        .unwrap();
+    assert_eq!(
+        opened.result.outcome,
+        dekopon_capability::InvocationOutcome::Succeeded
+    );
+    let namespaces = root.path().join("storage/namespaces");
+    let data = snapshot_tree(&namespaces)
+        .into_iter()
+        .find(|entry| entry.relative.ends_with("data"))
+        .expect("the probe opened a generation");
+    let stray = namespaces.join(data.relative).join("stray");
+    fs::write(&stray, b"stray").unwrap();
+    fs::set_permissions(&stray, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let error = failed_storage_open(&broker, &context, "reset-storage", "storage-corrupt").await;
+    assert!(error.storage_namespace_reset());
+}
+
+#[tokio::test]
+async fn a_cancelled_storage_task_records_one_failed_execution_for_the_allow() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let broker = SurfaceBroker::new(root.path(), &[("storage-probe.run", "storage-probe")])
+        .build()
+        .await;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let stopped = runtime.handle().clone();
+    runtime.shutdown_background();
+    let _guard = stopped.enter();
+    let error =
+        failed_storage_open(&broker, &member_context(), "cancel-storage", "storage-io").await;
+    assert!(matches!(
+        error,
+        super::BrokerError::StorageTask {
+            source: dekopon_core::TaskOutcome::Cancelled
+        }
+    ));
+}
+
+async fn failed_storage_open(
+    broker: &Broker,
+    context: &AuthenticatedContext,
+    id: &str,
+    code: &str,
+) -> super::BrokerError {
+    use dekopon_test_support::{CaptureLayer, Record};
+    use tracing_subscriber::prelude::*;
+
+    let captured = CaptureLayer::workspace();
+    let _subscriber = tracing_subscriber::registry()
+        .with(captured.clone())
+        .set_default();
+    let error = invoke_storage_probe(broker, context, id).await.unwrap_err();
+    assert_eq!(error.storage_failure_code(), Some(code));
+    let records = captured.records();
+    let executed = |field, value| {
+        records.iter().any(|record| match record {
+            Record::Span {
+                name: "broker.execute",
+                fields,
+                ..
+            } => fields.get(field) == Some(value),
+            Record::Span { .. } | Record::Event { .. } => false,
+        })
+    };
+    assert!(executed("outcome", "failed"));
+    assert_eq!(
+        executed("storage.reset", "true"),
+        error.storage_namespace_reset()
+    );
+    assert!(
+        !captured
+            .spans()
+            .iter()
+            .any(|(name, _)| *name == "provider.invoke")
+    );
+
+    let audit = |event| {
+        captured.events_where(
+            "dekopon_broker::audit",
+            &[("audit.event", event), ("invocation.id", id)],
+        )
+    };
+    let decisions = audit("broker.decision");
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].field("decision.allowed"), Some("true"));
+    let decision = decisions[0].field("decision.id").expect("allow id");
+    let executions = audit("broker.execution");
+    assert_eq!(executions.len(), 1);
+    let execution = &executions[0];
+    assert_eq!(execution.field("decision.id"), Some(decision));
+    assert_eq!(execution.field("outcome"), Some("Failed"));
+    assert_eq!(execution.field("error"), error.storage_failure_code());
+    let artifact = broker
+        .registry
+        .artifact_sha256(&"storage-probe".parse().unwrap())
+        .expect("loaded storage probe");
+    assert_eq!(execution.field("provider.artifact_sha256"), Some(artifact));
+    error
 }
 
 #[tokio::test]

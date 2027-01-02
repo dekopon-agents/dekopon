@@ -3557,7 +3557,7 @@ impl Broker {
             self.identities.principal_kind(context.principal()),
             space,
         );
-        let mut storage_preparation = self
+        let storage_preparation = self
             .prepare_storage_grant(context, &request, &set)
             .inspect_err(|error| {
                 let cause = dekopon_core::error_chain(error);
@@ -3718,7 +3718,19 @@ impl Broker {
             }
         }
 
-        let storage_grant = match storage_preparation.take() {
+        let fail_before_provider = |code, detail| {
+            self.fail_authorized_before_provider(
+                context,
+                &invocation_id,
+                &capability,
+                &decision_id,
+                &set,
+                &policy_ids,
+                code,
+                detail,
+            )
+        };
+        let storage_grant = match storage_preparation {
             None => None,
             Some(preparation) => {
                 let span = tracing::info_span!("broker.storage_materialize");
@@ -3726,12 +3738,15 @@ impl Broker {
                     .await
                     .map_err(|source| BrokerError::StorageTask {
                         source: dekopon_core::TaskOutcome::from(source),
-                    })?;
-                Some(materialized.map_err(|source| {
-                    if source.namespace_reset() {
+                    })
+                    .and_then(|grant| grant.map_err(|source| BrokerError::Storage { source }));
+                Some(materialized.inspect_err(|error| {
+                    if error.storage_namespace_reset() {
                         tracing::Span::current().record("storage.reset", true);
                     }
-                    BrokerError::Storage { source }
+                    if let Some(code) = error.storage_failure_code() {
+                        fail_before_provider(code, None);
+                    }
                 })?)
             }
         };
@@ -3784,16 +3799,7 @@ impl Broker {
                     | CredentialFailure::Egress(_) => (SpanOutcome::Failed, None),
                 };
                 let UnusableLogin { code, detail } = credential_failure(error, &invocation_id);
-                let mut result = self.fail_authorized_before_provider(
-                    context,
-                    &invocation_id,
-                    &capability,
-                    &decision_id,
-                    &set,
-                    &policy_ids,
-                    code,
-                    detail,
-                );
+                let mut result = fail_before_provider(code, detail);
                 result.exit_status = exit_status;
                 return Ok((result, outcome));
             }
