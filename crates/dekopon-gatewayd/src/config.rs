@@ -18,7 +18,7 @@ use dekopon_broker_protocol::{
 use dekopon_concurrency::offload;
 use dekopon_core::{
     AgentId, AttestedSubject, FileHygieneError, Subject,
-    fragments::{self, FragmentError, MergeRules},
+    fragments::{self, FragmentError},
 };
 use dekopon_telemetry::{ExporterSettings, TelemetryError, Transport};
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
@@ -62,11 +62,7 @@ pub const DISCORD_ENDPOINT: &str = "https://discord.com";
 pub const TELEGRAM_ENDPOINT: &str = "https://api.telegram.org";
 pub const WHATSAPP_GRAPH_ENDPOINT: &str = "https://graph.facebook.com";
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-pub enum ConfigApiVersion {
-    #[serde(rename = "dekopon.dev/gatewayd/v1alpha1")]
-    V1Alpha1,
-}
+pub use fragments::GatewayApiVersion as ConfigApiVersion;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -189,6 +185,7 @@ const MODEL_MAP: &str = "a map keyed by model name, e.g. models: {local: {kind: 
 pub struct RegisteredModels {
     models: Vec<ModelConfig>,
     implicit: BTreeSet<String>,
+    fragment_files: Option<BTreeMap<String, PathBuf>>,
 }
 
 impl std::ops::Deref for RegisteredModels {
@@ -229,17 +226,12 @@ fn registered_models<'de, D: serde::Deserializer<'de>>(
                         "model {name:?}: remove the name field, the map key already names the model"
                     ));
                 }
-                match settings
-                    .as_mapping_mut()
-                    .and_then(|fields| fields.remove("mount"))
-                {
-                    None | Some(Value::Bool(true)) => {
+                match fragments::model_mount(&mut settings) {
+                    Ok(true) => {
                         implicit.insert(name.clone());
                     }
-                    Some(Value::Bool(false)) => {}
-                    Some(_) => {
-                        problems.push(format!("model {name:?}: mount must be true or false"))
-                    }
+                    Ok(false) => {}
+                    Err(error) => problems.push(format!("model {name:?}: {error}")),
                 }
                 match serde_yaml::from_value(settings) {
                     Ok(model) => models.push(model),
@@ -247,7 +239,11 @@ fn registered_models<'de, D: serde::Deserializer<'de>>(
                 }
             }
             if problems.is_empty() {
-                Ok(RegisteredModels { models, implicit })
+                Ok(RegisteredModels {
+                    models,
+                    implicit,
+                    fragment_files: None,
+                })
             } else {
                 Err(A::Error::custom(problems.join("\n")))
             }
@@ -1400,11 +1396,6 @@ pub(crate) fn load_settings(
     }
 }
 
-const MERGE_RULES: MergeRules = MergeRules {
-    merged_by_name: &["models", "routes"],
-    concatenated: &["transports"],
-};
-
 fn check_route_shape(mapping: &serde_yaml::Mapping) -> Result<(), serde_yaml::Error> {
     if mapping.contains_key("privateThreadModels") {
         return Err(serde::de::Error::custom(
@@ -1474,7 +1465,7 @@ fn load_fragments(
         parsed.push((path.clone(), mapping));
     }
     let incomplete = !refusals.is_empty();
-    let (merged, refusal) = fragments::merge_reporting(parsed, &MERGE_RULES);
+    let (merged, refusal) = fragments::merge_reporting(parsed, &fragments::GATEWAY);
     if let Some(refusal) = refusal {
         refusals.push(refusal.into());
     }
@@ -1483,14 +1474,19 @@ fn load_fragments(
     }
     let config = match serde_yaml::from_value::<GatewaydConfig>(serde_yaml::Value::Mapping(merged))
     {
-        Ok(config) => config,
+        Ok(mut config) => {
+            config.models.fragment_files = Some(model_files);
+            config
+        }
         Err(source) => {
-            refusals.push(
-                locate_route_refusal(sources).unwrap_or(ConfigError::Decode {
+            let before_routes = refusals.len();
+            refusals.extend(locate_route_refusals(sources));
+            if refusals.len() == before_routes {
+                refusals.push(ConfigError::Decode {
                     path: Some(directory.to_path_buf()),
                     source,
-                }),
-            );
+                });
+            }
             return (None, refusals);
         }
     };
@@ -1502,10 +1498,7 @@ fn load_fragments(
         mode,
         service,
     ) {
-        Ok(mut resolved) => {
-            resolved.model_files.extend(model_files);
-            (Some(resolved), refusals)
-        }
+        Ok(resolved) => (Some(resolved), refusals),
         Err(error) => {
             refusals.push(error);
             (None, refusals)
@@ -1514,13 +1507,13 @@ fn load_fragments(
 }
 
 // A merged mapping decodes without positions, so a route refusal is re-read from its own fragment.
-fn locate_route_refusal(sources: &SourceSnapshot) -> Option<ConfigError> {
+fn locate_route_refusals(sources: &SourceSnapshot) -> impl Iterator<Item = ConfigError> {
     #[derive(Deserialize)]
     struct FragmentRoutes {
         #[serde(default, rename = "routes", deserialize_with = "folders::read")]
         _routes: BTreeMap<String, FolderSettings>,
     }
-    sources.0.iter().find_map(|(path, bytes)| {
+    sources.0.iter().filter_map(|(path, bytes)| {
         serde_yaml::from_slice::<FragmentRoutes>(bytes)
             .err()
             .map(|source| ConfigError::Decode {
@@ -1944,7 +1937,7 @@ pub(crate) fn merged_mapping(
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let (merged, refusal) = fragments::merge_reporting(parsed, &MERGE_RULES);
+    let (merged, refusal) = fragments::merge_reporting(parsed, &fragments::GATEWAY);
     match refusal {
         Some(refusal) => Err(refusal.into()),
         None => Ok(merged),
@@ -2270,81 +2263,22 @@ fn resolve_with_service(
     }
 
     let mut model_names = BTreeSet::new();
+    let mut invalid_model_file = None;
     for model in config.models.iter() {
-        let name = model.name().to_owned();
-        if model
-            .description()
-            .is_some_and(|text| text.contains(LINE_BREAKS))
+        let before = problems.len();
+        validate_model(model, &mut model_names, &mut problems);
+        if problems.len() > before
+            && let Some(files) = &config.models.fragment_files
         {
-            problems.push(ConfigProblem::MultilineModelDescription { name: name.clone() });
-        }
-        if name.trim().is_empty() {
-            problems.push(ConfigProblem::UnnamedModel);
-            continue;
-        }
-        model_names.insert(name.clone());
-        if model.timeout_ms() == 0 {
-            problems.push(ConfigProblem::InvalidModelTimeout { name: name.clone() });
-        }
-        if let ModelConfig::Bedrock {
-            login: Some(_),
-            api_key_env: Some(_),
-            ..
-        } = model
-        {
-            problems.push(ConfigProblem::BedrockLoginConflict { name: name.clone() });
-        }
-        if let ModelConfig::Bedrock { region, .. } = model
-            && !dekopon_model::bedrock::valid_region(region)
-        {
-            problems.push(ConfigProblem::InvalidBedrockRegion { name: name.clone() });
-        }
-        if let ModelConfig::Anthropic { model: id, .. }
-        | ModelConfig::Bedrock { model: id, .. }
-        | ModelConfig::Openrouter { model: id, .. } = model
-            && id.trim().is_empty()
-        {
-            problems.push(ConfigProblem::EmptyModelId { name: name.clone() });
-        }
-        if let ModelConfig::Openrouter {
-            generation,
-            routing,
-            cache,
-            ..
-        } = model
-        {
-            let settings = dekopon_model::openrouter::settings::Settings {
-                generation: generation.clone(),
-                routing: routing.clone(),
-                cache: cache.clone(),
-            };
-            problems.extend(settings.problems().into_iter().map(|problem| {
-                ConfigProblem::OpenRouterSetting {
-                    name: name.clone(),
-                    problem,
-                }
-            }));
-        }
-        if let ModelConfig::Bedrock {
-            api_key_env: Some(variable),
-            ..
-        }
-        | ModelConfig::OpenaiCompatible {
-            api_key_env: Some(variable),
-            ..
-        }
-        | ModelConfig::Openrouter {
-            api_key_env: variable,
-            ..
-        }
-        | ModelConfig::Anthropic {
-            api_key_env: variable,
-            ..
-        } = model
-        {
-            check_env_name(variable, &mut problems);
+            let file = files.get(model.name());
+            if before == 0 {
+                invalid_model_file = file;
+            } else if invalid_model_file != file {
+                invalid_model_file = None;
+            }
         }
     }
+    let after_models = problems.len();
 
     let mut written = folders::Folders::new();
     for (name, settings) in config.routes {
@@ -2546,7 +2480,7 @@ fn resolve_with_service(
         let slack = connection.service() == ChatTransportKind::Slack;
         let trigger = sources
             .get("trigger")
-            .filter(|_| folders::covers_slack_channel(&path))
+            .filter(|_| folders::covers_slack(&path, ConversationKind::Channel))
             .and_then(|owner| triggers.get(owner))
             .cloned();
         let resolved = Arc::new(resolve_liveness(connection.service(), route.indicators));
@@ -2601,7 +2535,7 @@ fn resolve_with_service(
         };
         let thread_models = route
             .menu
-            .filter(|_| slack && path.holds(ConversationKind::DirectMessage))
+            .filter(|_| folders::covers_slack(&path, ConversationKind::DirectMessage))
             .unwrap_or_default();
         routes.push(ResolvedRoute {
             tool_output,
@@ -2779,11 +2713,13 @@ fn resolve_with_service(
                 fauxlack_socket,
                 ca_sources,
                 extra_ca_bundles: config.extra_ca_bundles,
-                model_files: config
-                    .models
-                    .iter()
-                    .map(|model| (model.name().to_owned(), source.clone()))
-                    .collect(),
+                model_files: config.models.fragment_files.take().unwrap_or_else(|| {
+                    config
+                        .models
+                        .iter()
+                        .map(|model| (model.name().to_owned(), source.clone()))
+                        .collect()
+                }),
                 source,
                 catalog_path: resolve_path(config.catalog_path),
                 system_instructions: config.system_instructions,
@@ -2816,9 +2752,93 @@ fn resolve_with_service(
             })
         }
         _ => Err(ConfigError::Invalid {
-            path: source,
+            path: match invalid_model_file {
+                Some(file) if problems.len() == after_models => file.clone(),
+                _ if config.models.fragment_files.is_some() => base,
+                _ => source,
+            },
             problems,
         }),
+    }
+}
+
+fn validate_model(
+    model: &ModelConfig,
+    model_names: &mut BTreeSet<String>,
+    problems: &mut Vec<ConfigProblem>,
+) {
+    let name = model.name().to_owned();
+    if model
+        .description()
+        .is_some_and(|text| text.contains(LINE_BREAKS))
+    {
+        problems.push(ConfigProblem::MultilineModelDescription { name: name.clone() });
+    }
+    if name.trim().is_empty() {
+        problems.push(ConfigProblem::UnnamedModel);
+        return;
+    }
+    model_names.insert(name.clone());
+    if model.timeout_ms() == 0 {
+        problems.push(ConfigProblem::InvalidModelTimeout { name: name.clone() });
+    }
+    if let ModelConfig::Bedrock {
+        login: Some(_),
+        api_key_env: Some(_),
+        ..
+    } = model
+    {
+        problems.push(ConfigProblem::BedrockLoginConflict { name: name.clone() });
+    }
+    if let ModelConfig::Bedrock { region, .. } = model
+        && !dekopon_model::bedrock::valid_region(region)
+    {
+        problems.push(ConfigProblem::InvalidBedrockRegion { name: name.clone() });
+    }
+    if let ModelConfig::Anthropic { model: id, .. }
+    | ModelConfig::Bedrock { model: id, .. }
+    | ModelConfig::Openrouter { model: id, .. } = model
+        && id.trim().is_empty()
+    {
+        problems.push(ConfigProblem::EmptyModelId { name: name.clone() });
+    }
+    if let ModelConfig::Openrouter {
+        generation,
+        routing,
+        cache,
+        ..
+    } = model
+    {
+        let settings = dekopon_model::openrouter::settings::Settings {
+            generation: generation.clone(),
+            routing: routing.clone(),
+            cache: cache.clone(),
+        };
+        problems.extend(settings.problems().into_iter().map(|problem| {
+            ConfigProblem::OpenRouterSetting {
+                name: name.clone(),
+                problem,
+            }
+        }));
+    }
+    if let ModelConfig::Bedrock {
+        api_key_env: Some(variable),
+        ..
+    }
+    | ModelConfig::OpenaiCompatible {
+        api_key_env: Some(variable),
+        ..
+    }
+    | ModelConfig::Openrouter {
+        api_key_env: variable,
+        ..
+    }
+    | ModelConfig::Anthropic {
+        api_key_env: variable,
+        ..
+    } = model
+    {
+        check_env_name(variable, problems);
     }
 }
 
@@ -2972,7 +2992,7 @@ pub enum ConfigError {
     #[error("gateway projection is not a trusted read-only source: {path}")]
     InsecureProjection { path: PathBuf },
     #[error(
-        "gateway configuration must be single-link, owned by the daemon UID, and not group/world writable: {path}"
+        "gateway configuration must be single-link, owned by a trusted UID, and not group/world writable: {path}"
     )]
     InsecureFile {
         path: PathBuf,

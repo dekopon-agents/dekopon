@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -168,6 +169,28 @@ class GroupTests(unittest.TestCase):
             with self.assertRaisesRegex(shard.Error, "doctest target"):
                 shard.doc_results(bad, targets)
 
+    def test_optimized_pair_times_both_packages_and_fails_for_either(self):
+        workflow = (SCRIPT.parents[1] / ".github/workflows/wasmtime-optimization.yml").read_text()
+        step = workflow.split("      - name: Test optimized broker and component host\n")[1]
+        body = textwrap.dedent(step.split("        run: |\n")[1].split("      - name:")[0])
+        packages = ("dekopon-broker-host", "dekopon-broker")
+        for failed in ("", *packages):
+            with self.subTest(failed=failed):
+                result = subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c",
+                     'python3() { echo "$*" >&2; [[ "$4" != "$FAILED" ]]; }\n' + body],
+                    env=dict(os.environ, PACKAGE="host-and-broker", FAILED=failed, RUNNER_TEMP="/tmp"),
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, int(bool(failed)), result.stderr)
+                self.assertEqual(result.stderr.splitlines(), [
+                    f"scripts/shard-tests.py cargo --group {name} --output /tmp/times cargo "
+                    f"--config .cargo/wasmtime-optimization.toml test --locked --all-features -p {name}"
+                    for name in packages
+                ])
+                if failed:
+                    self.assertIn(f"::error::Optimized tests failed for {failed}", result.stdout)
+
     def test_timed_cargo_keeps_the_optimized_dependency_patch(self):
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)
@@ -242,9 +265,13 @@ class GroupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)
             docs = {"identity": current, "group": "docs", "docs": {"b": [{"name": "doc", "status": "passed"}]}}
+            for record in (good, docs):
+                path = root / f"group-{record['group']}.json"
+                shard.profile.write_json(path, record)
+                with self.assertRaisesRegex(shard.Error, "receipt set"):
+                    shard.verify_groups(root, current, groups, Counter())
+                path.unlink()
             shard.profile.write_json(root / "group-docs.json", docs)
-            with self.assertRaisesRegex(shard.Error, "receipt set"):
-                shard.verify_groups(root, current, groups, Counter())
             receipt = root / "group-gateway.json"
             receipt.write_text(json.dumps(good))
             counts = Counter()

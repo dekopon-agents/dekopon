@@ -208,6 +208,27 @@ impl ProgressAdapter {
     }
 }
 
+impl super::Tally {
+    fn observe(&self, event: &ProgressEvent) {
+        if let ProgressEvent::ModelStep { .. } = event {
+            self.update(|activity| activity.steps = activity.steps.saturating_add(1));
+        }
+    }
+}
+
+impl ProgressSink for super::Tally {
+    fn emit(&self, event: ProgressEvent) {
+        self.observe(&event);
+    }
+
+    fn tool_ended(&self, outcome: dekopon_core::SpanOutcome) {
+        self.update(|activity| {
+            activity.tools += 1;
+            activity.failed_tools += u64::from(outcome != dekopon_core::SpanOutcome::Succeeded);
+        });
+    }
+}
+
 impl ProgressSink for ProgressAdapter {
     fn note(&self, text: ProgressNote, eta: Option<std::time::Duration>) -> Option<String> {
         if text.checklist().is_none()
@@ -282,10 +303,7 @@ impl ProgressSink for ProgressAdapter {
     }
 
     fn tool_ended(&self, outcome: dekopon_core::SpanOutcome) {
-        self.tally.update(|activity| {
-            activity.tools += 1;
-            activity.failed_tools += u64::from(outcome != dekopon_core::SpanOutcome::Succeeded);
-        });
+        self.tally.tool_ended(outcome);
     }
 
     fn commands(&self, commands: dekopon_shell::CommandSummary) {
@@ -300,9 +318,7 @@ impl ProgressSink for ProgressAdapter {
     }
 
     fn emit(&self, mut event: ProgressEvent) {
-        if let ProgressEvent::ModelStep { step, .. } = &event {
-            self.tally.update(|activity| activity.steps = *step);
-        }
+        self.tally.observe(&event);
         if let Some(call) = CallLine::of(&event) {
             let CallLines {
                 driver,
@@ -341,7 +357,6 @@ impl ProgressSink for ProgressAdapter {
             models,
             outcome,
             elapsed,
-            steps: model_steps,
             ..
         } = &mut event
         {
@@ -369,7 +384,6 @@ impl ProgressSink for ProgressAdapter {
                 }
             }
             self.tally.update(|activity| {
-                activity.steps = *model_steps;
                 for model in models.iter() {
                     activity.model(model);
                 }

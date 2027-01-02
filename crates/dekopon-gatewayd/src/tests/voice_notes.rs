@@ -555,7 +555,7 @@ async fn a_failed_listening_call_is_the_tools_error_and_the_turn_goes_on() {
         (mute, "the listening model returned no text"),
         (
             format!("http://{}", silent.local_addr().expect("address")),
-            "model turn deadline exceeded",
+            "model call deadline exceeded",
         ),
     ] {
         let (capture, _guard) = capture_spans();

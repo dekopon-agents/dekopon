@@ -9,7 +9,8 @@ pub(super) struct Run {
     pub(super) runtime: participants::Runtime,
     pub(super) past: PastRun,
     pub(super) prompt: Prompt,
-    pub(super) notes: Option<Notes>,
+    pub(super) personal: String,
+    pub(super) team: String,
     pub(super) memories: Option<String>,
     pub(super) rules: Rules,
     pub(super) assets: Arc<SessionAssets>,
@@ -57,13 +58,6 @@ pub(super) struct PastRun {
     pub(super) quote_reminder: Arc<std::sync::OnceLock<quotes::Reminder>>,
     pub(super) shared_room: bool,
     pub(super) slack_group_dm: bool,
-}
-
-pub(super) struct Notes {
-    pub(super) who: RunsAs,
-    pub(super) shell: ShellRuntime<Arc<BrokerLeg>>,
-    pub(super) personal: bool,
-    pub(super) team: bool,
 }
 
 pub(super) struct Rules {
@@ -187,6 +181,7 @@ impl PastRun {
                                 .map(|prior| prior.record.0.to_string())
                                 .collect();
                             let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                            recall::record_history(ids.len(), projected.bytes);
                             dekopon_telemetry::with_event_string_array(
                                 "memory.record.ids",
                                 &ids,
@@ -269,7 +264,10 @@ impl PastRun {
                         }
                     }
                 }
-                (Window::Journal { .. }, _) => (Vec::new(), None, ReplaySource::Journal),
+                (Window::Journal { .. }, _) => {
+                    recall::record_history(0, 0);
+                    (Vec::new(), None, ReplaySource::Journal)
+                }
                 (Window::Owned(history), _) => {
                     remembers_root = history
                         .turns()
@@ -328,7 +326,8 @@ impl Run {
             runtime: participants_runtime,
             mut past,
             prompt,
-            notes,
+            personal,
+            team,
             memories,
             rules,
             assets,
@@ -498,22 +497,20 @@ impl Run {
                 });
             }
             let mut text = text;
-            if let Some(Notes {
-                who,
-                shell: notes,
-                personal: personal_notes,
-                team: team_notes,
-            }) = notes
+            text.push_str(&personal);
+            let mut indexes = [team.as_str(), memories.as_deref().unwrap_or("")];
+            if (!team.is_empty() || memories.is_some())
+                && let Some(Commit::Journal { prior }) = &commit
+                && let Some(snapshot) = &recalled_journal
+                && model_claim
+                    .as_ref()
+                    .and_then(|claim| claim.scope.as_ref())
+                    .is_some_and(|scope| scope.conversation.kind == ConversationKind::DirectMessage)
             {
-                if personal_notes {
-                    learned::append_personal(&mut text, &skills, &notes, &who);
-                }
-                if team_notes {
-                    learned::append_team(&mut text, &notes, &who);
-                }
+                learned::omit_repeats(&mut indexes, snapshot, prior);
             }
-            if let Some(memories) = memories {
-                text.push_str(&memories);
+            for index in indexes {
+                text.push_str(index);
             }
             if has_quotes {
                 quote_reminder.get_or_init(|| quotes::Reminder::History);

@@ -41,6 +41,113 @@ async fn model_fragments_keep_their_sources_and_report_every_overlap() {
     }
 }
 
+async fn check_timeouts(directory: &Path, expected_path: &Path, models: &[&str]) -> String {
+    let report = crate::check(directory, None, None).await;
+    let [problem @ crate::GatewaydError::Config(ConfigError::Invalid { path, problems })] =
+        report.problems.as_slice()
+    else {
+        panic!("{report:?}");
+    };
+    let message = dekopon_core::error_chain(problem);
+    assert_eq!(path, expected_path, "{message}");
+    assert!(
+        message.contains(&expected_path.display().to_string()),
+        "{message}"
+    );
+    assert!(!message.contains("chat.yaml"), "{message}");
+    assert_eq!(problems.len(), models.len());
+    for &model in models {
+        assert!(problems.iter().any(|problem| matches!(
+            problem, ConfigProblem::InvalidModelTimeout { name } if name == model
+        )));
+        assert_eq!(
+            message.matches(&format!("model {model:?}")).count(),
+            1,
+            "{message}"
+        );
+    }
+    assert_eq!(
+        message.matches("timeout greater than zero").count(),
+        models.len(),
+        "{message}"
+    );
+    message
+}
+
+#[tokio::test]
+async fn check_names_the_model_fragment_regardless_of_file_order() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let host = directory.join("host.yaml");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&host).unwrap()).unwrap();
+    let timeout = settings["models"]["local-qwen"]["timeoutMs"].take();
+    settings["models"]["local-qwen"]["timeoutMs"] = json!(0);
+    write_source(&host, settings.to_string());
+
+    let message = check_timeouts(&directory, &host, &["local-qwen"]).await;
+    fs::rename(directory.join("chat.yaml"), directory.join("z-chat.yaml")).unwrap();
+    assert_eq!(
+        check_timeouts(&directory, &host, &["local-qwen"]).await,
+        message
+    );
+
+    settings["models"]["local-qwen"]["timeoutMs"] = timeout;
+    settings["catalogPath"] = json!("../dekopon.yaml");
+    write_source(host, settings.to_string());
+    let config = config::load(&directory, crate::current_uid())
+        .await
+        .unwrap();
+    assert_eq!(config.catalog_path, directory.join("../dekopon.yaml"));
+}
+
+#[tokio::test]
+async fn check_reports_each_invalid_model_once_across_fragments() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let host = directory.join("host.yaml");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&host).unwrap()).unwrap();
+    settings["models"]["local-qwen"]["timeoutMs"] = json!(0);
+    write_source(host, settings.to_string());
+    write_source(
+        directory.join("spare.yaml"),
+        json!({"models": {"spare": settings["models"]["local-qwen"]}}).to_string(),
+    );
+
+    check_timeouts(&directory, &directory, &["local-qwen", "spare"]).await;
+}
+
+#[tokio::test]
+async fn check_distinguishes_model_and_transport_environment_errors() {
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let host = directory.join("host.yaml");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&host).unwrap()).unwrap();
+    settings["models"]["local-qwen"]["apiKeyEnv"] = json!("invalid name");
+    write_source(&host, settings.to_string());
+
+    let check = async |expected: &Path, count| {
+        let report = crate::check(&directory, None, None).await;
+        let [crate::GatewaydError::Config(ConfigError::Invalid { path, problems })] =
+            report.problems.as_slice()
+        else {
+            panic!("{report:?}");
+        };
+        assert_eq!(path, expected);
+        assert_eq!(problems.len(), count);
+        assert!(
+            problems
+                .iter()
+                .all(|p| matches!(p, ConfigProblem::InvalidEnvironmentName))
+        );
+    };
+    check(&host, 1).await;
+    let chat = directory.join("chat.yaml");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&chat).unwrap()).unwrap();
+    settings["transports"][0]["botTokenEnv"] = json!("invalid name");
+    write_source(chat, settings.to_string());
+    check(&directory, 2).await;
+}
+
 #[tokio::test]
 async fn a_duplicate_model_key_names_the_file_and_model() {
     let root = temporary();
@@ -375,6 +482,81 @@ async fn deployed_liveness_fragment_refuses_in_check_and_boot() {
         boot,
         crate::GatewaydError::Config(ConfigError::Decode { .. })
     ));
+}
+
+#[tokio::test]
+async fn check_groups_route_decode_errors_by_file_in_path_order() {
+    use crate::GatewaydError::Config;
+    use dekopon_core::fragments::FragmentError;
+
+    let root = temporary();
+    let directory = check_fixture(root.path(), "reviewer", &[]);
+    let a = directory.join("a.yaml");
+    let b = directory.join("b.yaml");
+    write_source(&b, "routes: {/fauxlack/beta: {agnt: helper}}");
+    write_source(&a, "routes: {/fauxlack/alpha: {agnt: helper}}");
+
+    let assert_decode = |problem: &crate::GatewaydError, file: &Path, details: &[&str]| {
+        let Config(ConfigError::Decode {
+            path: Some(path),
+            source,
+        }) = problem
+        else {
+            panic!("{problem:?}");
+        };
+        assert_eq!(path, file);
+        let cause = source.to_string();
+        assert_eq!(
+            cause.matches("unknown field").count(),
+            details.len(),
+            "{cause}"
+        );
+        for detail in details {
+            assert_eq!(cause.matches(detail).count(), 1, "{cause}");
+        }
+    };
+    let alpha = "/fauxlack/alpha: unknown field `agnt`";
+    let beta = "/fauxlack/beta: unknown field `agnt`";
+    let gamma = "/fauxlack/gamma: unknown field `agnt`";
+    let report = crate::check(&directory, None, None).await;
+    let [first, second] = report.problems.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_decode(first, &a, &[alpha]);
+    assert_decode(second, &b, &[beta]);
+
+    write_source(&a, "routes: {/fauxlack/alpha: {agent: helper}}");
+    let report = crate::check(&directory, None, None).await;
+    let [only] = report.problems.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_decode(only, &b, &[beta]);
+
+    let bad_routes = "routes: {/fauxlack/beta: {agnt: helper}, /fauxlack/gamma: {agnt: helper}}";
+    let bad_root = "routes: {/fauxlack/beta: {agent: helper}, /fauxlack/gamma: {agent: helper}}\nbadTopLevel: true";
+    for (contents, path, details) in [
+        (bad_routes, &b, &[beta, gamma][..]),
+        (bad_root, &directory, &["unknown field `badTopLevel`"][..]),
+    ] {
+        write_source(&b, contents);
+        let report = crate::check(&directory, None, None).await;
+        let [only] = report.problems.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_decode(only, path, details);
+
+        write_source(&b, format!("{contents}\ncatalogPath: elsewhere.yaml"));
+        let report = crate::check(&directory, None, None).await;
+        let [
+            Config(ConfigError::Fragments(FragmentError::Conflicts { conflicts })),
+            decode,
+        ] = report.problems.as_slice()
+        else {
+            panic!("{report:?}");
+        };
+        assert_eq!(conflicts[0].key, "catalogPath");
+        assert_decode(decode, path, details);
+    }
 }
 
 #[tokio::test]

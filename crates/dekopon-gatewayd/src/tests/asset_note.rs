@@ -24,6 +24,7 @@ fn inventory(count: u64) -> Registered {
             .map(|id| asset(id, &format!("file-{id}.png"), "image/png", Some(1024)))
             .collect(),
         arrived: vec![count],
+        ..Registered::empty()
     }
 }
 
@@ -88,6 +89,7 @@ fn the_files_of_one_message_are_listed_in_the_order_they_were_sent() {
             .map(|(name, id)| asset(id, name, "image/png", Some(12 * 1024)))
             .collect(),
         arrived: vec![1, 2, 3],
+        ..Registered::empty()
     };
     let note = reference_note(
         &registered,
@@ -106,7 +108,7 @@ fn a_note_without_room_for_its_header_lists_the_newest_arrivals_in_order() {
     let mut registered = inventory(200);
     registered.arrived = vec![198, 199, 200];
     let line = |id: usize| NoteLine::Shown.render(&registered.inventory[id - 1], true);
-    let omission = "\n  198 older files, chat-asset:1 to chat-asset:198, are not listed for space; each number still works.";
+    let omission = "\n  198 older files, chat-asset:1 to chat-asset:198, are not listed for space.";
     let expected = format!("{omission}{}{}", line(199), line(200));
     let note = reference_note(
         &registered,
@@ -140,6 +142,7 @@ fn the_file_list_offers_commands_only_within_the_uploads_transfer_limit() {
             asset(6, "page.pdf", "application/pdf", Some(1024)),
         ],
         arrived: vec![6],
+        ..Registered::empty()
     };
     let note = reference_note(
         &registered,
@@ -172,6 +175,7 @@ fn only_listed_files_the_model_can_open_get_a_fetch_hint() {
     let registered = Registered {
         inventory: vec![asset(1, "small.png", "image/png", Some(1024)), clip],
         arrived: vec![],
+        ..Registered::empty()
     };
     let ogg = [AudioFormat::Ogg].into_iter().collect();
     let inputs = NativeInputs {
@@ -188,7 +192,7 @@ fn only_listed_files_the_model_can_open_get_a_fetch_hint() {
         )
     );
     let short = format!(
-        "{NOTE_HEADER}\n  1 older files, chat-asset:1 to chat-asset:1, are not listed for space; each number still works.{large}]"
+        "{NOTE_HEADER}\n  1 older files, chat-asset:1 to chat-asset:1, are not listed for space.{large}]"
     );
     assert_eq!(note(inputs, short.len()), short);
     let listener = NativeInputs {
@@ -228,6 +232,7 @@ fn audio_advice_distinguishes_the_model_limit_from_the_transfer_limit() {
             },
         ],
         arrived: vec![],
+        ..Registered::empty()
     };
     let inputs = NativeInputs {
         audio: [AudioFormat::Ogg].into_iter().collect(),
@@ -319,6 +324,7 @@ fn an_svg_is_read_with_asset_cat_only_when_the_leg_holds_it_and_the_label_is_in_
     let svg = |label: &str| Registered {
         inventory: vec![asset(2, "dekopon-diagram.svg", label, Some(19 * 1024))],
         arrived: vec![2],
+        ..Registered::empty()
     };
     let line = |label: &str, reader| {
         reference_note(
@@ -405,10 +411,41 @@ fn the_whole_note_uses_the_frozen_line_templates() {
 }
 
 #[test]
+fn a_short_note_counts_omitted_unavailable_files_without_promising_access() {
+    let store = retention_tests::store(1024);
+    let access = retention_tests::access("restored");
+    let mut files = inventory(2).inventory;
+    files.push(asset(3, "photo.heic", "image/heic", Some(1024)));
+    for file in &mut files {
+        file.source = Some(AssetSourceRef::Generated {
+            capability: "image.edit".into(),
+            invocation: file.id.to_string(),
+            derivation: None,
+        });
+    }
+    store.restore(&access, files, 4, Instant::now());
+    let registered = store.assets_for_access(&access, Vec::new(), Instant::now());
+    let expected = format!(
+        "{NOTE_HEADER}\n  2 older files, chat-asset:1 to chat-asset:2, are not listed for space.\n  chat-asset:3 — photo.heic — unavailable]"
+    );
+    let note = reference_note(
+        &registered,
+        NativeInputs::ALL,
+        TextReader::Absent,
+        expected.len(),
+    );
+    assert_eq!(note.text, expected);
+    assert_eq!(
+        (note.listed, note.omitted, note.bytes),
+        (1, 2, expected.len())
+    );
+}
+
+#[test]
 fn a_tiny_note_shrinks_before_it_drops() {
     let registered = inventory(200);
     let line = NoteLine::Shown.render(&registered.inventory[199], true);
-    let omission = "\n  199 older files, chat-asset:1 to chat-asset:199, are not listed for space; each number still works.";
+    let omission = "\n  199 older files, chat-asset:1 to chat-asset:199, are not listed for space.";
     let budget = line.len() + omission.len();
     let note = reference_note(&registered, NativeInputs::ALL, TextReader::AssetCat, budget);
     assert_eq!(note.text, format!("{omission}{line}"));

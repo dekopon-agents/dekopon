@@ -91,14 +91,8 @@ fn target(state: &Control, scope: Scope) -> Result<Target, Response> {
         ));
     }
     let generation = state.generation.load();
-    let route = generation
-        .routes
-        .find(
-            scope.transport.as_str(),
-            &scope.conversation,
-            &scope.subject,
-        )
-        .filter(|route| route.agent == scope.agent)
+    let route = state
+        .route(&generation.routes, &scope)
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
     let conversation = route.session_key(&scope.conversation);
     let reactions = route.reactions(

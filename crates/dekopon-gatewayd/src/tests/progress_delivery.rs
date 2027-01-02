@@ -34,6 +34,7 @@ async fn an_empty_answer_posts_only_the_failure_reply() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn slack_replies_with_the_rejected_batch_count_and_limit() {
+    let (capture, _guard) = capture_spans();
     let directory = temporary();
     let (broker, mut observed) = stub_broker(
         directory.path(),
@@ -105,6 +106,13 @@ async fn slack_replies_with_the_rejected_batch_count_and_limit() {
     .await;
     model.release_next();
     session.await.expect("the rejected turn unwinds");
+    let failed = capture.events_where("dekopon_gatewayd", &[("message", "gateway.turn.failed")]);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].field("error.type"), Some("too-many-tool-calls"));
+    assert_eq!(
+        failed[0].field("error"),
+        Some("model returned 11 tool calls in one step; the maximum is 10")
+    );
     let calls = mock.calls();
     assert_eq!(
         calls

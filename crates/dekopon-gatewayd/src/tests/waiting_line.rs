@@ -94,6 +94,22 @@ async fn unused_broker(directory: &Path) -> ResolvedBroker {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_past_the_last_place_shows_the_working_sign_until_its_turn_answers_it() {
     let (capture, _subscriber) = capture_spans();
+    two_threads_one_place().await;
+    let waits = waits(&capture);
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].0, "started");
+    assert_eq!(
+        capture
+            .events_where(
+                "dekopon_gatewayd::summary",
+                &[("summary.outcome", "queued"), ("summary.asked", "two")]
+            )
+            .len(),
+        1
+    );
+}
+
+pub(super) async fn two_threads_one_place() {
     let directory = temporary();
     let (broker, _observed) =
         stub_broker(directory.path(), listings(2, &["cli-probe.upper"])).await;
@@ -103,9 +119,19 @@ async fn a_message_past_the_last_place_shows_the_working_sign_until_its_turn_ans
     let running = signing_driver();
     let waiting = signing_driver();
 
-    let first = start(&runner, &route, sent("first", "one"), &running);
+    let first = start(
+        &runner,
+        &route,
+        received("first", sent("first", "one")),
+        &running,
+    );
     models.wait_until_entered().await;
-    let second = start(&runner, &route, sent("second", "two"), &waiting);
+    let second = start(
+        &runner,
+        &route,
+        received("second", sent("second", "two")),
+        &waiting,
+    );
     waiting.status_object().unwrap().wait_for_calls(1).await;
     until("typing shows beside the status", || {
         waiting.rendered().len() == 2
@@ -131,18 +157,7 @@ async fn a_message_past_the_last_place_shows_the_working_sign_until_its_turn_ans
         "the sign never blinks off: {shown:?}"
     );
     assert_eq!(shown.last().unwrap(), "status:idle");
-    let waits = waits(&capture);
-    assert_eq!(waits.len(), 1);
-    assert_eq!(waits[0].0, "started");
-    assert_eq!(
-        capture
-            .events_where(
-                "dekopon_gatewayd::summary",
-                &[("summary.outcome", "queued"), ("summary.asked", "two")]
-            )
-            .len(),
-        1
-    );
+    runner.thread_owner.drain().await;
 }
 
 #[tokio::test(start_paused = true)]

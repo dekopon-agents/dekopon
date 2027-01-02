@@ -35,7 +35,7 @@ fn stored(name: &'static str, schema: &str) -> Stored {
 }
 
 fn memories(directory: &Path, words: &[&str], stored: Vec<Stored>) -> BrokerFixture {
-    serve(directory, words, stored, |mut stdout, printed| {
+    serve(directory, words, stored, None, |mut stdout, printed| {
         std::thread::spawn(move || stdout.write_all(printed.as_bytes()).unwrap());
     })
 }
@@ -44,6 +44,7 @@ fn serve(
     directory: &Path,
     words: &[&str],
     stored: Vec<Stored>,
+    team: Option<&str>,
     mut print: impl FnMut(fs::File, String) + Send + 'static,
 ) -> BrokerFixture {
     let words = words
@@ -58,8 +59,13 @@ fn serve(
             access: memory.access,
         })
         .collect::<Vec<_>>();
+    let mut grants = vec![capability("cli-probe.upper")];
+    if team.is_some() {
+        grants.push(capability("turso.team-exec"));
+    }
     let databases = stored
         .into_iter()
+        .chain(team.map(|schema| self::stored("--team", schema)))
         .map(|memory| {
             let database = Connection::open_in_memory().unwrap();
             database.execute_batch(&memory.schema).unwrap();
@@ -73,9 +79,10 @@ fn serve(
             ..
         } = &request.request
         {
-            let first = claim.subjects.name().to_string().contains(":u1");
+            let first = claim.subjects.name() == &subject()
+                || claim.subjects.name().to_string().contains(":u1");
             let listing = ResponseEnvelope::chat_capabilities(
-                vec![capability("cli-probe.upper")],
+                grants.clone(),
                 words.clone(),
                 BTreeMap::new(),
                 Some(if first { "alice" } else { "bob" }.parse().unwrap()),
@@ -87,9 +94,15 @@ fn serve(
         let BrokerRequest::Run { word, argv, .. } = &request.request else {
             panic!("expected a command")
         };
-        assert_eq!(word, "memory");
         let [Arg::Text(name), Arg::Text(sql)] = argv.as_slice() else {
             panic!("a name and one SQL argument")
+        };
+        let capability = if name == "--team" {
+            assert_eq!(word, "turso");
+            "turso.team-exec"
+        } else {
+            assert_eq!(word, "memory");
+            "memory.read"
         };
         let (refusal, database) = &databases[name.as_str()];
         let result = match refusal {
@@ -123,7 +136,7 @@ fn serve(
             api_version: request.api_version,
             response: BrokerResponse::Ran {
                 outcome: RunOutcome::Invoked {
-                    capability: "memory.read".parse().unwrap(),
+                    capability: capability.parse().unwrap(),
                     input: json!({"sql": sql}),
                     secret_use: None,
                     result,
@@ -248,6 +261,7 @@ async fn three_lookups_start_together_and_join_even_when_the_turn_is_cancelled()
             dir.path(),
             &["memory"],
             stored.into(),
+            None,
             move |stdout, printed| {
                 send.try_send((stdout, printed)).unwrap();
             },
@@ -501,5 +515,149 @@ async fn a_later_speaker_sees_in_the_rooms_history_what_an_earlier_turn_listed()
                 )
             );
         }
+    }
+}
+
+async fn dm_indexes(window: MemoryWindow, clipped: Option<&str>, turns: &[(&str, &str, &str)]) {
+    let schema = |keys: &str| {
+        let mut schema = FACTS.to_owned();
+        for key in keys.chars() {
+            schema.push_str(&format!(
+                "INSERT INTO agent_fact VALUES ('{key}', '', '', '2026-12-10');"
+            ));
+        }
+        schema
+    };
+    let journal = temporary();
+    let vendor = vendor(turns.iter().map(|_| router_answer("ok")).collect()).await;
+    for (index, &(team, named, expected)) in turns.iter().enumerate() {
+        let directory = temporary();
+        let mut broker = serve(
+            directory.path(),
+            &["memory", "turso"],
+            vec![stored("house", &schema(named))],
+            Some(&schema(team)),
+            |mut stdout, printed| stdout.write_all(printed.as_bytes()).unwrap(),
+        );
+        let runner = journaled_runner(
+            learned::endpoint(&broker),
+            Arc::new(Router::new(&vendor)),
+            journal.path(),
+        );
+        let mut inbound = message(&format!("question {index}"));
+        inbound.message_id = MessageId::Native(format!("m{index}"));
+        let mut route = router_route(window);
+        if let Some(kept) = clipped {
+            let prefix = "[gateway: authenticated participant: alice]\nquestion 0\n\n[gateway: time 2026-12-10T00:00:00Z]\n\n";
+            route.memory_knobs.as_mut().unwrap().capture_max_item_bytes =
+                (prefix.len() + kept.len()) as u32;
+        }
+        run_session(runner, route, inbound, Arc::new(RecordingDriver::default())).await;
+        let requests = broker.recorded();
+        let reads = requests
+            .iter()
+            .filter_map(|request| {
+                if let BrokerRequest::Run { word, .. } = &request.request {
+                    return Some(word.as_str());
+                }
+                None
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reads, ["memory", "turso", "turso"], "turn {index}");
+
+        let bodies = vendor.bodies.lock();
+        assert_eq!(bodies.len(), index + 1);
+        let prompt = bodies[index]["messages"].as_array().unwrap();
+        let current = prompt.last().unwrap()["content"].as_str().unwrap();
+        assert!(current.ends_with(expected), "{current}");
+        for heading in [learned::OPENING, HEADING] {
+            assert_eq!(
+                current.matches(heading).count(),
+                expected.matches(heading).count(),
+                "{current}"
+            );
+        }
+        if index > window.limits.max_turns {
+            assert!(!prompt.iter().any(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("question 0"))
+            }));
+        } else if index > 0
+            && let Some(kept) = clipped
+        {
+            assert!(
+                prompt
+                    .iter()
+                    .filter_map(|m| m["content"].as_str())
+                    .any(|text| text.ends_with(kept))
+            );
+        } else if index > 0 {
+            assert!(prompt.starts_with(bodies[index - 1]["messages"].as_array().unwrap()));
+        }
+        if index == 2 {
+            for heading in [learned::OPENING, HEADING] {
+                assert_eq!(
+                    prompt
+                        .iter()
+                        .filter_map(|m| m["content"].as_str())
+                        .map(|text| text.matches(heading).count())
+                        .sum::<usize>(),
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dm_reuses_only_the_latest_complete_version_of_each_index() {
+    let team = format!("{}\n- a (2026-12-10)", learned::OPENING);
+    let named = format!("{HEADING}{HELP}\n- house: about house\n  - x");
+    let both = format!("{team}\n\n{named}");
+    dm_indexes(
+        window(),
+        None,
+        &[
+            ("a", "x", &both),
+            ("a", "x", ""),
+            ("a", "x", ""),
+            ("ab", "x", &format!("{team}\n- b (2026-12-10)")),
+            ("a", "x", &team),
+            ("a", "xy", &format!("{named}\n  - y")),
+            ("a", "x", &named),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dm_restores_unchanged_indexes_when_their_turn_leaves_the_window() {
+    let mut window = window();
+    window.limits.max_turns = 1;
+    let both = format!(
+        "{}\n- a (2026-12-10)\n\n{HEADING}{HELP}\n- house: about house\n  - x",
+        learned::OPENING
+    );
+    dm_indexes(
+        window,
+        None,
+        &[("a", "x", &both), ("a", "x", ""), ("a", "x", &both)],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clipped_named_index_leaves_the_preceding_team_index_visible() {
+    let team = format!("{}\n- a (2026-12-10)", learned::OPENING);
+    let named = format!("{HEADING}{HELP}\n- house: about house\n  - x");
+    let both = format!("{team}\n\n{named}\n  - y");
+    for partial in ["[gateway: Memories", &named] {
+        dm_indexes(
+            window(),
+            Some(&format!("{team}\n\n{partial}")),
+            &[("a", "xy", &both), ("a", "x", &named)],
+        )
+        .await;
     }
 }

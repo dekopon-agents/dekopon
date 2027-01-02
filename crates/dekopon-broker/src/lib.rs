@@ -39,7 +39,7 @@ use logins::LoginNaming;
 pub use memories::{MemoryConfig, MemoryOwner, MemoryProblem};
 mod question;
 mod signed_login;
-pub use signed_login::{GatewayAws, GatewayLogins, SignedLogin};
+pub use signed_login::{GatewayAws, GatewayLogins, ModelMounts, SignedLogin};
 mod vm_preconditions;
 pub use vm_preconditions::{IssuedToken, VmLoginError, is_exact_https_origin};
 use vm_preconditions::{LoginAccess, NamedSite};
@@ -1508,6 +1508,7 @@ pub struct Broker {
     identities: IdentityDirectory,
     broker_principal: PrincipalId,
     gate: AuthorizationGate,
+    model_mounts: Option<ModelMounts>,
     chat_memory: ChatMemory,
     console_smoke_nonce: [u8; 16],
     warned_unmapped: Mutex<BTreeSet<Subject>>,
@@ -1680,6 +1681,7 @@ impl Broker {
                 identities,
                 broker_principal,
                 gate: AuthorizationGate::new(),
+                model_mounts: None,
                 chat_memory: ChatMemory::default(),
                 console_smoke_nonce,
                 warned_unmapped: Mutex::new("broker.warned_unmapped", BTreeSet::new()),

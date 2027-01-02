@@ -115,10 +115,12 @@ pub(super) fn write_owner_only(path: &Path, contents: &[u8]) {
 }
 
 pub(crate) async fn candidate_or_refusal(
-    config_path: &Path,
+    config_path: impl Into<super::ConfigPaths>,
     mode: super::Mode<'_>,
 ) -> (Option<super::Candidate>, super::CheckReport) {
-    let (loaded, report) = super::load_candidate(config_path, mode).await;
+    let config = config_path.into();
+    let (loaded, report) =
+        super::load_candidate(&config.broker, config.gateway.as_deref(), mode).await;
     let candidate = match loaded {
         Some(super::Loaded::Candidate(candidate)) => Some(*candidate),
         Some(super::Loaded::Unchanged(_) | super::Loaded::Diff(_)) => {

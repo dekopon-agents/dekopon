@@ -99,6 +99,28 @@ fn map_values_keeps_only_the_first_result_per_array_entry() {
 }
 
 #[test]
+fn iterator_updates_drop_empty_results_and_keep_the_first_alias_even_when_null() {
+    let rows = json!([{"aliases":["a","b"]},{"aliases":[]},{"aliases":[null,"c"]}]);
+    for source in [".[] |= .aliases[]", ".[]? |= .aliases[]"] {
+        assert_filter(source, rows.clone(), json!(["a", null]));
+    }
+    for source in [".rows[] |= .aliases[]", ".rows[]? |= .aliases[]"] {
+        assert_filter(source, json!({"rows": rows}), json!({"rows": ["a", null]}));
+    }
+}
+
+#[test]
+fn iterator_updates_stop_after_the_first_result_per_item() {
+    for source in [
+        ".[] |= (., .+10)",
+        r#".[] |= (., error("unused"))"#,
+        "def first(f): 42; .[] |= (., .+10)",
+    ] {
+        assert_filter(source, json!([1, 2, 3]), json!([1, 2, 3]));
+    }
+}
+
+#[test]
 fn flattened_batches_yield_one_value_each_in_order_like_jq_1_7() {
     assert_filter(
         "[.[] | flatten(1)] | map_values(.[]?)",
@@ -541,6 +563,87 @@ fn deletions_resolve_disjoint_slices_and_indices_together() {
         ("del(.[1:][-2:],.[0])", json!([2, 3])),
     ] {
         assert_filter(source, json!([1, 2, 3, 4, 5]), expected);
+    }
+}
+
+#[test]
+fn missing_and_null_slices_read_as_null_and_delete_nothing_like_jq_1_7() {
+    for input in [json!({"rows":[1,2]}), json!({"rows":[1,2],"missing":null})] {
+        assert_filter(".missing[:1]", input.clone(), Value::Null);
+        assert_filter("del(.missing[:1])", input.clone(), input);
+    }
+    assert_filter(
+        "def null: 5; [.rows[:.n],.missing[.n:],.missing[0:1]?,path(.missing[:.n]),.missing[]?]",
+        json!({"rows":[1,2],"n":1}),
+        json!([[1],null,null,["missing",{"start":null,"end":1}]]),
+    );
+    assert_filter(
+        "[.[] | .a[:1]?]",
+        json!([{},{"a":null},{"a":[1,2]},{"a":"éé"},{"a":42}]),
+        json!([null, null, [1], "é"]),
+    );
+}
+
+#[test]
+fn deleting_an_optional_slice_preserves_other_selections_like_jq_1_7() {
+    for source in [
+        "del(.rows[0],.missing[:1])",
+        "del(.missing[:1],.rows[0])",
+        "(.rows[0],.missing[:1]) |= empty",
+        "(.missing[:1],.rows[0]) |= empty",
+        r#"delpaths([["rows",0],["missing",{"start":null,"end":1}]])"#,
+        r#"delpaths([["missing",{"start":null,"end":1}],["rows",0]])"#,
+    ] {
+        assert_filter(source, json!({"rows":[1,2]}), json!({"rows":[2]}));
+        assert_filter(
+            source,
+            json!({"rows":[1,2],"missing":null}),
+            json!({"rows":[2],"missing":null}),
+        );
+        assert_filter(
+            source,
+            json!({"rows":[1,2],"missing":[3,4]}),
+            json!({"rows":[2],"missing":[4]}),
+        );
+        let failed = filter(source, json!({"rows":[1,2],"missing":5}));
+        assert_ne!(failed.exit_code.get(), 0, "{source}: {failed:?}");
+        assert!(failed.output.starts_with("jq: "), "{source}: {failed:?}");
+        assert_eq!(failed.output.lines().count(), 1, "{source}: {failed:?}");
+    }
+}
+
+#[test]
+fn empty_updates_keep_null_slices_in_both_selector_orders() {
+    for source in [
+        "(.rows[0],.missing[:1]?) |= empty",
+        "(.missing[:1]?,.rows[0]) |= empty",
+    ] {
+        assert_filter(
+            source,
+            json!({"rows":[1,2],"missing":null}),
+            json!({"rows":[2],"missing":null}),
+        );
+    }
+    assert_filter(
+        r#"try ((.rows[0],.missing[:1]?) |= if . == null then error("null slice") else empty end) catch ."#,
+        json!({"rows":[1,2],"missing":null}),
+        json!("null slice"),
+    );
+}
+
+#[test]
+fn empty_updates_keep_null_slices_across_records() {
+    for source in [
+        "(.[] | .t[:1]?) |= empty",
+        "(.[] | .t[:1]) |= empty",
+        "def trim: .t[:1]?; (.[] | trim) |= empty",
+        r#"(.[] | if has("t") then .t[:1]? else empty end) |= empty"#,
+    ] {
+        assert_filter(
+            source,
+            json!([{"t":[1,2]},{"t":null},{}]),
+            json!([{"t":[2]},{"t":null},{}]),
+        );
     }
 }
 

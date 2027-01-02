@@ -130,7 +130,8 @@ async fn each_distinct_lock_change_drains_once_an_identical_rewrite_never_and_a_
         serde_json::to_value(dekopon_storage_host::StorageLimits::default()).unwrap();
     document["storage"]["rootPath"] = json!("storage");
     write_config(&broker.config(), &document);
-    let storage = broker.directory.path().join("storage");
+    let directory = broker.directory.path().canonicalize().unwrap();
+    let storage = directory.join("storage");
     drop(dekopon_storage_host::StorageHost::open(&storage, Default::default()).unwrap());
     let pool = storage.join("workspace/pools/example/channel/shared/local/local/channel");
     fs::create_dir_all(pool.join("tree")).unwrap();

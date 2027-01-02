@@ -506,9 +506,32 @@ permit(principal == Dekopon::Principal::"cpetersen", action == Dekopon::Action::
     for path in [&provider, &secret, &policy, &config] {
         owned(path, server_uid, gid, 0o600, root);
     }
+    let settings = directory.path().join("gateway.d");
+    fs::create_dir(&settings).unwrap();
+    owned(&settings, 0, gid, 0o750, root);
+    let file = settings.join("gateway.yaml");
+    fs::write(
+        &file,
+        "apiVersion: dekopon.dev/gatewayd/v1alpha1\nmodels: {}\n",
+    )
+    .unwrap();
+    owned(&file, 0, gid, 0o640, root);
+    let mut check = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"));
+    check
+        .arg("check")
+        .arg(&config)
+        .arg("--gateway-config")
+        .arg(&file);
+    if root {
+        check.uid(server_uid).gid(gid);
+    }
+    let report = wait(&mut check);
+    assert!(report.status.success(), "broker check failed: {report:?}");
     let mut command = Command::new(env!("CARGO_BIN_EXE_dekopon-brokerd"));
     command
         .args(["--config", config.to_str().unwrap()])
+        .arg("--gateway-config")
+        .arg(&settings)
         .env("RUST_LOG", "error")
         .stdin(Stdio::null());
     if root {

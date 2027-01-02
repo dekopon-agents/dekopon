@@ -753,6 +753,21 @@ fn check_shows_inherited_values_and_their_sources_in_both_formats() {
     let folder = "/slack/workspace-slack/dm";
     let connection = "/slack/workspace-slack";
     let cleared = "/slack/workspace-slack/dm/cleared";
+    let channel = "/slack/workspace-slack/channel";
+    let group = "/slack/workspace-slack/group";
+    let faux = "/fauxlack/pretend";
+    let faux_dm = "/fauxlack/pretend/dm";
+    let faux_channel = "/fauxlack/pretend/channel";
+    let faux_group = "/fauxlack/pretend/group";
+    let mut pretend: serde_json::Value = serde_yaml::from_str(include_str!(
+        "../../../../examples/standalone-gateways/fauxlack.yaml"
+    ))
+    .unwrap();
+    config["transports"]
+        .as_array_mut()
+        .unwrap()
+        .push(pretend["transports"][0].take());
+    config["fauxlack"] = pretend["fauxlack"].take();
     config["models"]["fast"] = config["models"]["local-reasoning"].clone();
     config["models"]["fast"]["classes"] = json!([]);
     config["models"]["fast"]["mount"] = json!(false);
@@ -760,7 +775,13 @@ fn check_shows_inherited_values_and_their_sources_in_both_formats() {
         "/": {"agent":agent,"limits":{"maxSteps":42},"githubEvents":["pull_request"]},
         (connection): {"id":"ignored","models":["fast"],"menu":["local-reasoning","fast","local-reasoning","local-reasoning"]},
         (folder): {"models":["fast","fast"],"limits":{"maxDurationMs":9000}},
-        (cleared): {"id":"uclear","menu":[]}
+        (cleared): {"id":"uclear","menu":[]},
+        (channel): {"menu":["local-reasoning"]},
+        (group): {"menu":["local-reasoning"]},
+        (faux): {"menu":["local-reasoning"]},
+        (faux_dm): {},
+        (faux_channel): {},
+        (faux_group): {"menu":[]}
     });
     write_gateway_fixture(&path, &config.to_string());
     let json = gateway_check(&path, None);
@@ -773,7 +794,7 @@ fn check_shows_inherited_values_and_their_sources_in_both_formats() {
         .map(|w| w.as_str().unwrap())
         .filter(|w| w.starts_with('/'))
         .collect::<Vec<_>>();
-    assert_eq!(warnings.len(), 3, "{report}");
+    assert_eq!(warnings.len(), 6, "{report}");
     assert!(warnings.contains(&r#"/slack/workspace-slack/dm: model "fast" is already mounted"#));
     assert!(
         warnings
@@ -793,6 +814,18 @@ fn check_shows_inherited_values_and_their_sources_in_both_formats() {
         .unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
+    let table_warnings: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("warning\t"))
+        .filter(|line| line.starts_with('/'))
+        .collect();
+    assert_eq!(table_warnings, warnings);
+    for source in [channel, group, faux] {
+        let expected = format!(
+            "{source} sets menu, which does nothing there: only threads in one-to-one Slack DMs offer the model picker"
+        );
+        assert!(warnings.contains(&expected.as_str()), "{report}");
+    }
     for (folder, key, value, source) in [
         (folder, "limits.maxSteps", json!(42), "/"),
         (folder, "limits.maxDurationMs", json!(9000), folder),
@@ -803,6 +836,12 @@ fn check_shows_inherited_values_and_their_sources_in_both_formats() {
             connection,
         ),
         (cleared, "menu", json!([]), cleared),
+        (channel, "menu", json!(["local-reasoning"]), channel),
+        (group, "menu", json!(["local-reasoning"]), group),
+        (faux, "menu", json!(["local-reasoning"]), faux),
+        (faux_dm, "menu", json!(["local-reasoning"]), faux),
+        (faux_channel, "menu", json!(["local-reasoning"]), faux),
+        (faux_group, "menu", json!([]), faux_group),
         (folder, "models", json!("local-reasoning"), "/"),
         (cleared, "models", json!("fast"), connection),
         (folder, "models", json!("fast"), connection),

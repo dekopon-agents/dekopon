@@ -515,6 +515,7 @@ pub enum AssetHint<'a> {
 }
 
 pub struct ReplyAttachments {
+    helper: Option<dekopon_process::JobArtifacts>,
     limit: AttachmentLimit,
     queued: Mutex<Queued>,
     registrar: Arc<dyn GeneratedAssetStore>,
@@ -530,6 +531,7 @@ impl ReplyAttachments {
         transport: String,
     ) -> Self {
         Self {
+            helper: None,
             limit,
             registrar,
             transport,
@@ -538,6 +540,15 @@ impl ReplyAttachments {
             messages: None,
             queued: Mutex::new("attachment.queued", Default::default()),
         }
+    }
+    pub fn for_helper(
+        registrar: Arc<dyn GeneratedAssetStore>,
+        transport: String,
+        files: dekopon_process::JobArtifacts,
+    ) -> Self {
+        let mut slot = Self::new(AttachmentLimit::NONE, registrar, transport);
+        slot.helper = Some(files);
+        slot
     }
     pub fn with_post(
         self,
@@ -687,12 +698,17 @@ impl ReplyAttachments {
     pub fn receive(
         &self,
         attached: impl IntoIterator<Item = (NewAsset, OwnedFd)>,
-        removed: Vec<u64>,
-        sent: Vec<AssetSend>,
+        mut removed: Vec<u64>,
+        mut sent: Vec<AssetSend>,
         (capability, invocation): (&str, &str),
         hint: Option<AssetHint<'_>>,
     ) -> String {
         let mut note = String::new();
+        if self.helper.is_some() && (!removed.is_empty() || !sent.is_empty()) {
+            removed.clear();
+            sent.clear();
+            note.push_str("[gateway: a subagent can't remove or send chat files. Ask the agent that started you to do it.]\n");
+        }
         for id in removed {
             match self.registrar.remove(id) {
                 Ok(()) => {
@@ -736,6 +752,11 @@ impl ReplyAttachments {
             match self.registrar.register(descriptor, &metadata, capability, invocation) {
                 Ok(id) => {
                     let label: String = metadata.content_type.chars().filter(|c| !c.is_control()).take(128).collect();
+                    if let Some(files) = &self.helper {
+                        files.record(id);
+                        note.push_str(&format!("[gateway: this file ({label}, {} bytes) goes back with your answer]\n", metadata.bytes));
+                        continue;
+                    }
                     let add = match hint {
                         Some(AssetHint::JobResult(ids)) => {
                             ids.record(id);
@@ -1421,6 +1442,25 @@ mod tests {
         }
         fn delivery_failed(&self, _: UndeliveredFiles) {}
     }
+    #[test]
+    fn a_helpers_output_slot_cannot_remove_or_send_shared_inputs() {
+        let slot =
+            ReplyAttachments::for_helper(Arc::new(Store), "local".into(), Default::default());
+        let note = slot.receive(
+            [],
+            vec![1],
+            vec![AssetSend::Unnamed(2)],
+            ("", ""),
+            Some(AssetHint::Send),
+        );
+        assert_eq!(slot.remaining(), 0);
+        assert!(slot.take().is_empty());
+        assert_eq!(
+            note,
+            "[gateway: a subagent can't remove or send chat files. Ask the agent that started you to do it.]\n"
+        );
+    }
+
     #[test]
     fn finishing_the_reply_closes_its_post_slot() {
         let queue = ReplyAttachments::new(AttachmentLimit::NONE, Arc::new(Store), "discord".into())

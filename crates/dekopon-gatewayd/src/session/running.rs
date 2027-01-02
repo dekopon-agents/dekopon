@@ -609,12 +609,18 @@ impl Resumed {
     }
 }
 
-pub(super) async fn in_file(work: impl FnOnce() + Send + 'static) {
-    if let Err(error) = offload(work).await {
-        dekopon_core::warn_event!(
-            event: "gateway_turn_file_failed",
-            class: dekopon_core::TaskOutcome::from(error).category()
-        );
+pub(super) async fn in_file<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    match offload(work).await {
+        Ok(value) => Some(value),
+        Err(error) => {
+            dekopon_core::warn_event!(
+                event: "gateway_turn_file_failed",
+                class: dekopon_core::TaskOutcome::from(error).category()
+            );
+            None
+        }
     }
 }
 
@@ -754,6 +760,40 @@ impl TurnFile {
 
     pub(crate) fn repeats_timeout(&self) -> bool {
         self.endings.lock().repeats_failure()
+    }
+
+    pub(crate) async fn prevent_pickup(self: &Arc<Self>, said: Option<String>) -> bool {
+        if self.folder.store.is_none() {
+            return true;
+        }
+        let turn = Arc::clone(self);
+        let Some(waiting) = in_file(move || {
+            if let State::Waiting(_, early) = &mut *turn.state.lock() {
+                // A concurrent Began must commit the stop with the opening.
+                early.push(Line::Over {
+                    delivered: false,
+                    said: None,
+                });
+                if let Some(cut) = &turn.resumes {
+                    cut.remove();
+                }
+                true
+            } else {
+                turn.over(false, said, None);
+                false
+            }
+        })
+        .await
+        else {
+            return false;
+        };
+        if waiting {
+            self.tracking.taken();
+            if self.tracking.checkpoint().await.is_err() {
+                return false;
+            }
+        }
+        !self.store_failed()
     }
 
     pub(crate) async fn timeout_posted(self: &Arc<Self>, said: Option<String>) {

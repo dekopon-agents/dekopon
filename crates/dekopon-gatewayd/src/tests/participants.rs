@@ -1519,9 +1519,12 @@ async fn ana_joins_the_askers_turn(
         )
         .with_current_subscriber()
     };
-    let task = tokio::spawn(run(slack_speaker(9, "asker request")));
+    let task = tokio::spawn(run(slack_speaker(9, "Summarize the report.")));
     models.wait_until_entered().await;
-    run(slack_speaker(8, "Ana's request")).await;
+    run(slack_speaker(8, "Post the chart.")).await;
+    let mut correction = slack_speaker(9, "Only summarize the first page.");
+    correction.message_id = MessageId::Native("1700000000.000010".into());
+    run(correction).await;
     models.release();
     finish(task).await;
     (models, runner, route)
@@ -1673,13 +1676,14 @@ fn press_frame(user: &str, post: &Value) -> Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_participants_question_is_theirs_to_press_and_starts_their_turn() {
     for (handle, presser, bystander, name, request) in [
-        ("p2", "U8XYZ", "U9XYZ", "ana", "Ana's request"),
+        ("p2", "U8XYZ", "U9XYZ", "ana", "Post the chart."),
         (
             "p1",
             "U9XYZ",
             "U8XYZ",
             "asker",
-            "asker request\n\nAna's request",
+            "Summarize the report.\n\nOnly summarize the first page.\n\n\
+             [gateway: context from drn:slack:user:t0123abc:u8xyz]\nPost the chart.",
         ),
     ] {
         let fixture = SlackFollowFixture::new().await;
@@ -1740,20 +1744,19 @@ async fn a_participants_question_is_theirs_to_press_and_starts_their_turn() {
             resumed.subject.name().canonical(),
             format!("drn:slack:user:t0123abc:{}", presser.to_lowercase())
         );
-        assert!(
-            resumed
-                .text
-                .ends_with(&format!("Selected: JSON\nOriginal request:\n{request}")),
-            "{}",
-            resumed.text
+        let decision = format!(
+            "Continue the original task with this decision.\nQuestion: Which format?\nText / JSON\n\
+             Selected: JSON\nOriginal request:\n{request}"
         );
+        assert_eq!(resumed.text, decision);
         run_session(runner, route, resumed, driver).await;
         stop.send(()).unwrap();
         finish(service).await;
-        let opening = models.prompt(2).pop().unwrap().1;
-        assert!(
-            opening.contains(&format!("authenticated participant: {name}, handle p1")),
-            "{opening}"
+        let (role, opening) = models.prompt(2).pop().unwrap();
+        assert_eq!(role, "user");
+        assert_eq!(
+            opening,
+            format!("[gateway: authenticated participant: {name}, handle p1]\n{decision}")
         );
     }
 }

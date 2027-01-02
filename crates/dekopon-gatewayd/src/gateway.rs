@@ -1518,11 +1518,7 @@ impl Gateway {
                 };
             }
             let scope = if followable.is_some() || missed {
-                transport::OwnerStop::through_message(
-                    &message,
-                    missed.then_some(stopped_at),
-                    room_stop,
-                )
+                transport::OwnerStop::through_message(&message, stopped_at, room_stop)
             } else {
                 transport::OwnerStop::All
             };

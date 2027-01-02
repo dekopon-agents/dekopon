@@ -452,8 +452,7 @@ impl RoutingTable {
             .filter(|route| route.binds(model))
             .any(|route| {
                 !baseline
-                    .routes
-                    .get(&route.path)
+                    .nearest_destination(&route.path)
                     .and_then(Destination::answering)
                     .is_some_and(|old| {
                         old.agent == route.agent
@@ -602,8 +601,12 @@ impl RoutingTable {
         self.connections
             .get(transport)
             .and_then(|connection| self.chat_ids.deepest(connection, conversation, person))
-            .and_then(|path| path.upward().find_map(|path| self.routes.get(&path)))
+            .and_then(|path| self.nearest_destination(&path))
             .unwrap_or(&Destination::Silent)
+    }
+
+    fn nearest_destination(&self, path: &FolderPath) -> Option<&Destination> {
+        path.upward().find_map(|path| self.routes.get(&path))
     }
 
     pub fn len(&self) -> usize {

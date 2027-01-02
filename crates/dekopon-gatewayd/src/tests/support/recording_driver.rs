@@ -119,6 +119,7 @@ struct RecordingSteerAck(PartCalls);
 
 #[derive(Default)]
 pub(crate) struct RecordingDriver {
+    pub(crate) delivered: Option<Mutex<Vec<Vec<u8>>>>,
     replies: PartCalls,
     typing: Option<RecordingTyping>,
     status: Option<RecordingStatus>,
@@ -134,6 +135,11 @@ impl RecordingDriver {
             log: Arc::clone(&self.replies.log),
             ..PartCalls::default()
         }
+    }
+
+    pub(crate) fn capturing_images(mut self) -> Self {
+        self.delivered = Some(Mutex::default());
+        self
     }
 
     pub(crate) fn with_typing(mut self, interval: Duration) -> Self {
@@ -319,6 +325,11 @@ impl ChatDriver for RecordingDriver {
             | ReplyTarget::WhatsApp { .. } => {}
         }
         self.replies.count()?;
+        if let Some(delivered) = &self.delivered {
+            delivered
+                .lock()
+                .extend(reply.images.iter().map(|image| image.bytes().unwrap()));
+        }
         self.replies.record(DriverCall::Reply {
             text: reply.text,
             images: reply.images.iter().map(|image| image.len()).collect(),

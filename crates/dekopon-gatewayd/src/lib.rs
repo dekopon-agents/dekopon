@@ -905,9 +905,14 @@ pub enum CheckWarning {
     #[error("model {model} reads {variable} from the environment at boot")]
     ModelCredential { model: String, variable: String },
     #[error(
-        "sessions.memory.path is unset. History expires on idle or restart and memory tools are unavailable"
+        "sessions.memory.path is unset. Chat history expires on idle or restart and memory tools are unavailable.{}",
+        if *durable {
+            " On persistent routes, sessions.durable.path can still hold unencrypted subagent conversations and tool results across restarts."
+        } else {
+            ""
+        }
     )]
-    MemoryWithoutJournal,
+    MemoryWithoutJournal { durable: bool },
     #[error(
         "sessions.durable is unset. Token budgets are counted in memory, so a restart resets all token budgets. Set sessions.durable.path to keep the count"
     )]
@@ -1212,6 +1217,18 @@ fn catalog_problems(error: dekopon_config::ConfigError) -> Vec<GatewaydError> {
     reported
 }
 
+fn check_reload(
+    active: &config::GatewaySources,
+    proposed: &config::GatewaySources,
+) -> Result<(), config::ConfigError> {
+    let categories = active.changes(proposed)?.restart_required;
+    if categories.is_empty() {
+        Ok(())
+    } else {
+        Err(config::ConfigError::RestartRequired { categories })
+    }
+}
+
 async fn load_candidate_with_service(
     config_path: &Path,
     catalog_path: Option<&Path>,
@@ -1274,7 +1291,9 @@ async fn load_candidate_with_service(
                 && config.journal.is_none()
                 && routes.has_persistent_memory()
             {
-                report.warnings.push(CheckWarning::MemoryWithoutJournal);
+                report.warnings.push(CheckWarning::MemoryWithoutJournal {
+                    durable: config.durable.is_some(),
+                });
             }
             if mode == config::LoadMode::Check {
                 match config::checked(&config.origins, &settings) {
@@ -1311,47 +1330,48 @@ async fn load_candidate_with_service(
     };
     let reload_scope = ProbeScope::Every;
     let probe = probe.or_else(|| active.map(|_| (&reload_scope, &probe::Vendor::LIVE)));
-    match (probe, &config) {
-        (Some((scope, vendor)), Some(config)) => {
-            probe::probe(
-                config,
-                routes.as_ref(),
-                scope,
-                active.map(|(config, _, routes)| (config, routes)),
-                vendor,
-                &mut report,
-            )
-            .await;
+    let Some(config) = config else {
+        if probe.is_some() {
+            report.skipped(Stage::Probe);
         }
-        (Some(_), None) => report.skipped(Stage::Probe),
-        (None, _) => {}
+        return (None, report);
+    };
+    let sources = config::GatewaySources {
+        config: settings,
+        catalog: catalog_sources,
+        ca_bundles: config.ca_sources.clone(),
+    };
+    if let Some((_, old, _)) = active {
+        if !report.problems.is_empty() {
+            return (None, report);
+        }
+        if let Err(error) = check_reload(old, &sources) {
+            report.problems.push(error.into());
+            return (None, report);
+        }
     }
-    let candidate = match (config, routes, catalog) {
-        (Some(config), Some(routes), Some(catalog)) if report.problems.is_empty() => {
-            let sources = config::GatewaySources {
-                config: settings,
-                catalog: catalog_sources,
-                ca_bundles: config.ca_sources.clone(),
-            };
-            let changes = active.map(|(_, old, _)| old.changes(&sources)).transpose();
-            match (changes, config::serving_files(&sources.config, &catalog)) {
-                (Ok(Some(changes)), _) if !changes.restart_required.is_empty() => {
-                    report.problems.push(
-                        config::ConfigError::RestartRequired {
-                            categories: changes.restart_required,
-                        }
-                        .into(),
-                    );
-                    None
-                }
-                (Ok(_), Ok(files)) => Some(Candidate {
+    if let Some((scope, vendor)) = probe {
+        probe::probe(
+            &config,
+            routes.as_ref(),
+            scope,
+            active.map(|(config, _, routes)| (config, routes)),
+            vendor,
+            &mut report,
+        )
+        .await;
+    }
+    let candidate = match (routes, catalog) {
+        (Some(routes), Some(catalog)) if report.problems.is_empty() => {
+            match config::serving_files(&sources.config, &catalog) {
+                Ok(files) => Some(Candidate {
                     files,
                     sources,
                     config,
                     routes,
                     prepared,
                 }),
-                (Err(error), _) | (_, Err(error)) => {
+                Err(error) => {
                     report.problems.push(error.into());
                     None
                 }

@@ -1,7 +1,7 @@
 use super::Chat;
 use super::chat::{Calls, Pace, due};
 use crate::{
-    config::{LivenessSettings, WorkingReaction},
+    config::WorkingReaction,
     routes::BoundRoute,
     transport::{ChatDriver, InboundMessage, LivenessTarget, Status},
 };
@@ -17,17 +17,19 @@ use tokio::{
 pub(crate) struct SignInputs {
     target: Arc<LivenessTarget>,
     transport: String,
-    settings: LivenessSettings,
+    working: WorkingReaction,
 }
 impl SignInputs {
     pub(crate) fn of(route: &BoundRoute, message: &InboundMessage) -> Option<Self> {
         Some(Self {
             target: Arc::new(message.liveness.clone()?),
             transport: message.transport.clone(),
-            settings: route
+            working: route
                 .indicators
                 .get(&message.conversation.kind)
-                .map_or_else(LivenessSettings::default, |resolved| resolved.settings),
+                .map_or_else(WorkingReaction::default, |resolved| {
+                    resolved.settings.working
+                }),
         })
     }
 }
@@ -73,7 +75,7 @@ impl WaitingSign {
 impl ShownSign {
     pub(crate) async fn show(mut self, driver: Arc<dyn ChatDriver>) {
         let calls = Calls::new(driver, self.inputs.transport, self.visible);
-        let mut light = Light::new(self.inputs.target, self.inputs.settings);
+        let mut light = Light::new(self.inputs.target, self.inputs.working);
         light.open(&calls).await;
         loop {
             tokio::select! {
@@ -102,7 +104,7 @@ impl ShownSign {
 
 struct Light {
     target: Arc<LivenessTarget>,
-    settings: LivenessSettings,
+    working: WorkingReaction,
     status: Pace,
     typing: Pace,
     reaction: Pace,
@@ -112,10 +114,10 @@ struct Light {
     typing_at: Option<Instant>,
 }
 impl Light {
-    fn new(target: Arc<LivenessTarget>, settings: LivenessSettings) -> Self {
+    fn new(target: Arc<LivenessTarget>, working: WorkingReaction) -> Self {
         Self {
             target,
-            settings,
+            working,
             status: Pace::new("status"),
             typing: Pace::new("typing"),
             reaction: Pace::new("reaction"),
@@ -130,7 +132,7 @@ impl Light {
         if sign.lift.send(Lift::Take(tx)).is_ok()
             && let Ok(mut old) = dekopon_concurrency::wait("progress.sign", rx).await
         {
-            if old.target == self.target && old.settings == self.settings {
+            if old.target == self.target && old.working == self.working {
                 *self = old;
                 return;
             }
@@ -152,7 +154,7 @@ impl Light {
     async fn open(&mut self, calls: &Calls) {
         self.status_at = calls.driver.status().map(|_| Instant::now());
         self.typing_at = calls.driver.typing().map(|_| Instant::now());
-        if self.settings.working == WorkingReaction::On {
+        if self.working == WorkingReaction::On {
             let target = Arc::clone(&self.target);
             let mut reaction = Pace::new("reaction");
             tokio::join!(biased; Self::react(calls, &target, &mut reaction), self.renew(calls));
@@ -195,10 +197,7 @@ impl Light {
             self.typing_at =
                 (!self.typing.given_up()).then(|| Instant::now() + typing.renew_every());
         }
-        if self.settings.working == WorkingReaction::Auto
-            && !self.status_active
-            && !self.typing_active
-        {
+        if self.working == WorkingReaction::Auto && !self.status_active && !self.typing_active {
             Self::react(calls, &self.target, &mut self.reaction).await;
         }
     }
@@ -247,7 +246,7 @@ pub(super) async fn keep(
         }
         return;
     };
-    let mut light = Light::new(Arc::new(target.clone()), chat.inputs.settings);
+    let mut light = Light::new(Arc::new(target.clone()), chat.inputs.settings.working);
     match sign {
         Some(sign) => light.take_over(&chat.calls, sign).await,
         None => light.open(&chat.calls).await,

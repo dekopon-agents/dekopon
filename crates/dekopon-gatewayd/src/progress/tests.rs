@@ -76,6 +76,7 @@ const STALL: Duration = Duration::from_secs(60);
 #[derive(Debug, Default)]
 struct Recorder {
     calls: Mutex<Vec<Call>>,
+    reaction_targets: Mutex<Vec<LivenessTarget>>,
     refuse_progress: AtomicU32,
     refuse_status: AtomicU32,
     refuse_typing: AtomicU32,
@@ -267,8 +268,9 @@ impl StatusText for Surfaces {
 
 #[async_trait]
 impl InboundReaction for Surfaces {
-    async fn set(&self, _target: &LivenessTarget, present: bool) -> Result<(), TransportError> {
+    async fn set(&self, target: &LivenessTarget, present: bool) -> Result<(), TransportError> {
         self.recorder.held(&self.recorder.hold_reaction)?;
+        self.recorder.reaction_targets.lock().push(target.clone());
         self.recorder.push(Call::Reaction(present));
         self.recorder.stalled(&self.recorder.stall_reaction).await;
         if self.recorder.counted(&self.recorder.refuse_reaction) {
@@ -3012,6 +3014,12 @@ fn stopped_turns_keep_specific_model_failures_and_the_default_reply() {
             std::io::ErrorKind::UnexpectedEof.into(),
         )),
         InferenceError::Protocol(ProtocolFailure::NoChoices),
+        InferenceError::Protocol(ProtocolFailure::RetryAfter {
+            delay: Duration::ZERO,
+            source: Box::new(ProtocolFailure::Decode(
+                serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
+            )),
+        }),
         InferenceError::Attachment(dekopon_model::asset::BlobError::Unknown),
         InferenceError::Cancelled,
         InferenceError::OverBudget(Refusal {
@@ -3542,6 +3550,24 @@ fn a_helper_that_ends_before_its_own_helper_makes_a_floor() {
 }
 
 #[test]
+fn a_nested_helper_finishing_after_its_parent_still_counts_in_the_open_trace() {
+    let message = Arc::new(super::Tally::default());
+    let job = message.job();
+    let outer = job.helper();
+    let nested = outer.tally.helper();
+    nested.tally.update(|activity| {
+        activity.steps = 2;
+        activity.tools = 1;
+    });
+    drop(outer);
+    drop(nested);
+    let activity = job.summary();
+    assert_eq!((activity.steps, activity.tools), (2, 1));
+    let starter = message.summary();
+    assert_eq!((starter.steps, starter.tools), (0, 0));
+}
+
+#[test]
 fn jobs_contribute_usage_only_when_finished() {
     use dekopon_model::inference::AttemptOutcome::Succeeded;
 
@@ -4061,45 +4087,154 @@ async fn native_stop_during_the_first_model_call_answers_only_a_confirmed_waitin
     }
 }
 
-#[tokio::test]
-async fn thread_stop_after_the_first_tool_answers_a_confirmed_waiting_reaction() {
+async fn stop_after_first_tool(offers: Offers, via: CancelVia, working: Call, idle: Call) {
     let tool = producer_events("checking", None, Some("probe"))
         .await
         .into_iter()
         .find(|event| matches!(event, ProgressEvent::ToolStarted { .. }))
         .unwrap();
     tokio::time::pause();
-    let (input, recorder, shown) = waiting_follow(
-        Offers(&[Surface::Reaction, Surface::Renewal, Surface::Slack]),
-        liveness(false),
-    );
-    tokio::pin!(shown);
-    assert!(futures_util::poll!(&mut shown).is_pending());
-    assert_eq!(recorder.calls(), [Call::Reaction(true)]);
-    let cancel = input.cancellation.clone();
-    let (mut policy, sink) = ProgressPolicy::start(input);
+    for sign in [liveness(true), liveness(false)] {
+        let (mut input, recorder, shown) = waiting_follow(offers, sign);
+        input.settings = liveness(false).settings;
+        tokio::pin!(shown);
+        assert!(futures_util::poll!(&mut shown).is_pending());
+        assert_eq!(recorder.calls(), std::slice::from_ref(&working));
+        let cancel = input.cancellation.clone();
+        let (mut policy, sink) = ProgressPolicy::start(input);
+        sink.emit(started());
+        sink.emit(answered_with_tool(1));
+        sink.work_started();
+        sink.emit(tool.clone());
+        tokio::time::timeout(CALL_DEADLINE, shown)
+            .await
+            .expect("sign transferred");
+        settle().await;
+        let turn = &policy.chat.inputs;
+        assert_eq!(
+            super::live_text(
+                turn.driver.as_ref(),
+                turn.settings,
+                turn.target.as_ref(),
+                &turn.reply
+            ),
+            dekopon_model::model::LiveText::Hidden
+        );
+        assert!(cancel.cancel(CancelSource::User { via }));
+        settle().await;
+        policy.terminal(Terminal::Silent).await;
+        assert_eq!(
+            recorder.calls(),
+            [working.clone(), stopped_in_thread(), idle.clone()]
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_stop_after_the_first_tool_keeps_the_waiting_status_until_the_reply() {
+    stop_after_first_tool(
+        Offers(&[
+            Surface::Status,
+            Surface::Renewal,
+            Surface::Slack,
+            Surface::Stream,
+        ]),
+        CancelVia::NativeStop,
+        Call::Status(Status::Working),
+        Call::Status(Status::Idle),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn thread_stop_after_the_first_tool_answers_a_confirmed_waiting_reaction() {
+    stop_after_first_tool(
+        Offers(&[
+            Surface::Reaction,
+            Surface::Renewal,
+            Surface::Slack,
+            Surface::Stream,
+        ]),
+        CancelVia::StopReply,
+        Call::Reaction(true),
+        Call::Reaction(false),
+    )
+    .await;
+}
+
+async fn take_waiting_sign(
+    input: ProgressInputs,
+    shown: impl Future<Output = ()>,
+) -> ProgressPolicy {
+    let (policy, sink) = ProgressPolicy::start(input);
     sink.emit(started());
-    sink.emit(answered_with_tool(1));
     sink.work_started();
-    sink.emit(tool);
     tokio::time::timeout(CALL_DEADLINE, shown)
         .await
         .expect("sign transferred");
     settle().await;
-    assert_eq!(recorder.calls(), [Call::Reaction(true)]);
-    assert!(cancel.cancel(CancelSource::User {
-        via: CancelVia::StopReply
-    }));
-    settle().await;
+    policy
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_waiting_status_renews_on_its_original_schedule() {
+    let (mut input, recorder, shown) = waiting_follow(
+        Offers(&[Surface::Status, Surface::Renewal, Surface::Slack]),
+        liveness(true),
+    );
+    input.settings = liveness(false).settings;
+    let half = input.driver.session_status_renewal().unwrap() / 2;
+    tokio::pin!(shown);
+    assert!(futures_util::poll!(&mut shown).is_pending());
+    advance(half).await;
+    let mut policy = take_waiting_sign(input, shown).await;
+    let working = Call::Status(Status::Working);
+    assert_eq!(recorder.calls(), std::slice::from_ref(&working));
+    advance(half).await;
+    assert_eq!(recorder.calls(), [working.clone(), working]);
     policy.terminal(Terminal::Silent).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_target_moves_the_waiting_reaction_to_the_new_message() {
+    let (mut input, recorder, shown) = waiting_follow(
+        Offers(&[Surface::Reaction, Surface::Renewal, Surface::Slack]),
+        liveness(false),
+    );
+    let old = slack_target();
+    let mut new = slack_target();
+    if let LivenessTarget::Slack { message_ts, .. } = &mut new {
+        *message_ts = "1700000000.000003".into();
+    }
+    input.target = Some(new.clone());
+    let mut policy = take_waiting_sign(input, shown).await;
     assert_eq!(
         recorder.calls(),
         [
             Call::Reaction(true),
-            stopped_in_thread(),
-            Call::Reaction(false)
+            Call::Reaction(false),
+            Call::Reaction(true)
         ]
     );
+    policy.terminal(Terminal::Silent).await;
+    assert_eq!(
+        *recorder.reaction_targets.lock(),
+        [old.clone(), old, new.clone(), new]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn turning_off_working_reactions_clears_the_waiting_reaction_at_handoff() {
+    let (mut input, recorder, shown) = waiting_follow(
+        Offers(&[Surface::Reaction, Surface::Renewal, Surface::Slack]),
+        liveness(false),
+    );
+    input.settings.working = crate::config::WorkingReaction::Off;
+    let mut policy = take_waiting_sign(input, shown).await;
+    let expected = [Call::Reaction(true), Call::Reaction(false)];
+    assert_eq!(recorder.calls(), expected);
+    policy.terminal(Terminal::Silent).await;
+    assert_eq!(recorder.calls(), expected);
 }
 
 #[tokio::test(start_paused = true)]
