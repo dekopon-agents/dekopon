@@ -282,6 +282,48 @@ async fn run_refuses_with_exactly_the_problem_check_reports() {
 }
 
 #[tokio::test]
+async fn check_and_startup_name_the_session_directory_that_is_a_file() {
+    let root = temporary();
+    let file = root.path().join("state.sqlite");
+    write_source(&file, "");
+    let dir = root.path().join("data");
+    create_source_dir(&dir);
+    for (memory, assets, failed, valid) in [
+        (&file, &dir, "sessions.memory.path", "sessions.assets.path"),
+        (&dir, &file, "sessions.assets.path", "sessions.memory.path"),
+    ] {
+        let directory = check_fixture(
+            root.path(),
+            "reviewer",
+            &[(
+                "sessions.yaml",
+                json!({
+                    "apiVersion": config::CONFIG_API_VERSION,
+                    "sessions": {"memory": {"path": memory}, "assets": {"path": assets}}
+                }),
+            )],
+        );
+        let report = crate::check(&directory, None, None).await;
+        let [problem] = report.problems.as_slice() else {
+            panic!("one problem: {:?}", report.problems);
+        };
+        let chain = dekopon_core::error_chain(problem);
+        let error = crate::run(
+            &directory,
+            futures_util::stream::pending(),
+            Duration::ZERO,
+            32,
+        )
+        .await
+        .expect_err("a file cannot serve as a session directory");
+        assert_eq!(dekopon_core::error_chain(&error), chain);
+        assert!(chain.contains(failed), "{chain}");
+        assert!(chain.contains("NotADirectory"), "{chain}");
+        assert!(!chain.contains(valid), "{chain}");
+    }
+}
+
+#[tokio::test]
 async fn unused_indicators_warn_in_merged_fragments() {
     let root = temporary();
     let directory = check_fixture(root.path(), "reviewer", &[]);
