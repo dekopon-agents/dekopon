@@ -101,6 +101,39 @@ fn chatgpt_export_emits_secret_manifests_and_raw_credentials() {
 }
 
 #[test]
+fn chatgpt_export_rejects_quiet_before_reading_credentials() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let fixture = credential_fixture(directory.path(), CREDENTIAL_FIXTURE);
+    let export = ["auth", "chatgpt", "export", "--expose-credential"];
+    for auth_file in [fixture, directory.path().join("missing-auth.json")] {
+        for format in [&[][..], &["--format", "raw"]] {
+            for position in 1..=export.len() {
+                let (before, after) = export.split_at(position);
+                let output = binary()
+                    .env_clear()
+                    .args(before)
+                    .arg("--quiet")
+                    .args(after)
+                    .args(format)
+                    .arg("--auth-file")
+                    .arg(&auth_file)
+                    .output()
+                    .expect("export starts");
+                let diagnostics = stderr(&output);
+                assert_eq!(
+                    output.status.code(),
+                    Some(2),
+                    "{before:?} --quiet {after:?} {format:?} {auth_file:?}: {diagnostics}"
+                );
+                assert!(diagnostics.contains("--quiet"), "{diagnostics}");
+                assert!(!diagnostics.contains("rotates"), "{diagnostics}");
+                assert!(output.stdout.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn chatgpt_export_rejects_unusable_credentials() {
     for (contents, diagnostic) in [
         (None, "not logged in to ChatGPT"),
@@ -157,6 +190,15 @@ fn auth_isolated_from_gateway_config_transport_and_telemetry_discovery() {
 fn status_formats_and_logout_never_disclose_credentials() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let auth_file = credential_fixture(directory.path(), CREDENTIAL_FIXTURE);
+    let quiet = binary()
+        .env_clear()
+        .args(["auth", "--quiet", "chatgpt", "status", "--auth-file"])
+        .arg(&auth_file)
+        .output()
+        .expect("status starts");
+    assert_eq!(quiet.status.code(), Some(0), "{}", stderr(&quiet));
+    assert!(quiet.stdout.is_empty());
+
     for format in ["table", "name", "json", "yaml"] {
         let output = binary()
             .env_clear()

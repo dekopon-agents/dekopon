@@ -111,6 +111,16 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Some(cli::Command::Auth(options)) => {
+            if options.quiet
+                && let cli::AuthCommand::ChatGpt {
+                    command: cli::ChatGptAuthCommand::Export { .. },
+                } = &options.account
+            {
+                eprintln!(
+                    "dekopon-gatewayd: remove --quiet from auth chatgpt export to write the credential to stdout"
+                );
+                return ExitCode::from(2);
+            }
             return match bounded_runtime(builder, BLOCKING_EXIT_TIMEOUT, auth_output::run(options))
             {
                 Ok(0) => ExitCode::SUCCESS,
