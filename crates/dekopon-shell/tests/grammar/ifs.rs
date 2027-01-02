@@ -432,6 +432,80 @@ fn pipeline_stages_keep_the_final_commands_error_after_eof() {
 }
 
 #[test]
+fn mixed_appends_keep_progress_and_errors_in_pipeline_order_as_in_bash() {
+    let script = r#"{ printf 'a\nb\n' | while read x; do
+        echo "checking $x" >>log; grep ok "$x" || tail -n 1 log
+    done | { sort >report; echo done >>log; }; } 2>>log;
+    sed 's/^grep: \([ab]\): .*/missing \1/' log"#;
+    compare_result(script, Diagnostics::Compare);
+    let expected = "checking a\nmissing a\nchecking b\nmissing b\ndone";
+    for shell in [
+        Interpreter::new(Limits::default(), shell_threads()),
+        Interpreter::new(Limits::default(), shell_threads()).with_tool_output(Default::default()),
+    ] {
+        let result = shell.run(script, &Fixture::default());
+        assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+        assert_eq!(result.output, expected);
+    }
+}
+
+#[test]
+fn mixed_appends_survive_nested_joins_as_in_bash() {
+    let script = "echo old >log; { {
+        { echo first >&2; echo progress >>log; } |
+        { sort; echo second >&2; echo done >>log; echo last >&2; };
+        cat log;
+    } | { sort; echo end >>log; }; } 2>>log; echo ---; cat log";
+    compare_result(script, Diagnostics::Compare);
+    assert_eq!(
+        output(script),
+        "done\nfirst\nlast\nold\nprogress\nsecond\n---\nold\nfirst\nprogress\nsecond\ndone\nlast\nend"
+    );
+}
+
+#[test]
+fn mixed_appends_charge_only_diagnostics_to_the_shared_budget() {
+    let second = format!("echo second{} >&2", "0".repeat(115));
+    for limits in [
+        Limits {
+            max_output_lines: 2,
+            ..Limits::default()
+        },
+        Limits {
+            max_output_bytes: 128,
+            ..Limits::default()
+        },
+    ] {
+        for (extra, log) in [
+            ("", "done:... redirected diagnostics truncated ...:"),
+            (
+                "echo third >&2;",
+                "... redirected diagnostics truncated ...:done:",
+            ),
+        ] {
+            let first = "echo first >&2; echo progress >>log";
+            let rest = format!("{second}; {extra} echo done >>log");
+            for pipeline in [
+                format!("{{ {first}; {rest}; }} | sort"),
+                format!("{{ {first}; }} | {{ sort; {rest}; }}"),
+            ] {
+                let script = format!(
+                    r"{{ {pipeline}; echo after >&2; }} 2>>log;
+                    sed 's/^second0*$/second/' log | tr '\n' ':'"
+                );
+                let result = run_with(&script, limits);
+                assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
+                assert_eq!(
+                    result.output,
+                    format!("first:progress:second:{log}"),
+                    "{script}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn pipeline_stages_spend_one_log_budget_even_after_eof() {
     for limits in [
         Limits {

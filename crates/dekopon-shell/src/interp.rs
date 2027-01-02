@@ -700,7 +700,7 @@ impl CapturedBytes {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct StderrCapture {
     destination: Destination,
     flush: Flush,
@@ -711,16 +711,64 @@ struct StderrCapture {
     notice_bytes: Option<usize>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum Flush {
     OnClose,
     BeforeNextCommand {
         unterminated: bool,
-        stage_writes: Option<std::ops::Range<usize>>,
+        stage: Option<StageLog>,
     },
     WithStdout {
         depth: usize,
     },
+}
+
+#[derive(Debug)]
+struct StageLog {
+    start: usize,
+    diagnostics: Vec<std::ops::Range<usize>>,
+}
+
+impl StageLog {
+    fn record(mut self, log: &CapturedBytes, len: usize) -> Option<Self> {
+        let offset = log.prefix.len().checked_sub(self.start)?;
+        if self
+            .diagnostics
+            .last()
+            .is_some_and(|last| offset < last.end)
+        {
+            return None;
+        }
+        if len == 0 || log.omitted.bytes != 0 {
+            return Some(self);
+        }
+        if let Some(last) = self.diagnostics.last_mut()
+            && last.end == offset
+        {
+            last.end += len;
+        } else {
+            self.diagnostics.push(offset..offset + len);
+        }
+        Some(self)
+    }
+
+    fn join(
+        self,
+        parent: &mut StderrCapture,
+        log: &mut CapturedBytes,
+        bytes: &[u8],
+        notice: Option<usize>,
+    ) {
+        let mut offset = 0;
+        let count = self.diagnostics.len();
+        for (index, range) in self.diagnostics.into_iter().enumerate() {
+            parent.append_direct(log, &bytes[offset..range.start]);
+            offset = range.end;
+            let trailing = if index + 1 == count { notice } else { None };
+            parent.join_diagnostics(&bytes[range], trailing);
+        }
+        parent.append_direct(log, &bytes[offset..]);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -789,16 +837,16 @@ impl StderrCapture {
         }
     }
 
-    fn take(&mut self) -> CapturedBytes {
+    fn take(&mut self, log: Option<&CapturedBytes>) -> CapturedBytes {
         if let Flush::BeforeNextCommand {
             unterminated,
-            stage_writes,
+            stage,
         } = &mut self.flush
             && !self.held.is_empty()
         {
             *unterminated = !self.held.ends_with(b"\n");
-            if let Some(writes) = stage_writes {
-                writes.end += self.held.len();
+            if let (Some(writes), Some(log)) = (stage.take(), log) {
+                *stage = writes.record(log, self.held.len());
             }
         }
         let remaining = match &mut self.hold {
@@ -809,6 +857,21 @@ impl StderrCapture {
         CapturedBytes {
             prefix: std::mem::take(&mut self.held),
             omitted: std::mem::take(&mut self.omitted),
+        }
+    }
+
+    fn append_direct(&mut self, log: &mut CapturedBytes, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            let pending = self.take(Some(log));
+            log.append(&pending.prefix, pending.omitted);
+            log.append(bytes, Omitted::default());
+        }
+    }
+
+    fn join_diagnostics(&mut self, bytes: &[u8], notice: Option<usize>) {
+        self.push_bytes(&bytes[..bytes.len().saturating_sub(notice.unwrap_or(0))]);
+        if notice.is_some() {
+            self.truncate();
         }
     }
 
@@ -1417,7 +1480,7 @@ impl<'a> Evaluator<'a> {
         } else if let Sink::Buffer { .. } = stderr {
             capture.flush = Flush::BeforeNextCommand {
                 unterminated: false,
-                stage_writes: None,
+                stage: None,
             };
         }
         self.stderr_capture.push(capture);
@@ -1476,7 +1539,15 @@ impl<'a> Evaluator<'a> {
     fn flush_stderr(&mut self) -> Result<(), FatalError> {
         if let Some(capture) = self.stderr_capture.last_mut() {
             let output = StageOut::at(capture.destination.clone());
-            let bytes = capture.take();
+            let log = match &capture.destination {
+                Destination::Buffer(name, _) => self.buffers.get(name),
+                Destination::Terminal
+                | Destination::Diagnostics
+                | Destination::Pipe
+                | Destination::Discard
+                | Destination::Capture => None,
+            };
+            let bytes = capture.take(log);
             output.merged(self, bytes)?;
         }
         Ok(())
@@ -2080,20 +2151,26 @@ impl<'a> Evaluator<'a> {
     }
 
     fn stage_stderr(&self) -> StderrCapture {
-        let Some(mut capture) = self.separate_stderr_log().cloned() else {
-            return self.capture_stderr(&Sink::Diagnostics);
-        };
-        if let Flush::BeforeNextCommand { stage_writes, .. } = &mut capture.flush
-            && let Destination::Buffer(name, _) = &capture.destination
+        let mut capture = self.capture_stderr(&Sink::Diagnostics);
+        if let Some(parent) = self.stderr_capture.last()
+            && let Flush::BeforeNextCommand { unterminated, .. } = parent.flush
+            && let Destination::Buffer(name, _) = &parent.destination
         {
-            *stage_writes = self
+            let stage = self
                 .buffers
                 .get(name)
                 .filter(|log| log.omitted.bytes == 0)
-                .map(|log| {
-                    let offset = log.prefix.len();
-                    offset..offset
+                .map(|log| StageLog {
+                    start: log.prefix.len(),
+                    diagnostics: Vec::new(),
                 });
+            capture.flush = Flush::BeforeNextCommand {
+                unterminated,
+                stage,
+            };
+            capture.lines = parent.lines;
+            capture.hold = parent.hold.clone();
+            capture.notice_bytes = parent.notice_bytes;
         }
         capture
     }
@@ -2108,21 +2185,20 @@ impl<'a> Evaluator<'a> {
 
     fn take_stage_stderr(&mut self) -> Option<StderrCapture> {
         let mut capture = self.stderr_capture.pop()?;
-        if let Flush::BeforeNextCommand {
-            stage_writes: Some(writes),
-            ..
-        } = &capture.flush
+        if let Flush::BeforeNextCommand { stage, .. } = &mut capture.flush
+            && let Some(writes) = stage.take()
             && let Destination::Buffer(name, _) = &capture.destination
             && let Some(Written {
                 change: Change::Appended,
                 by: Writer::Command,
             }) = self.jobs.written.get(name)
             && let Some(log) = Arc::make_mut(&mut self.buffers).get_mut(name)
-            && log.prefix.len() == writes.end
+            && let Some(writes) = writes.record(log, capture.held.len())
         {
             let mut flushed = log.prefix.split_off(writes.start);
             flushed.append(&mut capture.held);
             capture.held = flushed;
+            *stage = Some(writes);
             log.omitted.append(capture.omitted);
             capture.omitted = std::mem::take(&mut log.omitted);
             self.jobs.written.restore(name, None);
@@ -2290,18 +2366,21 @@ impl<'a> Evaluator<'a> {
         let Some(capture) = diagnostics else {
             return;
         };
-        if let Flush::BeforeNextCommand { .. } = capture.flush
-            && let Some(parent) = self.stderr_capture.last_mut()
+        if let Some(parent) = self.stderr_capture.last_mut()
+            && let Flush::BeforeNextCommand { stage, .. } = capture.flush
         {
-            let end = capture
-                .held
-                .len()
-                .saturating_sub(capture.notice_bytes.unwrap_or(0));
-            parent.push_bytes(&capture.held[..end]);
-            parent.omitted.append(capture.omitted);
-            if capture.notice_bytes.is_some() {
-                parent.truncate();
+            if let Some(writes) = stage
+                && let Destination::Buffer(name, _) = &capture.destination
+            {
+                let log = Arc::make_mut(&mut self.buffers)
+                    .entry(name.clone())
+                    .or_default();
+                writes.join(parent, log, &capture.held, capture.notice_bytes);
+                self.jobs.written.mark_command(name, Change::Appended);
+            } else {
+                parent.join_diagnostics(&capture.held, capture.notice_bytes);
             }
+            parent.omitted.append(capture.omitted);
         } else {
             capture
                 .finish()
@@ -3332,7 +3411,7 @@ impl<'a> Evaluator<'a> {
             if let Destination::Buffer(target, _) = &capture.destination
                 && target == name
             {
-                let pending = capture.take();
+                let pending = capture.take(self.buffers.get(name));
                 self.append_buffer(name, pending);
             }
         }
