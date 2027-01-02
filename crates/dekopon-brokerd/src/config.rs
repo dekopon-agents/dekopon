@@ -1693,7 +1693,7 @@ async fn resolve(
         .max_total_memory_bytes
         .is_some_and(|maximum| maximum < host_limits.max_memory_bytes)
     {
-        return Err(ConfigError::InvalidHostLimits);
+        return Err(ConfigError::TotalMemoryBelowStore);
     }
     let maximum_response = host_limits
         .max_output_bytes
@@ -2158,6 +2158,8 @@ pub enum ConfigError {
     },
     #[error("host timeout must be positive")]
     InvalidHostLimits,
+    #[error("hostLimits.maxTotalMemoryBytes must be at least hostLimits.maxMemoryBytes")]
+    TotalMemoryBelowStore,
     #[error("http.plaintextHosts is invalid: {source}")]
     InvalidPlaintextHost {
         #[source]

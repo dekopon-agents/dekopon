@@ -82,18 +82,17 @@ async fn aggregate_memory_defaults_and_partial_limits_are_resolved_and_validated
         Some(256 * 1024 * 1024)
     );
 
-    document["hostLimits"] = host_limits_document(Some(
-        u64::try_from(dekopon_broker_host::BrokerHostLimits::default().max_memory_bytes)
-            .expect("default fits u64")
-            - 1,
-    ));
+    document["hostLimits"] = json!({
+        "maxMemoryBytes": 67_108_864,
+        "maxTotalMemoryBytes": 67_108_864,
+    });
     write_config(&path, &document);
-    let error = config::load(&path, uid)
+    let resolved = config::load(&path, uid)
         .await
-        .expect_err("an unusable aggregate ceiling refuses to load");
-    assert!(
-        matches!(error, config::ConfigError::InvalidHostLimits),
-        "{error:?}"
+        .expect("an aggregate ceiling equal to one store loads");
+    assert_eq!(
+        resolved.host_options.max_total_memory_bytes,
+        Some(67_108_864)
     );
 
     let defaults = dekopon_broker_host::BrokerHostLimits::default();
@@ -111,15 +110,22 @@ async fn aggregate_memory_defaults_and_partial_limits_are_resolved_and_validated
     );
     assert_eq!(resolved.broker_limits.max_constraint_sets, 2_048);
 
-    document["hostLimits"] = json!({"maxTotalMemoryBytes": defaults.max_memory_bytes - 1});
-    write_config(&path, &document);
-    let error = config::load(&path, uid)
-        .await
-        .expect_err("an aggregate ceiling below the defaulted per-store ceiling refuses");
-    assert!(
-        matches!(error, config::ConfigError::InvalidHostLimits),
-        "{error:?}"
-    );
+    let memory_error = "hostLimits.maxTotalMemoryBytes must be at least hostLimits.maxMemoryBytes";
+    for (limits, reason) in [
+        (json!({"maxMemoryBytes": 536_870_912}), memory_error),
+        (json!({"maxTotalMemoryBytes": 67_108_863}), memory_error),
+        (json!({"maxTimeoutMs": 0}), "host timeout must be positive"),
+    ] {
+        document["hostLimits"] = limits;
+        write_config(&path, &document);
+        let report = crate::check(&path, None, None).await;
+        let [problem @ crate::BrokerdError::Config(_)] = report.problems.as_slice() else {
+            panic!("{report:?}");
+        };
+        let expected = format!("broker configuration is invalid: {reason}");
+        assert_eq!(dekopon_core::error_chain(problem), expected);
+        assert_eq!(crate::reload_entries(problem), [expected]);
+    }
 
     document["hostLimits"] = json!({"maxTotalMemoryBytes": 256 * 1024 * 1024, "typo": 1});
     write_config(&path, &document);
