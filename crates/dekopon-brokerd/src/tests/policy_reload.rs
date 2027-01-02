@@ -52,6 +52,41 @@ async fn a_policy_edit_swaps_in_one_step_and_records_what_it_loaded() {
 }
 
 #[tokio::test]
+async fn reload_warns_once_when_a_permitted_command_lacks_a_constraint_set() {
+    use tracing_subscriber::prelude::*;
+
+    let mut fixture = ResidentFixture::boot().await;
+    let owner = crate::Coordination::new(fixture.path.clone(), fixture.active);
+    let (_, upper) = POLICIES.split_at(POLICIES.find("@id(\"chat-agent-upper\")").unwrap());
+    let reverse = upper.replace("upper", "reverse");
+    write_owner_only(&fixture.cedar, format!("{POLICIES}\n{reverse}").as_bytes());
+
+    let capture = dekopon_test_support::CaptureLayer::new();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let warnings = || {
+        capture.events_where(
+            "dekopon_brokerd::audit",
+            &[
+                ("audit.event", "config.startup.warning"),
+                ("reason", "unconstrained-capability"),
+            ],
+        )
+    };
+    assert_eq!(reloaded(&owner).await.1, Reload::Applied);
+    let logged = warnings();
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].field("capability.id"), Some("cli-probe.reverse"));
+    assert_eq!(reloaded(&owner).await.1, Reload::Unchanged);
+    assert_eq!(warnings().len(), 1);
+
+    fixture.document["capabilities"]["cli-probe"]["capabilities"]["cli-probe.reverse"] = json!({});
+    write_config(&fixture.path, &fixture.document);
+    assert_eq!(reloaded(&owner).await.1, Reload::Applied);
+    assert_eq!(warnings().len(), 1);
+}
+
+#[tokio::test]
 async fn projected_grants_change_on_one_live_broker_and_a_bad_edit_keeps_the_last_policy() {
     use std::os::unix::fs::symlink;
 
