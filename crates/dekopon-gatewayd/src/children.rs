@@ -176,6 +176,10 @@ impl ScriptRuntime for HelperRuntime {
         self.shell.questions()
     }
 
+    fn asset_cat_available(&self) -> bool {
+        self.shell.asset_cat_available()
+    }
+
     fn fs_put_available(&self) -> bool {
         self.shell.fs_put_available()
     }
@@ -2600,6 +2604,136 @@ pub(crate) mod tests {
         assert!(matches!(outcome, Err(ChildRefusal::Deadline(after)) if after.is_zero()));
         assert_eq!(fixture.script.calls(), 0);
         assert!(fixture.broker.requests.lock().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clipped_text_fetch_points_to_the_file_only_with_both_command_and_grant() {
+        use crate::asset::{AssetAccess, NativeInputs, SessionAssets};
+        use crate::tests::{
+            ModelScript, answer, asset_store, capability, fetch_asset_call, invoked, pending,
+            plain_response, private_conversation_key, script_call, tool_message,
+        };
+        use dekopon_broker_protocol::Streams;
+        use dekopon_test_support::BrokerFixture;
+
+        let mut log = "line\n".repeat(10_000);
+        log.replace_range(4_999 * 5..5_000 * 5, "FAIL\n");
+        let store = Arc::new(asset_store());
+        let access = AssetAccess::one_shot(
+            private_conversation_key("dev", "second", SUBJECT),
+            "grant".into(),
+        );
+        let files = store.assets_for_access(
+            &access,
+            vec![
+                pending("first.txt", "text/plain", 2),
+                pending("log.txt", "text/plain", log.len() as u64),
+            ],
+            std::time::Instant::now(),
+        );
+        assert_eq!(files.arrived, [1, 2]);
+        drop(store.admit(&access, 2, log.as_bytes()).unwrap());
+        let assets = Arc::new(SessionAssets::new(
+            store,
+            access,
+            None,
+            Handle::current(),
+            NativeInputs::ALL,
+        ));
+
+        for (grant, words, readable) in [
+            ("asset.cat", vec!["asset".into()], true),
+            ("asset.ls", vec!["asset".into()], false),
+            ("asset.cat", vec![], false),
+        ] {
+            let directory = crate::tests::temporary();
+            let broker = BrokerFixture::scripted(directory.path(), move |request, mut fds| {
+                if let BrokerRequest::Capabilities { .. } = &request.request {
+                    return Some(plain_response(ResponseEnvelope::capabilities(
+                        vec![capability(grant)],
+                        words.clone(),
+                        BTreeMap::new(),
+                    )));
+                }
+                let BrokerRequest::Run {
+                    word,
+                    argv,
+                    assets,
+                    streams,
+                    ..
+                } = &request.request
+                else {
+                    panic!("{:?}", request.request)
+                };
+                assert_eq!(word, "asset");
+                assert_eq!(
+                    *argv,
+                    [Arg::Text("cat".into()), Arg::Asset(0.try_into().unwrap())]
+                );
+                let [row] = assets.as_slice() else {
+                    panic!("{assets:?}")
+                };
+                assert_eq!(row.id, 2);
+                let streams = Streams::split_from(&mut fds, *streams).unwrap();
+                let mut file = fs::File::from(fds.pop().unwrap());
+                std::io::copy(&mut file, &mut fs::File::from(streams.stdout)).unwrap();
+                Some(plain_response(invoked(
+                    "asset.cat",
+                    json!({"source": "chat-asset:2"}),
+                )))
+            });
+            let mut turns = vec![fetch_asset_call(2)];
+            if readable {
+                turns.push(script_call("asset cat chat-asset:2 | grep FAIL"));
+            }
+            turns.push(answer("Checked."));
+            let model = ModelScript::new(turns);
+            let mut fixture = Fixture::new(false, Vec::new(), 1).await;
+            fixture.assets = Some(Arc::clone(&assets));
+            let children = Arc::get_mut(&mut fixture.children).unwrap();
+            children.broker.socket_path = broker.socket().to_owned();
+            children.models = Arc::new(ModelCache::new(Arc::new(Arc::clone(&model))));
+            let parent = fixture.register(
+                &claim("writer", ChatTransportKind::Local, direct("second"), None),
+                &fixture.tree(Duration::from_secs(60)),
+            );
+            let selection = assets
+                .select(&[dekopon_shell::Arg::Asset(2.try_into().unwrap())])
+                .await
+                .unwrap();
+            let body = json!({"task":"review","input":"","assets":["chat-asset:2"]});
+            let review = Assignment::Start(
+                serde_json::from_value(body.clone()).unwrap(),
+                body.to_string(),
+                selection,
+            );
+            fixture
+                .children
+                .run(fixture.call(&parent), "local-qwen", review)
+                .await
+                .unwrap();
+            fixture.drain().await;
+
+            let preview = tool_message(&model, 1);
+            let footer = preview.lines().last().unwrap();
+            assert!(
+                footer.starts_with("[incomplete: 50000 bytes, 10000 lines;"),
+                "{footer}"
+            );
+            assert!(!preview.contains("FAIL"));
+            if readable {
+                assert!(
+                    footer.contains("read it with asset cat chat-asset:2 |"),
+                    "{footer}"
+                );
+                assert!(!preview.contains("unavailable"));
+                assert_eq!(tool_message(&model, 2), "FAIL\n[exit code: 0]");
+            } else {
+                assert!(footer.contains("asset cat is unavailable"), "{footer}");
+                assert!(!preview.contains("read it with"));
+                assert!(!preview.contains("asset cat chat-asset:"));
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
