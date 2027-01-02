@@ -38,6 +38,7 @@ use crate::{
         stop::{StoppedChildren, prefix},
     },
     routes::BoundRoute,
+    spools::Live,
     transport::{
         CancelRequest, InboundMessage, MAX_INBOUND_TEXT_BYTES, MessageId, OwnerStop, floor_boundary,
     },
@@ -316,6 +317,7 @@ struct Row {
     cancel: Option<CancelHandle>,
     stop: Option<Stop>,
     waiters: usize,
+    pending_spool: Option<Live>,
     report: Report,
     file: Option<Arc<JobFile>>,
     recovered: Option<Duration>,
@@ -521,6 +523,7 @@ impl Table {
             cancel: None,
             stop: None,
             waiters: 0,
+            pending_spool: None,
             report: Report::NotOwed,
             file: None,
             recovered: None,
@@ -906,6 +909,9 @@ impl Jobs {
                 )
                 | (Keeper::Run(_), _) => Report::NotOwed,
             };
+            if waited || row.report.is_owed() {
+                row.pending_spool = ended.spool;
+            }
             Some((
                 result,
                 (waited, row.report.is_owed()),
@@ -1126,6 +1132,12 @@ impl Jobs {
                 match waiters.table.owned(owner, id) {
                     Ok(row) => match &row.state {
                         RowState::Finished { result, .. } => {
+                            if let Recording::Turn(turn) = recording
+                                && let Some((id, _)) = result.output.receipt.spool()
+                            {
+                                turn.spools.protect(id);
+                            }
+                            row.pending_spool = None;
                             if row.report != Report::WithTurn
                                 && let Some(file) = row.file.take()
                             {
@@ -1337,6 +1349,7 @@ impl Jobs {
             && row.report == from
         {
             row.report = to;
+            row.pending_spool = None;
         }
     }
 
@@ -2036,6 +2049,7 @@ struct Ended {
     subagents: Vec<dekopon_process::SubagentSummary>,
     exit: ExitCode,
     output: JobOutput,
+    spool: Option<Live>,
     assets: Option<(Arc<AssetAccess>, Vec<u64>)>,
     ending: Ending,
 }
@@ -2057,6 +2071,7 @@ impl Ended {
                 },
                 None,
             ),
+            spool: None,
             assets: None,
             ending: Ending::Abandoned,
         }
@@ -2436,6 +2451,20 @@ impl JobContext {
         }
     }
 
+    fn save_output(
+        &self,
+        spools: &Live,
+        invoker: &dyn dekopon_shell::CapabilityInvoker,
+        whole: &dekopon_shell::WholeOutput,
+    ) -> dekopon_shell::Kept {
+        match self.trigger() {
+            Trigger::Probe => dekopon_shell::Kept::Failed {
+                reason: "checks and digests don't keep full output".into(),
+            },
+            Trigger::Message | Trigger::Wake | Trigger::Job => spools.keep(invoker, whole),
+        }
+    }
+
     fn asset_scope(&self, ids: &[u64]) -> Option<Arc<AssetAccess>> {
         self.assets
             .as_ref()
@@ -2490,6 +2519,10 @@ impl JobContext {
         let script = outcome.span_outcome();
         self.tally
             .update(|activity| activity.commands.append(outcome.failed_commands.commands));
+        let spool = Live::default();
+        let output = outcome
+            .output
+            .settle_job(|whole| self.save_output(&spool, &leg, whole));
         Ended {
             failed_commands: outcome.failed_commands.continued,
             subagents: self
@@ -2497,9 +2530,8 @@ impl JobContext {
                 .as_ref()
                 .map_or_else(Vec::new, |(calls, _)| calls.notes.lock().runs.snapshot()),
             exit: outcome.exit_code,
-            output: outcome
-                .output
-                .settle_job(|whole| self.keep_output(&leg, whole)),
+            spool: output.receipt.spool().map(|_| spool),
+            output,
             assets: self
                 .asset_scope(&outcome.assets)
                 .map(|scope| (scope, outcome.assets)),
@@ -2651,13 +2683,17 @@ impl JobControl for JobContext {
         invoker: &dyn dekopon_shell::CapabilityInvoker,
         whole: &dekopon_shell::WholeOutput,
     ) -> dekopon_shell::Kept {
-        match self.trigger() {
-            Trigger::Probe => dekopon_shell::Kept::Failed {
-                reason: "checks and digests don't keep full output".into(),
-            },
-            Trigger::Message | Trigger::Wake | Trigger::Job => {
-                crate::spools::Live::default().keep(invoker, whole)
+        match &self.recording {
+            Recording::Turn(turn) => self.save_output(&turn.spools, invoker, whole),
+            Recording::None | Recording::Job(_) => {
+                self.save_output(&Live::default(), invoker, whole)
             }
+        }
+    }
+
+    fn showed_job_output(&self, receipt: &Receipt) {
+        if let Recording::Turn(turn) = &self.recording {
+            turn.spools.job(receipt);
         }
     }
 

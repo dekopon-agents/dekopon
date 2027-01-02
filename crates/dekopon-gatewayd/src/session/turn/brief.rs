@@ -214,11 +214,17 @@ pub(super) async fn brief<'a>(
             runner.jobs.take_untold_stops(&who.key, &chat)
         })
         .flatten();
-    if let MessageId::Job { id, .. } = &message.message_id
-        && !cancellation.signal().is_cancelled()
-    {
-        runner.jobs.report_taken(*id);
-    }
+    let job = if let MessageId::Job { id, receipt, .. } = &message.message_id {
+        if let Some(job) = receipt {
+            deferred.spools.job(&job.result.output.receipt);
+        }
+        if !cancellation.signal().is_cancelled() {
+            runner.jobs.report_taken(*id);
+        }
+        receipt.as_ref()
+    } else {
+        None
+    };
     let speaker = crate::jobs::JobOwner::of(message);
     let job_notices: Vec<_> = stopped_jobs
         .iter()
@@ -229,15 +235,6 @@ pub(super) async fn brief<'a>(
         "asset.inventory",
         asset::InventoryUsage::default(),
     ));
-    let job = if let MessageId::Job {
-        receipt: Some(job), ..
-    } = &message.message_id
-    {
-        deferred.spools.notice(&job.result.output.receipt);
-        Some(job)
-    } else {
-        None
-    };
     let (inbound, facts) = if let MessageId::Github(_) = &message.message_id {
         ("", message.text.as_str())
     } else {

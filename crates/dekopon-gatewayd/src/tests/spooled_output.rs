@@ -114,6 +114,7 @@ pub(crate) struct Files {
     pub entries: Vec<SpoolInfo>,
     pub removed: Vec<String>,
     reads: Vec<Vec<u8>>,
+    wait_for: Option<(Arc<crate::jobs::Jobs>, dekopon_process::JobId)>,
 }
 
 impl Files {
@@ -192,6 +193,19 @@ fn pool(
     host.begin_workspace(host.grant(request).unwrap())
         .unwrap()
         .pool()
+}
+
+async fn wait_for_collector(files: &Mutex<Files>) {
+    let gate = files.lock().wait_for.take();
+    if let Some((jobs, id)) = gate {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !jobs.waiting_for(id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("wait registered before spool reply");
+    }
 }
 
 async fn recording_broker(
@@ -315,6 +329,7 @@ async fn recording_broker(
                         name,
                         bytes: copied,
                     }));
+                    wait_for_collector(&files).await;
                     workspace.spooled(path)
                 }
                 other @ (BrokerRequest::Run { .. }
@@ -794,13 +809,19 @@ fn forget_first(journal: &crate::journal::Journal, path: &Path, route: &crate::r
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_group_dm_spool_replays_to_another_speaker_and_is_swept_only_after_forgetting() {
+    for script in [BIG, &format!("{BIG} & wait")] {
+        check_group_dm_spool(script).await;
+    }
+}
+
+async fn check_group_dm_spool(script: &str) {
     use super::slack_room_journal::{room_message, room_route};
     let dir = temporary();
     let files = Arc::new(Mutex::new(Files::default()));
     let (broker, mut received) =
         recording_broker(dir.path(), Workspace::Room, Arc::clone(&files)).await;
     let client = broker.leg_client().unwrap();
-    let models = ModelScript::new([script_call(BIG), answer("done"), answer("again")]);
+    let models = ModelScript::new([script_call(script), answer("done"), answer("again")]);
     let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), dir.path());
     let journal = runner.journal.as_ref().unwrap();
     journal.attach_spools(client.clone());
@@ -1136,6 +1157,190 @@ async fn wait_fits_the_job_in_the_remaining_output_with_one_receipt_and_one_file
     )));
 }
 
+async fn sweep_old_spools(
+    client: &dekopon_broker_protocol::BrokerClient,
+    journal: &Arc<crate::journal::Journal>,
+) {
+    crate::spools::sweep(
+        client,
+        Some(journal),
+        Duration::from_millis(1),
+        SystemTime::now() + Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_keeps_the_job_spool_through_append_and_replay_until_forgotten() {
+    let dir = temporary();
+    let files = Arc::new(Mutex::new(Files::default()));
+    let (broker, mut received) =
+        recording_broker(dir.path(), Workspace::Writes, Arc::clone(&files)).await;
+    let client = broker.leg_client().unwrap();
+    let models = InterruptibleModel::at_request(
+        [
+            script_call(&format!("{BIG_JOB} wait; wait 1")),
+            answer("done"),
+        ],
+        2,
+    );
+    let runner = journaled_runner(broker.clone(), Arc::new(Arc::clone(&models)), dir.path());
+    files.lock().wait_for = Some((Arc::clone(&runner.jobs), dekopon_process::JobId::new(1)));
+    let mut notices = runner.jobs.take_notices();
+    let route = persistent_route(model_config(), window());
+    let journal = runner.journal.as_ref().unwrap();
+    journal.attach_spools(client.clone());
+    let task = tokio::spawn(run_settled(
+        Arc::clone(&runner),
+        route.clone(),
+        message("run"),
+        Arc::new(RecordingDriver::default()),
+    ));
+    models.wait_until_entered().await;
+    let spool = received.try_recv().unwrap();
+    assert_eq!(spool.trigger, dekopon_broker_protocol::Trigger::Job);
+    assert_eq!(spool.bytes.len(), 307_200);
+    assert!(journal.marked_spools().unwrap().is_empty());
+    sweep_old_spools(&client, journal).await;
+    assert!(files.lock().removed.is_empty());
+    models.release();
+    task.await.unwrap();
+    assert!(notices.try_recv().is_err());
+    assert_eq!(
+        journal.marked_spools().unwrap(),
+        [spool.name.clone()].into()
+    );
+    assert!(files.lock().removed.is_empty());
+    drop(runner);
+
+    let replay = ModelScript::new([answer("again")]);
+    let restarted = journaled_runner(broker, Arc::new(Arc::clone(&replay)), dir.path());
+    let journal = restarted.journal.as_ref().unwrap();
+    journal.attach_spools(client.clone());
+    run_settled(
+        Arc::clone(&restarted),
+        route.clone(),
+        message("again"),
+        Arc::new(RecordingDriver::default()),
+    )
+    .await;
+    let tool = tool_message(&replay, 0);
+    assert_eq!(tool.matches("[incomplete:").count(), 1);
+    assert!(
+        tool.lines().any(|line| line.starts_with("[incomplete:")
+            && line.contains(&format!("spool/{}", spool.name)))
+    );
+    assert!(received.try_recv().is_err());
+    assert_eq!(
+        journal.marked_spools().unwrap(),
+        [spool.name.clone()].into()
+    );
+    sweep_old_spools(&client, journal).await;
+    assert!(files.lock().removed.is_empty());
+    forget_first(journal, dir.path(), &route);
+    assert_eq!(files.lock().removed, [spool.name]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_hint_or_failed_append_leaves_the_job_spool_for_the_sweep() {
+    use dekopon_core::tool_output::{Keep, Strategy, Unit};
+
+    for hint in [true, false] {
+        let dir = temporary();
+        let files = Arc::new(Mutex::new(Files::default()));
+        let (broker, mut received) =
+            recording_broker(dir.path(), Workspace::Writes, Arc::clone(&files)).await;
+        let client = broker.leg_client().unwrap();
+        let models = ModelScript::new([script_call(&format!("{BIG_JOB} wait")), answer("done")]);
+        let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), dir.path());
+        let journal = runner.journal.as_ref().unwrap();
+        journal.attach_spools(client.clone());
+        let mut route = persistent_route(model_config(), window());
+        if hint {
+            route.tool_output = Arc::new(Strategy {
+                budget: [(Unit::Bytes, 128)].into(),
+                keep: Keep {
+                    head: [(Unit::Bytes, 64)].into(),
+                    tail: [(Unit::Bytes, 64)].into(),
+                },
+                ..Default::default()
+            });
+        } else {
+            journal.fail_next_append();
+        }
+        run_settled(
+            Arc::clone(&runner),
+            route,
+            message("run"),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+        let spool = received.try_recv().unwrap();
+        assert!(received.try_recv().is_err());
+        let tool = tool_message(&models, 1);
+        assert_eq!(tool.contains("[see jobs --result 1]"), hint);
+        assert_eq!(tool.contains(&format!("spool/{}", spool.name)), !hint);
+        assert!(journal.marked_spools().unwrap().is_empty());
+        sweep_old_spools(&client, journal).await;
+        assert_eq!(files.lock().removed, [spool.name]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_on_stderr_marks_whole_and_prefix_copies_until_their_last_turn() {
+    let dir = temporary();
+    let files = Arc::new(Mutex::new(Files::default()));
+    let (broker, mut received) =
+        recording_broker(dir.path(), Workspace::Writes, Arc::clone(&files)).await;
+    let client = broker.leg_client().unwrap();
+    let models = ModelScript::new([
+        script_call(&format!("{{ {BIG_JOB} {} & wait; }} >&2", producer(4200))),
+        answer("done"),
+        script_call("wait 2"),
+        answer("again"),
+    ]);
+    let runner = journaled_runner(broker, Arc::new(Arc::clone(&models)), dir.path());
+    let journal = runner.journal.as_ref().unwrap();
+    journal.attach_spools(client);
+    let route = persistent_route(model_config(), window());
+    for text in ["run", "again"] {
+        run_settled(
+            Arc::clone(&runner),
+            route.clone(),
+            message(text),
+            Arc::new(RecordingDriver::default()),
+        )
+        .await;
+    }
+    let mut copies = [received.try_recv().unwrap(), received.try_recv().unwrap()];
+    assert!(received.try_recv().is_err());
+    copies.sort_by_key(|copy| copy.bytes.len());
+    let [whole, prefix] = copies;
+    assert_eq!(whole.bytes.len(), 307_200);
+    assert_eq!(
+        prefix.bytes.len() as u64,
+        dekopon_core::MAX_SPOOLED_OUTPUT_BYTES
+    );
+    let first = tool_message(&models, 1);
+    assert_eq!(first.matches("[incomplete:").count(), 2);
+    assert!(first.contains(&format!("spool/{}", whole.name)));
+    assert!(first.contains(&format!("spool/{}", prefix.name)));
+    assert!(tool_message(&models, 3).contains(&format!("spool/{}", prefix.name)));
+    assert_eq!(
+        journal.marked_spools().unwrap(),
+        [whole.name.clone(), prefix.name.clone()].into()
+    );
+    forget_first(journal, dir.path(), &route);
+    assert_eq!(files.lock().removed, std::slice::from_ref(&whole.name));
+    assert_eq!(
+        journal.marked_spools().unwrap(),
+        [prefix.name.clone()].into()
+    );
+    forget_first(journal, dir.path(), &route);
+    assert_eq!(files.lock().removed, [whole.name, prefix.name]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_foreground_job_spools_once_on_the_turns_connection() {
     let directory = temporary();
@@ -1379,6 +1584,12 @@ async fn the_notice_record_owns_the_job_spool_across_restart() {
             .unwrap()
             .is_empty()
     );
+    sweep_old_spools(
+        &broker.leg_client().unwrap(),
+        runner.journal.as_ref().unwrap(),
+    )
+    .await;
+    assert!(files.lock().removed.is_empty());
     run(notice).await;
     assert!(
         models

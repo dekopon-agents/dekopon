@@ -391,6 +391,7 @@ impl Folder {
 
     pub(super) fn turn(self: &Arc<Self>, message: &InboundMessage) -> Arc<TurnFile> {
         Arc::new(TurnFile {
+            spools: Arc::default(),
             folder: Arc::clone(self),
             asked: AtomicBool::new(Attendance::of(message) == Attendance::Person),
             resumes: message
@@ -708,6 +709,7 @@ pub(super) struct OpeningRoom {
 }
 
 pub(crate) struct TurnFile {
+    pub(crate) spools: Arc<crate::spools::Live>,
     pub(super) opening_room: OnceLock<OpeningRoom>,
     folder: Arc<Folder>,
     asked: AtomicBool,
@@ -721,6 +723,7 @@ pub(crate) struct TurnFile {
 impl Default for TurnFile {
     fn default() -> Self {
         Self {
+            spools: Arc::default(),
             folder: Folder::new(None),
             asked: AtomicBool::default(),
             resumes: None,

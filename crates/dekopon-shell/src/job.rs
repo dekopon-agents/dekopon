@@ -285,6 +285,8 @@ pub trait JobControl: Send + Sync {
 
     fn printed(&self, _print: crate::limits::JobPrint) {}
 
+    fn showed_job_output(&self, _receipt: &dekopon_core::spool::Receipt) {}
+
     fn refresh(&self, _ids: &[JobId]) {}
 
     fn keep_output(

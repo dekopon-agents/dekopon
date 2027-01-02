@@ -273,6 +273,8 @@ struct Capture {
     #[serde(skip)]
     previews: Vec<JobPreview>,
     #[serde(skip)]
+    job_receipts: Vec<Receipt>,
+    #[serde(skip)]
     last_line: Option<LastLine>,
     head: Arc<Vec<u8>>,
     tail: Vec<u8>,
@@ -374,6 +376,7 @@ impl Capture {
             bound: None,
             reserved: 0,
             previews: Vec::new(),
+            job_receipts: Vec::new(),
             last_line: None,
             head: Arc::default(),
             tail: Vec::new(),
@@ -474,6 +477,7 @@ impl Capture {
                 })
             });
         }
+        let mut expanded = Self::new(Arc::clone(&self.strategy));
         let mut rendered = vec![String::new(); order.len()];
         for (position, (index, _)) in order.into_iter().enumerate() {
             let preview = &self.previews[index];
@@ -494,7 +498,12 @@ impl Capture {
                 next.bound(&self.strategy.budget).is_none()
             };
             let text = match output.fit_for(Some(preview.id), fits) {
-                Ok((text, _)) => text,
+                Ok((text, cut)) => {
+                    if cut && output.receipt.spool().is_some() {
+                        expanded.job_receipts.push(output.receipt.clone());
+                    }
+                    text
+                }
                 Err(crate::NoRoom { .. }) => {
                     let hint = format!("[see jobs --result {}]\n", preview.id);
                     if fits(&hint) { hint } else { String::new() }
@@ -505,7 +514,6 @@ impl Capture {
             total.open |= open;
             rendered[index] = text;
         }
-        let mut expanded = Self::new(Arc::clone(&self.strategy));
         expanded.last_line = self.last_line.as_ref().map(|_| LastLine::default());
         expanded.stopped.clone_from(&self.stopped);
         let mut cursor = 0;
@@ -981,6 +989,10 @@ impl OutputBuffer {
             },
         };
         result
+    }
+
+    pub(crate) fn take_job_receipts(&mut self) -> Vec<Receipt> {
+        std::mem::take(&mut self.whole.lock().job_receipts)
     }
 
     pub(crate) fn take_whole(&mut self) -> Option<WholeOutput> {

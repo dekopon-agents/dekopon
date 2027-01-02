@@ -913,7 +913,13 @@ impl Script<'_> {
     pub(crate) fn run(self, text: &str, prev: Option<&str>) -> ScriptOutcome {
         let tree = self.budget.tree().clone();
         let calls_before = tree.calls().used();
+        let jobs = self.invoker.job_control();
         let (mut output, end) = self.in_a_process(text, prev, None);
+        if let Some(jobs) = jobs {
+            for receipt in output.take_job_receipts() {
+                jobs.showed_job_output(&receipt);
+            }
+        }
         ScriptOutcome {
             output: output.render(),
             truncated: output.is_truncated(),
