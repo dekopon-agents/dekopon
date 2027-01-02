@@ -4306,30 +4306,28 @@ impl SessionSteers {
         }
     }
 
-    fn user_text(&self, prompt: &str) -> String {
-        let mut text = prompt.to_owned();
-        for steer in self.raw_texts.lock().iter() {
+    fn question_request(&self, person: &Subject, opening: Option<&str>) -> String {
+        let steers = self.raw_texts.lock();
+        let mut request: Vec<_> = opening.into_iter().collect();
+        let mut context = Vec::new();
+        for steer in steers.iter() {
             match steer {
-                TakenSteer::Person { text: raw, .. } => {
-                    text.push_str("\n\n");
-                    text.push_str(raw);
+                TakenSteer::Person { by, text, .. } => {
+                    if by == person {
+                        request.push(text);
+                    } else if opening.is_some() {
+                        context.push((by, text));
+                    }
                 }
                 TakenSteer::Untagged(_) | TakenSteer::Joined | TakenSteer::Notice => {}
             }
         }
-        text
-    }
-
-    fn words_of(&self, person: &Subject) -> String {
-        self.raw_texts
-            .lock()
-            .iter()
-            .filter_map(|steer| match steer {
-                TakenSteer::Person { by, text, .. } => (by == person).then_some(text.as_str()),
-                TakenSteer::Untagged(_) | TakenSteer::Joined | TakenSteer::Notice => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n")
+        let mut text = request.join("\n\n");
+        for (by, words) in context {
+            text.push_str(&format!("\n\n[gateway: context from {by}]\n"));
+            text.push_str(words);
+        }
+        bound_inbound(&text)
     }
 }
 
