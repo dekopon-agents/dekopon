@@ -527,19 +527,17 @@ impl<'a> End<'a> {
                             room: message.slack_room_text.is_some(),
                             private_follow: message.slack_private_follow,
                         };
-                        let request = match joined {
-                            // The press runs as this person, so nobody else's words may pass for theirs.
+                        let opening = match joined {
                             Some(person) => {
-                                let request = steers.words_of(&person.subject);
                                 task.request_name = None;
                                 task.received = BidTime::Live(person.received.into());
                                 task.subject = person.subject;
                                 task.user_id = Some(person.user_id);
-                                request
+                                None
                             }
-                            None => steers.user_text(&message.text),
+                            None => Some(message.text.as_str()),
                         };
-                        task.request = crate::transport::bound_inbound(&request);
+                        task.request = steers.question_request(&task.subject, opening);
                         Terminal::Question(Box::new(task))
                     }
                     None => Terminal::Answered(reply.with_footer(footer)),
