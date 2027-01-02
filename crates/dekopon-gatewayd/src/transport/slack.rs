@@ -2482,16 +2482,19 @@ impl SlackReplier {
     async fn send_and_find(
         &self,
         target: &ReplyTarget,
-        reply: OutboundReply,
+        mut reply: OutboundReply,
         stop: ShareStop<'_>,
         sent: &mut Sent<'_>,
     ) -> Result<(), TransportError> {
-        let result = self.send_reply(target, reply, stop, sent).await;
+        let result = self.send_reply(target, &mut reply, stop, sent).await;
         let share = match &sent.share {
             Some(file) => self.find_share(target, file).await,
             None => None,
         };
         if let (Some(ts), ReplyTarget::Slack { channel, thread_ts }) = (&share, target) {
+            if sent.messages.is_empty() && sent.receipt.confirmed() > 0 {
+                self.remember_answer(channel, ts, &reply.text, reply.slack_turn.as_ref());
+            }
             self.remember_posted(channel, thread_ts.as_deref(), ts);
         }
         sent.receipt.reply_id = sent.messages.first().cloned().or(share);
@@ -2544,7 +2547,7 @@ impl SlackReplier {
     pub(crate) async fn post_now<'a>(
         &self,
         context: &'a PostContext,
-        reply: OutboundReply,
+        mut reply: OutboundReply,
         stop: &CancelSignal,
         sent: &mut Sent<'a>,
     ) -> Result<(), dekopon_agent::attachment::PostError> {
@@ -2556,7 +2559,7 @@ impl SlackReplier {
             signal: stop,
             session: None,
         };
-        let result = self.send_reply(target, reply, stop, sent).await;
+        let result = self.send_reply(target, &mut reply, stop, sent).await;
         if let Err(error) = &result {
             dekopon_core::warn_event!(
                 event: "gateway_slack_post_failed",
@@ -2609,11 +2612,11 @@ impl SlackReplier {
     async fn send_reply(
         &self,
         target: &ReplyTarget,
-        reply: OutboundReply,
+        reply: &mut OutboundReply,
         stop: ShareStop<'_>,
         sent: &mut Sent<'_>,
     ) -> Result<(), TransportError> {
-        if let Some(parts) = self.text_posts(&reply) {
+        if let Some(parts) = self.text_posts(reply) {
             return parts.send_into(target, stop.signal, sent).await;
         }
         self.upload_attachments(target, reply, stop, sent).await
@@ -2622,7 +2625,7 @@ impl SlackReplier {
     async fn upload_attachments(
         &self,
         target: &ReplyTarget,
-        mut reply: OutboundReply,
+        reply: &mut OutboundReply,
         stop: ShareStop<'_>,
         sent: &mut Sent<'_>,
     ) -> Result<(), TransportError> {
@@ -2665,14 +2668,14 @@ impl SlackReplier {
         sent.receipt.append_refused_files(&mut reply.text);
         let posts = TextPosts {
             driver: self,
-            reply: &reply,
+            reply,
         };
         if !uploaded.is_empty() && posts.fits_a_share() && reply.replaces.is_none() {
             if !stop.may_share() {
                 return Err(TransportError::AnswerStopped);
             }
             let shared = self
-                .share_files(channel, thread_ts, &reply, &uploaded, sent)
+                .share_files(channel, thread_ts, reply, &uploaded, sent)
                 .await;
             match shared {
                 Ok(()) => {
@@ -2707,7 +2710,7 @@ impl SlackReplier {
         if !reply.text.trim().is_empty() {
             TextPosts {
                 driver: self,
-                reply: &reply,
+                reply,
             }
             .send_into(target, stop.signal, sent)
             .await?;
@@ -5442,6 +5445,149 @@ mod driver_tests {
         OutboundReply {
             images: vec![png(), png()],
             ..footed("Two kittens.")
+        }
+    }
+
+    const REACTOR: &str = "U8OTHER";
+
+    fn file_reactions_mock(ambiguous: bool) -> SlackMock {
+        let user = format!("/api/users.info?user={REACTOR}");
+        spawn_files_mock(move |path, _| {
+            let body = if path == user {
+                json!({"ok": true, "user": {"id": REACTOR, "is_bot": false}})
+            } else if ambiguous && path.starts_with("/api/files.info") {
+                json!({"ok": true, "file": {"shares": {"public": {CHANNEL: [
+                    {"ts": STREAM_TS, "thread_ts": INBOUND_TS},
+                    {"ts": POSTED_TS, "thread_ts": INBOUND_TS}
+                ]}}}})
+            } else if path.starts_with("/api/chat.getPermalink") {
+                json!({"ok": true, "permalink": "https://example.invalid/share"})
+            } else {
+                return None;
+            };
+            Some((200, body))
+        })
+    }
+
+    #[tokio::test]
+    async fn only_a_uniquely_located_final_file_caption_takes_reactions() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Share {
+            Blocks,
+            Comment,
+            MidTurn,
+            Ambiguous,
+        }
+        use Share::{Ambiguous, Blocks, Comment, MidTurn};
+
+        let directory = crate::tests::temporary();
+        let generation = slack_generation(
+            directory.path(),
+            json!({"/slack/workspace-slack": {
+                "agent": "reviewer", "memory": {"mode": "oneShot"}, "wakeOnThumbsUp": true
+            }}),
+        )
+        .await;
+        let original = crate::tests::owned_slack_message("Show me two kittens", false);
+        let trace = dekopon_core::TraceId::new([1; 16]).unwrap();
+        let turn = Arc::new(super::AnswerTurn::new(
+            &original,
+            &generation.load().routes.first_route().agent,
+            trace,
+        ));
+        let reactor = dekopon_core::Subject::slack_user(TEAM, REACTOR).unwrap();
+        for case in [Blocks, Comment, MidTurn, Ambiguous] {
+            let mock = file_reactions_mock(case == Ambiguous);
+            let mut transport = asking_transport(&mock).with_generation(generation.clone());
+            let mut reply = two_kittens();
+            if case == Comment {
+                reply.footer = None;
+            }
+            let mut receipt = Receipt::of(&reply);
+            let target = answer_target();
+            let mut sent = Sent::new(&mut receipt);
+            if case == MidTurn {
+                let context = super::PostContext::reply(target);
+                transport
+                    .replier
+                    .post_now(&context, reply, &CancelSignal::never(), &mut sent)
+                    .await
+                    .unwrap();
+                let mut posted = Vec::new();
+                transport.replier.name_posts(sent, &mut posted).await;
+                assert_eq!(posted[0].ts, STREAM_TS);
+            } else {
+                reply.slack_turn = Some(Arc::clone(&turn));
+                transport
+                    .replier
+                    .answer(
+                        &target,
+                        reply,
+                        &crate::session::SessionCancellation::new(),
+                        &mut sent,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    receipt.reply_id.as_deref(),
+                    (case != Ambiguous).then_some(STREAM_TS)
+                );
+            }
+            let share = mock.body(SHARE);
+            assert_eq!(share["files"].as_array().unwrap().len(), 2);
+            assert_eq!(share["blocks"].is_string(), case != Comment);
+            assert_eq!(shared_text(&share).as_deref(), Some("Two kittens."));
+            assert!(answer_posts(&mock).is_empty());
+
+            let (capture, _guard) = crate::tests::capture_spans();
+            let rating = if case == Comment { "fire" } else { "heart" };
+            let second = if case == Ambiguous {
+                POSTED_TS
+            } else {
+                STREAM_TS
+            };
+            for reply_ts in [STREAM_TS, second] {
+                for (reaction, at) in [(rating, ts(201)), ("+1", ts(202))] {
+                    let payload = json!({"event_id": format!("Ev{reply_ts}{at}"), "event": {
+                        "type": "reaction_added", "reaction": reaction, "event_ts": at,
+                        "user": REACTOR, "item_user": BOT_USER,
+                        "item": {"type": "message", "channel": CHANNEL, "ts": reply_ts}
+                    }});
+                    transport
+                        .reaction_added(TEAM, &payload, &Span::none(), None)
+                        .await
+                        .unwrap();
+                }
+                let ratings = capture.events_where(
+                    "dekopon_gatewayd::audit",
+                    &[("audit.event", "gateway.slack.rating")],
+                );
+                let counts = (ratings.len(), transport.pending.len());
+                if case == MidTurn || case == Ambiguous {
+                    assert_eq!(counts, (0, 0));
+                    continue;
+                }
+                assert_eq!(counts, (1, 1));
+                assert_eq!(ratings[0].field("reaction"), Some(rating));
+                assert_eq!(
+                    ratings[0].field("turn.message_id"),
+                    Some(original.message_id.to_string().as_str())
+                );
+                assert_eq!(ratings[0].field("slack.reply_ts"), Some(STREAM_TS));
+                assert_eq!(
+                    ratings[0].field("turn.trace_id"),
+                    Some(trace.to_string().as_str())
+                );
+                let Some(TransportEvent::Message(wake)) = transport.pending.front() else {
+                    panic!("expected a thumbs-up wake");
+                };
+                assert_eq!(wake.subject.name(), &reactor);
+                assert_eq!(wake.message_id.to_string(), ts(202));
+                assert_eq!(
+                    wake.text,
+                    format!("Thumbs-up on Slack reply {STREAM_TS}:\nTwo kittens.")
+                );
+            }
         }
     }
 
