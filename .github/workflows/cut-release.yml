@@ -40,7 +40,7 @@ jobs:
   cut:
     needs: check
     if: needs.check.outputs.sha != ''
-    uses: dekopon-agents/provider-workflows/.github/workflows/cut-release.yml@8a4ef1d38c2fcd9b0e1af8345f746b757d9eec3b # main, 2026-12-26
+    uses: dekopon-agents/provider-workflows/.github/workflows/cut-release.yml@8eb9d1c322da0e8dbd0fc66957310c0da4443515 # main, 2026-12-26
     with:
       tags: ${{ inputs.tags }}
       sha: ${{ needs.check.outputs.sha }}
