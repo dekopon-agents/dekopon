@@ -15,6 +15,10 @@ use crate::journal::Journal;
 static LIVE: LazyLock<Mutex<HashMap<String, usize>>> =
     LazyLock::new(|| Mutex::new("spools.live", HashMap::new()));
 
+pub(crate) fn live_ids() -> HashSet<String> {
+    LIVE.lock().keys().cloned().collect()
+}
+
 pub(crate) struct Live(Mutex<HashMap<String, Option<Receipt>>>);
 
 impl Default for Live {
@@ -52,14 +56,29 @@ impl Live {
         }
     }
 
-    pub(crate) fn protect(&self, id: &str) {
-        self.hold(id, None);
+    pub(crate) fn pending(output: &dekopon_shell::JobOutput) -> Option<Self> {
+        output.saved_receipts().next()?;
+        let live = Self::default();
+        live.protect_output(output);
+        Some(live)
+    }
+
+    pub(crate) fn protect_output(&self, output: &dekopon_shell::JobOutput) {
+        for receipt in output.saved_receipts() {
+            if let Some((id, _)) = receipt.spool() {
+                self.hold(id, None);
+            }
+        }
     }
 
     pub(crate) fn job(&self, receipt: &Receipt) {
         if let Some((id, _)) = receipt.spool() {
             self.hold(id, Some(receipt));
         }
+    }
+
+    pub(crate) fn jobs(&self) -> Vec<Receipt> {
+        self.0.lock().values().flatten().cloned().collect()
     }
 
     pub(crate) fn take_jobs(&self) -> Vec<Receipt> {
@@ -74,7 +93,7 @@ impl Live {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes)?;
         let id = spool_id(u128::from_be_bytes(bytes));
-        self.protect(&id);
+        self.hold(&id, None);
         Ok(id)
     }
 }
@@ -169,8 +188,10 @@ impl Markers {
                 && let Ok(mut last) = Arc::try_unwrap(handle)
             {
                 self.0.remove(id);
-                last.removal = Some((Arc::clone(owner), reason));
-                retired.push(last);
+                if !LIVE.lock().contains_key(id) {
+                    last.removal = Some((Arc::clone(owner), reason));
+                    retired.push(last);
+                }
             }
         }
     }
@@ -229,12 +250,10 @@ pub(crate) async fn sweep(
             return Err(ClientError::UnexpectedResponse);
         }
         after = Some(last.id.clone());
-        // Take live ids first so a turn moving from pending to persisted cannot fall between snapshots.
-        let mut marked: HashSet<_> = LIVE.lock().keys().cloned().collect();
-        if let Some(journal) = journal {
+        let marked = if let Some(journal) = journal {
             let journal = Arc::clone(journal);
-            match dekopon_concurrency::offload(move || journal.marked_spools()).await {
-                Ok(Ok(stored)) => marked.extend(stored),
+            match dekopon_concurrency::offload(move || journal.spools_in_use()).await {
+                Ok(Ok(ids)) => ids,
                 Ok(Err(error)) => {
                     dekopon_core::warn_event!(event: "gateway_spool_sweep_failed", class: error.label(), error: &error);
                     return Ok(());
@@ -244,7 +263,9 @@ pub(crate) async fn sweep(
                     return Ok(());
                 }
             }
-        }
+        } else {
+            live_ids()
+        };
         for spool in entries {
             if !marked.contains(&spool.id) && spool.modified < before {
                 let elapsed = now.duration_since(spool.modified).unwrap_or_default();

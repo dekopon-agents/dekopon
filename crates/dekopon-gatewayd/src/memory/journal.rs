@@ -448,8 +448,20 @@ impl Journal {
         Ok(markers)
     }
 
+    pub(crate) fn spools_in_use(&self) -> Result<HashSet<String>, JournalError> {
+        let _lock = self.lock.lock();
+        let mut ids = self.refresh_markers()?;
+        ids.extend(crate::spools::live_ids());
+        Ok(ids)
+    }
+
+    #[cfg(test)]
     pub(crate) fn marked_spools(&self) -> Result<HashSet<String>, JournalError> {
         let _lock = self.lock.lock();
+        self.refresh_markers()
+    }
+
+    fn refresh_markers(&self) -> Result<HashSet<String>, JournalError> {
         let markers = self.read_markers()?;
         let ids = markers.ids();
         *self.markers.lock() = Some(markers);

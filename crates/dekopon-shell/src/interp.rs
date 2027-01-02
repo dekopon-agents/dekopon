@@ -622,6 +622,7 @@ fn record_command_outcome(
 }
 
 struct StageOutcome {
+    markers: Vec<crate::limits::WaitMarker>,
     forwarded: Vec<crate::job::Waited>,
     files: Files,
     targets: BTreeMap<JobId, Started>,
@@ -2364,6 +2365,7 @@ impl<'a> Evaluator<'a> {
         for (index, outcome) in outcomes.into_iter().enumerate() {
             match outcome {
                 Ok(outcome) => {
+                    self.output.join_markers(outcome.markers);
                     self.adopt_jobs(outcome.targets);
                     self.join_stage_stderr(outcome.diagnostics);
                     if index == 0
@@ -2599,6 +2601,7 @@ impl<'a> Evaluator<'a> {
                 });
                 stage.jobs.written.drop_files_of_jobs();
                 StageOutcome {
+                    markers: stage.output.take_markers(),
                     files: stage.take_written(),
                     forwarded: stage.jobs.forwarded.unwrap_or_default(),
                     targets,

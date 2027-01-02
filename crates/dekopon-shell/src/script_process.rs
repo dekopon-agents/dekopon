@@ -609,6 +609,11 @@ impl<'env> Host<'env> {
                     output.push_preview(id, result);
                 }
             }
+            Printed::Streamed(id, placement) => {
+                if let Some(result) = self.desk.result(id) {
+                    output.streamed(id, &result.output, placement);
+                }
+            }
             Printed::ShowPreviews => output.show_previews(),
             Printed::Reserve(bytes) => output.fit_job_metadata(bytes),
             Printed::Stopped(calls) => output.keep_stopped(calls),
@@ -915,15 +920,16 @@ impl Script<'_> {
         let calls_before = tree.calls().used();
         let jobs = self.invoker.job_control();
         let (mut output, end) = self.in_a_process(text, prev, None);
+        let whole = output.take_whole();
         if let Some(jobs) = jobs {
-            for receipt in output.take_job_receipts() {
+            for receipt in output.take_job_receipts(whole.as_ref()) {
                 jobs.showed_job_output(&receipt);
             }
         }
         ScriptOutcome {
             output: output.render(),
             truncated: output.is_truncated(),
-            whole: output.take_whole(),
+            whole,
             exit_code: end.exit,
             failed_commands: end.failed_commands,
             capability_calls: tree.calls().used().saturating_sub(calls_before),

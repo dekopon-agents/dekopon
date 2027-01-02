@@ -910,7 +910,7 @@ impl Jobs {
                 | (Keeper::Run(_), _) => Report::NotOwed,
             };
             if waited || row.report.is_owed() {
-                row.pending_spool = ended.spool;
+                row.pending_spool = Live::pending(&result.output);
             }
             Some((
                 result,
@@ -1133,10 +1133,8 @@ impl Jobs {
                 match waiters.table.owned(owner, id) {
                     Ok(row) => match &row.state {
                         RowState::Finished { result, scope, .. } => {
-                            if let Recording::Turn(turn) = recording
-                                && let Some((id, _)) = result.output.receipt.spool()
-                            {
-                                turn.spools.protect(id);
+                            if let Some(context) = context {
+                                context.spools.protect_output(&result.output);
                             }
                             row.pending_spool = None;
                             if row.report != Report::WithTurn
@@ -1360,7 +1358,13 @@ impl Jobs {
             && row.report == from
         {
             row.report = to;
-            row.pending_spool = None;
+            row.pending_spool = if to.is_owed()
+                && let RowState::Finished { result, .. } = &row.state
+            {
+                Live::pending(&result.output)
+            } else {
+                None
+            };
         }
     }
 
@@ -2060,7 +2064,6 @@ struct Ended {
     subagents: Vec<dekopon_process::SubagentSummary>,
     exit: ExitCode,
     output: JobOutput,
-    spool: Option<Live>,
     assets: Option<(Arc<AssetAccess>, Vec<u64>)>,
     ending: Ending,
 }
@@ -2082,7 +2085,6 @@ impl Ended {
                 },
                 None,
             ),
-            spool: None,
             assets: None,
             ending: Ending::Abandoned,
         }
@@ -2190,6 +2192,7 @@ pub(crate) struct JobContext {
     turn_received_at: BidTime,
     job: Option<JobId>,
     recording: Recording,
+    spools: Arc<Live>,
     history: Option<History>,
     jobs: Arc<Jobs>,
     owner: JobOwner,
@@ -2224,6 +2227,7 @@ impl JobContext {
             turn_received_at: message.asked_at(),
             job: None,
             recording: Recording::None,
+            spools: Arc::default(),
             history: None,
             anchor,
             broker,
@@ -2278,6 +2282,7 @@ impl JobContext {
         history: History,
         turn: Arc<crate::session::TurnFile>,
     ) -> Self {
+        self.spools = Arc::clone(&turn.spools);
         self.recording = Recording::Turn(turn);
         self.history = Some(history);
         self
@@ -2335,6 +2340,7 @@ impl JobContext {
             turn_received_at,
             job: None,
             recording: Recording::None,
+            spools: Arc::default(),
             history: None,
             anchor: anchor.unstored(),
             broker,
@@ -2482,20 +2488,6 @@ impl JobContext {
         }
     }
 
-    fn save_output(
-        &self,
-        spools: &Live,
-        invoker: &dyn dekopon_shell::CapabilityInvoker,
-        whole: &dekopon_shell::WholeOutput,
-    ) -> dekopon_shell::Kept {
-        match self.trigger() {
-            Trigger::Probe => dekopon_shell::Kept::Failed {
-                reason: "checks and digests don't keep full output".into(),
-            },
-            Trigger::Message | Trigger::Wake | Trigger::Job => spools.keep(invoker, whole),
-        }
-    }
-
     fn waited(&self, id: JobId, result: &JobResult, scope: Option<&AssetAccess>) {
         if let Some((calls, _)) = &self.calls {
             calls.notes.lock().runs.collect(&result.subagents);
@@ -2554,10 +2546,6 @@ impl JobContext {
         let script = outcome.span_outcome();
         self.tally
             .update(|activity| activity.commands.append(outcome.failed_commands.commands));
-        let spool = Live::default();
-        let output = outcome
-            .output
-            .settle_job(|whole| self.save_output(&spool, &leg, whole));
         Ended {
             failed_commands: outcome.failed_commands.continued,
             subagents: self
@@ -2565,8 +2553,9 @@ impl JobContext {
                 .as_ref()
                 .map_or_else(Vec::new, |(calls, _)| calls.notes.lock().runs.snapshot()),
             exit: outcome.exit_code,
-            spool: output.receipt.spool().map(|_| spool),
-            output,
+            output: outcome
+                .output
+                .settle_job(|whole| self.keep_output(&leg, whole)),
             assets: self
                 .asset_scope(&outcome.assets)
                 .map(|scope| (scope, outcome.assets)),
@@ -2689,6 +2678,7 @@ impl JobControl for JobContext {
             };
             helper.notes.lock().started_job(id, starter);
         }
+        context.spools = Arc::default();
         context.recording = run.file.clone().map_or(Recording::None, Recording::Job);
         if let Some((calls, _)) = &mut context.calls {
             calls.freeze_for_job(id, Arc::clone(&run.tally));
@@ -2719,18 +2709,16 @@ impl JobControl for JobContext {
         invoker: &dyn dekopon_shell::CapabilityInvoker,
         whole: &dekopon_shell::WholeOutput,
     ) -> dekopon_shell::Kept {
-        match &self.recording {
-            Recording::Turn(turn) => self.save_output(&turn.spools, invoker, whole),
-            Recording::None | Recording::Job(_) => {
-                self.save_output(&Live::default(), invoker, whole)
-            }
+        match self.trigger() {
+            Trigger::Probe => dekopon_shell::Kept::Failed {
+                reason: "checks and digests don't keep full output".into(),
+            },
+            Trigger::Message | Trigger::Wake | Trigger::Job => self.spools.keep(invoker, whole),
         }
     }
 
     fn showed_job_output(&self, receipt: &Receipt) {
-        if let Recording::Turn(turn) = &self.recording {
-            turn.spools.job(receipt);
-        }
+        self.spools.job(receipt);
     }
 
     fn file(

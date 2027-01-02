@@ -205,9 +205,23 @@ pub(crate) enum Printed {
     ),
     Omitted(OutputStream, Counts),
     Preview(JobId),
+    Streamed(JobId, Placement),
     ShowPreviews,
     Reserve(usize),
     Stopped(String),
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) enum Placement {
+    Terminal,
+    Redirected,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WaitMarker {
+    id: JobId,
+    receipts: Vec<Receipt>,
+    end: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -273,7 +287,7 @@ struct Capture {
     #[serde(skip)]
     previews: Vec<JobPreview>,
     #[serde(skip)]
-    job_receipts: Vec<Receipt>,
+    job_receipts: Vec<WaitMarker>,
     #[serde(skip)]
     last_line: Option<LastLine>,
     head: Arc<Vec<u8>>,
@@ -429,6 +443,17 @@ impl Capture {
         &bytes[n..]
     }
 
+    fn mark(&mut self, id: JobId, output: &crate::JobOutput, placement: Placement) {
+        let receipts: Vec<_> = output.saved_receipts().cloned().collect();
+        if !receipts.is_empty() {
+            let end = match placement {
+                Placement::Terminal => Some(self.total.bytes),
+                Placement::Redirected => None,
+            };
+            self.job_receipts.push(WaitMarker { id, receipts, end });
+        }
+    }
+
     fn preview(&mut self, id: JobId, result: Arc<crate::JobResult>) {
         let at = self.head.len();
         self.previews.push(JobPreview { at, id, result });
@@ -451,6 +476,7 @@ impl Capture {
                 head: Arc::clone(&self.head),
                 tail: self.tail.clone(),
                 last_line: self.last_line.clone(),
+                job_receipts: self.job_receipts.clone(),
                 stopped: self.stopped.clone(),
                 ..Self::new(Arc::clone(&self.strategy))
             });
@@ -478,7 +504,8 @@ impl Capture {
             });
         }
         let mut expanded = Self::new(Arc::clone(&self.strategy));
-        let mut rendered = vec![String::new(); order.len()];
+        expanded.job_receipts.clone_from(&self.job_receipts);
+        let mut rendered = vec![(String::new(), None); order.len()];
         for (position, (index, _)) in order.into_iter().enumerate() {
             let preview = &self.previews[index];
             let output = &preview.result.output;
@@ -497,29 +524,27 @@ impl Capture {
                 next.open |= size.open;
                 next.bound(&self.strategy.budget).is_none()
             };
-            let text = match output.fit_for(Some(preview.id), fits) {
-                Ok((text, cut)) => {
-                    if cut && output.receipt.spool().is_some() {
-                        expanded.job_receipts.push(output.receipt.clone());
-                    }
-                    text
-                }
+            let (text, shown) = match output.fit_for(Some(preview.id), fits) {
+                Ok((text, _)) => (text, Some(output)),
                 Err(crate::NoRoom { .. }) => {
                     let hint = format!("[see jobs --result {}]\n", preview.id);
-                    if fits(&hint) { hint } else { String::new() }
+                    (if fits(&hint) { hint } else { String::new() }, None)
                 }
             };
             let open = total.open;
             total.push(text.as_bytes());
             total.open |= open;
-            rendered[index] = text;
+            rendered[index] = (text, shown);
         }
         expanded.last_line = self.last_line.as_ref().map(|_| LastLine::default());
         expanded.stopped.clone_from(&self.stopped);
         let mut cursor = 0;
-        for (preview, text) in self.previews.iter().zip(rendered) {
+        for (preview, (text, shown)) in self.previews.iter().zip(rendered) {
             expanded.push(&self.head[cursor..preview.at]);
             expanded.push(text.as_bytes());
+            if let Some(output) = shown {
+                expanded.mark(preview.id, output, Placement::Terminal);
+            }
             cursor = preview.at;
         }
         expanded.push(&self.head[cursor..]);
@@ -880,6 +905,24 @@ impl OutputBuffer {
         self.whole.lock().preview(id, result);
     }
 
+    pub(crate) fn streamed(&mut self, id: JobId, job: &crate::JobOutput, placement: Placement) {
+        if job.saved_receipts().next().is_some() {
+            self.relay(|| Printed::Streamed(id, placement));
+            self.whole.lock().mark(id, job, placement);
+        }
+    }
+
+    pub(crate) fn take_markers(&mut self) -> Vec<WaitMarker> {
+        std::mem::take(&mut self.whole.lock().job_receipts)
+    }
+
+    pub(crate) fn join_markers(&mut self, markers: Vec<WaitMarker>) {
+        for marker in markers {
+            self.relay(|| Printed::Streamed(marker.id, Placement::Redirected));
+            self.whole.lock().job_receipts.push(marker);
+        }
+    }
+
     pub(crate) fn fit_job_metadata(&mut self, bytes: usize) {
         self.relay(|| Printed::Reserve(bytes));
         let mut capture = self.whole.lock();
@@ -966,7 +1009,9 @@ impl OutputBuffer {
     }
 
     pub fn settle_job(mut self, keep: impl FnOnce(&WholeOutput) -> Kept) -> crate::JobOutput {
-        let mut result = if let Some(whole) = self.take_whole() {
+        let whole = self.take_whole();
+        let nested = self.take_job_receipts(whole.as_ref());
+        let mut result = if let Some(whole) = whole {
             let kept = if whole.copy().is_some() {
                 keep(&whole)
             } else {
@@ -980,6 +1025,7 @@ impl OutputBuffer {
         } else {
             self.whole.lock().job_view("within the spool threshold")
         };
+        result.nested = nested;
         result.channels = match self.channels {
             Channels::Combined => Channels::Combined,
             Channels::Stdout => Channels::Stdout,
@@ -991,8 +1037,21 @@ impl OutputBuffer {
         result
     }
 
-    pub(crate) fn take_job_receipts(&mut self) -> Vec<Receipt> {
-        std::mem::take(&mut self.whole.lock().job_receipts)
+    pub(crate) fn take_job_receipts(&mut self, whole: Option<&WholeOutput>) -> Vec<Receipt> {
+        let mut seen = std::collections::HashSet::new();
+        self.take_markers()
+            .into_iter()
+            .filter(|marker| match (marker.end, whole) {
+                (Some(end), Some(whole)) => whole.window.keeps_end(end),
+                _ => true,
+            })
+            .flat_map(|marker| marker.receipts)
+            .filter(|receipt| {
+                receipt
+                    .spool()
+                    .is_some_and(|(id, _)| seen.insert(id.to_owned()))
+            })
+            .collect()
     }
 
     pub(crate) fn take_whole(&mut self) -> Option<WholeOutput> {
@@ -1522,6 +1581,30 @@ mod tests {
         let prefix = output.last_line().unwrap();
         assert!(long.starts_with(prefix));
         assert_eq!(prefix.chars().count(), super::SUMMARY_CHARS + 1);
+    }
+
+    #[test]
+    fn a_terminal_wait_marker_leaves_with_its_receipt_when_more_output_arrives() {
+        let loud = numbered(3000, 33);
+        let mut job = spooling();
+        job.push_fragment(&loud);
+        let job = job.settle_job(|_| Kept::Spooled {
+            id: "sample".into(),
+        });
+        let id = dekopon_process::JobId::new(1);
+        let minimum = job.fit_for(Some(id), |_| false).unwrap_err().minimum;
+        for later in ["", loud.as_str()] {
+            let mut output = spooling();
+            output.push_fragment(&loud);
+            output.push_fragment(&minimum);
+            output.streamed(id, &job, super::Placement::Terminal);
+            output.push_fragment(later);
+            output.finish();
+            let whole = output.take_whole();
+            let receipts = output.take_job_receipts(whole.as_ref());
+            assert_eq!(output.render().contains("spool/sample"), later.is_empty());
+            assert_eq!(receipts.first(), later.is_empty().then_some(&job.receipt));
+        }
     }
 
     #[test]

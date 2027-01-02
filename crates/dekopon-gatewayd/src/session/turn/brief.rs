@@ -216,7 +216,9 @@ pub(super) async fn brief<'a>(
         .flatten();
     let job = if let MessageId::Job { id, receipt, .. } = &message.message_id {
         if let Some(job) = receipt {
-            deferred.spools.job(&job.result.output.receipt);
+            for saved in job.result.output.saved_receipts() {
+                deferred.spools.job(saved);
+            }
         }
         if !cancellation.signal().is_cancelled() {
             runner.jobs.report_taken(*id);

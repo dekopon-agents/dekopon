@@ -4127,7 +4127,9 @@ impl SessionSteers {
                 participants::Authorized::Notice(mut notice, deliveries) => {
                     if let MessageId::Job { id, receipt, .. } = &notice.message_id {
                         if let Some(receipt) = receipt {
-                            self.turn.spools.job(&receipt.result.output.receipt);
+                            for saved in receipt.result.output.saved_receipts() {
+                                self.turn.spools.job(saved);
+                            }
                             if !receipt.result.subagents.is_empty() {
                                 notice
                                     .text
