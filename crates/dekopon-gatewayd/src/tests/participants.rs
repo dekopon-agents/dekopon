@@ -6,7 +6,7 @@ use dekopon_agent::prompt::CancellationProbe as _;
 use dekopon_broker_protocol::{DeliveryIdentity, SessionRefusal};
 use tracing::instrument::WithSubscriber as _;
 
-fn listing(principal: &str, mapped: bool) -> ResponseEnvelope {
+pub(super) fn listing(principal: &str, mapped: bool) -> ResponseEnvelope {
     ResponseEnvelope::chat_capabilities(
         vec![capability("cli-probe.upper")],
         vec!["probe".to_owned()],

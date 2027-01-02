@@ -361,12 +361,8 @@ pub(super) async fn equip(
         participant_requests,
         participants::Inputs {
             turn: Arc::clone(turn),
-            broker: runner.broker.clone(),
-            route: route.clone(),
-            gate: runner.gate.clone(),
-            key: admission_key(message),
+            listening: steers.listening.clone(),
             conversation: who.key.clone(),
-            cancellation: cancellation.clone(),
             asker: message.subject.name().clone(),
             identifiers: who.identifiers.clone(),
             table: participant_table.clone(),

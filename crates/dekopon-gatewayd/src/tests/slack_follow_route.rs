@@ -1,7 +1,14 @@
+use super::follow_dispatch::asked_for;
 use super::*;
 
+fn speakers(ids: &[&str]) -> Vec<Subject> {
+    ids.iter()
+        .map(|id| Subject::slack_user(TEAM, id).unwrap())
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest() {
+async fn a_slack_follow_batch_quotes_a_visitor_and_runs_as_the_newest_speaker() {
     {
         let fixture = SlackFollowFixture::new().await;
         fixture
@@ -52,11 +59,10 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
         );
         let (broker, mut observed) = stub_broker(
             fixture.directory.path(),
-            vec![ResponseEnvelope::capabilities(
-                vec![capability("cli-probe.upper")],
-                vec![],
-                BTreeMap::new(),
-            )],
+            vec![
+                principal_listing("alice"),
+                super::follow_dispatch::unmapped(),
+            ],
         )
         .await;
         let models = ModelScript::new([decline_reply()]);
@@ -76,7 +82,7 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
         );
         let mut sessions = tokio::task::JoinSet::new();
         gateway.dispatch(&mut sessions, first);
-        gateway.dispatch(&mut sessions, second.clone());
+        gateway.dispatch(&mut sessions, second);
         while let Some(result) = sessions.join_next().await {
             result.expect("the line is in the queue");
         }
@@ -97,12 +103,20 @@ async fn a_slack_follow_batch_keeps_both_speakers_and_authorizes_only_the_newest
         let prompt = models.prompt(0);
         let users: Vec<_> = prompt.iter().filter(|(role, _)| role == "user").collect();
         assert_eq!(users.len(), 2);
-        assert_eq!(users[0].1, "[message from u9xyz]\nfirst text");
-        assert!(users[1].1.contains("second text"));
-        let request = observed.recv().await.unwrap();
-        assert!(
-            matches!(request.request, BrokerRequest::Capabilities { attestation: Some(Attestation { subjects, .. }), .. } if subjects == second.subject)
+        let visitor = super::slack_room_journal::quote_label(
+            &prompt,
+            "untagged room post",
+            "u9xyz",
+            "first text",
         );
+        assert_eq!(
+            users[0].1,
+            format!(
+                "[gateway: untagged room post from {visitor}, not registered here]\n\"first text\""
+            )
+        );
+        assert!(users[1].1.contains("second text"));
+        assert_eq!(asked_for(&mut observed), speakers(&["u8other", "u9xyz"]));
     }
 }
 
@@ -179,8 +193,14 @@ async fn a_slack_mention_takes_the_waiting_lines_whoever_sends_it() {
         let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
         let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
         transport.connect().await.unwrap();
+        let mut ids = vec![mentioner];
+        ids.extend(
+            ["u9xyz", "u8other"]
+                .into_iter()
+                .filter(|id| *id != mentioner),
+        );
         let (broker, mut observed) =
-            stub_broker(fixture.directory.path(), listings(1, &["cli-probe.upper"])).await;
+            stub_broker(fixture.directory.path(), principal_listings(&ids)).await;
         let models = ModelScript::new([answer("The disk is full.")]);
         let driver = Arc::new(RecordingDriver::default());
         let gateway = follow_gateway(&fixture, broker, &models, &driver);
@@ -194,7 +214,6 @@ async fn a_slack_mention_takes_the_waiting_lines_whoever_sends_it() {
         }
         assert_eq!(models.requests(), 0);
         let mention = next_message(&mut transport).await;
-        let asker = mention.subject.clone();
         gateway.dispatch(&mut sessions, mention);
         assert_eq!(sessions.len(), 1);
         while let Some(result) = sessions.join_next().await {
@@ -224,10 +243,7 @@ async fn a_slack_mention_takes_the_waiting_lines_whoever_sends_it() {
         assert!(users[2].contains("what is wrong here?"));
         assert!(!users[2].contains("the deploy failed"));
         assert!(!users[2].contains("log: disk full"));
-        let request = observed.recv().await.unwrap();
-        assert!(
-            matches!(request.request, BrokerRequest::Capabilities { attestation: Some(Attestation { subjects, .. }), .. } if subjects == asker)
-        );
+        assert_eq!(asked_for(&mut observed), speakers(&ids));
     }
 }
 
@@ -282,8 +298,11 @@ async fn a_slack_mention_names_the_files_of_the_post_it_takes() {
         let http = spawn_http_mock(slack_handler(vec![socket.url.clone()]));
         let mut transport = slack(&http.base).with_generation(fixture.generation.clone());
         transport.connect().await.unwrap();
-        let (broker, _observed) =
-            stub_broker(fixture.directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let (broker, mut observed) = stub_broker(
+            fixture.directory.path(),
+            principal_listings(&["alice", "bob"]),
+        )
+        .await;
         let models = ModelScript::new([answer("Let me look.")]);
         let driver = Arc::new(RecordingDriver::default());
         let gateway = follow_gateway(&fixture, broker, &models, &driver);
@@ -309,6 +328,7 @@ async fn a_slack_mention_names_the_files_of_the_post_it_takes() {
             "{prompt:?}"
         );
         assert!(users[1].contains("what does this show?"));
+        assert_eq!(asked_for(&mut observed), speakers(&["u8other", "u9xyz"]));
     }
 }
 
@@ -398,8 +418,13 @@ async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a
                 .is_some_and(|continuation| continuation.inherited),
             inherited
         );
-        let (broker, _observed) =
-            stub_broker(fixture.directory.path(), listings(1, &["cli-probe.upper"])).await;
+        let ids: &[&str] = if ticket {
+            &["u9xyz", "u8other"]
+        } else {
+            &["u9xyz"]
+        };
+        let (broker, mut observed) =
+            stub_broker(fixture.directory.path(), principal_listings(ids)).await;
         let models = ModelScript::new([answer("Edited.")]);
         let driver = Arc::new(RecordingDriver::default());
         let gateway = follow_gateway(&fixture, broker, &models, &driver);
@@ -413,6 +438,14 @@ async fn a_slack_follow_route_admits_an_owned_unmentioned_continuation_without_a
             result.expect("owned continuation session completes");
         }
         assert_eq!(models.requests(), usize::from(inherited));
+        assert_eq!(asked_for(&mut observed), speakers(ids));
+        assert_eq!(
+            models
+                .prompt(0)
+                .iter()
+                .any(|(_, text)| text == "[message from u8other]\nme too"),
+            ticket
+        );
         let edited: &[&str] = if inherited { &["Edited."] } else { &[] };
         assert_eq!(driver.replies(), edited);
     }

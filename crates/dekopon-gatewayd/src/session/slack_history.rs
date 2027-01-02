@@ -1,6 +1,11 @@
 use super::*;
 use dekopon_agent::memory::{CapturedTurn, Item, Kept};
 
+pub(super) fn needs_introductions(route: &BoundRoute, message: &InboundMessage) -> bool {
+    message.transport_kind == ChatTransportKind::Slack
+        && route.supports_follow(&message.conversation)
+}
+
 pub(super) fn enabled(route: &BoundRoute, message: &InboundMessage) -> bool {
     message.is_slack_room() && route.stores_memory()
 }
@@ -72,7 +77,7 @@ pub(super) fn unregistered(route: &BoundRoute, message: &InboundMessage, cap: us
     let (text, files) = match &message.slack_room_text {
         Some(SlackRoomText::Authored(text)) => (text, message.assets.as_slice()),
         Some(SlackRoomText::WithPreview(text)) => (text, &[][..]),
-        None => return String::new(),
+        None => (&message.text, message.assets.as_slice()),
     };
     let Some(kept) = quotes::prefix(
         text,

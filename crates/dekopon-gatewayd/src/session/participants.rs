@@ -5,6 +5,7 @@ use dekopon_agent::{
     wake::WakeRegistrar,
 };
 use dekopon_concurrency::{Backpressure, Sender};
+use std::ops::ControlFlow;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tracing::instrument::WithSubscriber as _;
@@ -391,12 +392,8 @@ pub(super) fn channel(
 
 pub(super) struct Inputs {
     pub turn: Arc<TurnFile>,
-    pub broker: ResolvedBroker,
-    pub route: BoundRoute,
-    pub gate: SessionGate,
-    pub key: AdmissionKey,
+    pub listening: overheard::Listening,
     pub conversation: ConversationKey,
-    pub cancellation: SessionCancellation,
     pub asker: Subject,
     pub table: Option<Arc<Mutex<Table>>>,
     pub identifiers: IdSequence,
@@ -426,7 +423,7 @@ impl Worker {
             let (stop, stopped) = oneshot::channel();
             tasks.spawn(
                 async move {
-                    let cancellation = inputs.cancellation.clone();
+                    let cancellation = inputs.listening.cancellation.clone();
                     let run = async move {
                         let Some(table) = inputs.table.as_ref() else {
                             return;
@@ -480,39 +477,41 @@ async fn authorize(
     accepted: &mut Vec<Entry>,
     mode: DrainMode,
 ) -> Batch {
+    let listening = &inputs.listening;
+    let cancellation = &listening.cancellation;
+    let mut unanswered = BTreeSet::new();
     let taken = loop {
-        let (message, handle) = {
-            let mut entries = inputs.gate.in_flight.lock();
-            let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&inputs.key) else {
-                return Batch::Sealed(Seal::Stopped);
-            };
-            let Some(turn) = mailbox
-                .active
-                .iter()
-                .find(|turn| turn.owns(&inputs.cancellation))
-            else {
-                return Batch::Sealed(Seal::Stopped);
-            };
-            if !turn.cancellation.running() {
-                return Batch::Sealed(Seal::Stopped);
-            }
-            let candidate = mailbox
-                .line
-                .iter()
-                .zip(turn.selections(&mailbox.line, tokio::time::Instant::now()))
-                .find(|(_, choice)| *choice == Selection::Ask);
-            let Some((entry, _)) = candidate else {
-                break mailbox.take(&inputs.cancellation, mode);
-            };
-            let Some(handle) = Handle::ALL
-                .get(1 + turn.joined.len())
-                .copied()
-                .filter(|_| turn.joined.len() + turn.refused.len() < MAX_LEGS - 1)
-            else {
-                participant_admission(&entry.message, "queued", Some("participant-limit"));
-                break mailbox.take(&inputs.cancellation, mode);
-            };
-            (entry.message.clone(), handle)
+        let next = listening
+            .introduced(overheard::Lines::WithTheStep, &mut unanswered, |mailbox| {
+                let Some(turn) = mailbox.active.iter().find(|turn| turn.owns(cancellation)) else {
+                    return ControlFlow::Break(Taken::Sealed(Seal::Stopped));
+                };
+                if !turn.cancellation.running() {
+                    return ControlFlow::Break(Taken::Sealed(Seal::Stopped));
+                }
+                let candidate = mailbox
+                    .line
+                    .iter()
+                    .zip(turn.selections(&mailbox.line, tokio::time::Instant::now()))
+                    .find(|(_, choice)| *choice == Selection::Ask);
+                let Some((entry, _)) = candidate else {
+                    return ControlFlow::Break(mailbox.take(cancellation, mode));
+                };
+                let Some(handle) = Handle::ALL
+                    .get(1 + turn.joined.len())
+                    .copied()
+                    .filter(|_| turn.joined.len() + turn.refused.len() < MAX_LEGS - 1)
+                else {
+                    participant_admission(&entry.message, "queued", Some("participant-limit"));
+                    return ControlFlow::Break(mailbox.take(cancellation, mode));
+                };
+                ControlFlow::Continue((entry.message.clone(), handle))
+            })
+            .await;
+        let (message, handle) = match next {
+            Some(ControlFlow::Continue(candidate)) => candidate,
+            Some(ControlFlow::Break(taken)) => break taken,
+            None => return Batch::Sealed(Seal::Stopped),
         };
         let result = open(inputs, &message).await;
         let leg = match result {
@@ -526,8 +525,8 @@ async fn authorize(
                 None
             }
         };
-        let mut entries = inputs.gate.in_flight.lock();
-        let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&inputs.key) else {
+        let mut entries = listening.gate.in_flight.lock();
+        let Some(Holder::Session(mailbox)) = entries.holders.get_mut(&listening.key) else {
             return Batch::Sealed(Seal::Stopped);
         };
         let waiting = mailbox.line.iter().any(|entry| {
@@ -535,7 +534,7 @@ async fn authorize(
                 && entry.message.message_id == message.message_id
                 && entry.message.received_at == message.received_at
         });
-        let Some(turn) = mailbox.turn(&inputs.cancellation) else {
+        let Some(turn) = mailbox.turn(cancellation) else {
             return Batch::Sealed(Seal::Stopped);
         };
         let subject = message.subject.name().clone();
@@ -595,7 +594,7 @@ async fn authorize(
             });
         let Some(entry) = table.entries.iter().find(|entry| &entry.subject == subject) else {
             dekopon_core::error_event!(event: "gateway_participant_leg_missing", class: "missing-leg");
-            inputs.cancellation.cancel(CancelSource::Operator);
+            cancellation.cancel(CancelSource::Operator);
             return Batch::Sealed(Seal::Stopped);
         };
         if subject != &inputs.asker {
@@ -618,10 +617,10 @@ fn participant_admission(message: &InboundMessage, outcome: &str, cause: Option<
 }
 
 async fn open(inputs: &Inputs, message: &InboundMessage) -> Result<BrokerLeg, SessionError> {
-    let claim = chat_claim(&inputs.route, message)?;
+    let claim = chat_claim(&inputs.listening.route, message)?;
     let span = tracing::info_span!("gateway.participant.lookup",
         turn.owner = %inputs.asker, subject = %message.subject, error = tracing::field::Empty);
-    let result = BrokerLeg::connect(inputs.broker.leg_client()?, Some(claim))
+    let result = BrokerLeg::connect(inputs.listening.broker.leg_client()?, Some(claim))
         .instrument(span.clone())
         .await;
     if let Err(error) = &result {
@@ -630,7 +629,7 @@ async fn open(inputs: &Inputs, message: &InboundMessage) -> Result<BrokerLeg, Se
     let leg = result?;
     let leg = leg
         .with_identifiers(inputs.identifiers.clone())
-        .with_cancel_signal(inputs.cancellation.signal())
+        .with_cancel_signal(inputs.listening.cancellation.signal())
         .with_provider_attachments(Arc::clone(&inputs.attachments))
         .with_thread_asset_import(inputs.thread_asset_import.clone())
         .with_chat_asset_inputs(ChatAssetInputs::new(
@@ -640,7 +639,7 @@ async fn open(inputs: &Inputs, message: &InboundMessage) -> Result<BrokerLeg, Se
     let leg = match &inputs.turn_calls {
         Some(calls) => leg.with_call_watch(calls.bound(
             &inputs.identifiers,
-            &inputs.route,
+            &inputs.listening.route,
             Some(&inputs.progress),
         )),
         None => leg,
@@ -655,13 +654,13 @@ fn with_jobs(
     mut leg: BrokerLeg,
     handle: Handle,
 ) -> BrokerLeg {
-    if let Some(anchor) = Anchor::for_job(message, &inputs.route) {
+    if let Some(anchor) = Anchor::for_job(message, &inputs.listening.route) {
         leg = JobContext::for_turn(
             Arc::clone(&inputs.jobs),
             message,
             anchor,
-            inputs.broker.clone(),
-            inputs.route.job_limits(),
+            inputs.listening.broker.clone(),
+            inputs.listening.route.job_limits(),
         )
         .with_history(
             crate::jobs::History {
@@ -679,7 +678,7 @@ fn with_jobs(
             inputs
                 .turn_calls
                 .clone()
-                .map(|calls| (calls, inputs.route.clone())),
+                .map(|calls| (calls, inputs.listening.route.clone())),
         )
         .bind(leg);
     }
@@ -695,7 +694,7 @@ fn with_chat_actions(
     let wakes = inputs
         .wakes
         .as_ref()
-        .zip(Anchor::from_inbound(message, &inputs.route))
+        .zip(Anchor::from_inbound(message, &inputs.listening.route))
         .map(|(wakes, anchor)| {
             Arc::new(
                 wakes
@@ -774,12 +773,15 @@ mod tests {
         ));
         let inputs = Inputs {
             turn: Arc::default(),
-            broker: resolved(&broker),
-            route: route.clone(),
-            gate: SessionGate::new(1),
-            key: ("dev".to_owned(), "second".to_owned()),
+            listening: overheard::Listening {
+                broker: resolved(&broker),
+                route: route.clone(),
+                follow: None,
+                gate: SessionGate::new(1),
+                key: ("dev".to_owned(), "second".to_owned()),
+                cancellation: SessionCancellation::new(),
+            },
             conversation,
-            cancellation: SessionCancellation::new(),
             asker: SUBJECT.parse().unwrap(),
             table: None,
             identifiers: identifiers.clone(),
@@ -827,7 +829,7 @@ mod tests {
             ..scope
         };
         assert!(live.parent(&asker).is_none());
-        assert!(inputs.cancellation.cancel(CancelSource::Operator));
+        assert!(inputs.listening.cancellation.cancel(CancelSource::Operator));
         running.await.unwrap();
     }
 }
